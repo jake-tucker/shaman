@@ -23,8 +23,12 @@ use crate::protocol::{
     WorkspaceListing,
 };
 
+// What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
+// way to; it stands here, beside the catalog's own event, as only a crate that defines one of the two may write it.
+use shaman_client_model::events::ManagedEvent;
+
 use crate::{
-    ManagedEvent, RecoveryBackoff, RecoveryStatus,
+    RecoveryBackoff, RecoveryStatus,
     remote_connection::{self, RemoteConnectionFailure},
     transport::{self, Transport, TransportResponse, TryNow},
 };

@@ -47,25 +47,18 @@ pub struct Connection {
     fatal_error: Option<String>,
 }
 
-/// What one event of the Client's own Server's lifecycle came to.
+/// What one event of the Client's own Server's lifecycle came to, where a
+/// Client has more to do than read the model again: the Server answering as
+/// another instance than the one last heard, which stopped what this Client
+/// held of it. A shutdown and a fatal error are told by the event itself,
+/// which the Client answers by leaving and by failing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lifecycle {
-    /// The event said nothing of the Server's lifecycle.
+    /// Nothing beyond what the model's readings now say.
     Unmoved,
-    /// The Server is being connected to, afresh or again.
-    Connecting,
     /// The Server answered. `replaced` where it is not the Server this
-    /// Client last heard answer, which stopped what it held; the first
-    /// Server heard replaces none.
+    /// Client last heard answer; the first Server heard replaces none.
     Connected { replaced: bool },
-    /// The Server stopped answering and is being recovered.
-    Recovering,
-    /// The Server answers again after a loss.
-    Recovered,
-    /// The Server shut down, its reader having stopped it where `manual`.
-    ShutDown { manual: bool },
-    /// The managed Client can no longer reach any Server.
-    Fatal,
 }
 
 impl Connection {
@@ -86,18 +79,26 @@ impl Connection {
         self.fatal_error.as_deref()
     }
 
-    /// Takes one event of the Client's own Server's lifecycle, as its own
-    /// stream carries it, and says what it came to. The lifecycle stream is
-    /// this machine's own Server's, so a recovery it reports is the local
-    /// one whichever Outlook is turned to.
-    pub fn take_lifecycle(&mut self, event: &ManagedEvent) -> Lifecycle {
+    /// Takes one event of the Client's own Server's lifecycle, heard from
+    /// `origin`, and says what it came to. Only this machine's own Server has
+    /// a lifecycle this Client follows, so a connection, a loss, a recovery
+    /// or a shutdown heard from a Remote's catalog is not this to take, and
+    /// moves nothing: a Remote's loss is its own reachability, taken by
+    /// [`Self::take_origin_reachability`], and never the whole frame's. A
+    /// fatal error is the one exception: whichever stream carries it, the
+    /// managed Client can reach no Server, and it takes the whole frame's
+    /// loss down to say so.
+    pub(crate) fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
+        if *origin != Outlook::Local && !matches!(event, ManagedEvent::Fatal(_)) {
+            return Lifecycle::Unmoved;
+        }
         match event {
             ManagedEvent::Connecting => {
                 self.identity = None;
                 self.end_recovery(&Outlook::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
-                Lifecycle::Connecting
+                Lifecycle::Unmoved
             }
             ManagedEvent::Connected(health) => {
                 let replaced = self
@@ -114,25 +115,24 @@ impl Connection {
                 self.begin_recovery(Outlook::Local, status.clone());
                 self.manually_stopped = false;
                 self.fatal_error = None;
-                Lifecycle::Recovering
+                Lifecycle::Unmoved
             }
             ManagedEvent::RemoteRecovered => {
                 self.end_recovery(&Outlook::Local);
-                Lifecycle::Recovered
+                Lifecycle::Unmoved
             }
             ManagedEvent::ServerShutdown(shutdown) => {
-                let manual = shutdown.reason == ShutdownReason::Manual;
-                if manual {
+                if shutdown.reason == ShutdownReason::Manual {
                     self.end_recovery(&Outlook::Local);
                     self.manually_stopped = true;
                     self.fatal_error = None;
                 }
-                Lifecycle::ShutDown { manual }
+                Lifecycle::Unmoved
             }
             ManagedEvent::Fatal(error) => {
                 self.withhold_recovery(&Outlook::Local);
                 self.fatal_error = Some(error.clone());
-                Lifecycle::Fatal
+                Lifecycle::Unmoved
             }
             _ => Lifecycle::Unmoved,
         }
@@ -143,7 +143,7 @@ impl Connection {
     /// that stops answering blocks what goes to that Remote and nothing else,
     /// and one that answers again, or whose whole catalog is read afresh, is
     /// recovered.
-    pub fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
         match event {
             ManagedEvent::Recovering(status) => self.begin_recovery(origin.clone(), status.clone()),
             ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_) => {
@@ -156,7 +156,7 @@ impl Connection {
     /// Notes that one Origin's Server has stopped answering. A loss already
     /// being drawn goes on being drawn across the attempts that follow, so the
     /// grace period is served once per loss rather than once per retry.
-    pub fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
+    pub(crate) fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
         let (presented, served) = self
             .recovering
             .get(&origin)
@@ -173,7 +173,7 @@ impl Connection {
 
     /// An Origin answers again, or is past recovering. Reconnection is
     /// silent: what was drawn about the loss simply leaves.
-    pub fn end_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn end_recovery(&mut self, origin: &Outlook) {
         self.recovering.remove(origin);
     }
 
@@ -181,7 +181,7 @@ impl Connection {
     /// see. A loss already served is left exactly as it stands: its grace was
     /// spent once and cannot put back what something else has since taken off
     /// the frame.
-    pub fn present_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn present_recovery(&mut self, origin: &Outlook) {
         if let Some(held) = self.recovering.get_mut(origin)
             && !held.served
         {
@@ -193,7 +193,7 @@ impl Connection {
     /// Holds a loss back from the frame again while the recovery itself
     /// stands, which is what a Fatal error does: the modal comes down, the
     /// reading behind it does not.
-    pub fn withhold_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn withhold_recovery(&mut self, origin: &Outlook) {
         if let Some(held) = self.recovering.get_mut(origin) {
             held.presented = false;
         }
@@ -219,7 +219,8 @@ impl Connection {
     }
 
     /// How an Origin's recovery stands, whether or not its loss is drawn yet.
-    pub fn recovery(&self, origin: &Outlook) -> Option<&RecoveryStatus> {
+    #[cfg(test)]
+    pub(crate) fn recovery(&self, origin: &Outlook) -> Option<&RecoveryStatus> {
         self.recovering.get(origin).map(|held| &held.status)
     }
 

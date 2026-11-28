@@ -15,8 +15,8 @@ use shaman_protocol::{
 
 use crate::events::ManagedEvent;
 
-/// What a Session catalog's event does to the rows a listing holds: whether
-/// it moves any, and whether in a way a surface keeping the reader on a row
+/// What a Session catalog's event did to the rows a listing holds: whether
+/// it moved any, and whether in a way a surface keeping the reader on a row
 /// has to answer for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListingChange {
@@ -29,26 +29,6 @@ pub enum ListingChange {
     Retitled,
     /// Rows leave the listing.
     Dropped,
-}
-
-impl ListingChange {
-    /// What `event` does to a listing, said before it is taken, so a surface
-    /// can note where the reader stands only where that may move.
-    pub fn of(event: &ManagedEvent) -> Self {
-        match event {
-            ManagedEvent::SessionTitleChanged(_) => Self::Retitled,
-            ManagedEvent::SessionDeleted(_) | ManagedEvent::SessionCatalogReconciled(_) => {
-                Self::Dropped
-            }
-            ManagedEvent::SessionSettlementChanged(_)
-            | ManagedEvent::SessionWorkingChanged(_)
-            | ManagedEvent::SessionMonitoringChanged(_)
-            | ManagedEvent::SessionStandingInputsChanged(_)
-            | ManagedEvent::SessionRemoteSubsessionsChanged(_)
-            | ManagedEvent::WorkspaceIconChanged(_) => Self::Revised,
-            _ => Self::Unmoved,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq)]
@@ -704,14 +684,7 @@ impl SessionListing {
         }
     }
 
-    /// Takes a Session's newly derived Title and Icon into a listing already
-    /// drawn, so a Title landing while a surface shows it moves the row it is
-    /// on rather than waiting for the reader to ask for the listing again.
-    pub fn retitle(&mut self, session_id: SessionId, title: String, icon: Option<String>) {
-        self.retitle_origin(self.outlook.clone(), session_id, title, icon);
-    }
-
-    pub fn retitle_origin(
+    fn retitle_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -731,7 +704,7 @@ impl SessionListing {
     /// this names no Session id: a Workspace's Icon is one fact shared by
     /// every row rooted under it, so one change moves as many rows as are
     /// listed for it.
-    pub fn set_workspace_icon_origin(
+    fn set_workspace_icon_origin(
         &mut self,
         outlook: Outlook,
         workspace_id: &shaman_protocol::WorkspaceId,
@@ -749,14 +722,7 @@ impl SessionListing {
         }
     }
 
-    /// Records a Session the server reports set aside as done for now, or
-    /// brought back. The order this listing keeps is by when a Session was last
-    /// updated, which settling does not touch, so nothing moves.
-    pub fn settle(&mut self, session_id: SessionId, settled_at: Option<SessionTimestamp>) {
-        self.settle_origin(self.outlook.clone(), session_id, settled_at);
-    }
-
-    pub fn settle_origin(
+    fn settle_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -770,7 +736,7 @@ impl SessionListing {
     /// Records the Sessions a Sidekick's Session the server names began on
     /// its Remotes, which a reader hiding Subsessions reads to carry each in
     /// that Session's row.
-    pub fn set_remote_subsessions_origin(
+    fn set_remote_subsessions_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -787,7 +753,7 @@ impl SessionListing {
     /// Turn. The order this listing keeps is by when a Session was last
     /// updated, which this change does not carry, so nothing moves until the
     /// next listing lands.
-    pub fn set_working_origin(
+    fn set_working_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -801,7 +767,7 @@ impl SessionListing {
     /// Takes a Session beginning or ending Monitoring into the listing in
     /// hand. Like a Working change it moves nothing in the order this listing
     /// keeps, and unlike one it never moves when the Session was last active.
-    pub fn set_monitoring_origin(
+    fn set_monitoring_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -815,7 +781,7 @@ impl SessionListing {
     /// Replaces the server facts from which this Session's Standing is read.
     /// The catalog carries them whole so a row already drawn can change its
     /// Rail and right slot before the catch-up listing arrives.
-    pub fn set_standing_inputs_origin(
+    fn set_standing_inputs_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -891,42 +857,57 @@ impl SessionListing {
     pub fn take_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) -> ListingChange {
         let origin = origin.clone();
         match event {
-            ManagedEvent::SessionTitleChanged(retitled) => self.retitle_origin(
-                origin,
-                retitled.session_id,
-                retitled.title.clone(),
-                retitled.icon.clone(),
-            ),
-            ManagedEvent::SessionDeleted(deleted) => self.remove_origin(origin, deleted.session_id),
+            ManagedEvent::SessionTitleChanged(retitled) => {
+                self.retitle_origin(
+                    origin,
+                    retitled.session_id,
+                    retitled.title.clone(),
+                    retitled.icon.clone(),
+                );
+                ListingChange::Retitled
+            }
+            ManagedEvent::SessionDeleted(deleted) => {
+                self.remove_origin(origin, deleted.session_id);
+                ListingChange::Dropped
+            }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 self.retain_origin(origin, &snapshot.session_ids);
+                ListingChange::Dropped
             }
             ManagedEvent::SessionSettlementChanged(settled) => {
                 self.settle_origin(origin, settled.session_id, settled.settled_at);
+                ListingChange::Revised
             }
             ManagedEvent::SessionWorkingChanged(working) => {
                 self.set_working_origin(origin, working.session_id, working.working_since);
+                ListingChange::Revised
             }
-            ManagedEvent::SessionMonitoringChanged(monitoring) => self.set_monitoring_origin(
-                origin,
-                monitoring.session_id,
-                monitoring.monitoring_since,
-            ),
+            ManagedEvent::SessionMonitoringChanged(monitoring) => {
+                self.set_monitoring_origin(
+                    origin,
+                    monitoring.session_id,
+                    monitoring.monitoring_since,
+                );
+                ListingChange::Revised
+            }
             ManagedEvent::SessionStandingInputsChanged(changed) => {
-                self.set_standing_inputs_origin(origin, changed.session_id, changed.inputs.clone())
+                self.set_standing_inputs_origin(origin, changed.session_id, changed.inputs.clone());
+                ListingChange::Revised
             }
-            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => self
-                .set_remote_subsessions_origin(
+            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
+                self.set_remote_subsessions_origin(
                     origin,
                     changed.session_id,
                     changed.remote_subsessions.clone(),
-                ),
+                );
+                ListingChange::Revised
+            }
             ManagedEvent::WorkspaceIconChanged(changed) => {
                 self.set_workspace_icon_origin(origin, &changed.workspace_id, changed.icon.clone());
+                ListingChange::Revised
             }
-            _ => {}
+            _ => ListingChange::Unmoved,
         }
-        ListingChange::of(event)
     }
 
     /// The summary a readable Session is listed by, wherever it is listed.
@@ -962,24 +943,13 @@ impl SessionListing {
             })
     }
 
-    /// Drops a Session the server reports deleted.
-    pub fn remove(&mut self, session_id: SessionId) {
-        self.remove_origin(self.outlook.clone(), session_id);
-    }
-
-    pub fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
+    fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
         self.origin_mut(outlook)
             .sessions
             .retain(|summary| summary.id() != session_id);
     }
 
-    /// Keeps only the Sessions a catalog reconciliation names, which is how a
-    /// listing catches up on deletions it missed while disconnected.
-    pub fn retain(&mut self, session_ids: &[SessionId]) {
-        self.retain_origin(self.outlook.clone(), session_ids);
-    }
-
-    pub fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
+    fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
         self.origin_mut(outlook)
             .sessions
             .retain(|summary| session_ids.contains(&summary.id()));
@@ -1288,7 +1258,12 @@ mod tests {
         listing.load(&request, vec![summary("Ask about tests", 1)]);
         let session_id = listing.sessions()[0].id();
 
-        listing.retitle(session_id, "Testing".to_owned(), Some("md-bug".to_owned()));
+        listing.retitle_origin(
+            Outlook::Local,
+            session_id,
+            "Testing".to_owned(),
+            Some("md-bug".to_owned()),
+        );
 
         assert_eq!(titles(&listing), vec!["Testing"]);
         assert_eq!(listing.sessions()[0].icon(), Some("md-bug"));
@@ -1302,7 +1277,7 @@ mod tests {
         listing.load(&request, vec![summary("Newer", 2), summary("Set aside", 1)]);
         let session_id = listing.sessions()[1].id();
 
-        listing.settle(session_id, Some(SessionTimestamp(9)));
+        listing.settle_origin(Outlook::Local, session_id, Some(SessionTimestamp(9)));
 
         assert_eq!(titles(&listing), vec!["Newer", "Set aside"]);
         assert_eq!(
@@ -1311,7 +1286,7 @@ mod tests {
         );
         assert_eq!(listing.sessions()[0].settled_at(), None);
 
-        listing.settle(session_id, None);
+        listing.settle_origin(Outlook::Local, session_id, None);
 
         assert_eq!(listing.sessions()[1].settled_at(), None);
     }
@@ -1351,7 +1326,7 @@ mod tests {
         listing.load(&request, vec![summary("Kept", 2), summary("Deleted", 1)]);
         let deleted = listing.sessions()[1].id();
 
-        listing.remove(deleted);
+        listing.remove_origin(Outlook::Local, deleted);
 
         assert_eq!(titles(&listing), vec!["Kept"]);
         assert!(!listing.contains(&SessionReference::new(Outlook::Local, deleted)));
@@ -1365,7 +1340,7 @@ mod tests {
         listing.load(&request, vec![summary("Kept", 2), summary("Gone", 1)]);
         let kept = listing.sessions()[0].id();
 
-        listing.retain(&[kept]);
+        listing.retain_origin(Outlook::Local, &[kept]);
 
         assert_eq!(titles(&listing), vec!["Kept"]);
     }

@@ -6,6 +6,10 @@
 //! a place on screen carries no place: the Client that drew the screen names
 //! it beside the command.
 //!
+//! The readers in `shaman-client` hand their reader events defined here, so
+//! the thin Client's core links this crate, and whatever it comes to depend
+//! on becomes the phone's core's too: it depends on `shaman-protocol` alone.
+//!
 //! What has moved here so far: the events a Client is handed of its Servers,
 //! which are the model's input; the [`client::ClientModel`] a Client holds of
 //! them, with the Outlook, how each Server stands and the open Session as it

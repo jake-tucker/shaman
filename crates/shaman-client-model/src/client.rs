@@ -13,7 +13,7 @@ use shaman_protocol::{
 use crate::{
     connection::{Connection, Lifecycle},
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
-    session::{Landing, OpenSession, UpdateRefused},
+    session::{OpenSession, SessionEventTaken, UpdateRefused},
 };
 
 #[cfg(test)]
@@ -95,9 +95,10 @@ impl ClientModel {
         snapshot.diagnostics
     }
 
-    /// Takes one event of the Client's own Server's lifecycle.
-    pub fn take_lifecycle(&mut self, event: &ManagedEvent) -> Lifecycle {
-        self.connection.take_lifecycle(event)
+    /// Takes one event of the Client's own Server's lifecycle, heard from
+    /// `origin`; an event from any other Origin is not its to take.
+    pub fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
+        self.connection.take_lifecycle(origin, event)
     }
 
     /// Takes what an Origin-stamped catalog event says of that Origin's
@@ -118,11 +119,6 @@ impl ClientModel {
     /// Whether this Client has heard `session` was deleted.
     pub fn has_departed(&self, session: &SessionReference) -> bool {
         self.departed.contains(session)
-    }
-
-    /// Notes that one Origin's Server has stopped answering.
-    pub fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
-        self.connection.begin_recovery(origin, status);
     }
 
     /// An Origin answers again, or is past recovering.
@@ -179,15 +175,12 @@ impl ClientModel {
         self.open.fail_opening(error);
     }
 
-    /// Lands an event from the open Session's stream, on the Server the
-    /// Outlook names.
-    pub fn land_session(&mut self, event: SessionEvent) -> Result<Landing, UpdateRefused> {
-        self.open.land(&self.outlook, event)
-    }
-
-    /// Whether the open Session's snapshot is the one `session` names, and is
-    /// so whatever its route.
-    pub fn holds_open(&self, session: &SessionReference) -> bool {
-        self.open.reference() == Some(session)
+    /// Takes an event from the open Session's stream, on the Server the
+    /// Outlook names, and says what it came to.
+    pub fn take_session_event(
+        &mut self,
+        event: SessionEvent,
+    ) -> Result<SessionEventTaken, UpdateRefused> {
+        self.open.take_event(&self.outlook, event)
     }
 }

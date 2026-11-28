@@ -99,7 +99,7 @@ pub struct OpenSession {
 
 /// What one event from the open Session's stream came to.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Landing {
+pub struct SessionEventTaken {
     /// Whether it moved anything: an update the Session already holds, or
     /// any event while Session events are blocked, is passed over with all
     /// it would set off.
@@ -118,7 +118,7 @@ pub struct Landing {
     pub left_workspace: Option<WorkspaceId>,
     /// Where a Move that could not apply when its Turn settled was going,
     /// and why it could not.
-    pub move_failed: Option<(PathBuf, Option<String>)>,
+    pub move_failed: Option<MoveFailure>,
     /// Where each Move the update settled, however it settled, was going.
     pub moves_settled_to: Vec<PathBuf>,
     /// Whether the Session's Agent Selection may have changed: a snapshot
@@ -127,6 +127,15 @@ pub struct Landing {
     /// Whether a Turn began. A snapshot reports none: it carries a Session's
     /// Turns rather than the news of one starting.
     pub turn_began: bool,
+}
+
+/// A Move that could not apply when its Turn settled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveFailure {
+    /// Where the Move was taking the Session.
+    pub destination: PathBuf,
+    /// Why it could not, in Shaman's words, where it said.
+    pub error: Option<String>,
 }
 
 /// A snapshot landed as the open Session.
@@ -172,7 +181,8 @@ impl OpenSession {
         self.opening_error.as_deref()
     }
 
-    /// Whether what the Session's stream sends is passed over for now.
+    /// Whether what the Session's stream sends is passed over for now, so a
+    /// Client can tell before an event whether it will land at all.
     pub fn events_blocked(&self) -> bool {
         self.events_blocked
     }
@@ -188,7 +198,7 @@ impl OpenSession {
     /// loaded. The projection the reader was reading is let go of rather than
     /// redrawn under a Session it is not, and what the stream left behind
     /// sends is passed over until the target attaches.
-    pub fn open_route(&mut self, target: SessionReference) {
+    pub(crate) fn open_route(&mut self, target: SessionReference) {
         self.hydrated = None;
         self.route = Some(target);
         self.opening_error = None;
@@ -197,47 +207,47 @@ impl OpenSession {
 
     /// Leaves the Session the main view had open, loading or hydrated, and
     /// answers whether there was one.
-    pub fn leave_route(&mut self) -> bool {
+    pub(crate) fn leave_route(&mut self) -> bool {
         self.hydrated = None;
         self.opening_error = None;
         self.route.take().is_some()
     }
 
     /// Passes over what the Session's stream sends until a Session attaches.
-    pub fn block_events(&mut self) {
+    pub(crate) fn block_events(&mut self) {
         self.events_blocked = true;
     }
 
     /// Takes what the Session's stream sends again, as a Session attaching
     /// does.
-    pub fn unblock_events(&mut self) {
+    pub(crate) fn unblock_events(&mut self) {
         self.events_blocked = false;
     }
 
     /// Keeps the route open while saying why it could not hydrate.
-    pub fn fail_opening(&mut self, error: &str) {
+    pub(crate) fn fail_opening(&mut self, error: &str) {
         self.opening_error = Some(format!("Could not load session: {error}"));
     }
 
-    /// Lands `event` from the open Session's stream, whose Server the Outlook
+    /// Takes `event` from the open Session's stream, whose Server the Outlook
     /// `outlook` names, and says what it came to.
-    pub fn land(
+    pub(crate) fn take_event(
         &mut self,
         outlook: &Outlook,
         event: SessionEvent,
-    ) -> Result<Landing, UpdateRefused> {
+    ) -> Result<SessionEventTaken, UpdateRefused> {
         if self.events_blocked {
-            return Ok(Landing::default());
+            return Ok(SessionEventTaken::default());
         }
-        let mut landing = Landing {
+        let mut taken = SessionEventTaken {
             viewed: self.viewed_by(&event),
-            ..Landing::default()
+            ..SessionEventTaken::default()
         };
         match event {
             SessionEvent::Snapshot(snapshot) => {
                 // A snapshot of the Session already open, standing somewhere
                 // else than it did, Moved while its stream was down.
-                landing.left_workspace = self
+                taken.left_workspace = self
                     .snapshot()
                     .map(|open| &open.session)
                     .filter(|open| {
@@ -252,21 +262,21 @@ impl OpenSession {
                 self.route = Some(reference.clone());
                 self.opening_error = None;
                 self.hydrated = Some((reference.clone(), SessionProjection::new(*snapshot)));
-                landing.hydrated = Some(Hydrated {
+                taken.hydrated = Some(Hydrated {
                     reference,
                     replaced_another,
                 });
-                landing.agent_selection_changed = true;
+                taken.agent_selection_changed = true;
             }
             SessionEvent::Updated(update) => {
-                landing.passed_over_a_change = update.skips_a_change();
+                taken.passed_over_a_change = update.skips_a_change();
                 let Some((_, projection)) = self.hydrated.as_mut() else {
                     return Err(UpdateRefused(
                         "Session update arrived before its snapshot".to_owned(),
                     ));
                 };
                 // The Workspace a Move leaves, read before the Move is taken.
-                landing.left_workspace = update
+                taken.left_workspace = update
                     .changes
                     .iter()
                     .any(|change| matches!(change, SessionChange::Moved { .. }))
@@ -277,28 +287,31 @@ impl OpenSession {
                             status, to, error, ..
                         } => {
                             let destination = to.execution_directory.path.clone();
-                            if *status == ActivityStatus::Failed && landing.move_failed.is_none() {
-                                landing.move_failed = Some((destination.clone(), error.clone()));
+                            if *status == ActivityStatus::Failed && taken.move_failed.is_none() {
+                                taken.move_failed = Some(MoveFailure {
+                                    destination: destination.clone(),
+                                    error: error.clone(),
+                                });
                             }
-                            landing.moves_settled_to.push(destination);
+                            taken.moves_settled_to.push(destination);
                         }
                         SessionChange::AgentSelectionChanged { .. } => {
-                            landing.agent_selection_changed = true;
+                            taken.agent_selection_changed = true;
                         }
-                        SessionChange::TurnAdded { .. } => landing.turn_began = true,
+                        SessionChange::TurnAdded { .. } => taken.turn_began = true,
                         _ => {}
                     }
                 }
                 if !projection.apply(update)? {
-                    return Ok(Landing {
-                        passed_over_a_change: landing.passed_over_a_change,
-                        ..Landing::default()
+                    return Ok(SessionEventTaken {
+                        passed_over_a_change: taken.passed_over_a_change,
+                        ..SessionEventTaken::default()
                     });
                 }
             }
         }
-        landing.landed = true;
-        Ok(landing)
+        taken.landed = true;
+        Ok(taken)
     }
 
     /// The root Session to report Viewed when this event Settles one of its

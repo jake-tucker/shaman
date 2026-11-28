@@ -1558,13 +1558,10 @@ impl Sidebar {
             return;
         }
         self.catch_up_origin(outlook.clone());
-        let change = ListingChange::of(event);
-        let before = if matches!(change, ListingChange::Retitled | ListingChange::Dropped) {
-            self.focus_order_before_change()
-        } else {
-            Vec::new()
-        };
-        self.listing.take_catalog_event(outlook, event);
+        // Where the reader stands is read first, as a retitle or a drop may
+        // move them; it is nothing to read while the Sidebar has no row focus.
+        let before = self.focus_order_before_change();
+        let change = self.listing.take_catalog_event(outlook, event);
         match change {
             // A Title is what a query is read against, so another client's
             // retitle can carry the row the keys are on out of the results

@@ -7,7 +7,9 @@ publish = false
 
 # The model both Clients draw from: it takes events and commands and returns transitions and readings, which each
 # Client draws in its own way (ADR-0084). It names no ratatui, crossterm or Rune, no async runtime, and nothing that
-# finds or starts a Server, so it builds wherever the thin Client's core does.
+# finds or starts a Server, so it builds wherever the thin Client's core does. The readers in `shaman-client` name the
+# events it defines, so the thin Client's core, the phone's, links this crate: whatever it comes to depend on becomes
+# the phone's too.
 
 [features]
 # What Shaman's own tests read of the model's workings, such as `TranscriptPlanner::plans`.

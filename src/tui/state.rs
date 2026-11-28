@@ -24,7 +24,7 @@ use shaman_client_model::{
     client::ClientModel,
     connection::Lifecycle,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
-    session::{Hydrated, Landing, SessionProjection},
+    session::{Hydrated, SessionEventTaken, SessionProjection},
 };
 
 use crate::{
@@ -2114,7 +2114,7 @@ impl TuiState {
             }
             return;
         }
-        self.apply_managed_event(event);
+        self.apply_managed_event(&Outlook::Local, event);
     }
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
@@ -2167,7 +2167,7 @@ impl TuiState {
             return;
         }
         if outlook == self.model.outlook() {
-            self.apply_managed_event(event);
+            self.apply_managed_event(outlook, event);
         } else if event.moves_the_session_catalog() {
             if self.sidebar.includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
@@ -2568,7 +2568,9 @@ impl TuiState {
         self.model.connection().local_loss_presented()
     }
 
-    fn apply_managed_event(&mut self, event: ManagedEvent) {
+    /// Applies an event of the catalog the Outlook is turned toward, or of
+    /// the Client's own Server's lifecycle, heard from `origin`.
+    fn apply_managed_event(&mut self, origin: &Outlook, event: ManagedEvent) {
         // Every change the session-catalog stream reports leaves the Sidebar
         // asking the server for its listing again. What the change says is
         // taken in place below, so the frame is right before the answer lands;
@@ -2578,12 +2580,11 @@ impl TuiState {
         let outlook = self.model.outlook().clone();
         self.apply_sidebar_catalog_event(&outlook, &event);
         self.session_picker.take_catalog_event(&outlook, &event);
-        // The lifecycle stream is this machine's own Server's, so what it says
-        // of that Server's life is the model's to take first, and is the
-        // local Server's whichever Outlook is on screen. A Remote's own loss
-        // arrives Origin-stamped instead, and is taken in
-        // `apply_origin_catalog`.
-        let lifecycle = self.model.take_lifecycle(&event);
+        // What the lifecycle stream says of this machine's own Server's life is
+        // the model's to take first, whichever Outlook is on screen; the model
+        // takes nothing of it heard from a Remote's catalog, whose own loss is
+        // taken in `apply_origin_catalog`.
+        let lifecycle = self.model.take_lifecycle(origin, &event);
         match event {
             ManagedEvent::Connecting => {
                 self.skill_catalog = None;
@@ -3027,52 +3028,62 @@ impl TuiState {
     /// Lands `event` on the open Session through the model, and answers what
     /// it came to: an update the Session already holds, or any event while
     /// Session events are blocked, is passed over with all it would set off.
-    fn apply_session(&mut self, event: SessionEvent) -> Result<Landing> {
-        let landing = self.model.land_session(event)?;
+    fn apply_session(&mut self, event: SessionEvent) -> Result<SessionEventTaken> {
+        // Any claim this client was drawing is answered by a Session arriving,
+        // whether or not it is the one the claim was for; and it is let go of
+        // before the model holds that Session, so the Landing it gives back is
+        // taken while the Landing's own composer is the one in view.
+        if matches!(event, SessionEvent::Snapshot(_)) && !self.model.open().events_blocked() {
+            self.release_claim();
+        }
+        let taken = self.model.take_session_event(event)?;
         // The open Session is on the Server the Outlook names, and an update
         // passing over a change says that Server is newer, whether or not
         // the rest of it lands.
-        if landing.passed_over_a_change {
+        if taken.passed_over_a_change {
             let outlook = self.model.outlook().clone();
             self.note_newer_server(&outlook);
         }
-        if !landing.landed {
-            return Ok(landing);
+        if !taken.landed {
+            return Ok(taken);
         }
-        if let Some(hydrated) = &landing.hydrated {
+        if let Some(hydrated) = &taken.hydrated {
             self.hydrate_session(hydrated);
-            if let Some(left) = &landing.left_workspace {
+            if let Some(left) = &taken.left_workspace {
                 self.follow_move(left);
             }
         } else {
-            if let Some(left) = &landing.left_workspace {
+            if let Some(left) = &taken.left_workspace {
                 self.sync_composer_completion();
                 self.follow_move(left);
             }
             // Once a Move has settled however it did, what was said of it
             // waiting no longer holds; and one that could not apply is told
             // to whoever is viewing the Session, beside the row recording it.
-            if landing.moves_settled_to.iter().any(|destination| {
+            if taken.moves_settled_to.iter().any(|destination| {
                 self.submission_error.as_deref()
                     == Some(move_pending_acknowledgement(destination).as_str())
             }) {
                 self.submission_error = None;
             }
-            if let Some((destination, error)) = &landing.move_failed {
+            if let Some(failure) = &taken.move_failed {
                 self.submission_error = Some(format!(
                     "The move to {} failed: {}",
-                    super::sidebar::workspace_name(destination),
-                    error.as_deref().unwrap_or("Shaman could not apply it")
+                    super::sidebar::workspace_name(&failure.destination),
+                    failure
+                        .error
+                        .as_deref()
+                        .unwrap_or("Shaman could not apply it")
                 ));
             }
         }
         self.reconcile_live_output_starts();
-        if landing.agent_selection_changed {
+        if taken.agent_selection_changed {
             self.confirmed_agent_selection = None;
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
         }
-        if landing.turn_began {
+        if taken.turn_began {
             self.refold_expanded_turns();
         }
         self.reconcile_pending_submission();
@@ -3082,7 +3093,7 @@ impl TuiState {
         self.forget_delivered_drafts();
         self.reconcile_command_mode();
         self.reconcile_subagent_picker();
-        Ok(landing)
+        Ok(taken)
     }
 
     /// Whether this Client has asked `session`'s Server to Move it and not
@@ -3218,7 +3229,7 @@ impl TuiState {
     }
 
     fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<()> {
-        let reference = SessionReference::new(self.model.outlook().clone(), snapshot.session.id);
+        let reference = self.model.in_outlook(snapshot.session.id);
         for questionnaire in super::questionnaire::pending(&snapshot) {
             self.questionnaires
                 .reconcile_submission(&reference, questionnaire.id, &snapshot);
@@ -3232,9 +3243,6 @@ impl TuiState {
     /// the model holds it as the open Session.
     fn hydrate_session(&mut self, hydrated: &Hydrated) {
         let reference = &hydrated.reference;
-        // Any claim this client was drawing is answered by a Session arriving,
-        // whether or not it is the one the claim was for.
-        self.release_claim();
         if self
             .opening_led
             .as_ref()
@@ -4075,22 +4083,11 @@ impl TuiState {
         )
     }
 
-    /// Whether activating the open Sidebar row means retry rather than merely
-    /// handing the keys back. Only a failed optimistic shell has that meaning:
-    /// an attach still in flight must not be duplicated, and a hydrated
-    /// Session is already open.
-    fn open_session_can_retry(&self) -> bool {
-        self.model.open().opening_error().is_some()
-    }
-
     /// The Session already open, where opening it again would only uncover
     /// it rather than retry a failed attach: what every list that opens a
     /// Session leaves be.
     fn settled_open_session(&self) -> Option<&SessionReference> {
-        self.model
-            .open()
-            .route()
-            .filter(|_| !self.open_session_can_retry())
+        self.model.open().settled_route()
     }
 
     /// Whether the Session the main view has open is still on its way: the
@@ -4098,7 +4095,7 @@ impl TuiState {
     /// is what every act needing a Session — delivering a Prompt, choosing an
     /// Agent for it — waits on, because there is no Session to act on yet.
     pub(super) fn open_session_is_loading(&self) -> bool {
-        self.model.open().route().is_some() && self.model.open().projection().is_none()
+        self.model.open().is_loading()
     }
 
     /// Whether the optimistic shell has waited long enough to draw its
@@ -4473,7 +4470,7 @@ impl TuiState {
     /// carries its author, so it is drawn as the Sidekick's from the moment it
     /// is admitted.
     pub(super) fn provisional_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
-        let session = SessionReference::new(self.model.outlook().clone(), session_id);
+        let session = self.model.in_outlook(session_id);
         let mut prompts = self
             .pending_steers
             .iter()
@@ -4552,7 +4549,7 @@ impl TuiState {
         // state — where the Transcript is scrolled, what is folded — from an
         // interaction. It gets one of its own under its local identity, given
         // up with the claim so nothing outlives what it was for.
-        let reference = SessionReference::new(self.model.outlook().clone(), session_id);
+        let reference = self.model.in_outlook(session_id);
         self.ensure_interaction(reference.clone());
         // The Aside answers for the claim at once, from what it says.
         self.aside
@@ -4567,10 +4564,7 @@ impl TuiState {
     /// The origin-qualified reference a standing claim is keyed by. It names
     /// nothing on any Server: the identity is this client's own.
     fn provisional_reference(&self) -> Option<SessionReference> {
-        Some(SessionReference::new(
-            self.model.outlook().clone(),
-            self.provisional.as_ref()?.session_id,
-        ))
+        Some(self.model.in_outlook(self.provisional.as_ref()?.session_id))
     }
 
     /// Every Attachment bound where a strip of thumbnails may show it: by the
@@ -5005,7 +4999,7 @@ impl TuiState {
     }
 
     pub(super) fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
-        let session_reference = SessionReference::new(self.model.outlook().clone(), session_id);
+        let session_reference = self.model.in_outlook(session_id);
         let mut queued = self
             .model
             .open()
@@ -6760,10 +6754,7 @@ impl Application {
             }
             ApplicationEvent::Session(event) => {
                 if let SessionEvent::Snapshot(snapshot) = &event {
-                    let reference = SessionReference::new(
-                        self.state.model.outlook().clone(),
-                        snapshot.session.id,
-                    );
+                    let reference = self.state.model.in_outlook(snapshot.session.id);
                     self.state.approvals.reconcile(&reference, snapshot);
                     for questionnaire in super::questionnaire::pending(snapshot) {
                         self.state.questionnaires.reconcile_submission(
@@ -6773,8 +6764,8 @@ impl Application {
                         );
                     }
                 }
-                let landing = self.state.apply_session(event)?;
-                Ok(landing.viewed.filter(|_| landing.landed).map_or(
+                let taken = self.state.apply_session(event)?;
+                Ok(taken.viewed.filter(|_| taken.landed).map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::ViewSession,
                 ))
@@ -6809,8 +6800,7 @@ impl Application {
                 })),
             ApplicationEvent::SessionCreated(snapshot) => self.take_created_session(snapshot),
             ApplicationEvent::SessionAttached(snapshot) => {
-                let reference =
-                    SessionReference::new(self.state.model.outlook().clone(), snapshot.session.id);
+                let reference = self.state.model.in_outlook(snapshot.session.id);
                 self.attach_session(reference, snapshot)
             }
             ApplicationEvent::OriginSessionAttached {
@@ -10358,7 +10348,7 @@ impl Application {
         claim.standing = ClaimStanding::Claimed {
             interrupt_intent: false,
         };
-        let claimed = SessionReference::new(self.state.model.outlook().clone(), claim.session_id);
+        let claimed = self.state.model.in_outlook(claim.session_id);
         self.state
             .aside
             .stand_in_for(claimed, prompt.text.trim().to_owned(), true);

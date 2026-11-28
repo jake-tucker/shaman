@@ -12,7 +12,7 @@ use super::ClientModel;
 use crate::{
     events::{ManagedEvent, SessionEvent},
     fixtures::{recovering, root, snapshot},
-    session::Hydrated,
+    session::{Hydrated, MoveFailure},
 };
 
 fn update(snapshot: &SessionSnapshot, changes: Vec<SessionChange>) -> SessionUpdate {
@@ -53,7 +53,7 @@ fn open_on(session: &SessionSnapshot) -> ClientModel {
     model.open_route(model.in_outlook(session.session.id));
     model.unblock_session_events();
     model
-        .land_session(SessionEvent::snapshot(session.clone()))
+        .take_session_event(SessionEvent::snapshot(session.clone()))
         .expect("a snapshot lands");
     model
 }
@@ -67,33 +67,34 @@ fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
     model.open_route(target.clone());
     assert_eq!(model.open().route(), Some(&target));
     assert!(model.open().is_loading());
+    assert!(model.open().events_blocked());
     assert!(model.open().projection().is_none());
 
     // What the stream left behind sends lands nowhere until the target
     // attaches.
     let passed = model
-        .land_session(SessionEvent::snapshot(session.clone()))
+        .take_session_event(SessionEvent::snapshot(session.clone()))
         .expect("a blocked event is passed over");
     assert!(!passed.landed);
     assert!(model.open().is_loading());
 
     model.unblock_session_events();
-    let landing = model
-        .land_session(SessionEvent::snapshot(session))
+    assert!(!model.open().events_blocked());
+    let taken = model
+        .take_session_event(SessionEvent::snapshot(session))
         .expect("a snapshot lands");
-    assert!(landing.landed);
+    assert!(taken.landed);
     assert_eq!(
-        landing.hydrated,
+        taken.hydrated,
         Some(Hydrated {
             reference: target.clone(),
             replaced_another: true,
         })
     );
-    assert!(landing.agent_selection_changed);
-    assert!(!landing.turn_began);
+    assert!(taken.agent_selection_changed);
+    assert!(!taken.turn_began);
     assert!(!model.open().is_loading());
     assert_eq!(model.open().reference(), Some(&target));
-    assert!(model.holds_open(&target));
 }
 
 #[test]
@@ -125,16 +126,16 @@ fn a_snapshot_of_the_session_already_open_replaces_none_and_says_it_was_viewed()
     let session = snapshot();
     let mut model = open_on(&session);
 
-    let landing = model
-        .land_session(SessionEvent::snapshot(session.clone()))
+    let taken = model
+        .take_session_event(SessionEvent::snapshot(session.clone()))
         .expect("a snapshot lands");
 
     assert_eq!(
-        landing.hydrated.map(|hydrated| hydrated.replaced_another),
+        taken.hydrated.map(|hydrated| hydrated.replaced_another),
         Some(false)
     );
     assert_eq!(
-        landing.viewed,
+        taken.viewed,
         Some(SessionReference::new(Outlook::Local, session.session.id))
     );
 }
@@ -145,7 +146,7 @@ fn an_update_that_settles_a_turn_lands_and_says_the_session_was_viewed() {
     let mut model = open_on(&session);
 
     let began = model
-        .land_session(SessionEvent::Updated(update(
+        .take_session_event(SessionEvent::Updated(update(
             &session,
             vec![SessionChange::TurnAdded {
                 turn: turn(TurnStatus::Active),
@@ -157,7 +158,7 @@ fn an_update_that_settles_a_turn_lands_and_says_the_session_was_viewed() {
     assert!(began.viewed.is_none());
 
     let settled = model
-        .land_session(SessionEvent::Updated(SessionUpdate {
+        .take_session_event(SessionEvent::Updated(SessionUpdate {
             session_id: session.session.id,
             revision: SessionRevision(session.revision.0 + 2),
             changes: vec![SessionChange::TurnAdded {
@@ -181,7 +182,7 @@ fn an_update_the_session_already_holds_moves_nothing() {
     let mut model = open_on(&session);
 
     let stale = model
-        .land_session(SessionEvent::Updated(SessionUpdate {
+        .take_session_event(SessionEvent::Updated(SessionUpdate {
             session_id: session.session.id,
             revision: session.revision,
             changes: vec![SessionChange::TurnAdded {
@@ -207,7 +208,7 @@ fn an_update_before_any_snapshot_is_refused() {
 
     assert!(
         model
-            .land_session(SessionEvent::Updated(update(&session, Vec::new())))
+            .take_session_event(SessionEvent::Updated(update(&session, Vec::new())))
             .is_err()
     );
 }
@@ -219,7 +220,7 @@ fn a_move_says_the_workspace_it_left() {
     let elsewhere = Workspace::directory(root().join("elsewhere"));
 
     let moved = model
-        .land_session(SessionEvent::Updated(update(
+        .take_session_event(SessionEvent::Updated(update(
             &session,
             vec![SessionChange::Moved {
                 execution_directory: directory("elsewhere"),
@@ -270,7 +271,7 @@ fn a_move_that_failed_as_it_settled_says_where_it_was_going_and_why() {
     let mut model = open_on(&session);
 
     let failed = model
-        .land_session(SessionEvent::Updated(update(
+        .take_session_event(SessionEvent::Updated(update(
             &session,
             vec![SessionChange::MoveSettled {
                 activity_id,
@@ -286,7 +287,10 @@ fn a_move_that_failed_as_it_settled_says_where_it_was_going_and_why() {
     assert!(failed.landed);
     assert_eq!(
         failed.move_failed,
-        Some((further.clone(), Some("the directory is gone".to_owned())))
+        Some(MoveFailure {
+            destination: further.clone(),
+            error: Some("the directory is gone".to_owned()),
+        })
     );
     assert_eq!(failed.moves_settled_to, [further]);
 }
@@ -299,11 +303,11 @@ fn a_snapshot_standing_elsewhere_than_the_session_did_says_it_moved_while_the_st
     moved.session.workspace = Workspace::directory(root().join("elsewhere"));
     moved.session.execution_directory = directory("elsewhere");
 
-    let landing = model
-        .land_session(SessionEvent::snapshot(moved))
+    let taken = model
+        .take_session_event(SessionEvent::snapshot(moved))
         .expect("the snapshot lands");
 
-    assert_eq!(landing.left_workspace, Some(session.session.workspace.id));
+    assert_eq!(taken.left_workspace, Some(session.session.workspace.id));
 }
 
 #[test]
@@ -312,12 +316,12 @@ fn a_subagents_session_open_reports_nothing_viewed() {
     session.session.parent = Some(SessionId::new());
     let mut model = open_on(&session);
 
-    let landing = model
-        .land_session(SessionEvent::snapshot(session))
+    let taken = model
+        .take_session_event(SessionEvent::snapshot(session))
         .expect("the snapshot lands");
 
-    assert!(landing.landed);
-    assert!(landing.viewed.is_none());
+    assert!(taken.landed);
+    assert!(taken.viewed.is_none());
 }
 
 #[test]
@@ -326,7 +330,7 @@ fn an_update_passing_over_an_unknown_change_says_so_whether_or_not_it_lands() {
     let mut model = open_on(&session);
 
     let stale = model
-        .land_session(SessionEvent::Updated(SessionUpdate {
+        .take_session_event(SessionEvent::Updated(SessionUpdate {
             session_id: session.session.id,
             revision: session.revision,
             changes: vec![SessionChange::Unknown],
@@ -371,7 +375,7 @@ fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
 
     // The local Server's loss is the whole frame's, never the banner's.
     model.turn_to(Outlook::Local);
-    model.take_lifecycle(&ManagedEvent::Recovering(recovering(1)));
+    model.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
     model.present_recovery(&Outlook::Local);
     assert!(model.unreachable_remote().is_none());
     assert!(model.connection().local_loss_presented());
@@ -409,4 +413,102 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
     model.take_settings(SettingsSnapshot::default());
     assert_ne!(model.settings().transcript.groups, GroupPosture::Off);
     assert!(model.pinned_settings().is_empty());
+}
+
+#[test]
+fn a_turn_settled_by_a_status_change_says_the_session_was_viewed() {
+    let mut session = snapshot();
+    let active = turn(TurnStatus::Active);
+    let turn_id = active.id;
+    session.turns.push(active);
+    let mut model = open_on(&session);
+
+    let settled = model
+        .take_session_event(SessionEvent::Updated(update(
+            &session,
+            vec![SessionChange::TurnStatusChanged {
+                turn_id,
+                status: TurnStatus::Completed,
+                settled_at: Some(SessionTimestamp(2_000)),
+            }],
+        )))
+        .expect("the settle lands");
+
+    assert!(settled.landed);
+    assert!(!settled.turn_began);
+    assert_eq!(
+        settled.viewed,
+        Some(SessionReference::new(Outlook::Local, session.session.id))
+    );
+}
+
+#[test]
+fn what_the_stream_sends_while_blocked_leaves_a_hydrated_session_as_it_stood() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    model.block_session_events();
+
+    let passed = model
+        .take_session_event(SessionEvent::Updated(update(
+            &session,
+            vec![SessionChange::TurnAdded {
+                turn: turn(TurnStatus::Completed),
+            }],
+        )))
+        .expect("a blocked event is passed over");
+
+    assert!(!passed.landed);
+    assert!(passed.viewed.is_none());
+    assert!(!passed.turn_began);
+    assert_eq!(
+        model.open().snapshot().map(|open| open.turns.len()),
+        Some(0)
+    );
+    assert_eq!(
+        model.open().snapshot().map(|open| open.revision),
+        Some(session.revision)
+    );
+}
+
+#[test]
+fn an_update_changing_the_agent_selection_says_so_and_one_that_does_not_is_silent() {
+    use shaman_protocol::{AgentSelection, ModelId, ProviderId};
+
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let selection = AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("gpt-5"),
+        options: Vec::new(),
+    };
+
+    let changed = model
+        .take_session_event(SessionEvent::Updated(update(
+            &session,
+            vec![SessionChange::AgentSelectionChanged {
+                selection: selection.clone(),
+            }],
+        )))
+        .expect("the change lands");
+    assert!(changed.agent_selection_changed);
+    assert_eq!(
+        model
+            .open()
+            .snapshot()
+            .and_then(|open| open.session.agent_selection.clone()),
+        Some(selection)
+    );
+
+    let unrelated = model
+        .take_session_event(SessionEvent::Updated(SessionUpdate {
+            session_id: session.session.id,
+            revision: SessionRevision(session.revision.0 + 2),
+            changes: vec![SessionChange::TitleChanged {
+                title: "Renamed".to_owned(),
+                icon: None,
+            }],
+        }))
+        .expect("the retitle lands");
+    assert!(unrelated.landed);
+    assert!(!unrelated.agent_selection_changed);
 }

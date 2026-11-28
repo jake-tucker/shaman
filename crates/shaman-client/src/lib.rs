@@ -41,9 +41,8 @@ pub use session_commands::{
 };
 pub use session_stream::{SESSION_EVENT_CAPACITY, SessionStreamError, SessionSubscription};
 pub use subagent_tree_stream::SubagentTreeSubscription;
-// What the readers hand their reader is the model's input, defined beneath every reader so the model takes it without
-// naming a transport (ADR-0084).
-pub use shaman_client_model::events::{
-    ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent,
-};
+// What the readers hand their reader — how a reader recovering a Server stands, and the events of a Session's stream
+// and of a Subagent tree — is the model's input, defined beneath every reader so the model takes it without naming a
+// transport (ADR-0084).
+pub use shaman_client_model::events::{RecoveryStatus, SessionEvent, SubagentTreeEvent};
 pub use transport::{BodyError, ResponseBody, Transport, TransportResponse, TryNow, full_body};
