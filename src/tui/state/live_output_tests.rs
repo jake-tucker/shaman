@@ -4,7 +4,6 @@
 //! and one owed to a Command out of sight waits for the Transcript to move.
 
 use std::{
-    cell::Ref,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,7 +20,7 @@ use crate::{
         SessionSnapshot, SessionStatus, SessionUpdate, SettingsSnapshot, TranscriptItem,
         TranscriptSettings, Turn, TurnId, TurnStatus, Workspace,
     },
-    tui::transcript::{FoldStep, TranscriptFolds},
+    tui::transcript::FoldStep,
 };
 
 /// A client whose presentation clock reads `elapsed_ms` past a fixed origin,
@@ -209,12 +208,12 @@ fn open_group(application: &Application, leader: ActivityId) {
         .model
         .view(reference)
         .expect("the open session has view state")
-        .groups()
-        .borrow_mut()
-        .expand(leader);
+        .expand_group(leader);
 }
 
-fn folds(application: &Application) -> Ref<'_, TranscriptFolds> {
+/// The step a running Command presents at: Folded until something — a
+/// promotion or the reader — sets it.
+fn step(application: &Application, activity_id: ActivityId) -> FoldStep {
     let reference = application
         .state
         .model
@@ -226,14 +225,7 @@ fn folds(application: &Application) -> Ref<'_, TranscriptFolds> {
         .model
         .view(reference)
         .expect("the open session has view state")
-        .folds()
-        .borrow()
-}
-
-/// The step a running Command presents at: Folded until something — a
-/// promotion or the reader — sets it.
-fn step(application: &Application, activity_id: ActivityId) -> FoldStep {
-    folds(application).resolve(activity_id, FoldStep::Folded)
+        .fold_step(activity_id, FoldStep::Folded)
 }
 
 fn plans(application: &Application) -> usize {
@@ -308,9 +300,7 @@ fn an_aged_command_in_a_collapsed_group_grows_once_the_group_opens() {
         .model
         .view(&reference)
         .expect("the open session has view state")
-        .groups()
-        .borrow_mut()
-        .expand(ids[0]);
+        .expand_group(ids[0]);
     tick_at(&mut application, &elapsed_ms, 128);
     assert_eq!(
         (step(&application, ids[2]), plans(&application)),
@@ -346,9 +336,7 @@ fn a_reader_folding_a_promoted_command_keeps_it_folded() {
         .model
         .view(&reference)
         .expect("the open session has view state")
-        .folds()
-        .borrow_mut()
-        .fold(ids[0]);
+        .fold_activity(ids[0]);
     for at in [32, 64, 96] {
         tick_at(&mut application, &elapsed_ms, at);
     }

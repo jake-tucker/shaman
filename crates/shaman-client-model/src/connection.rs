@@ -81,15 +81,13 @@ impl Connection {
 
     /// Takes one event of the Client's own Server's lifecycle, heard from
     /// `origin`, and says what it came to. Only this machine's own Server has
-    /// a lifecycle this Client follows, so a connection, a loss, a recovery
-    /// or a shutdown heard from a Remote's catalog is not this to take, and
-    /// moves nothing: a Remote's loss is its own reachability, taken by
-    /// [`Self::take_origin_reachability`], and never the whole frame's. A
-    /// fatal error is the one exception: whichever stream carries it, the
-    /// managed Client can reach no Server, and it takes the whole frame's
-    /// loss down to say so.
+    /// a lifecycle this Client follows, so anything of it heard from a
+    /// Remote — a connection, a loss, a recovery, a shutdown or a fatal error
+    /// — is not this to take, and moves nothing: a Remote's loss is its own
+    /// reachability, taken by [`Self::take_origin_reachability`], and never
+    /// the whole frame's.
     pub(crate) fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
-        if *origin != Outlook::Local && !matches!(event, ManagedEvent::Fatal(_)) {
+        if *origin != Outlook::Local {
             return Lifecycle::Unmoved;
         }
         match event {

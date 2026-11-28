@@ -220,6 +220,7 @@ fn a_lifecycle_event_heard_from_a_remote_is_not_the_clients_own_servers_to_take(
         ManagedEvent::Recovering(recovering(1)),
         ManagedEvent::Connecting,
         ManagedEvent::Connected(health(SessionId::new())),
+        ManagedEvent::RemoteRecovered,
         ManagedEvent::ServerShutdown(ServerShutdown {
             instance_id: instance.as_uuid(),
             reason: ShutdownReason::Manual,
@@ -242,13 +243,31 @@ fn a_lifecycle_event_heard_from_a_remote_is_not_the_clients_own_servers_to_take(
 }
 
 #[test]
-fn a_fatal_error_is_the_whole_clients_whichever_stream_carries_it() {
+fn a_fatal_error_is_taken_from_the_clients_own_server_alone() {
     let mut connection = Connection::default();
     connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
     connection.present_recovery(&Outlook::Local);
 
-    connection.take_lifecycle(&remote(), &ManagedEvent::Fatal("gone".to_owned()));
+    connection.take_lifecycle(&remote(), &ManagedEvent::Fatal("elsewhere".to_owned()));
+    assert!(connection.fatal_error().is_none());
+    assert!(connection.local_loss_presented());
 
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Fatal("gone".to_owned()));
     assert_eq!(connection.fatal_error(), Some("gone"));
     assert!(!connection.local_loss_presented());
+}
+
+#[test]
+fn a_remote_answering_again_does_not_end_the_clients_own_servers_loss() {
+    let mut connection = Connection::default();
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+
+    assert_eq!(
+        connection.take_lifecycle(&remote(), &ManagedEvent::RemoteRecovered),
+        Lifecycle::Unmoved
+    );
+    assert!(connection.recovery(&Outlook::Local).is_some());
+
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::RemoteRecovered);
+    assert!(connection.recovery(&Outlook::Local).is_none());
 }

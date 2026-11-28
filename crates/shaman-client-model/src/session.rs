@@ -34,7 +34,7 @@ impl std::fmt::Display for UpdateRefused {
 impl std::error::Error for UpdateRefused {}
 
 impl SessionProjection {
-    pub fn new(snapshot: SessionSnapshot) -> Self {
+    pub(crate) fn new(snapshot: SessionSnapshot) -> Self {
         Self { snapshot }
     }
 
@@ -50,7 +50,7 @@ impl SessionProjection {
     /// out of band, such as the one a submission reconciles against, may land
     /// ahead of the stream; the updates it already covers are passed over
     /// until the stream catches up to it. Answers whether the update landed.
-    pub fn apply(&mut self, update: SessionUpdate) -> Result<bool, UpdateRefused> {
+    pub(crate) fn apply(&mut self, update: SessionUpdate) -> Result<bool, UpdateRefused> {
         if update.session_id != self.session_id() {
             return Err(UpdateRefused(
                 "Session update targeted a different Session".to_owned(),

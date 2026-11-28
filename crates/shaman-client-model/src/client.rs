@@ -23,6 +23,16 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// The Remote the Outlook is turned toward while the reader is shown its
+/// loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnreachableRemote<'a> {
+    /// The Remote's name.
+    pub name: &'a str,
+    /// The schedule its recovery is on.
+    pub recovery: &'a RecoveryStatus,
+}
+
 /// What one Client holds of the Servers it reads.
 #[derive(Clone, Debug)]
 pub struct ClientModel {
@@ -84,6 +94,11 @@ impl ClientModel {
     /// The listing the Sidebar draws, for what a Client's Sidebar does to it:
     /// taking a listing, a catalog's event or the reader's choice of
     /// population, and handing over the asks it owes.
+    ///
+    /// It is lent whole, its own methods being the acts on it, as a
+    /// [`SessionView`]'s are on a view, rather than each act standing here as
+    /// one of the model's. Which of the two shapes the model keeps is decided
+    /// with its one entrance for events, which takes every act on it.
     pub fn sidebar_mut(&mut self) -> &mut SidebarListing {
         &mut self.sidebar
     }
@@ -146,7 +161,7 @@ impl ClientModel {
             .is_none()
         {
             for view in self.views.values() {
-                view.folds().borrow_mut().clear_automatic_promotions();
+                view.clear_automatic_promotions();
             }
         }
         snapshot.diagnostics
@@ -214,13 +229,19 @@ impl ClientModel {
         self.connection.present_recovery(origin);
     }
 
-    /// The Remote the Outlook is turned toward while its loss is the
-    /// reader's to see, and the schedule its recovery is on. Nothing is
-    /// answered for a Remote the Outlook has left, nor for the Client's own
-    /// Server, whose loss stands the whole frame down instead.
-    pub fn unreachable_remote(&self) -> Option<(&str, &RecoveryStatus)> {
-        let status = self.connection.presented_recovery(&self.outlook)?;
-        Some((self.outlook.remote_name()?, status))
+    /// The Remote the Outlook is turned toward, once its loss is the
+    /// reader's to see — outlived its grace — with the schedule its recovery
+    /// is on. That is narrower than the glossary's Unreachable, which
+    /// [`Connection::is_unreachable`] answers from the first failed attempt:
+    /// this is what a banner draws, so a momentary drop draws nothing.
+    /// Nothing is answered for a Remote the Outlook has left, nor for the
+    /// Client's own Server, whose loss stands the whole frame down instead.
+    pub fn unreachable_remote(&self) -> Option<UnreachableRemote<'_>> {
+        let recovery = self.connection.presented_recovery(&self.outlook)?;
+        Some(UnreachableRemote {
+            name: self.outlook.remote_name()?,
+            recovery,
+        })
     }
 
     /// The Session `session_id` names on the Server the Outlook is turned
@@ -273,10 +294,7 @@ impl ClientModel {
         if taken.turn_began
             && let Some(reference) = self.open.reference().cloned()
         {
-            self.hold_view(reference)
-                .turns()
-                .borrow_mut()
-                .refold_expanded_turns();
+            self.hold_view(reference).refold_expanded_turns();
         }
         Ok(taken)
     }

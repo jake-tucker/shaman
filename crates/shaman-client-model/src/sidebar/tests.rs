@@ -106,7 +106,7 @@ fn an_ask_is_handed_over_once_and_its_answer_lands_as_the_reader_looking_again()
         "handed over once"
     );
     assert!(listed.is_loading());
-    assert!(listed.awaits_listing(&request));
+    assert!(listed.listing().awaits(&request));
 
     let session_id = SessionId::new();
     let landed = listed.load(&request, vec![summary(session_id, "Work", "here")]);
@@ -214,6 +214,13 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
     listed.mark_origin_recovering(studio());
 
     listed.mark_origin_catalog_current(&studio());
+    assert!(!listed.is_unrefreshed(&studio()));
+    assert!(listed.is_recovering(&studio()));
+    listed.mark_origin_answering(&studio(), true);
+    assert!(
+        listed.take_listing_requests().is_empty(),
+        "rows already current ask nothing more"
+    );
     assert!(!listed.is_recovering(&studio()));
     assert!(!listed.is_unrefreshed(&studio()));
     assert_eq!(titles(&listed), ["Remote"]);
@@ -364,10 +371,39 @@ fn hiding_subsessions_under_a_remote_asks_for_this_servers_sidekicks() {
 fn a_retry_clears_the_complaint_and_asks_the_origin_again() {
     let mut listed = listing_of(Vec::new());
     listed.report_error("the server refused".to_owned());
-    assert_eq!(listed.error(), Some("the server refused"));
+    assert_eq!(listed.listing().error(), Some("the server refused"));
 
     let request = listed.retry_origin(Outlook::Local);
 
-    assert!(listed.error().is_none());
+    assert!(listed.listing().error().is_none());
     assert_eq!(request.outlook(), &Outlook::Local);
+}
+
+#[test]
+fn a_hidden_sidebar_under_everywhere_keeps_its_merged_listing_warm() {
+    let kept = SessionId::new();
+    let mut listed = SidebarListing::new(workspace("here"));
+    listed.choose_scope(SidebarListingScope::Everywhere);
+    listed.ask_for_sessions();
+    let discovery = listed.take_everywhere_remote_request().expect("asked");
+    let requests = listed
+        .load_everywhere_remotes(discovery, vec![remote("studio", RemoteStatus::Available)])
+        .expect("awaited");
+    for request in requests {
+        listed.load(&request, vec![summary(kept, "Kept", "here")]);
+    }
+
+    let retitled = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
+        session_id: kept,
+        title: "Renamed".to_owned(),
+        icon: None,
+    });
+    listed.take_catalog_event(&studio(), &retitled, false);
+
+    let request = the_one_ask(&mut listed);
+    assert_eq!(
+        request.outlook(),
+        &studio(),
+        "Everywhere asks though hidden"
+    );
 }

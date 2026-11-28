@@ -1014,7 +1014,7 @@ impl SessionListing {
     }
 
     /// Forgets one Origin's rows and any request still in flight for it.
-    pub fn remove_origin_catalog(&mut self, outlook: &Outlook) {
+    pub(crate) fn remove_origin_catalog(&mut self, outlook: &Outlook) {
         self.origins.remove(outlook);
     }
 

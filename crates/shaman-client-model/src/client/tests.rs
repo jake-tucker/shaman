@@ -374,7 +374,7 @@ fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     assert_eq!(
         model
             .unreachable_remote()
-            .map(|(name, status)| (name, status.attempt)),
+            .map(|remote| (remote.name, remote.recovery.attempt)),
         Some(("studio", 3))
     );
 
@@ -546,8 +546,8 @@ fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force
         .view(&reference)
         .expect("the open Session is held as a view");
     let activity = ActivityId::new();
-    assert!(!view.folds().borrow().is_folded(activity));
-    assert!(!view.groups().borrow().is_collapsed(activity));
+    assert!(!view.is_folded(activity));
+    assert!(!view.is_collapsed(activity));
 }
 
 #[test]
@@ -559,11 +559,7 @@ fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
     let elsewhere = another_on(Outlook::Remote("studio".to_owned()));
     let opened_turn = TurnId::new();
     for view in [&open, &held, &elsewhere] {
-        model
-            .hold_view(view.clone())
-            .turns()
-            .borrow_mut()
-            .expand(opened_turn);
+        model.hold_view(view.clone()).expand_turn(opened_turn);
     }
 
     model
@@ -579,9 +575,7 @@ fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
         model
             .view(reference)
             .expect("the view is held")
-            .turns()
-            .borrow()
-            .is_folded(opened_turn)
+            .is_turn_folded(opened_turn)
     };
     assert!(
         folded(&open),
@@ -600,31 +594,13 @@ fn each_held_view_keeps_its_own_disclosure_and_is_let_go_of_alone() {
     let (first, second) = (another_on(Outlook::Local), another_on(Outlook::Local));
     let group = ActivityId::new();
 
-    model
-        .hold_view(first.clone())
-        .groups()
-        .borrow_mut()
-        .expand(group);
+    model.hold_view(first.clone()).expand_group(group);
     model.hold_view(second.clone());
     // Holding a view already held keeps what the reader did in it.
     model.hold_view(first.clone());
 
-    assert!(
-        !model
-            .view(&first)
-            .expect("held")
-            .groups()
-            .borrow()
-            .is_collapsed(group)
-    );
-    assert!(
-        model
-            .view(&second)
-            .expect("held")
-            .groups()
-            .borrow()
-            .is_collapsed(group)
-    );
+    assert!(!model.view(&first).expect("held").is_collapsed(group));
+    assert!(model.view(&second).expect("held").is_collapsed(group));
 
     model.drop_view(&first);
     assert!(model.view(&first).is_none());
@@ -647,26 +623,19 @@ fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
     let (grown, set_by_hand) = (ActivityId::new(), ActivityId::new());
     for view in &views {
         let view = model.hold_view(view.clone());
-        view.folds().borrow_mut().auto_promote(grown);
-        view.folds().borrow_mut().expand(set_by_hand);
+        view.auto_promote(grown);
+        view.expand_activity(set_by_hand);
     }
 
     // Settings that still grow Commands leave every promotion standing.
     model.take_settings(growing);
     for view in &views {
-        assert!(
-            !model
-                .view(view)
-                .expect("held")
-                .folds()
-                .borrow()
-                .can_auto_promote(grown)
-        );
+        assert!(!model.view(view).expect("held").can_auto_promote(grown));
     }
 
     model.take_settings(SettingsSnapshot::default());
     for view in &views {
-        let folds = model.view(view).expect("held").folds().borrow().clone();
+        let folds = model.view(view).expect("held");
         assert!(folds.can_auto_promote(grown), "the growth is taken back");
         assert!(
             !folds.is_folded(set_by_hand),
@@ -688,20 +657,30 @@ fn a_view_already_held_keeps_the_posture_it_opened_at_when_the_settings_change()
     model.take_settings(expanded);
 
     let activity = ActivityId::new();
-    assert!(
-        model
-            .view(&held)
-            .expect("held")
-            .folds()
-            .borrow()
-            .is_folded(activity)
-    );
+    assert!(model.view(&held).expect("held").is_folded(activity));
     let opened_since = another_on(Outlook::Local);
-    assert!(
-        !model
-            .hold_view(opened_since)
-            .folds()
-            .borrow()
-            .is_folded(activity)
+    assert!(!model.hold_view(opened_since).is_folded(activity));
+}
+
+#[test]
+fn a_snapshot_landing_again_keeps_what_the_reader_opened_in_its_view() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
+    let (activity, group) = (ActivityId::new(), ActivityId::new());
+    let view = model.view(&reference).expect("the open Session is held");
+    view.expand_activity(activity);
+    view.expand_group(group);
+
+    let taken = model
+        .take_session_event(SessionEvent::snapshot(session))
+        .expect("the snapshot lands");
+
+    assert_eq!(
+        taken.hydrated.map(|hydrated| hydrated.replaced_another),
+        Some(false)
     );
+    let view = model.view(&reference).expect("still held");
+    assert!(!view.is_folded(activity));
+    assert!(!view.is_collapsed(group));
 }

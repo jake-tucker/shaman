@@ -5980,7 +5980,7 @@ fn sidebar_lines(
     let width = usize::from(content.width);
     let driving = state.sidebar_owns_input();
     let mut lines = vec![sidebar_search_line(state.sidebar.query(), width, theme)];
-    let error = state.model.sidebar().error();
+    let error = state.model.sidebar().listing().error();
     if let Some(error) = error {
         lines.push(Line::styled(
             truncate_to_width(error, width),
@@ -6133,7 +6133,7 @@ fn sidebar_empty_reading(sidebar: &Sidebar, listed: &SidebarListing) -> Option<&
     if listed.is_loading() {
         return Some("Loading sessions…");
     }
-    if listed.error().is_some() {
+    if listed.listing().error().is_some() {
         return None;
     }
     Some(match (sidebar.query().is_empty(), listed.is_narrowed()) {

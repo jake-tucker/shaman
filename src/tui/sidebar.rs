@@ -743,7 +743,7 @@ impl Sidebar {
     /// Subsessions are hidden govern every frame from here on, while the three
     /// initial Settings have their say once and are then the reader's to
     /// overrule. Returns nothing: a Sidebar that wants its Sessions leaves the
-    /// requests in [`Self::take_listing_requests`].
+    /// requests in [`SidebarListing::take_listing_requests`].
     pub(super) fn adopt_settings(
         &mut self,
         listed: &mut SidebarListing,
@@ -816,7 +816,7 @@ impl Sidebar {
     /// the open Session where the column draws its row, and on the Workspace
     /// selector otherwise, so entering has a starting point without the
     /// Sidebar having to pretend some Session is selected.
-    fn enter(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
+    fn enter(&mut self, listed: &SidebarListing, open: Option<&SessionReference>) {
         self.column.take_keys();
         self.seed_focus(listed, open);
         self.window.reveal();
@@ -826,7 +826,7 @@ impl Sidebar {
     /// for: the reader means to type into it. Unlike [`Self::toggle`] it never
     /// hides the Sidebar, and one already holding the keys keeps its row
     /// focus where it is.
-    pub(super) fn focus(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
+    pub(super) fn focus(&mut self, listed: &SidebarListing, open: Option<&SessionReference>) {
         if self.is_revealed() && !self.has_focus() {
             self.enter(listed, open);
         }
@@ -838,7 +838,7 @@ impl Sidebar {
     /// so they go on driving the whole list they are back to. Only from there
     /// do the keys go to the composer, leaving the Sidebar standing — done
     /// choosing, not done looking.
-    pub(super) fn leave(&mut self, listed: &mut SidebarListing) {
+    pub(super) fn leave(&mut self, listed: &SidebarListing) {
         if self.selector_open {
             self.close_selector();
             return;
@@ -857,7 +857,7 @@ impl Sidebar {
 
     /// Takes what the reader typed into the search box, narrowing the list to
     /// the Sessions whose Titles carry it.
-    pub(super) fn insert(&mut self, listed: &mut SidebarListing, text: &str) {
+    pub(super) fn insert(&mut self, listed: &SidebarListing, text: &str) {
         let before = self.focus_order_before_change(listed);
         self.query.push_str(text);
         self.window.open();
@@ -865,7 +865,7 @@ impl Sidebar {
     }
 
     /// Takes the search box back a character, widening the results to match.
-    pub(super) fn delete_backward(&mut self, listed: &mut SidebarListing) {
+    pub(super) fn delete_backward(&mut self, listed: &SidebarListing) {
         let before = self.focus_order_before_change(listed);
         if self.query.pop().is_some() {
             self.window.open();
@@ -876,7 +876,7 @@ impl Sidebar {
     /// Gives up the query and the results with it, putting the reader back on
     /// the whole list. A widening list never drops a row, so the row they were
     /// on is still there and still theirs.
-    fn clear_query(&mut self, listed: &mut SidebarListing) {
+    fn clear_query(&mut self, listed: &SidebarListing) {
         let before = self.focus_order_before_change(listed);
         if !self.query.is_empty() {
             self.query.clear();
@@ -893,7 +893,7 @@ impl Sidebar {
     /// Row focus goes too. It says what Enter would act on, and nothing here
     /// answers to Enter any more — a mark left standing would be the Sidebar
     /// claiming a Session the reader is not in.
-    pub(super) fn hand_back_keys(&mut self, listed: &mut SidebarListing) {
+    pub(super) fn hand_back_keys(&mut self, listed: &SidebarListing) {
         self.column.hand_back_keys();
         self.menu = None;
         self.close_selector();
@@ -985,11 +985,7 @@ impl Sidebar {
     /// it. Every one of them is what Enter already does from that row, so the
     /// press mints no behavior of its own: it says which row, by a position
     /// only this frame can know, and the command does the rest.
-    pub(super) fn press_at(
-        &mut self,
-        listed: &mut SidebarListing,
-        position: Position,
-    ) -> SidebarPress {
+    pub(super) fn press_at(&mut self, listed: &SidebarListing, position: Position) -> SidebarPress {
         if self.menu_is_open() {
             let item = self.geometry.borrow().menu_hit(position);
             return match item {
@@ -1044,7 +1040,7 @@ impl Sidebar {
     /// menu — and neither does a press out in the main view. Both put away
     /// whatever menu was up, because asking for a menu somewhere else is done
     /// with the one in hand.
-    pub(super) fn open_menu_at(&mut self, listed: &mut SidebarListing, position: Position) {
+    pub(super) fn open_menu_at(&mut self, listed: &SidebarListing, position: Position) {
         // Asking for a menu inside the menu asks for nothing: the box stands
         // over a row it did not open on, and re-opening there would carry the
         // reader onto whichever row it happens to cover.
@@ -1348,6 +1344,9 @@ impl Sidebar {
         outlook: &Outlook,
         event: &ManagedEvent,
     ) {
+        if !event.moves_the_session_catalog() {
+            return;
+        }
         // Where the reader stands is read first, as a retitle or a drop may
         // move them; it is nothing to read while the Sidebar has no row focus.
         let before = self.focus_order_before_change(listed);
@@ -1380,9 +1379,8 @@ impl Sidebar {
     /// It answers from the listing in hand, which the session-catalog stream
     /// keeps true: a Turn starting or settling anywhere arrives as a working
     /// change, and a Watch starting or settling as a Monitoring change, each
-    /// taken in place by [`Self::set_working_origin`] or
-    /// [`Self::set_monitoring_origin`], so the tick is
-    /// armed exactly while something drawn is live and the Sidebar costs an
+    /// taken in place by [`SidebarListing::take_catalog_event`], so the tick
+    /// is armed exactly while something drawn is live and the Sidebar costs an
     /// idle TUI no wakeups (ADR 0007, ADR 0009).
     pub(super) fn shows_live_work(
         &self,
@@ -1429,15 +1427,18 @@ impl Sidebar {
         listed: &mut SidebarListing,
         outlook: &Outlook,
     ) {
-        let before = self.focus_order_before_change(listed);
+        // The rows are current before where the reader stands is read, and the
+        // Remote answers again after, as the column has always taken them.
         listed.mark_origin_catalog_current(outlook);
+        let before = self.focus_order_before_change(listed);
+        listed.mark_origin_answering(outlook, self.column.is_revealed());
         self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
     /// Draws a Remote that answers again as answering.
     fn mark_unreachable_cleared(
         &mut self,
-        listed: &mut SidebarListing,
+        listed: &SidebarListing,
         outlook: &Outlook,
         before: &[SidebarFocus],
     ) {
@@ -1496,12 +1497,12 @@ impl Sidebar {
     }
 
     /// Moves the reader one row up the list, wrapping past the top.
-    pub(super) fn focus_previous(&mut self, listed: &mut SidebarListing) {
+    pub(super) fn focus_previous(&mut self, listed: &SidebarListing) {
         self.move_focus(listed, -1);
     }
 
     /// Moves the reader one row down the list, wrapping past the end.
-    pub(super) fn focus_next(&mut self, listed: &mut SidebarListing) {
+    pub(super) fn focus_next(&mut self, listed: &SidebarListing) {
         self.move_focus(listed, 1);
     }
 
@@ -1674,7 +1675,7 @@ impl Sidebar {
     /// Brings up the next of the settled shelf. Where that was the whole of
     /// what was left, the affordance the reader was standing on goes with it,
     /// so they land on the last row it brought up rather than on nothing.
-    fn show_more(&mut self, listed: &mut SidebarListing) {
+    fn show_more(&mut self, listed: &SidebarListing) {
         self.settled_on_show = self.settled_on_show.saturating_add(SETTLED_SHELF_BATCH);
         let focusable = self.focusable(listed);
         if !focusable.contains(&SidebarFocus::ShowMore) {
@@ -1691,7 +1692,7 @@ impl Sidebar {
     /// a pointer can ask that — the arrows do not reach the row that opened
     /// them — and a reader who points at the same affordance twice is asking
     /// to be back where they started.
-    fn toggle_selector(&mut self, listed: &mut SidebarListing) {
+    fn toggle_selector(&mut self, listed: &SidebarListing) {
         if self.selector_open {
             self.close_selector();
             return;
@@ -2263,7 +2264,7 @@ impl Sidebar {
     /// that has them is never left pointing at nothing, so a change that takes
     /// the last row with it lands focus where entering does — on the selector
     /// above the list.
-    fn keep_focus_drawn(&mut self, listed: &mut SidebarListing, before: &[SidebarFocus]) {
+    fn keep_focus_drawn(&mut self, listed: &SidebarListing, before: &[SidebarFocus]) {
         let Some(focus) = self.focus.clone() else {
             return;
         };
@@ -2303,7 +2304,7 @@ impl Sidebar {
     /// The same reading answers a listing that reports the open Session as
     /// unreadable: such a row is not one the arrows can reach, so it is not
     /// one focus can be seeded onto either.
-    fn seed_focus(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
+    fn seed_focus(&mut self, listed: &SidebarListing, open: Option<&SessionReference>) {
         // Read with nothing focused, so the settled shelf's exception for the
         // focused row cannot conjure the very row this is asking after.
         self.focus = None;
@@ -2320,7 +2321,7 @@ impl Sidebar {
             .or_else(|| focusable.first().cloned());
     }
 
-    fn move_focus(&mut self, listed: &mut SidebarListing, distance: isize) {
+    fn move_focus(&mut self, listed: &SidebarListing, distance: isize) {
         let focusable = self.focusable(listed);
         if focusable.is_empty() {
             self.focus = None;
@@ -2340,7 +2341,7 @@ impl Sidebar {
     /// Drops what the Sidebar was pointing at once the Session behind it has
     /// left the listing, so no row is attached twice, no menu offers to act on
     /// work that is gone, and row focus lands back on a row that is there.
-    fn forget_absent(&mut self, listed: &mut SidebarListing, before: &[SidebarFocus]) {
+    fn forget_absent(&mut self, listed: &SidebarListing, before: &[SidebarFocus]) {
         if self
             .attaching
             .as_ref()
@@ -2718,7 +2719,7 @@ mod tests {
         );
         sidebar
             .ui
-            .open_menu_at(&mut sidebar.listed, ratatui::layout::Position::new(1, 1));
+            .open_menu_at(&sidebar.listed, ratatui::layout::Position::new(1, 1));
         assert_eq!(
             sidebar.activate_menu_item(),
             SidebarPress::Invoke(SemanticCommandId::SessionSettle.on_session(reference.clone())),
@@ -2881,7 +2882,7 @@ mod tests {
             "opening the sidebar is the reader asking to drive it"
         );
 
-        sidebar.ui.leave(&mut sidebar.listed);
+        sidebar.ui.leave(&sidebar.listed);
         assert!(
             sidebar.is_revealed() && !sidebar.has_focus(),
             "Esc is done choosing, not done looking"
@@ -2942,9 +2943,9 @@ mod tests {
             None,
         );
         // Down the selector's line and past the first row onto the second.
-        sidebar.ui.focus_next(&mut sidebar.listed);
-        sidebar.ui.focus_next(&mut sidebar.listed);
-        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
         assert_eq!(focused(&sidebar), Some("Wanted"));
 
         let again = caught_up(&mut sidebar);
@@ -2977,9 +2978,9 @@ mod tests {
             None,
         );
         // Down the selector's line and the first row onto the doomed one.
-        sidebar.ui.focus_next(&mut sidebar.listed);
-        sidebar.ui.focus_next(&mut sidebar.listed);
-        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
         assert_eq!(focused(&sidebar), Some("Doomed"));
 
         sidebar.ui.take_catalog_event(
@@ -3181,7 +3182,7 @@ mod tests {
         // off the top of the column wraps to the last entry of all: the
         // affordance at the shelf's foot. It stands for no Session, which is
         // what activating it says.
-        sidebar.ui.focus_previous(&mut sidebar.listed);
+        sidebar.ui.focus_previous(&sidebar.listed);
         assert_eq!(focused(&sidebar), None);
 
         assert_eq!(
@@ -3291,7 +3292,7 @@ mod tests {
     fn a_sidebar_asked_for_afresh_opens_the_shelf_on_its_first_rows_again() {
         let mut sidebar = showing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
-        sidebar.ui.focus_previous(&mut sidebar.listed);
+        sidebar.ui.focus_previous(&sidebar.listed);
         let _ = sidebar.ui.activate(&mut sidebar.listed, None);
         assert_eq!(drawn(&sidebar).len(), 13, "the whole shelf is on show");
 
@@ -3459,7 +3460,7 @@ mod tests {
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         let _ = drawn_opening_on(&sidebar, 5, &open);
 
-        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open),
@@ -3478,7 +3479,7 @@ mod tests {
         identify(&mut shelf, 1, second.session_id);
         let mut sidebar = showing_on(shelf, Some(first.session_id));
         // The keys go back to the composer, so the open Session is the anchor.
-        sidebar.ui.hand_back_keys(&mut sidebar.listed);
+        sidebar.ui.hand_back_keys(&sidebar.listed);
         let _ = drawn_opening_on(&sidebar, 5, &first);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3509,7 +3510,7 @@ mod tests {
         // Down off the selector, past the affordance beside it, and onto the
         // shelf.
         for _ in 0..3 {
-            sidebar.ui.focus_next(&mut sidebar.listed);
+            sidebar.ui.focus_next(&sidebar.listed);
             assert_eq!(
                 drawn_within(&sidebar, 5),
                 opening,
@@ -3518,7 +3519,7 @@ mod tests {
         }
         assert_eq!(focused(&sidebar), Some("Settled 1"));
 
-        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&sidebar.listed);
         assert_eq!(
             drawn_within(&sidebar, 5),
             vec![
@@ -3536,7 +3537,7 @@ mod tests {
     fn walking_back_up_leaves_the_window_standing_until_two_rows_are_left_above_focus() {
         let mut sidebar = showing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
-        sidebar.ui.focus_previous(&mut sidebar.listed);
+        sidebar.ui.focus_previous(&sidebar.listed);
         let foot = drawn_within(&sidebar, 5);
         assert_eq!(
             foot,
@@ -3550,7 +3551,7 @@ mod tests {
         );
 
         for _ in 0..2 {
-            sidebar.ui.focus_previous(&mut sidebar.listed);
+            sidebar.ui.focus_previous(&sidebar.listed);
             assert_eq!(
                 drawn_within(&sidebar, 5),
                 foot,
@@ -3559,7 +3560,7 @@ mod tests {
         }
         assert_eq!(focused(&sidebar), Some("Settled 8"));
 
-        sidebar.ui.focus_previous(&mut sidebar.listed);
+        sidebar.ui.focus_previous(&sidebar.listed);
         assert_eq!(
             drawn_within(&sidebar, 5),
             vec![
@@ -3591,9 +3592,7 @@ mod tests {
         );
 
         assert!(matches!(
-            sidebar
-                .ui
-                .press_at(&mut sidebar.listed, Position::new(4, 4)),
+            sidebar.ui.press_at(&sidebar.listed, Position::new(4, 4)),
             SidebarPress::Invoke(_)
         ));
         let _ = sidebar.ui.activate(&mut sidebar.listed, None);
@@ -3679,7 +3678,7 @@ mod tests {
         );
         sidebar
             .ui
-            .open_menu_at(&mut sidebar.listed, Position::new(4, 3));
+            .open_menu_at(&sidebar.listed, Position::new(4, 3));
         assert!(sidebar.menu_is_open());
 
         assert!(
@@ -3778,7 +3777,7 @@ mod tests {
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         let _ = drawn_opening_on(&sidebar, 5, &open);
 
-        sidebar.ui.insert(&mut sidebar.listed, "Settled");
+        sidebar.ui.insert(&sidebar.listed, "Settled");
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open)
@@ -3849,16 +3848,14 @@ mod tests {
 
         assert!(sidebar.ui.shows_live_work(&sidebar.listed, None));
 
-        sidebar
-            .ui
-            .insert(&mut sidebar.listed, "nothing matches this");
+        sidebar.ui.insert(&sidebar.listed, "nothing matches this");
 
         assert!(
             !sidebar.ui.shows_live_work(&sidebar.listed, None),
             "a query the live row falls outside of takes it off screen with the rest"
         );
 
-        sidebar.ui.leave(&mut sidebar.listed);
+        sidebar.ui.leave(&sidebar.listed);
 
         assert!(
             sidebar.ui.shows_live_work(&sidebar.listed, None),

@@ -1985,7 +1985,7 @@ impl TuiState {
     /// knows; and each is read for the Outlook in view alone, so turning
     /// toward another Server leaves the last one's behind.
     pub(super) fn known_workspaces(&self) -> Vec<Workspace> {
-        let sidebar = self.model.sidebar().listed_workspaces();
+        let sidebar = self.model.sidebar().listing().listed_workspaces();
         let picker = self.workspace_picker.listed_workspaces();
         crate::protocol::distinct_workspaces(
             sidebar
@@ -2532,7 +2532,7 @@ impl TuiState {
     pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
         self.model
             .unreachable_remote()
-            .map(|(name, status)| (name, status.clone()))
+            .map(|remote| (remote.name, remote.recovery.clone()))
     }
 
     /// Whether the whole-frame modal stands. Only this machine's own Server
@@ -2557,7 +2557,14 @@ impl TuiState {
         // the model's to take first, whichever Outlook is on screen; the model
         // takes nothing of it heard from a Remote's catalog, whose own loss is
         // taken in `apply_origin_catalog`.
-        let lifecycle = self.model.take_lifecycle(origin, &event);
+        // A fatal error is the managed Client's own, whichever way it reached
+        // `Application`, so it is the Client's own Server's to take.
+        let lifecycle_origin = if matches!(event, ManagedEvent::Fatal(_)) {
+            &Outlook::Local
+        } else {
+            origin
+        };
+        let lifecycle = self.model.take_lifecycle(lifecycle_origin, &event);
         match event {
             ManagedEvent::Connecting => {
                 self.skill_catalog = None;
@@ -3255,9 +3262,7 @@ impl TuiState {
                 .or_insert(now);
         }
         if let Some(view) = self.current_view() {
-            view.folds()
-                .borrow_mut()
-                .retain_automatic_promotions(&active);
+            view.retain_automatic_promotions(&active);
         }
     }
 
@@ -3288,18 +3293,15 @@ impl TuiState {
         // step the reader set by hand, which no promotion overrides — has had
         // its answer, so a long-running Command costs nothing per tick once it
         // has grown.
-        let ready = {
-            let folds = view.folds().borrow();
-            self.live_outputs_started_at
-                .iter()
-                .filter(|(activity_id, started_at)| {
-                    now.saturating_duration_since(**started_at).as_millis()
-                        >= u128::from(threshold_ms)
-                        && folds.can_auto_promote(**activity_id)
-                })
-                .map(|(activity_id, _)| *activity_id)
-                .collect::<Vec<_>>()
-        };
+        let ready = self
+            .live_outputs_started_at
+            .iter()
+            .filter(|(activity_id, started_at)| {
+                now.saturating_duration_since(**started_at).as_millis() >= u128::from(threshold_ms)
+                    && view.can_auto_promote(**activity_id)
+            })
+            .map(|(activity_id, _)| *activity_id)
+            .collect::<Vec<_>>();
         if ready.is_empty() {
             return;
         }
@@ -3308,22 +3310,23 @@ impl TuiState {
         // Group it is in. Until then its promotion stays owed, and the reading
         // that keeps it waiting is kept with it rather than planned again
         // each tick.
-        let visible = self.model.transcript_plan().live_outputs(
-            self.transcript_generation,
-            session.snapshot(),
-            TranscriptDisclosure {
-                folds: &view.folds().borrow(),
-                groups: &view.groups().borrow(),
-                turns: &view.turns().borrow(),
-                visibility: ActivityVisibility::of(&self.model.settings().transcript),
-                grouping: Grouping::of(&self.model.settings().transcript),
-            },
-        );
-        let mut folds = view.folds().borrow_mut();
+        let visible = view.read(|folds, groups, turns| {
+            self.model.transcript_plan().live_outputs(
+                self.transcript_generation,
+                session.snapshot(),
+                TranscriptDisclosure {
+                    folds,
+                    groups,
+                    turns,
+                    visibility: ActivityVisibility::of(&self.model.settings().transcript),
+                    grouping: Grouping::of(&self.model.settings().transcript),
+                },
+            )
+        });
         for activity_id in ready.into_iter().filter(|id| visible.contains(id)) {
             // Peek is the live-tail presentation for an Active Command or
             // Tool Call; Expanded remains reserved for manual disclosure.
-            folds.auto_promote(activity_id);
+            view.auto_promote(activity_id);
         }
     }
 
@@ -3635,28 +3638,30 @@ impl TuiState {
         let reference = self.model.open().reference()?;
         let view = self.model.view(reference)?;
         let provisional = self.provisional_prompts(snapshot.session.id);
-        Some(self.transcript_cache.view_with_model_names(
-            self.model.transcript_plan(),
-            self.transcript_generation,
-            snapshot,
-            &provisional.iter().collect::<Vec<_>>(),
-            TranscriptDisclosure {
-                folds: &view.folds().borrow(),
-                groups: &view.groups().borrow(),
-                turns: &view.turns().borrow(),
-                visibility: ActivityVisibility::of(&self.settings().transcript),
-                grouping: Grouping::of(&self.settings().transcript),
-            },
-            &self.attachment_previews,
-            theme,
-            width,
-            self.hyperlinks,
-            Some(TranscriptModelNames {
-                catalog: self.model_picker.catalog_names(),
-                outlook: &reference.origin,
-                revision: self.model_picker.catalog_revision(&reference.origin),
-            }),
-        ))
+        Some(view.read(|folds, groups, turns| {
+            self.transcript_cache.view_with_model_names(
+                self.model.transcript_plan(),
+                self.transcript_generation,
+                snapshot,
+                &provisional.iter().collect::<Vec<_>>(),
+                TranscriptDisclosure {
+                    folds,
+                    groups,
+                    turns,
+                    visibility: ActivityVisibility::of(&self.settings().transcript),
+                    grouping: Grouping::of(&self.settings().transcript),
+                },
+                &self.attachment_previews,
+                theme,
+                width,
+                self.hyperlinks,
+                Some(TranscriptModelNames {
+                    catalog: self.model_picker.catalog_names(),
+                    outlook: &reference.origin,
+                    revision: self.model_picker.catalog_revision(&reference.origin),
+                }),
+            )
+        }))
     }
 
     /// Answers one step of the wheel where the pointer stood: the Directory
@@ -3845,41 +3850,37 @@ impl TuiState {
             UnitKey::Activity(activity_id)
             | UnitKey::SidekickAnswer {
                 row: activity_id, ..
-            } => {
-                let mut folds = view.folds().borrow_mut();
-                match start.fold {
-                    FoldDisclosure::Staged(FoldStep::Folded) => {
-                        if start.hides_content {
-                            folds.set_step(activity_id, FoldStep::Peek);
-                        }
-                    }
-                    FoldDisclosure::Staged(FoldStep::Peek) => {
-                        if start.marker_row == Some(row) {
-                            folds.set_step(activity_id, FoldStep::Expanded);
-                        } else if start.is_header(row) {
-                            folds.set_step(activity_id, FoldStep::Folded);
-                        }
-                    }
-                    FoldDisclosure::Staged(FoldStep::Expanded) => {
-                        if start.is_header(row) {
-                            folds.set_step(activity_id, FoldStep::Folded);
-                        }
-                    }
-                    FoldDisclosure::Binary { folded } => {
-                        if start.hides_content {
-                            folds.expand(activity_id);
-                        } else if start.is_header(row) && !folded {
-                            folds.fold(activity_id);
-                        }
+            } => match start.fold {
+                FoldDisclosure::Staged(FoldStep::Folded) => {
+                    if start.hides_content {
+                        view.set_fold_step(activity_id, FoldStep::Peek);
                     }
                 }
-            }
+                FoldDisclosure::Staged(FoldStep::Peek) => {
+                    if start.marker_row == Some(row) {
+                        view.set_fold_step(activity_id, FoldStep::Expanded);
+                    } else if start.is_header(row) {
+                        view.set_fold_step(activity_id, FoldStep::Folded);
+                    }
+                }
+                FoldDisclosure::Staged(FoldStep::Expanded) => {
+                    if start.is_header(row) {
+                        view.set_fold_step(activity_id, FoldStep::Folded);
+                    }
+                }
+                FoldDisclosure::Binary { folded } => {
+                    if start.hides_content {
+                        view.expand_activity(activity_id);
+                    } else if start.is_header(row) && !folded {
+                        view.fold_activity(activity_id);
+                    }
+                }
+            },
             UnitKey::Group(group_id) => {
-                let mut groups = view.groups().borrow_mut();
                 if start.hides_content {
-                    groups.expand(group_id);
-                } else if start.is_header(row) && !groups.is_collapsed(group_id) {
-                    groups.collapse(group_id);
+                    view.expand_group(group_id);
+                } else if start.is_header(row) && !view.is_collapsed(group_id) {
+                    view.collapse_group(group_id);
                 }
             }
             UnitKey::TurnFold(turn_id) => {
@@ -3918,7 +3919,7 @@ impl TuiState {
     /// Flips the Session view between folded-by-default and expanded-by-default.
     fn toggle_fold_posture(&mut self) {
         if let Some(view) = self.current_view() {
-            view.folds().borrow_mut().toggle_posture();
+            view.toggle_fold_posture();
         }
     }
 
@@ -3931,7 +3932,7 @@ impl TuiState {
             return;
         }
         if let Some(view) = self.current_view() {
-            view.groups().borrow_mut().toggle_posture();
+            view.toggle_group_posture();
         }
     }
 
@@ -3939,14 +3940,14 @@ impl TuiState {
     /// expanded-by-default Turn Folds.
     fn toggle_turn_posture(&mut self) {
         if let Some(view) = self.current_view() {
-            view.turns().borrow_mut().toggle_posture();
+            view.toggle_turn_posture();
         }
     }
 
     /// Flips one settled Turn between its marker and the work behind it.
     fn toggle_turn_fold(&mut self, turn_id: TurnId) {
         if let Some(view) = self.current_view() {
-            view.turns().borrow_mut().toggle(turn_id);
+            view.toggle_turn(turn_id);
         }
     }
 
@@ -3956,7 +3957,7 @@ impl TuiState {
     /// and every Activity still Active opens behind it.
     fn keep_interrupted_turn_open(&mut self, turn_id: TurnId) {
         if let Some(view) = self.current_view() {
-            view.turns().borrow_mut().expand(turn_id);
+            view.expand_turn(turn_id);
         }
         self.expand_active_activities(turn_id);
     }
@@ -3984,12 +3985,11 @@ impl TuiState {
         let Some(view) = self.current_view() else {
             return;
         };
-        let mut folds = view.folds().borrow_mut();
         for (activity_id, streams_output) in active {
             if streams_output {
-                folds.set_step(activity_id, FoldStep::Peek);
+                view.set_fold_step(activity_id, FoldStep::Peek);
             } else {
-                folds.expand(activity_id);
+                view.expand_activity(activity_id);
             }
         }
     }
@@ -4166,7 +4166,8 @@ impl TuiState {
         }
         self.model
             .sidebar()
-            .listed(session)
+            .listing()
+            .readable(session)
             .map(|summary| (summary.title.clone(), summary.icon.clone()))
             .unwrap_or_default()
     }
@@ -8138,7 +8139,7 @@ impl Application {
                 } else if !self.open_composer_menu_at(position) {
                     self.state
                         .sidebar
-                        .open_menu_at(self.state.model.sidebar_mut(), position);
+                        .open_menu_at(self.state.model.sidebar(), position);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8684,7 +8685,7 @@ impl Application {
         let press = self
             .state
             .sidebar
-            .press_at(self.state.model.sidebar_mut(), position);
+            .press_at(self.state.model.sidebar(), position);
         if press != SidebarPress::Elsewhere {
             return self.answer_sidebar_press(press);
         }
@@ -8817,7 +8818,7 @@ impl Application {
         if transition == ApplicationTransition::DetachSession {
             self.state
                 .sidebar
-                .hand_back_keys(self.state.model.sidebar_mut());
+                .hand_back_keys(self.state.model.sidebar());
         }
         Ok(transition)
     }
@@ -9683,14 +9684,13 @@ impl Application {
     fn handle_sidebar_text_command(&mut self, command: CommandId) -> ApplicationTransition {
         if self.state.sidebar.is_revealed() {
             match command {
-                CommandId::InsertSidebarText(text) => self
-                    .state
-                    .sidebar
-                    .insert(self.state.model.sidebar_mut(), &text),
+                CommandId::InsertSidebarText(text) => {
+                    self.state.sidebar.insert(self.state.model.sidebar(), &text)
+                }
                 CommandId::DeleteSidebarTextBackward => self
                     .state
                     .sidebar
-                    .delete_backward(self.state.model.sidebar_mut()),
+                    .delete_backward(self.state.model.sidebar()),
                 _ => {}
             }
         }
@@ -9711,14 +9711,11 @@ impl Application {
             SemanticCommandId::SidebarPrevious => self
                 .state
                 .sidebar
-                .focus_previous(self.state.model.sidebar_mut()),
-            SemanticCommandId::SidebarNext => self
-                .state
-                .sidebar
-                .focus_next(self.state.model.sidebar_mut()),
-            SemanticCommandId::SidebarLeave => {
-                self.state.sidebar.leave(self.state.model.sidebar_mut())
+                .focus_previous(self.state.model.sidebar()),
+            SemanticCommandId::SidebarNext => {
+                self.state.sidebar.focus_next(self.state.model.sidebar())
             }
+            SemanticCommandId::SidebarLeave => self.state.sidebar.leave(self.state.model.sidebar()),
             SemanticCommandId::SidebarAttach => {
                 let settled = self.state.settled_open_session().cloned();
                 return Ok(
@@ -12023,7 +12020,7 @@ impl Application {
                 {
                     self.state
                         .sidebar
-                        .hand_back_keys(self.state.model.sidebar_mut());
+                        .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
                     self.state.command_mode = CommandMode::Composer;
                     self.state
@@ -12041,7 +12038,7 @@ impl Application {
                 {
                     self.state
                         .sidebar
-                        .hand_back_keys(self.state.model.sidebar_mut());
+                        .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
                     self.state.command_mode = CommandMode::Composer;
                 }
@@ -13242,7 +13239,7 @@ impl Application {
                     if self.state.sidebar.column().claims_keys() {
                         self.state
                             .sidebar
-                            .hand_back_keys(self.state.model.sidebar_mut());
+                            .hand_back_keys(self.state.model.sidebar());
                     }
                     // Row focus begins where the reader is, each time.
                     let entries = self.aside_focus_entries();
@@ -13295,7 +13292,7 @@ impl Application {
                 let open = self.state.sidebar_highlight();
                 self.state
                     .sidebar
-                    .focus(self.state.model.sidebar_mut(), open.as_ref());
+                    .focus(self.state.model.sidebar(), open.as_ref());
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
@@ -14302,7 +14299,7 @@ impl Application {
     pub fn awaits_listing(&self, request: &SessionListRequest) -> bool {
         match request.surface() {
             SessionListSurface::SessionPicker => self.state.session_picker.awaits_listing(request),
-            SessionListSurface::Sidebar => self.state.model.sidebar().awaits_listing(request),
+            SessionListSurface::Sidebar => self.state.model.sidebar().listing().awaits(request),
         }
     }
 

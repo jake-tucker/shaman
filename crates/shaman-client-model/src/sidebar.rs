@@ -8,8 +8,8 @@
 use std::{collections::HashSet, path::Path};
 
 use shaman_protocol::{
-    Outlook, Remote, SessionListItem, SessionReference, SessionSummary,
-    SidebarScope as InitialSidebarScope, Workspace, WorkspaceId,
+    Outlook, Remote, SessionListItem, SessionReference, SidebarScope as InitialSidebarScope,
+    Workspace, WorkspaceId,
 };
 
 use crate::{
@@ -378,12 +378,6 @@ impl SidebarListing {
         }
     }
 
-    /// Whether a reply the server sent answers the listing the Sidebar is
-    /// still waiting for.
-    pub fn awaits_listing(&self, request: &SessionListRequest) -> bool {
-        self.listing.awaits(request)
-    }
-
     /// The listings the Sidebar is waiting on, handed over exactly once so the
     /// caller that can dispatch them does so and no later caller repeats them.
     pub fn take_listing_requests(&mut self) -> Vec<SessionListRequest> {
@@ -463,9 +457,12 @@ impl SidebarListing {
     }
 
     /// A fresh catalog snapshot makes a Remote's cached rows current again.
+    /// It says the Remote answers, too, which is
+    /// [`Self::mark_origin_answering`]'s to take, asking nothing more once
+    /// the rows are current; a Client keeping the reader on a row reads where
+    /// they stand between the two.
     pub fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
         self.unrefreshed_origins.remove(outlook);
-        self.recovering_origins.remove(outlook);
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
@@ -541,20 +538,9 @@ impl SidebarListing {
         })
     }
 
-    /// The Outlook's Workspaces the listing has heard of from its Server:
-    /// every one its Sessions are rooted in.
-    pub fn listed_workspaces(&self) -> Vec<Workspace> {
-        self.listing.listed_workspaces()
-    }
-
     /// Takes the server's refusal to list.
     pub fn fail_listing(&mut self, request: &SessionListRequest, error: String) {
         self.listing.fail(request, error);
-    }
-
-    /// The summary the Sidebar lists a readable Session by.
-    pub fn listed(&self, session: &SessionReference) -> Option<&SessionSummary> {
-        self.listing.readable(session)
     }
 
     /// Clears what the listing last complained of: the reader is being
@@ -566,11 +552,6 @@ impl SidebarListing {
     /// Says what went wrong where the listing is drawn.
     pub fn report_error(&mut self, error: String) {
         self.listing.report_error(error);
-    }
-
-    /// What the listing last complained of.
-    pub fn error(&self) -> Option<&str> {
-        self.listing.error()
     }
 
     /// Whether the listing on show is still on its way.
