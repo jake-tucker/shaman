@@ -4675,8 +4675,8 @@ pub enum ApplicationTransition {
     /// lists, answering with [`ApplicationEvent::WorkspacesListed`] under the
     /// same request.
     ListWorkspaces(WorkspaceListRequest),
-    /// Reconcile the Remote catalog streams owned by the run loop and dispatch
-    /// any initial listings whose Origins established that desired set.
+    /// Reconcile the Remote catalog streams the runtime keeps and dispatch any
+    /// initial listings whose Origins established that desired set.
     ReconcileCatalogOrigins {
         catalog_origins: HashSet<Outlook>,
         requests: Vec<SessionListRequest>,
@@ -4844,7 +4844,7 @@ pub enum ApplicationTransition {
         request: ConnectRequest,
         redemption: crate::protocol::RedeemInviteRequest,
     },
-    /// Turn to one Server and name the Remote catalog streams the run loop
+    /// Turn to one Server and name the Remote catalog streams the runtime
     /// should keep open after the turn. Keeping the desired set in the
     /// transition lets headless clients observe the same ownership decision
     /// without establishing a network connection.
@@ -12790,7 +12790,7 @@ impl Application {
             .is_some_and(|(loaded, _)| loaded == request)
     }
 
-    /// Every Origin still owed its grace period, which is what the run loop
+    /// Every Origin still owed its grace period, which is what the runtime
     /// arms one timer apiece from.
     pub(super) fn origins_awaiting_grace(&self) -> std::collections::BTreeSet<Outlook> {
         self.state.origins_awaiting_grace()

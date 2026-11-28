@@ -23,8 +23,12 @@
 //! asks of a Session — the Prompt on its way, the Prompts it follows, the
 //! Prompts given back, the Provisional Session, a Compaction, a Move — with
 //! the composer line that says what became of it; the Agent Selection; which
-//! of the composer's modes holds the keys, and the interrupt; and completion
-//! filtering with the matching it ranks by. Beside them, new here rather than
+//! of the composer's modes holds the keys, and the interrupt; completion
+//! filtering with the matching it ranks by; and what names the asks the
+//! runtime carries out for a Client about Attachments ([`attachments`]),
+//! Workspaces ([`workspaces`]), a Session's context ([`context`]) and a
+//! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
+//! Beside them, new here rather than
 //! moved: which side to update where a Server is of another release, with the
 //! words each Client says it in ([`another_release`]), and why a promotion to steer was
 //! refused ([`promotion`]).

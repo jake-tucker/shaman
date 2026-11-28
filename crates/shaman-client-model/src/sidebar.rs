@@ -481,7 +481,7 @@ impl SidebarListing {
         self.listing.catch_up_origin(outlook)
     }
 
-    /// Remote streams the run loop must own for the chosen scope. The local
+    /// Remote streams the runtime must keep for the chosen scope. The local
     /// Server's catalog is already carried by the managed Client itself.
     pub fn catalog_origins(&self) -> HashSet<Outlook> {
         if self.scope == SidebarListingScope::Everywhere {
