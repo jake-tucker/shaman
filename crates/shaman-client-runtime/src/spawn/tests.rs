@@ -1,0 +1,278 @@
+use std::collections::HashSet;
+
+use shaman_client_model::{
+    attachments::{ClipboardRead, ThumbnailRequest},
+    context::ContextBreakdownRefusal,
+    metrics::MetricsReadRefusal,
+};
+use shaman_managed_client::{ManagedClient, SessionCommands, SessionStreamError};
+use shaman_protocol::{
+    AttachmentId, CompactSessionRequest, InsightsQuery, Outlook, RemoteStatus, SessionError,
+    SessionErrorCode, SessionId, SessionReference, SessionTimestamp, UsageMetricsInterval,
+};
+
+use super::{
+    SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
+    picture_answer, remote_failure_from_session_error, upload_failure_reason,
+    usage_metrics_refusal,
+};
+use crate::{Client, Reach, tasks::SessionTasks};
+
+fn refused(code: SessionErrorCode) -> anyhow::Error {
+    anyhow::Error::new(SessionError {
+        code,
+        message: "the server's own words".to_owned(),
+        unreachable: None,
+    })
+}
+
+/// An interrupt finding nothing left to stop raises no error, the work it
+/// was asked to stop having ended, or the Move it would have let go having
+/// applied; any other refusal still says why.
+#[test]
+fn an_interrupt_finding_nothing_left_to_stop_is_no_failure() {
+    let session = SessionReference::new(Outlook::Local, SessionId::new());
+
+    assert!(matches!(
+        interrupt_result(
+            session.clone(),
+            Err(refused(SessionErrorCode::NothingToInterrupt))
+        ),
+        SubmissionResult::OperationSucceeded
+    ));
+    assert!(matches!(
+        interrupt_result(session, Err(refused(SessionErrorCode::SessionNotFound))),
+        SubmissionResult::OperationFailed { .. }
+    ));
+}
+
+#[test]
+fn each_typed_refusal_of_a_compaction_is_explained_and_anything_else_said_as_it_came() {
+    for (code, explained) in [
+        (SessionErrorCode::WorkingSession, "still working"),
+        (SessionErrorCode::PendingIntervention, "waiting on you"),
+        (SessionErrorCode::SubagentSession, "A subagent's context"),
+        (
+            SessionErrorCode::CompactionUnsupported,
+            "compacts only when it chooses to",
+        ),
+        (
+            SessionErrorCode::CompactionInstructionsUnsupported,
+            "takes no instructions",
+        ),
+    ] {
+        let explanation = compaction_refusal(&refused(code));
+        assert!(
+            explanation.contains(explained),
+            "{code:?} is explained: {explanation}"
+        );
+    }
+    assert_eq!(
+        compaction_refusal(&refused(SessionErrorCode::SessionNotFound)),
+        "the server's own words"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failure_plainly() {
+    let refused = anyhow::Error::new(SessionError {
+        code: SessionErrorCode::UnsupportedAttachment,
+        message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
+        unreachable: None,
+    })
+    .context("Attachment upload");
+    assert_eq!(
+        upload_failure_reason(&refused),
+        "Only PNG, JPEG, GIF, and WebP images can be attached"
+    );
+
+    let unreachable = commands()
+        .upload_attachment(vec![0_u8; 8])
+        .await
+        .expect_err("no Server answers an offline client");
+    assert_eq!(
+        upload_failure_reason(&unreachable),
+        "Could not upload the image"
+    );
+}
+
+fn commands() -> SessionCommands {
+    ManagedClient::offline().session_commands()
+}
+
+/// Whether `words` say the request could not be sent, and why beneath.
+fn says_why_it_was_not_sent(words: &str) -> bool {
+    words
+        .split_once("error sending request for url (")
+        .and_then(|(_, rest)| rest.split_once("): "))
+        .is_some_and(|(_, cause)| !cause.is_empty())
+}
+
+/// A local Server that cannot be reached at all refused nothing: a metrics
+/// read asked of it failed as one that could not be asked, with the cause
+/// its transport gave, rather than in the words of a refusal.
+#[tokio::test]
+async fn a_metrics_read_that_reaches_no_server_failed_rather_than_was_refused() {
+    let error = commands()
+        .insights(&InsightsQuery {
+            interval: UsageMetricsInterval {
+                start: SessionTimestamp(0),
+                end: SessionTimestamp(1),
+            },
+        })
+        .await
+        .expect_err("no Server answers an offline client");
+
+    let MetricsReadRefusal::Failed(reason) = usage_metrics_refusal(&error) else {
+        panic!("a read no Server answered was refused by none: {error:#}");
+    };
+    assert!(
+        reason.starts_with("send Insights read command: "),
+        "{reason}"
+    );
+    assert!(says_why_it_was_not_sent(&reason), "{reason}");
+}
+
+#[tokio::test]
+async fn a_context_breakdown_that_reaches_no_server_says_why_it_failed() {
+    let error = commands()
+        .context_breakdown(SessionId::new())
+        .await
+        .expect_err("no Server answers an offline client");
+
+    let ContextBreakdownRefusal::Failed(reason) = context_breakdown_refusal(&error) else {
+        panic!("a read no Server answered is no unsupported Provider: {error:#}");
+    };
+    assert!(reason.starts_with("send Context Breakdown: "), "{reason}");
+    assert!(says_why_it_was_not_sent(&reason), "{reason}");
+}
+
+#[tokio::test]
+async fn a_compaction_that_reaches_no_server_is_said_as_it_came() {
+    let error = commands()
+        .compact_session(SessionId::new(), CompactSessionRequest::default())
+        .await
+        .expect_err("no Server answers an offline client");
+
+    assert_eq!(compaction_refusal(&error), "send Session compaction");
+}
+
+#[test]
+fn a_remote_session_failure_says_the_remote_failed_for_good() {
+    let event = remote_failure_from_session_error(&SessionStreamError::remote(
+        RemoteStatus::Revoked,
+        "Remote revoked this pairing",
+    ))
+    .expect("a Remote's refusal of the Pairing fails its Outlook");
+
+    assert!(matches!(
+        event,
+        shaman_client_model::events::ManagedEvent::RemoteFailed {
+            status: RemoteStatus::Revoked,
+            ref message,
+        } if message == "Remote revoked this pairing"
+    ));
+}
+
+/// A Client whose picture of an Attachment is its bytes' length, and which
+/// fails on bytes that are no picture.
+struct Counting;
+
+impl Client for Counting {
+    type Request = ();
+    type Answer = ();
+    type PictureAsk = &'static str;
+    type Picture = usize;
+
+    fn carry_out(&mut self, (): (), _: Reach<'_, ()>) {}
+
+    fn read_clipboard(&mut self, done: Box<dyn FnOnce(ClipboardRead) + Send>) {
+        done(ClipboardRead::Empty);
+    }
+
+    fn open_link(&mut self, _: &str) {}
+
+    fn picture(_: &&'static str, bytes: Vec<u8>) -> anyhow::Result<usize> {
+        if bytes.is_empty() {
+            anyhow::bail!("no picture");
+        }
+        Ok(bytes.len())
+    }
+}
+
+/// The bytes fetched become the Client's picture of them, made by the
+/// Client, and a fetch refused or bytes that are no picture a failure;
+/// either way the answer names the request that asked and hands back what
+/// it asked for.
+#[tokio::test]
+async fn fetched_bytes_become_the_clients_picture_and_a_refused_or_unreadable_fetch_a_failure() {
+    let request = ThumbnailRequest::numbered(7);
+    let id = AttachmentId::new("screenshot-hash");
+
+    let made = picture_answer::<Counting>(
+        request,
+        id.clone(),
+        "at 10x20",
+        Ok(("image/png".to_owned(), vec![0; 12])),
+    )
+    .await;
+    assert_eq!(
+        (made.request, made.attachment_id, made.ask, made.picture),
+        (request, id.clone(), "at 10x20", Some(12))
+    );
+
+    for fetched in [
+        Err(anyhow::anyhow!(
+            "the fetched attachment is larger than an attachment may be"
+        )),
+        Ok(("image/png".to_owned(), Vec::new())),
+    ] {
+        let failed = picture_answer::<Counting>(request, id.clone(), "at 10x20", fetched).await;
+        assert_eq!(
+            (
+                failed.request,
+                failed.attachment_id,
+                failed.ask,
+                failed.picture
+            ),
+            (request, id.clone(), "at 10x20", None)
+        );
+    }
+}
+
+/// A thumbnail fetch the Client no longer awaits is stopped, and one it
+/// still awaits runs on.
+#[tokio::test]
+async fn a_fetch_no_longer_awaited_is_stopped() {
+    let (kept, awaited) = (ThumbnailRequest::numbered(1), ThumbnailRequest::numbered(2));
+    let mut tasks = SessionTasks::default();
+    let parked = || {
+        let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        (task, dropped)
+    };
+    let (task, mut kept_dropped) = parked();
+    tasks.fetch_thumbnail(kept, task);
+    let (task, given_up) = parked();
+    tasks.fetch_thumbnail(awaited, task);
+
+    tasks.abort_unawaited_thumbnails(&HashSet::from([kept]));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), given_up)
+        .await
+        .expect("the fetch given up is dropped")
+        .expect_err("dropped before it was answered");
+    tokio::task::yield_now().await;
+    assert_eq!(
+        kept_dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "a fetch still awaited runs on"
+    );
+    assert_eq!(
+        tasks.fetching_thumbnails.keys().collect::<Vec<_>>(),
+        vec![&kept]
+    );
+}

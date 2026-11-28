@@ -1,0 +1,1016 @@
+//! The runtime: what it reads, what it carries out and what it keeps for
+//! one Client.
+
+use std::{future::pending, ops::ControlFlow, pin::Pin, time::Duration, time::Instant};
+
+use anyhow::{Result, anyhow};
+use shaman_client_model::{entrance::ClientTransition, events::SessionEvent};
+use shaman_managed_client::{
+    ManagedClient, ManagedEvent, SessionCommands, SessionStreamError, SessionSubscription,
+};
+use shaman_protocol::{Outlook, SessionDeleted, SessionId, SessionReference};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    time::Sleep,
+};
+
+use crate::{
+    Ask, Client, Event, Holder, Reach, Reply, RuntimeEvent, RuntimeRequest, Standing, Wants,
+    spawn::{
+        Arrival, PickerResult, PictureArrival, SessionOperation, SkillCatalogResult,
+        SubmissionResult, remote_failure_from_session_error, spawn_agent_selection_update,
+        spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
+        spawn_context_breakdown_read, spawn_insights_read,
+        spawn_landing_agent_selection_confirmation, spawn_picture, spawn_prompt_admission,
+        spawn_remotes_known, spawn_session_creation, spawn_session_operation, spawn_session_view,
+        spawn_usage_metrics_read,
+    },
+    tasks::SessionTasks,
+    timers::{
+        sync_deadline, sync_reconnect_grace, wait_for_deadline, wait_for_reconnect_grace,
+        wait_for_tick,
+    },
+};
+
+/// How long the runtime's own timers run, which a test sets to milliseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeTimings {
+    /// How long an Origin's loss is held back from the reader before
+    /// [`RuntimeEvent::GraceElapsed`] says it is theirs to see.
+    pub reconnect_grace: Duration,
+    /// How often [`RuntimeEvent::Tick`] comes while the Client is ticking.
+    pub tick: Duration,
+}
+
+impl Default for RuntimeTimings {
+    fn default() -> Self {
+        Self {
+            reconnect_grace: Duration::from_secs(1),
+            tick: Duration::from_millis(32),
+        }
+    }
+}
+
+/// What the runtime reads and carries out for one Client, on a tokio
+/// runtime: its Servers' streams, what each of its asks comes to, and the
+/// timers that wake it. It holds the managed Client and what the Client
+/// supplies, and not the Client's model: [`Self::next`] hands the Client
+/// each event, and [`Self::carry_out`] takes the Client's reply.
+pub struct Runtime<C: Client> {
+    managed: ManagedClient,
+    client: C,
+    timings: RuntimeTimings,
+    standing: Standing,
+    tasks: SessionTasks,
+    arrivals: UnboundedSender<Arrival>,
+    arrived: UnboundedReceiver<Arrival>,
+    pictures: UnboundedSender<PictureArrival<C>>,
+    pictured: UnboundedReceiver<PictureArrival<C>>,
+    answers: UnboundedSender<C::Answer>,
+    answered: UnboundedReceiver<C::Answer>,
+    /// One grace period per Origin presently recovering, in the order they
+    /// were armed — which is the order they come due, every grace being the
+    /// same length.
+    grace: Vec<(Outlook, Pin<Box<Sleep>>)>,
+    /// The opening Session's one-shot quiet-period wakeup, with its deadline.
+    opening_loading: Option<(Instant, Pin<Box<Sleep>>)>,
+    /// The Subagent tree's one-shot quiet-period wakeup, with its deadline.
+    tree_loading: Option<(Instant, Pin<Box<Sleep>>)>,
+    /// Armed only while the Client is ticking, so a Client still costs no
+    /// wakeups (ADR 0009). Re-armed on every fire.
+    tick: Option<Pin<Box<Sleep>>>,
+    /// What the event handed out last leaves for its reply to settle.
+    settling: Option<Settling>,
+}
+
+/// What an event handed out leaves for the reply that answers it.
+enum Settling {
+    /// An attach answered: its stream is adopted where the reply has its
+    /// Session open.
+    Attached {
+        reference: SessionReference,
+        subscription: SessionSubscription,
+    },
+    /// A Session created: its stream is subscribed to where the reply has
+    /// it open.
+    Created {
+        outlook: Outlook,
+        session_id: SessionId,
+    },
+}
+
+/// Where the runtime's next event comes from.
+enum Source<C: Client> {
+    Lifecycle(Option<ManagedEvent>),
+    Grace(Outlook),
+    OpeningLoading,
+    TreeLoading,
+    Tick,
+    Session(Option<Result<SessionEvent, SessionStreamError>>),
+    Arrival(Option<Arrival>),
+    Picture(Option<PictureArrival<C>>),
+    Own(Option<C::Answer>),
+}
+
+impl<C: Client> Runtime<C> {
+    /// The runtime of a Client supplying `client`, reading its Servers
+    /// through `managed`, the Client standing as `standing` says. It must be
+    /// made on the tokio runtime it is to run on.
+    pub fn new(
+        managed: ManagedClient,
+        client: C,
+        standing: Standing,
+        timings: RuntimeTimings,
+    ) -> Self {
+        let (arrivals, arrived) = unbounded_channel();
+        let (pictures, pictured) = unbounded_channel();
+        let (answers, answered) = unbounded_channel();
+        Self {
+            managed,
+            client,
+            timings,
+            standing,
+            tasks: SessionTasks::default(),
+            arrivals,
+            arrived,
+            pictures,
+            pictured,
+            answers,
+            answered,
+            grace: Vec::new(),
+            opening_loading: None,
+            tree_loading: None,
+            tick: None,
+            settling: None,
+        }
+    }
+
+    /// The managed Client the runtime reads its Servers through.
+    pub fn managed(&self) -> &ManagedClient {
+        &self.managed
+    }
+
+    /// What the Client supplies.
+    pub fn client(&self) -> &C {
+        &self.client
+    }
+
+    /// What the Client supplies, to change.
+    pub fn client_mut(&mut self) -> &mut C {
+        &mut self.client
+    }
+
+    /// Where the Client stood as it last replied.
+    pub fn standing(&self) -> &Standing {
+        &self.standing
+    }
+
+    /// The next event to hand the Client. It is cancel safe: an event is
+    /// taken only as it is handed out.
+    ///
+    /// It fails where the managed Client stops, or the open Session's stream
+    /// fails in a way no recovery mends.
+    pub async fn next(&mut self) -> Result<Event<C>> {
+        loop {
+            let source = tokio::select! {
+                event = self.managed.next() => Source::Lifecycle(event),
+                outlook = wait_for_reconnect_grace(&mut self.grace) => Source::Grace(outlook),
+                () = wait_for_deadline(&mut self.opening_loading) => Source::OpeningLoading,
+                () = wait_for_deadline(&mut self.tree_loading) => Source::TreeLoading,
+                () = wait_for_tick(&mut self.tick) => Source::Tick,
+                event = next_session_event(&mut self.tasks.subscription) => Source::Session(event),
+                arrival = self.arrived.recv() => Source::Arrival(arrival),
+                picture = self.pictured.recv() => Source::Picture(picture),
+                answer = self.answered.recv() => Source::Own(answer),
+            };
+            if let Some(event) = self.take(source)? {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// An event of the open Session's stream that has already arrived, if
+    /// any, taken exactly as [`Self::next`] would take it. A Client takes in
+    /// a run of them at once this way, to draw them in one frame.
+    pub fn ready_session_event(&mut self) -> Result<Option<Event<C>>> {
+        // An event can end the subscription — its stream ending, or the
+        // Session it was for going — so it is looked up afresh each time.
+        let Some(event) = self
+            .tasks
+            .subscription
+            .as_mut()
+            .and_then(SessionSubscription::try_next)
+        else {
+            return Ok(None);
+        };
+        self.session_stream(event)
+    }
+
+    /// Carries out what the Client replied, in order: first where it now
+    /// stands, which settles what the event it answers left — an attach
+    /// answered is adopted, and a Session created subscribed to, where the
+    /// Client has that Session open — then each ask, and last what it wants
+    /// kept, where it says. It breaks at [`Ask::Exit`], carrying out nothing
+    /// after it.
+    pub fn carry_out(&mut self, reply: Reply<C>) -> ControlFlow<()> {
+        self.standing = reply.standing;
+        match self.settling.take() {
+            Some(Settling::Attached {
+                reference,
+                subscription,
+            }) => {
+                if self.standing.session.as_ref() == Some(&reference) {
+                    self.tasks.adopt(subscription);
+                    self.tasks.abort_subscribing();
+                }
+            }
+            // A reader who left this creation for another Session is
+            // watching that one. Taking its stream away for a Session they
+            // are not in would be the late answer pulling them back by
+            // another route.
+            Some(Settling::Created {
+                outlook,
+                session_id,
+            }) if self
+                .standing
+                .session
+                .as_ref()
+                .map(|session| session.session_id)
+                == Some(session_id) =>
+            {
+                self.tasks.resubscribe(
+                    self.managed.session_commands_for(outlook.clone()),
+                    SessionReference::new(outlook, session_id),
+                    &self.arrivals,
+                );
+            }
+            Some(Settling::Created { .. }) => {}
+            None => {}
+        }
+        for ask in reply.asks {
+            self.ask(ask)?;
+        }
+        if let Some(wants) = reply.wants {
+            self.keep(&wants);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Keeps the streams the Client follows and the timers that wake it to
+    /// what it now wants.
+    pub fn keep(&mut self, wants: &Wants) {
+        if let Some(request) = &wants.skills {
+            let outlook = self.standing.outlook.clone();
+            self.tasks.list_skills_if_needed(
+                self.managed.session_commands_for(outlook.clone()),
+                outlook,
+                request.clone(),
+                &self.arrivals,
+            );
+        }
+        self.tasks
+            .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
+        self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
+        sync_reconnect_grace(
+            &mut self.grace,
+            &wants.awaiting_grace,
+            self.timings.reconnect_grace,
+        );
+        sync_deadline(&mut self.opening_loading, wants.opening_loading);
+        sync_deadline(&mut self.tree_loading, wants.tree_loading);
+        if !wants.ticking {
+            self.tick = None;
+        } else if self.tick.is_none() {
+            self.tick = Some(Box::pin(tokio::time::sleep(self.timings.tick)));
+        }
+    }
+
+    /// Drives the runtime for a Client whose model lives where `holder`
+    /// reaches it: each event is handed to it and its reply carried out, and
+    /// each reply the Client makes of its own accord, for something its
+    /// reader did, is carried out as it comes on `acts`. It ends when the
+    /// holder or a reply says so, or `acts` closes.
+    pub async fn run(
+        mut self,
+        mut holder: impl Holder<C>,
+        mut acts: UnboundedReceiver<Reply<C>>,
+    ) -> Result<()> {
+        let ended = loop {
+            let flow = tokio::select! {
+                event = self.next() => {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => break Err(error),
+                    };
+                    match holder.apply(event).await {
+                        Some(reply) => self.carry_out(reply),
+                        None => ControlFlow::Break(()),
+                    }
+                }
+                reply = acts.recv() => match reply {
+                    Some(reply) => self.carry_out(reply),
+                    None => ControlFlow::Break(()),
+                },
+            };
+            if flow.is_break() {
+                break Ok(());
+            }
+        };
+        self.shutdown();
+        ended
+    }
+
+    /// Lets go of what the Client holds for the run.
+    pub fn shutdown(&mut self) {
+        self.client.shutdown();
+    }
+
+    /// Takes over `subscription` as the open Session's stream, for a test of
+    /// what a Client does with a stream already in hand.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn adopt_for_tests(&mut self, subscription: SessionSubscription) {
+        self.tasks.adopt(subscription);
+    }
+
+    /// The open Session's stream, where one is held, for a test to read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscription_for_tests(&mut self) -> Option<&mut SessionSubscription> {
+        self.tasks.subscription.as_mut()
+    }
+
+    /// The Session a subscription is being established for, if any.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscribing_for_tests(&self) -> Option<&SessionReference> {
+        self.tasks.subscribing()
+    }
+
+    /// The next event of the open Session's stream alone, taken as
+    /// [`Self::next`] takes it, or `None` where no stream is held: for a test
+    /// whose managed Client reports no lifecycle.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn next_session_event_for_tests(&mut self) -> Result<Option<Event<C>>> {
+        let Some(subscription) = self.tasks.subscription.as_mut() else {
+            return Ok(None);
+        };
+        let event = subscription.next().await;
+        self.session_stream(event)
+    }
+
+    fn commands_for(&self, outlook: Outlook) -> SessionCommands {
+        self.managed.session_commands_for(outlook)
+    }
+
+    fn take(&mut self, source: Source<C>) -> Result<Option<Event<C>>> {
+        Ok(match source {
+            Source::Lifecycle(event) => {
+                let event = event.ok_or_else(|| anyhow!("managed client stopped unexpectedly"))?;
+                Some(self.lifecycle(event))
+            }
+            Source::Grace(outlook) => {
+                self.grace.retain(|(armed, _)| armed != &outlook);
+                Some(Event::Runtime(RuntimeEvent::GraceElapsed(outlook)))
+            }
+            Source::OpeningLoading => {
+                self.opening_loading = None;
+                Some(Event::Runtime(RuntimeEvent::OpeningLoadingDelayElapsed))
+            }
+            Source::TreeLoading => {
+                self.tree_loading = None;
+                Some(Event::Runtime(RuntimeEvent::TreeLoadingDelayElapsed))
+            }
+            Source::Tick => {
+                self.tick = Some(Box::pin(tokio::time::sleep(self.timings.tick)));
+                Some(Event::Runtime(RuntimeEvent::Tick))
+            }
+            Source::Session(event) => self.session_stream(event)?,
+            Source::Arrival(arrival) => {
+                let arrival = arrival.ok_or_else(|| anyhow!("runtime task channel stopped"))?;
+                self.arrival(arrival)
+            }
+            Source::Picture(picture) => {
+                let picture = picture.ok_or_else(|| anyhow!("thumbnail task channel stopped"))?;
+                Some(Event::Picture {
+                    request: picture.request,
+                    attachment_id: picture.attachment_id,
+                    ask: picture.ask,
+                    picture: picture.picture,
+                })
+            }
+            Source::Own(answer) => {
+                let answer = answer.ok_or_else(|| anyhow!("Client task channel stopped"))?;
+                self.client.answered(&answer, &self.standing);
+                Some(Event::Own(answer))
+            }
+        })
+    }
+
+    fn lifecycle(&mut self, event: ManagedEvent) -> Event<C> {
+        if matches!(&event, ManagedEvent::Connecting) {
+            self.tasks.reset_skill_listing();
+        }
+        // A Client connecting is what asks the local server to discover the
+        // Models it has not yet heard from this process; the answer lands as
+        // Model Catalog events, so nothing waits on the request itself.
+        if matches!(&event, ManagedEvent::Connected(_)) {
+            let commands = self.managed.session_commands();
+            tokio::spawn(async move {
+                if let Err(error) = commands.warm_models().await {
+                    tracing::warn!("could not warm the model catalog on connect: {error:#}");
+                }
+            });
+            // What the Client draws beside each Remote's name, its Icon, is
+            // the local Server's to say, and it says so in its listing.
+            spawn_remotes_known(self.managed.administration(), self.arrivals.clone());
+        }
+        Event::Runtime(RuntimeEvent::Lifecycle(event))
+    }
+
+    fn session_stream(
+        &mut self,
+        event: Option<Result<SessionEvent, SessionStreamError>>,
+    ) -> Result<Option<Event<C>>> {
+        let event = match event {
+            Some(Ok(event)) => RuntimeEvent::Session(event),
+            Some(Err(error)) => {
+                if let Some(event) = remote_failure_from_session_error(&error) {
+                    RuntimeEvent::SessionStreamSaid {
+                        origin: self.standing.outlook.clone(),
+                        event,
+                    }
+                } else if let Some(session_id) = error.deleted_session() {
+                    // The stream is finished, whichever Session is open by
+                    // now. Its news lands as the catalog's would: the
+                    // catalog may be behind it, or never bring it at all.
+                    self.tasks.end_subscription();
+                    RuntimeEvent::SessionStreamSaid {
+                        origin: self.standing.outlook.clone(),
+                        event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
+                    }
+                } else if !error.is_recoverable() {
+                    return Err(error.into());
+                } else {
+                    self.recover_session_stream()
+                }
+            }
+            None => self.recover_session_stream(),
+        };
+        Ok(Some(Event::Runtime(event)))
+    }
+
+    /// The Session stream dropped: it is let go, and the Client asks for it
+    /// again, an attempt already in flight being left to finish rather than
+    /// restarted.
+    fn recover_session_stream(&mut self) -> RuntimeEvent {
+        self.tasks.end_subscription();
+        RuntimeEvent::SessionStreamEnded
+    }
+
+    fn arrival(&mut self, arrival: Arrival) -> Option<Event<C>> {
+        let event = match arrival {
+            Arrival::Submission(result) => self.submission(result)?,
+            Arrival::Picker(result) => self.picker(result)?,
+            Arrival::Skills(SkillCatalogResult::Listed {
+                outlook,
+                request,
+                catalog,
+            }) => {
+                if self.standing.outlook != outlook {
+                    return None;
+                }
+                RuntimeEvent::SkillsListed { request, catalog }
+            }
+            Arrival::Skills(SkillCatalogResult::Failed {
+                outlook,
+                request,
+                error,
+            }) => {
+                if self.standing.outlook != outlook {
+                    return None;
+                }
+                RuntimeEvent::SkillListingFailed { request, error }
+            }
+            Arrival::Workspace(result) => {
+                self.tasks
+                    .finish_workspace_resolution(result.surface, result.request_id);
+                RuntimeEvent::WorkspaceResolved {
+                    outlook: result.outlook,
+                    surface: result.surface,
+                    request_id: result.request_id,
+                    result: result.result,
+                }
+            }
+            Arrival::Catalog { origin, event } => RuntimeEvent::Catalog { origin, event },
+            Arrival::Tree { through, event } => RuntimeEvent::SubagentTree { through, event },
+            // Adopting a subscription changes nothing a Client shows, so it
+            // is the one arrival handed out as nothing at all.
+            Arrival::Connected {
+                reference,
+                subscription,
+            } => {
+                self.tasks.finish_subscribing(&reference);
+                if self.standing.session.as_ref() == Some(&reference) {
+                    self.tasks.adopt(subscription);
+                }
+                return None;
+            }
+            Arrival::Answer(event) => event,
+        };
+        Some(Event::Runtime(event))
+    }
+
+    /// What a Session's Server answered, dropped where the Client has
+    /// turned from the Server that answered or left the Session it answers
+    /// for.
+    fn submission(&mut self, result: SubmissionResult) -> Option<RuntimeEvent> {
+        let outlook = &self.standing.outlook;
+        Some(match result {
+            SubmissionResult::CheckoutPrepared {
+                outlook: answered,
+                attempt,
+                prompt_id,
+                result,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                RuntimeEvent::CheckoutPrepared {
+                    attempt,
+                    prompt_id,
+                    result,
+                }
+            }
+            SubmissionResult::CheckoutPreparationFailed {
+                outlook: answered,
+                attempt,
+                prompt_id,
+                error,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                RuntimeEvent::CheckoutPreparationFailed {
+                    attempt,
+                    prompt_id,
+                    error,
+                }
+            }
+            SubmissionResult::SessionCreated {
+                outlook: answered,
+                snapshot,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                self.settling = Some(Settling::Created {
+                    outlook: answered,
+                    session_id: snapshot.session.id,
+                });
+                RuntimeEvent::SessionCreated(snapshot)
+            }
+            SubmissionResult::PromptAdmitted { session, prompt_id } => {
+                RuntimeEvent::PromptAdmitted { session, prompt_id }
+            }
+            SubmissionResult::PromptDeliveryFailed {
+                outlook: answered,
+                session,
+                prompt_id,
+                code,
+                error,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                match session {
+                    Some(session) => RuntimeEvent::PromptAdmissionFailed {
+                        session,
+                        prompt_id,
+                        error,
+                    },
+                    None => RuntimeEvent::SessionCreationFailed {
+                        prompt_id,
+                        code,
+                        error,
+                    },
+                }
+            }
+            // What succeeded reaches every Client on the Session's stream.
+            SubmissionResult::OperationSucceeded => return None,
+            SubmissionResult::OperationFailed {
+                session,
+                asked_from,
+                error,
+            } => {
+                if outlook != &session.origin {
+                    return None;
+                }
+                RuntimeEvent::SessionOperationFailed { asked_from, error }
+            }
+            // Heard whichever way the Outlook is turned: the answer is what
+            // ends the Move's being in flight, and is said only beneath the
+            // composer of the Session it was asked of.
+            SubmissionResult::SessionMoved { session, outcome } => {
+                RuntimeEvent::SessionMoved { session, outcome }
+            }
+            SubmissionResult::SessionMoveFailed { session, error } => {
+                RuntimeEvent::SessionMoveFailed { session, error }
+            }
+            SubmissionResult::LandingAgentSelectionConfirmed {
+                outlook: answered,
+                selection,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                RuntimeEvent::LandingAgentSelectionConfirmed(selection)
+            }
+            SubmissionResult::LandingAgentSelectionConfirmationFailed {
+                outlook: answered,
+                error,
+            } => {
+                if outlook != &answered {
+                    return None;
+                }
+                RuntimeEvent::LandingAgentSelectionConfirmationFailed(error)
+            }
+            SubmissionResult::AgentSelectionUpdated {
+                session,
+                operation_id,
+                selection,
+            } => {
+                if self.standing.session.as_ref() != Some(&session) {
+                    return None;
+                }
+                RuntimeEvent::AgentSelectionUpdated {
+                    operation_id,
+                    selection,
+                }
+            }
+            SubmissionResult::AgentSelectionUpdateFailed {
+                session,
+                operation_id,
+                error,
+            } => {
+                if self.standing.session.as_ref() != Some(&session) {
+                    return None;
+                }
+                RuntimeEvent::AgentSelectionUpdateFailed {
+                    operation_id,
+                    error,
+                }
+            }
+        })
+    }
+
+    fn picker(&mut self, result: PickerResult) -> Option<RuntimeEvent> {
+        Some(match result {
+            PickerResult::Listed { request, sessions } => {
+                self.tasks.finish_listing_sessions(&request);
+                RuntimeEvent::SessionsListed { request, sessions }
+            }
+            PickerResult::ListingFailed { request, error } => {
+                self.tasks.finish_listing_sessions(&request);
+                RuntimeEvent::SessionListingFailed { request, error }
+            }
+            PickerResult::WorkspacesListed { request, listing } => {
+                self.tasks.finish_listing_workspaces(&request);
+                RuntimeEvent::WorkspacesListed { request, listing }
+            }
+            PickerResult::WorkspaceListingFailed { request, error } => {
+                self.tasks.finish_listing_workspaces(&request);
+                RuntimeEvent::WorkspaceListingFailed { request, error }
+            }
+            // An attach the reader moved on from is dropped whole, before
+            // anything reads it: its snapshot never becomes the open
+            // Session, its subscription goes with it rather than replacing
+            // the one still open, and its failure is never shown them.
+            PickerResult::Attached {
+                reference,
+                operation,
+                snapshot,
+                subscription,
+            } => {
+                if !self.tasks.settle_attach(operation).is_current() {
+                    return None;
+                }
+                self.settling = Some(Settling::Attached {
+                    reference: reference.clone(),
+                    subscription,
+                });
+                RuntimeEvent::SessionAttached {
+                    reference,
+                    snapshot,
+                }
+            }
+            PickerResult::AttachFailed {
+                reference,
+                operation,
+                error,
+            } => {
+                if !self.tasks.settle_attach(operation).is_current() {
+                    return None;
+                }
+                RuntimeEvent::SessionAttachFailed { reference, error }
+            }
+        })
+    }
+
+    fn ask(&mut self, ask: Ask<C>) -> ControlFlow<()> {
+        match ask {
+            Ask::Exit => return ControlFlow::Break(()),
+            Ask::Model(transition) => self.model(transition),
+            Ask::Runtime(request) => self.runtime(request),
+            Ask::Picture {
+                request,
+                origin,
+                attachment_id,
+                ask,
+            } => {
+                let task = spawn_picture::<C>(
+                    self.commands_for(origin),
+                    request,
+                    attachment_id,
+                    ask,
+                    self.pictures.clone(),
+                );
+                self.tasks.fetch_thumbnail(request, task);
+            }
+            Ask::Own(request) => self.client.carry_out(
+                request,
+                Reach::new(&self.managed, &self.standing, &self.answers),
+            ),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn model(&mut self, transition: ClientTransition) {
+        match transition {
+            ClientTransition::Continue => {}
+            ClientTransition::AdmitPrompt { session, request } => spawn_prompt_admission(
+                self.commands_for(session.origin.clone()),
+                session,
+                request,
+                self.arrivals.clone(),
+            ),
+            ClientTransition::PrepareCheckout {
+                attempt,
+                prompt_id,
+                request,
+            } => {
+                let outlook = self.standing.outlook.clone();
+                spawn_checkout_preparation(
+                    self.commands_for(outlook.clone()),
+                    outlook,
+                    attempt,
+                    prompt_id,
+                    request,
+                    self.arrivals.clone(),
+                );
+            }
+            ClientTransition::CreateSession(request) => {
+                let outlook = self.standing.outlook.clone();
+                spawn_session_creation(
+                    self.commands_for(outlook.clone()),
+                    outlook,
+                    request,
+                    self.arrivals.clone(),
+                );
+            }
+            ClientTransition::PromotePrompt { session, prompt_id } => self.operation(
+                session.clone(),
+                SessionOperation::PromotePrompt {
+                    session_id: session.session_id,
+                    prompt_id,
+                },
+            ),
+            ClientTransition::CancelPrompt { session, prompt_id } => self.operation(
+                session.clone(),
+                SessionOperation::CancelPrompt {
+                    session_id: session.session_id,
+                    prompt_id,
+                },
+            ),
+            ClientTransition::InterruptSession { session } => {
+                let session_id = session.session_id;
+                self.operation(session, SessionOperation::InterruptSession { session_id });
+            }
+            ClientTransition::CompactSession { session, request } => {
+                let session_id = session.session_id;
+                self.operation(
+                    session,
+                    SessionOperation::CompactSession {
+                        session_id,
+                        request,
+                    },
+                );
+            }
+            ClientTransition::MoveSession { session, request } => {
+                let session_id = session.session_id;
+                self.operation(
+                    session,
+                    SessionOperation::MoveSession {
+                        session_id,
+                        request,
+                    },
+                );
+            }
+            ClientTransition::ViewSession(session) => {
+                spawn_session_view(self.commands_for(session.origin.clone()), session);
+            }
+            ClientTransition::ConfirmLandingAgentSelection(selection) => {
+                let outlook = self.standing.outlook.clone();
+                spawn_landing_agent_selection_confirmation(
+                    self.commands_for(outlook.clone()),
+                    outlook,
+                    selection,
+                    self.arrivals.clone(),
+                );
+            }
+            ClientTransition::UpdateAgentSelection { session, request } => {
+                spawn_agent_selection_update(
+                    self.commands_for(session.origin.clone()),
+                    session,
+                    request,
+                    self.arrivals.clone(),
+                );
+            }
+        }
+    }
+
+    fn operation(&self, session: SessionReference, operation: SessionOperation) {
+        spawn_session_operation(
+            self.commands_for(session.origin.clone()),
+            session,
+            self.standing.session.clone(),
+            operation,
+            self.arrivals.clone(),
+        );
+    }
+
+    fn runtime(&mut self, request: RuntimeRequest) {
+        match request {
+            RuntimeRequest::EndSubscription => self.tasks.end_subscription(),
+            RuntimeRequest::Detach => self.tasks.detach(),
+            RuntimeRequest::LeaveSession => self.tasks.leave_session(),
+            RuntimeRequest::Subscribe(reference) => self.tasks.subscribe_if_idle(
+                self.commands_for(reference.origin.clone()),
+                reference,
+                &self.arrivals,
+            ),
+            RuntimeRequest::Attach(reference) => {
+                self.tasks.attach(
+                    self.managed.session_commands_for(reference.origin.clone()),
+                    reference,
+                    &self.arrivals,
+                );
+            }
+            RuntimeRequest::ViewAndAttach(reference) => {
+                let commands = self.commands_for(reference.origin.clone());
+                spawn_session_view(commands.clone(), reference.clone());
+                self.tasks.attach(commands, reference, &self.arrivals);
+            }
+            RuntimeRequest::ListSessions(request) => self.list_sessions(request),
+            RuntimeRequest::ListWorkspaces(request) => {
+                let commands = self.commands_for(request.outlook().clone());
+                self.tasks
+                    .list_workspaces(commands, request, &self.arrivals);
+            }
+            RuntimeRequest::ReconcileCatalogOrigins {
+                catalog_origins,
+                requests,
+            } => {
+                self.tasks.reconcile_catalog_origins(
+                    &self.managed,
+                    catalog_origins,
+                    &self.arrivals,
+                );
+                for request in requests {
+                    self.list_sessions(request);
+                }
+            }
+            RuntimeRequest::RetryCatalogOrigin(request) => {
+                let outlook = request.outlook().clone();
+                self.tasks
+                    .retry_catalog_origin(&self.managed, outlook, &self.arrivals);
+                self.list_sessions(request);
+            }
+            RuntimeRequest::TurnOutlook { catalog_origins } => {
+                self.tasks.leave_session();
+                self.tasks.reset_skill_listing();
+                self.tasks.reconcile_catalog_origins(
+                    &self.managed,
+                    catalog_origins,
+                    &self.arrivals,
+                );
+                self.tasks.reset_workspace_resolutions();
+            }
+            RuntimeRequest::RefreshSkills { outlook, request } => self.tasks.refresh_skills(
+                self.managed.session_commands_for(outlook.clone()),
+                outlook,
+                request,
+                &self.arrivals,
+            ),
+            RuntimeRequest::ResolveWorkspace {
+                outlook,
+                surface,
+                request_id,
+                request,
+            } => self.tasks.resolve_workspace(
+                self.managed.session_commands_for(outlook.clone()),
+                outlook,
+                surface,
+                request_id,
+                request,
+                &self.arrivals,
+            ),
+            RuntimeRequest::ResolveSidekickWorkspace {
+                outlook,
+                request_id,
+            } => self.tasks.resolve_sidekick_workspace(
+                self.managed.session_commands_for(outlook.clone()),
+                outlook,
+                request_id,
+                &self.arrivals,
+            ),
+            RuntimeRequest::CancelWorkspaceResolution(surface) => {
+                self.tasks.cancel_workspace_resolution(surface);
+            }
+            RuntimeRequest::ReadClipboard(paste) => {
+                let arrivals = self.arrivals.clone();
+                self.client.read_clipboard(Box::new(move |read| {
+                    let _ =
+                        arrivals.send(Arrival::Answer(RuntimeEvent::ClipboardRead { paste, read }));
+                }));
+            }
+            RuntimeRequest::UploadAttachment { paste, origin, png } => spawn_attachment_upload(
+                self.commands_for(origin),
+                paste,
+                png,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::CheckAttachments {
+                check,
+                origin,
+                attachments,
+            } => spawn_attachment_check(
+                self.commands_for(origin),
+                check,
+                attachments,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::ReadContextBreakdown {
+                session,
+                request_id,
+            } => spawn_context_breakdown_read(
+                self.commands_for(session.origin),
+                session.session_id,
+                request_id,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::ReadUsageMetrics {
+                origin,
+                request_id,
+                query,
+            } => spawn_usage_metrics_read(
+                self.commands_for(origin),
+                query,
+                request_id,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::ReadInsightsAndWorkspaces {
+                origin,
+                request_id,
+                query,
+                workspaces_request_id,
+                workspaces,
+            } => {
+                spawn_insights_read(
+                    self.commands_for(origin.clone()),
+                    query,
+                    request_id,
+                    self.arrivals.clone(),
+                );
+                spawn_usage_metrics_read(
+                    self.commands_for(origin),
+                    workspaces,
+                    workspaces_request_id,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::OpenLink(target) => self.client.open_link(&target),
+        }
+    }
+
+    fn list_sessions(&mut self, request: shaman_client_model::listing::SessionListRequest) {
+        let commands = self.commands_for(request.outlook().clone());
+        self.tasks.list_sessions(commands, request, &self.arrivals);
+    }
+}
+
+async fn next_session_event(
+    subscription: &mut Option<SessionSubscription>,
+) -> Option<Result<SessionEvent, SessionStreamError>> {
+    match subscription {
+        Some(subscription) => subscription.next().await,
+        None => pending().await,
+    }
+}

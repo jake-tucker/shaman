@@ -44,7 +44,6 @@ mod rename_dialog;
 mod render;
 mod selection;
 mod serve_overlay;
-mod session_attach;
 mod session_picker;
 mod setting_details;
 mod settings_panel;

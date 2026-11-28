@@ -5192,6 +5192,11 @@ impl Application {
         self.state.attachment_previews.awaits(request)
     }
 
+    /// Every thumbnail fetch whose answer is still awaited.
+    pub(super) fn awaited_thumbnails(&self) -> std::collections::HashSet<ThumbnailRequest> {
+        self.state.attachment_previews.awaited()
+    }
+
     /// Presents the open Session's oldest Intervention when nothing stands in
     /// its way. This is read from state rather than driven by an arrival, so
     /// opening a Session that already owes the reader something, coming back
@@ -12977,7 +12982,7 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
             prompt_id,
             request,
         } => ApplicationTransition::PrepareCheckout {
-            attempt_id: uuid::Uuid::from_u64_pair(0, attempt.count()),
+            attempt_id: preparation_attempt_id(attempt),
             prompt_id,
             request,
         },
@@ -13010,9 +13015,14 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
 /// The model's preparation attempt a Worktree task carries as `attempt`, a
 /// UUID at the TUI's edge whose high half is empty, and `None` for any other,
 /// which is no attempt this Client made.
-fn preparation_attempt(attempt: uuid::Uuid) -> Option<PreparationAttempt> {
+pub(super) fn preparation_attempt(attempt: uuid::Uuid) -> Option<PreparationAttempt> {
     let (high, count) = attempt.as_u64_pair();
     (high == 0).then(|| PreparationAttempt::from_count(count))
+}
+
+/// The UUID the TUI carries the model's preparation attempt `attempt` as.
+pub(super) fn preparation_attempt_id(attempt: PreparationAttempt) -> uuid::Uuid {
+    uuid::Uuid::from_u64_pair(0, attempt.count())
 }
 
 /// The one reading of a Workspace directory: the canonical path, which is how
@@ -13377,17 +13387,6 @@ impl TuiState {
                 _ => None,
             })
     }
-}
-
-/// Why a Compaction request is refused on its Provider's declared capability,
-/// in the client's own words, naming the Provider where it is known — the
-/// same account whether the client refused before sending or the server
-/// answered with the refusal's type.
-pub(super) fn compaction_refusal_text(
-    refusal: crate::provider::ManualCompactionRefusal,
-    provider: Option<&str>,
-) -> String {
-    shaman_client_model::compaction::compaction_refusal_text(compaction_refusal(refusal), provider)
 }
 
 /// The model's word for what a Provider declares against a Compaction.

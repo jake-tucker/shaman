@@ -531,6 +531,17 @@ impl AttachmentPreviews {
     /// Whether the cache still waits on `request`'s answer: one it dropped,
     /// with the Session or the Setting it was asked under, or let go of with
     /// the draft that bound it, is not worth fetching on.
+    /// Every fetch whose answer is still awaited.
+    pub(super) fn awaited(&self) -> std::collections::HashSet<ThumbnailRequest> {
+        self.thumbnails
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Fetching(asked) => Some(*asked),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn awaits(&self, request: ThumbnailRequest) -> bool {
         self.thumbnails
             .values()

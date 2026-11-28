@@ -1,0 +1,957 @@
+//! The work the runtime spawns to carry out what a Client asks, and the
+//! answers each comes back with.
+
+use std::future::Future;
+
+use anyhow::{Result, anyhow};
+use shaman_client_model::{
+    attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
+    compaction::{CompactionRefusal, compaction_refusal_text},
+    context::ContextBreakdownRefusal,
+    events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
+    listing::SessionListRequest,
+    metrics::MetricsReadRefusal,
+    submission::PreparationAttempt,
+    workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
+};
+use shaman_managed_client::{
+    Administration, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
+    SessionStreamError, SessionSubscription,
+};
+use shaman_protocol::{
+    AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, AttachmentId,
+    CompactSessionRequest, CreateSessionRequest, InsightsQuery, MoveOutcome, MoveSessionRequest,
+    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionError, SessionErrorCode,
+    SessionId, SessionListItem, SessionReference, SessionSnapshot, SkillCatalog,
+    SkillCatalogRequest, UpdateAgentSelectionRequest, UsageMetricsQuery, ViewSessionOperationId,
+    ViewSessionRequest, WorkspaceListing,
+};
+use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
+
+use crate::{Client, RuntimeEvent, attach::AttachOperationId};
+
+/// What spawned work answers the runtime with, before the runtime hands
+/// anything out.
+pub(crate) enum Arrival {
+    Submission(SubmissionResult),
+    Picker(PickerResult),
+    Skills(SkillCatalogResult),
+    Workspace(WorkspaceResolutionResult),
+    Catalog {
+        origin: Outlook,
+        event: ManagedEvent,
+    },
+    Tree {
+        through: SessionReference,
+        event: SubagentTreeEvent,
+    },
+    /// A Session's stream a subscription task established.
+    Connected {
+        reference: SessionReference,
+        subscription: SessionSubscription,
+    },
+    /// An answer handed out as it came.
+    Answer(RuntimeEvent),
+}
+
+/// What a thumbnail fetch came to, the Client's picture made.
+pub(crate) struct PictureArrival<C: Client> {
+    pub(crate) request: ThumbnailRequest,
+    pub(crate) attachment_id: AttachmentId,
+    pub(crate) ask: C::PictureAsk,
+    pub(crate) picture: Option<C::Picture>,
+}
+
+pub(crate) enum SubmissionResult {
+    CheckoutPrepared {
+        outlook: Outlook,
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        result: Box<PrepareCheckoutResult>,
+    },
+    CheckoutPreparationFailed {
+        outlook: Outlook,
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        error: String,
+    },
+    SessionCreated {
+        outlook: Outlook,
+        snapshot: Box<SessionSnapshot>,
+    },
+    PromptAdmitted {
+        session: SessionReference,
+        prompt_id: PromptId,
+    },
+    PromptDeliveryFailed {
+        outlook: Outlook,
+        session: Option<SessionReference>,
+        prompt_id: PromptId,
+        code: Option<SessionErrorCode>,
+        error: String,
+    },
+    /// What succeeded reaches every Client on the Session's stream, so it
+    /// is answered with nothing.
+    OperationSucceeded,
+    OperationFailed {
+        session: SessionReference,
+        /// The Session open when it was asked for, whose composer its failure
+        /// is said beneath, if that is still the one open.
+        asked_from: Option<SessionReference>,
+        error: String,
+    },
+    /// What the Session's Server made of a Move this Client asked of it.
+    SessionMoved {
+        session: SessionReference,
+        outcome: Box<MoveOutcome>,
+    },
+    /// The Session's Server refused a Move this Client asked of it, or could
+    /// not be asked.
+    SessionMoveFailed {
+        session: SessionReference,
+        error: String,
+    },
+    LandingAgentSelectionConfirmed {
+        outlook: Outlook,
+        selection: AgentSelection,
+    },
+    LandingAgentSelectionConfirmationFailed {
+        outlook: Outlook,
+        error: String,
+    },
+    AgentSelectionUpdated {
+        session: SessionReference,
+        operation_id: AgentSelectionOperationId,
+        selection: AgentSelection,
+    },
+    AgentSelectionUpdateFailed {
+        session: SessionReference,
+        operation_id: AgentSelectionOperationId,
+        error: String,
+    },
+}
+
+pub(crate) enum PickerResult {
+    Listed {
+        request: SessionListRequest,
+        sessions: Vec<SessionListItem>,
+    },
+    ListingFailed {
+        request: SessionListRequest,
+        error: String,
+    },
+    WorkspacesListed {
+        request: WorkspaceListRequest,
+        listing: WorkspaceListing,
+    },
+    WorkspaceListingFailed {
+        request: WorkspaceListRequest,
+        error: String,
+    },
+    Attached {
+        reference: SessionReference,
+        operation: AttachOperationId,
+        snapshot: Box<SessionSnapshot>,
+        subscription: SessionSubscription,
+    },
+    AttachFailed {
+        reference: SessionReference,
+        operation: AttachOperationId,
+        error: String,
+    },
+}
+
+pub(crate) enum SkillCatalogResult {
+    Listed {
+        outlook: Outlook,
+        request: SkillCatalogRequest,
+        catalog: SkillCatalog,
+    },
+    Failed {
+        outlook: Outlook,
+        request: SkillCatalogRequest,
+        error: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SkillCatalogOperation {
+    List,
+    Refresh,
+}
+
+pub(crate) struct WorkspaceResolutionResult {
+    pub(crate) outlook: Outlook,
+    pub(crate) surface: WorkspaceResolutionSurface,
+    pub(crate) request_id: u64,
+    pub(crate) result: Result<ResolvedWorkspace, String>,
+}
+
+pub(crate) fn spawn_origin_catalog_forwarder(
+    mut subscription: SessionCatalogSubscription,
+    origin: Outlook,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = subscription.next().await {
+            if arrivals
+                .send(Arrival::Catalog {
+                    origin: origin.clone(),
+                    event,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+pub(crate) fn spawn_workspace_resolution(
+    outlook: Outlook,
+    surface: WorkspaceResolutionSurface,
+    request_id: u64,
+    resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = resolution.await.map_err(|error| error.to_string());
+        let _ = arrivals.send(Arrival::Workspace(WorkspaceResolutionResult {
+            outlook,
+            surface,
+            request_id,
+            result,
+        }));
+    })
+}
+
+/// Lists the Remotes the Client's own Server is paired with for what the
+/// Client draws beside their names. A listing that fails leaves the Remotes
+/// drawn as they were, beside the plain monitor where none was known.
+pub(crate) fn spawn_remotes_known(commands: Administration, arrivals: UnboundedSender<Arrival>) {
+    tokio::spawn(async move {
+        match commands.list_remotes().await {
+            Ok(remotes) => {
+                let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RemotesKnown(remotes)));
+            }
+            Err(error) => tracing::warn!("could not list remotes on connect: {error:#}"),
+        }
+    });
+}
+
+/// Uploads a pasted image and answers the paste with what the Server stored
+/// it as, or why it did not.
+pub(crate) fn spawn_attachment_upload(
+    commands: SessionCommands,
+    paste: PasteId,
+    png: Vec<u8>,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let answer = match commands.upload_attachment(png).await {
+            Ok(descriptor) => RuntimeEvent::AttachmentUploaded { paste, descriptor },
+            Err(error) => {
+                tracing::warn!("could not upload a pasted image: {error:#}");
+                RuntimeEvent::AttachmentUploadFailed {
+                    paste,
+                    reason: upload_failure_reason(&error),
+                }
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(answer));
+    });
+}
+
+/// Fetches an Attachment's bytes and has the Client make its picture of
+/// them, answering with it or with the failure that leaves the Attachment's
+/// dimmed line standing.
+pub(crate) fn spawn_picture<C: Client>(
+    commands: SessionCommands,
+    request: ThumbnailRequest,
+    attachment_id: AttachmentId,
+    ask: C::PictureAsk,
+    pictures: UnboundedSender<PictureArrival<C>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let fetched = commands.fetch_attachment(&attachment_id).await;
+        let answer = picture_answer::<C>(request, attachment_id, ask, fetched).await;
+        let _ = pictures.send(answer);
+    })
+}
+
+/// What a thumbnail fetch answers once its bytes are in, or are not: the
+/// Client's picture, made on a blocking worker rather than the runtime's
+/// thread, or its failure, which is the Log's to record and no Notice's
+/// (ADR 0038). Either names the request that asked, which alone may take it.
+pub(crate) async fn picture_answer<C: Client>(
+    request: ThumbnailRequest,
+    attachment_id: AttachmentId,
+    ask: C::PictureAsk,
+    fetched: Result<(String, Vec<u8>)>,
+) -> PictureArrival<C> {
+    let (ask, made) = match fetched {
+        Ok((_, bytes)) => {
+            match tokio::task::spawn_blocking(move || {
+                let made = C::picture(&ask, bytes);
+                (ask, made)
+            })
+            .await
+            {
+                Ok((ask, made)) => (Some(ask), made),
+                Err(error) => (None, Err(anyhow::Error::from(error))),
+            }
+        }
+        Err(error) => (Some(ask), Err(error)),
+    };
+    let picture = match made {
+        Ok(picture) => Some(picture),
+        Err(error) => {
+            tracing::warn!("could not make a thumbnail of attachment {attachment_id}: {error:#}");
+            None
+        }
+    };
+    PictureArrival {
+        request,
+        attachment_id,
+        ask: ask.expect("a picture's ask comes back from the worker that made it"),
+        picture,
+    }
+}
+
+/// Asks whether each Attachment a recalled Prompt binds is still stored, and
+/// answers the check with those that are not, or with why it could not ask.
+pub(crate) fn spawn_attachment_check(
+    commands: SessionCommands,
+    check: AttachmentCheckId,
+    attachments: Vec<AttachmentId>,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = missing_attachments(&commands, attachments)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::AttachmentsChecked {
+            check,
+            result,
+        }));
+    });
+}
+
+pub(crate) fn spawn_context_breakdown_read(
+    commands: SessionCommands,
+    session_id: SessionId,
+    request_id: uuid::Uuid,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .context_breakdown(session_id)
+            .await
+            .map_err(|error| context_breakdown_refusal(&error));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::ContextBreakdownRead {
+            request_id,
+            result,
+        }));
+    });
+}
+
+/// Asks the Server `commands` names for its Usage Metrics. Nothing aborts
+/// it: an answer the view no longer awaits is told apart by its request and
+/// moves nothing.
+pub(crate) fn spawn_usage_metrics_read(
+    commands: SessionCommands,
+    query: UsageMetricsQuery,
+    request_id: uuid::Uuid,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .usage_metrics(&query)
+            .await
+            .map(Box::new)
+            .map_err(|error| usage_metrics_refusal(&error));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::UsageMetricsRead {
+            request_id,
+            result,
+        }));
+    });
+}
+
+/// Asks the Server `commands` names for its Insights, on the terms its
+/// Usage Metrics are asked for, answering on the same channel.
+pub(crate) fn spawn_insights_read(
+    commands: SessionCommands,
+    query: InsightsQuery,
+    request_id: uuid::Uuid,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .insights(&query)
+            .await
+            .map(Box::new)
+            .map_err(|error| usage_metrics_refusal(&error));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::InsightsRead {
+            request_id,
+            result,
+        }));
+    });
+}
+
+/// Why a Server gave no Usage Metrics or Insights: in its own words where
+/// it refused, and a plain account where it could not be asked at all.
+pub(crate) fn usage_metrics_refusal(error: &anyhow::Error) -> MetricsReadRefusal {
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal) => MetricsReadRefusal::Refused(refusal.message.clone()),
+        None => MetricsReadRefusal::Failed(format!("{error:#}")),
+    }
+}
+
+/// Why the server gave no Context Breakdown: a Provider that attributes
+/// nothing is told apart, since the overlay explains it beside the Context
+/// Fill the Provider does report; anything else is the server's own words.
+pub(crate) fn context_breakdown_refusal(error: &anyhow::Error) -> ContextBreakdownRefusal {
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal) if refusal.code == SessionErrorCode::ContextBreakdownUnsupported => {
+            ContextBreakdownRefusal::Unsupported
+        }
+        Some(refusal) => ContextBreakdownRefusal::Failed(refusal.message.clone()),
+        None => ContextBreakdownRefusal::Failed(format!("{error:#}")),
+    }
+}
+
+/// Those of `attachments` the Server no longer stores, in the order asked.
+async fn missing_attachments(
+    commands: &SessionCommands,
+    attachments: Vec<AttachmentId>,
+) -> Result<Vec<AttachmentId>> {
+    let mut missing = Vec::new();
+    for attachment in attachments {
+        if !commands.attachment_exists(&attachment).await? {
+            missing.push(attachment);
+        }
+    }
+    Ok(missing)
+}
+
+/// The words a failed upload is shown in: the Server's own when it refused,
+/// and a plain account where it could not be asked at all.
+pub(crate) fn upload_failure_reason(error: &anyhow::Error) -> String {
+    error.downcast_ref::<SessionError>().map_or_else(
+        || "Could not upload the image".to_owned(),
+        |refusal| refusal.message.clone(),
+    )
+}
+
+pub(crate) fn spawn_checkout_preparation(
+    commands: SessionCommands,
+    outlook: Outlook,
+    attempt: PreparationAttempt,
+    prompt_id: PromptId,
+    request: shaman_protocol::PrepareCheckoutRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = match commands.prepare_checkout(request).await {
+            Ok(result) => SubmissionResult::CheckoutPrepared {
+                outlook,
+                attempt,
+                prompt_id,
+                result: Box::new(result),
+            },
+            Err(error) => SubmissionResult::CheckoutPreparationFailed {
+                outlook,
+                attempt,
+                prompt_id,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Submission(result));
+    });
+}
+
+pub(crate) fn spawn_session_creation(
+    commands: SessionCommands,
+    outlook: Outlook,
+    request: CreateSessionRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    let prompt_id = request.prompt.id;
+    spawn_prompt_delivery(outlook.clone(), None, prompt_id, arrivals, async move {
+        let created = commands.create_session(request).await?;
+        Ok(SubmissionResult::SessionCreated {
+            outlook,
+            snapshot: Box::new(created),
+        })
+    });
+}
+
+pub(crate) fn spawn_prompt_admission(
+    commands: SessionCommands,
+    session: SessionReference,
+    request: AdmitPromptRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    let prompt_id = request.prompt.id;
+    let outlook = session.origin.clone();
+    spawn_prompt_delivery(
+        outlook,
+        Some(session.clone()),
+        prompt_id,
+        arrivals,
+        async move {
+            let prompt = commands.admit_prompt(session.session_id, request).await?;
+            Ok(SubmissionResult::PromptAdmitted {
+                session,
+                prompt_id: prompt.id,
+            })
+        },
+    );
+}
+
+/// Delivers a Prompt, reporting any transport failure against `prompt_id` so
+/// the composer can restore the text the user submitted.
+fn spawn_prompt_delivery(
+    outlook: Outlook,
+    session: Option<SessionReference>,
+    prompt_id: PromptId,
+    arrivals: UnboundedSender<Arrival>,
+    deliver: impl Future<Output = Result<SubmissionResult>> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let result = deliver.await.unwrap_or_else(|error| {
+            let code = error.downcast_ref::<SessionError>().map(|error| error.code);
+            SubmissionResult::PromptDeliveryFailed {
+                outlook,
+                session,
+                prompt_id,
+                code,
+                error: error.to_string(),
+            }
+        });
+        let _ = arrivals.send(Arrival::Submission(result));
+    });
+}
+
+pub(crate) fn spawn_skill_catalog_operation(
+    commands: SessionCommands,
+    outlook: Outlook,
+    request: SkillCatalogRequest,
+    arrivals: UnboundedSender<Arrival>,
+    operation: SkillCatalogOperation,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let response = match operation {
+            SkillCatalogOperation::List => commands.list_skills(request.clone()).await,
+            SkillCatalogOperation::Refresh => commands.refresh_skills(request.clone()).await,
+        };
+        let result = match response {
+            Ok(catalog) => SkillCatalogResult::Listed {
+                outlook,
+                request,
+                catalog,
+            },
+            Err(error) => SkillCatalogResult::Failed {
+                outlook,
+                request,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Skills(result));
+    })
+}
+
+pub(crate) fn spawn_landing_agent_selection_confirmation(
+    commands: SessionCommands,
+    outlook: Outlook,
+    selection: AgentSelection,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = match commands.confirm_landing_agent_selection(selection).await {
+            Ok(selection) => {
+                SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection }
+            }
+            Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
+                outlook,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Submission(result));
+    });
+}
+
+pub(crate) fn spawn_agent_selection_update(
+    commands: SessionCommands,
+    session: SessionReference,
+    request: UpdateAgentSelectionRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let operation_id = request.operation_id;
+        let result = match commands
+            .update_agent_selection(session.session_id, request)
+            .await
+        {
+            Ok(selection) => SubmissionResult::AgentSelectionUpdated {
+                session,
+                operation_id,
+                selection,
+            },
+            Err(error) => SubmissionResult::AgentSelectionUpdateFailed {
+                session,
+                operation_id,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Submission(result));
+    });
+}
+
+pub(crate) fn replace_listing<Request: Clone>(
+    active: &mut Option<(Request, JoinHandle<()>)>,
+    request: Request,
+    spawn: impl FnOnce(Request) -> JoinHandle<()>,
+) {
+    if let Some((_, task)) = active.take() {
+        task.abort();
+    }
+    let task = spawn(request.clone());
+    *active = Some((request, task));
+}
+
+pub(crate) fn finish_listing<Request: PartialEq>(
+    active: &mut Option<(Request, JoinHandle<()>)>,
+    completed: &Request,
+) {
+    if active
+        .as_ref()
+        .is_some_and(|(request, _)| request == completed)
+    {
+        *active = None;
+    }
+}
+
+pub(crate) fn spawn_session_listing(
+    commands: SessionCommands,
+    request: SessionListRequest,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands
+            .list_workspace_sessions(request.scope().workspace_filter())
+            .await
+        {
+            Ok(sessions) => PickerResult::Listed { request, sessions },
+            Err(error) => PickerResult::ListingFailed {
+                request,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Picker(result));
+    })
+}
+
+/// Asks the Server `request` names for the Workspaces its Workspace Registry
+/// lists, in its order, for the Workspace Picker.
+pub(crate) fn spawn_workspace_listing(
+    commands: SessionCommands,
+    request: WorkspaceListRequest,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.list_workspaces().await {
+            Ok(listing) => PickerResult::WorkspacesListed { request, listing },
+            Err(error) => PickerResult::WorkspaceListingFailed {
+                request,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Picker(result));
+    })
+}
+
+/// Attaches `reference`, reporting the `operation` that asked for it on both
+/// the answer and the refusal so the runtime can tell the navigation the
+/// reader is still waiting on from the one they left.
+pub(crate) fn spawn_session_attach(
+    commands: SessionCommands,
+    reference: SessionReference,
+    operation: AttachOperationId,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let session_id = reference.session_id;
+        let result = async {
+            let mut subscription = commands.attach_session(session_id).await?;
+            let event = subscription
+                .next()
+                .await
+                .ok_or_else(|| anyhow!("target session subscription ended before hydration"))??;
+            let SessionEvent::Snapshot(snapshot) = event else {
+                return Err(anyhow!("target session updated before hydration"));
+            };
+            Ok::<_, anyhow::Error>(PickerResult::Attached {
+                reference: reference.clone(),
+                operation,
+                snapshot,
+                subscription,
+            })
+        }
+        .await
+        .unwrap_or_else(|error| PickerResult::AttachFailed {
+            reference,
+            operation,
+            error: error.to_string(),
+        });
+        let _ = arrivals.send(Arrival::Picker(result));
+    })
+}
+
+/// What the model asks of an open Session that answers with how it went.
+pub(crate) enum SessionOperation {
+    PromotePrompt {
+        session_id: SessionId,
+        prompt_id: PromptId,
+    },
+    CancelPrompt {
+        session_id: SessionId,
+        prompt_id: PromptId,
+    },
+    InterruptSession {
+        session_id: SessionId,
+    },
+    CompactSession {
+        session_id: SessionId,
+        request: CompactSessionRequest,
+    },
+    MoveSession {
+        session_id: SessionId,
+        request: MoveSessionRequest,
+    },
+}
+
+impl SessionOperation {
+    async fn run(self, commands: SessionCommands, session: SessionReference) -> SubmissionResult {
+        match self {
+            Self::PromotePrompt {
+                session_id,
+                prompt_id,
+            } => promotion_result(
+                session,
+                commands
+                    .promote_prompt(session_id, prompt_id)
+                    .await
+                    .map(|_| ()),
+            ),
+            Self::CancelPrompt {
+                session_id,
+                prompt_id,
+            } => operation_result(
+                session,
+                commands
+                    .cancel_prompt(session_id, prompt_id)
+                    .await
+                    .map(|_| ()),
+            ),
+            Self::InterruptSession { session_id } => {
+                interrupt_result(session, commands.interrupt_session(session_id).await)
+            }
+            Self::CompactSession {
+                session_id,
+                request,
+            } => match commands.compact_session(session_id, request).await {
+                Ok(()) => SubmissionResult::OperationSucceeded,
+                Err(error) => SubmissionResult::OperationFailed {
+                    session,
+                    asked_from: None,
+                    error: compaction_refusal(&error),
+                },
+            },
+            // A refusal is said in the Server's own words.
+            Self::MoveSession {
+                session_id,
+                request,
+            } => match commands.move_session(session_id, &request).await {
+                Ok(outcome) => SubmissionResult::SessionMoved {
+                    session,
+                    outcome: Box::new(outcome),
+                },
+                Err(error) => SubmissionResult::SessionMoveFailed {
+                    session,
+                    error: error.to_string(),
+                },
+            },
+        }
+    }
+}
+
+/// Why the server would not compact a Session, in the client's own words for
+/// each refusal it types, and in the server's for anything else.
+pub(crate) fn compaction_refusal(error: &anyhow::Error) -> String {
+    let Some(refusal) = error.downcast_ref::<SessionError>() else {
+        return error.to_string();
+    };
+    match refusal.code {
+        SessionErrorCode::WorkingSession => {
+            "The session is still working; compact it once it is idle".to_owned()
+        }
+        SessionErrorCode::PendingIntervention => {
+            "The session is waiting on you; answer its approval or questionnaire before compacting"
+                .to_owned()
+        }
+        SessionErrorCode::SubagentSession => {
+            "A subagent's context is compacted only when its provider chooses to".to_owned()
+        }
+        SessionErrorCode::CompactionUnsupported => {
+            compaction_refusal_text(CompactionRefusal::Unsupported, None)
+        }
+        SessionErrorCode::CompactionInstructionsUnsupported => {
+            compaction_refusal_text(CompactionRefusal::InstructionsUnsupported, None)
+        }
+        _ => refusal.message.clone(),
+    }
+}
+
+/// What an interrupt came to: finding nothing left to stop is no failure, the
+/// work having ended on its own, or the Move it would have let go having applied
+/// meanwhile, between the reader asking and the Server hearing.
+pub(crate) fn interrupt_result(
+    session: SessionReference,
+    result: anyhow::Result<()>,
+) -> SubmissionResult {
+    let nothing_left = result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<SessionError>()
+            .is_some_and(|refusal| refusal.code == SessionErrorCode::NothingToInterrupt)
+    });
+    if nothing_left {
+        return SubmissionResult::OperationSucceeded;
+    }
+    operation_result(session, result)
+}
+
+/// What a promotion to steer came to: a refusal leaves the Prompt queued, and
+/// the composer line says why in the words `shaman_client_model::promotion`
+/// gives it.
+fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+    operation_result(
+        session,
+        result.map_err(|error| match error.downcast_ref::<SessionError>() {
+            Some(refusal) => anyhow!(shaman_client_model::promotion::promotion_refusal_text(
+                refusal
+            )),
+            None => error,
+        }),
+    )
+}
+
+fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+    match result {
+        Ok(()) => SubmissionResult::OperationSucceeded,
+        Err(error) => SubmissionResult::OperationFailed {
+            session,
+            asked_from: None,
+            error: error.to_string(),
+        },
+    }
+}
+
+pub(crate) fn spawn_session_operation(
+    commands: SessionCommands,
+    session: SessionReference,
+    asked_from: Option<SessionReference>,
+    operation: SessionOperation,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = match operation.run(commands, session).await {
+            SubmissionResult::OperationFailed { session, error, .. } => {
+                SubmissionResult::OperationFailed {
+                    session,
+                    asked_from,
+                    error,
+                }
+            }
+            result => result,
+        };
+        let _ = arrivals.send(Arrival::Submission(result));
+    });
+}
+
+/// Reports a root Session open without coupling navigation to the request's
+/// answer. The catalog stream carries the authoritative Viewed moment back to
+/// every client, including this one; a transient reporting failure must not
+/// cancel an attach that can still succeed.
+pub(crate) fn spawn_session_view(commands: SessionCommands, session: SessionReference) {
+    tokio::spawn(async move {
+        if let Err(error) = commands
+            .view_session(
+                session.session_id,
+                ViewSessionRequest {
+                    operation_id: ViewSessionOperationId::new(),
+                },
+            )
+            .await
+        {
+            tracing::warn!(
+                session_id = %session.session_id,
+                origin = ?session.origin,
+                "could not report session viewed: {error}"
+            );
+        }
+    });
+}
+
+pub(crate) fn spawn_session_subscription(
+    commands: SessionCommands,
+    reference: SessionReference,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let session_id = reference.session_id;
+        let (initial_backoff, max_backoff) = commands.recovery_backoff();
+        let mut backoff = RecoveryBackoff::new(initial_backoff, max_backoff);
+        loop {
+            if arrivals.is_closed() {
+                return;
+            }
+            match commands.subscribe_session(session_id).await {
+                Ok(subscription) => {
+                    let _ = arrivals.send(Arrival::Connected {
+                        reference,
+                        subscription,
+                    });
+                    return;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<SessionStreamError>()
+                        .is_some_and(|error| error.remote_status().is_some()) =>
+                {
+                    return;
+                }
+                Err(_) => {
+                    let retry_in = backoff.next();
+                    tokio::time::sleep(retry_in).await;
+                }
+            }
+        }
+    })
+}
+
+/// What a Session stream's failure says of its Remote's Pairing, where it
+/// says the Remote failed for good.
+pub(crate) fn remote_failure_from_session_error(
+    error: &SessionStreamError,
+) -> Option<ManagedEvent> {
+    error
+        .remote_status()
+        .map(|status| ManagedEvent::RemoteFailed {
+            status,
+            message: error.to_string(),
+        })
+}
+
+#[cfg(test)]
+mod tests;

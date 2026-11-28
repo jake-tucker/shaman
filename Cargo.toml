@@ -18,6 +18,7 @@ path = "tests/relay_system.rs"
 members = [
     "crates/shaman-client",
     "crates/shaman-client-model",
+    "crates/shaman-client-runtime",
     # The desktop app, the one crate that builds Rune. It is a member so it shares the lock file and Rune's patches
     # below, and not a default member, so the checks run over the default members build none of Rune; see its
     # `AGENTS.md` for how it is checked.
@@ -36,13 +37,14 @@ members = [
 ]
 # The Relay, the protocol it shares with the Server and the way a Relay's address is written beneath it, the protocol
 # every Client shares with the Server, the readers and commands every Client reads a Server with, the model both Clients
-# draw from, what finds, starts and keeps a machine's own Server, the redeeming side of a Pairing and the schema of its
-# wire, the text and private-file helpers they share, the Icon Catalog every Client draws Icons from, and the thin
-# Client's core are linted and tested beside Shaman itself.
+# draw from and the runtime they run on, what finds, starts and keeps a machine's own Server, the redeeming side of a
+# Pairing and the schema of its wire, the text and private-file helpers they share, the Icon Catalog every Client draws
+# Icons from, and the thin Client's core are linted and tested beside Shaman itself.
 default-members = [
     ".",
     "crates/shaman-client",
     "crates/shaman-client-model",
+    "crates/shaman-client-runtime",
     "crates/shaman-icons",
     "crates/shaman-managed-client",
     "crates/shaman-pairing",
@@ -71,6 +73,7 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 shaman-build-id = { path = "crates/shaman-build-id" }
 shaman-client = { path = "crates/shaman-client" }
 shaman-client-model = { path = "crates/shaman-client-model" }
+shaman-client-runtime = { path = "crates/shaman-client-runtime" }
 shaman-icons = { path = "crates/shaman-icons" }
 shaman-managed-client = { path = "crates/shaman-managed-client" }
 shaman-pairing = { path = "crates/shaman-pairing" }
@@ -175,6 +178,8 @@ shaman-protocol = { path = "crates/shaman-protocol", features = ["test-support"]
 shaman-client = { path = "crates/shaman-client", features = ["test-support"] }
 # What the TUI's tests read of the model's workings, such as `TranscriptPlanner::plans`.
 shaman-client-model = { path = "crates/shaman-client-model", features = ["test-support"] }
+# What the TUI's own tests reach the runtime's Session stream through, such as `Runtime::adopt_for_tests`.
+shaman-client-runtime = { path = "crates/shaman-client-runtime", features = ["test-support"] }
 # The managed Client's fixtures, such as `ManagedClient::offline`, which the TUI's tests stand a client of no Server in with.
 shaman-managed-client = { path = "crates/shaman-managed-client", features = ["test-support"] }
 # The pairing fixtures, such as `IdentityMaterial::fresh`, which the Serving side's tests build a redeemer from.

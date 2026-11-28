@@ -14,7 +14,7 @@
 
 use tokio::task::JoinHandle;
 
-use crate::protocol::SessionReference;
+use shaman_protocol::SessionReference;
 
 /// One attempt to attach a Session, counted from the client's first and never
 /// reused. It rides out with the work and comes back on both success and
@@ -22,12 +22,12 @@ use crate::protocol::SessionReference;
 /// Session it is for — which is what tells the reader's second attempt at a
 /// Session apart from the first one they abandoned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct AttachOperationId(u64);
+pub(crate) struct AttachOperationId(u64);
 
 /// Whether a finished attach is still the one the reader is waiting on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
-pub(super) enum AttachOutcome {
+pub(crate) enum AttachOutcome {
     /// The reader is still on this one: apply it, and adopt the subscription
     /// it carries.
     Current,
@@ -37,7 +37,7 @@ pub(super) enum AttachOutcome {
 }
 
 impl AttachOutcome {
-    pub(super) const fn is_current(self) -> bool {
+    pub(crate) const fn is_current(self) -> bool {
         matches!(self, Self::Current)
     }
 }
@@ -50,7 +50,7 @@ impl AttachOutcome {
 /// and a pending attach is let go of outright when the client leaves for
 /// the Landing, another Workspace, or another Outlook, or when it shuts down.
 #[derive(Default)]
-pub(super) struct SessionAttach {
+pub(crate) struct SessionAttach {
     /// How many attaches this client has started, which is where the next
     /// attempt's identity comes from.
     operations: u64,
@@ -64,7 +64,7 @@ struct PendingAttach {
 }
 
 /// Letting go of attach work stops it. Dropping the coordinator — which
-/// is what leaving the run loop does — is the same act as abandoning it, so
+/// is what ending the runtime does — is the same act as abandoning it, so
 /// shutdown needs no separate path to keep a late result from landing.
 impl Drop for PendingAttach {
     fn drop(&mut self) {
@@ -78,7 +78,7 @@ impl SessionAttach {
     /// `spawn` is handed the operation identity to carry back with its result,
     /// so the work reports which navigation it was doing rather than only
     /// which Session it was for.
-    pub(super) fn begin(
+    pub(crate) fn begin(
         &mut self,
         target: SessionReference,
         spawn: impl FnOnce(SessionReference, AttachOperationId) -> JoinHandle<()>,
@@ -91,7 +91,7 @@ impl SessionAttach {
 
     /// Lets go of a pending attach, stopping the work and invalidating its
     /// result. What the reader is on is theirs to say, and they have said it.
-    pub(super) fn abandon(&mut self) {
+    pub(crate) fn abandon(&mut self) {
         self.pending = None;
     }
 
@@ -101,7 +101,7 @@ impl SessionAttach {
     /// The attempt's identity is the whole of the correlation: it is never
     /// reused, so it already says which Session the work was for and which of
     /// the reader's choices asked for it.
-    pub(super) fn settle(&mut self, operation: AttachOperationId) -> AttachOutcome {
+    pub(crate) fn settle(&mut self, operation: AttachOperationId) -> AttachOutcome {
         if self.pending.as_ref().map(|pending| pending.operation) != Some(operation) {
             return AttachOutcome::Superseded;
         }
@@ -117,7 +117,7 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::{AttachOperationId, AttachOutcome, SessionAttach};
-    use crate::protocol::{Outlook, SessionId, SessionReference};
+    use shaman_protocol::{Outlook, SessionId, SessionReference};
 
     fn session() -> SessionReference {
         SessionReference::new(Outlook::Local, SessionId::new())
@@ -186,7 +186,7 @@ mod tests {
     }
 
     /// Only the newest attempt may land, which is what decides whose snapshot
-    /// becomes the open Session and whose subscription the run loop adopts:
+    /// becomes the open Session and whose subscription the runtime adopts:
     /// B's answer is refused where C's is taken, however they are ordered.
     #[tokio::test]
     async fn opening_a_newer_session_supersedes_the_attach_already_in_flight() {
@@ -234,7 +234,7 @@ mod tests {
     }
 
     /// Nothing is left running once the client is gone, so a result cannot
-    /// outlive the run loop that would have applied it.
+    /// outlive the runtime that would have applied it.
     #[tokio::test]
     async fn shutting_down_stops_the_attach_in_flight() {
         let mut attach = SessionAttach::default();

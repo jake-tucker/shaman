@@ -5586,6 +5586,7 @@ dependencies = [
  "shaman-build-id",
  "shaman-client",
  "shaman-client-model",
+ "shaman-client-runtime",
  "shaman-icons",
  "shaman-managed-client",
  "shaman-pairing",
@@ -5660,6 +5661,22 @@ name = "shaman-client-model"
 version = "0.1.0"
 dependencies = [
  "shaman-protocol",
+]
+
+[[package]]
+name = "shaman-client-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "shaman",
+ "shaman-build-id",
+ "shaman-client-model",
+ "shaman-managed-client",
+ "shaman-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

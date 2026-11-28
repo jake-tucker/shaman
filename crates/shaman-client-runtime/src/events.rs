@@ -1,0 +1,225 @@
+//! What the runtime hands a Client: what a Server's streams said, and what
+//! each thing asked of a Server came to.
+
+use shaman_client_model::{
+    attachments::{AttachmentCheckId, ClipboardRead, PasteId, ThumbnailRequest},
+    context::ContextBreakdownRefusal,
+    events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
+    listing::SessionListRequest,
+    metrics::MetricsReadRefusal,
+    submission::PreparationAttempt,
+    workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
+};
+use shaman_protocol::{
+    AgentSelection, AgentSelectionOperationId, AttachmentDescriptor, AttachmentId,
+    ContextBreakdown, InsightsReport, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId,
+    Remote, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
+    SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceListing,
+};
+
+use crate::Client;
+
+/// One event the runtime hands its Client.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every event is the runtime's own, so boxing it would cost an allocation each"
+)]
+pub enum Event<C: Client> {
+    /// What a Server said, or what something the runtime carried out came to.
+    Runtime(RuntimeEvent),
+    /// What a thumbnail fetch [`crate::Ask::Picture`] asked for came to: the
+    /// Client's picture of the Attachment's bytes, or `None` where the fetch
+    /// or the picture failed.
+    Picture {
+        request: ThumbnailRequest,
+        attachment_id: AttachmentId,
+        ask: C::PictureAsk,
+        picture: Option<C::Picture>,
+    },
+    /// An answer to one of the Client's own requests.
+    Own(C::Answer),
+}
+
+impl<C: Client> std::fmt::Debug for Event<C>
+where
+    C::Answer: std::fmt::Debug,
+    C::PictureAsk: std::fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Runtime(event) => formatter.debug_tuple("Runtime").field(event).finish(),
+            Self::Picture {
+                request,
+                attachment_id,
+                ask,
+                picture,
+            } => formatter
+                .debug_struct("Picture")
+                .field("request", request)
+                .field("attachment_id", attachment_id)
+                .field("ask", ask)
+                .field("made", &picture.is_some())
+                .finish(),
+            Self::Own(answer) => formatter.debug_tuple("Own").field(answer).finish(),
+        }
+    }
+}
+
+/// What a Server said, or what something the runtime carried out came to.
+#[derive(Debug)]
+pub enum RuntimeEvent {
+    /// An event of the Client's own Server's lifecycle stream.
+    Lifecycle(ManagedEvent),
+    /// An event of `origin`'s catalog stream.
+    Catalog {
+        origin: Outlook,
+        event: ManagedEvent,
+    },
+    /// What the open Session's stream said of its Server's catalog as it
+    /// failed: that the Remote serving it failed for good, or that the
+    /// Session was deleted. It lands as the catalog's news would, the
+    /// catalog being behind it or never bringing it.
+    SessionStreamSaid {
+        origin: Outlook,
+        event: ManagedEvent,
+    },
+    /// An event of the open Session's stream.
+    Session(SessionEvent),
+    /// The open Session's stream dropped, and is to be subscribed to again
+    /// where the Client still has it open ([`crate::RuntimeRequest::Subscribe`]).
+    SessionStreamEnded,
+    /// An event of the per-tree subscription asked through `through`.
+    SubagentTree {
+        through: SessionReference,
+        event: SubagentTreeEvent,
+    },
+    PromptAdmitted {
+        session: SessionReference,
+        prompt_id: PromptId,
+    },
+    PromptAdmissionFailed {
+        session: SessionReference,
+        prompt_id: PromptId,
+        error: String,
+    },
+    /// The Session a creation this Client asked for made. Its stream is
+    /// subscribed to where the Client, having taken it, has it open.
+    SessionCreated(Box<SessionSnapshot>),
+    SessionCreationFailed {
+        prompt_id: PromptId,
+        code: Option<SessionErrorCode>,
+        error: String,
+    },
+    CheckoutPrepared {
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        result: Box<PrepareCheckoutResult>,
+    },
+    CheckoutPreparationFailed {
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        error: String,
+    },
+    /// The Session an attach asked for, as its Server answered. Its stream
+    /// is adopted where the Client, having taken it, has it open.
+    SessionAttached {
+        reference: SessionReference,
+        snapshot: Box<SessionSnapshot>,
+    },
+    SessionAttachFailed {
+        reference: SessionReference,
+        error: String,
+    },
+    SessionsListed {
+        request: SessionListRequest,
+        sessions: Vec<SessionListItem>,
+    },
+    SessionListingFailed {
+        request: SessionListRequest,
+        error: String,
+    },
+    WorkspacesListed {
+        request: WorkspaceListRequest,
+        listing: WorkspaceListing,
+    },
+    WorkspaceListingFailed {
+        request: WorkspaceListRequest,
+        error: String,
+    },
+    SkillsListed {
+        request: SkillCatalogRequest,
+        catalog: SkillCatalog,
+    },
+    SkillListingFailed {
+        request: SkillCatalogRequest,
+        error: String,
+    },
+    WorkspaceResolved {
+        outlook: Outlook,
+        surface: WorkspaceResolutionSurface,
+        request_id: u64,
+        result: Result<ResolvedWorkspace, String>,
+    },
+    LandingAgentSelectionConfirmed(AgentSelection),
+    LandingAgentSelectionConfirmationFailed(String),
+    AgentSelectionUpdated {
+        operation_id: AgentSelectionOperationId,
+        selection: AgentSelection,
+    },
+    AgentSelectionUpdateFailed {
+        operation_id: AgentSelectionOperationId,
+        error: String,
+    },
+    SessionMoved {
+        session: SessionReference,
+        outcome: Box<MoveOutcome>,
+    },
+    SessionMoveFailed {
+        session: SessionReference,
+        error: String,
+    },
+    /// An operation asked of the Session open as `asked_from` failed.
+    SessionOperationFailed {
+        asked_from: Option<SessionReference>,
+        error: String,
+    },
+    /// The Remotes the Client's own Server is paired with, as it listed them
+    /// on connecting, for what a Client draws beside each Remote's name.
+    RemotesKnown(Vec<Remote>),
+    ClipboardRead {
+        paste: PasteId,
+        read: ClipboardRead,
+    },
+    AttachmentUploaded {
+        paste: PasteId,
+        descriptor: AttachmentDescriptor,
+    },
+    AttachmentUploadFailed {
+        paste: PasteId,
+        reason: String,
+    },
+    AttachmentsChecked {
+        check: AttachmentCheckId,
+        result: Result<Vec<AttachmentId>, String>,
+    },
+    ContextBreakdownRead {
+        request_id: uuid::Uuid,
+        result: Result<ContextBreakdown, ContextBreakdownRefusal>,
+    },
+    UsageMetricsRead {
+        request_id: uuid::Uuid,
+        result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,
+    },
+    InsightsRead {
+        request_id: uuid::Uuid,
+        result: Result<Box<InsightsReport>, MetricsReadRefusal>,
+    },
+    /// One Origin's loss has outlived its grace.
+    GraceElapsed(Outlook),
+    /// An opening Session still loading is to say so.
+    OpeningLoadingDelayElapsed,
+    /// The Subagent tree still arriving is to say so.
+    TreeLoadingDelayElapsed,
+    /// A period of what moves of its own accord has passed.
+    Tick,
+}

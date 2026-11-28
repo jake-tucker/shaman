@@ -1,0 +1,35 @@
+[package]
+name = "shaman-client-runtime"
+# Never published; it is built into each Client that runs on it.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What a Client runs on besides its own drawing: it reads a Server's streams, carries out what a Client's model asks,
+# recovers, and keeps the timers that wake a Client (ADR-0084). It stands over the model and the managed Client and
+# names tokio, and no terminal and no window; it drives a model it does not hold, handing each event to its Client and
+# carrying out the reply. The TUI runs on it, and the desktop app will.
+
+[features]
+# What Shaman's own tests stand a runtime up with, such as the managed Client's `ManagedClient::offline`.
+test-support = ["shaman-managed-client/test-support"]
+
+[dependencies]
+shaman-client-model = { path = "../shaman-client-model" }
+shaman-managed-client = { path = "../shaman-managed-client" }
+shaman-protocol = { path = "../shaman-protocol" }
+anyhow = "1.0.99"
+tokio = { version = "1.47.1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1.18.1", features = ["v4"] }
+
+[dev-dependencies]
+# A real Server in process, with a scripted Provider, which the runtime's tests run a Client against over loopback.
+shaman = { path = "../.." }
+# Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
+# executable without hashing the whole of it.
+shaman-build-id = { path = "../shaman-build-id" }
+# `ManagedClient::offline`, a Client of no Server, which the runtime's own tests ask what reaches no Server of.
+shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
+tempfile = "3.21.0"
+tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

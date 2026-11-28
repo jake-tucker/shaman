@@ -1,30 +1,23 @@
-//! Terminal lifecycle and the async run loop: the terminal session guard, the
-//! `tokio::select!` loop that feeds the Application, and the tasks it spawns to
-//! carry out the transitions the Application returns.
+//! Terminal lifecycle and the async run loop: the terminal session guard, and
+//! the `tokio::select!` loop that reads the terminal, hands the Application
+//! each event the runtime it runs on hands out, and hands the runtime back
+//! what the Application asks, between frames.
+//!
+//! What the loop does besides the terminal — reading the Servers' streams,
+//! carrying out what a transition asks, recovering and the timers that wake
+//! it — is `shaman-client-runtime`'s, and the TUI is its first Client: it
+//! supplies the clipboard, opening a link, turning an Attachment's bytes into
+//! a thumbnail, and its own requests ([`own`]).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    future::{Future, pending},
+    future::pending,
     ops::ControlFlow,
     path::PathBuf,
     pin::Pin,
     time::{Duration, Instant},
 };
 
-use crate::{
-    managed_client::{
-        Administration, ManagedClient, ManagedEvent, RecoveryBackoff, SESSION_EVENT_CAPACITY,
-        SessionCatalogSubscription, SessionCommands, SessionEvent, SessionStreamError,
-        SessionSubscription, SubagentTreeEvent,
-    },
-    protocol::{
-        AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, CreateSessionRequest,
-        ModelCatalog, Outlook, PromptId, ResolveWorkspaceRequest, SessionDeleted, SessionId,
-        SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SettingsSnapshot,
-        SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
-        UpdateApprovalPostureRequest,
-    },
-};
+use crate::managed_client::{ManagedClient, SESSION_EVENT_CAPACITY};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::{
@@ -42,20 +35,23 @@ use ratatui::{
     Frame, Terminal,
     backend::{Backend, CrosstermBackend},
 };
+use shaman_client_model::entrance::ClientTransition;
+use shaman_client_runtime::{
+    Ask, Event, Reply, Runtime, RuntimeEvent, RuntimeRequest, RuntimeTimings, Standing, Wants,
+};
 use termina::Terminal as _;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::ClipboardContent;
+use super::WorkspaceResolutionSurface;
 use super::commands::SemanticCommandId;
-use super::session_attach::{AttachOperationId, AttachOutcome, SessionAttach};
 use super::shimmer;
-use super::state::{
-    Application, ApplicationEvent, ApplicationTransition, CommandId, ModelListRequest,
-    SettingRequest, WorkspaceListRequest, WorkspaceResolutionSurface,
-};
-use super::{EverywhereListRequest, SessionListRequest, SessionListSurface};
+use super::state::{Application, ApplicationEvent, ApplicationTransition, CommandId};
 use crate::terminal::{
     CellSize, GraphicsReply, TerminalEvents, TerminalFacts, TerminalInput, request_terminal_colors,
+};
+use own::{
+    ModelPickerResult, PairingResult, SubmissionResult, ThumbnailAsk, TuiAnswer, TuiClient,
+    TuiRequest,
 };
 
 const RECONNECT_GRACE_PERIOD: Duration = Duration::from_secs(1);
@@ -73,6 +69,7 @@ const INPUT_EVENT_BATCH: usize = 128;
 mod clipboard_reader;
 mod clipboard_thread;
 pub(super) mod frame_backend;
+mod own;
 
 /// termina's own writer is 128 bytes on Windows and 4 KiB on Unix, so a frame
 /// of a few KiB reached the console as dozens of writes and the terminal could
@@ -87,6 +84,11 @@ const FRAME_BUFFER_CAPACITY: usize = 64 * 1024;
 type TuiTerminal = Terminal<
     frame_backend::FrameBackend<CrosstermBackend<std::io::BufWriter<termina::PlatformTerminal>>>,
 >;
+
+/// The runtime the TUI runs on, and what it is handed and asked.
+type TuiRuntime = Runtime<TuiClient>;
+type TuiAsk = Ask<TuiClient>;
+type TuiEvent = Event<TuiClient>;
 
 pub async fn run(client: ManagedClient) -> Result<()> {
     let workspace =
@@ -126,522 +128,12 @@ enum Exit {
     AfterFinalFrame,
 }
 
-/// The Session-scoped work the run loop owns: the live event subscription and
-/// the tasks establishing it, attaching a Session, filling the pickers, and
-/// fetching the thumbnails its Attachments are drawn with.
-#[derive(Default)]
-struct SessionTasks {
-    subscription: Option<SessionSubscription>,
-    subscribing: Option<(SessionReference, tokio::task::JoinHandle<()>)>,
-    /// The Session attach the reader is waiting on, correlated so that
-    /// only their newest choice can land.
-    session_attach: SessionAttach,
-    /// One in-flight Session listing per surface and Origin: the picker and
-    /// Sidebar list at once, while Everywhere lets the Sidebar ask several
-    /// Servers concurrently. A fresh request supersedes only that exact
-    /// surface-and-Origin conversation.
-    listing_sessions:
-        HashMap<(SessionListSurface, Outlook), (SessionListRequest, tokio::task::JoinHandle<()>)>,
-    /// The Workspace Picker's one listing in flight, superseded by the next
-    /// opening.
-    listing_workspaces: Option<(WorkspaceListRequest, tokio::task::JoinHandle<()>)>,
-    listing_models: Option<(ModelListRequest, tokio::task::JoinHandle<()>)>,
-    listing_skills: Option<((Outlook, SkillCatalogRequest), tokio::task::JoinHandle<()>)>,
-    catalog_origins: HashMap<Outlook, tokio::task::JoinHandle<()>>,
-    /// The per-tree subscription the Aside follows, named by the Session it
-    /// was asked through.
-    subagent_tree: Option<(SessionReference, tokio::task::JoinHandle<()>)>,
-    resolving_workspaces: HashMap<WorkspaceResolutionSurface, (u64, tokio::task::JoinHandle<()>)>,
-    /// Each thumbnail fetch in flight, by the request its answer names.
-    fetching_thumbnails: HashMap<crate::tui::ThumbnailRequest, tokio::task::JoinHandle<()>>,
-}
-
-impl SessionTasks {
-    /// Drops the live subscription, leaving any attempt to establish a new one
-    /// running: the Session itself is still current.
-    fn end_subscription(&mut self) {
-        self.subscription = None;
-    }
-
-    /// Drops the live subscription along with any attempt to re-establish it,
-    /// so nothing reconnects to a Session left behind.
-    ///
-    /// A Session attach is left alone: this is also the housekeeping a client
-    /// with no Session open does, and a reader attaching one from the Landing
-    /// has no Session open yet.
-    fn detach(&mut self) {
-        self.end_subscription();
-        self.abort_subscribing();
-    }
-
-    /// The reader left the Session they were on — for the Landing, another
-    /// Workspace, or another Outlook. Nothing that was being loaded for them
-    /// is still an answer to where they are, so the Session attach goes with
-    /// the subscription.
-    fn leave_session(&mut self) {
-        self.detach();
-        self.session_attach.abandon();
-    }
-
-    fn abort_subscribing(&mut self) {
-        if let Some((_, task)) = self.subscribing.take() {
-            task.abort();
-        }
-    }
-
-    /// Keeps exactly the per-tree subscription the Aside wants: the one
-    /// asked through `wanted`, or none. A subscription asked through the same
-    /// Session is kept, whichever Session of its tree the reader moves to.
-    fn follow_subagent_tree(
-        &mut self,
-        client: &ManagedClient,
-        wanted: Option<SessionReference>,
-        events: &UnboundedSender<SubagentTreeDelivery>,
-    ) {
-        if self.subagent_tree.as_ref().map(|(through, _)| through) == wanted.as_ref() {
-            return;
-        }
-        if let Some((_, task)) = self.subagent_tree.take() {
-            task.abort();
-        }
-        let Some(through) = wanted else {
-            return;
-        };
-        let mut subscription = client
-            .session_commands_for(through.origin.clone())
-            .subscribe_subagent_tree(through.session_id);
-        let events = events.clone();
-        let forwarded = through.clone();
-        let task = tokio::spawn(async move {
-            while let Some(event) = subscription.next().await {
-                if events
-                    .send(SubagentTreeDelivery {
-                        through: forwarded.clone(),
-                        event,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-        self.subagent_tree = Some((through, task));
-    }
-
-    fn reset_skill_listing(&mut self) {
-        if let Some((_, task)) = self.listing_skills.take() {
-            task.abort();
-        }
-    }
-
-    fn fetch_thumbnail(
-        &mut self,
-        request: crate::tui::ThumbnailRequest,
-        task: tokio::task::JoinHandle<()>,
-    ) {
-        self.fetching_thumbnails.insert(request, task);
-    }
-
-    /// Aborts every thumbnail fetch whose answer `awaited` says nothing waits
-    /// on any longer — its Session left, its Outlook turned, the Setting or
-    /// the terminal changed, the label that bound it deleted — and forgets
-    /// those already answered. An answer sent before the abort is still
-    /// dropped by its request.
-    fn abort_unawaited_thumbnails(
-        &mut self,
-        awaited: impl Fn(crate::tui::ThumbnailRequest) -> bool,
-    ) {
-        self.fetching_thumbnails.retain(|request, task| {
-            let keep = awaited(*request);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-    }
-
-    fn reconcile_catalog_origins(
-        &mut self,
-        client: &ManagedClient,
-        wanted: HashSet<Outlook>,
-        events: &UnboundedSender<OriginCatalogEvent>,
-    ) {
-        self.catalog_origins.retain(|outlook, task| {
-            let keep = wanted.contains(outlook);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-        for outlook in wanted {
-            self.catalog_origins
-                .entry(outlook.clone())
-                .or_insert_with(|| {
-                    spawn_origin_catalog_forwarder(
-                        client.outlook(outlook.clone()).subscribe_catalog(),
-                        outlook,
-                        events.clone(),
-                    )
-                });
-        }
-    }
-
-    /// Replaces one Remote's recovering subscription so a reader's explicit
-    /// retry does not wait for the current backoff delay.
-    fn retry_catalog_origin(
-        &mut self,
-        client: &ManagedClient,
-        outlook: Outlook,
-        events: &UnboundedSender<OriginCatalogEvent>,
-    ) {
-        if let Some(task) = self.catalog_origins.remove(&outlook) {
-            task.abort();
-        }
-        let task = spawn_origin_catalog_forwarder(
-            client.outlook(outlook.clone()).subscribe_catalog(),
-            outlook.clone(),
-            events.clone(),
-        );
-        self.catalog_origins.insert(outlook, task);
-    }
-
-    fn resolve_workspace(
-        &mut self,
-        commands: SessionCommands,
-        outlook: Outlook,
-        surface: WorkspaceResolutionSurface,
-        request_id: u64,
-        request: ResolveWorkspaceRequest,
-        results: &UnboundedSender<WorkspaceResolutionResult>,
-    ) {
-        if !matches!(
-            surface,
-            WorkspaceResolutionSurface::Outlook
-                | WorkspaceResolutionSurface::WorktreeList
-                | WorkspaceResolutionSurface::Move
-                | WorkspaceResolutionSurface::MovePicker
-                | WorkspaceResolutionSurface::MoveWorkspace
-        ) {
-            self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
-        }
-        self.schedule_workspace_resolution(
-            outlook,
-            surface,
-            request_id,
-            async move { commands.resolve_workspace(request).await },
-            results,
-        );
-    }
-
-    /// Asks `outlook`'s Server for its Sidekick Workspace, answering as the
-    /// Sidekick resolution `request_id`; a later `/sidekick` supersedes it.
-    fn resolve_sidekick_workspace(
-        &mut self,
-        commands: SessionCommands,
-        outlook: Outlook,
-        request_id: u64,
-        results: &UnboundedSender<WorkspaceResolutionResult>,
-    ) {
-        self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
-        self.schedule_workspace_resolution(
-            outlook,
-            WorkspaceResolutionSurface::Sidekick,
-            request_id,
-            async move { commands.sidekick_workspace().await },
-            results,
-        );
-    }
-
-    /// Runs `resolution` as `surface`'s resolution `request_id`, answering on
-    /// `results`, and aborts whatever that surface was still resolving: only
-    /// its latest request is answered.
-    fn schedule_workspace_resolution(
-        &mut self,
-        outlook: Outlook,
-        surface: WorkspaceResolutionSurface,
-        request_id: u64,
-        resolution: impl Future<Output = Result<crate::protocol::ResolvedWorkspace>> + Send + 'static,
-        results: &UnboundedSender<WorkspaceResolutionResult>,
-    ) {
-        let task =
-            spawn_workspace_resolution(outlook, surface, request_id, resolution, results.clone());
-        if let Some((_, superseded)) = self
-            .resolving_workspaces
-            .insert(surface, (request_id, task))
-        {
-            superseded.abort();
-        }
-    }
-
-    fn finish_workspace_resolution(
-        &mut self,
-        surface: WorkspaceResolutionSurface,
-        request_id: u64,
-    ) {
-        if self
-            .resolving_workspaces
-            .get(&surface)
-            .is_some_and(|(active, _)| *active == request_id)
-        {
-            self.resolving_workspaces.remove(&surface);
-        }
-    }
-
-    fn cancel_workspace_resolution(&mut self, surface: WorkspaceResolutionSurface) {
-        if let Some((_, task)) = self.resolving_workspaces.remove(&surface) {
-            task.abort();
-        }
-    }
-
-    fn reset_workspace_resolutions(&mut self) {
-        for (_, (_, task)) in self.resolving_workspaces.drain() {
-            task.abort();
-        }
-    }
-
-    /// Takes over a subscription a spawned task established.
-    fn adopt(&mut self, subscription: SessionSubscription) {
-        self.subscription = Some(subscription);
-    }
-
-    /// Subscribes to `session_id`, abandoning any subscription attempt already
-    /// in flight for an earlier Session.
-    fn resubscribe(
-        &mut self,
-        commands: SessionCommands,
-        reference: SessionReference,
-        connected: &UnboundedSender<ConnectedSessionSubscription>,
-    ) {
-        self.abort_subscribing();
-        self.spawn_subscribe(commands, reference, connected);
-    }
-
-    /// Subscribes to `session_id` only when no attempt is already in flight, so
-    /// stream recovery never restarts a connection that is still retrying.
-    fn subscribe_if_idle(
-        &mut self,
-        commands: SessionCommands,
-        reference: SessionReference,
-        connected: &UnboundedSender<ConnectedSessionSubscription>,
-    ) {
-        if self.subscribing.is_none() {
-            self.spawn_subscribe(commands, reference, connected);
-        }
-    }
-
-    fn spawn_subscribe(
-        &mut self,
-        commands: SessionCommands,
-        reference: SessionReference,
-        connected: &UnboundedSender<ConnectedSessionSubscription>,
-    ) {
-        self.subscribing = Some((
-            reference.clone(),
-            spawn_session_subscription(commands, reference, connected.clone()),
-        ));
-    }
-
-    /// Forgets the subscription attempt for `session_id` now that it connected.
-    fn finish_subscribing(&mut self, reference: &SessionReference) {
-        if self
-            .subscribing
-            .as_ref()
-            .is_some_and(|(subscribing, _)| subscribing == reference)
-        {
-            self.subscribing = None;
-        }
-    }
-
-    /// Attaches to `reference`, superseding whatever attach was already in
-    /// flight: the Session the reader just chose is the one they are waiting
-    /// on. The live subscription is left alone until the target hydrates, so
-    /// the Session on screen keeps its stream throughout.
-    fn attach(
-        &mut self,
-        commands: SessionCommands,
-        reference: SessionReference,
-        results: &UnboundedSender<SessionPickerResult>,
-    ) {
-        let results = results.clone();
-        self.session_attach.begin(reference, |target, operation| {
-            spawn_session_attach(commands, target, operation, results)
-        });
-    }
-
-    /// Whether a finished attach is still the one the reader is waiting
-    /// on, forgetting it when it is.
-    fn settle_attach(&mut self, operation: AttachOperationId) -> AttachOutcome {
-        self.session_attach.settle(operation)
-    }
-
-    fn finish_listing_sessions(&mut self, request: &SessionListRequest) {
-        let key = (request.surface(), request.outlook().clone());
-        if self
-            .listing_sessions
-            .get(&key)
-            .is_some_and(|(active, _)| active == request)
-        {
-            self.listing_sessions.remove(&key);
-        }
-    }
-
-    fn finish_listing_models(&mut self, request: &ModelListRequest) {
-        finish_listing(&mut self.listing_models, request);
-    }
-
-    fn finish_listing_workspaces(&mut self, request: &WorkspaceListRequest) {
-        finish_listing(&mut self.listing_workspaces, request);
-    }
-
-    fn list_workspaces(
-        &mut self,
-        commands: SessionCommands,
-        request: WorkspaceListRequest,
-        results: &UnboundedSender<SessionPickerResult>,
-    ) {
-        let results = results.clone();
-        replace_listing(&mut self.listing_workspaces, request, |request| {
-            spawn_workspace_listing(commands, request, results)
-        });
-    }
-
-    fn list_sessions(
-        &mut self,
-        commands: SessionCommands,
-        request: SessionListRequest,
-        results: &UnboundedSender<SessionPickerResult>,
-    ) {
-        let results = results.clone();
-        let key = (request.surface(), request.outlook().clone());
-        if let Some((_, superseded)) = self.listing_sessions.remove(&key) {
-            superseded.abort();
-        }
-        let task = spawn_session_listing(commands, request.clone(), results);
-        self.listing_sessions.insert(key, (request, task));
-    }
-
-    fn list_models(
-        &mut self,
-        commands: SessionCommands,
-        request: ModelListRequest,
-        results: &UnboundedSender<ModelPickerResult>,
-    ) {
-        let results = results.clone();
-        replace_listing(&mut self.listing_models, request, |request| {
-            spawn_model_listing(commands, request, results)
-        });
-    }
-
-    fn list_skills_if_needed(
-        &mut self,
-        commands: SessionCommands,
-        outlook: Outlook,
-        request: SkillCatalogRequest,
-        results: &UnboundedSender<SkillCatalogResult>,
-    ) {
-        let qualified_request = (outlook, request);
-        if self
-            .listing_skills
-            .as_ref()
-            .is_some_and(|(active, _)| active == &qualified_request)
-        {
-            return;
-        }
-        let results = results.clone();
-        replace_listing(
-            &mut self.listing_skills,
-            qualified_request,
-            |(outlook, request)| {
-                spawn_skill_catalog_operation(
-                    commands,
-                    outlook,
-                    request,
-                    results,
-                    SkillCatalogOperation::List,
-                )
-            },
-        );
-    }
-
-    fn refresh_skills(
-        &mut self,
-        commands: SessionCommands,
-        outlook: Outlook,
-        request: SkillCatalogRequest,
-        results: &UnboundedSender<SkillCatalogResult>,
-    ) {
-        let results = results.clone();
-        replace_listing(
-            &mut self.listing_skills,
-            (outlook, request),
-            |(outlook, request)| {
-                spawn_skill_catalog_operation(
-                    commands,
-                    outlook,
-                    request,
-                    results,
-                    SkillCatalogOperation::Refresh,
-                )
-            },
-        );
-    }
-}
-
-/// The channels the run loop's spawned tasks report their results back on.
-struct TaskChannels {
-    submissions: UnboundedSender<SubmissionResult>,
-    subscriptions: UnboundedSender<ConnectedSessionSubscription>,
-    pickers: UnboundedSender<SessionPickerResult>,
-    models: UnboundedSender<ModelPickerResult>,
-    skills: UnboundedSender<SkillCatalogResult>,
-    pairing: UnboundedSender<PairingResult>,
-    workspaces: UnboundedSender<WorkspaceResolutionResult>,
-    origin_catalog: UnboundedSender<OriginCatalogEvent>,
-    subagent_trees: UnboundedSender<SubagentTreeDelivery>,
-    /// What each paste's clipboard read and image upload answered, and each
-    /// check of whether a recalled Prompt's Attachments are still stored.
-    attachments: UnboundedSender<ApplicationEvent>,
-    /// The thumbnail each Attachment fetch made, or its failure.
-    thumbnails: UnboundedSender<ApplicationEvent>,
-    /// What each Session's Provider said fills its context.
-    context_breakdowns: UnboundedSender<ApplicationEvent>,
-    /// What each Server read of its Usage Metrics, or why it would not.
-    usage_metrics: UnboundedSender<ApplicationEvent>,
-    /// What each Origin answered the rename dialog: whether it offers a
-    /// Title proposal, the proposal, and how a rename went.
-    renames: UnboundedSender<ApplicationEvent>,
-    /// What the Client's own Server answered about its Relays, and how each
-    /// login followed there ended.
-    relays: UnboundedSender<ApplicationEvent>,
-    /// What the Outlook's Server listed of each directory the Directory
-    /// Browser opened, or why it would not.
-    directories: UnboundedSender<ApplicationEvent>,
-    /// What the Client's own Server read of every Provider each time
-    /// Onboarding asked it to re-check them, or why it would not.
-    providers: UnboundedSender<ApplicationEvent>,
-}
-
-/// The run loop's mutable world: the Application it feeds, the client it sends
-/// Session commands through, the Session work it owns, and the channels its
-/// spawned tasks report back on.
+/// The run loop's mutable world: the Application it feeds, the runtime that
+/// reads its Servers and carries out what it asks, and the wakeups that are
+/// the terminal's own.
 struct RunLoop {
-    client: ManagedClient,
     application: Application,
-    /// Reads the host clipboard for pastes, off this thread.
-    clipboard_reader: clipboard_reader::ClipboardReader,
-    tasks: SessionTasks,
-    channels: TaskChannels,
-    /// One grace period per Origin presently recovering, in the order they
-    /// were armed — which is the order they come due, every grace being the
-    /// same length. A Remote's drives its banner; this machine's own Server's
-    /// drives the whole-frame modal.
-    reconnect_grace: Vec<(Outlook, Pin<Box<tokio::time::Sleep>>)>,
-    /// The optimistic shell's one-shot quiet-period wakeup, paired with its
-    /// absolute deadline so a superseding route can replace it exactly once.
-    opening_loading_delay: Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
-    /// The Aside's one-shot wakeup at the end of a tree's quiet period, so a
-    /// tree still arriving is redrawn saying Loading.
-    tree_loading_delay: Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
+    runtime: TuiRuntime,
     /// The wakeup at the composer's caret's next blink, paired with that
     /// moment. Armed only while a frame draws a caret that blinks, so a caret
     /// behind an overlay, or steady in a window without the keys, wakes
@@ -660,26 +152,11 @@ struct RunLoop {
         crate::protocol::SessionTimestamp,
         Pin<Box<tokio::time::Sleep>>,
     )>,
-    /// Armed only while something on screen animates, so animation costs an
-    /// idle TUI no wakeups (ADR 0009). Re-armed on every fire.
-    spinner_tick: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set by anything that changes what is on screen, so an event the user
     /// cannot see costs no frame.
     needs_redraw: bool,
     /// Whether the terminal is reporting the pointer's every move.
     pointer_motion: PointerMotion,
-    /// What follows the login at each Relay, by the request it answers. A
-    /// later follower there takes the place of an earlier one, which nothing
-    /// awaits any longer, and one that has answered is let go.
-    relay_followers: HashMap<String, (crate::tui::RelayRequest, tokio::task::JoinHandle<()>)>,
-    /// Which Client run this is, as it claims Notices of the Server: one for
-    /// the whole run, so a claim asked again is known for the same one.
-    notice_claimant: uuid::Uuid,
-    /// The Title proposal the rename dialog waits on, by the request it
-    /// answers, so stopping the wait abandons the request — and the Errand
-    /// behind it — rather than letting it run on unheard (see
-    /// [`Self::sync_title_proposal`]).
-    title_proposal: Option<(uuid::Uuid, tokio::task::JoinHandle<()>)>,
 }
 
 async fn run_loop(
@@ -690,74 +167,17 @@ async fn run_loop(
     mut input: TerminalEvents,
 ) -> Result<()> {
     let config_root = client.config_dir().map(PathBuf::from);
-    let (submissions, mut submission_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (subscriptions, mut subscription_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (pickers, mut picker_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (models, mut model_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (skills, mut skill_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (pairing, mut pairing_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (workspaces, mut workspace_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (origin_catalog, mut origin_catalog_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (subagent_trees, mut subagent_tree_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (attachments, mut attachment_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (thumbnails, mut thumbnail_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (context_breakdowns, mut context_breakdown_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (usage_metrics, mut usage_metrics_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (renames, mut rename_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (relays, mut relay_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (directories, mut directory_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (providers, mut provider_rx) = tokio::sync::mpsc::unbounded_channel();
     let application = Application::new(workspace, terminal_facts);
     let application = match config_root {
         Some(config_root) => application.with_config_root(config_root),
         None => application,
     };
-    let mut run = RunLoop {
-        client,
-        application,
-        clipboard_reader: clipboard_reader::ClipboardReader::new(
-            clipboard_reader::native_clipboard_source,
-        ),
-        tasks: SessionTasks::default(),
-        channels: TaskChannels {
-            submissions,
-            subscriptions,
-            pickers,
-            models,
-            skills,
-            pairing,
-            workspaces,
-            origin_catalog,
-            subagent_trees,
-            attachments,
-            thumbnails,
-            context_breakdowns,
-            usage_metrics,
-            renames,
-            relays,
-            directories,
-            providers,
-        },
-        reconnect_grace: Vec::new(),
-        opening_loading_delay: None,
-        tree_loading_delay: None,
-        caret_blink: None,
-        composer_top_change: None,
-        spinner_tick: None,
-        needs_redraw: true,
-        pointer_motion: PointerMotion::default(),
-        relay_followers: HashMap::new(),
-        notice_claimant: uuid::Uuid::new_v4(),
-        title_proposal: None,
-    };
+    let mut run = RunLoop::new(application, client);
     let mut clipboard = clipboard_thread::ClipboardThread::new(native_clipboard);
     let mut delivery = ClipboardDelivery::default();
     loop {
         run.sync_move_follow();
-        run.sync_skill_catalog();
         run.sync_title_proposal();
-        run.sync_subagent_tree();
-        run.sync_thumbnail_fetches();
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
@@ -784,13 +204,12 @@ async fn run_loop(
             tracing::warn!(%error, "could not change pointer motion reporting");
         }
         // Rendering records which animation is actually visible, including a
-        // Working Indicator that may have scrolled out of the viewport.
-        run.sync_opening_loading_delay();
-        run.sync_tree_loading_delay();
+        // Working Indicator that may have scrolled out of the viewport, so
+        // what the runtime keeps is told it once the frame is drawn.
+        run.keep();
         sync_caret_blink(&mut run.caret_blink, run.application.caret_blink_deadline());
         run.sync_composer_top_change();
-        run.sync_spinner_tick();
-        // Every arm reports through ControlFlow so the two events that can end
+        // Every arm reports through ControlFlow so the events that can end
         // the run -- a Provider shutdown and the exit command -- leave by the
         // same path as the input stream closing.
         let step = tokio::select! {
@@ -798,21 +217,8 @@ async fn run_loop(
                 copy_to_terminal(&mut TerminalOutput(terminal.backend_mut()), &text);
                 ControlFlow::Continue(())
             }
-            managed_event = run.client.next() => run.receive_managed_event(managed_event)?,
-            outlook = wait_for_reconnect_grace(&mut run.reconnect_grace) => {
-                run.expire_reconnect_grace(outlook)?
-            }
-            () = wait_for_opening_loading_delay(&mut run.opening_loading_delay) => {
-                run.reveal_opening_loading()
-            }
-            () = wait_for_opening_loading_delay(&mut run.tree_loading_delay) => {
-                // The frame reads Loading off the presentation clock, so the
-                // wakeup only has to draw it.
-                run.tree_loading_delay = None;
-                run.needs_redraw = true;
-                ControlFlow::Continue(())
-            }
-            () = wait_for_opening_loading_delay(&mut run.caret_blink) => {
+            event = run.runtime.next() => run.receive(event?)?,
+            () = wait_for_deadline(&mut run.caret_blink) => {
                 // The frame reads the caret's phase off the presentation
                 // clock, so the wakeup only has to draw it.
                 run.caret_blink = None;
@@ -822,27 +228,6 @@ async fn run_loop(
             () = wait_for_composer_top_change(&mut run.composer_top_change) => {
                 run.wake_for_composer_top_change()
             }
-            () = wait_for_spinner_tick(&mut run.spinner_tick) => run.advance_spinner(),
-            session_event = next_session_event(&mut run.tasks.subscription) => {
-                run.receive_session_event(session_event)?
-            }
-            connected = subscription_rx.recv() => run.receive_subscription(connected)?,
-            submission = submission_rx.recv() => run.receive_submission(submission)?,
-            model = model_rx.recv() => run.receive_model_listing(model)?,
-            skill = skill_rx.recv() => run.receive_skill_listing(skill)?,
-            picker = picker_rx.recv() => run.receive_session_picker(picker)?,
-            pairing = pairing_rx.recv() => run.receive_pairing_result(pairing)?,
-            workspace = workspace_rx.recv() => run.receive_workspace_result(workspace)?,
-            catalog = origin_catalog_rx.recv() => run.receive_origin_catalog(catalog)?,
-            tree = subagent_tree_rx.recv() => run.receive_subagent_tree(tree)?,
-            answer = attachment_rx.recv() => run.receive_attachment_answer(answer)?,
-            thumbnail = thumbnail_rx.recv() => run.receive_thumbnail(thumbnail)?,
-            breakdown = context_breakdown_rx.recv() => run.receive_context_breakdown(breakdown)?,
-            metrics = usage_metrics_rx.recv() => run.receive_usage_metrics(metrics)?,
-            rename = rename_rx.recv() => run.receive_rename_answer(rename)?,
-            relay = relay_rx.recv() => run.receive_relay_answer(relay)?,
-            directory = directory_rx.recv() => run.receive_directory_listing(directory)?,
-            recheck = provider_rx.recv() => run.receive_providers_recheck(recheck)?,
             input_event = input.next() => match input_event {
                 Some(Ok(event)) => run.handle_terminal_input(event, terminal.backend_mut(), &mut clipboard, &mut delivery)?,
                 Some(Err(error)) => return Err(error.into()),
@@ -865,7 +250,7 @@ async fn run_loop(
         };
         if let ControlFlow::Break(exit) = step {
             clipboard.shutdown();
-            run.clipboard_reader.shutdown();
+            run.runtime.shutdown();
             delivery.finish(&mut TerminalOutput(terminal.backend_mut()));
             return leave_run_loop(terminal, &run.application, exit);
         }
@@ -904,6 +289,26 @@ fn draw_frame<B: Backend + std::io::Write>(
 }
 
 impl RunLoop {
+    fn new(application: Application, client: ManagedClient) -> Self {
+        let standing = standing_of(&application);
+        Self {
+            application,
+            runtime: Runtime::new(
+                client,
+                TuiClient::new(),
+                standing,
+                RuntimeTimings {
+                    reconnect_grace: RECONNECT_GRACE_PERIOD,
+                    tick: shimmer::TICK_PERIOD,
+                },
+            ),
+            caret_blink: None,
+            composer_top_change: None,
+            needs_redraw: true,
+            pointer_motion: PointerMotion::default(),
+        }
+    }
+
     /// Takes in everything already waiting once an event has woken the loop,
     /// so the frame drawn next shows all of it at once rather than one frame
     /// per event.
@@ -970,17 +375,10 @@ impl RunLoop {
     /// woken the loop itself.
     fn take_ready_session_events(&mut self) -> Result<ControlFlow<Exit>> {
         for _ in 0..SESSION_EVENT_BATCH {
-            // An event can end the subscription — its stream ending, or the
-            // Session it was for going — so it is looked up afresh each time.
-            let Some(event) = self
-                .tasks
-                .subscription
-                .as_mut()
-                .and_then(SessionSubscription::try_next)
-            else {
+            let Some(event) = self.runtime.ready_session_event()? else {
                 break;
             };
-            let step = self.receive_session_event(event)?;
+            let step = self.receive(event)?;
             if step.is_break() {
                 return Ok(step);
             }
@@ -1025,185 +423,6 @@ impl RunLoop {
         }
     }
 
-    fn sync_skill_catalog(&mut self) {
-        let Some(request) = self.application.skill_catalog_request() else {
-            return;
-        };
-        if self.application.has_skill_catalog_for(&request) {
-            return;
-        }
-        self.tasks.list_skills_if_needed(
-            self.outlook_commands(),
-            self.application.outlook().clone(),
-            request,
-            &self.channels.skills,
-        );
-    }
-
-    fn sync_subagent_tree(&mut self) {
-        let wanted = self.application.subagent_tree_request();
-        self.tasks
-            .follow_subagent_tree(&self.client, wanted, &self.channels.subagent_trees);
-    }
-
-    fn sync_thumbnail_fetches(&mut self) {
-        let application = &self.application;
-        self.tasks
-            .abort_unawaited_thumbnails(|request| application.awaits_thumbnail(request));
-    }
-
-    fn receive_attachment_answer(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Attachment task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_thumbnail(&mut self, answer: Option<ApplicationEvent>) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("thumbnail task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_context_breakdown(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Context breakdown task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_usage_metrics(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Usage metrics task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_rename_answer(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("rename task channel stopped"))?;
-        if let ApplicationEvent::TitleProposed { request, .. } = &answer
-            && self
-                .title_proposal
-                .as_ref()
-                .is_some_and(|(pending, _)| pending == request)
-        {
-            self.title_proposal = None;
-        }
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_directory_listing(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Directory listing task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_providers_recheck(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Providers re-check task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_relay_answer(
-        &mut self,
-        answer: Option<ApplicationEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let answer = answer.ok_or_else(|| anyhow!("Relay task channel stopped"))?;
-        // A follower that has answered has ended, so nothing holds on to it.
-        if let ApplicationEvent::RelayLoginSettled { request, .. }
-        | ApplicationEvent::RelayLoginLost { request, .. } = &answer
-        {
-            self.relay_followers
-                .retain(|_, (follower, _)| follower != request);
-        }
-        self.needs_redraw = true;
-        let transition = self.application.handle_event(answer)?;
-        let flow = self.dispatch_transition(transition);
-        self.retry_remotes_waiting_on_relays();
-        Ok(flow)
-    }
-
-    /// Tries again at once every Remote out of reach for want of a login at
-    /// a Relay the Client has heard is logged in at again.
-    fn retry_remotes_waiting_on_relays(&mut self) {
-        for retry in self.application.take_relay_retries() {
-            let _ = self.dispatch_transition(retry);
-        }
-    }
-
-    /// Claims of the Server each Notice of a Relay needing a login the Client
-    /// has heard asked for, once a frame that could show it is drawn, to
-    /// raise it where the Server gives it this Client.
-    fn claim_relay_notices(&mut self) {
-        for id in self.application.take_offer_notice_claims() {
-            spawn_offer_notice_claim(
-                self.client.administration(),
-                id,
-                self.notice_claimant,
-                self.channels.relays.clone(),
-            );
-        }
-        for (address, lapse) in self.application.take_relay_notice_claims() {
-            spawn_relay_notice_claim(
-                self.client.administration(),
-                address,
-                lapse,
-                self.notice_claimant,
-                self.channels.relays.clone(),
-            );
-        }
-    }
-
-    /// Fetches every thumbnail the frame just drawn wanted and none is held
-    /// or coming for.
-    fn fetch_wanted_thumbnails(&mut self) {
-        loop {
-            let transition = self.application.take_attachment_fetch();
-            if transition == ApplicationTransition::Continue {
-                return;
-            }
-            let _ = self.dispatch_transition(transition);
-        }
-    }
-
-    fn receive_subagent_tree(
-        &mut self,
-        delivery: Option<SubagentTreeDelivery>,
-    ) -> Result<ControlFlow<Exit>> {
-        let delivery = delivery.ok_or_else(|| anyhow!("Subagent tree task channel stopped"))?;
-        self.needs_redraw = true;
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::SubagentTree {
-                through: delivery.through,
-                event: delivery.event,
-            })?;
-        Ok(self.dispatch_transition(transition))
-    }
-
     fn handle_input_event(
         &mut self,
         event: InputEvent,
@@ -1223,950 +442,353 @@ impl RunLoop {
         Ok(self.dispatch_transition(transition))
     }
 
-    /// Carries out the transition a terminal command produced, spawning
-    /// whatever Session command it asked for.
+    /// What the runtime is to keep as the Application now stands: the
+    /// streams it follows and the timers that wake it.
+    fn keep(&mut self) {
+        let application = &self.application;
+        let wants = Wants {
+            subagent_tree: application.subagent_tree_request(),
+            skills: application
+                .skill_catalog_request()
+                .filter(|request| !application.has_skill_catalog_for(request)),
+            thumbnails: application.awaited_thumbnails(),
+            awaiting_grace: application.origins_awaiting_grace(),
+            opening_loading: application.opening_loading_deadline(),
+            tree_loading: application.subagent_tree_loading_deadline(),
+            ticking: application.wants_spinner(),
+        };
+        self.runtime.keep(&wants);
+    }
+
+    /// Hands the runtime `asks` to carry out, with where the Application now
+    /// stands.
+    fn carry_out(&mut self, asks: Vec<TuiAsk>) -> ControlFlow<()> {
+        self.runtime
+            .carry_out(Reply::asking(standing_of(&self.application), asks))
+    }
+
+    /// Carries out the transition a terminal command produced, asking the
+    /// runtime for whatever it asks of a Server.
     fn dispatch_transition(&mut self, transition: ApplicationTransition) -> ControlFlow<Exit> {
+        let mut asks = Vec::new();
+        self.asks_for(transition, &mut asks);
+        match self.carry_out(asks) {
+            ControlFlow::Continue(()) => ControlFlow::Continue(()),
+            ControlFlow::Break(()) => ControlFlow::Break(Exit::Now),
+        }
+    }
+
+    /// What the runtime is asked to carry out for `transition`, in the order
+    /// the Application asks it, reading off the Application whatever the
+    /// asking names that the transition does not.
+    fn asks_for(&mut self, transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
+        use ApplicationTransition as Transition;
+        let runtime = |request| Ask::Runtime(request);
         match transition {
-            ApplicationTransition::Continue => {}
-            ApplicationTransition::Exit => return ControlFlow::Break(Exit::Now),
-            ApplicationTransition::SessionEnded => self.tasks.end_subscription(),
-            ApplicationTransition::DetachSession => self.tasks.leave_session(),
-            ApplicationTransition::PreviewCheckoutRemoval { request_id, target } => {
-                let outlook = self.application.outlook().clone();
-                let commands = self.client.session_commands_for(outlook.clone());
-                let results = self.channels.submissions.clone();
-                tokio::spawn(async move {
-                    let result = commands
-                        .preview_checkout_removal(*target)
-                        .await
-                        .map(|preview| crate::protocol::RemoveCheckoutResult {
-                            preview,
-                            removed: false,
-                            error: None,
-                        })
-                        .map_err(|e| e.to_string());
-                    let _ = results.send(SubmissionResult::CheckoutRemoval {
-                        outlook,
-                        request_id,
-                        result,
-                    });
-                });
-            }
-            ApplicationTransition::RemoveCheckout {
-                request_id,
-                request,
-            } => {
-                let outlook = self.application.outlook().clone();
-                let commands = self.client.session_commands_for(outlook.clone());
-                let results = self.channels.submissions.clone();
-                tokio::spawn(async move {
-                    let result = commands
-                        .remove_checkout(*request)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = results.send(SubmissionResult::CheckoutRemoval {
-                        outlook,
-                        request_id,
-                        result,
-                    });
-                });
-            }
-            ApplicationTransition::PrepareCheckout {
+            Transition::Continue => {}
+            Transition::Exit => asks.push(Ask::Exit),
+            Transition::SessionEnded => asks.push(runtime(RuntimeRequest::EndSubscription)),
+            Transition::DetachSession => asks.push(runtime(RuntimeRequest::LeaveSession)),
+            Transition::PrepareCheckout {
                 attempt_id,
                 prompt_id,
                 request,
             } => {
-                let outlook = self.application.outlook().clone();
-                let commands = self.client.session_commands_for(outlook.clone());
-                let results = self.channels.submissions.clone();
-                tokio::spawn(async move {
-                    let result = match commands.prepare_checkout(request).await {
-                        Ok(result) => SubmissionResult::CheckoutPrepared {
-                            outlook,
-                            attempt_id,
-                            prompt_id,
-                            result,
-                        },
-                        Err(error) => SubmissionResult::CheckoutPreparationFailed {
-                            outlook,
-                            attempt_id,
-                            prompt_id,
-                            error: error.to_string(),
-                        },
-                    };
-                    let _ = results.send(result);
-                });
+                let attempt = super::state::preparation_attempt(attempt_id)
+                    .expect("the TUI prepares a Worktree only as the model's attempt");
+                asks.push(Ask::Model(ClientTransition::PrepareCheckout {
+                    attempt,
+                    prompt_id,
+                    request,
+                }));
             }
-            ApplicationTransition::ReadClipboard(paste) => {
-                let answers = self.channels.attachments.clone();
-                self.clipboard_reader.read(move |read| {
-                    let _ = answers.send(ApplicationEvent::ClipboardRead { paste, read });
-                });
+            Transition::ReadClipboard(paste) => {
+                asks.push(runtime(RuntimeRequest::ReadClipboard(paste)));
             }
-            ApplicationTransition::UploadAttachment { paste, origin, png } => {
-                spawn_attachment_upload(
-                    self.client.session_commands_for(origin),
+            Transition::UploadAttachment { paste, origin, png } => {
+                asks.push(runtime(RuntimeRequest::UploadAttachment {
                     paste,
+                    origin,
                     png,
-                    self.channels.attachments.clone(),
-                );
+                }));
             }
-            ApplicationTransition::CheckAttachments {
+            Transition::CheckAttachments {
                 check,
                 origin,
                 attachments,
-            } => {
-                spawn_attachment_check(
-                    self.client.session_commands_for(origin),
-                    check,
-                    attachments,
-                    self.channels.attachments.clone(),
-                );
-            }
-            ApplicationTransition::FetchAttachment {
+            } => asks.push(runtime(RuntimeRequest::CheckAttachments {
+                check,
+                origin,
+                attachments,
+            })),
+            Transition::FetchAttachment {
                 request,
                 origin,
                 attachment_id,
                 cell_size,
                 protocol,
-            } => {
-                let task = spawn_thumbnail(
-                    self.client.session_commands_for(origin),
-                    ThumbnailAsked {
-                        request,
-                        attachment_id,
-                        cell_size,
-                        protocol,
-                    },
-                    self.channels.thumbnails.clone(),
-                );
-                self.tasks.fetch_thumbnail(request, task);
+            } => asks.push(Ask::Picture {
+                request,
+                origin,
+                attachment_id,
+                ask: ThumbnailAsk {
+                    cell_size,
+                    protocol,
+                },
+            }),
+            Transition::CreateSession(request) => {
+                asks.push(Ask::Model(ClientTransition::CreateSession(request)));
             }
-            ApplicationTransition::CreateSession(request) => {
-                let outlook = self.application.outlook().clone();
-                spawn_session_creation(
-                    self.client.session_commands_for(outlook.clone()),
-                    outlook,
-                    request,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::AdmitPrompt { session, request } => {
-                let commands = self.client.session_commands_for(session.origin.clone());
-                spawn_prompt_admission(
-                    commands,
+            Transition::AdmitPrompt { session, request } => {
+                asks.push(Ask::Model(ClientTransition::AdmitPrompt {
                     session,
                     request,
-                    self.channels.submissions.clone(),
-                );
+                }));
             }
-            ApplicationTransition::PromotePrompt { session, prompt_id } => self.spawn_operation(
-                session.clone(),
-                SessionOperation::PromotePrompt {
-                    session_id: session.session_id,
+            Transition::PromotePrompt { session, prompt_id } => {
+                asks.push(Ask::Model(ClientTransition::PromotePrompt {
+                    session,
                     prompt_id,
-                },
-            ),
-            ApplicationTransition::CancelPrompt { session, prompt_id } => self.spawn_operation(
-                session.clone(),
-                SessionOperation::CancelPrompt {
-                    session_id: session.session_id,
+                }));
+            }
+            Transition::CancelPrompt { session, prompt_id } => {
+                asks.push(Ask::Model(ClientTransition::CancelPrompt {
+                    session,
                     prompt_id,
-                },
-            ),
-            ApplicationTransition::SubmitQuestionnaire {
-                session,
-                id,
-                submission,
-            } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
+                }));
+            }
+            Transition::InterruptSession { session } => {
+                asks.push(Ask::Model(ClientTransition::InterruptSession { session }));
+            }
+            Transition::CompactSession { session, request } => {
+                asks.push(Ask::Model(ClientTransition::CompactSession {
                     session,
-                    SessionOperation::SubmitQuestionnaire {
-                        session_id,
-                        id,
-                        submission,
-                    },
-                );
+                    request,
+                }));
             }
-            ApplicationTransition::SubmitDecision {
-                session,
-                id,
-                decision,
-            } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
+            Transition::MoveSession { session, request } => {
+                asks.push(Ask::Model(ClientTransition::MoveSession {
                     session,
-                    SessionOperation::SubmitDecision {
-                        session_id,
-                        id,
-                        decision,
-                    },
-                );
+                    request,
+                }));
             }
-            ApplicationTransition::InterruptSession { session } => {
-                let session_id = session.session_id;
-                self.spawn_operation(session, SessionOperation::InterruptSession { session_id });
-            }
-            ApplicationTransition::CompactSession { session, request } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
-                    session,
-                    SessionOperation::CompactSession {
-                        session_id,
-                        request,
-                    },
-                );
-            }
-            ApplicationTransition::MoveSession { session, request } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
-                    session,
-                    SessionOperation::MoveSession {
-                        session_id,
-                        request,
-                    },
-                );
-            }
-            ApplicationTransition::ReadContextBreakdown {
+            Transition::ReadContextBreakdown {
                 session,
                 request_id,
-            } => {
-                spawn_context_breakdown_read(
-                    self.client.session_commands_for(session.origin),
-                    session.session_id,
-                    request_id,
-                    self.channels.context_breakdowns.clone(),
-                );
-            }
-            ApplicationTransition::ReadUsageMetrics {
+            } => asks.push(runtime(RuntimeRequest::ReadContextBreakdown {
+                session,
+                request_id,
+            })),
+            Transition::ReadUsageMetrics {
                 origin,
                 request_id,
                 query,
-            } => {
-                spawn_usage_metrics_read(
-                    self.client.session_commands_for(origin),
-                    query,
-                    request_id,
-                    self.channels.usage_metrics.clone(),
-                );
-            }
-            ApplicationTransition::ReadInsightsAndWorkspaces {
+            } => asks.push(runtime(RuntimeRequest::ReadUsageMetrics {
+                origin,
+                request_id,
+                query,
+            })),
+            Transition::ReadInsightsAndWorkspaces {
                 origin,
                 request_id,
                 query,
                 workspaces_request_id,
                 workspaces,
-            } => {
-                spawn_insights_read(
-                    self.client.session_commands_for(origin.clone()),
-                    query,
-                    request_id,
-                    self.channels.usage_metrics.clone(),
-                );
-                spawn_usage_metrics_read(
-                    self.client.session_commands_for(origin),
-                    workspaces,
-                    workspaces_request_id,
-                    self.channels.usage_metrics.clone(),
-                );
-            }
-            ApplicationTransition::DeleteSession(session) => {
-                let session_id = session.session_id;
-                self.spawn_operation(session, SessionOperation::DeleteSession { session_id });
-            }
-            ApplicationTransition::SettleSession { session, settled } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
-                    session,
-                    SessionOperation::SettleSession {
-                        session_id,
-                        settled,
-                    },
-                );
-            }
-            ApplicationTransition::SetSessionIcon { session, icon } => {
-                let session_id = session.session_id;
-                self.spawn_operation(
-                    session,
-                    SessionOperation::SetSessionIcon { session_id, icon },
-                );
-            }
-            ApplicationTransition::SetSessionTitle { session, title } => {
-                spawn_session_title_set(
-                    self.client.session_commands_for(session.origin.clone()),
-                    session,
-                    title,
-                    self.channels.renames.clone(),
-                );
-            }
-            ApplicationTransition::AskTitleProposalOffer { session, opening } => {
-                spawn_title_proposal_offer(
-                    self.client.session_commands_for(session.origin),
-                    session.session_id,
-                    opening,
-                    self.channels.renames.clone(),
-                );
-            }
-            ApplicationTransition::ProposeSessionTitle { session, request } => {
-                if let Some((_, previous)) = self.title_proposal.take() {
-                    previous.abort();
-                }
-                let task = spawn_title_proposal(
-                    self.client.session_commands_for(session.origin),
-                    session.session_id,
-                    request,
-                    self.channels.renames.clone(),
-                );
-                self.title_proposal = Some((request, task));
-            }
-            ApplicationTransition::SetWorkspaceIcon {
+            } => asks.push(runtime(RuntimeRequest::ReadInsightsAndWorkspaces {
                 origin,
-                workspace_id,
-                icon,
-            } => {
-                spawn_workspace_icon_set(
-                    self.client.session_commands_for(origin.clone()),
-                    origin,
-                    workspace_id,
-                    icon,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::SetRemoteIcon { name, icon } => {
-                spawn_remote_icon_set(
-                    self.client.administration(),
-                    name,
-                    icon,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::SetWorkspaceDescription {
-                origin,
-                workspace_id,
-                path,
-                description,
-            } => {
-                spawn_workspace_description_set(
-                    self.client.session_commands_for(origin.clone()),
-                    origin,
-                    workspace_id,
-                    path,
-                    description,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::SubscribeSession(_) => {
+                request_id,
+                query,
+                workspaces_request_id,
+                workspaces,
+            })),
+            Transition::SubscribeSession(_) => {
                 unreachable!("terminal input cannot end a session subscription")
             }
-            ApplicationTransition::ViewSession(reference) => {
-                spawn_session_view(
-                    self.client.session_commands_for(reference.origin.clone()),
-                    reference,
-                );
+            Transition::ViewSession(reference) => {
+                asks.push(Ask::Model(ClientTransition::ViewSession(reference)));
             }
-            ApplicationTransition::ViewAndAttachSession(reference) => {
-                self.view_and_attach(reference);
+            Transition::ViewAndAttachSession(reference) => {
+                asks.push(runtime(RuntimeRequest::ViewAndAttach(reference)));
             }
-            ApplicationTransition::AttachSession(reference) => {
-                let commands = self.client.session_commands_for(reference.origin.clone());
-                self.tasks
-                    .attach(commands, reference, &self.channels.pickers);
+            Transition::AttachSession(reference) => {
+                asks.push(runtime(RuntimeRequest::Attach(reference)));
             }
-            ApplicationTransition::ListSessions(request) => self.list_sessions(request),
-            ApplicationTransition::ListWorkspaces(request) => {
-                let commands = self.client.session_commands_for(request.outlook().clone());
-                self.tasks
-                    .list_workspaces(commands, request, &self.channels.pickers);
+            Transition::ListSessions(request) => {
+                asks.push(runtime(RuntimeRequest::ListSessions(request)));
             }
-            ApplicationTransition::ReconcileCatalogOrigins {
+            Transition::ListWorkspaces(request) => {
+                asks.push(runtime(RuntimeRequest::ListWorkspaces(request)));
+            }
+            Transition::ReconcileCatalogOrigins {
                 catalog_origins,
                 requests,
-            } => self.reconcile_catalog_origins(catalog_origins, requests),
-            ApplicationTransition::RetryCatalogOrigin(request) => {
-                let outlook = request.outlook().clone();
-                self.tasks.retry_catalog_origin(
-                    &self.client,
-                    outlook,
-                    &self.channels.origin_catalog,
-                );
-                self.list_sessions(request);
+            } => asks.push(runtime(RuntimeRequest::ReconcileCatalogOrigins {
+                catalog_origins,
+                requests,
+            })),
+            Transition::RetryCatalogOrigin(request) => {
+                asks.push(runtime(RuntimeRequest::RetryCatalogOrigin(request)));
             }
-            ApplicationTransition::ListModels(request) => {
-                let commands = self.client.session_commands_for(request.outlook().clone());
-                self.tasks
-                    .list_models(commands, request, &self.channels.models);
-            }
-            ApplicationTransition::RefreshSkills(request) => {
-                let outlook = self.application.outlook().clone();
-                self.tasks.refresh_skills(
-                    self.client.session_commands_for(outlook.clone()),
-                    outlook,
+            Transition::RefreshSkills(request) => {
+                asks.push(runtime(RuntimeRequest::RefreshSkills {
+                    outlook: self.application.outlook().clone(),
                     request,
-                    &self.channels.skills,
-                );
+                }));
             }
-            ApplicationTransition::ConfirmLandingAgentSelection(selection) => {
-                let outlook = self.application.outlook().clone();
-                spawn_landing_agent_selection_confirmation(
-                    self.client.session_commands_for(outlook.clone()),
-                    outlook,
-                    selection,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::UpdateAgentSelection { session, request } => {
-                let commands = self.client.session_commands_for(session.origin.clone());
-                spawn_agent_selection_update(
-                    commands,
+            Transition::ConfirmLandingAgentSelection(selection) => asks.push(Ask::Model(
+                ClientTransition::ConfirmLandingAgentSelection(selection),
+            )),
+            Transition::UpdateAgentSelection { session, request } => {
+                asks.push(Ask::Model(ClientTransition::UpdateAgentSelection {
                     session,
                     request,
-                    self.channels.submissions.clone(),
-                );
+                }));
             }
-            ApplicationTransition::UpdateApprovalPosture { session, request } => {
-                spawn_approval_posture_update(
-                    self.client.session_commands_for(session.origin.clone()),
-                    session,
-                    self.application.session_reference(),
-                    request,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::MutateSetting { mutation, request } => {
-                spawn_setting_mutation(
-                    self.client.administration(),
-                    mutation,
-                    request,
-                    self.channels.submissions.clone(),
-                );
-            }
-            ApplicationTransition::MarkOnboarded => {
-                spawn_onboarded_mark(self.client.administration());
-            }
-            ApplicationTransition::RecheckProviders { recheck } => {
-                spawn_providers_recheck(
-                    self.client.session_commands(),
-                    recheck,
-                    self.channels.providers.clone(),
-                );
-            }
-            ApplicationTransition::BeginServing { request } => {
-                spawn_serving_preparation(
-                    self.client.administration(),
-                    request,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::IssueInvite { request, issuance } => {
-                spawn_invite_issuance(
-                    self.client.administration(),
-                    request,
-                    issuance,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::RemovePeer(peer_id) => {
-                spawn_peer_removal(
-                    self.client.administration(),
-                    peer_id,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::RemoveRemote(name) => {
-                spawn_remote_removal(
-                    self.client.administration(),
-                    name,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::AnswerOffer { id, answer } => {
-                let commands = self.client.administration();
-                spawn_offer_act(
-                    async move { commands.answer_offer(id, answer).await },
-                    move |error| ApplicationEvent::OfferAnswered { id, error },
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::WithdrawOffer(id) => {
-                let commands = self.client.administration();
-                spawn_offer_act(
-                    async move { commands.withdraw_offer(id).await },
-                    |error| ApplicationEvent::OfferWithdrawn { error },
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::ListRelays(request) => {
-                spawn_relay_listing(
-                    self.client.administration(),
-                    request,
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::AddRelay { request, address } => {
-                spawn_relay_addition(
-                    self.client.administration(),
-                    request,
-                    address,
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::BeginRelayLogin {
-                request,
-                address,
-                afresh,
-            } => {
-                spawn_relay_login(
-                    self.client.administration(),
-                    request,
-                    address,
-                    afresh,
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::FollowRelayLogins(follows) => {
-                for follow in follows {
-                    let follower = spawn_relay_login_follower(
-                        self.client.administration(),
-                        follow.request,
-                        follow.address.clone(),
-                        self.channels.relays.clone(),
-                    );
-                    if let Some((_, earlier)) = self
-                        .relay_followers
-                        .insert(follow.address, (follow.request, follower))
-                    {
-                        earlier.abort();
-                    }
-                }
-            }
-            ApplicationTransition::RemoveRelay { request, address } => {
-                spawn_relay_removal(
-                    self.client.administration(),
-                    request,
-                    address,
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::SetRelayServeThrough {
-                request,
-                address,
-                serve_through,
-            } => {
-                spawn_relay_serve_through(
-                    self.client.administration(),
-                    request,
-                    address,
-                    serve_through,
-                    self.channels.relays.clone(),
-                );
-            }
-            ApplicationTransition::BeginConnecting => {
-                spawn_remote_listing(self.client.administration(), self.channels.pairing.clone());
-            }
-            ApplicationTransition::BeginPairing(request) => {
-                spawn_remote_listing(self.client.administration(), self.channels.pairing.clone());
-                spawn_machine_finding(
-                    self.client.administration(),
-                    request,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::FindMachines(request) => {
-                spawn_machine_finding(
-                    self.client.administration(),
-                    request,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::ListEverywhereRemotes(request_id) => {
-                spawn_everywhere_remote_listing(
-                    self.client.administration(),
-                    request_id,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::FetchShortInvite { request, fetch } => {
-                spawn_short_invite_fetch(
-                    self.client.administration(),
-                    request,
-                    fetch,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::IssueShortCode(request) => {
-                spawn_short_code_issuance(
-                    self.client.administration(),
-                    request,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::PreviewInvite { request, invite } => {
-                spawn_invite_preview(
-                    self.client.administration(),
-                    request,
-                    invite,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::RedeemInvite {
-                request,
-                redemption,
-            } => {
-                spawn_invite_redemption(
-                    self.client.administration(),
-                    request,
-                    redemption,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::TurnOutlook {
+            Transition::TurnOutlook {
                 outlook,
                 catalog_origins,
             } => {
-                self.prepare_outlook_turn(catalog_origins);
-                self.dispatch_pending_listing_after_turn();
-                self.tasks.resolve_workspace(
-                    self.client.session_commands_for(outlook.clone()),
+                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
+                self.pending_listing_after_turn(asks);
+                asks.push(runtime(RuntimeRequest::ResolveWorkspace {
                     outlook,
-                    WorkspaceResolutionSurface::Outlook,
-                    self.application
+                    surface: WorkspaceResolutionSurface::Outlook,
+                    request_id: self
+                        .application
                         .pending_workspace_resolution(WorkspaceResolutionSurface::Outlook)
                         .expect("turning outlook begins workspace resolution"),
-                    self.application.current_workspace_request(),
-                    &self.channels.workspaces,
-                );
+                    request: self.application.current_workspace_request(),
+                }));
                 // The Usage Metrics view, open over the turn, reads anew
                 // from the Server the Outlook now names.
                 let read = self.application.take_metrics_read_after_turn();
-                let _ = self.dispatch_transition(read);
+                self.asks_for(read, asks);
             }
-            ApplicationTransition::TurnOutlookAndViewAndAttach {
+            Transition::TurnOutlookAndViewAndAttach {
                 session,
                 catalog_origins,
             } => {
-                self.prepare_outlook_turn(catalog_origins);
-                self.dispatch_pending_listing_after_turn();
-                self.view_and_attach(session);
+                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
+                self.pending_listing_after_turn(asks);
+                asks.push(runtime(RuntimeRequest::ViewAndAttach(session)));
             }
-            ApplicationTransition::ResolveWorkspace {
+            Transition::ResolveWorkspace {
                 outlook,
                 surface,
                 request_id,
                 request,
-            } => {
-                self.tasks.resolve_workspace(
-                    self.client.session_commands_for(outlook.clone()),
-                    outlook,
-                    surface,
-                    request_id,
-                    request,
-                    &self.channels.workspaces,
-                );
-            }
-            ApplicationTransition::DetachSessionAndResolveWorkspace {
+            } => asks.push(runtime(RuntimeRequest::ResolveWorkspace {
+                outlook,
+                surface,
+                request_id,
+                request,
+            })),
+            Transition::DetachSessionAndResolveWorkspace {
                 outlook,
                 request_id,
                 request,
             } => {
-                self.tasks.leave_session();
-                self.tasks.resolve_workspace(
-                    self.client.session_commands_for(outlook.clone()),
+                asks.push(runtime(RuntimeRequest::LeaveSession));
+                asks.push(runtime(RuntimeRequest::ResolveWorkspace {
                     outlook,
-                    WorkspaceResolutionSurface::WorkspacePicker,
+                    surface: WorkspaceResolutionSurface::WorkspacePicker,
                     request_id,
                     request,
-                    &self.channels.workspaces,
-                );
+                }));
             }
-            ApplicationTransition::ResolveSidekickWorkspace {
+            Transition::ResolveSidekickWorkspace {
                 outlook,
                 request_id,
-            } => {
-                self.tasks.resolve_sidekick_workspace(
-                    self.client.session_commands_for(outlook.clone()),
-                    outlook,
-                    request_id,
-                    &self.channels.workspaces,
-                );
-            }
-            ApplicationTransition::CancelWorkspaceResolution(surface) => {
-                self.tasks.cancel_workspace_resolution(surface);
-            }
-            ApplicationTransition::ListDirectory {
+            } => asks.push(runtime(RuntimeRequest::ResolveSidekickWorkspace {
                 outlook,
-                listing_id,
-                request,
-            } => {
-                spawn_directory_listing(
-                    self.client.session_commands_for(outlook),
-                    listing_id,
-                    request,
-                    self.channels.directories.clone(),
-                );
+                request_id,
+            })),
+            Transition::CancelWorkspaceResolution(surface) => {
+                asks.push(runtime(RuntimeRequest::CancelWorkspaceResolution(surface)));
             }
-            ApplicationTransition::CopyToClipboard(_) => {
+            Transition::CopyToClipboard(_) => {
                 unreachable!("clipboard output is handled before task dispatch")
             }
-            ApplicationTransition::OpenHyperlink(target) => {
-                if let Err(error) = super::hyperlink::open(&target) {
-                    tracing::warn!("could not open hyperlink: {error}");
-                }
+            Transition::OpenHyperlink(target) => {
+                asks.push(runtime(RuntimeRequest::OpenLink(target)));
             }
+            own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
-        ControlFlow::Continue(())
     }
 
-    fn spawn_operation(&self, session: SessionReference, operation: SessionOperation) {
-        spawn_session_operation(
-            self.client.session_commands_for(session.origin.clone()),
-            session,
-            self.application.session_reference(),
-            operation,
-            self.channels.submissions.clone(),
-        );
-    }
-
-    fn prepare_outlook_turn(&mut self, catalog_origins: HashSet<Outlook>) {
-        self.tasks.leave_session();
-        self.tasks.reset_skill_listing();
-        self.tasks.reconcile_catalog_origins(
-            &self.client,
-            catalog_origins,
-            &self.channels.origin_catalog,
-        );
-        self.tasks.reset_workspace_resolutions();
-    }
-
-    fn dispatch_pending_listing_after_turn(&mut self) {
+    /// The listing a Sidebar left pending across an Outlook turn.
+    fn pending_listing_after_turn(&mut self, asks: &mut Vec<TuiAsk>) {
         match self.application.take_session_listing_transition() {
-            ApplicationTransition::ListSessions(request) => self.list_sessions(request),
-            ApplicationTransition::ReconcileCatalogOrigins {
-                catalog_origins,
-                requests,
-            } => self.reconcile_catalog_origins(catalog_origins, requests),
-            ApplicationTransition::ListEverywhereRemotes(request) => {
-                spawn_everywhere_remote_listing(
-                    self.client.administration(),
-                    request,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::Continue => {}
+            listing @ (ApplicationTransition::ListSessions(_)
+            | ApplicationTransition::ReconcileCatalogOrigins { .. }
+            | ApplicationTransition::ListEverywhereRemotes(_)
+            | ApplicationTransition::Continue) => self.asks_for(listing, asks),
             other => unreachable!(
                 "a sidebar pending after an outlook turn only lists sessions: {other:?}"
             ),
         }
     }
 
-    fn list_sessions(&mut self, request: SessionListRequest) {
-        let commands = self.client.session_commands_for(request.outlook().clone());
-        self.tasks
-            .list_sessions(commands, request, &self.channels.pickers);
-    }
-
-    fn view_and_attach(&mut self, reference: SessionReference) {
-        let commands = self.client.session_commands_for(reference.origin.clone());
-        spawn_session_view(commands.clone(), reference.clone());
-        self.tasks
-            .attach(commands, reference, &self.channels.pickers);
-    }
-
-    fn reconcile_catalog_origins(
-        &mut self,
-        catalog_origins: HashSet<Outlook>,
-        requests: Vec<SessionListRequest>,
-    ) {
-        self.tasks.reconcile_catalog_origins(
-            &self.client,
-            catalog_origins,
-            &self.channels.origin_catalog,
-        );
-        for request in requests {
-            self.list_sessions(request);
+    /// Tries again at once every Remote out of reach for want of a login at
+    /// a Relay the Client has heard is logged in at again.
+    fn retries_waiting_on_relays(&mut self, asks: &mut Vec<TuiAsk>) {
+        for retry in self.application.take_relay_retries() {
+            self.asks_for(retry, asks);
         }
     }
 
-    fn outlook_commands(&self) -> SessionCommands {
-        self.client
-            .session_commands_for(self.application.outlook().clone())
-    }
-
-    fn receive_managed_event(&mut self, event: Option<ManagedEvent>) -> Result<ControlFlow<Exit>> {
-        let event = event.ok_or_else(|| anyhow!("managed client stopped unexpectedly"))?;
-        if event.is_drawn_on_arrival() {
-            self.needs_redraw = true;
-        }
-        if matches!(&event, ManagedEvent::Connecting) {
-            self.tasks.reset_skill_listing();
-        }
-        // A TUI connecting is what asks the local server to discover the
-        // Models it has not yet heard from this process; the answer lands as
-        // Model Catalog events, so nothing waits on the request itself.
-        if matches!(&event, ManagedEvent::Connected(_)) {
-            let commands = self.client.session_commands();
-            tokio::spawn(async move {
-                if let Err(error) = commands.warm_models().await {
-                    tracing::warn!("could not warm the model catalog on connect: {error:#}");
-                }
-            });
-            // What the Client draws beside each Remote's name, its Icon, is
-            // the local Server's to say, and it says so in its listing.
-            spawn_remotes_known(self.client.administration(), self.channels.pairing.clone());
-        }
-        let transition = self
+    /// Claims of the Server each Notice of a Relay needing a login the Client
+    /// has heard asked for, once a frame that could show it is drawn, to
+    /// raise it where the Server gives it this Client.
+    fn claim_relay_notices(&mut self) {
+        let mut asks: Vec<TuiAsk> = self
             .application
-            .handle_event(ApplicationEvent::Managed(event))?;
-        self.sync_reconnect_grace();
-        self.retry_remotes_waiting_on_relays();
-        match transition {
-            ApplicationTransition::Continue => {}
-            ApplicationTransition::SessionEnded => self.tasks.end_subscription(),
-            // The shutdown state is worth one last frame before the screen goes.
-            ApplicationTransition::Exit => return Ok(ControlFlow::Break(Exit::AfterFinalFrame)),
-            // Connecting resolves the exact launch context on its owning
-            // Server before subsequent Workspace filters use its identity.
-            transition @ ApplicationTransition::ResolveWorkspace { .. } => {
-                let _ = self.dispatch_transition(transition);
-            }
-            // Effective settings decide whether the Sidebar opens, and an
-            // open Sidebar asks for the Sessions it lists.
-            ApplicationTransition::ListSessions(request) => self.list_sessions(request),
-            ApplicationTransition::ReconcileCatalogOrigins {
-                catalog_origins,
-                requests,
-            } => self.reconcile_catalog_origins(catalog_origins, requests),
-            ApplicationTransition::RetryCatalogOrigin(_) => {
-                unreachable!("managed events cannot explicitly retry a remote")
-            }
-            ApplicationTransition::ListEverywhereRemotes(request_id) => {
-                spawn_everywhere_remote_listing(
-                    self.client.administration(),
-                    request_id,
-                    self.channels.pairing.clone(),
-                );
-            }
-            ApplicationTransition::PreviewCheckoutRemoval { .. }
-            | ApplicationTransition::RemoveCheckout { .. }
-            | ApplicationTransition::PrepareCheckout { .. }
-            | ApplicationTransition::CreateSession(_)
-            | ApplicationTransition::DetachSession
-            | ApplicationTransition::DeleteSession(_)
-            | ApplicationTransition::SettleSession { .. }
-            | ApplicationTransition::SetSessionIcon { .. }
-            | ApplicationTransition::SetSessionTitle { .. }
-            | ApplicationTransition::AskTitleProposalOffer { .. }
-            | ApplicationTransition::ProposeSessionTitle { .. }
-            | ApplicationTransition::SetWorkspaceIcon { .. }
-            | ApplicationTransition::SetRemoteIcon { .. }
-            | ApplicationTransition::SetWorkspaceDescription { .. }
-            | ApplicationTransition::AdmitPrompt { .. }
-            | ApplicationTransition::PromotePrompt { .. }
-            | ApplicationTransition::CancelPrompt { .. }
-            | ApplicationTransition::SubmitQuestionnaire { .. }
-            | ApplicationTransition::SubmitDecision { .. }
-            | ApplicationTransition::InterruptSession { .. }
-            | ApplicationTransition::CompactSession { .. }
-            | ApplicationTransition::MoveSession { .. }
-            | ApplicationTransition::ReadContextBreakdown { .. }
-            | ApplicationTransition::ReadUsageMetrics { .. }
-            | ApplicationTransition::ReadInsightsAndWorkspaces { .. }
-            | ApplicationTransition::SubscribeSession(_)
-            | ApplicationTransition::ViewSession(_)
-            | ApplicationTransition::ViewAndAttachSession(_)
-            | ApplicationTransition::AttachSession(_)
-            | ApplicationTransition::ListModels(_)
-            | ApplicationTransition::RefreshSkills(_)
-            | ApplicationTransition::ConfirmLandingAgentSelection(_)
-            | ApplicationTransition::UpdateAgentSelection { .. }
-            | ApplicationTransition::UpdateApprovalPosture { .. }
-            | ApplicationTransition::MutateSetting { .. }
-            | ApplicationTransition::MarkOnboarded
-            | ApplicationTransition::RecheckProviders { .. }
-            | ApplicationTransition::BeginServing { .. }
-            | ApplicationTransition::IssueInvite { .. }
-            | ApplicationTransition::CopyToClipboard(_)
-            | ApplicationTransition::ReadClipboard(_)
-            | ApplicationTransition::UploadAttachment { .. }
-            | ApplicationTransition::FetchAttachment { .. }
-            | ApplicationTransition::CheckAttachments { .. }
-            | ApplicationTransition::OpenHyperlink(_)
-            | ApplicationTransition::RemovePeer(_)
-            | ApplicationTransition::RemoveRemote(_)
-            | ApplicationTransition::AnswerOffer { .. }
-            | ApplicationTransition::WithdrawOffer(_)
-            | ApplicationTransition::ListRelays(_)
-            | ApplicationTransition::AddRelay { .. }
-            | ApplicationTransition::BeginRelayLogin { .. }
-            | ApplicationTransition::FollowRelayLogins(_)
-            | ApplicationTransition::RemoveRelay { .. }
-            | ApplicationTransition::SetRelayServeThrough { .. }
-            | ApplicationTransition::BeginConnecting
-            | ApplicationTransition::BeginPairing(_)
-            | ApplicationTransition::FindMachines(_)
-            | ApplicationTransition::FetchShortInvite { .. }
-            | ApplicationTransition::IssueShortCode(_)
-            | ApplicationTransition::PreviewInvite { .. }
-            | ApplicationTransition::RedeemInvite { .. }
-            | ApplicationTransition::TurnOutlook { .. }
-            | ApplicationTransition::TurnOutlookAndViewAndAttach { .. }
-            | ApplicationTransition::DetachSessionAndResolveWorkspace { .. }
-            | ApplicationTransition::ResolveSidekickWorkspace { .. }
-            | ApplicationTransition::CancelWorkspaceResolution(_)
-            | ApplicationTransition::ListDirectory { .. }
-            | ApplicationTransition::ListWorkspaces(_) => {
-                unreachable!("managed events issue no other session command");
-            }
-        }
-        // The transition carries at most one Session command, and the Sidebar
-        // can ask to catch up on an event that already produced another one.
-        let pending = self.application.take_session_listing_transition();
-        if pending != ApplicationTransition::Continue {
-            let _ = self.dispatch_transition(pending);
-        }
-        if self.application.session_id().is_none() {
-            self.tasks.detach();
-        }
-        Ok(ControlFlow::Continue(()))
+            .take_offer_notice_claims()
+            .into_iter()
+            .map(|id| Ask::Own(TuiRequest::ClaimOfferNotice(id)))
+            .collect();
+        asks.extend(
+            self.application
+                .take_relay_notice_claims()
+                .into_iter()
+                .map(|(address, lapse)| Ask::Own(TuiRequest::ClaimRelayNotice { address, lapse })),
+        );
+        let _ = self.carry_out(asks);
     }
 
-    /// Keeps exactly one wakeup at the optimistic route's loading threshold.
-    /// Ordinary events do not move the deadline, while success, cancellation,
-    /// and superseding navigation respectively drop or replace it.
-    fn sync_opening_loading_delay(&mut self) {
-        let wanted = self.application.opening_loading_deadline();
-        let armed = self
-            .opening_loading_delay
-            .as_ref()
-            .map(|(deadline, _)| *deadline);
-        if armed == wanted {
-            return;
+    /// Fetches every thumbnail the frame just drawn wanted and none is held
+    /// or coming for.
+    fn fetch_wanted_thumbnails(&mut self) {
+        let mut asks = Vec::new();
+        loop {
+            let transition = self.application.take_attachment_fetch();
+            if transition == ApplicationTransition::Continue {
+                break;
+            }
+            self.asks_for(transition, &mut asks);
         }
-        self.opening_loading_delay = wanted.map(|deadline| {
-            (
-                deadline,
-                Box::pin(tokio::time::sleep_until(deadline.into())),
-            )
-        });
+        let _ = self.carry_out(asks);
     }
 
-    /// Keeps exactly one wakeup at the end of the Aside's quiet period for a
-    /// tree still arriving, and none once it has passed or the tree is in.
-    fn sync_tree_loading_delay(&mut self) {
-        let wanted = self.application.subagent_tree_loading_deadline();
-        let armed = self
-            .tree_loading_delay
-            .as_ref()
-            .map(|(deadline, _)| *deadline);
-        if armed == wanted {
-            return;
-        }
-        self.tree_loading_delay = wanted.map(|deadline| {
-            (
-                deadline,
-                Box::pin(tokio::time::sleep_until(deadline.into())),
-            )
-        });
+    /// Takes the Client's current Workspace along with a Move the open Session
+    /// has been heard to make, however it was heard: on its stream, in a
+    /// snapshot it was attached or reconciled to, or in a Session just created.
+    /// Called once per loop iteration, so no event can leave one unasked.
+    fn sync_move_follow(&mut self) {
+        let mut asks = Vec::new();
+        let follow = self.application.take_move_follow();
+        self.asks_for(follow, &mut asks);
+        let read = self.application.take_move_picker_read();
+        self.asks_for(read, &mut asks);
+        let _ = self.carry_out(asks);
+    }
+
+    /// Abandons the Title proposal held for the rename dialog once the dialog
+    /// no longer waits on it — stopped, closed, or its Session gone — so the
+    /// request, and the Errand behind it, never runs on unheard.
+    fn sync_title_proposal(&mut self) {
+        let awaited = self.application.awaited_title_proposal();
+        let _ = self.carry_out(vec![Ask::Own(TuiRequest::KeepTitleProposal(awaited))]);
     }
 
     /// Asks for a frame where the moment the line above the composer was
@@ -2233,171 +855,460 @@ impl RunLoop {
         ControlFlow::Continue(())
     }
 
-    fn reveal_opening_loading(&mut self) -> ControlFlow<Exit> {
-        self.opening_loading_delay = None;
-        self.needs_redraw = true;
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::OpeningLoadingDelayElapsed)
-            .expect("the opening loading delay is presentation-only");
-        debug_assert_eq!(transition, ApplicationTransition::Continue);
-        ControlFlow::Continue(())
-    }
-
-    /// Takes the Client's current Workspace along with a Move the open Session
-    /// has been heard to make, however it was heard: on its stream, in a
-    /// snapshot it was attached or reconciled to, or in a Session just created.
-    /// Called once per loop iteration, so no event can leave one unasked.
-    fn sync_move_follow(&mut self) {
-        let follow = self.application.take_move_follow();
-        if !matches!(follow, ApplicationTransition::Continue) {
-            let _ = self.dispatch_transition(follow);
-        }
-        let read = self.application.take_move_picker_read();
-        if !matches!(read, ApplicationTransition::Continue) {
-            let _ = self.dispatch_transition(read);
-        }
-    }
-
-    /// Abandons the Title proposal held for the rename dialog once the dialog
-    /// no longer waits on it — stopped, closed, or its Session gone — so the
-    /// request, and the Errand behind it, never runs on unheard.
-    fn sync_title_proposal(&mut self) {
-        let awaited = self.application.awaited_title_proposal();
-        if let Some((_, task)) = self
-            .title_proposal
-            .take_if(|(request, _)| Some(*request) != awaited)
-        {
-            task.abort();
-        }
-    }
-
-    /// Arms the presentation tick while anything on screen animates and drops it
-    /// the moment nothing does, keeping the run loop idle-by-default. Called
-    /// once per loop iteration, so every event that starts or settles work
-    /// re-decides the tick before the frame it changed draws.
-    fn sync_spinner_tick(&mut self) {
-        if self.application.wants_spinner() {
-            if self.spinner_tick.is_none() {
-                self.spinner_tick = Some(Box::pin(tokio::time::sleep(shimmer::TICK_PERIOD)));
-            }
-        } else {
-            self.spinner_tick = None;
-        }
-    }
-
-    fn advance_spinner(&mut self) -> ControlFlow<Exit> {
-        self.needs_redraw = true;
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::SpinnerTick)
-            .expect("a presentation tick is infallible");
-        debug_assert_eq!(transition, ApplicationTransition::Continue);
-        self.spinner_tick = Some(Box::pin(tokio::time::sleep(shimmer::TICK_PERIOD)));
-        ControlFlow::Continue(())
-    }
-
-    fn expire_reconnect_grace(&mut self, outlook: Outlook) -> Result<ControlFlow<Exit>> {
-        self.needs_redraw = true;
-        self.reconnect_grace.retain(|(armed, _)| armed != &outlook);
-        self.application
-            .handle_event(ApplicationEvent::ReconnectGraceElapsed(outlook))?;
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn sync_reconnect_grace(&mut self) {
-        sync_reconnect_grace(
-            &mut self.reconnect_grace,
-            &self.application.origins_awaiting_grace(),
-            RECONNECT_GRACE_PERIOD,
-        );
-    }
-
-    fn receive_session_event(
-        &mut self,
-        event: Option<std::result::Result<SessionEvent, SessionStreamError>>,
-    ) -> Result<ControlFlow<Exit>> {
-        self.needs_redraw = true;
+    /// Hands the Application one event the runtime handed out, and the
+    /// runtime what it came to.
+    fn receive(&mut self, event: TuiEvent) -> Result<ControlFlow<Exit>> {
+        let mut asks = Vec::new();
+        let mut exit = Exit::Now;
         match event {
-            Some(Ok(event)) => {
-                let transition = self
+            Event::Runtime(event) => self.receive_runtime(event, &mut asks, &mut exit)?,
+            Event::Picture {
+                request,
+                attachment_id,
+                ask,
+                picture,
+            } => {
+                self.needs_redraw = true;
+                let cell_size = ask.cell_size;
+                let answer = match picture {
+                    Some(thumbnail) => ApplicationEvent::AttachmentThumbnail {
+                        request,
+                        attachment_id,
+                        cell_size,
+                        thumbnail,
+                    },
+                    None => ApplicationEvent::AttachmentThumbnailFailed {
+                        request,
+                        attachment_id,
+                        cell_size,
+                    },
+                };
+                let transition = self.application.handle_event(answer)?;
+                self.asks_for(transition, &mut asks);
+            }
+            Event::Own(answer) => self.receive_own(answer, &mut asks)?,
+        }
+        Ok(match self.carry_out(asks) {
+            ControlFlow::Continue(()) => ControlFlow::Continue(()),
+            ControlFlow::Break(()) => ControlFlow::Break(exit),
+        })
+    }
+
+    /// Hands the Application `event`, and asks what its transition asks.
+    fn apply(&mut self, event: ApplicationEvent, asks: &mut Vec<TuiAsk>) -> Result<()> {
+        let transition = self.application.handle_event(event)?;
+        self.asks_for(transition, asks);
+        Ok(())
+    }
+
+    fn receive_runtime(
+        &mut self,
+        event: RuntimeEvent,
+        asks: &mut Vec<TuiAsk>,
+        exit: &mut Exit,
+    ) -> Result<()> {
+        match event {
+            RuntimeEvent::Lifecycle(event) => self.receive_lifecycle(event, asks, exit)?,
+            RuntimeEvent::Catalog { origin, event } => {
+                self.receive_origin_catalog(origin, event, asks)?;
+            }
+            // The stream is finished, or its Remote is; either way what it
+            // said lands as the catalog's news would, and is drawn.
+            RuntimeEvent::SessionStreamSaid { origin, event } => {
+                self.needs_redraw = true;
+                self.receive_origin_catalog(origin, event, asks)?;
+            }
+            RuntimeEvent::Session(event) => {
+                self.needs_redraw = true;
+                match self
                     .application
-                    .handle_event(ApplicationEvent::Session(event))?;
-                match transition {
-                    ApplicationTransition::Continue => {}
-                    ApplicationTransition::ViewSession(_) => {
-                        let _ = self.dispatch_transition(transition);
+                    .handle_event(ApplicationEvent::Session(event))?
+                {
+                    transition @ (ApplicationTransition::Continue
+                    | ApplicationTransition::ViewSession(_)) => {
+                        self.asks_for(transition, asks);
                     }
                     other => unreachable!(
                         "an open session event only continues or reports viewed: {other:?}"
                     ),
                 }
             }
-            Some(Err(error)) => {
-                if let Some(event) =
-                    remote_failure_from_session_error(self.application.outlook().clone(), &error)
+            // Re-established for the Session still open, leaving any attempt
+            // already in flight to finish rather than restarting.
+            RuntimeEvent::SessionStreamEnded => {
+                self.needs_redraw = true;
+                if let ApplicationTransition::SubscribeSession(reference) = self
+                    .application
+                    .handle_event(ApplicationEvent::SessionSubscriptionEnded)?
                 {
-                    return self.receive_origin_catalog(Some(event));
+                    asks.push(Ask::Runtime(RuntimeRequest::Subscribe(reference)));
                 }
-                if let Some(session_id) = error.deleted_session() {
-                    // The stream is finished, whichever Session is on screen
-                    // by now. Its news lands as the catalog's would: the
-                    // catalog may be behind it, or never bring it at all.
-                    self.tasks.end_subscription();
-                    return self.receive_origin_catalog(Some(OriginCatalogEvent {
-                        outlook: self.application.outlook().clone(),
-                        event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
-                    }));
-                }
-                if !error.is_recoverable() {
-                    return Err(error.into());
-                }
-                self.recover_session_subscription()?;
             }
-            None => self.recover_session_subscription()?,
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// Re-establishes the Session subscription after the stream dropped,
-    /// leaving any attempt already in flight to finish rather than restarting.
-    fn recover_session_subscription(&mut self) -> Result<()> {
-        self.tasks.end_subscription();
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::SessionSubscriptionEnded)?;
-        if let ApplicationTransition::SubscribeSession(session_id) = transition {
-            self.tasks.subscribe_if_idle(
-                self.client.session_commands_for(session_id.origin.clone()),
-                session_id,
-                &self.channels.subscriptions,
-            );
+            RuntimeEvent::SubagentTree { through, event } => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::SubagentTree { through, event }, asks)?;
+            }
+            RuntimeEvent::PromptAdmitted { session, prompt_id } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
+                        session,
+                        prompt_id,
+                    })?;
+            }
+            RuntimeEvent::PromptAdmissionFailed {
+                session,
+                prompt_id,
+                error,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::PromptAdmissionFailed {
+                        session,
+                        prompt_id,
+                        error,
+                    })?;
+            }
+            RuntimeEvent::SessionCreated(snapshot) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::SessionCreated(*snapshot), asks)?;
+            }
+            RuntimeEvent::SessionCreationFailed {
+                prompt_id,
+                code,
+                error,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SessionCreationFailed {
+                        prompt_id,
+                        code,
+                        error,
+                    })?;
+            }
+            RuntimeEvent::CheckoutPrepared {
+                attempt,
+                prompt_id,
+                result,
+            } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::CheckoutPrepared {
+                        attempt_id: super::state::preparation_attempt_id(attempt),
+                        prompt_id,
+                        result: *result,
+                    },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::CheckoutPreparationFailed {
+                attempt,
+                prompt_id,
+                error,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::CheckoutPreparationFailed {
+                        attempt_id: super::state::preparation_attempt_id(attempt),
+                        prompt_id,
+                        error,
+                    })?;
+            }
+            RuntimeEvent::SessionAttached {
+                reference,
+                snapshot,
+            } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::OriginSessionAttached {
+                        reference,
+                        snapshot: *snapshot,
+                    },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::SessionAttachFailed { reference, error } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::OriginSessionAttachFailed { reference, error },
+                    asks,
+                )?;
+            }
+            // A Sidebar catching up with a change it had already taken in
+            // place is answered with the listing it is already drawing, and a
+            // straggler lands nowhere at all. Neither is worth a frame to an
+            // idle TUI (ADR 0007).
+            RuntimeEvent::SessionsListed { request, sessions } => {
+                self.needs_redraw |= self
+                    .application
+                    .listing_moves_the_frame(&request, &sessions);
+                self.application
+                    .handle_event(ApplicationEvent::SessionsListed { request, sessions })?;
+            }
+            RuntimeEvent::SessionListingFailed { request, error } => {
+                self.needs_redraw |= self.application.awaits_listing(&request);
+                self.application
+                    .handle_event(ApplicationEvent::SessionListingFailed { request, error })?;
+            }
+            RuntimeEvent::WorkspacesListed { request, listing } => {
+                self.needs_redraw |= self.application.awaits_workspace_listing(&request);
+                self.application
+                    .handle_event(ApplicationEvent::WorkspacesListed { request, listing })?;
+            }
+            RuntimeEvent::WorkspaceListingFailed { request, error } => {
+                self.needs_redraw |= self.application.awaits_workspace_listing(&request);
+                self.application
+                    .handle_event(ApplicationEvent::WorkspaceListingFailed { request, error })?;
+            }
+            RuntimeEvent::SkillsListed { request, catalog } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SkillsListed { request, catalog })?;
+            }
+            RuntimeEvent::SkillListingFailed { request, error } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SkillListingFailed { request, error })?;
+            }
+            RuntimeEvent::WorkspaceResolved {
+                outlook,
+                surface,
+                request_id,
+                result,
+            } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::WorkspaceResolved {
+                        outlook,
+                        surface,
+                        request_id,
+                        result,
+                    },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::LandingAgentSelectionConfirmed(selection) => {
+                self.needs_redraw = true;
+                let transition = self
+                    .application
+                    .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(selection))?;
+                flush_landing_agent_selection(transition, asks);
+            }
+            RuntimeEvent::LandingAgentSelectionConfirmationFailed(error) => {
+                self.needs_redraw = true;
+                let transition = self.application.handle_event(
+                    ApplicationEvent::LandingAgentSelectionConfirmationFailed(error),
+                )?;
+                flush_landing_agent_selection(transition, asks);
+            }
+            RuntimeEvent::AgentSelectionUpdated {
+                operation_id,
+                selection,
+            } => {
+                self.needs_redraw = true;
+                let transition =
+                    self.application
+                        .handle_event(ApplicationEvent::AgentSelectionUpdated {
+                            operation_id,
+                            selection,
+                        })?;
+                flush_agent_selection(transition, asks);
+            }
+            RuntimeEvent::AgentSelectionUpdateFailed {
+                operation_id,
+                error,
+            } => {
+                self.needs_redraw = true;
+                let transition = self.application.handle_event(
+                    ApplicationEvent::AgentSelectionUpdateFailed {
+                        operation_id,
+                        error,
+                    },
+                )?;
+                flush_agent_selection(transition, asks);
+            }
+            RuntimeEvent::SessionMoved { session, outcome } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SessionMoved {
+                        session,
+                        outcome: *outcome,
+                    })?;
+            }
+            RuntimeEvent::SessionMoveFailed { session, error } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SessionMoveFailed { session, error })?;
+            }
+            RuntimeEvent::SessionOperationFailed { asked_from, error } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
+            }
+            RuntimeEvent::RemotesKnown(remotes) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::RemotesKnown(remotes), asks)?;
+            }
+            RuntimeEvent::ClipboardRead { paste, read } => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::ClipboardRead { paste, read }, asks)?;
+            }
+            RuntimeEvent::AttachmentUploaded { paste, descriptor } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::AttachmentUploaded { paste, descriptor },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::AttachmentUploadFailed { paste, reason } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::AttachmentUploadFailed { paste, reason },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::AttachmentsChecked { check, result } => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::AttachmentsChecked { check, result }, asks)?;
+            }
+            RuntimeEvent::ContextBreakdownRead { request_id, result } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::ContextBreakdownRead { request_id, result },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::UsageMetricsRead { request_id, result } => {
+                self.needs_redraw = true;
+                let result = result.map(|report| *report);
+                self.apply(
+                    ApplicationEvent::UsageMetricsRead { request_id, result },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::InsightsRead { request_id, result } => {
+                self.needs_redraw = true;
+                let result = result.map(|report| *report);
+                self.apply(ApplicationEvent::InsightsRead { request_id, result }, asks)?;
+            }
+            RuntimeEvent::GraceElapsed(outlook) => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::ReconnectGraceElapsed(outlook))?;
+            }
+            RuntimeEvent::OpeningLoadingDelayElapsed => {
+                self.needs_redraw = true;
+                let transition = self
+                    .application
+                    .handle_event(ApplicationEvent::OpeningLoadingDelayElapsed)
+                    .expect("the opening loading delay is presentation-only");
+                debug_assert_eq!(transition, ApplicationTransition::Continue);
+            }
+            // The frame reads Loading off the presentation clock, so the
+            // wakeup only has to draw it.
+            RuntimeEvent::TreeLoadingDelayElapsed => self.needs_redraw = true,
+            RuntimeEvent::Tick => {
+                self.needs_redraw = true;
+                let transition = self
+                    .application
+                    .handle_event(ApplicationEvent::SpinnerTick)
+                    .expect("a presentation tick is infallible");
+                debug_assert_eq!(transition, ApplicationTransition::Continue);
+            }
         }
         Ok(())
     }
 
-    /// Adopts a subscription a spawned task established. Nothing on screen
-    /// changes, so this is the one event that does not ask for a redraw.
-    fn receive_subscription(
+    fn receive_lifecycle(
         &mut self,
-        connected: Option<ConnectedSessionSubscription>,
-    ) -> Result<ControlFlow<Exit>> {
-        let connected = connected
-            .ok_or_else(|| anyhow!("Session subscription task channel stopped unexpectedly"))?;
-        self.tasks.finish_subscribing(&connected.reference);
-        if self.application.session_reference().as_ref() == Some(&connected.reference) {
-            self.tasks.adopt(connected.subscription);
+        event: crate::managed_client::ManagedEvent,
+        asks: &mut Vec<TuiAsk>,
+        exit: &mut Exit,
+    ) -> Result<()> {
+        if event.is_drawn_on_arrival() {
+            self.needs_redraw = true;
         }
-        Ok(ControlFlow::Continue(()))
+        let transition = self
+            .application
+            .handle_event(ApplicationEvent::Managed(event))?;
+        self.retries_waiting_on_relays(asks);
+        match transition {
+            // The shutdown state is worth one last frame before the screen goes.
+            ApplicationTransition::Exit => {
+                *exit = Exit::AfterFinalFrame;
+                asks.push(Ask::Exit);
+                return Ok(());
+            }
+            // Connecting resolves the exact launch context on its owning
+            // Server before subsequent Workspace filters use its identity;
+            // effective settings decide whether the Sidebar opens, and an
+            // open Sidebar asks for the Sessions it lists.
+            transition @ (ApplicationTransition::Continue
+            | ApplicationTransition::SessionEnded
+            | ApplicationTransition::ResolveWorkspace { .. }
+            | ApplicationTransition::ListSessions(_)
+            | ApplicationTransition::ReconcileCatalogOrigins { .. }
+            | ApplicationTransition::ListEverywhereRemotes(_)) => self.asks_for(transition, asks),
+            ApplicationTransition::RetryCatalogOrigin(_) => {
+                unreachable!("managed events cannot explicitly retry a remote")
+            }
+            other => unreachable!("managed events issue no other session command: {other:?}"),
+        }
+        // The transition carries at most one Session command, and the Sidebar
+        // can ask to catch up on an event that already produced another one.
+        let pending = self.application.take_session_listing_transition();
+        self.asks_for(pending, asks);
+        if self.application.session_id().is_none() {
+            asks.push(Ask::Runtime(RuntimeRequest::Detach));
+        }
+        Ok(())
+    }
+
+    fn receive_origin_catalog(
+        &mut self,
+        origin: crate::protocol::Outlook,
+        event: crate::managed_client::ManagedEvent,
+        asks: &mut Vec<TuiAsk>,
+    ) -> Result<()> {
+        if !self.application.accepts_catalog_event(&origin, &event) {
+            return Ok(());
+        }
+        self.needs_redraw |= event.is_drawn_on_arrival();
+        self.apply(
+            ApplicationEvent::OriginCatalog {
+                outlook: origin,
+                event,
+            },
+            asks,
+        )
+    }
+
+    fn receive_own(&mut self, answer: TuiAnswer, asks: &mut Vec<TuiAsk>) -> Result<()> {
+        match answer {
+            TuiAnswer::Submission(result) => self.receive_submission(result, asks),
+            TuiAnswer::Pairing(result) => self.receive_pairing_result(result, asks),
+            TuiAnswer::Models(result) => self.receive_model_listing(result),
+            TuiAnswer::Relay(answer) => {
+                self.needs_redraw = true;
+                self.apply(answer, asks)?;
+                self.retries_waiting_on_relays(asks);
+                Ok(())
+            }
+            TuiAnswer::Renamed(answer)
+            | TuiAnswer::Directory(answer)
+            | TuiAnswer::Providers(answer) => {
+                self.needs_redraw = true;
+                self.apply(answer, asks)
+            }
+        }
     }
 
     fn receive_submission(
         &mut self,
-        submission: Option<SubmissionResult>,
-    ) -> Result<ControlFlow<Exit>> {
+        submission: SubmissionResult,
+        asks: &mut Vec<TuiAsk>,
+    ) -> Result<()> {
         self.needs_redraw = true;
-        let submission = submission
-            .ok_or_else(|| anyhow!("Prompt admission task channel stopped unexpectedly"))?;
         match submission {
             SubmissionResult::CheckoutRemoval {
                 outlook,
@@ -2408,97 +1319,6 @@ impl RunLoop {
                     self.application
                         .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
                 }
-            }
-            SubmissionResult::CheckoutPrepared {
-                outlook,
-                attempt_id,
-                prompt_id,
-                result,
-            } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let transition =
-                    self.application
-                        .handle_event(ApplicationEvent::CheckoutPrepared {
-                            attempt_id,
-                            prompt_id,
-                            result,
-                        })?;
-                return Ok(self.dispatch_transition(transition));
-            }
-            SubmissionResult::CheckoutPreparationFailed {
-                outlook,
-                attempt_id,
-                prompt_id,
-                error,
-            } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                self.application
-                    .handle_event(ApplicationEvent::CheckoutPreparationFailed {
-                        attempt_id,
-                        prompt_id,
-                        error,
-                    })?;
-            }
-            SubmissionResult::SessionCreated { outlook, snapshot } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let session_id = snapshot.session.id;
-                let transition = self
-                    .application
-                    .handle_event(ApplicationEvent::SessionCreated(*snapshot))?;
-                // A reader who left this creation for another Session is
-                // watching that one. Taking its stream away for a Session they
-                // are not in would be the late answer pulling them back by
-                // another route.
-                if self
-                    .application
-                    .session_reference()
-                    .map(|session| session.session_id)
-                    == Some(session_id)
-                {
-                    self.tasks.resubscribe(
-                        self.client.session_commands_for(outlook.clone()),
-                        SessionReference::new(outlook, session_id),
-                        &self.channels.subscriptions,
-                    );
-                }
-                return Ok(self.dispatch_transition(transition));
-            }
-            SubmissionResult::PromptAdmitted { session, prompt_id } => {
-                self.application
-                    .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
-                        session,
-                        prompt_id,
-                    })?;
-            }
-            SubmissionResult::PromptDeliveryFailed {
-                outlook,
-                session,
-                prompt_id,
-                code,
-                error,
-            } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let event = match session {
-                    Some(session) => ApplicationEvent::PromptAdmissionFailed {
-                        session,
-                        prompt_id,
-                        error,
-                    },
-                    None => ApplicationEvent::SessionCreationFailed {
-                        prompt_id,
-                        code,
-                        error,
-                    },
-                };
-                self.application.handle_event(event)?;
             }
             SubmissionResult::QuestionnaireReconciled {
                 session,
@@ -2529,17 +1349,15 @@ impl RunLoop {
                         error,
                     })?;
             }
-            SubmissionResult::OperationSucceeded(session) => {
-                if self.application.outlook() != &session.origin {
-                    return Ok(ControlFlow::Continue(()));
-                }
-            }
+            SubmissionResult::OperationSucceeded => {}
             SubmissionResult::SessionSettled(session) => {
                 if self.application.session_reference().as_ref() == Some(&session) {
-                    let transition = self.application.handle_event(ApplicationEvent::Command(
-                        CommandId::InvokeSemantic(SemanticCommandId::SessionNew),
-                    ))?;
-                    return Ok(self.dispatch_transition(transition));
+                    self.apply(
+                        ApplicationEvent::Command(CommandId::InvokeSemantic(
+                            SemanticCommandId::SessionNew,
+                        )),
+                        asks,
+                    )?;
                 }
             }
             SubmissionResult::OperationFailed {
@@ -2548,25 +1366,14 @@ impl RunLoop {
                 error,
             } => {
                 if self.application.outlook() != &session.origin {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(());
                 }
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
-            // Heard whichever way the Outlook is turned: the answer is what
-            // ends the Move's being in flight, and is said only beneath the
-            // composer of the Session it was asked of.
-            SubmissionResult::SessionMoved { session, outcome } => {
-                self.application
-                    .handle_event(ApplicationEvent::SessionMoved { session, outcome })?;
-            }
-            SubmissionResult::SessionMoveFailed { session, error } => {
-                self.application
-                    .handle_event(ApplicationEvent::SessionMoveFailed { session, error })?;
-            }
             SubmissionResult::SessionDeletionFailed { session, error } => {
                 if self.application.outlook() != &session.origin {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(());
                 }
                 self.application
                     .handle_event(ApplicationEvent::SessionDeletionFailed {
@@ -2574,62 +1381,9 @@ impl RunLoop {
                         error,
                     })?;
             }
-            SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let transition = self
-                    .application
-                    .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(selection))?;
-                self.flush_landing_agent_selection(transition);
-            }
-            SubmissionResult::LandingAgentSelectionConfirmationFailed { outlook, error } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let transition = self.application.handle_event(
-                    ApplicationEvent::LandingAgentSelectionConfirmationFailed(error),
-                )?;
-                self.flush_landing_agent_selection(transition);
-            }
-            SubmissionResult::AgentSelectionUpdated {
-                session,
-                operation_id,
-                selection,
-            } => {
-                if self.application.session_reference().as_ref() != Some(&session) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let transition =
-                    self.application
-                        .handle_event(ApplicationEvent::AgentSelectionUpdated {
-                            operation_id,
-                            selection,
-                        })?;
-                self.flush_agent_selection(transition);
-            }
-            SubmissionResult::AgentSelectionUpdateFailed {
-                session,
-                operation_id,
-                error,
-            } => {
-                if self.application.session_reference().as_ref() != Some(&session) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let transition = self.application.handle_event(
-                    ApplicationEvent::AgentSelectionUpdateFailed {
-                        operation_id,
-                        error,
-                    },
-                )?;
-                self.flush_agent_selection(transition);
-            }
             // A pin landing may finish Onboarding, which marks the Server.
             SubmissionResult::SettingMutated { request } => {
-                let transition = self
-                    .application
-                    .handle_event(ApplicationEvent::SettingMutated { request })?;
-                return Ok(self.dispatch_transition(transition));
+                self.apply(ApplicationEvent::SettingMutated { request }, asks)?;
             }
             SubmissionResult::SettingMutationFailed { request, error } => {
                 self.application
@@ -2637,7 +1391,7 @@ impl RunLoop {
             }
             SubmissionResult::WorkspaceIconSetFailed { origin, error } => {
                 if self.application.outlook() != &origin {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(());
                 }
                 // A Workspace's Icon is no Session's, so whichever is open says so.
                 let asked_from = self.application.session_reference();
@@ -2672,7 +1426,7 @@ impl RunLoop {
                 error,
             } => {
                 if self.application.outlook() != &origin {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(());
                 }
                 self.application
                     .handle_event(ApplicationEvent::WorkspaceDescriptionSetFailed {
@@ -2682,49 +1436,18 @@ impl RunLoop {
                     })?;
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
-    /// Dispatches the follow-up request when settling one Agent Selection
-    /// operation released a coalesced newer selection.
-    fn flush_agent_selection(&self, transition: ApplicationTransition) {
-        if let ApplicationTransition::UpdateAgentSelection { session, request } = transition {
-            spawn_agent_selection_update(
-                self.client.session_commands_for(session.origin.clone()),
-                session,
-                request,
-                self.channels.submissions.clone(),
-            );
-        }
-    }
-
-    fn flush_landing_agent_selection(&self, transition: ApplicationTransition) {
-        if let ApplicationTransition::ConfirmLandingAgentSelection(selection) = transition {
-            let outlook = self.application.outlook().clone();
-            spawn_landing_agent_selection_confirmation(
-                self.client.session_commands_for(outlook.clone()),
-                outlook,
-                selection,
-                self.channels.submissions.clone(),
-            );
-        }
-    }
-
-    fn receive_model_listing(
-        &mut self,
-        result: Option<ModelPickerResult>,
-    ) -> Result<ControlFlow<Exit>> {
+    fn receive_model_listing(&mut self, result: ModelPickerResult) -> Result<()> {
         self.needs_redraw = true;
-        let result =
-            result.ok_or_else(|| anyhow!("Model picker task channel stopped unexpectedly"))?;
         let request = match &result {
             ModelPickerResult::Listed { request, .. }
             | ModelPickerResult::Refreshed { request, .. }
             | ModelPickerResult::Failed { request, .. } => request,
         };
         if request.outlook() != self.application.outlook() {
-            self.tasks.finish_listing_models(request);
-            return Ok(ControlFlow::Continue(()));
+            return Ok(());
         }
         match result {
             ModelPickerResult::Listed { request, catalog } => {
@@ -2732,145 +1455,22 @@ impl RunLoop {
                     .handle_event(ApplicationEvent::ModelsListed { request, catalog })?;
             }
             ModelPickerResult::Refreshed { request, catalog } => {
-                self.tasks.finish_listing_models(&request);
                 self.application
                     .handle_event(ApplicationEvent::ModelsRefreshed { request, catalog })?;
             }
             ModelPickerResult::Failed { request, error } => {
-                self.tasks.finish_listing_models(&request);
                 self.application
                     .handle_event(ApplicationEvent::ModelListingFailed { request, error })?;
             }
         }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn receive_skill_listing(
-        &mut self,
-        result: Option<SkillCatalogResult>,
-    ) -> Result<ControlFlow<Exit>> {
-        self.needs_redraw = true;
-        let result =
-            result.ok_or_else(|| anyhow!("Skill catalog task channel stopped unexpectedly"))?;
-        match result {
-            SkillCatalogResult::Listed {
-                outlook,
-                request,
-                catalog,
-            } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                self.application
-                    .handle_event(ApplicationEvent::SkillsListed { request, catalog })?;
-            }
-            SkillCatalogResult::Failed {
-                outlook,
-                request,
-                error,
-            } => {
-                if self.application.outlook() != &outlook {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                self.application
-                    .handle_event(ApplicationEvent::SkillListingFailed { request, error })?;
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn receive_session_picker(
-        &mut self,
-        result: Option<SessionPickerResult>,
-    ) -> Result<ControlFlow<Exit>> {
-        let result =
-            result.ok_or_else(|| anyhow!("Session picker task channel stopped unexpectedly"))?;
-        // An attach the reader moved on from is dropped whole, before
-        // anything reads it: its snapshot never becomes the open Session, its
-        // subscription goes with it rather than replacing the one still on
-        // screen, and its failure is never drawn at them.
-        if let SessionPickerResult::Attached { operation, .. }
-        | SessionPickerResult::AttachFailed { operation, .. } = &result
-            && !self.tasks.settle_attach(*operation).is_current()
-        {
-            return Ok(ControlFlow::Continue(()));
-        }
-        // A Sidebar catching up with a change it had already taken in place is
-        // answered with the listing it is already drawing, and a straggler
-        // lands nowhere at all. Neither is worth a frame to an idle TUI
-        // (ADR 0007); everything else the picker tasks report is.
-        self.needs_redraw |= match &result {
-            SessionPickerResult::Listed { request, sessions } => {
-                self.application.listing_moves_the_frame(request, sessions)
-            }
-            SessionPickerResult::ListingFailed { request, .. } => {
-                self.application.awaits_listing(request)
-            }
-            SessionPickerResult::WorkspacesListed { request, .. }
-            | SessionPickerResult::WorkspaceListingFailed { request, .. } => {
-                self.application.awaits_workspace_listing(request)
-            }
-            SessionPickerResult::Attached { .. } | SessionPickerResult::AttachFailed { .. } => true,
-        };
-        match result {
-            SessionPickerResult::Listed { request, sessions } => {
-                self.tasks.finish_listing_sessions(&request);
-                self.application
-                    .handle_event(ApplicationEvent::SessionsListed { request, sessions })?;
-            }
-            SessionPickerResult::ListingFailed { request, error } => {
-                self.tasks.finish_listing_sessions(&request);
-                self.application
-                    .handle_event(ApplicationEvent::SessionListingFailed { request, error })?;
-            }
-            SessionPickerResult::WorkspacesListed { request, listing } => {
-                self.tasks.finish_listing_workspaces(&request);
-                self.application
-                    .handle_event(ApplicationEvent::WorkspacesListed { request, listing })?;
-            }
-            SessionPickerResult::WorkspaceListingFailed { request, error } => {
-                self.tasks.finish_listing_workspaces(&request);
-                self.application
-                    .handle_event(ApplicationEvent::WorkspaceListingFailed { request, error })?;
-            }
-            SessionPickerResult::Attached {
-                reference,
-                snapshot,
-                subscription,
-                ..
-            } => {
-                let transition =
-                    self.application
-                        .handle_event(ApplicationEvent::OriginSessionAttached {
-                            reference: reference.clone(),
-                            snapshot: *snapshot,
-                        })?;
-                if self.application.session_reference().as_ref() == Some(&reference) {
-                    self.tasks.adopt(subscription);
-                    self.tasks.abort_subscribing();
-                }
-                return Ok(self.dispatch_transition(transition));
-            }
-            SessionPickerResult::AttachFailed {
-                reference, error, ..
-            } => {
-                let transition =
-                    self.application
-                        .handle_event(ApplicationEvent::OriginSessionAttachFailed {
-                            reference,
-                            error,
-                        })?;
-                return Ok(self.dispatch_transition(transition));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
     fn receive_pairing_result(
         &mut self,
-        result: Option<PairingResult>,
-    ) -> Result<ControlFlow<Exit>> {
-        let result = result.ok_or_else(|| anyhow!("Pairing task channel stopped unexpectedly"))?;
+        result: PairingResult,
+        asks: &mut Vec<TuiAsk>,
+    ) -> Result<()> {
         self.needs_redraw |= match &result {
             PairingResult::EverywhereRemotesListed { request, .. }
             | PairingResult::EverywhereRemoteListingFailed { request, .. } => {
@@ -2905,7 +1505,6 @@ impl RunLoop {
             }
             PairingResult::PeerRemoved(peer_id) => ApplicationEvent::PeerRemoved(peer_id),
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
-            PairingResult::RemotesKnown(remotes) => ApplicationEvent::RemotesKnown(remotes),
             PairingResult::RemoteListingFailed(error) => {
                 ApplicationEvent::RemoteListingFailed(error)
             }
@@ -2979,2088 +1578,34 @@ impl RunLoop {
                 ApplicationEvent::ServingOperationFailed(error)
             }
         };
-        let transition = self.application.handle_event(event)?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_workspace_result(
-        &mut self,
-        result: Option<WorkspaceResolutionResult>,
-    ) -> Result<ControlFlow<Exit>> {
-        self.needs_redraw = true;
-        let result = result
-            .ok_or_else(|| anyhow!("Workspace resolution task channel stopped unexpectedly"))?;
-        self.tasks
-            .finish_workspace_resolution(result.surface, result.request_id);
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::WorkspaceResolved {
-                outlook: result.outlook,
-                surface: result.surface,
-                request_id: result.request_id,
-                result: result.result,
-            })?;
-        Ok(self.dispatch_transition(transition))
-    }
-
-    fn receive_origin_catalog(
-        &mut self,
-        event: Option<OriginCatalogEvent>,
-    ) -> Result<ControlFlow<Exit>> {
-        let event = event.ok_or_else(|| anyhow!("Origin catalog task channel stopped"))?;
-        if !self
-            .application
-            .accepts_catalog_event(&event.outlook, &event.event)
-        {
-            return Ok(ControlFlow::Continue(()));
-        }
-        self.needs_redraw |= event.event.is_drawn_on_arrival();
-        let transition = self
-            .application
-            .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: event.outlook,
-                event: event.event,
-            })?;
-        self.sync_reconnect_grace();
-        Ok(self.dispatch_transition(transition))
+        self.apply(event, asks)
     }
 }
 
-/// One event from the per-tree subscription, named by the Session it was
-/// asked through so a late event from one the Aside has moved on from can be
-/// told apart.
-struct SubagentTreeDelivery {
-    through: SessionReference,
-    event: SubagentTreeEvent,
-}
-
-struct OriginCatalogEvent {
-    outlook: Outlook,
-    event: ManagedEvent,
-}
-
-fn remote_failure_from_session_error(
-    outlook: Outlook,
-    error: &SessionStreamError,
-) -> Option<OriginCatalogEvent> {
-    error.remote_status().map(|status| OriginCatalogEvent {
-        outlook,
-        event: ManagedEvent::RemoteFailed {
-            status,
-            message: error.to_string(),
-        },
-    })
-}
-
-fn spawn_origin_catalog_forwarder(
-    mut subscription: SessionCatalogSubscription,
-    outlook: Outlook,
-    events: UnboundedSender<OriginCatalogEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(event) = subscription.next().await {
-            if events
-                .send(OriginCatalogEvent {
-                    outlook: outlook.clone(),
-                    event,
-                })
-                .is_err()
-            {
-                return;
-            }
-        }
-    })
-}
-
-struct WorkspaceResolutionResult {
-    outlook: Outlook,
-    surface: WorkspaceResolutionSurface,
-    request_id: u64,
-    result: std::result::Result<crate::protocol::ResolvedWorkspace, String>,
-}
-
-fn spawn_workspace_resolution(
-    outlook: Outlook,
-    surface: WorkspaceResolutionSurface,
-    request_id: u64,
-    resolution: impl Future<Output = Result<crate::protocol::ResolvedWorkspace>> + Send + 'static,
-    results: UnboundedSender<WorkspaceResolutionResult>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = resolution.await.map_err(|error| error.to_string());
-        let _ = results.send(WorkspaceResolutionResult {
-            outlook,
-            surface,
-            request_id,
-            result,
-        });
-    })
-}
-
-enum PairingResult {
-    Prepared {
-        request: crate::tui::ServeRequest,
-        settings: Option<Box<SettingsSnapshot>>,
-        candidates: Vec<crate::protocol::Way>,
-    },
-    PreparationFailed {
-        request: crate::tui::ServeRequest,
-        error: String,
-    },
-    InviteIssued {
-        request: crate::tui::ServeRequest,
-        invite: crate::protocol::IssuedInvite,
-        peers: Vec<crate::protocol::Peer>,
-    },
-    InviteIssuanceFailed {
-        request: crate::tui::ServeRequest,
-        error: String,
-    },
-    PeerRemoved(String),
-    RemotesListed(Vec<crate::protocol::Remote>),
-    RemoteListingFailed(String),
-    /// The Remotes listed as the Client connected, for what it draws beside
-    /// their names rather than for any surface listing them.
-    RemotesKnown(Vec<crate::protocol::Remote>),
-    MachineRelaysKnown {
-        request: crate::tui::ConnectRequest,
-        relays: Vec<String>,
-    },
-    RelayMachinesAnswered {
-        request: crate::tui::ConnectRequest,
-        machines: crate::protocol::RelayMachines,
-    },
-    EverywhereRemotesListed {
-        request: EverywhereListRequest,
-        remotes: Vec<crate::protocol::Remote>,
-    },
-    EverywhereRemoteListingFailed {
-        request: EverywhereListRequest,
-        error: String,
-    },
-    ShortInviteDelivered {
-        request: crate::tui::ConnectRequest,
-        delivered: crate::protocol::DeliveredInvite,
-    },
-    ShortInviteFailed {
-        request: crate::tui::ConnectRequest,
-        error: String,
-        code_gone: bool,
-    },
-    ShortCodeIssued {
-        request: crate::tui::ServeRequest,
-        code: crate::protocol::IssuedShortCode,
-    },
-    ShortCodeIssuanceFailed {
-        request: crate::tui::ServeRequest,
-        error: String,
-    },
-    InvitePreviewed {
-        request: crate::tui::ConnectRequest,
-        invite: crate::protocol::InviteText,
-        preview: crate::protocol::InvitePreview,
-    },
-    InvitePreviewFailed {
-        request: crate::tui::ConnectRequest,
-        invite: crate::protocol::InviteText,
-        error: String,
-    },
-    RemoteRedeemed {
-        request: crate::tui::ConnectRequest,
-        remote: crate::protocol::Remote,
-    },
-    InviteRedemptionFailed {
-        request: crate::tui::ConnectRequest,
-        error: String,
-        login_needed_at: Option<String>,
-    },
-    RemoteRemoved {
-        name: String,
-        result: Result<crate::protocol::RemoteRemoval, String>,
-    },
-    RemoteProbed {
-        name: String,
-        result: Result<crate::protocol::RemoteHealth, String>,
-    },
-    OperationFailed(String),
-}
-
-fn spawn_invite_redemption(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    redemption: crate::protocol::RedeemInviteRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.redeem_invite(redemption).await {
-            Ok(remote) => PairingResult::RemoteRedeemed { request, remote },
-            Err(error) => PairingResult::InviteRedemptionFailed {
-                request,
-                login_needed_at: relay_login_needed(&error),
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// The Relay a refusal says a login is needed at, where that is why: what
-/// the Server's typed reason names, never what its words say.
-fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
-    match error
-        .downcast_ref::<crate::protocol::SessionError>()?
-        .unreachable
-        .as_ref()?
-    {
-        crate::protocol::UnreachableReason::RelayLoginNeeded { relay } => Some(relay.clone()),
-        crate::protocol::UnreachableReason::RelayCapReached { .. }
-        | crate::protocol::UnreachableReason::RelayDifferentAccounts { .. } => None,
-        crate::protocol::UnreachableReason::Unknown => None,
+/// Where the Application stands, as the runtime reads its Servers' answers.
+fn standing_of(application: &Application) -> Standing {
+    Standing {
+        outlook: application.outlook().clone(),
+        session: application.session_reference(),
     }
 }
 
-/// Makes the one attempt a reader asked for by typing a machine's code. Nothing
-/// here or above it asks again: only the reader does.
-fn spawn_short_invite_fetch(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    fetch: crate::protocol::FetchShortInviteRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.fetch_short_invite(fetch).await {
-            Ok(delivered) => PairingResult::ShortInviteDelivered { request, delivered },
-            Err(error) => PairingResult::ShortInviteFailed {
-                request,
-                // Its one try used, or no such code live, which every remedy
-                // answers with a different code: typed again, this one could
-                // only burn that. Where nothing was tried, it is still good.
-                code_gone: error
-                    .downcast_ref::<crate::protocol::SessionError>()
-                    .is_some_and(|error| {
-                        matches!(
-                            error.code,
-                            crate::protocol::SessionErrorCode::ShortCodeDead
-                                | crate::protocol::SessionErrorCode::ShortCodeKeyMismatch
-                                | crate::protocol::SessionErrorCode::ShortCodeNotLive
-                        )
-                    }),
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_short_code_issuance(
-    commands: Administration,
-    request: crate::tui::ServeRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.new_short_code().await {
-            Ok(code) => PairingResult::ShortCodeIssued { request, code },
-            Err(error) => PairingResult::ShortCodeIssuanceFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_invite_preview(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    invite: crate::protocol::InviteText,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.preview_invite(invite.clone()).await {
-            Ok(preview) => PairingResult::InvitePreviewed {
-                request,
-                invite,
-                preview,
-            },
-            Err(error) => PairingResult::InvitePreviewFailed {
-                request,
-                invite,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// Asks the Client's own Server which Relays it holds, then each of them on
-/// its own which machines are logged in there, so none is held up by another.
-/// The Server holds each to its answer budget, and says how each answered. A
-/// Server that cannot say which it holds leaves `/pair` to the Invite alone.
-fn spawn_machine_finding(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let relays: Vec<String> = commands.list_relays().await.map_or_else(
-            |_| Vec::new(),
-            |listing| {
-                listing
-                    .relays
-                    .into_iter()
-                    .map(|relay| relay.address)
-                    .collect()
-            },
-        );
-        let _ = results.send(PairingResult::MachineRelaysKnown {
-            request,
-            relays: relays.clone(),
-        });
-        for address in relays {
-            let commands = commands.clone();
-            let results = results.clone();
-            tokio::spawn(async move {
-                let machines = match commands.list_relay_machines(&address).await {
-                    Ok(machines) => machines,
-                    Err(error) => crate::protocol::RelayMachines {
-                        address,
-                        answer: crate::protocol::RelayMachinesAnswer::Unreachable {
-                            message: error.to_string(),
-                        },
-                    },
-                };
-                let _ = results.send(PairingResult::RelayMachinesAnswered { request, machines });
-            });
-        }
-    });
-}
-
-fn spawn_remote_listing(commands: Administration, results: UnboundedSender<PairingResult>) {
-    tokio::spawn(async move {
-        let remotes = match commands.list_remotes().await {
-            Ok(remotes) => remotes,
-            Err(error) => {
-                let _ = results.send(PairingResult::RemoteListingFailed(error.to_string()));
-                return;
-            }
-        };
-        if results
-            .send(PairingResult::RemotesListed(remotes.clone()))
-            .is_err()
-        {
-            return;
-        }
-        let mut probes = futures_util::stream::iter(remotes)
-            .map(|remote| {
-                let commands = commands.clone();
-                async move {
-                    let result = commands
-                        .probe_remote(&remote.name)
-                        .await
-                        .map_err(|error| error.to_string());
-                    (remote.name, result)
-                }
-            })
-            .buffer_unordered(8);
-        while let Some((name, result)) = probes.next().await {
-            if results
-                .send(PairingResult::RemoteProbed { name, result })
-                .is_err()
-            {
-                return;
-            }
-        }
-    });
-}
-
-/// Lists the Remotes the Client's own Server is paired with for what the
-/// Client draws beside their names. A listing that fails leaves the Remotes
-/// drawn as they were, beside the plain monitor where none was known.
-fn spawn_remotes_known(commands: Administration, results: UnboundedSender<PairingResult>) {
-    tokio::spawn(async move {
-        match commands.list_remotes().await {
-            Ok(remotes) => {
-                let _ = results.send(PairingResult::RemotesKnown(remotes));
-            }
-            Err(error) => tracing::warn!("could not list remotes on connect: {error:#}"),
-        }
-    });
-}
-
-fn spawn_everywhere_remote_listing(
-    commands: Administration,
-    request: EverywhereListRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.list_remotes().await {
-            Ok(remotes) => PairingResult::EverywhereRemotesListed { request, remotes },
-            Err(error) => PairingResult::EverywhereRemoteListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_serving_preparation(
-    commands: Administration,
-    request: crate::tui::ServeRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.prepare_serving().await {
-            Ok(preparation) => PairingResult::Prepared {
-                request,
-                settings: preparation.settings.map(Box::new),
-                candidates: preparation.addresses,
-            },
-            Err(error) => PairingResult::PreparationFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_invite_issuance(
-    commands: Administration,
-    request: crate::tui::ServeRequest,
-    issuance: crate::protocol::IssueInviteRequest,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = async {
-            let invite = commands.issue_invite(issuance).await?;
-            let peers = commands.list_peers().await?;
-            Ok::<_, anyhow::Error>(PairingResult::InviteIssued {
-                request,
-                invite,
-                peers,
-            })
-        }
-        .await
-        .unwrap_or_else(|error| PairingResult::InviteIssuanceFailed {
-            request,
-            error: error.to_string(),
-        });
-        let _ = results.send(result);
-    });
-}
-
-/// Ends the Pairing with one Remote. The local Server forgets it either way;
-/// the answer says whether the Remote itself acknowledged in time.
-fn spawn_remote_removal(
-    commands: Administration,
-    name: String,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .remove_remote(&name)
-            .await
-            .map_err(|error| error.to_string());
-        let _ = results.send(PairingResult::RemoteRemoved { name, result });
-    });
-}
-
-fn spawn_peer_removal(
-    commands: Administration,
-    peer_id: String,
-    results: UnboundedSender<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .remove_peer(&peer_id)
-            .await
-            .map(|()| PairingResult::PeerRemoved(peer_id))
-            .unwrap_or_else(|error| PairingResult::OperationFailed(error.to_string()));
-        let _ = results.send(result);
-    });
-}
-
-/// Asks the Client's own Server for its Relays — never a Remote's, whichever
-/// way the Outlook is turned.
-fn spawn_relay_listing(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.list_relays().await {
-            Ok(listing) => ApplicationEvent::RelaysListed { request, listing },
-            Err(error) => ApplicationEvent::RelayListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-fn spawn_relay_addition(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.add_relay(address).await {
-            Ok(relay) => ApplicationEvent::RelayAdded { request, relay },
-            Err(error) => ApplicationEvent::RelayAdditionFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// Has the Client's own Server log in at a Relay. It decides whether that begins
-/// a login, and carries one out from there, so it outlives this Client.
-fn spawn_relay_login(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    afresh: bool,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.log_in_at_relay(&address, afresh).await {
-            Ok(lead) => match lead.standing {
-                crate::protocol::RelayLoginStanding::Begun { login }
-                | crate::protocol::RelayLoginStanding::UnderWay { login } => {
-                    ApplicationEvent::RelayLoginBegun { request, login }
-                }
-                crate::protocol::RelayLoginStanding::Standing { relay } => {
-                    ApplicationEvent::RelayLoginStands { request, relay }
-                }
-            },
-            Err(error) => ApplicationEvent::RelayLoginNotBegun {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// Follows the latest login at a Relay until the Server reports it ended.
-fn spawn_relay_login_follower(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    answers: UnboundedSender<ApplicationEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let answer = match commands.follow_relay_login(&address).await {
-            Ok(login) => ApplicationEvent::RelayLoginSettled { request, login },
-            Err(error) => ApplicationEvent::RelayLoginLost {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    })
-}
-
-/// Removes a Relay from the Client's own Server, which asks the Relay to
-/// forget its Login there and forgets the Relay either way.
-fn spawn_relay_removal(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .remove_relay(&address)
-            .await
-            .map_err(|error| error.to_string());
-        let _ = answers.send(ApplicationEvent::RelayRemoved { request, result });
-    });
-}
-
-/// Chooses whether the Client's own Server Serves through a Relay, answering
-/// the Relay as it then stands.
-fn spawn_relay_serve_through(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    serve_through: bool,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands
-            .set_relay_serve_through(&address, serve_through)
-            .await
-        {
-            Ok(relay) => ApplicationEvent::RelayServeThroughSet { request, relay },
-            Err(error) => ApplicationEvent::RelayServeThroughFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// How often the Server is told again of a Notice raised that it has yet to
-/// hear of: each wait twice the last, from `first`, up to `longest`.
-#[derive(Clone, Copy, Debug)]
-struct TellingPace {
-    first: Duration,
-    longest: Duration,
-}
-
-const TELLING_PACE: TellingPace = TellingPace {
-    first: Duration::from_secs(1),
-    longest: Duration::from_secs(30),
-};
-
-/// What came of telling the Server once.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Told {
-    /// It heard, or there is nothing left to tell it: the Relay or the offer
-    /// is gone.
-    Heard,
-    /// It did not hear — it could not store it, or was not reached — and is
-    /// to be told again.
-    Unheard,
-}
-
-impl Told {
-    fn of<T>(result: &anyhow::Result<T>) -> Self {
-        match result {
-            Ok(_) => Self::Heard,
-            Err(error)
-                if error
-                    .downcast_ref::<crate::protocol::SessionError>()
-                    .is_some_and(|refused| {
-                        matches!(
-                            refused.code,
-                            crate::protocol::SessionErrorCode::RelayNotFound
-                                | crate::protocol::SessionErrorCode::OfferNotFound
-                        )
-                    }) =>
-            {
-                Self::Heard
-            }
-            Err(_) => Self::Unheard,
-        }
-    }
-}
-
-/// Tells the Server by `tell` until it hears, waiting between tries as
-/// `pace` says.
-async fn tell_until_heard<Tell, Telling>(mut tell: Tell, pace: TellingPace)
-where
-    Tell: FnMut() -> Telling,
-    Telling: std::future::Future<Output = Told>,
-{
-    let mut wait = pace.first;
-    while tell().await == Told::Unheard {
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(pace.longest);
-    }
-}
-
-/// Claims of the Client's own Server, as the Client run `claimant`, the Notice
-/// of the offer to pair back `id`, again and again while it does not hear, as a
-/// Relay's is, answering on `answers` whether it gave it this Client.
-fn spawn_offer_notice_claim(
-    commands: Administration,
-    id: uuid::Uuid,
-    claimant: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(tell_until_heard(
-        move || {
-            let commands = commands.clone();
-            let answers = answers.clone();
-            async move {
-                let claim = commands.claim_offer_notice(id, claimant).await;
-                if let Ok(claimed) = claim {
-                    let _ = answers.send(ApplicationEvent::OfferNoticeClaimed { id, claimed });
-                }
-                Told::of(&claim)
-            }
-        },
-        TELLING_PACE,
-    ));
-}
-
-/// Does what a reader asked of an offer to pair back, answering on `answers` as
-/// `answered` says of why it was refused, if it was.
-fn spawn_offer_act(
-    act: impl Future<Output = Result<()>> + Send + 'static,
-    answered: impl FnOnce(Option<String>) -> ApplicationEvent + Send + 'static,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let error = act.await.err().map(|error| error.to_string());
-        let _ = answers.send(answered(error));
-    });
-}
-
-/// Claims of the Client's own Server, as the Client run `claimant`, the
-/// Notice of the Relay at `address` coming to need a login in `lapse` — again
-/// and again while it does not hear, so a Server that could not store its
-/// giving at first is asked once it can, and one that gave it as an answer
-/// was lost says so again — answering on `answers` whether it gave it this
-/// Client.
-fn spawn_relay_notice_claim(
-    commands: Administration,
-    address: String,
-    lapse: uuid::Uuid,
-    claimant: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(tell_until_heard(
-        move || {
-            let commands = commands.clone();
-            let address = address.clone();
-            let answers = answers.clone();
-            // Why it was not heard is not Logged: it names the Relay
-            // (ADR-0008).
-            async move {
-                let claim = commands
-                    .claim_relay_login_needed_notice(&address, lapse, claimant)
-                    .await;
-                if let Ok(claimed) = claim {
-                    let _ = answers.send(ApplicationEvent::RelayLoginNeededNoticeClaimed {
-                        address,
-                        lapse,
-                        claimed,
-                    });
-                }
-                Told::of(&claim)
-            }
-        },
-        TELLING_PACE,
-    ));
-}
-
-/// Uploads a pasted image and answers the paste with what the Server stored
-/// it as, or why it did not.
-fn spawn_attachment_upload(
-    commands: SessionCommands,
-    paste: crate::tui::PasteId,
-    png: Vec<u8>,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.upload_attachment(png).await {
-            Ok(descriptor) => ApplicationEvent::AttachmentUploaded { paste, descriptor },
-            Err(error) => {
-                tracing::warn!("could not upload a pasted image: {error:#}");
-                ApplicationEvent::AttachmentUploadFailed {
-                    paste,
-                    reason: upload_failure_reason(&error),
-                }
-            }
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// What one thumbnail fetch was asked for, all of which its answer names or
-/// is made by.
-struct ThumbnailAsked {
-    request: crate::tui::ThumbnailRequest,
-    attachment_id: crate::protocol::AttachmentId,
-    cell_size: crate::terminal::CellSize,
-    protocol: crate::terminal::GraphicsProtocol,
-}
-
-/// Fetches an Attachment's bytes and makes its thumbnail, answering with it or
-/// with the failure that leaves the Attachment's dimmed line standing.
-fn spawn_thumbnail(
-    commands: SessionCommands,
-    asked: ThumbnailAsked,
-    answers: UnboundedSender<ApplicationEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let fetched = commands.fetch_attachment(&asked.attachment_id).await;
-        let answer = thumbnail_answer(asked, fetched).await;
-        let _ = answers.send(answer);
-    })
-}
-
-/// What a thumbnail fetch answers once its bytes are in, or are not: the
-/// thumbnail, decoded and encoded on a blocking worker rather than the run
-/// loop's thread, or its failure, which is the Log's to record and no Notice's
-/// (ADR 0038). Either names the request that asked, which alone may take it.
-async fn thumbnail_answer(
-    asked: ThumbnailAsked,
-    fetched: Result<(String, Vec<u8>)>,
-) -> ApplicationEvent {
-    let ThumbnailAsked {
-        request,
-        attachment_id,
-        cell_size,
-        protocol,
-    } = asked;
-    let made = match fetched {
-        Ok((_, bytes)) => tokio::task::spawn_blocking(move || {
-            crate::tui::Thumbnail::decode(&bytes, cell_size, protocol)
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|made| made),
-        Err(error) => Err(error),
-    };
-    match made {
-        Ok(thumbnail) => ApplicationEvent::AttachmentThumbnail {
-            request,
-            attachment_id,
-            cell_size,
-            thumbnail,
-        },
-        Err(error) => {
-            tracing::warn!("could not make a thumbnail of attachment {attachment_id}: {error:#}");
-            ApplicationEvent::AttachmentThumbnailFailed {
-                request,
-                attachment_id,
-                cell_size,
-            }
-        }
-    }
-}
-
-/// Asks whether each Attachment a recalled Prompt binds is still stored, and
-/// answers the check with those that are not, or with why it could not ask.
-fn spawn_attachment_check(
-    commands: SessionCommands,
-    check: crate::tui::AttachmentCheckId,
-    attachments: Vec<crate::protocol::AttachmentId>,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = missing_attachments(&commands, attachments)
-            .await
-            .map_err(|error| format!("{error:#}"));
-        let _ = answers.send(ApplicationEvent::AttachmentsChecked { check, result });
-    });
-}
-
-/// Asks the Server `commands` names for the children of the directory
-/// `request` names, answering as the Directory Browser's listing
-/// `listing_id`. Nothing aborts it: an answer the browser no longer awaits is
-/// told apart by its identity and moves nothing.
-fn spawn_directory_listing(
-    commands: SessionCommands,
-    listing_id: crate::tui::DirectoryListingId,
-    request: crate::protocol::ListDirectoryRequest,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .list_directory(request)
-            .await
-            .map_err(|error| error.to_string());
-        let _ = answers.send(ApplicationEvent::DirectoryListed { listing_id, result });
-    });
-}
-
-/// Asks the Client's own Server to re-read every Provider for Onboarding, the
-/// same refresh of them all the Model picker's listings end with. It runs to
-/// its answer apart from those listings, superseding none of them, and the
-/// Application keeps only the answer to its newest ask.
-fn spawn_providers_recheck(
-    commands: SessionCommands,
-    recheck: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .refresh_models()
-            .await
-            .map_err(|error| error.to_string());
-        let _ = answers.send(ApplicationEvent::ProvidersRechecked { recheck, result });
-    });
-}
-
-fn spawn_context_breakdown_read(
-    commands: SessionCommands,
-    session_id: crate::protocol::SessionId,
-    request_id: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .context_breakdown(session_id)
-            .await
-            .map_err(|error| context_breakdown_refusal(&error));
-        let _ = answers.send(ApplicationEvent::ContextBreakdownRead { request_id, result });
-    });
-}
-
-/// Asks the Server `commands` names for its Usage Metrics. Nothing aborts
-/// it: an answer the view no longer awaits is told apart by its request and
-/// moves nothing.
-fn spawn_usage_metrics_read(
-    commands: SessionCommands,
-    query: crate::protocol::UsageMetricsQuery,
-    request_id: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .usage_metrics(&query)
-            .await
-            .map_err(|error| usage_metrics_refusal(&error));
-        let _ = answers.send(ApplicationEvent::UsageMetricsRead { request_id, result });
-    });
-}
-
-/// Asks the Server `commands` names for its Insights, on the terms its
-/// Usage Metrics are asked for, answering on the same channel.
-fn spawn_insights_read(
-    commands: SessionCommands,
-    query: crate::protocol::InsightsQuery,
-    request_id: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .insights(&query)
-            .await
-            .map_err(|error| usage_metrics_refusal(&error));
-        let _ = answers.send(ApplicationEvent::InsightsRead { request_id, result });
-    });
-}
-
-/// Why a Server gave no Usage Metrics or Insights: in its own words where
-/// it refused, and a plain account where it could not be asked at all.
-fn usage_metrics_refusal(error: &anyhow::Error) -> crate::tui::MetricsReadRefusal {
-    use crate::tui::MetricsReadRefusal;
-    match error.downcast_ref::<crate::protocol::SessionError>() {
-        Some(refusal) => MetricsReadRefusal::Refused(refusal.message.clone()),
-        None => MetricsReadRefusal::Failed(format!("{error:#}")),
-    }
-}
-
-/// Why the server gave no Context Breakdown: a Provider that attributes
-/// nothing is told apart, since the overlay explains it beside the Context
-/// Fill the Provider does report; anything else is the server's own words.
-fn context_breakdown_refusal(error: &anyhow::Error) -> crate::tui::ContextBreakdownRefusal {
-    use crate::{protocol::SessionErrorCode, tui::ContextBreakdownRefusal};
-    match error.downcast_ref::<crate::protocol::SessionError>() {
-        Some(refusal) if refusal.code == SessionErrorCode::ContextBreakdownUnsupported => {
-            ContextBreakdownRefusal::Unsupported
-        }
-        Some(refusal) => ContextBreakdownRefusal::Failed(refusal.message.clone()),
-        None => ContextBreakdownRefusal::Failed(format!("{error:#}")),
-    }
-}
-
-/// Those of `attachments` the Server no longer stores, in the order asked.
-async fn missing_attachments(
-    commands: &SessionCommands,
-    attachments: Vec<crate::protocol::AttachmentId>,
-) -> Result<Vec<crate::protocol::AttachmentId>> {
-    let mut missing = Vec::new();
-    for attachment in attachments {
-        if !commands.attachment_exists(&attachment).await? {
-            missing.push(attachment);
-        }
-    }
-    Ok(missing)
-}
-
-/// The words a failed upload is shown in: the Server's own when it refused,
-/// and a plain account where it could not be asked at all.
-fn upload_failure_reason(error: &anyhow::Error) -> String {
-    error
-        .downcast_ref::<crate::protocol::SessionError>()
-        .map_or_else(
-            || "Could not upload the image".to_owned(),
-            |refusal| refusal.message.clone(),
-        )
-}
-
-fn spawn_session_creation(
-    commands: SessionCommands,
-    outlook: Outlook,
-    request: CreateSessionRequest,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    let prompt_id = request.prompt.id;
-    spawn_prompt_delivery(outlook.clone(), None, prompt_id, results, async move {
-        let created = commands.create_session(request).await?;
-        Ok(SubmissionResult::SessionCreated {
-            outlook,
-            snapshot: Box::new(created),
-        })
-    });
-}
-
-fn spawn_prompt_admission(
-    commands: SessionCommands,
-    session: SessionReference,
-    request: AdmitPromptRequest,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    let prompt_id = request.prompt.id;
-    let outlook = session.origin.clone();
-    spawn_prompt_delivery(
-        outlook,
-        Some(session.clone()),
-        prompt_id,
-        results,
-        async move {
-            let prompt = commands.admit_prompt(session.session_id, request).await?;
-            Ok(SubmissionResult::PromptAdmitted {
-                session,
-                prompt_id: prompt.id,
-            })
-        },
-    );
-}
-
-/// Delivers a Prompt, reporting any transport failure against `prompt_id` so
-/// the composer can restore the text the user submitted.
-fn spawn_prompt_delivery(
-    outlook: Outlook,
-    session: Option<SessionReference>,
-    prompt_id: PromptId,
-    results: UnboundedSender<SubmissionResult>,
-    deliver: impl Future<Output = Result<SubmissionResult>> + Send + 'static,
-) {
-    tokio::spawn(async move {
-        let result = deliver.await.unwrap_or_else(|error| {
-            let code = error
-                .downcast_ref::<crate::protocol::SessionError>()
-                .map(|error| error.code);
-            SubmissionResult::PromptDeliveryFailed {
-                outlook,
-                session,
-                prompt_id,
-                code,
-                error: error.to_string(),
-            }
-        });
-        let _ = results.send(result);
-    });
-}
-
-enum SubmissionResult {
-    CheckoutRemoval {
-        outlook: Outlook,
-        request_id: uuid::Uuid,
-        result: Result<crate::protocol::RemoveCheckoutResult, String>,
-    },
-    CheckoutPrepared {
-        outlook: Outlook,
-        attempt_id: uuid::Uuid,
-        prompt_id: PromptId,
-        result: crate::protocol::PrepareCheckoutResult,
-    },
-    CheckoutPreparationFailed {
-        outlook: Outlook,
-        attempt_id: uuid::Uuid,
-        prompt_id: PromptId,
-        error: String,
-    },
-    SessionCreated {
-        outlook: Outlook,
-        snapshot: Box<SessionSnapshot>,
-    },
-    PromptAdmitted {
-        session: SessionReference,
-        prompt_id: PromptId,
-    },
-    PromptDeliveryFailed {
-        outlook: Outlook,
-        session: Option<SessionReference>,
-        prompt_id: PromptId,
-        code: Option<crate::protocol::SessionErrorCode>,
-        error: String,
-    },
-    QuestionnaireReconciled {
-        id: crate::protocol::QuestionnaireId,
-        session: SessionReference,
-        snapshot: Option<SessionSnapshot>,
-        error: Option<String>,
-    },
-    ApprovalReconciled {
-        id: crate::protocol::ApprovalId,
-        session: SessionReference,
-        snapshot: Option<SessionSnapshot>,
-        error: Option<String>,
-    },
-    OperationSucceeded(SessionReference),
-    SessionSettled(SessionReference),
-    OperationFailed {
-        session: SessionReference,
-        /// The Session open when it was asked for, whose composer its failure
-        /// is said beneath, if that is still the one open.
-        asked_from: Option<SessionReference>,
-        error: String,
-    },
-    SessionDeletionFailed {
-        session: SessionReference,
-        error: String,
-    },
-    /// What the Session's Server made of a Move this Client asked of it.
-    SessionMoved {
-        session: SessionReference,
-        outcome: crate::protocol::MoveOutcome,
-    },
-    /// The Session's Server refused a Move this Client asked of it, or could
-    /// not be asked.
-    SessionMoveFailed {
-        session: SessionReference,
-        error: String,
-    },
-    LandingAgentSelectionConfirmed {
-        outlook: Outlook,
-        selection: AgentSelection,
-    },
-    LandingAgentSelectionConfirmationFailed {
-        outlook: Outlook,
-        error: String,
-    },
-    AgentSelectionUpdated {
-        session: SessionReference,
-        operation_id: AgentSelectionOperationId,
-        selection: AgentSelection,
-    },
-    AgentSelectionUpdateFailed {
-        session: SessionReference,
-        operation_id: AgentSelectionOperationId,
-        error: String,
-    },
-    /// What the edit left in force follows on the Server's own stream.
-    SettingMutated {
-        request: SettingRequest,
-    },
-    SettingMutationFailed {
-        request: SettingRequest,
-        error: String,
-    },
-    /// A user's chosen Workspace Icon was refused or could not be sent. A
-    /// success carries no result of its own: it reaches every client,
-    /// including this one, through the ordinary catalog stream instead.
-    WorkspaceIconSetFailed {
-        origin: Outlook,
-        error: String,
-    },
-    /// The Client's own Server kept a user's chosen Remote Icon. Nothing
-    /// else carries a Remote's Icon to this Client, so the success is what
-    /// it redraws from.
-    RemoteIconSet {
-        name: String,
-        icon: String,
-    },
-    /// A user's chosen Remote Icon was refused or could not be sent.
-    RemoteIconSetFailed {
-        error: String,
-    },
-    /// A Description the reader saved landed; the Description itself reaches
-    /// every client through the catalog stream.
-    WorkspaceDescriptionSaved {
-        origin: Outlook,
-        workspace_id: crate::protocol::WorkspaceId,
-    },
-    /// A Description the reader saved was refused or could not be sent.
-    WorkspaceDescriptionSetFailed {
-        origin: Outlook,
-        workspace_id: crate::protocol::WorkspaceId,
-        error: String,
-    },
-}
-
-enum ModelPickerResult {
-    Listed {
-        request: ModelListRequest,
-        catalog: ModelCatalog,
-    },
-    Refreshed {
-        request: ModelListRequest,
-        catalog: ModelCatalog,
-    },
-    Failed {
-        request: ModelListRequest,
-        error: String,
-    },
-}
-
-enum SkillCatalogResult {
-    Listed {
-        outlook: Outlook,
-        request: SkillCatalogRequest,
-        catalog: SkillCatalog,
-    },
-    Failed {
-        outlook: Outlook,
-        request: SkillCatalogRequest,
-        error: String,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum SkillCatalogOperation {
-    List,
-    Refresh,
-}
-
-fn spawn_skill_catalog_operation(
-    commands: SessionCommands,
-    outlook: Outlook,
-    request: SkillCatalogRequest,
-    results: UnboundedSender<SkillCatalogResult>,
-    operation: SkillCatalogOperation,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let response = match operation {
-            SkillCatalogOperation::List => commands.list_skills(request.clone()).await,
-            SkillCatalogOperation::Refresh => commands.refresh_skills(request.clone()).await,
-        };
-        let result = match response {
-            Ok(catalog) => SkillCatalogResult::Listed {
-                outlook,
-                request,
-                catalog,
-            },
-            Err(error) => SkillCatalogResult::Failed {
-                outlook,
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    })
-}
-
-fn spawn_model_listing(
-    commands: SessionCommands,
-    request: ModelListRequest,
-    results: UnboundedSender<ModelPickerResult>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let listing_error = match commands.list_models().await {
-            Ok(catalog) => {
-                if results
-                    .send(ModelPickerResult::Listed {
-                        request: request.clone(),
-                        catalog,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                None
-            }
-            Err(error) => Some(error.to_string()),
-        };
-        let result = match commands.refresh_models().await {
-            Ok(catalog) => ModelPickerResult::Refreshed { request, catalog },
-            Err(error) => ModelPickerResult::Failed {
-                request,
-                error: listing_error.map_or_else(
-                    || error.to_string(),
-                    |listing| format!("{listing}; refresh failed: {error}"),
-                ),
-            },
-        };
-        let _ = results.send(result);
-    })
-}
-
-fn spawn_landing_agent_selection_confirmation(
-    commands: SessionCommands,
-    outlook: Outlook,
-    selection: AgentSelection,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.confirm_landing_agent_selection(selection).await {
-            Ok(selection) => {
-                SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection }
-            }
-            Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                outlook,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_agent_selection_update(
-    commands: SessionCommands,
-    session: SessionReference,
-    request: UpdateAgentSelectionRequest,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let operation_id = request.operation_id;
-        let result = match commands
-            .update_agent_selection(session.session_id, request)
-            .await
-        {
-            Ok(selection) => SubmissionResult::AgentSelectionUpdated {
-                session,
-                operation_id,
-                selection,
-            },
-            Err(error) => SubmissionResult::AgentSelectionUpdateFailed {
-                session,
-                operation_id,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_approval_posture_update(
-    commands: SessionCommands,
-    session: SessionReference,
-    asked_from: Option<SessionReference>,
-    request: UpdateApprovalPostureRequest,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands
-            .update_approval_posture(session.session_id, request)
-            .await
-        {
-            Ok(_) => SubmissionResult::OperationSucceeded(session),
-            Err(error) => SubmissionResult::OperationFailed {
-                session,
-                asked_from,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-enum SessionPickerResult {
-    Listed {
-        request: SessionListRequest,
-        sessions: Vec<SessionListItem>,
-    },
-    ListingFailed {
-        request: SessionListRequest,
-        error: String,
-    },
-    WorkspacesListed {
-        request: WorkspaceListRequest,
-        listing: crate::protocol::WorkspaceListing,
-    },
-    WorkspaceListingFailed {
-        request: WorkspaceListRequest,
-        error: String,
-    },
-    Attached {
-        reference: SessionReference,
-        operation: AttachOperationId,
-        snapshot: Box<SessionSnapshot>,
-        subscription: SessionSubscription,
-    },
-    AttachFailed {
-        reference: SessionReference,
-        operation: AttachOperationId,
-        error: String,
-    },
-}
-
-fn replace_listing<Request: Clone>(
-    active: &mut Option<(Request, tokio::task::JoinHandle<()>)>,
-    request: Request,
-    spawn: impl FnOnce(Request) -> tokio::task::JoinHandle<()>,
-) {
-    if let Some((_, task)) = active.take() {
-        task.abort();
-    }
-    let task = spawn(request.clone());
-    *active = Some((request, task));
-}
-
-fn finish_listing<Request: PartialEq>(
-    active: &mut Option<(Request, tokio::task::JoinHandle<()>)>,
-    completed: &Request,
-) {
-    if active
-        .as_ref()
-        .is_some_and(|(request, _)| request == completed)
-    {
-        *active = None;
-    }
-}
-
-fn spawn_session_listing(
-    commands: SessionCommands,
-    request: SessionListRequest,
-    results: UnboundedSender<SessionPickerResult>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = match commands
-            .list_workspace_sessions(request.scope().workspace_filter())
-            .await
-        {
-            Ok(sessions) => SessionPickerResult::Listed { request, sessions },
-            Err(error) => SessionPickerResult::ListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    })
-}
-
-/// Asks the Server `request` names for the Workspaces its Workspace Registry
-/// lists, in its order, for the Workspace Picker.
-fn spawn_workspace_listing(
-    commands: SessionCommands,
-    request: WorkspaceListRequest,
-    results: UnboundedSender<SessionPickerResult>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = match commands.list_workspaces().await {
-            Ok(listing) => SessionPickerResult::WorkspacesListed { request, listing },
-            Err(error) => SessionPickerResult::WorkspaceListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    })
-}
-
-/// Attaches `reference`, reporting the `operation` that asked for it on both
-/// the answer and the refusal so the run loop can tell the navigation the
-/// reader is still waiting on from the one they left.
-fn spawn_session_attach(
-    commands: SessionCommands,
-    reference: SessionReference,
-    operation: AttachOperationId,
-    results: UnboundedSender<SessionPickerResult>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let session_id = reference.session_id;
-        let result = async {
-            let mut subscription = commands.attach_session(session_id).await?;
-            let event = subscription
-                .next()
-                .await
-                .ok_or_else(|| anyhow!("target session subscription ended before hydration"))??;
-            let SessionEvent::Snapshot(snapshot) = event else {
-                return Err(anyhow!("target session updated before hydration"));
-            };
-            Ok::<_, anyhow::Error>(SessionPickerResult::Attached {
-                reference: reference.clone(),
-                operation,
-                snapshot,
-                subscription,
-            })
-        }
-        .await
-        .unwrap_or_else(|error| SessionPickerResult::AttachFailed {
-            reference,
-            operation,
-            error: error.to_string(),
-        });
-        let _ = results.send(result);
-    })
-}
-
-enum SessionOperation {
-    SubmitDecision {
-        session_id: SessionId,
-        id: crate::protocol::ApprovalId,
-        decision: crate::protocol::Decision,
-    },
-    SubmitQuestionnaire {
-        session_id: SessionId,
-        id: crate::protocol::QuestionnaireId,
-        submission: crate::protocol::QuestionnaireSubmission,
-    },
-    DeleteSession {
-        session_id: SessionId,
-    },
-    SettleSession {
-        session_id: SessionId,
-        settled: bool,
-    },
-    SetSessionIcon {
-        session_id: SessionId,
-        icon: String,
-    },
-    PromotePrompt {
-        session_id: SessionId,
-        prompt_id: PromptId,
-    },
-    CancelPrompt {
-        session_id: SessionId,
-        prompt_id: PromptId,
-    },
-    InterruptSession {
-        session_id: SessionId,
-    },
-    CompactSession {
-        session_id: SessionId,
-        request: crate::protocol::CompactSessionRequest,
-    },
-    MoveSession {
-        session_id: SessionId,
-        request: crate::protocol::MoveSessionRequest,
-    },
-}
-
-impl SessionOperation {
-    async fn run(self, commands: SessionCommands, session: SessionReference) -> SubmissionResult {
-        match self {
-            Self::SubmitDecision {
-                session_id,
-                id,
-                decision,
-            } => {
-                let delivery = commands.submit_decision(session_id, id, decision).await;
-                // The request can fail after server arbitration. Read the
-                // authoritative lifecycle before enabling a retry so a stale
-                // local Pending snapshot never resends a Decision.
-                let snapshot = commands.read_session(session_id).await.ok();
-                let outcome = snapshot.as_ref().and_then(|snapshot| {
-                    snapshot
-                        .activities
-                        .iter()
-                        .rev()
-                        .find_map(|activity| match activity {
-                            crate::protocol::Activity::Approval {
-                                approval, outcome, ..
-                            } if approval.id == id => Some(*outcome),
-                            _ => None,
-                        })
-                });
-                let error = match outcome {
-                    Some(crate::protocol::ApprovalOutcome::Decided) => {
-                        delivery.err().map(|error| error.to_string())
-                    }
-                    Some(crate::protocol::ApprovalOutcome::DeliveryUncertain) => Some(
-                        "Provider delivery is uncertain. This decision will not be resent.".into(),
-                    ),
-                    Some(crate::protocol::ApprovalOutcome::SubmissionRejected) => {
-                        Some("Decision was not delivered. Review and retry.".into())
-                    }
-                    Some(crate::protocol::ApprovalOutcome::Withdrawn) => {
-                        Some("Approval was already resolved and is no longer available.".into())
-                    }
-                    _ if snapshot.is_none() => Some(
-                        "Decision status is unconfirmed. Reconnect to check before retrying."
-                            .into(),
-                    ),
-                    _ => delivery.err().map(|error| error.to_string()),
-                };
-                SubmissionResult::ApprovalReconciled {
-                    session,
-                    id,
-                    snapshot,
-                    error,
-                }
-            }
-            Self::DeleteSession { session_id } => match commands.delete_session(session_id).await {
-                Ok(()) => SubmissionResult::OperationSucceeded(session),
-                Err(error) => SubmissionResult::SessionDeletionFailed {
-                    session,
-                    error: error.to_string(),
-                },
-            },
-            // The catalog carries the updated summary to every client. Only
-            // the client that settled the Session should start a new one.
-            Self::SettleSession {
-                session_id,
-                settled,
-            } => match commands.settle_session(session_id, settled).await {
-                Ok(_) if settled => SubmissionResult::SessionSettled(session),
-                result => operation_result(session, result.map(|_| ())),
-            },
-            // The catalog carries the resulting `TitleChanged` change to
-            // every client, this one included, so nothing further is done
-            // with the answered summary beyond reporting failure.
-            Self::SetSessionIcon { session_id, icon } => operation_result(
-                session,
-                commands
-                    .set_session_icon(session_id, &icon)
-                    .await
-                    .map(|_| ()),
-            ),
-            Self::PromotePrompt {
-                session_id,
-                prompt_id,
-            } => promotion_result(
-                session,
-                commands
-                    .promote_prompt(session_id, prompt_id)
-                    .await
-                    .map(|_| ()),
-            ),
-            Self::CancelPrompt {
-                session_id,
-                prompt_id,
-            } => operation_result(
-                session,
-                commands
-                    .cancel_prompt(session_id, prompt_id)
-                    .await
-                    .map(|_| ()),
-            ),
-            Self::SubmitQuestionnaire {
-                session_id,
-                id,
-                submission,
-            } => {
-                let delivery = commands
-                    .submit_questionnaire(session_id, id, submission)
-                    .await;
-                // A failed acknowledgement says nothing about Provider delivery. Read
-                // server arbitration before permitting an explicit retry; never resend.
-                let snapshot = commands.read_session(session_id).await.ok();
-                let outcome = snapshot.as_ref().and_then(|snapshot| {
-                    snapshot
-                        .activities
-                        .iter()
-                        .rev()
-                        .find_map(|activity| match activity {
-                            crate::protocol::Activity::Questionnaire {
-                                questionnaire,
-                                outcome,
-                                ..
-                            } if questionnaire.id == id => Some(*outcome),
-                            _ => None,
-                        })
-                });
-                let error = match outcome {
-                    Some(
-                        crate::protocol::QuestionnaireOutcome::Answered
-                        | crate::protocol::QuestionnaireOutcome::Declined,
-                    ) => None,
-                    Some(crate::protocol::QuestionnaireOutcome::DeliveryUncertain) => Some(
-                        "Provider delivery is uncertain. This answer will not be resent.".into(),
-                    ),
-                    Some(crate::protocol::QuestionnaireOutcome::SubmissionRejected) => {
-                        Some("Answer was not delivered. Review your draft and retry.".into())
-                    }
-                    _ if snapshot.is_none() => Some(
-                        "Submission status is unconfirmed. Reconnect to check before retrying."
-                            .into(),
-                    ),
-                    _ => delivery.err().map(|error| error.to_string()),
-                };
-                SubmissionResult::QuestionnaireReconciled {
-                    session,
-                    id,
-                    snapshot,
-                    error,
-                }
-            }
-            Self::InterruptSession { session_id } => {
-                interrupt_result(session, commands.interrupt_session(session_id).await)
-            }
-            Self::CompactSession {
-                session_id,
-                request,
-            } => match commands.compact_session(session_id, request).await {
-                Ok(()) => SubmissionResult::OperationSucceeded(session),
-                Err(error) => SubmissionResult::OperationFailed {
-                    session,
-                    asked_from: None,
-                    error: compaction_refusal(&error),
-                },
-            },
-            // A refusal is said in the Server's own words.
-            Self::MoveSession {
-                session_id,
-                request,
-            } => match commands.move_session(session_id, &request).await {
-                Ok(outcome) => SubmissionResult::SessionMoved { session, outcome },
-                Err(error) => SubmissionResult::SessionMoveFailed {
-                    session,
-                    error: error.to_string(),
-                },
-            },
-        }
-    }
-}
-
-/// Why the server would not compact a Session, in the client's own words for
-/// each refusal it types, and in the server's for anything else.
-fn compaction_refusal(error: &anyhow::Error) -> String {
-    use super::state::compaction_refusal_text;
-    use crate::{protocol::SessionErrorCode, provider::ManualCompactionRefusal};
-    let Some(refusal) = error.downcast_ref::<crate::protocol::SessionError>() else {
-        return error.to_string();
-    };
-    match refusal.code {
-        SessionErrorCode::WorkingSession => {
-            "The session is still working; compact it once it is idle".to_owned()
-        }
-        SessionErrorCode::PendingIntervention => {
-            "The session is waiting on you; answer its approval or questionnaire before compacting"
-                .to_owned()
-        }
-        SessionErrorCode::SubagentSession => {
-            "A subagent's context is compacted only when its provider chooses to".to_owned()
-        }
-        SessionErrorCode::CompactionUnsupported => {
-            compaction_refusal_text(ManualCompactionRefusal::Unsupported, None)
-        }
-        SessionErrorCode::CompactionInstructionsUnsupported => {
-            compaction_refusal_text(ManualCompactionRefusal::InstructionsUnsupported, None)
-        }
-        _ => refusal.message.clone(),
-    }
-}
-
-/// What an interrupt came to: finding nothing left to stop is no failure, the
-/// work having ended on its own, or the Move it would have let go having applied
-/// meanwhile, between the reader asking and the Server hearing.
-fn interrupt_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
-    let nothing_left = result.as_ref().is_err_and(|error| {
-        error
-            .downcast_ref::<crate::protocol::SessionError>()
-            .is_some_and(|refusal| {
-                refusal.code == crate::protocol::SessionErrorCode::NothingToInterrupt
-            })
-    });
-    if nothing_left {
-        return SubmissionResult::OperationSucceeded(session);
-    }
-    operation_result(session, result)
-}
-
-/// What a promotion to steer came to: a refusal leaves the Prompt queued, and
-/// the composer line says why in the words `shaman_client_model::promotion`
-/// gives it.
-fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
-    operation_result(
-        session,
-        result.map_err(
-            |error| match error.downcast_ref::<crate::protocol::SessionError>() {
-                Some(refusal) => anyhow::anyhow!(
-                    shaman_client_model::promotion::promotion_refusal_text(refusal)
-                ),
-                None => error,
-            },
-        ),
-    )
-}
-
-fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
-    match result {
-        Ok(()) => SubmissionResult::OperationSucceeded(session),
-        Err(error) => SubmissionResult::OperationFailed {
+/// Asks for the follow-up when settling one Agent Selection operation
+/// released a coalesced newer selection.
+fn flush_agent_selection(transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
+    if let ApplicationTransition::UpdateAgentSelection { session, request } = transition {
+        asks.push(Ask::Model(ClientTransition::UpdateAgentSelection {
             session,
-            asked_from: None,
-            error: error.to_string(),
-        },
+            request,
+        }));
     }
 }
 
-/// Sends a user's chosen Workspace Icon to its own Origin. The catalog
-/// carries the resulting `WorkspaceIconChanged` change to every client, this
-/// one included, through the ordinary catalog stream, so nothing further is
-/// done with a success beyond that; a failure is reported the same way a
-/// Session operation's is, gated on the same Outlook a Session operation's
-/// failure gates on.
-fn spawn_workspace_icon_set(
-    commands: SessionCommands,
-    origin: Outlook,
-    workspace_id: crate::protocol::WorkspaceId,
-    icon: String,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        if let Err(error) = commands.set_workspace_icon(&workspace_id, &icon).await {
-            let _ = results.send(SubmissionResult::WorkspaceIconSetFailed {
-                origin,
-                error: error.to_string(),
-            });
-        }
-    });
-}
-
-/// Sends a user's chosen Remote Icon to the Client's own Server, which keeps
-/// it beside the Remote's name, and reports how it went: nothing else tells
-/// this Client a Remote's Icon changed.
-fn spawn_remote_icon_set(
-    commands: Administration,
-    name: String,
-    icon: String,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.set_remote_icon(&name, &icon).await {
-            Ok(()) => SubmissionResult::RemoteIconSet { name, icon },
-            Err(error) => SubmissionResult::RemoteIconSetFailed {
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// Sends a Title the reader wrote to its Session's Origin, and reports how it
-/// went: the Title itself reaches every client through the catalog stream,
-/// while the rename dialog holds the reader's text until it hears whether it
-/// landed.
-fn spawn_session_title_set(
-    commands: SessionCommands,
-    session: crate::protocol::SessionReference,
-    title: String,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.set_session_title(session.session_id, &title).await {
-            Ok(_) => ApplicationEvent::SessionTitleSaved { session },
-            Err(error) => ApplicationEvent::SessionTitleSetFailed {
-                session,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// Asks a Session's Origin whether it would derive a Title proposal for it.
-/// An Origin that cannot answer offers none: the dialog renames by hand all
-/// the same.
-fn spawn_title_proposal_offer(
-    commands: SessionCommands,
-    session_id: crate::protocol::SessionId,
-    opening: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let offered = commands
-            .session_title_proposal_offered(session_id)
-            .await
-            .unwrap_or(false);
-        let _ = answers.send(ApplicationEvent::TitleProposalOffered { opening, offered });
-    });
-}
-
-/// Asks a Session's Origin for a Title proposal, answering with it or with
-/// the Origin's own words for why there is none. Aborting the task abandons
-/// the request.
-fn spawn_title_proposal(
-    commands: SessionCommands,
-    session_id: crate::protocol::SessionId,
-    request: uuid::Uuid,
-    answers: UnboundedSender<ApplicationEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = commands
-            .propose_session_title(session_id)
-            .await
-            .map_err(
-                |error| match error.downcast_ref::<crate::protocol::SessionError>() {
-                    Some(refusal) => refusal.message.clone(),
-                    None => format!("{error:#}"),
-                },
-            );
-        let _ = answers.send(ApplicationEvent::TitleProposed { request, result });
-    })
-}
-
-/// Sends a Description the reader saved to its Workspace's own Origin, as
-/// [`spawn_workspace_icon_set`] sends a chosen Icon, and reports how it went:
-/// the Description itself reaches every client through the catalog stream,
-/// while the editor holds the reader's draft until it hears whether it landed.
-fn spawn_workspace_description_set(
-    commands: SessionCommands,
-    origin: Outlook,
-    workspace_id: crate::protocol::WorkspaceId,
-    path: std::path::PathBuf,
-    description: String,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands
-            .set_workspace_description(&workspace_id, Some(&path), &description)
-            .await
-        {
-            Ok(()) => SubmissionResult::WorkspaceDescriptionSaved {
-                origin,
-                workspace_id,
-            },
-            Err(error) => SubmissionResult::WorkspaceDescriptionSetFailed {
-                origin,
-                workspace_id,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// Sends one Setting's typed edit to the server, which owns the Config
-/// Document, and brings back the effective settings the edit left in force.
-fn spawn_setting_mutation(
-    commands: Administration,
-    mutation: SettingMutation,
-    request: SettingRequest,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.mutate_setting(mutation).await {
-            Ok(_) => SubmissionResult::SettingMutated { request },
-            Err(error) => SubmissionResult::SettingMutationFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// Asks the Client's own Server to mark itself onboarded. The flow is already
-/// closed and offered no more by this Client; a mark that fails costs only
-/// Onboarding offered again the next time a Client attaches.
-fn spawn_onboarded_mark(commands: Administration) {
-    tokio::spawn(async move {
-        if let Err(error) = commands.mark_onboarded().await {
-            tracing::warn!("could not mark this server onboarded: {error:#}");
-        }
-    });
-}
-
-fn spawn_session_operation(
-    commands: SessionCommands,
-    session: SessionReference,
-    asked_from: Option<SessionReference>,
-    operation: SessionOperation,
-    results: UnboundedSender<SubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match operation.run(commands, session).await {
-            SubmissionResult::OperationFailed { session, error, .. } => {
-                SubmissionResult::OperationFailed {
-                    session,
-                    asked_from,
-                    error,
-                }
-            }
-            result => result,
-        };
-        let _ = results.send(result);
-    });
-}
-
-/// Reports a root Session open without coupling navigation to the request's
-/// answer. The catalog stream carries the authoritative Viewed moment back to
-/// every client, including this one; a transient reporting failure must not
-/// cancel an attach that can still succeed.
-fn spawn_session_view(commands: SessionCommands, session: SessionReference) {
-    tokio::spawn(async move {
-        if let Err(error) = commands
-            .view_session(
-                session.session_id,
-                crate::protocol::ViewSessionRequest {
-                    operation_id: crate::protocol::ViewSessionOperationId::new(),
-                },
-            )
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.session_id,
-                origin = ?session.origin,
-                "could not report session viewed: {error}"
-            );
-        }
-    });
-}
-
-struct ConnectedSessionSubscription {
-    reference: SessionReference,
-    subscription: SessionSubscription,
-}
-
-fn spawn_session_subscription(
-    commands: SessionCommands,
-    reference: SessionReference,
-    connected: UnboundedSender<ConnectedSessionSubscription>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let session_id = reference.session_id;
-        let (initial_backoff, max_backoff) = commands.recovery_backoff();
-        let mut backoff = RecoveryBackoff::new(initial_backoff, max_backoff);
-        loop {
-            if connected.is_closed() {
-                return;
-            }
-            match commands.subscribe_session(session_id).await {
-                Ok(subscription) => {
-                    let _ = connected.send(ConnectedSessionSubscription {
-                        reference,
-                        subscription,
-                    });
-                    return;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<SessionStreamError>()
-                        .is_some_and(|error| error.remote_status().is_some()) =>
-                {
-                    return;
-                }
-                Err(_) => {
-                    let retry_in = backoff.next();
-                    tokio::time::sleep(retry_in).await;
-                }
-            }
-        }
-    })
-}
-
-async fn next_session_event(
-    subscription: &mut Option<SessionSubscription>,
-) -> Option<std::result::Result<SessionEvent, SessionStreamError>> {
-    match subscription {
-        Some(subscription) => subscription.next().await,
-        None => pending().await,
-    }
-}
-
-/// Arms a grace period for every Origin still owed one, and gives up the one
-/// held for any Origin no longer owed it — because it answered again, or
-/// because its grace has already been served. Each loss is held back from the
-/// frame for a grace of its own, once.
-///
-/// Held apart from the run loop so the whole arming-and-expiry path can be
-/// driven at millisecond scale by a test that owns nothing else.
-fn sync_reconnect_grace(
-    armed: &mut Vec<(Outlook, Pin<Box<tokio::time::Sleep>>)>,
-    awaiting: &BTreeSet<Outlook>,
-    grace: Duration,
-) {
-    armed.retain(|(outlook, _)| awaiting.contains(outlook));
-    for outlook in awaiting {
-        if armed.iter().any(|(armed, _)| armed == outlook) {
-            continue;
-        }
-        armed.push((outlook.clone(), Box::pin(tokio::time::sleep(grace))));
-    }
-}
-
-/// The next grace period to come due. Every grace is the same length, so the
-/// one armed first is always the one that fires first and waiting on the front
-/// of the queue waits on all of them.
-async fn wait_for_reconnect_grace(
-    grace: &mut [(Outlook, Pin<Box<tokio::time::Sleep>>)],
-) -> Outlook {
-    match grace.first_mut() {
-        Some((outlook, grace)) => {
-            grace.as_mut().await;
-            outlook.clone()
-        }
-        None => pending().await,
+fn flush_landing_agent_selection(transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
+    if let ApplicationTransition::ConfirmLandingAgentSelection(selection) = transition {
+        asks.push(Ask::Model(ClientTransition::ConfirmLandingAgentSelection(
+            selection,
+        )));
     }
 }
 
@@ -5086,9 +1631,7 @@ fn sync_caret_blink(
     *armed = Some((wanted, Box::pin(tokio::time::sleep_until(wanted.into()))));
 }
 
-async fn wait_for_opening_loading_delay(
-    delay: &mut Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
-) {
+async fn wait_for_deadline(delay: &mut Option<(Instant, Pin<Box<tokio::time::Sleep>>)>) {
     match delay {
         Some((_, delay)) => delay.as_mut().await,
         None => pending().await,
@@ -5107,13 +1650,6 @@ async fn wait_for_composer_top_change(
 ) {
     match change {
         Some((_, wakeup)) => wakeup.as_mut().await,
-        None => pending().await,
-    }
-}
-
-async fn wait_for_spinner_tick(tick: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
-    match tick {
-        Some(tick) => tick.as_mut().await,
         None => pending().await,
     }
 }
@@ -5654,10 +2190,10 @@ mod tests {
         PointerMotion, PopModifiedKeyReporting, PushModifiedKeyReporting, TerminalSink,
         copy_to_clipboard, draw_frame, enter_terminal_display,
         frame_backend::{FrameBackend, ansi, finish_frame, register_hyperlink},
-        ignore_unsupported, leave_terminal_display, remote_failure_from_session_error,
+        ignore_unsupported, leave_terminal_display,
     };
     use crate::{
-        managed_client::{ManagedEvent, SessionStreamError},
+        managed_client::ManagedEvent,
         protocol::{EffectiveSettings, Outlook, RemoteStatus, SettingsSnapshot},
     };
 
@@ -5755,25 +2291,6 @@ mod tests {
 
         assert!(!application.accepts_catalog_event(&Outlook::Remote("studio".to_owned()), &event,));
         assert!(application.accepts_catalog_event(&Outlook::Local, &event));
-    }
-
-    #[test]
-    fn a_terminal_remote_session_failure_uses_the_outlook_ejection_path() {
-        let outlook = Outlook::Remote("studio".to_owned());
-        let event = remote_failure_from_session_error(
-            outlook.clone(),
-            &SessionStreamError::remote(RemoteStatus::Revoked, "Remote revoked this pairing"),
-        )
-        .expect("terminal remote session errors become outlook failures");
-
-        assert_eq!(event.outlook, outlook);
-        assert!(matches!(
-            event.event,
-            ManagedEvent::RemoteFailed {
-                status: RemoteStatus::Revoked,
-                ref message,
-            } if message == "Remote revoked this pairing"
-        ));
     }
 
     /// Records what an ANSI terminal would receive. Going through `write_ansi`
@@ -7271,6 +3788,73 @@ mod tests {
 }
 
 #[cfg(test)]
+mod reconnect_grace_tests {
+    use std::time::Duration;
+
+    use crate::{
+        managed_client::ManagedEvent,
+        protocol::Outlook,
+        tui::state::{Application, ApplicationEvent},
+    };
+
+    /// One loss is owed one grace. A recovery goes on retrying long after
+    /// its grace has been spent, and every attempt reaches the Application as
+    /// an event: if each of those asked the runtime for another grace, an
+    /// idle Client would be woken forever and a loss taken off the frame
+    /// would be put back on by the next one to come due.
+    #[test]
+    fn a_grace_is_owed_once_however_long_the_recovery_goes_on() {
+        let mut application = Application::default();
+        let recovering = |attempt| {
+            ApplicationEvent::Managed(ManagedEvent::Recovering(
+                crate::managed_client::RecoveryStatus {
+                    attempt,
+                    retry_in: Duration::from_millis(1),
+                    unreachable: None,
+                },
+            ))
+        };
+
+        application
+            .handle_event(recovering(1))
+            .expect("lose the local server");
+        assert_eq!(
+            application.origins_awaiting_grace(),
+            [Outlook::Local].into(),
+            "a fresh loss is owed its grace"
+        );
+
+        application
+            .handle_event(ApplicationEvent::ReconnectGraceElapsed(Outlook::Local))
+            .expect("serve the grace");
+
+        // Every further attempt of the same recovery asks for nothing.
+        for attempt in 2..5 {
+            application
+                .handle_event(recovering(attempt))
+                .expect("go on retrying");
+            assert!(
+                application.origins_awaiting_grace().is_empty(),
+                "attempt {attempt} asked again for a grace already served"
+            );
+        }
+
+        // Answering and losing it again is a new loss, owed a grace of its own.
+        application
+            .handle_event(ApplicationEvent::Managed(ManagedEvent::RemoteRecovered))
+            .expect("answer again");
+        application
+            .handle_event(recovering(1))
+            .expect("lose the local server afresh");
+        assert_eq!(
+            application.origins_awaiting_grace(),
+            [Outlook::Local].into(),
+            "a fresh loss is owed a grace of its own"
+        );
+    }
+}
+
+#[cfg(test)]
 mod caret_blink_tests {
     use std::time::{Duration, Instant};
 
@@ -7304,458 +3888,31 @@ mod caret_blink_tests {
 }
 
 #[cfg(test)]
-mod reconnect_grace_tests {
-    use std::{collections::BTreeSet, time::Duration};
-
-    use crate::{
-        managed_client::ManagedEvent,
-        protocol::Outlook,
-        tui::state::{Application, ApplicationEvent},
-    };
-
-    use super::{sync_reconnect_grace, wait_for_reconnect_grace};
-
-    /// One loss is served one grace. A recovery goes on retrying long after
-    /// its grace has been spent, and every attempt reaches the run loop as an
-    /// event: if each of those armed another wakeup, an idle Client would be
-    /// woken forever and a loss taken off the frame would be put back on by
-    /// the next one to come due.
-    #[tokio::test]
-    async fn a_grace_is_served_once_however_long_the_recovery_goes_on() {
-        let grace = Duration::from_millis(5);
-        let mut application = Application::default();
-        let mut armed = Vec::new();
-        let recovering = |attempt| {
-            ApplicationEvent::Managed(ManagedEvent::Recovering(
-                crate::managed_client::RecoveryStatus {
-                    attempt,
-                    retry_in: Duration::from_millis(1),
-                    unreachable: None,
-                },
-            ))
-        };
-
-        application
-            .handle_event(recovering(1))
-            .expect("lose the local server");
-        sync_reconnect_grace(&mut armed, &application.origins_awaiting_grace(), grace);
-        assert_eq!(armed.len(), 1, "a fresh loss is owed its grace");
-
-        assert_eq!(wait_for_reconnect_grace(&mut armed).await, Outlook::Local);
-        drop(armed.remove(0));
-        application
-            .handle_event(ApplicationEvent::ReconnectGraceElapsed(Outlook::Local))
-            .expect("serve the grace");
-
-        // Every further attempt of the same recovery asks for nothing.
-        for attempt in 2..5 {
-            application
-                .handle_event(recovering(attempt))
-                .expect("go on retrying");
-            sync_reconnect_grace(&mut armed, &application.origins_awaiting_grace(), grace);
-            assert!(
-                armed.is_empty(),
-                "attempt {attempt} re-armed a grace already served"
-            );
-        }
-
-        // Answering and losing it again is a new loss, owed a grace of its own.
-        application
-            .handle_event(ApplicationEvent::Managed(ManagedEvent::RemoteRecovered))
-            .expect("answer again");
-        application
-            .handle_event(recovering(1))
-            .expect("lose the local server afresh");
-        sync_reconnect_grace(&mut armed, &application.origins_awaiting_grace(), grace);
-        assert_eq!(armed.len(), 1, "a fresh loss is owed a grace of its own");
-    }
-
-    /// The graces armed follow what is recovering: one apiece for a loss newly
-    /// arrived, and none at all for an Origin that has answered again. Driven
-    /// end to end at millisecond scale so no test waits a production grace out.
-    #[tokio::test]
-    async fn a_grace_is_armed_per_loss_and_given_up_when_the_origin_answers() {
-        let grace = Duration::from_millis(5);
-        let studio = Outlook::Remote("studio".to_owned());
-        let laptop = Outlook::Remote("laptop".to_owned());
-        let mut armed = Vec::new();
-
-        sync_reconnect_grace(&mut armed, &BTreeSet::from([studio.clone()]), grace);
-        assert_eq!(armed.len(), 1);
-
-        // A second loss takes a grace of its own; the first keeps the one it
-        // was already serving rather than starting over.
-        sync_reconnect_grace(
-            &mut armed,
-            &BTreeSet::from([studio.clone(), laptop.clone()]),
-            grace,
-        );
-        assert_eq!(
-            armed.iter().map(|(outlook, _)| outlook).collect::<Vec<_>>(),
-            vec![&studio, &laptop]
-        );
-
-        // The first Origin answers again, so its grace is given up and the
-        // one still recovering is what comes due.
-        sync_reconnect_grace(&mut armed, &BTreeSet::from([laptop.clone()]), grace);
-        assert_eq!(armed.len(), 1);
-        assert_eq!(wait_for_reconnect_grace(&mut armed).await, laptop);
-
-        // Everything answers: nothing is armed, so the graces wake an idle
-        // Client no more.
-        sync_reconnect_grace(&mut armed, &BTreeSet::new(), grace);
-        assert!(armed.is_empty());
-    }
-
-    /// Each Origin's loss is held back from the frame for a grace of its own,
-    /// and they come due in the order they were armed — so waiting on the
-    /// front of the queue waits on all of them. The graces here are
-    /// millisecond-scale so the test drives the real timing path without
-    /// waiting a production grace out.
-    #[tokio::test]
-    async fn each_origins_grace_comes_due_in_the_order_it_was_armed() {
-        let studio = Outlook::Remote("studio".to_owned());
-        let laptop = Outlook::Remote("laptop".to_owned());
-        let mut armed = vec![
-            (
-                studio.clone(),
-                Box::pin(tokio::time::sleep(Duration::from_millis(5))),
-            ),
-            (
-                laptop.clone(),
-                Box::pin(tokio::time::sleep(Duration::from_millis(25))),
-            ),
-        ];
-
-        assert_eq!(wait_for_reconnect_grace(&mut armed).await, studio);
-        drop(armed.remove(0));
-        assert_eq!(wait_for_reconnect_grace(&mut armed).await, laptop);
-        drop(armed.remove(0));
-
-        // Nothing armed is nothing to wake for: the graces wake an idle
-        // Client no more.
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(15),
-                wait_for_reconnect_grace(&mut armed),
-            )
-            .await
-            .is_err()
-        );
-    }
-}
-
-#[cfg(test)]
-mod compaction_refusal_tests {
-    use crate::protocol::{SessionError, SessionErrorCode};
-
-    use super::compaction_refusal;
-
-    /// An interrupt finding nothing left to stop raises no error, the work it
-    /// was asked to stop having ended, or the Move it would have let go having
-    /// applied; any other refusal still says why.
-    #[test]
-    fn an_interrupt_finding_nothing_left_to_stop_is_no_failure() {
-        use crate::protocol::{Outlook, SessionError, SessionErrorCode};
-        use crate::tui::event_loop::{SessionReference, SubmissionResult, interrupt_result};
-        let session = SessionReference::new(Outlook::Local, crate::protocol::SessionId::new());
-        let refused = |code| {
-            Err(anyhow::Error::new(SessionError {
-                code,
-                message: "the server's own words".to_owned(),
-                unreachable: None,
-            }))
-        };
-
-        assert!(matches!(
-            interrupt_result(
-                session.clone(),
-                refused(SessionErrorCode::NothingToInterrupt)
-            ),
-            SubmissionResult::OperationSucceeded(_)
-        ));
-        assert!(matches!(
-            interrupt_result(session, refused(SessionErrorCode::SessionNotFound)),
-            SubmissionResult::OperationFailed { .. }
-        ));
-    }
-
-    /// A promotion the Server refuses says why on the composer line: a
-    /// compaction running in the client model's own words, and a refusal its
-    /// admission as a steer would give in the Server's, as a refused
-    /// admission is said. Asked through the operation the TUI runs for
-    /// "Steer now", against a Server answering with the refusal.
-    #[tokio::test]
-    async fn a_refused_promotion_says_why() {
-        use crate::protocol::Outlook;
-        use crate::tui::event_loop::{SessionOperation, SessionReference, SubmissionResult};
-        use shaman_client::testing::{Answering, refusal};
-        let said = |code| async move {
-            let commands = shaman_client::SessionCommands::new(
-                Answering::new(move |_| async move {
-                    Ok(refusal(
-                        http::StatusCode::CONFLICT,
-                        &SessionError {
-                            code,
-                            message: "Claude does not support Skill Invocations for Steer \
-                                      Prompts; queue this Prompt instead"
-                                .to_owned(),
-                            unreachable: None,
-                        },
-                    ))
-                }),
-                shaman_client::SessionCommandTimings {
-                    initial_recovery_backoff: std::time::Duration::from_millis(1),
-                    max_recovery_backoff: std::time::Duration::from_millis(1),
-                    attachment_fetch_timeout: std::time::Duration::from_secs(5),
-                },
-            );
-            let session_id = crate::protocol::SessionId::new();
-            let promoted = SessionOperation::PromotePrompt {
-                session_id,
-                prompt_id: crate::protocol::PromptId::new(),
-            }
-            .run(commands, SessionReference::new(Outlook::Local, session_id))
-            .await;
-            match promoted {
-                SubmissionResult::OperationFailed { error, .. } => error,
-                _ => panic!("a refused promotion is a failure"),
-            }
-        };
-        assert_eq!(
-            said(SessionErrorCode::CompactionInProgress).await,
-            "A compaction is running and takes no steer; the prompt stays queued"
-        );
-        assert!(
-            said(SessionErrorCode::InvalidSkillInvocation)
-                .await
-                .contains("queue this Prompt instead")
-        );
-    }
-
-    #[test]
-    fn each_typed_refusal_of_a_compaction_is_explained_and_anything_else_said_as_it_came() {
-        let refused = |code| {
-            compaction_refusal(&anyhow::Error::new(SessionError {
-                code,
-                message: "the server's own words".to_owned(),
-                unreachable: None,
-            }))
-        };
-        for (code, explained) in [
-            (SessionErrorCode::WorkingSession, "still working"),
-            (SessionErrorCode::PendingIntervention, "waiting on you"),
-            (SessionErrorCode::SubagentSession, "A subagent's context"),
-            (
-                SessionErrorCode::CompactionUnsupported,
-                "compacts only when it chooses to",
-            ),
-            (
-                SessionErrorCode::CompactionInstructionsUnsupported,
-                "takes no instructions",
-            ),
-        ] {
-            let explanation = refused(code);
-            assert!(
-                explanation.contains(explained),
-                "{code:?} is explained: {explanation}"
-            );
-        }
-        assert_eq!(
-            refused(SessionErrorCode::SessionNotFound),
-            "the server's own words"
-        );
-    }
-}
-
-#[cfg(test)]
-mod attachment_upload_tests {
-    use crate::protocol::{SessionError, SessionErrorCode};
-
-    use super::upload_failure_reason;
-
-    #[tokio::test]
-    async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failure_plainly() {
-        let refused = anyhow::Error::new(SessionError {
-            code: SessionErrorCode::UnsupportedAttachment,
-            message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
-            unreachable: None,
-        })
-        .context("Attachment upload");
-        assert_eq!(
-            upload_failure_reason(&refused),
-            "Only PNG, JPEG, GIF, and WebP images can be attached"
-        );
-
-        let unreachable = crate::managed_client::ManagedClient::offline()
-            .session_commands()
-            .upload_attachment(vec![0_u8; 8])
-            .await
-            .expect_err("no Server answers an offline client");
-        assert_eq!(
-            upload_failure_reason(&unreachable),
-            "Could not upload the image"
-        );
-    }
-}
-
-/// A local Server that cannot be reached at all refused nothing: each read
-/// or command asked of it fails as one that could not be asked, with the
-/// cause its transport gave, rather than in the words of a refusal.
-#[cfg(test)]
-mod unreached_server_tests {
-    use super::{compaction_refusal, context_breakdown_refusal, usage_metrics_refusal};
-    use crate::{
-        managed_client::{ManagedClient, SessionCommands},
-        protocol::{
-            CompactSessionRequest, InsightsQuery, SessionId, SessionTimestamp, UsageMetricsInterval,
-        },
-        tui::{ContextBreakdownRefusal, MetricsReadRefusal},
-    };
-
-    fn commands() -> SessionCommands {
-        ManagedClient::offline().session_commands()
-    }
-
-    /// Whether `words` say the request could not be sent, and why beneath.
-    fn says_why_it_was_not_sent(words: &str) -> bool {
-        words
-            .split_once("error sending request for url (")
-            .and_then(|(_, rest)| rest.split_once("): "))
-            .is_some_and(|(_, cause)| !cause.is_empty())
-    }
-
-    #[tokio::test]
-    async fn a_metrics_read_that_reaches_no_server_failed_rather_than_was_refused() {
-        let error = commands()
-            .insights(&InsightsQuery {
-                interval: UsageMetricsInterval {
-                    start: SessionTimestamp(0),
-                    end: SessionTimestamp(1),
-                },
-            })
-            .await
-            .expect_err("no Server answers an offline client");
-
-        let MetricsReadRefusal::Failed(reason) = usage_metrics_refusal(&error) else {
-            panic!("a read no Server answered was refused by none: {error:#}");
-        };
-        assert!(
-            reason.starts_with("send Insights read command: "),
-            "{reason}"
-        );
-        assert!(says_why_it_was_not_sent(&reason), "{reason}");
-    }
-
-    #[tokio::test]
-    async fn a_context_breakdown_that_reaches_no_server_says_why_it_failed() {
-        let error = commands()
-            .context_breakdown(SessionId::new())
-            .await
-            .expect_err("no Server answers an offline client");
-
-        let ContextBreakdownRefusal::Failed(reason) = context_breakdown_refusal(&error) else {
-            panic!("a read no Server answered is no unsupported Provider: {error:#}");
-        };
-        assert!(reason.starts_with("send Context Breakdown: "), "{reason}");
-        assert!(says_why_it_was_not_sent(&reason), "{reason}");
-    }
-
-    #[tokio::test]
-    async fn a_compaction_that_reaches_no_server_is_said_as_it_came() {
-        let error = commands()
-            .compact_session(SessionId::new(), CompactSessionRequest::default())
-            .await
-            .expect_err("no Server answers an offline client");
-
-        assert_eq!(compaction_refusal(&error), "send Session compaction");
-    }
-}
-
-#[cfg(test)]
-mod redemption_refusal_tests {
-    use crate::protocol::{SessionError, SessionErrorCode, UnreachableReason};
-
-    use super::relay_login_needed;
-
-    const RELAY: &str = "https://relay.company.example";
-
-    #[test]
-    fn a_redemption_refused_for_want_of_a_login_names_the_relay_by_its_typed_reason_alone() {
-        let refused = |code, unreachable| {
-            anyhow::Error::new(SessionError {
-                code,
-                message: format!("this server holds no login at the relay at {RELAY}"),
-                unreachable,
-            })
-        };
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayLoginNeeded,
-                Some(UnreachableReason::RelayLoginNeeded {
-                    relay: RELAY.to_owned(),
-                }),
-            )),
-            Some(RELAY.to_owned())
-        );
-        // Words that name a Relay lead nowhere without the reason, and
-        // neither a Relay's cap nor Accounts that differ there is a login to
-        // begin: this Server already stands there.
-        assert_eq!(
-            relay_login_needed(&refused(SessionErrorCode::RelayLoginNeeded, None)),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayDifferentAccounts,
-                Some(UnreachableReason::RelayDifferentAccounts {
-                    relay: RELAY.to_owned(),
-                    account: crate::protocol::RelayAccount {
-                        provider: "github".to_owned(),
-                        username: "octocat".to_owned(),
-                    },
-                }),
-            )),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayCapReached,
-                Some(UnreachableReason::RelayCapReached {
-                    relay: RELAY.to_owned(),
-                    limit: 4,
-                }),
-            )),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&anyhow::anyhow!("Invite redemption failed with HTTP 502")),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
 mod thumbnail_tests {
     use std::io::Cursor;
 
     use image::{DynamicImage, ImageFormat, RgbaImage};
+    use shaman_client_runtime::Client as _;
 
     use crate::{
         protocol::{AttachmentId, Outlook},
         terminal::{CellSize, GraphicsProtocol},
         tui::{
-            ApplicationEvent, ThumbnailRequest,
             attachment_preview::{AttachmentPreviews, AttachmentRows, PreviewMode, PreviewScope},
             text_binding::TextBindings,
         },
     };
 
-    use super::{SessionTasks, ThumbnailAsked, thumbnail_answer};
+    use super::{ThumbnailAsk, TuiClient};
 
     const CELL: CellSize = CellSize {
         width: 10,
         height: 20,
+    };
+
+    const ASK: ThumbnailAsk = ThumbnailAsk {
+        cell_size: CELL,
+        protocol: GraphicsProtocol::Kitty,
     };
 
     fn png() -> Vec<u8> {
@@ -7766,65 +3923,21 @@ mod thumbnail_tests {
         bytes.into_inner()
     }
 
-    const REQUEST: ThumbnailRequest = ThumbnailRequest::numbered(7);
-
-    fn asked(attachment_id: &AttachmentId) -> ThumbnailAsked {
-        ThumbnailAsked {
-            request: REQUEST,
-            attachment_id: attachment_id.clone(),
-            cell_size: CELL,
-            protocol: GraphicsProtocol::Kitty,
-        }
-    }
-
-    #[tokio::test]
-    async fn fetched_bytes_become_a_thumbnail_and_a_refused_or_undecodable_fetch_a_failure() {
-        let id = AttachmentId::new("screenshot-hash");
-        let made = thumbnail_answer(asked(&id), Ok(("image/png".to_owned(), png()))).await;
-        let ApplicationEvent::AttachmentThumbnail {
-            request,
-            attachment_id,
-            cell_size,
-            thumbnail,
-        } = made
-        else {
-            panic!("a PNG makes a thumbnail: {made:?}");
-        };
-        assert_eq!(
-            (request, attachment_id, cell_size),
-            (REQUEST, id.clone(), CELL),
-            "the answer names the request that asked"
-        );
+    /// The bytes the runtime hands over become a thumbnail at the cell asked
+    /// for, and bytes that are no image a failure, which leaves the dimmed
+    /// line standing.
+    #[test]
+    fn fetched_bytes_become_a_thumbnail_and_undecodable_ones_a_failure() {
+        let thumbnail = TuiClient::picture(&ASK, png()).expect("a PNG makes a thumbnail");
         assert_eq!((thumbnail.columns(), thumbnail.rows()), (12, 6));
 
-        // Refused for its size by the fetch itself, or unreadable once in:
-        // either way the dimmed line stands, and no Notice says so.
-        for fetched in [
-            Err(anyhow::anyhow!(
-                "the fetched attachment is larger than an attachment may be"
-            )),
-            Ok((
-                "image/png".to_owned(),
-                b"\x89PNG\r\n\x1a\ntruncated".to_vec(),
-            )),
-        ] {
-            let answer = thumbnail_answer(asked(&id), fetched).await;
-            assert!(
-                matches!(
-                    &answer,
-                    ApplicationEvent::AttachmentThumbnailFailed {
-                        request,
-                        attachment_id,
-                        cell_size,
-                    } if *request == REQUEST && *attachment_id == id && *cell_size == CELL
-                ),
-                "{answer:?}"
-            );
-        }
+        assert!(TuiClient::picture(&ASK, b"\x89PNG\r\n\x1a\ntruncated".to_vec()).is_err());
     }
 
-    #[tokio::test]
-    async fn switching_scope_aborts_the_fetch_asked_for_the_scope_left() {
+    /// Switching scope gives up the fetch asked for the scope left: the
+    /// runtime keeps only the fetches the TUI says it still awaits.
+    #[test]
+    fn switching_scope_gives_up_the_fetch_asked_for_the_scope_left() {
         let strips = PreviewMode::Strips {
             cell_size: CELL,
             protocol: GraphicsProtocol::Kitty,
@@ -7846,22 +3959,9 @@ mod thumbnail_tests {
             .take_fetch()
             .expect("a strip in view asks for its thumbnail");
 
-        // A fetch the Server never answers, which says when it is dropped.
-        let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
-        let mut tasks = SessionTasks::default();
-        tasks.fetch_thumbnail(
-            request,
-            tokio::spawn(async move {
-                let _held = held;
-                std::future::pending::<()>().await;
-            }),
-        );
-
-        tasks.abort_unawaited_thumbnails(|request| previews.awaits(request));
-        tokio::task::yield_now().await;
         assert_eq!(
-            dropped.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+            previews.awaited(),
+            [request].into(),
             "a fetch the open session still waits on runs on"
         );
 
@@ -7869,12 +3969,7 @@ mod thumbnail_tests {
             PreviewScope::Landing(Outlook::Remote("studio".to_owned())),
             strips,
         );
-        tasks.abort_unawaited_thumbnails(|request| previews.awaits(request));
-        tokio::time::timeout(std::time::Duration::from_secs(5), dropped)
-            .await
-            .expect("the aborted fetch is dropped")
-            .expect_err("dropped before it was answered");
-        assert!(tasks.fetching_thumbnails.is_empty());
+        assert!(previews.awaited().is_empty(), "the scope left awaits none");
     }
 }
 
@@ -7891,13 +3986,14 @@ mod ready_event_tests {
     use axum::{http::StatusCode, response::IntoResponse};
     use futures_util::{StreamExt, stream};
 
+    use shaman_client_runtime::{Event, RuntimeEvent};
+
     use super::{
         Application, ClipboardContent, ClipboardDelivery, ControlFlow, Exit, NativeClipboardSink,
-        OriginCatalogEvent, RunLoop, SESSION_EVENT_BATCH, SessionSubscription, SessionTasks,
-        TaskChannels, TerminalInput,
+        RunLoop, SESSION_EVENT_BATCH, TerminalInput,
     };
     use crate::{
-        managed_client::{ManagedClient, ManagedEvent, SessionEvent},
+        managed_client::{ManagedClient, ManagedEvent, SessionEvent, SessionSubscription},
         protocol::{
             ModelAvailability, Outlook, SESSION_SNAPSHOT_EVENT, Session, SessionChange,
             SessionDeleted, SessionErrorCode, SessionId, SessionRevision, SessionSnapshot,
@@ -7918,47 +4014,14 @@ mod ready_event_tests {
     /// A run loop around `application` whose client reaches no Server, for a
     /// test of what the loop does with events already in hand.
     fn offline_run_loop(application: Application) -> RunLoop {
-        fn sender<T>() -> tokio::sync::mpsc::UnboundedSender<T> {
-            tokio::sync::mpsc::unbounded_channel().0
-        }
-        RunLoop {
-            client: ManagedClient::offline(),
-            application,
-            clipboard_reader: super::clipboard_reader::ClipboardReader::new(
-                super::clipboard_reader::native_clipboard_source,
-            ),
-            tasks: SessionTasks::default(),
-            channels: TaskChannels {
-                submissions: sender(),
-                subscriptions: sender(),
-                pickers: sender(),
-                models: sender(),
-                skills: sender(),
-                pairing: sender(),
-                workspaces: sender(),
-                origin_catalog: sender(),
-                subagent_trees: sender(),
-                attachments: sender(),
-                thumbnails: sender(),
-                context_breakdowns: sender(),
-                usage_metrics: sender(),
-                renames: sender(),
-                relays: sender(),
-                directories: sender(),
-                providers: sender(),
-            },
-            reconnect_grace: Vec::new(),
-            opening_loading_delay: None,
-            tree_loading_delay: None,
-            caret_blink: None,
-            composer_top_change: None,
-            spinner_tick: None,
-            needs_redraw: false,
-            pointer_motion: super::PointerMotion::default(),
-            relay_followers: std::collections::HashMap::new(),
-            notice_claimant: uuid::Uuid::new_v4(),
-            title_proposal: None,
-        }
+        run_loop_reaching(application, ManagedClient::offline())
+    }
+
+    /// A run loop around `application` whose client reaches `client`'s Server.
+    fn run_loop_reaching(application: Application, client: ManagedClient) -> RunLoop {
+        let mut run = RunLoop::new(application, client);
+        run.needs_redraw = false;
+        run
     }
 
     /// A run loop with an idle Session open whose Prompt Cache, kept five
@@ -8509,8 +4572,20 @@ mod ready_event_tests {
                 })))
                 .expect("queue a delta");
         }
-        run.tasks.adopt(subscription);
+        run.runtime.adopt_for_tests(subscription);
         events
+    }
+
+    /// The next event of the run loop's Session stream, taken as the runtime
+    /// takes it, until it holds no stream.
+    async fn next_session_event(run: &mut RunLoop) -> Option<super::TuiEvent> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run.runtime.next_session_event_for_tests(),
+        )
+        .await
+        .expect("the stream hears of the deletion")
+        .expect("a session's deletion does not end the client")
     }
 
     /// The revision the open Session has reached, and the title it last took.
@@ -8538,14 +4613,16 @@ mod ready_event_tests {
     async fn a_providers_recheck_leaves_the_model_listing_in_flight_alone() {
         let mut run = offline_run_loop(Application::default());
         let listing = ModelListRequest::new(1, Outlook::Remote("studio".to_owned()));
-        run.tasks.listing_models = Some((listing.clone(), tokio::spawn(std::future::pending())));
+        run.runtime.client_mut().listing_models =
+            Some((listing.clone(), tokio::spawn(std::future::pending())));
 
         let _ = run.dispatch_transition(ApplicationTransition::RecheckProviders {
             recheck: uuid::Uuid::new_v4(),
         });
 
         let (in_flight, task) = run
-            .tasks
+            .runtime
+            .client()
             .listing_models
             .as_ref()
             .expect("the picker's listing is still in flight");
@@ -8608,24 +4685,24 @@ mod ready_event_tests {
         let workspace = tempfile::tempdir().unwrap();
         let snapshot = streamed_snapshot(workspace.path());
         let session_id = snapshot.session.id;
-        let mut run = offline_run_loop(Application::default());
-        run.client = ManagedClient::reaching(&server_of_a_session_deleted_after(&snapshot).await);
+        let mut run = run_loop_reaching(
+            Application::default(),
+            ManagedClient::reaching(&server_of_a_session_deleted_after(&snapshot).await),
+        );
         run.application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("open the session");
-        run.tasks.adopt(
-            run.client
-                .attach_session(session_id)
-                .await
-                .expect("attach the session"),
-        );
+        let subscription = run
+            .runtime
+            .managed()
+            .attach_session(session_id)
+            .await
+            .expect("attach the session");
+        run.runtime.adopt_for_tests(subscription);
 
-        while let Some(subscription) = run.tasks.subscription.as_mut() {
-            let event = tokio::time::timeout(Duration::from_secs(10), subscription.next())
-                .await
-                .expect("the stream hears of the deletion");
+        while let Some(event) = next_session_event(&mut run).await {
             let step = run
-                .receive_session_event(event)
+                .receive(event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }
@@ -8642,8 +4719,8 @@ mod ready_event_tests {
 
         // The catalog catches up afterwards, with nothing left to do.
         let step = run
-            .receive_origin_catalog(Some(OriginCatalogEvent {
-                outlook: Outlook::Local,
+            .receive(Event::Runtime(RuntimeEvent::Catalog {
+                origin: Outlook::Local,
                 event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
             }))
             .expect("the catalog's word of the deletion lands");
@@ -8663,29 +4740,26 @@ mod ready_event_tests {
         let left_behind = streamed_snapshot(workspace.path());
         let on_screen = streamed_snapshot(workspace.path());
         let on_screen_id = on_screen.session.id;
-        let mut run = offline_run_loop(Application::default());
-        run.client =
-            ManagedClient::reaching(&server_of_a_session_deleted_after(&left_behind).await);
+        let mut run = run_loop_reaching(
+            Application::default(),
+            ManagedClient::reaching(&server_of_a_session_deleted_after(&left_behind).await),
+        );
         run.application
             .handle_event(ApplicationEvent::SessionAttached(on_screen))
             .expect("open the session");
-        run.tasks.adopt(
-            run.client
-                .attach_session(left_behind.session.id)
-                .await
-                .expect("attach the session left behind"),
-        );
-        let mut subscription = run.tasks.subscription.take().expect("just adopted");
+        let mut subscription = run
+            .runtime
+            .managed()
+            .attach_session(left_behind.session.id)
+            .await
+            .expect("attach the session left behind");
         let hydration = subscription.next().await.expect("its snapshot arrives");
         assert!(hydration.is_ok(), "the session left behind was read once");
-        run.tasks.adopt(subscription);
+        run.runtime.adopt_for_tests(subscription);
 
-        while let Some(subscription) = run.tasks.subscription.as_mut() {
-            let event = tokio::time::timeout(Duration::from_secs(10), subscription.next())
-                .await
-                .expect("the stream hears of the deletion");
+        while let Some(event) = next_session_event(&mut run).await {
             let step = run
-                .receive_session_event(event)
+                .receive(event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }
@@ -8753,9 +4827,8 @@ mod ready_event_tests {
         );
         assert!(run.needs_redraw, "the run is drawn by the one frame after");
         assert!(
-            run.tasks
-                .subscription
-                .as_mut()
+            run.runtime
+                .subscription_for_tests()
                 .expect("the subscription stays open")
                 .try_next()
                 .is_none(),
@@ -8860,7 +4933,7 @@ mod ready_event_tests {
             "every event the stream sent before ending landed, in order"
         );
         assert!(
-            run.tasks.subscription.is_none(),
+            run.runtime.subscription_for_tests().is_none(),
             "the ended stream is let go"
         );
         let open = run
@@ -8868,10 +4941,7 @@ mod ready_event_tests {
             .session_reference()
             .expect("the session is still open");
         assert_eq!(
-            run.tasks
-                .subscribing
-                .as_ref()
-                .map(|(reference, _)| reference),
+            run.runtime.subscribing_for_tests(),
             Some(&open),
             "a new subscription is asked for the session still open"
         );
@@ -8911,78 +4981,5 @@ mod ready_event_tests {
 
         assert_eq!(step, ControlFlow::Break(Exit::Now));
         assert_eq!(landed(&run).0, SessionRevision(4));
-    }
-}
-
-#[cfg(test)]
-mod relay_notice_tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
-
-    use crate::protocol::{SessionError, SessionErrorCode};
-
-    use super::{TellingPace, Told, tell_until_heard};
-
-    /// Claiming a Notice of the Server goes on, at a pace that slows but is
-    /// bounded, until it hears — a Server that could not store its giving at
-    /// first is asked again until it can — and stops as soon as it has.
-    #[tokio::test]
-    async fn a_notice_the_server_did_not_hear_claimed_is_claimed_again_until_it_does() {
-        let tries = Arc::new(AtomicUsize::new(0));
-        let counted = tries.clone();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tell_until_heard(
-                move || {
-                    let tried = counted.fetch_add(1, Ordering::SeqCst) + 1;
-                    async move {
-                        if tried < 4 {
-                            Told::Unheard
-                        } else {
-                            Told::Heard
-                        }
-                    }
-                },
-                TellingPace {
-                    first: Duration::from_millis(1),
-                    longest: Duration::from_millis(2),
-                },
-            ),
-        )
-        .await
-        .expect("the server is told until it hears");
-        assert_eq!(tries.load(Ordering::SeqCst), 4);
-    }
-
-    #[test]
-    fn only_a_relay_gone_ends_the_telling_without_the_server_hearing() {
-        let refused = |code| {
-            Err::<bool, _>(anyhow::Error::new(SessionError {
-                code,
-                message: "the server's own words".to_owned(),
-                unreachable: None,
-            }))
-        };
-        assert_eq!(
-            Told::of(&refused(SessionErrorCode::RelayNotFound)),
-            Told::Heard
-        );
-        assert_eq!(
-            Told::of(&refused(SessionErrorCode::RelayRecordsUnwritable)),
-            Told::Unheard,
-            "a server that could not store it is told again"
-        );
-        assert_eq!(
-            Told::of::<bool>(&Err(anyhow::anyhow!(
-                "send relay login-needed notice claim"
-            ))),
-            Told::Unheard,
-            "nor a server not reached"
-        );
     }
 }
