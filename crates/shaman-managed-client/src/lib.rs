@@ -413,7 +413,21 @@ impl ManagedClient {
     /// retrying at millisecond scale for as long as the client is held.
     #[cfg(any(test, feature = "test-support"))]
     pub fn reaching(base_url: &str) -> Self {
-        let (_, events) = mpsc::channel(1);
+        Self::reaching_fed(base_url, mpsc::channel(1).1)
+    }
+
+    /// A client of no Server whose lifecycle is fed by the sender it is
+    /// returned with, holding up to `capacity` events not yet taken, and goes
+    /// on for as long as the sender is held: for a test of what a client
+    /// does while its Server stands, with every request it sends failing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fed_by(capacity: usize) -> (mpsc::Sender<ManagedEvent>, Self) {
+        let (feed, events) = mpsc::channel(capacity);
+        (feed, Self::reaching_fed("http://127.0.0.1:9", events))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn reaching_fed(base_url: &str, events: mpsc::Receiver<ManagedEvent>) -> Self {
         let (descriptor_tx, descriptor) = watch::channel(RuntimeDescriptor::new(
             base_url.to_owned(),
             "offline-token".to_owned(),
