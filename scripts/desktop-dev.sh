@@ -4,38 +4,40 @@
 # needs no signing identity. On Windows and Linux the app carries the `shaman` beside it, which is where Cargo builds
 # both, so the build is all there is.
 #
-# Usage: scripts/desktop-dev.sh [--release]
+# Usage: scripts/desktop-dev.sh
 #
-# A development build serves the `debug` Channel, as `shaman` does, and attaching to the Channel its user works in
-# replaces their Server where it is of another build. Name a Channel of your own to keep apart from it:
+# A development build is a debug build, as `shaman`'s is: its failures name this script, and it serves the `debug`
+# Channel where none is named. Attaching to the Channel its user works in replaces their Server where it is of another
+# build, so name a Channel of your own to keep apart from it:
 #
 #   SHAMAN_CHANNEL=my-channel "<the bundle or executable this prints>"
 #
 # and stop the Server it started when done: `SHAMAN_CHANNEL=my-channel shaman server stop`.
+#
+# Kept to what macOS's bash 3.2 runs, and to what Git Bash on Windows has: no Python.
 
 set -euo pipefail
 
+if [ "$#" -ne 0 ]; then
+    echo "usage: scripts/desktop-dev.sh" >&2
+    exit 2
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
-profile=debug
-cargo_profile=()
-case "${1:-}" in
-    "") ;;
-    --release)
-        profile=release
-        cargo_profile=(--release)
-        ;;
-    *)
-        echo "usage: scripts/desktop-dev.sh [--release]" >&2
-        exit 2
-        ;;
-esac
-
 cd "$root"
-cargo build --locked "${cargo_profile[@]}" -p shaman --bin shaman -p shaman-desktop
+# Every executable of both packages, from one source: the app and the `shaman` it carries.
+cargo build --locked -p shaman -p shaman-desktop
 
-target=$(cargo metadata --format-version 1 --no-deps |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-built="$target/$profile"
+# Where Cargo builds, which the checkout's config or `CARGO_TARGET_DIR` may move from `./target`: the string
+# `cargo metadata` names it by, with JSON's doubled backslashes (a Windows path's) made single.
+target=$(cargo metadata --locked --format-version 1 --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' |
+    sed 's/\\\\/\\/g')
+if [ -z "$target" ]; then
+    echo "error: cargo metadata named no target directory" >&2
+    exit 1
+fi
+built="$target/debug"
 suffix=""
 case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*) suffix=".exe" ;;
