@@ -31,6 +31,7 @@ mod broker;
 mod catalog;
 mod compaction;
 mod context;
+mod edits;
 mod errand;
 mod message_models;
 mod model_usage;

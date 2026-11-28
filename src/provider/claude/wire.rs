@@ -307,6 +307,11 @@ pub(super) struct EchoedUserMessage {
     /// `None` for the loop's own.
     #[serde(default)]
     pub(super) parent_tool_use_id: Option<String>,
+    /// What the tool reports of the use whose result the message echoes, in the tool's own shape:
+    /// for an edit, the strings it replaced and the file as it stood, or a created file's text.
+    /// The CLI writes it beside a message echoing one tool result.
+    #[serde(default)]
+    pub(super) tool_use_result: Value,
 }
 
 #[derive(Deserialize)]

@@ -118,6 +118,9 @@ rustls = { version = "0.23.43", default-features = false, features = ["ring", "s
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
 shlex = "2"
+# Builds the hunks of a Claude File Change from the file it edits and the strings it replaces, as Claude
+# reports them (ADR-0085). Pure Rust, with no dependencies at its defaults.
+similar = "3.2.1"
 socket2 = "0.6.5"
 # Holds a peer's SPAKE2 message to one point written the one way, which spake2 itself does not check (ADR-0065). The
 # same curve25519-dalek spake2 builds.

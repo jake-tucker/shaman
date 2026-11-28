@@ -85,8 +85,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use futures_util::stream;
@@ -97,6 +98,7 @@ use tokio::sync::mpsc;
 use super::super::command_presentation::{PresentedCommand, present_command};
 use super::{
     claude_error, compaction,
+    edits::{EditTool, ProposedEdit, ReportedEdit, SourceReader},
     message_models::MessageModels,
     model_usage::{reported_model_usage, total_usage},
     prompt_cache::{ClaudeCacheLifetimes, RequestCache},
@@ -464,10 +466,16 @@ async fn next_provider_event(
                 // An Approval links to the row recording the use it gates, which for an edit whose
                 // block is still open opens first, from the input the Approval carries.
                 let gated = events.projection.project_gated_use(&message);
+                let mut opened = gated.opened;
+                // The diff an Approval is drawn from stands before the Approval does, read from
+                // the file while the CLI still waits on the answer, so before the write.
+                if let Some(edit) = gated.edit {
+                    opened.extend(events.projection.proposed_diff(edit).await);
+                }
                 events
                     .context
-                    .observe_output(&gated.opened, events.projection.turn.is_running());
-                events.push_output(gated.opened);
+                    .observe_output(&opened, events.projection.turn.is_running());
+                events.push_output(opened);
                 match events
                     .approvals
                     .receive(
@@ -494,7 +502,10 @@ async fn next_provider_event(
                 // The projection orders its own output behind a completion waiting on a summary,
                 // since only it can tell the summary, or another boundary, from what moves on.
                 let prompt_running = events.projection.turn.is_running();
-                match events.projection.project(message) {
+                let projected = events.projection.project(message);
+                // What a completed edit reports is turned into its diffs off the stream's own
+                // thread, as the diff it proposed was.
+                match events.projection.with_reported_diffs(projected).await {
                     Ok(projected) => {
                         events.context.observe_output(&projected, prompt_running);
                         let projected = events.route_held_readings(projected);
@@ -664,6 +675,10 @@ struct RunningCommand {
 struct RunningFileChange {
     owner: ConversationKey,
     activity: ProviderActivityId,
+    /// The tool making it, and the change its row records, which what Claude reports of the
+    /// change's content is read against.
+    tool: EditTool,
+    change: Option<FileChange>,
 }
 
 /// A Tool Call awaiting the tool result that settles it, remembering the conversation that ran it
@@ -696,47 +711,24 @@ struct GatedUse {
     opened: Vec<AttributedProviderEvent>,
     /// The native identity of the row recording the use, which the Approval links to.
     row: Option<ProviderActivityId>,
+    /// The edit the request proposes for the File Change it gates, still to be read against the
+    /// file, with the conversation and row it lands on.
+    edit: Option<GatedEdit>,
 }
 
-/// One of the tools whose uses are File Changes, by what it does to the file it names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EditTool {
-    /// Edit or MultiEdit, changing the file named by `file_path` in place.
-    Edit,
-    /// NotebookEdit, changing the notebook named by `notebook_path` in place.
-    NotebookEdit,
-    /// Write, replacing or creating the whole file named by `file_path`.
-    Write,
+/// The edit an Approval's request proposes for the File Change it gates, before the file it
+/// changes is read: what the diff an Approval is drawn from is built of (ADR-0085).
+struct GatedEdit {
+    owner: ConversationKey,
+    activity: ProviderActivityId,
+    proposed: ProposedEdit,
 }
 
-impl EditTool {
-    /// The file a use names in its completed input, as Claude named it.
-    fn path(self, input: &Value) -> Option<PathBuf> {
-        let field = match self {
-            Self::Edit | Self::Write => "file_path",
-            Self::NotebookEdit => "notebook_path",
-        };
-        input
-            .get(field)?
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    }
-
-    /// The change a use makes, read from its completed input: an Update of the file it names, or
-    /// for a Write naming a file absent right now — as its tool use closes, before it runs — an
-    /// Add. The CLI shares the Server's filesystem, and a relative path names a file where it
-    /// works. The path is recorded as Claude named it, and input naming none changes nothing.
-    fn change(self, input: &Value, execution_directory: &Path) -> Option<FileChange> {
-        let path = self.path(input)?;
-        Some(match self {
-            Self::Write if !execution_directory.join(&path).exists() => FileChange::Add { path },
-            Self::Edit | Self::NotebookEdit | Self::Write => FileChange::Update {
-                path,
-                moved_to: None,
-            },
-        })
-    }
+/// What the tool's result reports of an edit whose File Change has settled as completed, still to
+/// be turned into the diffs its settling carries.
+struct SettledEdit {
+    activity: ProviderActivityId,
+    edit: ReportedEdit,
 }
 
 /// A tool use that delegates to an agent, remembered from its block until the task it delegates
@@ -887,6 +879,13 @@ pub(super) struct ClaudeProjection {
     execution_directory: PathBuf,
     /// How long Claude keeps what each request writes to the Prompt Cache.
     cache_lifetimes: ClaudeCacheLifetimes,
+    /// How long reading a file for the diff an Approval proposes may hold the Approval up, and
+    /// building the diffs a completed edit reports may take.
+    diff_work_timeout: Duration,
+    /// How the files an Approval's diff is built against are read.
+    source_reader: SourceReader,
+    /// The edits settled by the message last projected whose diffs are still to be built.
+    reported_edits: Vec<SettledEdit>,
     /// The Model the loop's `init` said it runs on, as the wire wrote it: what the Selection
     /// resolved to. [`MessageModels`] judges it.
     launched_on: Option<String>,
@@ -962,6 +961,9 @@ impl ClaudeProjection {
             turn,
             execution_directory,
             cache_lifetimes,
+            diff_work_timeout: super::edits::DIFF_WORK_TIMEOUT,
+            source_reader: super::edits::source_reader(),
+            reported_edits: Vec::new(),
             launched_on: None,
         }
     }
@@ -2280,19 +2282,19 @@ impl ClaudeProjection {
         let event = match ToolDisposition::of_use(&tool, input) {
             ToolDisposition::FileChange(edit) => {
                 let activity = ToolDisposition::FileChange(edit).row_activity_id(tool_use_id)?;
+                let change = edit.change(input, &self.execution_directory);
                 self.running_file_changes.insert(
                     tool_use_id.to_owned(),
                     RunningFileChange {
                         owner: owner.clone(),
                         activity: activity.clone(),
+                        tool: edit,
+                        change: change.clone(),
                     },
                 );
                 ProviderEvent::FileChangeStarted {
                     activity_id: activity,
-                    changes: edit
-                        .change(input, &self.execution_directory)
-                        .into_iter()
-                        .collect(),
+                    changes: change.into_iter().collect(),
                 }
             }
             _ => self.open_tool_call(&owner, tool_use_id, &tool, Some(input))?,
@@ -2320,13 +2322,73 @@ impl ClaudeProjection {
             .map(|(owner, event)| self.attributed(&owner, event))
             .into_iter()
             .collect();
+        let tool_name = request["tool_name"].as_str().unwrap_or_default();
         GatedUse {
             opened,
-            row: self.recording_row(
-                tool_use_id,
-                request["tool_name"].as_str().unwrap_or_default(),
-            ),
+            row: self.recording_row(tool_use_id, tool_name),
+            edit: self.gated_edit(tool_use_id, &request["input"]),
         }
+    }
+
+    /// The edit the request of the Approval gating the use `tool_use_id` proposes, from its
+    /// `input`, for the File Change running for the use: the input the CLI will run the tool with
+    /// once it is approved, as the Approval answers with it. A use no File Change records proposes
+    /// nothing.
+    fn gated_edit(&self, tool_use_id: &str, input: &Value) -> Option<GatedEdit> {
+        let file_change = self.running_file_changes.get(tool_use_id)?;
+        Some(GatedEdit {
+            owner: file_change.owner.clone(),
+            activity: file_change.activity.clone(),
+            proposed: ProposedEdit::of(
+                file_change.tool,
+                input,
+                file_change.change.as_ref()?,
+                &self.execution_directory,
+            )?,
+        })
+    }
+
+    /// The diff `gated` proposes, read against the file it changes off the Server's threads, and
+    /// given up on once the read takes longer than the projection allows: the change goes ahead
+    /// either way, and a File Change given none holds no diff until it completes.
+    async fn proposed_diff(&self, gated: GatedEdit) -> Option<AttributedProviderEvent> {
+        let diffs = gated
+            .proposed
+            .diffs(self.diff_work_timeout, self.source_reader.clone())
+            .await?;
+        Some(self.attributed(
+            &gated.owner,
+            ProviderEvent::FileChangeProposed {
+                activity_id: gated.activity,
+                diffs,
+            },
+        ))
+    }
+
+    /// `projected`, what the message last projected came to, with each completion of an edit it
+    /// settled given the diffs its edit reports, built off the stream's own thread. The edits it
+    /// settled are let go of either way.
+    async fn with_reported_diffs(
+        &mut self,
+        projected: Result<Vec<AttributedProviderEvent>, ProviderError>,
+    ) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
+        let settled = std::mem::take(&mut self.reported_edits);
+        let mut projected = projected?;
+        for SettledEdit { activity, edit } in settled {
+            let diffs = edit.diffs(self.diff_work_timeout).await;
+            for event in projected.iter_mut() {
+                if let ProviderEvent::FileChangeCompleted {
+                    activity_id,
+                    diffs: carried,
+                    ..
+                } = &mut event.event
+                    && *activity_id == activity
+                {
+                    carried.clone_from(&diffs);
+                }
+            }
+        }
+        Ok(projected)
     }
 
     /// The native identity of the row recording the use `tool_use_id` of the tool `tool_name`:
@@ -2434,6 +2496,14 @@ impl ClaudeProjection {
         {
             self.steers_read(conversation);
         }
+        // The CLI writes what a tool reports beside the message echoing its result, so it speaks
+        // for a message's one tool result and for none of several.
+        let tool_use_result = (blocks
+            .iter()
+            .filter(|block| block.kind == "tool_result")
+            .count()
+            == 1)
+            .then_some(&message.tool_use_result);
         let mut projected = Vec::new();
         for block in blocks {
             if block.kind != "tool_result" {
@@ -2456,7 +2526,13 @@ impl ClaudeProjection {
                 }
                 None => {}
             }
-            self.settle_tool_use(tool, &block.content, block.is_error, &mut projected);
+            self.settle_tool_use(
+                tool,
+                &block.content,
+                block.is_error,
+                tool_use_result,
+                &mut projected,
+            );
         }
         projected
     }
@@ -2534,6 +2610,7 @@ impl ClaudeProjection {
             tool_use_id,
             &Value::String(message.to_owned()),
             true,
+            None,
             &mut projected,
         );
         projected
@@ -2542,24 +2619,43 @@ impl ClaudeProjection {
     /// Settles the row recording the use `tool_use_id` — a File Change, a Tool Call or a Command —
     /// in whichever conversation ran it, from what the use returned: `content`'s text is a Tool
     /// Call's or command's output, a Tool Call counts the parts of it that are not text as
-    /// omitted, and `is_error` settles the use as failed. The row is forgotten, so nothing settles
-    /// it twice; a use no running row records settles nothing.
+    /// omitted, and `is_error` settles the use as failed. A File Change is also given what its
+    /// tool's `tool_use_result` reports of it, its diffs built once the message is projected. The
+    /// row is forgotten, so nothing settles it twice; a use no running row records settles
+    /// nothing.
     fn settle_tool_use(
         &mut self,
         tool_use_id: &str,
         content: &Value,
         is_error: bool,
+        tool_use_result: Option<&Value>,
         projected: &mut Vec<AttributedProviderEvent>,
     ) {
         if let Some(file_change) = self.running_file_changes.remove(tool_use_id) {
+            // An edit held for the machine's owner to review leaves the file as it was, so it was
+            // not made, as one that failed was not.
+            let reported = file_change
+                .change
+                .as_ref()
+                .zip(tool_use_result)
+                .and_then(|(change, result)| ReportedEdit::of(change, result));
+            let made = !is_error && !reported.as_ref().is_some_and(ReportedEdit::held_for_review);
+            // What the tool reports of a change it made is the diff kept in place of the one
+            // proposed; a change not made keeps its proposal.
+            if made && let Some(edit) = reported {
+                self.reported_edits.push(SettledEdit {
+                    activity: file_change.activity.clone(),
+                    edit,
+                });
+            }
             projected.push(self.attributed(
                 &file_change.owner,
                 ProviderEvent::FileChangeCompleted {
                     activity_id: file_change.activity,
-                    status: if is_error {
-                        ProviderFileChangeStatus::Failed
-                    } else {
+                    status: if made {
                         ProviderFileChangeStatus::Completed
+                    } else {
+                        ProviderFileChangeStatus::Failed
                     },
                     diffs: None,
                 },
