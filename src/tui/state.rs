@@ -25,6 +25,7 @@ use shaman_client_model::{
     connection::Lifecycle,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     session::{Hydrated, SessionEventTaken, SessionProjection},
+    sidebar::SidebarListing,
     view::SessionView,
 };
 
@@ -47,7 +48,7 @@ use crate::{
 };
 
 use super::{
-    SessionListRequest, SessionListSurface,
+    EverywhereListRequest, SessionListRequest, SessionListSurface,
     agent_selection_list::AgentSelectionAction,
     approval_posture_picker::ApprovalPosturePicker,
     aside::{Aside, AsidePresentation, AsidePress},
@@ -371,30 +372,6 @@ impl WorkspaceListRequest {
 
     pub fn outlook(&self) -> &Outlook {
         &self.outlook
-    }
-}
-
-/// One surface's request for the local Server's paired Remotes, used before
-/// an Everywhere listing can ask each resulting Origin for its Sessions.
-/// The surface is part of the identity because the Sidebar and Session picker
-/// own independent scope and request sequences.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EverywhereListRequest {
-    surface: SessionListSurface,
-    id: u64,
-}
-
-impl EverywhereListRequest {
-    pub(super) const fn new(surface: SessionListSurface, id: u64) -> Self {
-        Self { surface, id }
-    }
-
-    pub fn surface(self) -> SessionListSurface {
-        self.surface
-    }
-
-    pub(super) const fn id(self) -> u64 {
-        self.id
     }
 }
 
@@ -845,6 +822,10 @@ pub struct TuiState {
     pub(super) settings_panel: SettingsPanel,
 }
 
+/// How the Sidebar takes an Outlook turned toward, beside the listing it
+/// draws: deliberately, or from a row another surface listed.
+type AdoptOutlook = fn(&mut Sidebar, &mut SidebarListing, Outlook);
+
 enum OutlookTurn {
     Deliberate,
     SessionRow {
@@ -1026,7 +1007,7 @@ impl TuiState {
         // Workspace none of this client's Sessions match.
         let workspace = workspace_reading(workspace.as_ref());
         Self {
-            model: ClientModel::default(),
+            model: ClientModel::new(workspace.clone()),
             hyperlinks: false,
             left_press: None,
             last_click: None,
@@ -1144,7 +1125,7 @@ impl TuiState {
             onboarding: Onboarding::default(),
             local_onboarded: None,
             onboarding_taken: false,
-            sidebar: Sidebar::new(workspace),
+            sidebar: Sidebar::new(),
             aside: Aside::new(),
             settings_panel: SettingsPanel::default(),
         }
@@ -1264,7 +1245,7 @@ impl TuiState {
             .adopt_workspace(context.workspace.clone());
         self.workspace_picker
             .adopt_workspace(context.workspace.clone());
-        self.sidebar.adopt_workspace(context.workspace);
+        self.model.sidebar_mut().adopt_workspace(context.workspace);
         self.sync_composer_completion();
     }
 
@@ -1417,7 +1398,7 @@ impl TuiState {
         let (fallback_workspace, fallback_execution_directory, adopt_sidebar): (
             Workspace,
             Option<PathBuf>,
-            fn(&mut Sidebar, Outlook),
+            AdoptOutlook,
         ) = match turn {
             OutlookTurn::Deliberate => (
                 Workspace::directory(PathBuf::from(".")),
@@ -1485,7 +1466,9 @@ impl TuiState {
         self.session_picker.adopt_workspace(self.workspace.clone());
         self.workspace_picker
             .adopt_workspace(self.workspace.clone());
-        self.sidebar.adopt_workspace(self.workspace.clone());
+        self.model
+            .sidebar_mut()
+            .adopt_workspace(self.workspace.clone());
         self.session_picker.adopt_outlook(outlook.clone());
         self.workspace_picker.adopt_outlook(outlook.clone());
         // What it lists is another Server's, and nothing it awaits from the
@@ -1494,7 +1477,7 @@ impl TuiState {
         if let Some(paths) = self.workspace_paths.get(&outlook) {
             self.workspace_picker.adopt_workspace_paths(paths.clone());
         }
-        adopt_sidebar(&mut self.sidebar, outlook);
+        adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
         self.command_mode = CommandMode::Composer;
         self.submission_error = None;
         self.sync_composer_completion();
@@ -1511,7 +1494,7 @@ impl TuiState {
     /// scoped Session surfaces. Narrowing a listing must not release the Model
     /// Catalog of the Session on screen or another surface's interest.
     fn catalog_origins(&self) -> HashSet<Outlook> {
-        let mut origins = self.sidebar.catalog_origins();
+        let mut origins = self.model.sidebar().catalog_origins();
         origins.extend(self.session_picker.catalog_origins());
         origins.extend(self.aside.catalog_origins());
         if matches!(*self.model.outlook(), Outlook::Remote(_)) {
@@ -2002,7 +1985,7 @@ impl TuiState {
     /// knows; and each is read for the Outlook in view alone, so turning
     /// toward another Server leaves the last one's behind.
     pub(super) fn known_workspaces(&self) -> Vec<Workspace> {
-        let sidebar = self.sidebar.listed_workspaces();
+        let sidebar = self.model.sidebar().listed_workspaces();
         let picker = self.workspace_picker.listed_workspaces();
         crate::protocol::distinct_workspaces(
             sidebar
@@ -2091,7 +2074,7 @@ impl TuiState {
                 || matches!(&event, ManagedEvent::SkillCatalogUpdated(_)))
         {
             if event.moves_the_session_catalog() {
-                if self.sidebar.includes_origin(&Outlook::Local) {
+                if self.model.sidebar().includes_origin(&Outlook::Local) {
                     self.apply_sidebar_catalog_event(&Outlook::Local, &event);
                 }
                 if self.session_picker.includes_origin(&Outlook::Local) {
@@ -2132,7 +2115,9 @@ impl TuiState {
         // recovery arm can never be reached by a Remote's loss.
         self.model.take_origin_reachability(outlook, &event);
         if let ManagedEvent::Recovering(_) = &event {
-            self.sidebar.mark_origin_recovering(outlook.clone());
+            self.model
+                .sidebar_mut()
+                .mark_origin_recovering(outlook.clone());
             self.session_picker.mark_origin_recovering(outlook.clone());
             return;
         }
@@ -2140,11 +2125,13 @@ impl TuiState {
         // rows are read afresh before anything carries them; a reconciled
         // catalog is that reading.
         if matches!(&event, ManagedEvent::RemoteRecovered) {
-            self.sidebar.mark_origin_answering(outlook);
+            self.sidebar
+                .mark_origin_answering(self.model.sidebar_mut(), outlook);
             self.session_picker.mark_origin_answering(outlook);
         }
         if matches!(&event, ManagedEvent::SessionCatalogReconciled(_)) {
-            self.sidebar.mark_origin_catalog_current(outlook);
+            self.sidebar
+                .mark_origin_catalog_current(self.model.sidebar_mut(), outlook);
             self.session_picker.mark_origin_catalog_current(outlook);
         }
         // A bare recovery says nothing but reachability and is done with here;
@@ -2155,7 +2142,7 @@ impl TuiState {
         if outlook == self.model.outlook() {
             self.apply_managed_event(outlook, event);
         } else if event.moves_the_session_catalog() {
-            if self.sidebar.includes_origin(outlook) {
+            if self.model.sidebar().includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
             }
             if self.session_picker.includes_origin(outlook) {
@@ -2242,7 +2229,7 @@ impl TuiState {
         // leaving it in hand would go on refusing everything bound for it long
         // after a new Pairing had made it reachable again.
         self.end_recovery(outlook);
-        self.sidebar.end_origin(outlook);
+        self.sidebar.end_origin(self.model.sidebar_mut(), outlook);
         self.session_picker.end_origin(outlook);
     }
 
@@ -2768,7 +2755,8 @@ impl TuiState {
             }
             _ => {}
         }
-        self.sidebar.take_catalog_event(outlook, event);
+        self.sidebar
+            .take_catalog_event(self.model.sidebar_mut(), outlook, event);
     }
 
     /// Applies the catalog facts a Session picker already on screen can take
@@ -2805,7 +2793,9 @@ impl TuiState {
         // The Settings the Sidebar draws under are the ones that act on
         // arrival rather than on the next view opened, because the frames it
         // governs may be on screen already — and so do the picker's.
-        self.sidebar.adopt_settings(self.model.settings());
+        let settings = self.model.settings().clone();
+        self.sidebar
+            .adopt_settings(self.model.sidebar_mut(), &settings);
         self.session_picker.adopt_settings(self.model.settings());
         self.aside.adopt_settings(self.model.settings());
         self.application_notice.receive(&diagnostics);
@@ -3132,7 +3122,8 @@ impl TuiState {
             base: None,
             path: workspace.path.clone(),
         });
-        self.sidebar.follow_move(left, workspace);
+        self.sidebar
+            .follow_move(self.model.sidebar_mut(), left, workspace);
     }
 
     /// Whether the open Session is a Sidekick's, standing in its Server's
@@ -4173,7 +4164,8 @@ impl TuiState {
             let snapshot = open.snapshot();
             return (snapshot.title.clone(), snapshot.icon.clone());
         }
-        self.sidebar
+        self.model
+            .sidebar()
             .listed(session)
             .map(|summary| (summary.title.clone(), summary.icon.clone()))
             .unwrap_or_default()
@@ -6826,7 +6818,11 @@ impl Application {
             ApplicationEvent::SessionDeletionFailed { reference, error } => {
                 // Whichever surface asked is the one that answers, so the
                 // refusal is drawn where the reader was looking.
-                if !self.state.sidebar.fail_deletion(&reference, error.clone()) {
+                if !self.state.sidebar.fail_deletion(
+                    self.state.model.sidebar_mut(),
+                    &reference,
+                    error.clone(),
+                ) {
                     self.state.session_picker.fail_deletion(&reference, error);
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7105,9 +7101,11 @@ impl Application {
                         .state
                         .session_picker
                         .load_everywhere_remotes(request, remotes),
-                    SessionListSurface::Sidebar => {
-                        self.state.sidebar.load_everywhere_remotes(request, remotes)
-                    }
+                    SessionListSurface::Sidebar => self
+                        .state
+                        .model
+                        .sidebar_mut()
+                        .load_everywhere_remotes(request, remotes),
                 };
                 Ok(
                     requests.map_or(ApplicationTransition::Continue, |requests| {
@@ -7126,7 +7124,10 @@ impl Application {
                             .fail_everywhere_remotes(request, error);
                     }
                     SessionListSurface::Sidebar => {
-                        self.state.sidebar.fail_everywhere_remotes(request, error);
+                        self.state
+                            .model
+                            .sidebar_mut()
+                            .fail_everywhere_remotes(request, error);
                     }
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7416,7 +7417,9 @@ impl Application {
                                 if self.state.cancel_workspace_resolution(
                                     WorkspaceResolutionSurface::Outlook,
                                 ) {
-                                    self.state.sidebar.refresh_after_outlook_workspace();
+                                    self.state.sidebar.refresh_after_outlook_workspace(
+                                        self.state.model.sidebar_mut(),
+                                    );
                                     return Ok(self.take_session_listing_transition());
                                 }
                                 Ok(ApplicationTransition::Continue)
@@ -7437,7 +7440,9 @@ impl Application {
                             }
                             WorkspaceResolutionSurface::Outlook => {
                                 self.state.adopt_context(workspace);
-                                self.state.sidebar.refresh_after_outlook_workspace();
+                                self.state.sidebar.refresh_after_outlook_workspace(
+                                    self.state.model.sidebar_mut(),
+                                );
                                 Ok(self.take_session_listing_transition())
                             }
                             // The reader has stood on this Workspace's Landing
@@ -7771,7 +7776,12 @@ impl Application {
                     }
                     SessionListSurface::Sidebar => {
                         let open = self.state.sidebar_highlight();
-                        self.state.sidebar.load(&request, sessions, open.as_ref());
+                        self.state.sidebar.load(
+                            self.state.model.sidebar_mut(),
+                            &request,
+                            sessions,
+                            open.as_ref(),
+                        );
                     }
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7781,7 +7791,9 @@ impl Application {
                     SessionListSurface::SessionPicker => {
                         self.state.session_picker.fail_listing(&request, error);
                     }
-                    SessionListSurface::Sidebar => self.state.sidebar.fail_listing(&request, error),
+                    SessionListSurface::Sidebar => {
+                        self.state.model.sidebar_mut().fail_listing(&request, error)
+                    }
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8124,7 +8136,9 @@ impl Application {
                         .workspace_picker
                         .open_menu_at(position, show_icons);
                 } else if !self.open_composer_menu_at(position) {
-                    self.state.sidebar.open_menu_at(position);
+                    self.state
+                        .sidebar
+                        .open_menu_at(self.state.model.sidebar_mut(), position);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8244,7 +8258,9 @@ impl Application {
             let relay = relay.to_owned();
             return self.log_in_at_relay(relay);
         }
-        ApplicationTransition::RetryCatalogOrigin(self.state.sidebar.retry_origin(outlook))
+        ApplicationTransition::RetryCatalogOrigin(
+            self.state.model.sidebar_mut().retry_origin(outlook),
+        )
     }
 
     /// Takes the refusal, as `refusal`, of the redemption `request` asked
@@ -8665,7 +8681,10 @@ impl Application {
                 None => Ok(ApplicationTransition::Continue),
             };
         }
-        let press = self.state.sidebar.press_at(position);
+        let press = self
+            .state
+            .sidebar
+            .press_at(self.state.model.sidebar_mut(), position);
         if press != SidebarPress::Elsewhere {
             return self.answer_sidebar_press(press);
         }
@@ -8796,7 +8815,9 @@ impl Application {
     fn new_session_from_sidebar(&mut self) -> Result<ApplicationTransition> {
         let transition = self.invoke_semantic(SemanticCommandId::SessionNew)?;
         if transition == ApplicationTransition::DetachSession {
-            self.state.sidebar.hand_back_keys();
+            self.state
+                .sidebar
+                .hand_back_keys(self.state.model.sidebar_mut());
         }
         Ok(transition)
     }
@@ -9662,8 +9683,14 @@ impl Application {
     fn handle_sidebar_text_command(&mut self, command: CommandId) -> ApplicationTransition {
         if self.state.sidebar.is_revealed() {
             match command {
-                CommandId::InsertSidebarText(text) => self.state.sidebar.insert(&text),
-                CommandId::DeleteSidebarTextBackward => self.state.sidebar.delete_backward(),
+                CommandId::InsertSidebarText(text) => self
+                    .state
+                    .sidebar
+                    .insert(self.state.model.sidebar_mut(), &text),
+                CommandId::DeleteSidebarTextBackward => self
+                    .state
+                    .sidebar
+                    .delete_backward(self.state.model.sidebar_mut()),
                 _ => {}
             }
         }
@@ -9681,50 +9708,65 @@ impl Application {
             return Ok(ApplicationTransition::Continue);
         }
         match command {
-            SemanticCommandId::SidebarPrevious => self.state.sidebar.focus_previous(),
-            SemanticCommandId::SidebarNext => self.state.sidebar.focus_next(),
-            SemanticCommandId::SidebarLeave => self.state.sidebar.leave(),
+            SemanticCommandId::SidebarPrevious => self
+                .state
+                .sidebar
+                .focus_previous(self.state.model.sidebar_mut()),
+            SemanticCommandId::SidebarNext => self
+                .state
+                .sidebar
+                .focus_next(self.state.model.sidebar_mut()),
+            SemanticCommandId::SidebarLeave => {
+                self.state.sidebar.leave(self.state.model.sidebar_mut())
+            }
             SemanticCommandId::SidebarAttach => {
                 let settled = self.state.settled_open_session().cloned();
-                return Ok(match self.state.sidebar.activate(settled.as_ref()) {
-                    SidebarActivation::Answered => ApplicationTransition::Continue,
-                    SidebarActivation::ListEverywhereRemotes => {
-                        ApplicationTransition::ListEverywhereRemotes(
-                            self.state
-                                .sidebar
-                                .take_everywhere_remote_request()
-                                .expect("choosing Everywhere queues its remote discovery"),
-                        )
-                    }
-                    SidebarActivation::CatalogOriginsChanged => {
-                        ApplicationTransition::ReconcileCatalogOrigins {
-                            catalog_origins: self.state.catalog_origins(),
-                            requests: Vec::new(),
+                return Ok(
+                    match self
+                        .state
+                        .sidebar
+                        .activate(self.state.model.sidebar_mut(), settled.as_ref())
+                    {
+                        SidebarActivation::Answered => ApplicationTransition::Continue,
+                        SidebarActivation::ListEverywhereRemotes => {
+                            ApplicationTransition::ListEverywhereRemotes(
+                                self.state
+                                    .model
+                                    .sidebar_mut()
+                                    .take_everywhere_remote_request()
+                                    .expect("choosing Everywhere queues its remote discovery"),
+                            )
                         }
-                    }
-                    // The `[unreachable]` row's offer is the banner's, on the
-                    // same terms: a login where one is needed, else a retry.
-                    SidebarActivation::RetryOrigin(outlook) => self.retry_origin(outlook),
-                    // Enter and a press both arrive here, so both open the
-                    // Session the same way: the route moves now and the
-                    // attach follows it.
-                    SidebarActivation::Attach { session, context } => {
-                        if session.origin == *self.state.model.outlook() {
-                            self.state.open_session_route(session.clone());
-                            ApplicationTransition::ViewAndAttachSession(session)
-                        } else {
-                            self.state
-                                .turn_outlook_for_session(session.clone(), *context);
-                            ApplicationTransition::TurnOutlookAndViewAndAttach {
+                        SidebarActivation::CatalogOriginsChanged => {
+                            ApplicationTransition::ReconcileCatalogOrigins {
                                 catalog_origins: self.state.catalog_origins(),
-                                session,
+                                requests: Vec::new(),
                             }
                         }
-                    }
-                    SidebarActivation::NewSession => {
-                        return self.new_session_from_sidebar();
-                    }
-                });
+                        // The `[unreachable]` row's offer is the banner's, on the
+                        // same terms: a login where one is needed, else a retry.
+                        SidebarActivation::RetryOrigin(outlook) => self.retry_origin(outlook),
+                        // Enter and a press both arrive here, so both open the
+                        // Session the same way: the route moves now and the
+                        // attach follows it.
+                        SidebarActivation::Attach { session, context } => {
+                            if session.origin == *self.state.model.outlook() {
+                                self.state.open_session_route(session.clone());
+                                ApplicationTransition::ViewAndAttachSession(session)
+                            } else {
+                                self.state
+                                    .turn_outlook_for_session(session.clone(), *context);
+                                ApplicationTransition::TurnOutlookAndViewAndAttach {
+                                    catalog_origins: self.state.catalog_origins(),
+                                    session,
+                                }
+                            }
+                        }
+                        SidebarActivation::NewSession => {
+                            return self.new_session_from_sidebar();
+                        }
+                    },
+                );
             }
             _ => {}
         }
@@ -11216,7 +11258,7 @@ impl Application {
     /// Workspace listing of every Origin followed is kept, so the Workspace
     /// Picker turned toward it opens on it at once.
     pub(super) fn accepts_catalog_event(&self, outlook: &Outlook, event: &ManagedEvent) -> bool {
-        let listed_by_sidebar = self.state.sidebar.includes_origin(outlook);
+        let listed_by_sidebar = self.state.model.sidebar().includes_origin(outlook);
         let listed_by_picker = self.state.session_picker.includes_origin(outlook);
         let named_by_aside = self.state.aside.catalog_origins().contains(outlook);
         outlook == self.state.model.outlook()
@@ -11979,7 +12021,9 @@ impl Application {
                     && self.state.open_subagent_parent().is_none()
                     && let SemanticSubject::ComposerCursor(target) = invocation.subject
                 {
-                    self.state.sidebar.hand_back_keys();
+                    self.state
+                        .sidebar
+                        .hand_back_keys(self.state.model.sidebar_mut());
                     self.state.aside.hand_back_keys();
                     self.state.command_mode = CommandMode::Composer;
                     self.state
@@ -11995,7 +12039,9 @@ impl Application {
                     && !self.state.reconnect_overlay_visible()
                     && !self.state.composer_focused()
                 {
-                    self.state.sidebar.hand_back_keys();
+                    self.state
+                        .sidebar
+                        .hand_back_keys(self.state.model.sidebar_mut());
                     self.state.aside.hand_back_keys();
                     self.state.command_mode = CommandMode::Composer;
                 }
@@ -13194,7 +13240,9 @@ impl Application {
                 let present = self.state.aside_is_present();
                 if self.state.aside.toggle(present) {
                     if self.state.sidebar.column().claims_keys() {
-                        self.state.sidebar.hand_back_keys();
+                        self.state
+                            .sidebar
+                            .hand_back_keys(self.state.model.sidebar_mut());
                     }
                     // Row focus begins where the reader is, each time.
                     let entries = self.aside_focus_entries();
@@ -13231,7 +13279,9 @@ impl Application {
             }
             SemanticCommandId::SidebarToggle => {
                 let open = self.state.sidebar_highlight();
-                self.state.sidebar.toggle(open.as_ref());
+                self.state
+                    .sidebar
+                    .toggle(self.state.model.sidebar_mut(), open.as_ref());
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
@@ -13243,7 +13293,9 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 let open = self.state.sidebar_highlight();
-                self.state.sidebar.focus(open.as_ref());
+                self.state
+                    .sidebar
+                    .focus(self.state.model.sidebar_mut(), open.as_ref());
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
@@ -13277,7 +13329,9 @@ impl Application {
             // picker is on, which asks there.
             SemanticCommandId::SessionDelete => {
                 if let SemanticSubject::Session(session) = invocation.subject {
-                    self.state.sidebar.begin_deletion(session.clone());
+                    self.state
+                        .sidebar
+                        .begin_deletion(self.state.model.sidebar_mut(), session.clone());
                     return Ok(ApplicationTransition::DeleteSession(session));
                 }
                 Ok(self.state.session_picker.begin_deletion().map_or(
@@ -14126,7 +14180,9 @@ impl Application {
         waiting
             .into_iter()
             .map(|outlook| {
-                ApplicationTransition::RetryCatalogOrigin(self.state.sidebar.retry_origin(outlook))
+                ApplicationTransition::RetryCatalogOrigin(
+                    self.state.model.sidebar_mut().retry_origin(outlook),
+                )
             })
             .chain(resumed)
             .collect()
@@ -14182,10 +14238,15 @@ impl Application {
     /// per-Origin request is dispatched together without collapsing either
     /// surface's scope or catalog ownership.
     pub fn take_session_listing_transition(&mut self) -> ApplicationTransition {
-        if let Some(request_id) = self.state.sidebar.take_everywhere_remote_request() {
+        if let Some(request_id) = self
+            .state
+            .model
+            .sidebar_mut()
+            .take_everywhere_remote_request()
+        {
             return ApplicationTransition::ListEverywhereRemotes(request_id);
         }
-        let mut requests = self.state.sidebar.take_listing_requests();
+        let mut requests = self.state.model.sidebar_mut().take_listing_requests();
         requests.extend(self.state.session_picker.take_listing_requests());
         match requests {
             requests if requests.is_empty() => ApplicationTransition::Continue,
@@ -14205,7 +14266,11 @@ impl Application {
                 .state
                 .session_picker
                 .accepts_everywhere_remotes(request),
-            SessionListSurface::Sidebar => self.state.sidebar.accepts_everywhere_remotes(request),
+            SessionListSurface::Sidebar => self
+                .state
+                .model
+                .sidebar()
+                .accepts_everywhere_remotes(request),
         }
     }
 
@@ -14227,7 +14292,7 @@ impl Application {
             SessionListSurface::SessionPicker => {
                 self.state.session_picker.would_move(request, sessions)
             }
-            SessionListSurface::Sidebar => self.state.sidebar.would_move(request, sessions),
+            SessionListSurface::Sidebar => self.state.model.sidebar().would_move(request, sessions),
         }
     }
 
@@ -14237,7 +14302,7 @@ impl Application {
     pub fn awaits_listing(&self, request: &SessionListRequest) -> bool {
         match request.surface() {
             SessionListSurface::SessionPicker => self.state.session_picker.awaits_listing(request),
-            SessionListSurface::Sidebar => self.state.sidebar.awaits_listing(request),
+            SessionListSurface::Sidebar => self.state.model.sidebar().awaits_listing(request),
         }
     }
 
@@ -14756,9 +14821,7 @@ impl Application {
             // So is another Session's Turn, drawn in a Sidebar row whose
             // Working duration has to be seen rising.
             || self
-                .state
-                .sidebar
-                .shows_live_work(self.state.sidebar_highlight().as_ref())
+                .state.sidebar.shows_live_work(self.state.model.sidebar(), self.state.sidebar_highlight().as_ref())
             // And live work in the Aside — a working Subagent, or a Working
             // top-level Session — whose Marker spins and whose time rises.
             || self.state.aside.shows_live_work()

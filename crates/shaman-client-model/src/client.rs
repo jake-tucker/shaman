@@ -8,12 +8,14 @@ use std::collections::{HashMap, HashSet};
 
 use shaman_protocol::{
     EffectiveSettings, Outlook, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
+    Workspace,
 };
 
 use crate::{
     connection::{Connection, Lifecycle},
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     session::{OpenSession, SessionEventTaken, UpdateRefused},
+    sidebar::SidebarListing,
     transcript::TranscriptPlanner,
     view::SessionView,
 };
@@ -22,7 +24,7 @@ use crate::{
 mod tests;
 
 /// What one Client holds of the Servers it reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ClientModel {
     /// The Server the Client is turned toward: its own, or a Remote it is
     /// paired with.
@@ -52,9 +54,40 @@ pub struct ClientModel {
     /// or the reader's disclosure moves, so every reading of it is planned
     /// once.
     transcript_plan: TranscriptPlanner,
+    /// The listing the Sidebar draws, with the asks that keep it true.
+    sidebar: SidebarListing,
 }
 
 impl ClientModel {
+    /// The model of a Client turned toward its own Server and standing in
+    /// `current_workspace`, which has heard nothing from it yet.
+    pub fn new(current_workspace: impl Into<Workspace>) -> Self {
+        Self {
+            outlook: Outlook::default(),
+            connection: Connection::default(),
+            open: OpenSession::default(),
+            departed: HashSet::new(),
+            settings: EffectiveSettings::default(),
+            settings_received: false,
+            pinned_settings: Vec::new(),
+            views: HashMap::new(),
+            transcript_plan: TranscriptPlanner::default(),
+            sidebar: SidebarListing::new(current_workspace),
+        }
+    }
+
+    /// The listing the Sidebar draws.
+    pub fn sidebar(&self) -> &SidebarListing {
+        &self.sidebar
+    }
+
+    /// The listing the Sidebar draws, for what a Client's Sidebar does to it:
+    /// taking a listing, a catalog's event or the reader's choice of
+    /// population, and handing over the asks it owes.
+    pub fn sidebar_mut(&mut self) -> &mut SidebarListing {
+        &mut self.sidebar
+    }
+
     /// The Server the Client is turned toward.
     pub fn outlook(&self) -> &Outlook {
         &self.outlook

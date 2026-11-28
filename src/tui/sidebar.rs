@@ -6,108 +6,39 @@ use std::{cell::RefCell, cmp::Reverse, collections::HashSet, ops::Range, path::P
 use ratatui::layout::Position;
 
 use crate::protocol::{
-    AutoSettle, EffectiveSettings, Outlook, Remote, SessionListItem, SessionReference,
-    SessionTimestamp, SidebarScope as InitialSidebarScope, SidebarVisibility, StandingReading,
-    WorkspaceId,
+    AutoSettle, EffectiveSettings, Outlook, SessionListItem, SessionReference, SessionTimestamp,
+    SidebarVisibility, StandingReading, WorkspaceId,
 };
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{
-        ListedSession, ListingChange, PresentedSession, SessionListing, everywhere_origins,
-        listed_context, present, rooted_at,
-    },
+    listing::{ListingChange, PresentedSession, listed_context, present},
+    sidebar::{ListingLanded, SidebarListing, SidebarListingScope},
 };
 
 use super::{
-    EverywhereListRequest, ScrollDirection, SessionListRequest, SessionListScope,
-    SessionListSurface,
+    ScrollDirection, SessionListRequest,
     commands::{SemanticCommandId, SemanticInvocation},
     list_window::{ListWindow, OpenEntry, WindowEntry, furthest_opening},
     side_column::{Side, SideColumn, ToggleStep},
 };
-
-/// What the selector calls every Workspace on the current Outlook, as distinct
-/// from Everywhere's wider set of Origin servers.
-const ALL_WORKSPACES: &str = "All workspaces";
-const EVERYWHERE: &str = "Everywhere";
 
 /// The new-Session affordance beside the selector, which opens the Landing in
 /// the current Workspace exactly as `/new` does. It shares the selector's line,
 /// so it is drawn — and pressed — within its own columns of it.
 pub(super) const NEW_SESSION: &str = " + ";
 
-/// The population the Sidebar draws: every reachable Origin, every Workspace
-/// on the Outlook, or one Workspace on it.
+/// The Sidebar's terminal half: whether the reader wants it, how its shelves
+/// and search stand, the row the reader is on, and where the column is
+/// scrolled to and what the frame drew of it.
 ///
-/// This is the reader's own view of their work rather than a question for the
-/// server, which is why it is not the [`SessionListScope`] a listing asks with:
-/// the Sidebar asks for the whole body of work however narrow the scope,
-/// because the selector's entries are read off that listing and would otherwise
-/// vanish the moment the reader narrowed to one of them. The two must not be
-/// the same type, or a later hand would be free to send this one — and the
-/// selector would empty itself the first time it was used. The initial-scope
-/// Setting seeds it and the selector moves it; nothing writes it back.
-#[derive(Clone, Debug, Eq)]
-pub(super) enum SidebarListingScope {
-    Everywhere,
-    AllWorkspaces,
-    Workspace(crate::protocol::Workspace),
-}
-
-impl PartialEq for SidebarListingScope {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Workspace(left), Self::Workspace(right)) => left.id == right.id,
-            (Self::Everywhere, Self::Everywhere) | (Self::AllWorkspaces, Self::AllWorkspaces) => {
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-impl SidebarListingScope {
-    /// What the selector calls this scope: the Workspace by the name a row
-    /// gives it, or the words for all of them.
-    fn label(&self, name: &dyn Fn(&Path) -> String) -> String {
-        match self {
-            Self::Everywhere => EVERYWHERE.to_owned(),
-            Self::AllWorkspaces => ALL_WORKSPACES.to_owned(),
-            Self::Workspace(workspace) => {
-                let name = name(&workspace.path);
-                if workspace.main_unknown() {
-                    format!("{name} (main checkout unknown)")
-                } else {
-                    name
-                }
-            }
-        }
-    }
-
-    /// Whether this Session's work is rooted at the Workspace this scope names.
-    /// At it rather than under it: a Workspace is where work is rooted, so a
-    /// Session in a directory beneath one belongs to its own Workspace and not
-    /// to the one above.
-    ///
-    /// A Session whose Workspace Shaman could not read stands wherever the
-    /// listing stands, narrowed or not. This is the reading the server gives a
-    /// listing it narrows, and the two must agree: a Session nobody can place
-    /// is one narrowing must not be the thing that hides.
-    fn holds(&self, session: &SessionListItem) -> bool {
-        match self {
-            Self::Everywhere | Self::AllWorkspaces => true,
-            Self::Workspace(workspace) => rooted_at(session, workspace),
-        }
-    }
-}
-
-/// The Sidebar's own state: whether the reader wants it, where the reader
-/// works, and the Sessions it lists.
+/// What it lists is the model's ([`SidebarListing`]): the listing, the
+/// population the reader chose, the asks it owes, and which Origins are
+/// recovering. Each act that reads it is handed it.
 ///
 /// Its column chrome — visibility, width, edge, and its claim on the keys — is
 /// the [`SideColumn`] it stands in on the left of the main view, shared with
-/// the Aside on the right. Everything else here is what the Sidebar lists.
+/// the Aside on the right.
 #[derive(Clone, Debug)]
 pub(super) struct Sidebar {
     /// The column the Sidebar stands in. Whether the reader is driving the
@@ -123,29 +54,10 @@ pub(super) struct Sidebar {
     /// Whether a row draws the Icon derived beside its Session's Title, which
     /// governs every frame from the moment the Setting lands.
     show_icons: bool,
-    /// Whether Subsessions are left out, each carried by its Sidekick's row
-    /// instead. Like auto-settle it governs every frame from the moment the
-    /// Setting lands, so turning it either way moves the rows at once.
-    hide_subsessions: bool,
-    /// The Session population the Sidebar draws, seeded once from the
-    /// initial-scope Setting and moved by the selector afterwards.
-    scope: SidebarListingScope,
     /// Whether the selector's entries stand open under it. While they do they
     /// are the list: the reader is choosing a Workspace rather than a Session,
     /// so both shelves stand down as they do under a query.
     selector_open: bool,
-    listing: SessionListing,
-    /// The Origins participating in Everywhere, local first and followed by
-    /// each paired non-terminal Remote in the order the local Server named it.
-    everywhere_origins: Vec<Outlook>,
-    /// Participating Remotes whose catalog streams are waiting for a fresh
-    /// snapshot. Their last rows remain visible but stale in the meantime.
-    recovering_origins: HashSet<Outlook>,
-    /// Remotes that stopped answering and have answered again, whose rows
-    /// are still only what they said before, until a fresh listing or
-    /// catalog replaces them: none of them is carried by a row of another
-    /// Server meanwhile.
-    unrefreshed_origins: HashSet<Outlook>,
     /// Recovering Remotes whose offer to try again leads to a login at a
     /// Relay, which their row says beneath its mark.
     logins_needed: HashSet<Outlook>,
@@ -171,26 +83,6 @@ pub(super) struct Sidebar {
     /// Sidebar is only told.
     focus: Option<SidebarFocus>,
     attaching: Option<SessionReference>,
-    /// Whether the listing in flight is one the reader asked for by opening
-    /// the Sidebar, rather than one it asked for on its own to catch up with a
-    /// catalog another client moved. Their own ask is them looking again, so
-    /// what they had left open is put away when it lands; a catch-up must
-    /// leave them exactly where they are.
-    asked_afresh: bool,
-    /// A listing the Sidebar has asked for but has not yet handed to whoever
-    /// dispatches it. Revealing the Sidebar is not always something a reader
-    /// did — the initial-visibility Setting reveals it too — so the request
-    /// waits here for
-    /// the next caller able to carry it.
-    awaiting_dispatch: Vec<SessionListRequest>,
-    /// Sequence used to supersede paired-Remote discovery when Everywhere is
-    /// chosen again before an older answer lands.
-    everywhere_remote_sequence: u64,
-    /// Whether the current discovery request still needs handing to the run
-    /// loop. Its identity remains in `pending_everywhere_remotes` afterwards
-    /// so only that request's answer can alter the merged listing.
-    everywhere_remote_dispatch_pending: bool,
-    pending_everywhere_remotes: Option<u64>,
     /// The window the body is read through. Only a frame knows how many
     /// lines the column holds, so it is settled at draw time; in between it
     /// holds where it stands — through catch-ups and the wheel alike — until
@@ -823,8 +715,7 @@ impl Sidebar {
     /// A Sidebar listing every Workspace's Sessions, which is the whole body of
     /// work a reader has. Narrowing to one of them is the selector's job, and
     /// the initial-scope Setting's before that.
-    pub(super) fn new(current_workspace: impl Into<crate::protocol::Workspace>) -> Self {
-        let current_workspace = current_workspace.into();
+    pub(super) fn new() -> Self {
         Self {
             // Down until the initial-visibility Setting raises it. A Sidebar with no
             // Settings in hand has not spoken to a server either, so it has
@@ -832,27 +723,12 @@ impl Sidebar {
             column: SideColumn::new(Side::Left),
             auto_settle: AutoSettle::default(),
             show_icons: false,
-            hide_subsessions: false,
-            scope: SidebarListingScope::AllWorkspaces,
             selector_open: false,
-            listing: SessionListing::scoped(
-                SessionListSurface::Sidebar,
-                current_workspace,
-                SessionListScope::AllWorkspaces,
-            ),
-            everywhere_origins: Vec::new(),
-            recovering_origins: HashSet::new(),
-            unrefreshed_origins: HashSet::new(),
             logins_needed: HashSet::new(),
             settled_on_show: SETTLED_SHELF_OPENING,
             query: String::new(),
             focus: None,
             attaching: None,
-            asked_afresh: false,
-            awaiting_dispatch: Vec::new(),
-            everywhere_remote_sequence: 0,
-            everywhere_remote_dispatch_pending: false,
-            pending_everywhere_remotes: None,
             window: ListWindow::default(),
             drawn_body: RefCell::new(None),
             open_entry: OpenEntry::default(),
@@ -868,33 +744,32 @@ impl Sidebar {
     /// initial Settings have their say once and are then the reader's to
     /// overrule. Returns nothing: a Sidebar that wants its Sessions leaves the
     /// requests in [`Self::take_listing_requests`].
-    pub(super) fn adopt_settings(&mut self, settings: &EffectiveSettings) {
-        let before = self.focus_order_before_change();
+    pub(super) fn adopt_settings(
+        &mut self,
+        listed: &mut SidebarListing,
+        settings: &EffectiveSettings,
+    ) {
+        let before = self.focus_order_before_change(listed);
         self.auto_settle = settings.sidebar.auto_settle;
         self.show_icons = settings.appearance.show_icons;
-        let hiding_anew = settings.sidekick.hide_subsessions && !self.hide_subsessions;
-        self.hide_subsessions = settings.sidekick.hide_subsessions;
-        // A row the keys were on may have gone with the change: a Subsession
-        // just hidden hands its focus to the Sidekick's row standing for it.
-        self.keep_focus_drawn(&before);
         // Under a Remote's Outlook, the Sidekicks that hide its Subsessions are
         // this client's own Server's, so they are asked for once hiding
         // begins.
-        if hiding_anew && self.column.is_revealed() && self.wants_owners() {
-            self.awaiting_dispatch
-                .push(self.listing.revisit_origin(Outlook::Local));
-        }
+        listed.adopt_hide_subsessions(
+            settings.sidekick.hide_subsessions,
+            self.column.is_revealed(),
+        );
+        // A row the keys were on may have gone with the change: a Subsession
+        // just hidden hands its focus to the Sidekick's row standing for it.
+        self.keep_focus_drawn(listed, &before);
         if !self.column.seed(settings.sidebar.initial_width) {
             return;
         }
-        self.scope = match settings.sidebar.initial_scope {
-            InitialSidebarScope::Everywhere => SidebarListingScope::Everywhere,
-            InitialSidebarScope::AllWorkspaces => SidebarListingScope::AllWorkspaces,
-            InitialSidebarScope::CurrentWorkspace => {
-                SidebarListingScope::Workspace(self.listing.current_workspace().to_owned())
-            }
-        };
-        self.reveal(settings.sidebar.initial_visibility == SidebarVisibility::Shown);
+        listed.seed_scope(settings.sidebar.initial_scope);
+        self.reveal(
+            listed,
+            settings.sidebar.initial_visibility == SidebarVisibility::Shown,
+        );
     }
 
     /// The column the Sidebar stands in, whose chrome — width, edge, and
@@ -920,19 +795,19 @@ impl Sidebar {
     /// back. The initial-visibility Setting's own reveal in
     /// [`Self::adopt_settings`] takes nothing, because a reader who has not
     /// touched the Sidebar is typing their first Prompt.
-    pub(super) fn toggle(&mut self, open: Option<&SessionReference>) {
+    pub(super) fn toggle(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
         match self.column.toggle_step() {
             ToggleStep::Show => {
-                self.reveal(true);
-                self.enter(open);
+                self.reveal(listed, true);
+                self.enter(listed, open);
             }
-            ToggleStep::TakeKeys => self.enter(open),
+            ToggleStep::TakeKeys => self.enter(listed, open),
             ToggleStep::Hide => {
-                self.reveal(false);
+                self.reveal(listed, false);
                 // Closing is one of the ways out of the Sidebar, so it leaves
                 // by the same door the others do — and a Sidebar nobody can
                 // see is not one holding a query on the reader's behalf.
-                self.hand_back_keys();
+                self.hand_back_keys(listed);
             }
         }
     }
@@ -941,9 +816,9 @@ impl Sidebar {
     /// the open Session where the column draws its row, and on the Workspace
     /// selector otherwise, so entering has a starting point without the
     /// Sidebar having to pretend some Session is selected.
-    fn enter(&mut self, open: Option<&SessionReference>) {
+    fn enter(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
         self.column.take_keys();
-        self.seed_focus(open);
+        self.seed_focus(listed, open);
         self.window.reveal();
     }
 
@@ -951,9 +826,9 @@ impl Sidebar {
     /// for: the reader means to type into it. Unlike [`Self::toggle`] it never
     /// hides the Sidebar, and one already holding the keys keeps its row
     /// focus where it is.
-    pub(super) fn focus(&mut self, open: Option<&SessionReference>) {
+    pub(super) fn focus(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
         if self.is_revealed() && !self.has_focus() {
-            self.enter(open);
+            self.enter(listed, open);
         }
     }
 
@@ -963,16 +838,16 @@ impl Sidebar {
     /// so they go on driving the whole list they are back to. Only from there
     /// do the keys go to the composer, leaving the Sidebar standing — done
     /// choosing, not done looking.
-    pub(super) fn leave(&mut self) {
+    pub(super) fn leave(&mut self, listed: &mut SidebarListing) {
         if self.selector_open {
             self.close_selector();
             return;
         }
         if !self.query.is_empty() {
-            self.clear_query();
+            self.clear_query(listed);
             return;
         }
-        self.hand_back_keys();
+        self.hand_back_keys(listed);
     }
 
     /// What the reader has typed into the search box.
@@ -982,32 +857,32 @@ impl Sidebar {
 
     /// Takes what the reader typed into the search box, narrowing the list to
     /// the Sessions whose Titles carry it.
-    pub(super) fn insert(&mut self, text: &str) {
-        let before = self.focus_order_before_change();
+    pub(super) fn insert(&mut self, listed: &mut SidebarListing, text: &str) {
+        let before = self.focus_order_before_change(listed);
         self.query.push_str(text);
         self.window.open();
-        self.keep_focus_drawn(&before);
+        self.keep_focus_drawn(listed, &before);
     }
 
     /// Takes the search box back a character, widening the results to match.
-    pub(super) fn delete_backward(&mut self) {
-        let before = self.focus_order_before_change();
+    pub(super) fn delete_backward(&mut self, listed: &mut SidebarListing) {
+        let before = self.focus_order_before_change(listed);
         if self.query.pop().is_some() {
             self.window.open();
         }
-        self.keep_focus_drawn(&before);
+        self.keep_focus_drawn(listed, &before);
     }
 
     /// Gives up the query and the results with it, putting the reader back on
     /// the whole list. A widening list never drops a row, so the row they were
     /// on is still there and still theirs.
-    fn clear_query(&mut self) {
-        let before = self.focus_order_before_change();
+    fn clear_query(&mut self, listed: &mut SidebarListing) {
+        let before = self.focus_order_before_change(listed);
         if !self.query.is_empty() {
             self.query.clear();
             self.window.open();
         }
-        self.keep_focus_drawn(&before);
+        self.keep_focus_drawn(listed, &before);
     }
 
     /// Hands the keys to the composer, and the query goes with them: it was a
@@ -1018,11 +893,11 @@ impl Sidebar {
     /// Row focus goes too. It says what Enter would act on, and nothing here
     /// answers to Enter any more — a mark left standing would be the Sidebar
     /// claiming a Session the reader is not in.
-    pub(super) fn hand_back_keys(&mut self) {
+    pub(super) fn hand_back_keys(&mut self, listed: &mut SidebarListing) {
         self.column.hand_back_keys();
         self.menu = None;
         self.close_selector();
-        self.clear_query();
+        self.clear_query(listed);
         // Last, because putting the selector's entries away and giving up the
         // query are both moves that would otherwise put focus somewhere.
         self.focus = None;
@@ -1110,7 +985,11 @@ impl Sidebar {
     /// it. Every one of them is what Enter already does from that row, so the
     /// press mints no behavior of its own: it says which row, by a position
     /// only this frame can know, and the command does the rest.
-    pub(super) fn press_at(&mut self, position: Position) -> SidebarPress {
+    pub(super) fn press_at(
+        &mut self,
+        listed: &mut SidebarListing,
+        position: Position,
+    ) -> SidebarPress {
         if self.menu_is_open() {
             let item = self.geometry.borrow().menu_hit(position);
             return match item {
@@ -1129,7 +1008,7 @@ impl Sidebar {
         // it: opening the Session could only fail, and carrying row focus onto
         // a row the arrows cannot leave would strand it there.
         if let SidebarTarget::Session(reference) = &target
-            && !self.is_readable(reference)
+            && !self.is_readable(listed, reference)
         {
             return SidebarPress::Answered;
         }
@@ -1150,31 +1029,11 @@ impl Sidebar {
 
     /// Whether this Session is one the listing in hand could read, which is
     /// what decides whether its row can be opened at all.
-    fn is_readable(&self, reference: &SessionReference) -> bool {
-        self.listed_session(reference)
+    fn is_readable(&self, listed: &SidebarListing, reference: &SessionReference) -> bool {
+        listed
+            .listed_session(reference)
             .and_then(|session| session.readable())
             .is_some()
-    }
-
-    fn listed_session(&self, reference: &SessionReference) -> Option<&ListedSession> {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self
-                .listing
-                .sessions_across(&self.everywhere_origins)
-                .into_iter()
-                .find(|session| session.reference() == reference);
-        }
-        // A Sidekick of this client's own Server standing in view for the
-        // Subsessions it hides there is opened as any row is.
-        self.listing
-            .sessions()
-            .iter()
-            .find(|session| session.reference() == reference)
-            .or_else(|| {
-                self.owners()
-                    .into_iter()
-                    .find(|session| session.reference() == reference)
-            })
     }
 
     /// Opens the context menu on the Session or unreachable Remote row the
@@ -1185,7 +1044,7 @@ impl Sidebar {
     /// menu — and neither does a press out in the main view. Both put away
     /// whatever menu was up, because asking for a menu somewhere else is done
     /// with the one in hand.
-    pub(super) fn open_menu_at(&mut self, position: Position) {
+    pub(super) fn open_menu_at(&mut self, listed: &mut SidebarListing, position: Position) {
         // Asking for a menu inside the menu asks for nothing: the box stands
         // over a row it did not open on, and re-opening there would carry the
         // reader onto whichever row it happens to cover.
@@ -1196,7 +1055,7 @@ impl Sidebar {
         self.menu = None;
         let subject = match hit {
             Some(SidebarTarget::Session(reference)) => {
-                let Some(session) = self.listed_session(&reference) else {
+                let Some(session) = listed.listed_session(&reference) else {
                     return;
                 };
                 // The shelf item acts on the row's own Session, which stays
@@ -1234,7 +1093,7 @@ impl Sidebar {
                 )));
                 self.release_borrowed_focus();
                 SidebarMenuSubject::Workspace {
-                    origin: self.listing.outlook().clone(),
+                    origin: listed.listing().outlook().clone(),
                     workspace_id: workspace.id,
                 }
             }
@@ -1407,19 +1266,28 @@ impl Sidebar {
     /// refusal is drawn here rather than by some other surface listing the
     /// same work. The listing's own complaint goes with it: the reader is
     /// being answered afresh.
-    pub(super) fn begin_deletion(&mut self, reference: SessionReference) {
+    pub(super) fn begin_deletion(
+        &mut self,
+        listed: &mut SidebarListing,
+        reference: SessionReference,
+    ) {
         self.deleting = Some(reference);
-        self.listing.clear_error();
+        listed.clear_error();
     }
 
     /// Takes the server's refusal to delete, where it was this Sidebar that
     /// asked. Answering `false` leaves the refusal for whichever surface did.
-    pub(super) fn fail_deletion(&mut self, reference: &SessionReference, error: String) -> bool {
+    pub(super) fn fail_deletion(
+        &mut self,
+        listed: &mut SidebarListing,
+        reference: &SessionReference,
+        error: String,
+    ) -> bool {
         if self.deleting.as_ref() != Some(reference) {
             return false;
         }
         self.deleting = None;
-        self.listing.report_error(error);
+        listed.report_error(error);
         true
     }
 
@@ -1428,7 +1296,7 @@ impl Sidebar {
     /// afresh.
     /// Hiding keeps what it holds: nothing is looking at it, and revealing
     /// again asks anyway.
-    fn reveal(&mut self, revealed: bool) {
+    fn reveal(&mut self, listed: &mut SidebarListing, revealed: bool) {
         self.column.set_revealed(revealed);
         if revealed {
             // A query belongs to the look the reader was taking, and a Sidebar
@@ -1440,9 +1308,9 @@ impl Sidebar {
             // taking.
             self.menu = None;
             self.close_selector();
-            self.clear_query();
+            self.clear_query(listed);
             self.window.open();
-            self.ask_for_sessions();
+            self.ask_for_sessions(listed);
         }
     }
 
@@ -1463,88 +1331,9 @@ impl Sidebar {
     /// with the server
     /// (<https://github.com/jake-tucker/shaman/issues/183>) is not the reader
     /// moving anywhere, and must leave their shelf where they left it.
-    fn ask_for_sessions(&mut self) {
+    fn ask_for_sessions(&mut self, listed: &mut SidebarListing) {
         self.settled_on_show = SETTLED_SHELF_OPENING;
-        self.asked_afresh = true;
-        if self.scope == SidebarListingScope::Everywhere {
-            self.awaiting_dispatch.clear();
-            self.everywhere_remote_sequence = self.everywhere_remote_sequence.wrapping_add(1);
-            self.pending_everywhere_remotes = Some(self.everywhere_remote_sequence);
-            self.everywhere_remote_dispatch_pending = true;
-            return;
-        }
-        self.everywhere_remote_dispatch_pending = false;
-        self.pending_everywhere_remotes = None;
-        self.awaiting_dispatch = vec![self.listing.refresh()];
-        self.ask_for_owners();
-    }
-
-    /// Whether the rows in view take Sidekicks of this client's own Server
-    /// beside them: under a Remote's Outlook, while the reader hides
-    /// Subsessions, since a Subsession a Sidekick here began there is
-    /// carried by that Sidekick's row (see [`present`]).
-    fn wants_owners(&self) -> bool {
-        self.hide_subsessions
-            && self.scope != SidebarListingScope::Everywhere
-            && self.listing.outlook().remote_name().is_some()
-    }
-
-    /// Asks this client's own Server for its Sessions beside the Outlook's,
-    /// with whatever rows it holds of them standing, where the rows in view
-    /// take its Sidekicks beside them.
-    fn ask_for_owners(&mut self) {
-        if self.wants_owners() {
-            self.awaiting_dispatch
-                .push(self.listing.revisit_origin(Outlook::Local));
-        }
-    }
-
-    /// This client's own Server's Sessions held beside the Outlook's, where
-    /// the rows in view take its Sidekicks beside them.
-    fn owners(&self) -> Vec<&ListedSession> {
-        if self.wants_owners() {
-            self.listing.sessions_across(&[Outlook::Local])
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Asks for the Sessions again because the session-catalog stream reported
-    /// the body of work moving under this client — a Session made, retitled,
-    /// deleted, set aside, brought back, or a whole catalog reconciled after a
-    /// reconnection. What the stream says is taken in place first, so the
-    /// frame is right before the answer lands; the ask is what carries
-    /// everything the stream does not say, a new Session's Title and Workspace
-    /// most of all.
-    ///
-    /// A Sidebar the reader has closed asks for nothing, because revealing it
-    /// asks anyway — while one the frame merely has no columns for goes on
-    /// asking, so that the columns coming back bring a Sidebar that is true. A
-    /// catch-up is not the reader looking again either, so the rows stand
-    /// until the answer arrives, the settled shelf stays as deep as they
-    /// walked it, and the row they are on stays under them.
-    /// Re-asks only the Origin whose catalog moved. Everywhere owns its
-    /// interest independently of visibility, so a hidden Sidebar keeps the
-    /// merged listing warm; an ordinary hidden Sidebar still refreshes when
-    /// it is next revealed.
-    pub(super) fn catch_up_origin(&mut self, outlook: Outlook) {
-        let participates = if self.scope == SidebarListingScope::Everywhere {
-            self.everywhere_origins.contains(&outlook)
-        } else {
-            outlook == *self.listing.outlook() || (outlook == Outlook::Local && self.wants_owners())
-        };
-        if !participates
-            || (!self.column.is_revealed() && self.scope != SidebarListingScope::Everywhere)
-        {
-            return;
-        }
-        self.asked_afresh = false;
-        // Another Origin's ask may still wait to be dispatched beside this
-        // one.
-        self.awaiting_dispatch
-            .retain(|request| request.outlook() != &outlook);
-        self.awaiting_dispatch
-            .push(self.listing.catch_up_origin(outlook));
+        listed.ask_for_sessions();
     }
 
     /// Takes what an event of `outlook`'s Session catalog says of the rows
@@ -1553,43 +1342,23 @@ impl Sidebar {
     /// change does not say; what it does say is taken in place, so the frame
     /// is right before the answer lands, and the reader is kept on a row that
     /// is still drawn.
-    pub(super) fn take_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
-        if !event.moves_the_session_catalog() {
-            return;
-        }
-        self.catch_up_origin(outlook.clone());
+    pub(super) fn take_catalog_event(
+        &mut self,
+        listed: &mut SidebarListing,
+        outlook: &Outlook,
+        event: &ManagedEvent,
+    ) {
         // Where the reader stands is read first, as a retitle or a drop may
         // move them; it is nothing to read while the Sidebar has no row focus.
-        let before = self.focus_order_before_change();
-        let change = self.listing.take_catalog_event(outlook, event);
-        match change {
+        let before = self.focus_order_before_change(listed);
+        match listed.take_catalog_event(outlook, event, self.column.is_revealed()) {
             // A Title is what a query is read against, so another client's
             // retitle can carry the row the keys are on out of the results
             // under them.
-            ListingChange::Retitled => self.keep_focus_drawn(&before),
-            ListingChange::Dropped => self.forget_absent(&before),
+            ListingChange::Retitled => self.keep_focus_drawn(listed, &before),
+            ListingChange::Dropped => self.forget_absent(listed, &before),
             ListingChange::Revised | ListingChange::Unmoved => {}
         }
-    }
-
-    /// Whether a listing the server answered with would move anything the
-    /// Sidebar draws, per [`SessionListing::would_move`].
-    pub(super) fn would_move(
-        &self,
-        request: &SessionListRequest,
-        sessions: &[SessionListItem],
-    ) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.listing.would_move_across(request, sessions)
-        } else {
-            self.listing.would_move(request, sessions)
-        }
-    }
-
-    /// Whether a reply the server sent answers the listing this surface is
-    /// still waiting for.
-    pub(super) fn awaits_listing(&self, request: &SessionListRequest) -> bool {
-        self.listing.awaits(request)
     }
 
     /// Whether the reader wants the Sidebar on screen, which is not the same
@@ -1615,10 +1384,14 @@ impl Sidebar {
     /// [`Self::set_monitoring_origin`], so the tick is
     /// armed exactly while something drawn is live and the Sidebar costs an
     /// idle TUI no wakeups (ADR 0007, ADR 0009).
-    pub(super) fn shows_live_work(&self, open: Option<&SessionReference>) -> bool {
+    pub(super) fn shows_live_work(
+        &self,
+        listed: &SidebarListing,
+        open: Option<&SessionReference>,
+    ) -> bool {
         self.column.is_revealed()
             && self.column.is_on_screen()
-            && self.body().into_iter().any(|entry| match entry {
+            && self.body(listed).into_iter().any(|entry| match entry {
                 // What rises is a duration an active row draws, which it
                 // draws only where its Standing reads Working or Monitoring —
                 // its own, or that of a Subsession it hides.
@@ -1635,164 +1408,53 @@ impl Sidebar {
             })
     }
 
-    /// The listings the Sidebar is waiting on, handed over exactly once so the
-    /// caller that can dispatch them does so and no later caller repeats them.
-    pub(super) fn take_listing_requests(&mut self) -> Vec<SessionListRequest> {
-        std::mem::take(&mut self.awaiting_dispatch)
-    }
-
-    #[cfg(test)]
-    fn take_listing_request(&mut self) -> Option<SessionListRequest> {
-        let requests = self.take_listing_requests();
-        assert!(requests.len() <= 1, "expected at most one listing request");
-        requests.into_iter().next()
-    }
-
-    pub(super) fn take_everywhere_remote_request(&mut self) -> Option<EverywhereListRequest> {
-        std::mem::take(&mut self.everywhere_remote_dispatch_pending).then_some(
-            EverywhereListRequest::new(
-                SessionListSurface::Sidebar,
-                self.pending_everywhere_remotes?,
-            ),
-        )
-    }
-
-    /// Whether a paired-Remote reply still belongs to the scope on show.
-    pub(super) fn accepts_everywhere_remotes(&self, request: EverywhereListRequest) -> bool {
-        request.surface() == SessionListSurface::Sidebar
-            && self.scope == SidebarListingScope::Everywhere
-            && self.pending_everywhere_remotes == Some(request.id())
-    }
-
-    /// Begins one fresh listing per reachable Origin from the durable Remote
-    /// list returned by the local Server. Revoked and incompatible Pairings
-    /// are terminal and contribute neither requests nor stale rows.
-    pub(super) fn load_everywhere_remotes(
-        &mut self,
-        request: EverywhereListRequest,
-        remotes: Vec<Remote>,
-    ) -> Option<Vec<SessionListRequest>> {
-        if !self.accepts_everywhere_remotes(request) {
-            return None;
-        }
-        self.pending_everywhere_remotes = None;
-        let origins = everywhere_origins(remotes);
-        self.listing.retain_origins(&origins);
-        self.recovering_origins
-            .retain(|outlook| origins.contains(outlook));
-        self.everywhere_origins = origins;
-        Some(self.listing.refresh_origins(&self.everywhere_origins))
-    }
-
     /// Which recovering Remotes' offer to try again leads to a login at a
     /// Relay, so their rows say so.
     pub(super) fn set_logins_needed(&mut self, outlooks: HashSet<Outlook>) {
         self.logins_needed = outlooks;
     }
 
-    /// Keeps a Remote's last catalog visible but marks it stale while its
-    /// stream follows the recovery schedule.
-    pub(super) fn mark_origin_recovering(&mut self, outlook: Outlook) {
-        if self.includes_origin(&outlook) {
-            self.unrefreshed_origins.insert(outlook.clone());
-            self.recovering_origins.insert(outlook);
-        }
-    }
-
     /// A Remote answering again is no longer drawn as unreachable, but what
     /// it last said stands as no more than that until it is read afresh,
     /// which is asked for here.
-    pub(super) fn mark_origin_answering(&mut self, outlook: &Outlook) {
-        self.mark_unreachable_cleared(outlook);
-        if self.unrefreshed_origins.contains(outlook) {
-            self.catch_up_origin(outlook.clone());
-        }
+    pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+        let before = self.focus_order_before_change(listed);
+        listed.mark_origin_answering(outlook, self.column.is_revealed());
+        self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
     /// A fresh catalog snapshot makes a Remote's cached rows current again.
-    pub(super) fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
-        self.unrefreshed_origins.remove(outlook);
-        self.mark_unreachable_cleared(outlook);
+    pub(super) fn mark_origin_catalog_current(
+        &mut self,
+        listed: &mut SidebarListing,
+        outlook: &Outlook,
+    ) {
+        let before = self.focus_order_before_change(listed);
+        listed.mark_origin_catalog_current(outlook);
+        self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
     /// Draws a Remote that answers again as answering.
-    fn mark_unreachable_cleared(&mut self, outlook: &Outlook) {
-        let before = self.focus_order_before_change();
-        self.recovering_origins.remove(outlook);
+    fn mark_unreachable_cleared(
+        &mut self,
+        listed: &mut SidebarListing,
+        outlook: &Outlook,
+        before: &[SidebarFocus],
+    ) {
         if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
             self.menu = None;
         }
-        self.keep_focus_drawn(&before);
+        self.keep_focus_drawn(listed, before);
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
-    pub(super) fn end_origin(&mut self, outlook: &Outlook) {
-        let before = self.focus_order_before_change();
-        self.everywhere_origins.retain(|origin| origin != outlook);
-        self.recovering_origins.remove(outlook);
-        self.unrefreshed_origins.remove(outlook);
-        self.listing.remove_origin_catalog(outlook);
+    pub(super) fn end_origin(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+        let before = self.focus_order_before_change(listed);
+        listed.end_origin(outlook);
         if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
             self.menu = None;
         }
-        self.forget_absent(&before);
-    }
-
-    /// Begins one reader-requested retry while leaving the stale presentation
-    /// in place until the replacement stream supplies a fresh snapshot.
-    ///
-    /// Whether there is anything to retry is the Client's own reading, not
-    /// this column's: a Remote may have stopped answering while the Sidebar is
-    /// narrowed away from it, and the banner above the composer still offers
-    /// the retry. All that is asked here is the listing that goes with it.
-    pub(super) fn retry_origin(&mut self, outlook: Outlook) -> SessionListRequest {
-        self.asked_afresh = false;
-        self.listing.clear_error();
-        self.listing.catch_up_origin(outlook)
-    }
-
-    /// Remote streams the run loop must own for the chosen scope. The local
-    /// Server's catalog is already carried by the ManagedClient itself.
-    pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self
-                .everywhere_origins
-                .iter()
-                .filter(|outlook| matches!(outlook, Outlook::Remote(_)))
-                .cloned()
-                .collect();
-        }
-        match self.listing.outlook() {
-            Outlook::Local => HashSet::new(),
-            outlook @ Outlook::Remote(_) => HashSet::from([outlook.clone()]),
-        }
-    }
-
-    /// Whether this Origin's rows are part of the listing on show. Everywhere
-    /// ranges over every Server the Client can reach; every narrower scope
-    /// ranges over the Outlook's own — which is still an Origin that can stop
-    /// answering, and whose rows are dimmed and whose `[unreachable]` row
-    /// stands whichever scope the reader chose.
-    pub(super) fn includes_origin(&self, outlook: &Outlook) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self.everywhere_origins.contains(outlook);
-        }
-        // Turned toward a Remote, this client's own Server's Sidekicks stand
-        // beside its Sessions, and are kept as true as they.
-        self.listing.outlook() == outlook || (*outlook == Outlook::Local && self.wants_owners())
-    }
-
-    pub(super) fn fail_everywhere_remotes(
-        &mut self,
-        request: EverywhereListRequest,
-        error: String,
-    ) -> bool {
-        if !self.accepts_everywhere_remotes(request) {
-            return false;
-        }
-        self.pending_everywhere_remotes = None;
-        self.listing.report_error(error);
-        true
+        self.forget_absent(listed, &before);
     }
 
     /// Takes the Sessions the server answered with, told which one the main
@@ -1800,68 +1462,47 @@ impl Sidebar {
     /// the Sidebar does.
     pub(super) fn load(
         &mut self,
+        listed: &mut SidebarListing,
         request: &SessionListRequest,
         sessions: Vec<SessionListItem>,
         open: Option<&SessionReference>,
     ) {
-        let before = self.focus_order_before_change();
-        let awaited = self.listing.awaits(request);
-        let shown = self.scope == SidebarListingScope::Everywhere
-            || request.outlook() == self.listing.outlook();
-        self.listing.load(request, sessions);
-        // An answer to an ask made after the Remote answered again is what it
-        // holds now.
-        if awaited && !self.recovering_origins.contains(request.outlook()) {
-            self.unrefreshed_origins.remove(request.outlook());
-        }
-        if !awaited || !shown {
-            return;
-        }
-        if std::mem::take(&mut self.asked_afresh) {
-            self.attaching = None;
-            // A menu stands on one row of the listing it was opened over. A
-            // listing the reader asked for is them looking again, so it is put
-            // away rather than left pointing at whatever now stands where its
-            // row did.
-            self.menu = None;
-            // A listing the reader asked for by opening the Sidebar is the
-            // answer to that opening, and it lands after the seeding did: the
-            // rows the Sidebar would have started them on were not there yet.
-            // So row focus is seeded again — where the reader is driving the
-            // column. A Sidebar revealed by its Setting is driving nothing and
-            // is left pointing at nothing.
-            if self.column.claims_keys() {
-                self.seed_focus(open);
+        let before = self.focus_order_before_change(listed);
+        match listed.load(request, sessions) {
+            None => {}
+            Some(ListingLanded::AskedAfresh) => {
+                self.attaching = None;
+                // A menu stands on one row of the listing it was opened over. A
+                // listing the reader asked for is them looking again, so it is put
+                // away rather than left pointing at whatever now stands where its
+                // row did.
+                self.menu = None;
+                // A listing the reader asked for by opening the Sidebar is the
+                // answer to that opening, and it lands after the seeding did: the
+                // rows the Sidebar would have started them on were not there yet.
+                // So row focus is seeded again — where the reader is driving the
+                // column. A Sidebar revealed by its Setting is driving nothing and
+                // is left pointing at nothing.
+                if self.column.claims_keys() {
+                    self.seed_focus(listed, open);
+                }
+                self.window.open();
             }
-            self.window.open();
-            return;
+            // A catch-up leaves the reader in whatever they were in the middle
+            // of, so long as the Session behind it survived the listing that
+            // arrived.
+            Some(ListingLanded::CaughtUp) => self.forget_absent(listed, &before),
         }
-        // A catch-up leaves the reader in whatever they were in the middle
-        // of, so long as the Session behind it survived the listing that
-        // arrived.
-        self.forget_absent(&before);
-    }
-
-    pub(super) fn fail_listing(&mut self, request: &SessionListRequest, error: String) {
-        self.listing.fail(request, error);
-    }
-
-    /// The summary the Sidebar lists a readable Session by.
-    pub(super) fn listed(
-        &self,
-        session: &SessionReference,
-    ) -> Option<&crate::protocol::SessionSummary> {
-        self.listing.readable(session)
     }
 
     /// Moves the reader one row up the list, wrapping past the top.
-    pub(super) fn focus_previous(&mut self) {
-        self.move_focus(-1);
+    pub(super) fn focus_previous(&mut self, listed: &mut SidebarListing) {
+        self.move_focus(listed, -1);
     }
 
     /// Moves the reader one row down the list, wrapping past the end.
-    pub(super) fn focus_next(&mut self) {
-        self.move_focus(1);
+    pub(super) fn focus_next(&mut self, listed: &mut SidebarListing) {
+        self.move_focus(listed, 1);
     }
 
     /// Acts on the row the reader is on, reporting the Session to attach where
@@ -1880,8 +1521,12 @@ impl Sidebar {
     ///
     /// `settled` is the Session already open that opening again would only
     /// uncover, none where an attach would retry it.
-    pub(super) fn activate(&mut self, settled: Option<&SessionReference>) -> SidebarActivation {
-        let activation = self.act_on_focus(settled);
+    pub(super) fn activate(
+        &mut self,
+        listed: &mut SidebarListing,
+        settled: Option<&SessionReference>,
+    ) -> SidebarActivation {
+        let activation = self.act_on_focus(listed, settled);
         self.release_borrowed_focus();
         activation
     }
@@ -1889,7 +1534,11 @@ impl Sidebar {
     /// What acting on the entry row focus stands over comes to, which is the
     /// whole of [`Self::activate`] but the borrowed-focus bookkeeping around
     /// it.
-    fn act_on_focus(&mut self, settled: Option<&SessionReference>) -> SidebarActivation {
+    fn act_on_focus(
+        &mut self,
+        listed: &mut SidebarListing,
+        settled: Option<&SessionReference>,
+    ) -> SidebarActivation {
         let Some(focus) = self.focus.clone() else {
             return SidebarActivation::Answered;
         };
@@ -1899,21 +1548,21 @@ impl Sidebar {
                 return SidebarActivation::RetryOrigin(outlook);
             }
             SidebarFocus::ShowMore => {
-                self.show_more();
+                self.show_more(listed);
                 return SidebarActivation::Answered;
             }
             SidebarFocus::Selector => {
-                self.toggle_selector();
+                self.toggle_selector(listed);
                 return SidebarActivation::Answered;
             }
             SidebarFocus::Scope(scope) => {
                 let enters_everywhere = scope == SidebarListingScope::Everywhere
-                    && self.scope != SidebarListingScope::Everywhere;
-                let leaves_everywhere = self.scope == SidebarListingScope::Everywhere
+                    && *listed.scope() != SidebarListingScope::Everywhere;
+                let leaves_everywhere = *listed.scope() == SidebarListingScope::Everywhere
                     && scope != SidebarListingScope::Everywhere;
-                self.choose_scope(scope);
+                self.choose_scope(listed, scope);
                 if enters_everywhere {
-                    self.ask_for_sessions();
+                    self.ask_for_sessions(listed);
                     return SidebarActivation::ListEverywhereRemotes;
                 }
                 if leaves_everywhere {
@@ -1925,39 +1574,29 @@ impl Sidebar {
             // leaves the reader in the Sidebar exactly as they stood.
             SidebarFocus::NewSession => return SidebarActivation::NewSession,
         };
-        if !self.is_readable(&wanted) {
+        if !self.is_readable(listed, &wanted) {
             return SidebarActivation::Answered;
         }
         if settled == Some(&wanted) {
-            self.hand_back_keys();
+            self.hand_back_keys(listed);
             return SidebarActivation::Answered;
         }
         let context = listed_context(
-            self.listed_session(&wanted)
+            listed
+                .listed_session(&wanted)
                 .and_then(|session| session.readable())
                 .expect("a readable sidebar session carries its context"),
         );
-        self.listing.clear_error();
+        listed.clear_error();
         self.attaching = Some(wanted.clone());
         // The reader is done choosing the moment they choose: opening is
         // optimistic, so the keys go to the Session's composer now rather
         // than when its snapshot lands.
-        self.hand_back_keys();
+        self.hand_back_keys(listed);
         SidebarActivation::Attach {
             session: wanted,
             context: Box::new(context),
         }
-    }
-
-    /// Takes the Workspace this client has moved to, however it moved.
-    ///
-    /// Only what "where I am" means moves with it: the selector's entries and
-    /// a scope narrowed to the current Workspace are derived from the
-    /// listing's reading of it. The scope the reader chose is left exactly
-    /// where they put it — switching Workspaces is navigation, and narrowing
-    /// the column is a view they configured.
-    pub(super) fn adopt_workspace(&mut self, workspace: impl Into<crate::protocol::Workspace>) {
-        self.listing.adopt_current_workspace(workspace.into());
     }
 
     /// Narrows the column to `to` where it was narrowed to `left`, the
@@ -1970,21 +1609,21 @@ impl Sidebar {
     /// the column catch up with.
     pub(super) fn follow_move(
         &mut self,
+        listed: &mut SidebarListing,
         left: &crate::protocol::WorkspaceId,
         to: crate::protocol::Workspace,
     ) {
-        let SidebarListingScope::Workspace(narrowed) = &mut self.scope else {
-            return;
-        };
-        if narrowed.id != *left {
-            return;
-        }
         // Within one Workspace the column stands as it was, and so does a
-        // selector the reader has open.
-        if to.id == *left {
-            *narrowed = to;
-        } else {
-            self.choose_scope(SidebarListingScope::Workspace(to));
+        // selector the reader has open; narrowed to another, it is put away.
+        let narrowed_to_left = matches!(
+            listed.scope(),
+            SidebarListingScope::Workspace(narrowed) if narrowed.id == *left
+        );
+        if narrowed_to_left && to.id != *left {
+            self.close_selector();
+        }
+        if listed.follow_move(left, to) {
+            self.scope_moved();
         }
     }
 
@@ -1993,39 +1632,16 @@ impl Sidebar {
     /// Remote sees the listing they left rather than a blank column that
     /// refills; only an Origin the Everywhere view has never included needs
     /// the paired Remotes listed afresh before it can be shown at all.
-    pub(super) fn adopt_outlook(&mut self, outlook: Outlook) {
-        self.listing.adopt_outlook(outlook.clone());
+    pub(super) fn adopt_outlook(&mut self, listed: &mut SidebarListing, outlook: Outlook) {
         self.query.clear();
         self.focus = None;
         self.window.open();
         self.attaching = None;
         self.deleting = None;
         self.menu = None;
-        self.awaiting_dispatch.clear();
-        self.everywhere_remote_dispatch_pending = false;
-        self.pending_everywhere_remotes = None;
-        if !self.column.is_revealed() {
-            return;
+        if listed.adopt_outlook(outlook, self.column.is_revealed()) {
+            self.settled_on_show = SETTLED_SHELF_OPENING;
         }
-        if self.scope == SidebarListingScope::Everywhere
-            && !self.everywhere_origins.contains(&outlook)
-        {
-            self.ask_for_sessions();
-            return;
-        }
-        self.revisit_origin_on_show();
-    }
-
-    /// Asks the Origin on show again with its rows standing. It is the reader
-    /// looking again, so the answer lands as a fresh ask does — the settled
-    /// shelf opens on its first rows and row focus is seeded — while the rows
-    /// beneath them are not taken away in the meantime.
-    fn revisit_origin_on_show(&mut self) {
-        self.settled_on_show = SETTLED_SHELF_OPENING;
-        self.asked_afresh = true;
-        let outlook = self.listing.outlook().clone();
-        self.awaiting_dispatch = vec![self.listing.revisit_origin(outlook)];
-        self.ask_for_owners();
     }
 
     /// Turns the listing after a cross-Origin Session row was chosen. An
@@ -2033,11 +1649,11 @@ impl Sidebar {
     /// describes the new Outlook and remains untouched. A row chosen in
     /// another surface leaves this Sidebar's own scope intact while refreshing
     /// that scope against the new Outlook.
-    pub(super) fn adopt_outlook_from_row(&mut self, outlook: Outlook) {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.listing.adopt_outlook(outlook);
+    pub(super) fn adopt_outlook_from_row(&mut self, listed: &mut SidebarListing, outlook: Outlook) {
+        if *listed.scope() == SidebarListingScope::Everywhere {
+            listed.turn_listing(outlook);
         } else {
-            self.adopt_outlook(outlook);
+            self.adopt_outlook(listed, outlook);
         }
     }
 
@@ -2047,19 +1663,20 @@ impl Sidebar {
     /// rows standing, since the first answer may already be on screen. An
     /// Everywhere Sidebar lists every Workspace and needs nothing from the
     /// resolution.
-    pub(super) fn refresh_after_outlook_workspace(&mut self) {
-        if !self.column.is_revealed() || self.scope == SidebarListingScope::Everywhere {
+    pub(super) fn refresh_after_outlook_workspace(&mut self, listed: &mut SidebarListing) {
+        if !self.column.is_revealed() || *listed.scope() == SidebarListingScope::Everywhere {
             return;
         }
-        self.revisit_origin_on_show();
+        self.settled_on_show = SETTLED_SHELF_OPENING;
+        listed.revisit_origin_on_show();
     }
 
     /// Brings up the next of the settled shelf. Where that was the whole of
     /// what was left, the affordance the reader was standing on goes with it,
     /// so they land on the last row it brought up rather than on nothing.
-    fn show_more(&mut self) {
+    fn show_more(&mut self, listed: &mut SidebarListing) {
         self.settled_on_show = self.settled_on_show.saturating_add(SETTLED_SHELF_BATCH);
-        let focusable = self.focusable();
+        let focusable = self.focusable(listed);
         if !focusable.contains(&SidebarFocus::ShowMore) {
             self.focus = focusable.last().cloned();
         }
@@ -2074,13 +1691,13 @@ impl Sidebar {
     /// a pointer can ask that — the arrows do not reach the row that opened
     /// them — and a reader who points at the same affordance twice is asking
     /// to be back where they started.
-    fn toggle_selector(&mut self) {
+    fn toggle_selector(&mut self, listed: &mut SidebarListing) {
         if self.selector_open {
             self.close_selector();
             return;
         }
         self.selector_open = true;
-        self.focus = Some(SidebarFocus::Scope(self.scope.clone()));
+        self.focus = Some(SidebarFocus::Scope(listed.scope().clone()));
         self.window.open();
     }
 
@@ -2101,47 +1718,39 @@ impl Sidebar {
     /// either way, and the scope decides which of it the shelves draw. The
     /// settled shelf opens on its first rows again, because how deep a reader
     /// walked into one Workspace's history says nothing about another's.
-    fn choose_scope(&mut self, scope: SidebarListingScope) {
+    fn choose_scope(&mut self, listed: &mut SidebarListing, scope: SidebarListingScope) {
         self.close_selector();
-        if self.scope == scope {
-            return;
+        if listed.choose_scope(scope) {
+            self.scope_moved();
         }
-        self.scope = scope;
+    }
+
+    /// What the population moving does to the column: the window opens on
+    /// the new list, and the settled shelf on its first rows, because how
+    /// deep a reader walked into one Workspace's history says nothing about
+    /// another's.
+    fn scope_moved(&mut self) {
         self.window.open();
-        if self.scope != SidebarListingScope::Everywhere {
-            self.everywhere_remote_dispatch_pending = false;
-            self.pending_everywhere_remotes = None;
-        }
         self.settled_on_show = SETTLED_SHELF_OPENING;
     }
 
     /// The selector as a frame draws it.
-    pub(super) fn selector(&self, name: &dyn Fn(&Path) -> String) -> SidebarSelectorView {
+    pub(super) fn selector(
+        &self,
+        listed: &SidebarListing,
+        name: &dyn Fn(&Path) -> String,
+    ) -> SidebarSelectorView {
         SidebarSelectorView {
             label: self
-                .scopes()
+                .scopes(listed)
                 .into_iter()
-                .find(|scope| scope == &self.scope)
-                .unwrap_or_else(|| self.scope.clone())
+                .find(|scope| scope == listed.scope())
+                .unwrap_or_else(|| listed.scope().clone())
                 .label(name),
             open: self.selector_open,
             focused: self.focus == Some(SidebarFocus::Selector),
             new_session_focused: self.focus == Some(SidebarFocus::NewSession),
         }
-    }
-
-    /// The Outlook's Workspaces the Sidebar's listing has heard of from its
-    /// Server: every one its Sessions are rooted in. A Sidebar that has never
-    /// listed has heard of none.
-    pub(super) fn listed_workspaces(&self) -> Vec<crate::protocol::Workspace> {
-        self.listing.listed_workspaces()
-    }
-
-    /// Whether the Sidebar is answering for one Workspace rather than for the
-    /// reader's whole body of work, which is what an empty column means by
-    /// nothing being here.
-    pub(super) fn is_narrowed(&self) -> bool {
-        matches!(self.scope, SidebarListingScope::Workspace(_))
     }
 
     pub(super) fn attaching_to(&self, reference: &SessionReference) -> bool {
@@ -2176,19 +1785,6 @@ impl Sidebar {
         self.attaching = None;
     }
 
-    pub(super) fn is_loading(&self) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.pending_everywhere_remotes.is_some()
-                || self.listing.is_loading_across(&self.everywhere_origins)
-        } else {
-            self.listing.is_loading()
-        }
-    }
-
-    pub(super) fn error(&self) -> Option<&str> {
-        self.listing.error()
-    }
-
     /// What a column this many lines tall shows: a list longer than the Sidebar
     /// is read through a window rather than being crammed into the lines
     /// available, and an entry the last lines cannot hold whole is offered
@@ -2208,13 +1804,14 @@ impl Sidebar {
     /// Drawing is what settles the window, so this is also where a frame
     /// leaves its account of it: it measures the body for the wheel to step
     /// through, and notes the Session it drew open.
-    pub(super) fn visible_entries(
-        &self,
+    pub(super) fn visible_entries<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
         capacity: usize,
         open: Option<&SessionReference>,
         name: &dyn Fn(&Path) -> String,
-    ) -> Vec<SidebarEntry<'_>> {
-        let entries = self.entries(open, name);
+    ) -> Vec<SidebarEntry<'a>> {
+        let entries = self.entries(listed, open, name);
         let measured = entries
             .iter()
             .map(|entry| WindowEntry {
@@ -2252,12 +1849,13 @@ impl Sidebar {
 
     /// The Sidebar's body as the frame draws it, which is [`Self::body`] with
     /// each entry given what its row says.
-    fn entries(
-        &self,
+    fn entries<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
         open: Option<&SessionReference>,
         name: &dyn Fn(&Path) -> String,
-    ) -> Vec<SidebarEntry<'_>> {
-        self.body()
+    ) -> Vec<SidebarEntry<'a>> {
+        self.body(listed)
             .into_iter()
             .map(|entry| match entry {
                 BodyEntry::Spacer => SidebarEntry::Spacer,
@@ -2272,7 +1870,7 @@ impl Sidebar {
                 }),
                 BodyEntry::Scope(scope) => SidebarEntry::Scope(SidebarScopeEntry {
                     label: scope.label(name),
-                    chosen: scope == self.scope,
+                    chosen: scope == *listed.scope(),
                     focused: self.focus == Some(SidebarFocus::Scope(scope.clone())),
                     icon: self
                         .show_icons
@@ -2297,6 +1895,7 @@ impl Sidebar {
                 BodyEntry::Session(row, Standing::Active) => {
                     let session = row.session();
                     self.row(
+                        listed,
                         &row,
                         open,
                         Some(row.reading(open)),
@@ -2328,6 +1927,7 @@ impl Sidebar {
                     )
                 }
                 BodyEntry::Session(row, Standing::Settled) => self.row(
+                    listed,
                     &row,
                     open,
                     None,
@@ -2348,33 +1948,37 @@ impl Sidebar {
     /// Everything the Sidebar has to say about what stands where is said here
     /// and nowhere else, so the rows the frame draws and the rows the arrows
     /// walk can never disagree.
-    fn body(&self) -> Vec<BodyEntry<'_>> {
+    fn body<'a>(&'a self, listed: &'a SidebarListing) -> Vec<BodyEntry<'a>> {
         // The entries stand in place of both shelves, as the results of a query
         // do: a reader choosing where to look is not choosing what to open.
         if self.selector_open {
-            return self.scopes().into_iter().map(BodyEntry::Scope).collect();
+            return self
+                .scopes(listed)
+                .into_iter()
+                .map(BodyEntry::Scope)
+                .collect();
         }
         let settlement = self.settlement();
         if !self.query.is_empty() {
-            return self.results(settlement);
+            return self.results(listed, settlement);
         }
-        let mut body = active_session_entries(self.active(settlement));
+        let mut body = active_session_entries(self.active(listed, settlement));
         // A Remote that has stopped answering stands at the foot of the active
         // list whichever scope is chosen: Everywhere has one such row per
         // Remote it ranges over, and a narrower scope has the Outlook's own.
-        if self.scope == SidebarListingScope::Everywhere {
-            body.extend(self.everywhere_origins.iter().filter_map(|outlook| {
-                self.recovering_origins
-                    .contains(outlook)
+        if *listed.scope() == SidebarListingScope::Everywhere {
+            body.extend(listed.everywhere_origins().iter().filter_map(|outlook| {
+                listed
+                    .is_recovering(outlook)
                     .then_some(BodyEntry::Unreachable(outlook))
             }));
         } else {
-            let outlook = self.listing.outlook();
-            if self.recovering_origins.contains(outlook) {
+            let outlook = listed.listing().outlook();
+            if listed.is_recovering(outlook) {
                 body.push(BodyEntry::Unreachable(outlook));
             }
         }
-        let shelf = self.shelf(settlement);
+        let shelf = self.shelf(listed, settlement);
         if shelf.on_show.is_empty() {
             return body;
         }
@@ -2398,11 +2002,11 @@ impl Sidebar {
     /// scope, so narrowing to one Workspace never takes the others off the
     /// selector: a reader who narrowed has to be able to widen again, and to
     /// step straight across to a third.
-    fn scopes(&self) -> Vec<SidebarListingScope> {
+    fn scopes(&self, listed: &SidebarListing) -> Vec<SidebarListingScope> {
         // A Workspace holding nothing but Subsessions the reader hides is
         // offered all the same: narrowing to it shows the Sidekick's row
         // carrying them.
-        let mut workspaces = self.listing.workspaces();
+        let mut workspaces = listed.listing().workspaces();
         // Ordered by path, so the entries hold their places between one
         // listing and the next. The Workspace Picker orders the same
         // population by which held work most recently; the divergence is
@@ -2428,14 +2032,18 @@ impl Sidebar {
     /// keep the order the shelves would have drawn them in, so a Session sits
     /// where the reader would have gone looking for it, and each keeps the
     /// shape its shelf gives it, so they can still tell live work from history.
-    fn results(&self, settlement: Settlement) -> Vec<BodyEntry<'_>> {
+    fn results<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
+        settlement: Settlement,
+    ) -> Vec<BodyEntry<'a>> {
         let mut results = active_session_entries(
-            self.active(settlement)
+            self.active(listed, settlement)
                 .into_iter()
                 .filter(|row| title_carries(&self.query, row.title())),
         );
         results.extend(
-            self.settled(settlement)
+            self.settled(listed, settlement)
                 .into_iter()
                 .filter(|row| title_carries(&self.query, row.title()))
                 .map(|row| BodyEntry::Session(row, Standing::Settled)),
@@ -2447,8 +2055,8 @@ impl Sidebar {
     /// show, and what the affordance under them offers. Both readings are
     /// settled here and nowhere else, so the rows the arrows walk and the rows
     /// the frame draws can never disagree about where the shelf ends.
-    fn shelf(&self, settlement: Settlement) -> DrawnShelf<'_> {
-        let settled = self.settled(settlement);
+    fn shelf<'a>(&'a self, listed: &'a SidebarListing, settlement: Settlement) -> DrawnShelf<'a> {
+        let settled = self.settled(listed, settlement);
         let mut on_show = settled
             .iter()
             .take(self.settled_on_show)
@@ -2481,6 +2089,7 @@ impl Sidebar {
 
     fn row<'a>(
         &self,
+        listed: &SidebarListing,
         row: &PresentedSession<'a>,
         open: Option<&SessionReference>,
         standing: Option<StandingReading>,
@@ -2499,7 +2108,7 @@ impl Sidebar {
                 .flatten()
                 .and_then(shaman_icons::glyph),
             title: session.title(),
-            remote: if self.scope == SidebarListingScope::Everywhere {
+            remote: if *listed.scope() == SidebarListingScope::Everywhere {
                 session.reference().origin.remote_name()
             } else {
                 None
@@ -2508,9 +2117,7 @@ impl Sidebar {
             focused: self.focus.as_ref()
                 == Some(&SidebarFocus::Session(session.reference().clone())),
             unreadable: session.readable().is_none(),
-            recovering: self
-                .recovering_origins
-                .contains(&session.reference().origin),
+            recovering: listed.is_recovering(&session.reference().origin),
             standing,
             shelf,
         })
@@ -2530,9 +2137,13 @@ impl Sidebar {
     /// The active Sessions in scope: newest created first, and never reordered
     /// by activity, so a row a reader has their eye on holds its place while
     /// the work behind it moves.
-    fn active(&self, settlement: Settlement) -> Vec<PresentedSession<'_>> {
+    fn active<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
+        settlement: Settlement,
+    ) -> Vec<PresentedSession<'a>> {
         let mut rows = self
-            .in_scope()
+            .in_scope(listed)
             .filter(|row| !settlement.settles_row(row))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| Reverse(row.created_at()));
@@ -2542,9 +2153,13 @@ impl Sidebar {
     /// The Sessions in scope that are set aside, ordered by when the work ended
     /// rather than by when it began, so what wrapped up most recently is
     /// nearest the divider.
-    fn settled(&self, settlement: Settlement) -> Vec<PresentedSession<'_>> {
+    fn settled<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
+        settlement: Settlement,
+    ) -> Vec<PresentedSession<'a>> {
         let mut rows = self
-            .in_scope()
+            .in_scope(listed)
             .filter(|row| settlement.settles_row(row))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| Reverse(ended_at(row.session())));
@@ -2556,30 +2171,35 @@ impl Sidebar {
     /// Session a row stands for by where that Session is rooted, so a
     /// Sidekick's row stands in a Workspace its own Session is not rooted in
     /// for the Subsessions it hides there (see [`PresentedSession::narrowed`]).
-    fn in_scope(&self) -> impl Iterator<Item = PresentedSession<'_>> {
-        self.presented()
+    fn in_scope<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
+    ) -> impl Iterator<Item = PresentedSession<'a>> {
+        self.presented(listed)
             .into_iter()
-            .filter_map(|row| row.narrowed(|session| self.scope.holds(session)))
+            .filter_map(|row| row.narrowed(|session| listed.scope().holds(session)))
     }
 
     /// Every row the listing presents, across every Origin the scope draws
     /// from and before any narrowing: whether a Subsession is hidden turns on
     /// its Sidekick's Session being listed, wherever that Session is rooted.
-    fn presented(&self) -> Vec<PresentedSession<'_>> {
-        let sessions = if self.scope == SidebarListingScope::Everywhere {
-            self.listing.sessions_across(&self.everywhere_origins)
-        } else {
-            self.listing.sessions().iter().collect()
-        };
-        present(sessions, self.owners(), self.hide_subsessions, |origin| {
-            !self.recovering_origins.contains(origin) && !self.unrefreshed_origins.contains(origin)
-        })
+    fn presented<'a>(&'a self, listed: &'a SidebarListing) -> Vec<PresentedSession<'a>> {
+        present(
+            listed.sessions_in_view(),
+            listed.owners(),
+            listed.hides_subsessions(),
+            |origin| !listed.is_recovering(origin) && !listed.is_unrefreshed(origin),
+        )
     }
 
     /// The row the Sidebar presents for `reference` in its scope: its own,
     /// or — for a Subsession the reader hides — its Sidekick's.
-    fn row_for(&self, reference: &SessionReference) -> Option<SessionReference> {
-        self.in_scope()
+    fn row_for(
+        &self,
+        listed: &SidebarListing,
+        reference: &SessionReference,
+    ) -> Option<SessionReference> {
+        self.in_scope(listed)
             .find(|row| row.stands_for(reference))
             .map(|row| row.reference().clone())
     }
@@ -2595,16 +2215,19 @@ impl Sidebar {
     /// The selector is not among them while its own entries are open: the
     /// reader is inside the control rather than on it, and Esc is the way back
     /// out.
-    fn focusable(&self) -> Vec<SidebarFocus> {
-        let rows = self.body().into_iter().filter_map(|entry| match entry {
-            BodyEntry::Session(row, _) => row
-                .readable()
-                .map(|_| SidebarFocus::Session(row.reference().clone())),
-            BodyEntry::ShowMore(_) => Some(SidebarFocus::ShowMore),
-            BodyEntry::Scope(scope) => Some(SidebarFocus::Scope(scope)),
-            BodyEntry::Unreachable(outlook) => Some(SidebarFocus::Unreachable(outlook.clone())),
-            BodyEntry::Spacer | BodyEntry::Divider => None,
-        });
+    fn focusable(&self, listed: &SidebarListing) -> Vec<SidebarFocus> {
+        let rows = self
+            .body(listed)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                BodyEntry::Session(row, _) => row
+                    .readable()
+                    .map(|_| SidebarFocus::Session(row.reference().clone())),
+                BodyEntry::ShowMore(_) => Some(SidebarFocus::ShowMore),
+                BodyEntry::Scope(scope) => Some(SidebarFocus::Scope(scope)),
+                BodyEntry::Unreachable(outlook) => Some(SidebarFocus::Unreachable(outlook.clone())),
+                BodyEntry::Spacer | BodyEntry::Divider => None,
+            });
         if self.selector_open {
             return rows.collect();
         }
@@ -2618,11 +2241,11 @@ impl Sidebar {
     /// before a change so that focus landing nowhere can be carried to the
     /// nearest entry that survived. A Sidebar pointing at nothing has nothing
     /// to reconcile, and is spared walking its whole listing to say so.
-    fn focus_order_before_change(&self) -> Vec<SidebarFocus> {
+    fn focus_order_before_change(&self, listed: &SidebarListing) -> Vec<SidebarFocus> {
         if self.focus.is_none() {
             return Vec::new();
         }
-        self.focusable()
+        self.focusable(listed)
     }
 
     /// Puts row focus back on a row that is drawn, where the one it was on no
@@ -2640,11 +2263,11 @@ impl Sidebar {
     /// that has them is never left pointing at nothing, so a change that takes
     /// the last row with it lands focus where entering does — on the selector
     /// above the list.
-    fn keep_focus_drawn(&mut self, before: &[SidebarFocus]) {
+    fn keep_focus_drawn(&mut self, listed: &mut SidebarListing, before: &[SidebarFocus]) {
         let Some(focus) = self.focus.clone() else {
             return;
         };
-        let focusable = self.focusable();
+        let focusable = self.focusable(listed);
         if focusable.contains(&focus) {
             return;
         }
@@ -2652,7 +2275,7 @@ impl Sidebar {
         // — keeps the reader on the row standing for it.
         if let SidebarFocus::Session(reference) = &focus
             && let Some(row) = self
-                .row_for(reference)
+                .row_for(listed, reference)
                 .map(SidebarFocus::Session)
                 .filter(|row| focusable.contains(row))
         {
@@ -2680,13 +2303,13 @@ impl Sidebar {
     /// The same reading answers a listing that reports the open Session as
     /// unreadable: such a row is not one the arrows can reach, so it is not
     /// one focus can be seeded onto either.
-    fn seed_focus(&mut self, open: Option<&SessionReference>) {
+    fn seed_focus(&mut self, listed: &mut SidebarListing, open: Option<&SessionReference>) {
         // Read with nothing focused, so the settled shelf's exception for the
         // focused row cannot conjure the very row this is asking after.
         self.focus = None;
-        let focusable = self.focusable();
+        let focusable = self.focusable(listed);
         self.focus = open
-            .and_then(|open| self.row_for(open))
+            .and_then(|open| self.row_for(listed, open))
             .map(SidebarFocus::Session)
             .filter(|open| focusable.contains(open))
             .or_else(|| {
@@ -2697,8 +2320,8 @@ impl Sidebar {
             .or_else(|| focusable.first().cloned());
     }
 
-    fn move_focus(&mut self, distance: isize) {
-        let focusable = self.focusable();
+    fn move_focus(&mut self, listed: &mut SidebarListing, distance: isize) {
+        let focusable = self.focusable(listed);
         if focusable.is_empty() {
             self.focus = None;
             return;
@@ -2717,18 +2340,18 @@ impl Sidebar {
     /// Drops what the Sidebar was pointing at once the Session behind it has
     /// left the listing, so no row is attached twice, no menu offers to act on
     /// work that is gone, and row focus lands back on a row that is there.
-    fn forget_absent(&mut self, before: &[SidebarFocus]) {
+    fn forget_absent(&mut self, listed: &mut SidebarListing, before: &[SidebarFocus]) {
         if self
             .attaching
             .as_ref()
-            .is_some_and(|attaching| !self.listing.contains(attaching))
+            .is_some_and(|attaching| !listed.listing().contains(attaching))
         {
             self.attaching = None;
         }
         if self
             .deleting
             .as_ref()
-            .is_some_and(|deleting| !self.listing.contains(deleting))
+            .is_some_and(|deleting| !listed.listing().contains(deleting))
         {
             self.deleting = None;
         }
@@ -2736,11 +2359,11 @@ impl Sidebar {
             .menu
             .as_ref()
             .and_then(SidebarMenu::session)
-            .is_some_and(|session| !self.listing.contains(session))
+            .is_some_and(|session| !listed.listing().contains(session))
         {
             self.menu = None;
         }
-        self.keep_focus_drawn(before);
+        self.keep_focus_drawn(listed, before);
     }
 }
 
@@ -2983,7 +2606,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ratatui::layout::Position;
-    use shaman_client_model::events::ManagedEvent;
+    use shaman_client_model::{events::ManagedEvent, sidebar::SidebarListing};
 
     use crate::tui::commands::InvokeOn as _;
 
@@ -3004,6 +2627,43 @@ mod tests {
         },
     };
 
+    /// A Sidebar with the listing it draws, as a Client holds the two: the
+    /// terminal's half beside the model's. What needs only the terminal's half
+    /// reaches it through this.
+    struct Held {
+        ui: Sidebar,
+        listed: SidebarListing,
+    }
+
+    impl Held {
+        fn new(current_workspace: impl Into<Workspace>) -> Self {
+            Self {
+                ui: Sidebar::new(),
+                listed: SidebarListing::new(current_workspace),
+            }
+        }
+
+        fn take_listing_request(&mut self) -> Option<SessionListRequest> {
+            let requests = self.listed.take_listing_requests();
+            assert!(requests.len() <= 1, "expected at most one listing request");
+            requests.into_iter().next()
+        }
+    }
+
+    impl std::ops::Deref for Held {
+        type Target = Sidebar;
+
+        fn deref(&self) -> &Sidebar {
+            &self.ui
+        }
+    }
+
+    impl std::ops::DerefMut for Held {
+        fn deref_mut(&mut self) -> &mut Sidebar {
+            &mut self.ui
+        }
+    }
+
     #[test]
     fn a_row_highlights_and_acts_on_its_own_origin() {
         let session_id = SessionId::new();
@@ -3011,17 +2671,20 @@ mod tests {
         let reference = SessionReference::new(studio.clone(), session_id);
         let local_twin = SessionReference::new(Outlook::Local, session_id);
         let (mut sidebar, _) = driven();
-        sidebar.adopt_outlook(studio);
+        sidebar.ui.adopt_outlook(&mut sidebar.listed, studio);
         let request = sidebar
             .take_listing_request()
             .expect("turning the visible sidebar asks its new origin");
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![identified(session_id, "Remote work", 1)],
             None,
         );
 
-        let local_entry = sidebar.entries(Some(&local_twin), &workspace_name);
+        let local_entry = sidebar
+            .ui
+            .entries(&sidebar.listed, Some(&local_twin), &workspace_name);
         let local_row = local_entry
             .iter()
             .find_map(|entry| match entry {
@@ -3033,7 +2696,9 @@ mod tests {
             !local_row.open,
             "an equal session ID from another origin is not the open row"
         );
-        let remote_entry = sidebar.entries(Some(&reference), &workspace_name);
+        let remote_entry = sidebar
+            .ui
+            .entries(&sidebar.listed, Some(&reference), &workspace_name);
         let remote_row = remote_entry
             .iter()
             .find_map(|entry| match entry {
@@ -3051,7 +2716,9 @@ mod tests {
                 target: SidebarTarget::Session(reference.clone()),
             }],
         );
-        sidebar.open_menu_at(ratatui::layout::Position::new(1, 1));
+        sidebar
+            .ui
+            .open_menu_at(&mut sidebar.listed, ratatui::layout::Position::new(1, 1));
         assert_eq!(
             sidebar.activate_menu_item(),
             SidebarPress::Invoke(SemanticCommandId::SessionSettle.on_session(reference.clone())),
@@ -3061,7 +2728,7 @@ mod tests {
         sidebar.focus_on(SidebarTarget::Session(reference.clone()));
         assert!(
             matches!(
-                sidebar.activate(None),
+                sidebar.ui.activate(&mut sidebar.listed, None),
                 SidebarActivation::Attach { session, .. } if session == reference
             ),
             "row activation carries the same origin"
@@ -3070,8 +2737,10 @@ mod tests {
 
     #[test]
     fn the_initial_visibility_setting_has_its_say_once_and_the_toggle_has_it_after() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&launching(SidebarVisibility::Hidden));
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &launching(SidebarVisibility::Hidden));
 
         assert!(!sidebar.is_revealed());
         assert!(
@@ -3079,12 +2748,14 @@ mod tests {
             "a sidebar nobody can see asks for nothing"
         );
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
 
         assert!(sidebar.is_revealed());
         assert!(sidebar.take_listing_request().is_some());
 
-        sidebar.adopt_settings(&launching(SidebarVisibility::Hidden));
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &launching(SidebarVisibility::Hidden));
 
         assert!(
             sidebar.is_revealed(),
@@ -3094,7 +2765,7 @@ mod tests {
 
     #[test]
     fn a_sidebar_with_no_setting_in_hand_is_down_and_asks_for_nothing() {
-        let mut sidebar = Sidebar::new(root());
+        let mut sidebar = Held::new(root());
 
         assert!(
             !sidebar.is_revealed(),
@@ -3105,8 +2776,10 @@ mod tests {
 
     #[test]
     fn a_sidebar_seeded_shown_asks_for_its_sessions() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&launching(SidebarVisibility::Shown));
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &launching(SidebarVisibility::Shown));
 
         assert!(sidebar.is_revealed());
         assert!(sidebar.take_listing_request().is_some());
@@ -3118,12 +2791,15 @@ mod tests {
 
     #[test]
     fn rows_are_ordered_by_creation_and_activity_never_moves_them() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&settling_nothing());
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &settling_nothing());
         let request = sidebar
             .take_listing_request()
             .expect("a revealed sidebar asks for its sessions");
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![
                 summary("Oldest", 1, 90),
@@ -3177,33 +2853,35 @@ mod tests {
 
     #[test]
     fn the_toggle_takes_the_keys_and_the_initial_visibility_setting_leaves_them_alone() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&launching(SidebarVisibility::Shown));
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &launching(SidebarVisibility::Shown));
 
         assert!(
             !sidebar.has_focus(),
             "a reader who has not touched the sidebar is typing their first prompt"
         );
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         assert!(
             sidebar.is_revealed() && sidebar.has_focus(),
             "reaching a sidebar already on screen takes the keys without hiding it"
         );
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         assert!(
             !sidebar.is_revealed() && !sidebar.has_focus(),
             "the toggle that closes it holds nothing"
         );
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         assert!(
             sidebar.is_revealed() && sidebar.has_focus(),
             "opening the sidebar is the reader asking to drive it"
         );
 
-        sidebar.leave();
+        sidebar.ui.leave(&mut sidebar.listed);
         assert!(
             sidebar.is_revealed() && !sidebar.has_focus(),
             "Esc is done choosing, not done looking"
@@ -3212,9 +2890,11 @@ mod tests {
 
     #[test]
     fn a_sidebar_the_frame_could_not_draw_holds_no_keys() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&launching(SidebarVisibility::Hidden));
-        sidebar.toggle(None);
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &launching(SidebarVisibility::Hidden));
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         assert!(sidebar.has_focus());
 
         sidebar.forget_frame();
@@ -3236,14 +2916,16 @@ mod tests {
 
     #[test]
     fn a_fresh_listing_starts_the_reader_on_the_session_they_have_open() {
-        let mut sidebar = Sidebar::new(root());
+        let mut sidebar = Held::new(root());
         let open = SessionId::new();
         let listing = vec![summary("Newest", 3, 30), identified(open, "Open", 1)];
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar.take_listing_request().expect("ask for sessions");
         let open = SessionReference::new(Outlook::Local, open);
-        sidebar.load(&request, listing, Some(&open));
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, listing, Some(&open));
 
         assert_eq!(focused(&sidebar), Some("Open"));
     }
@@ -3253,19 +2935,21 @@ mod tests {
         let wanted = SessionId::new();
         let (mut sidebar, request) = driven();
 
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![summary("Newest", 3, 30), identified(wanted, "Wanted", 1)],
             None,
         );
         // Down the selector's line and past the first row onto the second.
-        sidebar.focus_next();
-        sidebar.focus_next();
-        sidebar.focus_next();
+        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&mut sidebar.listed);
         assert_eq!(focused(&sidebar), Some("Wanted"));
 
         let again = caught_up(&mut sidebar);
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &again,
             vec![
                 summary("Newer still", 4, 40),
@@ -3286,18 +2970,20 @@ mod tests {
         let doomed = SessionId::new();
         let (mut sidebar, request) = driven();
 
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![summary("Survivor", 2, 20), identified(doomed, "Doomed", 1)],
             None,
         );
         // Down the selector's line and the first row onto the doomed one.
-        sidebar.focus_next();
-        sidebar.focus_next();
-        sidebar.focus_next();
+        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&mut sidebar.listed);
+        sidebar.ui.focus_next(&mut sidebar.listed);
         assert_eq!(focused(&sidebar), Some("Doomed"));
 
-        sidebar.take_catalog_event(
+        sidebar.ui.take_catalog_event(
+            &mut sidebar.listed,
             &Outlook::Local,
             &ManagedEvent::SessionDeleted(crate::protocol::SessionDeleted { session_id: doomed }),
         );
@@ -3311,20 +2997,21 @@ mod tests {
 
     #[test]
     fn enter_on_the_session_already_open_only_hands_the_keys_back() {
-        let mut sidebar = Sidebar::new(root());
+        let mut sidebar = Held::new(root());
         let open = SessionId::new();
 
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar.take_listing_request().expect("ask for sessions");
         let reference = SessionReference::new(Outlook::Local, open);
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![identified(open, "Open", 1)],
             Some(&reference),
         );
 
         assert_eq!(
-            sidebar.activate(Some(&reference)),
+            sidebar.ui.activate(&mut sidebar.listed, Some(&reference)),
             SidebarActivation::Answered
         );
         assert!(
@@ -3345,10 +3032,13 @@ mod tests {
 
     #[test]
     fn the_settled_stand_below_the_divider_in_the_order_their_work_ended() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&settling_nothing());
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &settling_nothing());
         let request = sidebar.take_listing_request().expect("ask for sessions");
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![
                 set_aside("Ended first", 4, 90, 30),
@@ -3380,18 +3070,22 @@ mod tests {
     /// nothing here was stored, and nobody said any of it.
     #[test]
     fn a_session_settles_itself_the_moment_its_idle_reaches_the_threshold() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&under(SidebarSettings {
-            initial_visibility: SidebarVisibility::Shown,
-            auto_settle: AutoSettle::Idle(1),
-            ..SidebarSettings::default()
-        }));
+        let mut sidebar = Held::new(root());
+        sidebar.ui.adopt_settings(
+            &mut sidebar.listed,
+            &under(SidebarSettings {
+                initial_visibility: SidebarVisibility::Shown,
+                auto_settle: AutoSettle::Idle(1),
+                ..SidebarSettings::default()
+            }),
+        );
         let request = sidebar.take_listing_request().expect("ask for sessions");
         let a_day = AutoSettle::Idle(1)
             .idle_millis()
             .expect("a threshold in days is a threshold");
         let now = SessionTimestamp::now().0;
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![
                 summary("Reached it", 1, now - a_day),
@@ -3408,10 +3102,13 @@ mod tests {
 
     #[test]
     fn a_column_windows_in_lines_because_the_two_shelves_are_not_one_height() {
-        let mut sidebar = Sidebar::new(root());
-        sidebar.adopt_settings(&settling_nothing());
+        let mut sidebar = Held::new(root());
+        sidebar
+            .ui
+            .adopt_settings(&mut sidebar.listed, &settling_nothing());
         let request = sidebar.take_listing_request().expect("ask for sessions");
-        sidebar.load(
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![
                 summary("Still going", 2, 20),
@@ -3484,11 +3181,11 @@ mod tests {
         // off the top of the column wraps to the last entry of all: the
         // affordance at the shelf's foot. It stands for no Session, which is
         // what activating it says.
-        sidebar.focus_previous();
+        sidebar.ui.focus_previous(&mut sidebar.listed);
         assert_eq!(focused(&sidebar), None);
 
         assert_eq!(
-            sidebar.activate(None),
+            sidebar.ui.activate(&mut sidebar.listed, None),
             SidebarActivation::Answered,
             "asking for more of the shelf attaches nothing"
         );
@@ -3500,7 +3197,7 @@ mod tests {
         );
         assert_eq!(revealed[36], "Show 5 more");
 
-        let _ = sidebar.activate(None);
+        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
 
         assert_eq!(
             drawn(&sidebar).len(),
@@ -3533,11 +3230,15 @@ mod tests {
 
         let (mut sidebar, request) = driven();
         let deep = SessionReference::new(Outlook::Local, deep);
-        sidebar.load(&request, shallower, Some(&deep));
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, shallower, Some(&deep));
         assert_eq!(focused(&sidebar), Some("Settled 11"));
 
         let again = caught_up(&mut sidebar);
-        sidebar.load(&again, whole, Some(&deep));
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &again, whole, Some(&deep));
 
         let drawn = drawn(&sidebar);
         assert_eq!(
@@ -3590,16 +3291,18 @@ mod tests {
     fn a_sidebar_asked_for_afresh_opens_the_shelf_on_its_first_rows_again() {
         let mut sidebar = showing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
-        sidebar.focus_previous();
-        let _ = sidebar.activate(None);
+        sidebar.ui.focus_previous(&mut sidebar.listed);
+        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
         assert_eq!(drawn(&sidebar).len(), 13, "the whole shelf is on show");
 
-        sidebar.toggle(None);
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar
             .take_listing_request()
             .expect("a sidebar coming back into view asks for its sessions");
-        sidebar.load(&request, set_aside_shelf(12), None);
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, set_aside_shelf(12), None);
 
         assert_eq!(
             drawn(&sidebar).last().map(String::as_str),
@@ -3734,7 +3437,9 @@ mod tests {
         );
 
         let request = caught_up(&mut sidebar);
-        sidebar.load(&request, shelf, Some(&open));
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, shelf, Some(&open));
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open),
@@ -3754,7 +3459,7 @@ mod tests {
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         let _ = drawn_opening_on(&sidebar, 5, &open);
 
-        sidebar.focus_next();
+        sidebar.ui.focus_next(&mut sidebar.listed);
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open),
@@ -3773,7 +3478,7 @@ mod tests {
         identify(&mut shelf, 1, second.session_id);
         let mut sidebar = showing_on(shelf, Some(first.session_id));
         // The keys go back to the composer, so the open Session is the anchor.
-        sidebar.hand_back_keys();
+        sidebar.ui.hand_back_keys(&mut sidebar.listed);
         let _ = drawn_opening_on(&sidebar, 5, &first);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3804,7 +3509,7 @@ mod tests {
         // Down off the selector, past the affordance beside it, and onto the
         // shelf.
         for _ in 0..3 {
-            sidebar.focus_next();
+            sidebar.ui.focus_next(&mut sidebar.listed);
             assert_eq!(
                 drawn_within(&sidebar, 5),
                 opening,
@@ -3813,7 +3518,7 @@ mod tests {
         }
         assert_eq!(focused(&sidebar), Some("Settled 1"));
 
-        sidebar.focus_next();
+        sidebar.ui.focus_next(&mut sidebar.listed);
         assert_eq!(
             drawn_within(&sidebar, 5),
             vec![
@@ -3831,7 +3536,7 @@ mod tests {
     fn walking_back_up_leaves_the_window_standing_until_two_rows_are_left_above_focus() {
         let mut sidebar = showing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
-        sidebar.focus_previous();
+        sidebar.ui.focus_previous(&mut sidebar.listed);
         let foot = drawn_within(&sidebar, 5);
         assert_eq!(
             foot,
@@ -3845,7 +3550,7 @@ mod tests {
         );
 
         for _ in 0..2 {
-            sidebar.focus_previous();
+            sidebar.ui.focus_previous(&mut sidebar.listed);
             assert_eq!(
                 drawn_within(&sidebar, 5),
                 foot,
@@ -3854,7 +3559,7 @@ mod tests {
         }
         assert_eq!(focused(&sidebar), Some("Settled 8"));
 
-        sidebar.focus_previous();
+        sidebar.ui.focus_previous(&mut sidebar.listed);
         assert_eq!(
             drawn_within(&sidebar, 5),
             vec![
@@ -3886,10 +3591,12 @@ mod tests {
         );
 
         assert!(matches!(
-            sidebar.press_at(Position::new(4, 4)),
+            sidebar
+                .ui
+                .press_at(&mut sidebar.listed, Position::new(4, 4)),
             SidebarPress::Invoke(_)
         ));
-        let _ = sidebar.activate(None);
+        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &pressed),
@@ -3909,7 +3616,9 @@ mod tests {
         let _ = drawn_within(&sidebar, 5);
 
         let request = caught_up(&mut sidebar);
-        sidebar.load(&request, set_aside_shelf(3), None);
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, set_aside_shelf(3), None);
 
         assert_eq!(
             drawn_within(&sidebar, 5),
@@ -3968,7 +3677,9 @@ mod tests {
                 target: SidebarTarget::Session(wanted),
             }],
         );
-        sidebar.open_menu_at(Position::new(4, 3));
+        sidebar
+            .ui
+            .open_menu_at(&mut sidebar.listed, Position::new(4, 3));
         assert!(sidebar.menu_is_open());
 
         assert!(
@@ -4067,7 +3778,7 @@ mod tests {
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         let _ = drawn_opening_on(&sidebar, 5, &open);
 
-        sidebar.insert("Settled");
+        sidebar.ui.insert(&mut sidebar.listed, "Settled");
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open)
@@ -4086,7 +3797,7 @@ mod tests {
                 .collect(),
         );
         // Opening with no Session open starts the keys on the selector.
-        let _ = sidebar.activate(None);
+        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
         let entries = drawn(&sidebar);
         assert_eq!(
             entries.len(),
@@ -4127,42 +3838,47 @@ mod tests {
     #[test]
     fn live_work_ticks_only_while_the_sidebar_is_showing_it() {
         assert!(
-            !showing(vec![summary("Idle", 1, 10)]).shows_live_work(None),
+            !{
+                let idle = showing(vec![summary("Idle", 1, 10)]);
+                idle.ui.shows_live_work(&idle.listed, None)
+            },
             "a listing with nothing running animates nothing"
         );
 
         let mut sidebar = showing(vec![working("Working", 1, 10)]);
 
-        assert!(sidebar.shows_live_work(None));
+        assert!(sidebar.ui.shows_live_work(&sidebar.listed, None));
 
-        sidebar.insert("nothing matches this");
+        sidebar
+            .ui
+            .insert(&mut sidebar.listed, "nothing matches this");
 
         assert!(
-            !sidebar.shows_live_work(None),
+            !sidebar.ui.shows_live_work(&sidebar.listed, None),
             "a query the live row falls outside of takes it off screen with the rest"
         );
 
-        sidebar.leave();
+        sidebar.ui.leave(&mut sidebar.listed);
 
         assert!(
-            sidebar.shows_live_work(None),
+            sidebar.ui.shows_live_work(&sidebar.listed, None),
             "and giving the query up puts it back"
         );
 
         sidebar.forget_frame();
 
         assert!(
-            !sidebar.shows_live_work(None),
+            !sidebar.ui.shows_live_work(&sidebar.listed, None),
             "a sidebar the frame found no columns for animates nothing"
         );
 
         sidebar
             .column()
             .record_drawn(ratatui::layout::Rect::new(0, 0, 32, 20), 46);
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
 
         assert!(
-            !sidebar.shows_live_work(None),
+            !sidebar.ui.shows_live_work(&sidebar.listed, None),
             "and neither does one the reader closed"
         );
     }
@@ -4183,13 +3899,13 @@ mod tests {
             identified(sidekick, "Sidekick", 1),
             SessionListItem::Readable(subsession),
         ]);
-        assert!(sidebar.shows_live_work(None));
+        assert!(sidebar.ui.shows_live_work(&sidebar.listed, None));
 
-        sidebar.hide_subsessions = true;
+        sidebar.listed.adopt_hide_subsessions(true, false);
 
         assert_eq!(drawn(&sidebar), vec!["<blank>", "Sidekick", "<blank>"]);
         assert!(
-            sidebar.shows_live_work(None),
+            sidebar.ui.shows_live_work(&sidebar.listed, None),
             "the hidden subsession's work is drawn on its sidekick's row"
         );
     }
@@ -4202,9 +3918,10 @@ mod tests {
     fn a_working_change_arms_the_tick_and_the_turn_settling_drops_it() {
         let idle = SessionId::new();
         let mut sidebar = showing(vec![identified(idle, "Quiet", 1)]);
-        assert!(!sidebar.shows_live_work(None));
+        assert!(!sidebar.ui.shows_live_work(&sidebar.listed, None));
 
-        sidebar.take_catalog_event(
+        sidebar.ui.take_catalog_event(
+            &mut sidebar.listed,
             &Outlook::Local,
             &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
                 session_id: idle,
@@ -4213,11 +3930,12 @@ mod tests {
         );
 
         assert!(
-            sidebar.shows_live_work(None),
+            sidebar.ui.shows_live_work(&sidebar.listed, None),
             "a turn starting in a listed session arms the tick its working duration rises on"
         );
 
-        sidebar.take_catalog_event(
+        sidebar.ui.take_catalog_event(
+            &mut sidebar.listed,
             &Outlook::Local,
             &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
                 session_id: idle,
@@ -4226,7 +3944,7 @@ mod tests {
         );
 
         assert!(
-            !sidebar.shows_live_work(None),
+            !sidebar.ui.shows_live_work(&sidebar.listed, None),
             "and the last live row settling stands the tick down, so the \
              sidebar costs an idle TUI no wakeups again"
         );
@@ -4238,9 +3956,10 @@ mod tests {
     fn a_monitoring_change_arms_the_tick_and_the_watch_settling_drops_it() {
         let idle = SessionId::new();
         let mut sidebar = showing(vec![identified(idle, "Quiet", 1)]);
-        assert!(!sidebar.shows_live_work(None));
+        assert!(!sidebar.ui.shows_live_work(&sidebar.listed, None));
 
-        sidebar.take_catalog_event(
+        sidebar.ui.take_catalog_event(
+            &mut sidebar.listed,
             &Outlook::Local,
             &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
                 session_id: idle,
@@ -4249,11 +3968,12 @@ mod tests {
         );
 
         assert!(
-            sidebar.shows_live_work(None),
+            sidebar.ui.shows_live_work(&sidebar.listed, None),
             "a session beginning to monitor arms the tick its duration rises on"
         );
 
-        sidebar.take_catalog_event(
+        sidebar.ui.take_catalog_event(
+            &mut sidebar.listed,
             &Outlook::Local,
             &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
                 session_id: idle,
@@ -4261,20 +3981,22 @@ mod tests {
             }),
         );
 
-        assert!(!sidebar.shows_live_work(None));
+        assert!(!sidebar.ui.shows_live_work(&sidebar.listed, None));
     }
 
     /// A Sidebar open on the Sessions given, with nothing settling itself, so
     /// the shelf holds what the listing marked settled and no more.
-    fn showing(sessions: Vec<SessionListItem>) -> Sidebar {
+    fn showing(sessions: Vec<SessionListItem>) -> Held {
         showing_on(sessions, None)
     }
 
     /// The same, for a reader who has one of those Sessions open.
-    fn showing_on(sessions: Vec<SessionListItem>, open: Option<SessionId>) -> Sidebar {
+    fn showing_on(sessions: Vec<SessionListItem>, open: Option<SessionId>) -> Held {
         let (mut sidebar, request) = driven();
         let open = open.map(|session_id| SessionReference::new(Outlook::Local, session_id));
-        sidebar.load(&request, sessions, open.as_ref());
+        sidebar
+            .ui
+            .load(&mut sidebar.listed, &request, sessions, open.as_ref());
         sidebar
     }
 
@@ -4282,8 +4004,10 @@ mod tests {
     /// catalog that moved under it, which is the ask every question about
     /// reconciling live updates is answered through: a listing already
     /// answered cannot be answered twice.
-    fn caught_up(sidebar: &mut Sidebar) -> SessionListRequest {
-        sidebar.catch_up_origin(Outlook::Local);
+    fn caught_up(sidebar: &mut Held) -> SessionListRequest {
+        sidebar
+            .listed
+            .catch_up_origin(Outlook::Local, sidebar.ui.is_revealed());
         sidebar
             .take_listing_request()
             .expect("a revealed sidebar catching up asks again")
@@ -4297,20 +4021,34 @@ mod tests {
     fn turning_toward_an_origin_keeps_the_rows_it_holds_until_the_answer_lands() {
         let studio = Outlook::Remote("studio".to_owned());
         let (mut sidebar, request) = driven();
-        sidebar.load(&request, vec![summary("Local work", 1, 1)], None);
+        sidebar.ui.load(
+            &mut sidebar.listed,
+            &request,
+            vec![summary("Local work", 1, 1)],
+            None,
+        );
 
-        sidebar.adopt_outlook(studio.clone());
+        sidebar
+            .ui
+            .adopt_outlook(&mut sidebar.listed, studio.clone());
         assert!(
-            sidebar.is_loading(),
+            sidebar.listed.is_loading(),
             "an origin the reader has never visited says it is loading"
         );
         let request = sidebar
             .take_listing_request()
             .expect("turning the visible sidebar asks its new origin");
-        sidebar.load(&request, vec![summary("Remote work", 2, 2)], None);
+        sidebar.ui.load(
+            &mut sidebar.listed,
+            &request,
+            vec![summary("Remote work", 2, 2)],
+            None,
+        );
         assert_eq!(drawn(&sidebar), vec![BLANK, "Remote work", BLANK]);
 
-        sidebar.adopt_outlook(Outlook::Local);
+        sidebar
+            .ui
+            .adopt_outlook(&mut sidebar.listed, Outlook::Local);
         let request = sidebar
             .take_listing_request()
             .expect("turning back asks the origin again");
@@ -4319,8 +4057,9 @@ mod tests {
             vec![BLANK, "Local work", BLANK],
             "the rows held for the origin stand while it is asked again"
         );
-        assert!(!sidebar.is_loading());
-        sidebar.load(
+        assert!(!sidebar.listed.is_loading());
+        sidebar.ui.load(
+            &mut sidebar.listed,
             &request,
             vec![summary("Local work", 1, 1), summary("Newer", 3, 3)],
             None,
@@ -4330,8 +4069,10 @@ mod tests {
             vec![BLANK, "Newer", BLANK, "Local work", BLANK]
         );
 
-        sidebar.adopt_outlook(studio);
-        sidebar.refresh_after_outlook_workspace();
+        sidebar.ui.adopt_outlook(&mut sidebar.listed, studio);
+        sidebar
+            .ui
+            .refresh_after_outlook_workspace(&mut sidebar.listed);
         let request = sidebar
             .take_listing_request()
             .expect("the resolved workspace asks again");
@@ -4340,20 +4081,25 @@ mod tests {
             vec![BLANK, "Remote work", BLANK],
             "the workspace resolving does not blank the column either"
         );
-        sidebar.load(&request, vec![summary("Remote work", 2, 2)], None);
+        sidebar.ui.load(
+            &mut sidebar.listed,
+            &request,
+            vec![summary("Remote work", 2, 2)],
+            None,
+        );
         assert_eq!(drawn(&sidebar), vec![BLANK, "Remote work", BLANK]);
     }
 
-    fn driven() -> (Sidebar, SessionListRequest) {
-        let mut sidebar = Sidebar::new(root());
+    fn driven() -> (Held, SessionListRequest) {
+        let mut sidebar = Held::new(root());
         // Listing Subsessions like any Session, so turning toward a Remote
         // asks that Remote alone rather than this Server for its Sidekicks too.
         let mut settings = settling_nothing();
         settings.sidekick.hide_subsessions = false;
-        sidebar.adopt_settings(&settings);
+        sidebar.ui.adopt_settings(&mut sidebar.listed, &settings);
         // The Setting revealed it without taking the keys, so the reader
         // reaches it themselves.
-        sidebar.toggle(None);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar
             .take_listing_request()
             .expect("a revealed sidebar asks for its sessions");
@@ -4362,13 +4108,17 @@ mod tests {
 
     /// The Sidebar's whole body, top to bottom, as the Titles it draws — and,
     /// for the rows standing for no Session, what they say instead.
-    fn drawn(sidebar: &Sidebar) -> Vec<String> {
-        entry_titles(sidebar.entries(None, &workspace_name))
+    fn drawn(sidebar: &Held) -> Vec<String> {
+        entry_titles(sidebar.ui.entries(&sidebar.listed, None, &workspace_name))
     }
 
     /// The Sidebar's body as a column `capacity` lines tall shows it.
-    fn drawn_within(sidebar: &Sidebar, capacity: usize) -> Vec<String> {
-        entry_titles(sidebar.visible_entries(capacity, None, &workspace_name))
+    fn drawn_within(sidebar: &Held, capacity: usize) -> Vec<String> {
+        entry_titles(
+            sidebar
+                .ui
+                .visible_entries(&sidebar.listed, capacity, None, &workspace_name),
+        )
     }
 
     /// Gives the listed Session at `index` the identity `session_id`, so a
@@ -4394,12 +4144,13 @@ mod tests {
     }
 
     /// The same, beside a main view with `open` open.
-    fn drawn_opening_on(
-        sidebar: &Sidebar,
-        capacity: usize,
-        open: &SessionReference,
-    ) -> Vec<String> {
-        entry_titles(sidebar.visible_entries(capacity, Some(open), &workspace_name))
+    fn drawn_opening_on(sidebar: &Held, capacity: usize, open: &SessionReference) -> Vec<String> {
+        entry_titles(sidebar.ui.visible_entries(
+            &sidebar.listed,
+            capacity,
+            Some(open),
+            &workspace_name,
+        ))
     }
 
     fn entry_titles(entries: Vec<SidebarEntry<'_>>) -> Vec<String> {
@@ -4421,9 +4172,10 @@ mod tests {
     /// The Title of the row the reader is on, where they are on a Session. The
     /// settled shelf's affordance stands for none, so a reader on it is on no
     /// Title at all.
-    fn focused(sidebar: &Sidebar) -> Option<&str> {
+    fn focused(sidebar: &Held) -> Option<&str> {
         sidebar
-            .entries(None, &workspace_name)
+            .ui
+            .entries(&sidebar.listed, None, &workspace_name)
             .into_iter()
             .find_map(|entry| match entry {
                 SidebarEntry::Row(row) if row.focused => Some(row.title),

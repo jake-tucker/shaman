@@ -13,7 +13,8 @@
 //! What has moved here so far: the events a Client is handed of its Servers,
 //! which are the model's input; the [`client::ClientModel`] a Client holds of
 //! them, with the Outlook, how each Server stands, the open Session as it
-//! lands, and each Session view's disclosure of its Transcript; the
+//! lands, each Session view's disclosure of its Transcript, and the listing
+//! the Sidebar draws with the asks that keep it true; the
 //! listing of Sessions; the plan of a Transcript with its units, their keys
 //! and each one's disclosure; the command catalog, with the keys that reach
 //! each command in the model's own chord; the things bound to spans of a
@@ -32,6 +33,7 @@ pub mod listing;
 pub mod matching;
 pub mod metrics;
 pub mod session;
+pub mod sidebar;
 pub mod text_binding;
 pub mod transcript;
 pub mod view;

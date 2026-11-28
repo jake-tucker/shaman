@@ -113,6 +113,32 @@ impl SessionListRequest {
     }
 }
 
+/// One surface's request for the local Server's paired Remotes, used before
+/// an Everywhere listing can ask each resulting Origin for its Sessions.
+/// The surface is part of the identity because the Sidebar and Session picker
+/// own independent scope and request sequences.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EverywhereListRequest {
+    surface: SessionListSurface,
+    id: u64,
+}
+
+impl EverywhereListRequest {
+    /// The `id`th request `surface` made, which supersedes its earlier ones.
+    pub const fn new(surface: SessionListSurface, id: u64) -> Self {
+        Self { surface, id }
+    }
+
+    pub fn surface(self) -> SessionListSurface {
+        self.surface
+    }
+
+    /// Which of `surface`'s requests this is.
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+}
+
 /// One surface's view of the Sessions its Origin servers hold.
 ///
 /// A listing owns the conversation with the server — it numbers each request

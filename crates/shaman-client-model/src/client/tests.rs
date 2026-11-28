@@ -47,9 +47,14 @@ fn directory(name: &str) -> ExecutionDirectory {
     }
 }
 
+/// A model standing in the fixtures' Workspace, which has heard nothing yet.
+fn model() -> ClientModel {
+    ClientModel::new(Workspace::directory(root().to_path_buf()))
+}
+
 /// A model whose main view has `session` open and hydrated.
 fn open_on(session: &SessionSnapshot) -> ClientModel {
-    let mut model = ClientModel::default();
+    let mut model = model();
     model.open_route(model.in_outlook(session.session.id));
     model.unblock_session_events();
     model
@@ -62,7 +67,7 @@ fn open_on(session: &SessionSnapshot) -> ClientModel {
 fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
     let session = snapshot();
     let target = SessionReference::new(Outlook::Local, session.session.id);
-    let mut model = ClientModel::default();
+    let mut model = model();
 
     model.open_route(target.clone());
     assert_eq!(model.open().route(), Some(&target));
@@ -101,7 +106,7 @@ fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
 fn a_failed_attach_keeps_the_route_and_says_why_until_another_route_opens() {
     let session = snapshot();
     let target = SessionReference::new(Outlook::Local, session.session.id);
-    let mut model = ClientModel::default();
+    let mut model = model();
     model.open_route(target.clone());
 
     model.fail_opening("it is gone");
@@ -202,7 +207,7 @@ fn an_update_the_session_already_holds_moves_nothing() {
 #[test]
 fn an_update_before_any_snapshot_is_refused() {
     let session = snapshot();
-    let mut model = ClientModel::default();
+    let mut model = model();
     model.open_route(model.in_outlook(session.session.id));
     model.unblock_session_events();
 
@@ -343,7 +348,7 @@ fn an_update_passing_over_an_unknown_change_says_so_whether_or_not_it_lands() {
 
 #[test]
 fn a_deleted_session_is_remembered_on_its_origin_alone() {
-    let mut model = ClientModel::default();
+    let mut model = model();
     let session_id = SessionId::new();
     let studio = Outlook::Remote("studio".to_owned());
 
@@ -358,7 +363,7 @@ fn a_deleted_session_is_remembered_on_its_origin_alone() {
 
 #[test]
 fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
-    let mut model = ClientModel::default();
+    let mut model = model();
     let studio = Outlook::Remote("studio".to_owned());
     model.turn_to(studio.clone());
 
@@ -387,7 +392,7 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
         GroupPosture, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
     };
 
-    let mut model = ClientModel::default();
+    let mut model = model();
     assert!(!model.settings_received());
 
     let mut snapshot = SettingsSnapshot::default();
@@ -522,7 +527,7 @@ fn another_on(origin: Outlook) -> SessionReference {
 fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force() {
     use shaman_protocol::{FoldPosture, GroupPosture, SettingsSnapshot};
 
-    let mut model = ClientModel::default();
+    let mut model = model();
     let mut settings = SettingsSnapshot::default();
     settings.settings.transcript.default_fold_posture = FoldPosture::Expanded;
     settings.settings.transcript.groups = GroupPosture::Expanded;
@@ -591,7 +596,7 @@ fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
 
 #[test]
 fn each_held_view_keeps_its_own_disclosure_and_is_let_go_of_alone() {
-    let mut model = ClientModel::default();
+    let mut model = model();
     let (first, second) = (another_on(Outlook::Local), another_on(Outlook::Local));
     let group = ActivityId::new();
 
@@ -630,7 +635,7 @@ fn each_held_view_keeps_its_own_disclosure_and_is_let_go_of_alone() {
 fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
     use shaman_protocol::{CommandAutoExpand, SettingsSnapshot};
 
-    let mut model = ClientModel::default();
+    let mut model = model();
     let mut growing = SettingsSnapshot::default();
     growing.settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(500);
     model.take_settings(growing.clone());
@@ -674,7 +679,7 @@ fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
 fn a_view_already_held_keeps_the_posture_it_opened_at_when_the_settings_change() {
     use shaman_protocol::{FoldPosture, SettingsSnapshot};
 
-    let mut model = ClientModel::default();
+    let mut model = model();
     let held = another_on(Outlook::Local);
     model.hold_view(held.clone());
     let mut expanded = SettingsSnapshot::default();

@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
+use shaman_client_model::sidebar::SidebarListing;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -5979,7 +5980,7 @@ fn sidebar_lines(
     let width = usize::from(content.width);
     let driving = state.sidebar_owns_input();
     let mut lines = vec![sidebar_search_line(state.sidebar.query(), width, theme)];
-    let error = state.sidebar.error();
+    let error = state.model.sidebar().error();
     if let Some(error) = error {
         lines.push(Line::styled(
             truncate_to_width(error, width),
@@ -5994,9 +5995,9 @@ fn sidebar_lines(
         .y
         .saturating_add(u16::try_from(lines.len()).unwrap_or_default());
     lines.push(sidebar_selector_line(
-        &state
-            .sidebar
-            .selector(&|path| state.workspace_name(state.model.outlook(), path)),
+        &state.sidebar.selector(state.model.sidebar(), &|path| {
+            state.workspace_name(state.model.outlook(), path)
+        }),
         width,
         driving,
         theme,
@@ -6026,15 +6027,15 @@ fn sidebar_lines(
         },
     ];
     let capacity = usize::from(content.height).saturating_sub(lines.len());
-    let entries =
-        state
-            .sidebar
-            .visible_entries(capacity, state.sidebar_highlight().as_ref(), &|path| {
-                state.workspace_name(state.model.outlook(), path)
-            });
+    let entries = state.sidebar.visible_entries(
+        state.model.sidebar(),
+        capacity,
+        state.sidebar_highlight().as_ref(),
+        &|path| state.workspace_name(state.model.outlook(), path),
+    );
     if entries.is_empty() {
         lines.extend(
-            sidebar_empty_reading(&state.sidebar)
+            sidebar_empty_reading(&state.sidebar, state.model.sidebar())
                 .map(|reading| Line::styled(reading, theme.text.subdued)),
         );
         return (lines, rows, Vec::new());
@@ -6128,14 +6129,14 @@ fn tail_to_width(text: &str, width: usize) -> String {
 /// that there is no work yet. An error already drawn is its own account of an
 /// empty column, and it comes first: a listing that failed has told the reader
 /// nothing about whether their query matches anything.
-fn sidebar_empty_reading(sidebar: &Sidebar) -> Option<&'static str> {
-    if sidebar.is_loading() {
+fn sidebar_empty_reading(sidebar: &Sidebar, listed: &SidebarListing) -> Option<&'static str> {
+    if listed.is_loading() {
         return Some("Loading sessions…");
     }
-    if sidebar.error().is_some() {
+    if listed.error().is_some() {
         return None;
     }
-    Some(match (sidebar.query().is_empty(), sidebar.is_narrowed()) {
+    Some(match (sidebar.query().is_empty(), listed.is_narrowed()) {
         (false, _) => "No sessions match",
         // A reader who narrowed to one Workspace is told that Workspace is
         // empty rather than that they have no work, which would be a lie about

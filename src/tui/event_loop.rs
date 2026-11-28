@@ -50,10 +50,10 @@ use super::commands::SemanticCommandId;
 use super::session_attach::{AttachOperationId, AttachOutcome, SessionAttach};
 use super::shimmer;
 use super::state::{
-    Application, ApplicationEvent, ApplicationTransition, CommandId, EverywhereListRequest,
-    ModelListRequest, SettingRequest, WorkspaceListRequest, WorkspaceResolutionSurface,
+    Application, ApplicationEvent, ApplicationTransition, CommandId, ModelListRequest,
+    SettingRequest, WorkspaceListRequest, WorkspaceResolutionSurface,
 };
-use super::{SessionListRequest, SessionListSurface};
+use super::{EverywhereListRequest, SessionListRequest, SessionListSurface};
 use crate::terminal::{
     CellSize, GraphicsReply, TerminalEvents, TerminalFacts, TerminalInput, request_terminal_colors,
 };
