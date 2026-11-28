@@ -1,104 +1,96 @@
-//! What a reader asks of a Session from its composer, with no Server and no
-//! runtime: drafts written and submitted, the Server's answers and the
-//! Session's stream in, and what the model asks and reads afterward out.
+//! What a reader asks of a Session from its composer, through the model's
+//! entrance with no Server and no runtime: drafts written and submitted, the
+//! Server's answers and the Session's stream in, and what the model asks and
+//! reads afterward out.
 
 use shaman_protocol::{
-    ExecutionDirectoryStatus, InitialPrompt, Prompt, PromptDelivery, PromptOrder, PromptStatus,
-    PromptWithdrawal, SessionErrorCode, SessionRevision, SessionSnapshot, TurnId, Workspace,
+    CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt,
+    PreparationId, PreparationPrompt, PrepareCheckoutRequest, PromptDelivery, PromptId,
+    PromptStatus, PromptWithdrawal, ProviderId, SessionErrorCode, SessionId, TurnId, Workspace,
 };
 
 use super::*;
 use crate::{
+    client::ClientModel,
     draft::DraftKey,
-    events::SessionEvent,
-    fixtures::{root, snapshot},
+    entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
+    fixtures::{
+        act, apply, facts, holding, land, landing, model, open_on, root, settling, snapshot,
+        submit, write,
+    },
 };
 
-fn model() -> ClientModel {
-    ClientModel::new(Workspace::directory(root().to_path_buf()))
-}
-
-fn landing() -> LandingStand {
-    LandingStand {
-        execution_directory: Some(root().to_path_buf()),
-        execution_status: ExecutionDirectoryStatus::Available,
-        new_worktree: None,
-        resolving: None,
+fn created(applied: Applied) -> CreateSessionRequest {
+    match applied.transition {
+        ClientTransition::CreateSession(request) => request,
+        other => panic!("expected a creation, got {other:?}"),
     }
 }
 
-fn write(model: &mut ClientModel, text: &str) {
-    let key = model.draft_in_view();
-    let draft = model.drafts_mut().draft_mut(key);
-    let end = draft.text().len();
-    draft.replace(end..end, text).expect("the end is a span");
-}
-
-/// A model whose main view has `session` open and hydrated.
-fn open_on(session: &SessionSnapshot) -> ClientModel {
-    let mut model = model();
-    model.open_route(model.in_outlook(session.session.id));
-    model.unblock_session_events();
-    land(&mut model, session.clone());
-    model
-}
-
-/// Lands `session` on the open Session as its stream would, and settles what
-/// this Client asked of it.
-fn land(model: &mut ClientModel, session: SessionSnapshot) {
-    let taken = model
-        .take_session_event(SessionEvent::snapshot(session))
-        .expect("a snapshot lands");
-    model.reconcile_submissions(&taken);
-}
-
-/// `session` again, a revision on, holding `prompt` as `status`.
-fn holding(
-    session: &SessionSnapshot,
-    prompt: &InitialPrompt,
-    delivery: PromptDelivery,
-    status: PromptStatus,
-) -> SessionSnapshot {
-    let mut next = session.clone();
-    next.revision = SessionRevision(session.revision.0 + 1);
-    next.prompts.push(Prompt {
-        id: prompt.id,
-        text: prompt.text.clone(),
-        skill_invocations: prompt.skill_invocations.clone(),
-        attachments: prompt.attachments.clone(),
-        delivery,
-        admission_order: PromptOrder(next.prompts.len() as u64 + 1),
-        status,
-        withdrawal: None,
-        author: None,
-        taken: None,
-    });
-    next
-}
-
-fn admitted(submitted: Submitted) -> InitialPrompt {
-    match submitted {
-        Submitted::Admit { request, .. } => request.prompt,
+fn admitted(applied: Applied) -> InitialPrompt {
+    match applied.transition {
+        ClientTransition::AdmitPrompt { request, .. } => request.prompt,
         other => panic!("expected an admission, got {other:?}"),
     }
 }
 
-fn created(submitted: Submitted) -> CreateSessionRequest {
-    match submitted {
-        Submitted::Claimed {
-            creation: Creation::CreateSession(request),
-            ..
-        } => request,
-        other => panic!("expected a creation, got {other:?}"),
+fn refuse_creation(
+    model: &mut ClientModel,
+    prompt: &InitialPrompt,
+    code: Option<SessionErrorCode>,
+) -> Applied {
+    apply(
+        model,
+        ClientEvent::SessionCreationFailed {
+            prompt_id: prompt.id,
+            code,
+            error: "no room".to_owned(),
+        },
+    )
+}
+
+fn intent() -> PrepareCheckoutRequest {
+    PrepareCheckoutRequest {
+        id: PreparationId::default(),
+        source: ExecutionDirectory {
+            path: root().to_path_buf(),
+        },
+        prompt: PreparationPrompt {
+            text: String::new(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        provider: ProviderId::new("codex"),
+        intended_session: None,
     }
+}
+
+fn submit_preparing(model: &mut ClientModel) -> Applied {
+    act(
+        model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: LandingPlace {
+                new_worktree: Some(intent()),
+                ..landing()
+            },
+        },
+    )
+}
+
+fn interrupt(model: &mut ClientModel) -> Applied {
+    let facts = facts();
+    act(model, ReaderAct::RequestInterrupt(facts));
+    act(model, ReaderAct::ConfirmInterrupt(facts))
 }
 
 #[test]
 fn a_landing_prompt_claims_a_provisional_session_and_asks_for_it_where_the_landing_stands() {
     let mut model = model();
     write(&mut model, "Fix the bug");
+    let generation = model.transcript_generation();
 
-    let request = created(model.submit(PromptDelivery::Steer, &landing()));
+    let request = created(submit(&mut model, PromptDelivery::Steer));
 
     assert_eq!(request.prompt.text, "Fix the bug");
     assert_eq!(request.execution_directory.path, root());
@@ -106,6 +98,11 @@ fn a_landing_prompt_claims_a_provisional_session_and_asks_for_it_where_the_landi
     assert_eq!(claim.prompt().id, request.prompt.id);
     assert_eq!(claim.phase(), ProvisionalSessionPhase::CreatingSession);
     assert!(model.drafts().is_empty(&DraftKey::Landing));
+    assert_ne!(
+        model.transcript_generation(),
+        generation,
+        "the claim is drawn afresh"
+    );
     let drawn = model
         .provisional_snapshot(&Workspace::directory(root().to_path_buf()), None)
         .expect("the claim draws a Session");
@@ -117,7 +114,7 @@ fn a_landing_prompt_claims_a_provisional_session_and_asks_for_it_where_the_landi
 fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_draft() {
     let mut model = model();
     write(&mut model, "Begin");
-    let request = created(model.submit(PromptDelivery::Steer, &landing()));
+    let request = created(submit(&mut model, PromptDelivery::Steer));
     // Typed while the claim waits, kept under the Landing's own composer.
     write(&mut model, "and then");
     let claim = model.provisional_reference().expect("the claim stands");
@@ -129,17 +126,19 @@ fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_dra
         PromptStatus::Pending,
     );
 
-    assert!(matches!(
-        model.take_created_session(&made),
-        CreationTaken::Open { released: Some(_) }
-    ));
+    let applied = apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(made.clone()),
+            facts: facts(),
+        },
+    );
+
+    assert!(applied.released.is_some());
     assert!(
         model.view(&claim).is_none(),
         "nothing keyed by the claim outlives it"
     );
-    model.unblock_session_events();
-    land(&mut model, made.clone());
-
     let session = DraftKey::Session(model.in_outlook(made.session.id));
     assert_eq!(model.drafts().text(&session), "and then");
     assert!(!model.submission_pending());
@@ -149,12 +148,13 @@ fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_dra
 fn a_snapshot_arriving_says_beforehand_that_it_lets_the_claim_go_and_then_does() {
     let mut model = model();
     write(&mut model, "Begin");
-    model.submit(PromptDelivery::Steer, &landing());
+    submit(&mut model, PromptDelivery::Steer);
     let session = snapshot();
-    let event = SessionEvent::snapshot(session.clone());
+    let event = crate::events::SessionEvent::snapshot(session.clone());
 
     assert!(model.session_event_releases_claim(&event));
-    model.take_session_event(event).expect("a snapshot lands");
+    let taken = model.take_landing(event).expect("a snapshot lands");
+    model.settle_landing(&taken, facts());
 
     assert!(model.provisional().is_none());
     assert_eq!(
@@ -167,36 +167,53 @@ fn a_snapshot_arriving_says_beforehand_that_it_lets_the_claim_go_and_then_does()
 fn a_refused_creation_keeps_the_claim_and_an_empty_submit_asks_for_the_same_prompt_again() {
     let mut model = model();
     write(&mut model, "Begin");
-    let first = created(model.submit(PromptDelivery::Steer, &landing()));
+    let first = created(submit(&mut model, PromptDelivery::Steer));
 
-    let refusal = model
-        .take_creation_failure(first.prompt.id, None, "no room".to_owned())
-        .expect("the refusal answers the Prompt on its way");
-    assert!(refusal.released.is_none());
-    let claim = model.provisional().expect("the claim stands refused");
+    let refused = refuse_creation(&mut model, &first.prompt, None);
+    assert!(refused.answered);
+    assert!(refused.released.is_none());
     assert_eq!(
-        claim.standing(),
-        &ClaimStanding::Refused {
+        model.provisional().map(ProvisionalSession::state),
+        Some(&ClaimState::Refused {
             error: "no room".to_owned()
-        }
+        })
     );
 
-    let retried = model.submit(PromptDelivery::Steer, &landing());
-    assert!(matches!(retried, Submitted::Claimed { retried: true, .. }));
+    let retried = submit(&mut model, PromptDelivery::Steer);
+    assert_eq!(
+        retried.submitted,
+        Some(SubmissionOutcome::Claimed { retried: true })
+    );
     assert_eq!(created(retried).prompt.id, first.prompt.id);
     assert!(!model.provisional().expect("claimed again").refused());
+}
+
+#[test]
+fn a_refusal_of_a_creation_not_awaited_answers_nothing() {
+    let mut model = model();
+    let stray = InitialPrompt {
+        id: PromptId::new(),
+        text: "stray".to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+    };
+
+    let refused = refuse_creation(&mut model, &stray, None);
+
+    assert!(!refused.answered);
+    assert_eq!(model.composer_line(), None);
 }
 
 #[test]
 fn a_refused_skill_invocation_gives_the_prompt_back_to_an_empty_landing_draft() {
     let mut model = model();
     write(&mut model, "Begin");
-    let first = created(model.submit(PromptDelivery::Steer, &landing()));
+    let first = created(submit(&mut model, PromptDelivery::Steer));
 
-    model.take_creation_failure(
-        first.prompt.id,
+    refuse_creation(
+        &mut model,
+        &first.prompt,
         Some(SessionErrorCode::InvalidSkillInvocation),
-        "no such skill".to_owned(),
     );
 
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
@@ -206,28 +223,42 @@ fn a_refused_skill_invocation_gives_the_prompt_back_to_an_empty_landing_draft() 
 fn leaving_a_refused_claim_keeps_its_prompt_as_the_landings_draft() {
     let mut model = model();
     write(&mut model, "Begin");
-    let first = created(model.submit(PromptDelivery::Steer, &landing()));
-    model.take_creation_failure(first.prompt.id, None, "no room".to_owned());
+    let first = created(submit(&mut model, PromptDelivery::Steer));
+    refuse_creation(&mut model, &first.prompt, None);
 
-    assert!(model.abandon_provisional_session().is_some());
+    let applied = act(&mut model, ReaderAct::LeaveSession);
 
+    assert!(applied.released.is_some());
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
+}
+
+#[test]
+fn opening_a_session_gives_up_the_claim_so_a_claim_and_a_route_never_stand_together() {
+    let mut model = model();
+    write(&mut model, "Begin");
+    submit(&mut model, PromptDelivery::Steer);
+    let elsewhere = model.in_outlook(SessionId::new());
+
+    let applied = act(&mut model, ReaderAct::OpenSession(elsewhere.clone()));
+
+    assert!(applied.released.is_some());
+    assert!(model.provisional().is_none());
+    assert_eq!(model.open().route(), Some(&elsewhere));
 }
 
 #[test]
 fn a_creation_refused_after_the_reader_left_is_said_on_the_landing_they_return_to() {
     let mut model = model();
     write(&mut model, "Begin");
-    let first = created(model.submit(PromptDelivery::Steer, &landing()));
-    model.abandon_provisional_session();
-    let elsewhere = snapshot();
-    model.open_route(model.in_outlook(elsewhere.session.id));
+    let first = created(submit(&mut model, PromptDelivery::Steer));
+    let elsewhere = model.in_outlook(SessionId::new());
+    act(&mut model, ReaderAct::OpenSession(elsewhere));
 
-    model.take_creation_failure(first.prompt.id, None, "no room".to_owned());
+    refuse_creation(&mut model, &first.prompt, None);
     assert_eq!(model.composer_line(), None, "said nowhere but the Landing");
 
-    model.leave_route();
-    model.deliver_deferred_refusal();
+    let left = act(&mut model, ReaderAct::LeaveSession);
+    assert!(left.left);
     assert_eq!(model.composer_line(), Some("no room"));
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
 }
@@ -236,8 +267,8 @@ fn a_creation_refused_after_the_reader_left_is_said_on_the_landing_they_return_t
 fn a_creation_answered_after_the_reader_left_settles_its_draft_and_opens_nothing() {
     let mut model = model();
     write(&mut model, "Begin");
-    let first = created(model.submit(PromptDelivery::Steer, &landing()));
-    model.abandon_provisional_session();
+    let first = created(submit(&mut model, PromptDelivery::Steer));
+    act(&mut model, ReaderAct::LeaveSession);
     let made = holding(
         &snapshot(),
         &first.prompt,
@@ -245,11 +276,39 @@ fn a_creation_answered_after_the_reader_left_settles_its_draft_and_opens_nothing
         PromptStatus::Pending,
     );
 
-    assert!(matches!(
-        model.take_created_session(&made),
-        CreationTaken::Detached
-    ));
+    let applied = apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(made),
+            facts: facts(),
+        },
+    );
+
+    assert!(
+        applied.detached,
+        "the entrance says it was walked away from"
+    );
+    assert!(model.open().route().is_none());
     assert!(!model.submission_pending());
+}
+
+#[test]
+fn a_creation_answering_another_claim_leaves_the_claim_standing() {
+    let mut model = model();
+    write(&mut model, "Begin");
+    submit(&mut model, PromptDelivery::Steer);
+
+    let applied = apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(snapshot()),
+            facts: facts(),
+        },
+    );
+
+    assert!(!applied.detached);
+    assert!(applied.released.is_none());
+    assert!(model.provisional().is_some());
 }
 
 #[test]
@@ -257,15 +316,18 @@ fn a_landing_that_names_nowhere_to_work_refuses_the_prompt_and_keeps_the_draft()
     let mut model = model();
     write(&mut model, "Begin");
 
-    let submitted = model.submit(
-        PromptDelivery::Steer,
-        &LandingStand {
-            execution_directory: None,
-            ..landing()
+    let applied = act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: LandingPlace {
+                execution_directory: None,
+                ..landing()
+            },
         },
     );
 
-    assert_eq!(submitted, Submitted::Nothing);
+    assert_eq!(applied.submitted, Some(SubmissionOutcome::Nothing));
     assert_eq!(
         model.composer_line(),
         Some("Choose a working copy before starting a session")
@@ -275,34 +337,52 @@ fn a_landing_that_names_nowhere_to_work_refuses_the_prompt_and_keeps_the_draft()
 }
 
 #[test]
-fn a_landing_still_resolving_its_workspace_holds_the_draft_and_says_so() {
+fn a_landing_still_resolving_or_unavailable_holds_the_draft_and_says_why() {
     let mut model = model();
     write(&mut model, "Begin");
 
-    let submitted = model.submit(
-        PromptDelivery::Steer,
-        &LandingStand {
-            resolving: Some("shaman".to_owned()),
-            ..landing()
+    act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: LandingPlace {
+                resolving: Some("shaman".to_owned()),
+                ..landing()
+            },
         },
     );
-
-    assert_eq!(submitted, Submitted::Nothing);
     assert_eq!(
         model.composer_line(),
         Some("shaman is still resolving; this waits until its server answers")
     );
+
+    act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: LandingPlace {
+                execution_status: ExecutionDirectoryStatus::Unavailable {
+                    reason: "gone".to_owned(),
+                },
+                ..landing()
+            },
+        },
+    );
+    assert_eq!(
+        model.composer_line(),
+        Some("Execution directory unavailable: gone")
+    );
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
 }
 
 #[test]
 fn a_blank_draft_is_refused_with_words_saying_why() {
-    let session = snapshot();
-    let mut model = open_on(&session);
+    let mut model = open_on(&snapshot());
     write(&mut model, "   ");
 
     assert_eq!(
-        model.submit(PromptDelivery::Steer, &landing()),
-        Submitted::Nothing
+        submit(&mut model, PromptDelivery::Steer).submitted,
+        Some(SubmissionOutcome::Nothing)
     );
     assert_eq!(
         model.composer_line(),
@@ -314,33 +394,11 @@ fn a_blank_draft_is_refused_with_words_saying_why() {
 fn a_new_worktree_is_prepared_first_and_the_session_asked_for_in_it() {
     let mut model = model();
     write(&mut model, "Begin");
-    let intent = PrepareCheckoutRequest {
-        id: PreparationId::default(),
-        source: ExecutionDirectory {
-            path: root().to_path_buf(),
-        },
-        prompt: PreparationPrompt {
-            text: String::new(),
-            skill_invocations: Vec::new(),
-            attachments: Vec::new(),
-        },
-        provider: shaman_protocol::ProviderId::new("codex"),
-        intended_session: None,
-    };
-    let stand = LandingStand {
-        new_worktree: Some(intent.clone()),
-        ..landing()
-    };
-
-    let Submitted::Claimed {
-        creation:
-            Creation::PrepareCheckout {
-                attempt,
-                prompt_id,
-                request,
-            },
-        ..
-    } = model.submit(PromptDelivery::Steer, &stand)
+    let ClientTransition::PrepareCheckout {
+        attempt,
+        prompt_id,
+        request,
+    } = submit_preparing(&mut model).transition
     else {
         panic!("a new Worktree is prepared first");
     };
@@ -350,53 +408,95 @@ fn a_new_worktree_is_prepared_first_and_the_session_asked_for_in_it() {
         Some(ProvisionalSessionPhase::PreparingWorktree)
     );
     assert!(model.awaits_preparation(attempt, prompt_id));
-    assert!(!model.awaits_preparation(PreparationAttempt::from_u128(0), prompt_id));
+    assert!(!model.awaits_preparation(PreparationAttempt::from_count(0), prompt_id));
 
     let destination = ExecutionDirectory {
         path: root().join("worktree"),
     };
-    let prepared = Prepared {
-        id: intent.id,
-        destination: destination.clone(),
-        ready: true,
-    };
-    let PreparationTaken::Create(create) = model.take_preparation(prompt_id, prepared, None) else {
-        panic!("a ready Worktree asks for the Session");
-    };
-    assert_eq!(create.preparation_id, Some(intent.id));
+    let create = created(apply(
+        &mut model,
+        ClientEvent::CheckoutPrepared {
+            attempt,
+            prompt_id,
+            prepared: Prepared {
+                id: request.id,
+                destination: destination.clone(),
+                ready: true,
+            },
+            error: None,
+        },
+    ));
+    assert_eq!(create.preparation_id, Some(request.id));
     assert_eq!(create.execution_directory, destination);
     assert_eq!(
         model.provisional().map(ProvisionalSession::phase),
         Some(ProvisionalSessionPhase::CreatingSession)
     );
+    assert!(model.intent_already_prepared(Some(&destination.path)));
+}
+
+#[test]
+fn a_failed_preparation_refuses_the_claim_and_a_stale_attempt_answers_nothing() {
+    let mut model = model();
+    write(&mut model, "Begin");
+    let ClientTransition::PrepareCheckout {
+        attempt, prompt_id, ..
+    } = submit_preparing(&mut model).transition
+    else {
+        panic!("a new Worktree is prepared first");
+    };
+
+    let stale = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt: PreparationAttempt::from_count(0),
+            prompt_id,
+            error: "stale".to_owned(),
+        },
+    );
+    assert!(!stale.answered);
+    assert!(!model.provisional().expect("the claim stands").refused());
+
+    let failed = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt,
+            prompt_id,
+            error: "no git".to_owned(),
+        },
+    );
+    assert!(failed.answered);
+    assert!(model.provisional().expect("the claim stands").refused());
 }
 
 #[test]
 fn an_interrupt_while_the_worktree_is_prepared_gives_the_prompt_back_to_the_landing() {
     let mut model = model();
     write(&mut model, "Begin");
-    let stand = LandingStand {
-        new_worktree: Some(PrepareCheckoutRequest {
-            id: PreparationId::default(),
-            source: ExecutionDirectory {
-                path: root().to_path_buf(),
-            },
-            prompt: PreparationPrompt {
-                text: String::new(),
-                skill_invocations: Vec::new(),
-                attachments: Vec::new(),
-            },
-            provider: shaman_protocol::ProviderId::new("codex"),
-            intended_session: None,
-        }),
-        ..landing()
-    };
-    model.submit(PromptDelivery::Steer, &stand);
+    submit_preparing(&mut model);
 
-    assert!(model.withdraw_preparing_claim().is_some());
+    let applied = interrupt(&mut model);
 
+    assert!(applied.released.is_some());
     assert!(model.provisional().is_none());
     assert!(!model.submission_pending());
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
+}
+
+#[test]
+fn leaving_a_worktree_intent_behind_gives_its_prompt_back() {
+    let mut model = model();
+    write(&mut model, "Begin");
+    submit_preparing(&mut model);
+
+    let applied = act(&mut model, ReaderAct::LeaveWorktreeIntent);
+
+    assert!(applied.released.is_some());
+    assert!(!model.submission_pending());
+    assert_eq!(
+        model.composer_line(),
+        Some("Worktree preparation left in its previous context; draft retained")
+    );
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
 }
 
@@ -405,10 +505,10 @@ fn a_steer_is_drawn_from_this_clients_hand_until_its_session_delivers_it() {
     let session = snapshot();
     let mut model = open_on(&session);
     write(&mut model, "Look here");
-    let steer = admitted(model.submit(PromptDelivery::Steer, &landing()));
+    let steer = admitted(submit(&mut model, PromptDelivery::Steer));
     assert_eq!(
         model
-            .provisional_prompts(session.session.id)
+            .pending_prompts(session.session.id)
             .iter()
             .map(|pending| pending.prompt.id)
             .collect::<Vec<_>>(),
@@ -419,7 +519,13 @@ fn a_steer_is_drawn_from_this_clients_hand_until_its_session_delivers_it() {
     // Admitted, it is still the Prompt on its way until the Session itself
     // reports it, and it is drawn once either way.
     let reference = model.in_outlook(session.session.id);
-    model.take_admission(&reference, steer.id);
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmitted {
+            session: reference,
+            prompt_id: steer.id,
+        },
+    );
     assert!(model.submission_pending());
     let waiting = holding(
         &session,
@@ -427,14 +533,68 @@ fn a_steer_is_drawn_from_this_clients_hand_until_its_session_delivers_it() {
         PromptDelivery::Steer,
         PromptStatus::Pending,
     );
-    land(&mut model, waiting.clone());
+    land(&mut model, &waiting);
     assert!(!model.submission_pending());
-    assert_eq!(model.provisional_prompts(session.session.id).len(), 1);
-    let mut delivered = waiting.clone();
-    delivered.revision = SessionRevision(waiting.revision.0 + 1);
-    delivered.prompts[0].status = PromptStatus::Delivered;
-    land(&mut model, delivered);
-    assert!(model.provisional_prompts(session.session.id).is_empty());
+    assert_eq!(model.pending_prompts(session.session.id).len(), 1);
+
+    land(&mut model, &settling(&waiting, 0, PromptStatus::Delivered));
+    assert!(model.pending_prompts(session.session.id).is_empty());
+}
+
+#[test]
+fn a_steer_admitted_after_the_reader_left_is_followed_there() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
+    write(&mut model, "Look here");
+    let steer = admitted(submit(&mut model, PromptDelivery::Steer));
+    act(&mut model, ReaderAct::LeaveSession);
+
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmitted {
+            session: reference,
+            prompt_id: steer.id,
+        },
+    );
+
+    assert!(!model.submission_pending());
+    assert_eq!(
+        model
+            .pending_prompts(session.session.id)
+            .iter()
+            .map(|pending| pending.prompt.id)
+            .collect::<Vec<_>>(),
+        vec![steer.id],
+        "followed for when the reader comes back"
+    );
+}
+
+#[test]
+fn a_steer_first_seen_already_withdrawn_behind_a_compaction_comes_back_in_the_same_landing() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
+    write(&mut model, "After the compaction");
+    let steer = admitted(submit(&mut model, PromptDelivery::Steer));
+    let mut withdrawn = holding(
+        &session,
+        &steer,
+        PromptDelivery::Steer,
+        PromptStatus::Cancelled,
+    );
+    withdrawn.prompts[0].withdrawal = Some(PromptWithdrawal::CompactionUnfinished {
+        turn_id: TurnId::new(),
+    });
+
+    land(&mut model, &withdrawn);
+
+    assert!(!model.submission_pending());
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(reference)),
+        "After the compaction"
+    );
+    assert!(model.pending_prompts(session.session.id).is_empty());
 }
 
 #[test]
@@ -443,7 +603,7 @@ fn a_queued_prompt_is_listed_while_it_is_on_its_way_and_once_admitted() {
     let mut model = open_on(&session);
     write(&mut model, "Later");
 
-    let queued = admitted(model.submit(PromptDelivery::Queue, &landing()));
+    let queued = admitted(submit(&mut model, PromptDelivery::Queue));
 
     let listed = model.queued_prompts(session.session.id);
     assert_eq!(listed.len(), 1);
@@ -451,7 +611,7 @@ fn a_queued_prompt_is_listed_while_it_is_on_its_way_and_once_admitted() {
     assert_eq!(listed[0].text, "Later");
     land(
         &mut model,
-        holding(
+        &holding(
             &session,
             &queued,
             PromptDelivery::Queue,
@@ -467,16 +627,24 @@ fn a_refused_admission_restores_the_draft_and_one_found_admitted_after_all_empti
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "Try this");
-    let prompt = admitted(model.submit(PromptDelivery::Steer, &landing()));
+    let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
 
-    model.take_admission_failure(&reference, prompt.id, "busy".to_owned());
-    let key = DraftKey::Session(reference.clone());
+    let refused = apply(
+        &mut model,
+        ClientEvent::PromptAdmissionFailed {
+            session: reference.clone(),
+            prompt_id: prompt.id,
+            error: "busy".to_owned(),
+        },
+    );
+    assert!(refused.answered);
+    let key = DraftKey::Session(reference);
     assert_eq!(model.drafts().text(&key), "Try this");
     assert_eq!(model.composer_line(), Some("busy"));
 
     land(
         &mut model,
-        holding(
+        &holding(
             &session,
             &prompt,
             PromptDelivery::Steer,
@@ -489,85 +657,83 @@ fn a_refused_admission_restores_the_draft_and_one_found_admitted_after_all_empti
 
 #[test]
 fn a_prompt_an_interrupt_withdraws_comes_back_to_the_draft_it_was_written_in() {
-    let session = snapshot();
+    let mut session = snapshot();
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "Go");
-    let prompt = admitted(model.submit(PromptDelivery::Steer, &landing()));
+    let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
     let waiting = holding(
         &session,
         &prompt,
         PromptDelivery::Steer,
         PromptStatus::Pending,
     );
-    land(&mut model, waiting.clone());
+    land(&mut model, &waiting);
 
-    model.await_withdrawal(&reference, None);
-    let mut withdrawn = waiting.clone();
-    withdrawn.revision = SessionRevision(waiting.revision.0 + 1);
-    withdrawn.prompts[0].status = PromptStatus::Cancelled;
-    land(&mut model, withdrawn);
+    interrupt(&mut model);
+    land(&mut model, &settling(&waiting, 0, PromptStatus::Cancelled));
 
     assert_eq!(model.drafts().text(&DraftKey::Session(reference)), "Go");
 }
 
 #[test]
-fn a_prompt_withdrawn_while_the_reader_writes_again_waits_in_the_composers_history() {
-    let session = snapshot();
+fn a_withdrawal_owed_is_forgotten_once_the_reader_leaves_the_session() {
+    let mut session = snapshot();
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "Go");
-    let prompt = admitted(model.submit(PromptDelivery::Steer, &landing()));
+    let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
     let waiting = holding(
         &session,
         &prompt,
         PromptDelivery::Steer,
         PromptStatus::Pending,
     );
-    land(&mut model, waiting.clone());
-    model.await_withdrawal(&reference, None);
+    land(&mut model, &waiting);
+    interrupt(&mut model);
+
+    act(&mut model, ReaderAct::OpenSession(reference.clone()));
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(settling(&waiting, 0, PromptStatus::Cancelled)),
+            facts: facts(),
+        },
+    );
+
+    assert!(
+        model.drafts().is_empty(&DraftKey::Session(reference)),
+        "the answer is stale once the reader has left"
+    );
+}
+
+#[test]
+fn a_prompt_withdrawn_while_the_reader_writes_again_waits_in_the_composers_history() {
+    let mut session = snapshot();
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
+    write(&mut model, "Go");
+    let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
+    let waiting = holding(
+        &session,
+        &prompt,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
+    );
+    land(&mut model, &waiting);
+    interrupt(&mut model);
     write(&mut model, "Something else");
 
-    let mut withdrawn = waiting.clone();
-    withdrawn.revision = SessionRevision(waiting.revision.0 + 1);
-    withdrawn.prompts[0].status = PromptStatus::Cancelled;
-    land(&mut model, withdrawn);
+    land(&mut model, &settling(&waiting, 0, PromptStatus::Cancelled));
 
     let key = DraftKey::Session(reference);
     assert_eq!(model.drafts().text(&key), "Something else");
     let draft = model.drafts_mut().draft_mut(key);
     draft.recall_previous().expect("the history holds it");
     assert_eq!(draft.text(), "Go");
-}
-
-#[test]
-fn a_steer_withdrawn_behind_an_unfinished_compaction_comes_back_unasked() {
-    let session = snapshot();
-    let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
-    write(&mut model, "After the compaction");
-    let steer = admitted(model.submit(PromptDelivery::Steer, &landing()));
-    let waiting = holding(
-        &session,
-        &steer,
-        PromptDelivery::Steer,
-        PromptStatus::Pending,
-    );
-    land(&mut model, waiting.clone());
-
-    let mut withdrawn = waiting.clone();
-    withdrawn.revision = SessionRevision(waiting.revision.0 + 1);
-    withdrawn.prompts[0].status = PromptStatus::Cancelled;
-    withdrawn.prompts[0].withdrawal = Some(PromptWithdrawal::CompactionUnfinished {
-        turn_id: TurnId::new(),
-    });
-    land(&mut model, withdrawn);
-
-    assert_eq!(
-        model.drafts().text(&DraftKey::Session(reference)),
-        "After the compaction"
-    );
-    assert!(model.provisional_prompts(session.session.id).is_empty());
 }
 
 #[test]
@@ -578,8 +744,8 @@ fn a_subagents_session_refuses_a_prompt() {
     write(&mut model, "Hello");
 
     assert_eq!(
-        model.submit(PromptDelivery::Steer, &landing()),
-        Submitted::Nothing
+        submit(&mut model, PromptDelivery::Steer).submitted,
+        Some(SubmissionOutcome::Nothing)
     );
     assert!(!model.submission_pending());
 }

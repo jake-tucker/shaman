@@ -17,15 +17,26 @@ use crate::{
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     keys::Keys,
+    moves::MovesInFlight,
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
     submission::Submissions,
     transcript::TranscriptPlanner,
-    view::SessionView,
+    view::{LiveOutputs, SessionView},
 };
 
+mod composing;
+mod disclosing;
+mod landing;
+mod selecting;
+mod sequences;
+mod server;
+mod submitting;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use server::ServerNews;
+pub(crate) use submitting::Answered;
 
 /// The Remote the Outlook is turned toward while the reader is shown its
 /// loss.
@@ -42,44 +53,54 @@ pub struct UnreachableRemote<'a> {
 pub struct ClientModel {
     /// The Server the Client is turned toward: its own, or a Remote it is
     /// paired with.
-    pub(crate) outlook: Outlook,
-    pub(crate) connection: Connection,
-    pub(crate) open: OpenSession,
+    outlook: Outlook,
+    connection: Connection,
+    open: OpenSession,
     /// The Sessions this Client has heard were deleted. A Sidekick whose
     /// Session is among them is still named where it sent a Prompt, by the
     /// Title it sent under, but nothing offers the way into a Session that is
     /// gone.
-    pub(crate) departed: HashSet<SessionReference>,
+    departed: HashSet<SessionReference>,
     /// The effective value of every Setting, as the Client's own Server last
     /// pushed it. Client Settings govern presentation from here. The snapshot
     /// leads the lifecycle stream, so it is in hand before any Session view
     /// opens.
-    pub(crate) settings: EffectiveSettings,
+    settings: EffectiveSettings,
     /// Whether the Server has pushed its Settings yet: a first frame waits
     /// for them rather than briefly painting built-in defaults.
-    pub(crate) settings_received: bool,
+    settings_received: bool,
     /// The dotted keys a Config Document pins, from the same snapshot, so a
     /// reader's own choice can be told from a built-in default.
-    pub(crate) pinned_settings: Vec<String>,
+    pinned_settings: Vec<String>,
     /// Each Session view this Client holds, the open Session's and any it has
     /// held on to since, with the reader's disclosure of its Transcript.
-    pub(crate) views: HashMap<SessionReference, SessionView>,
+    views: HashMap<SessionReference, SessionView>,
     /// The plan of the open Session's Transcript, kept until the Transcript
     /// or the reader's disclosure moves, so every reading of it is planned
     /// once.
-    pub(crate) transcript_plan: TranscriptPlanner,
+    transcript_plan: TranscriptPlanner,
     /// The listing the Sidebar draws, with the asks that keep it true.
-    pub(crate) sidebar: SidebarListing,
+    sidebar: SidebarListing,
     /// What the reader has written in each composer and not yet submitted.
-    pub(crate) drafts: Drafts,
+    drafts: Drafts,
     /// What the reader asked of Sessions and has not yet heard the end of,
     /// with the Provisional Session and the composer line.
-    pub(crate) submissions: Submissions,
+    submissions: Submissions,
     /// The Agent Selections the reader chose, the Landing's and the open
     /// Session's, until their Servers confirm them.
-    pub(crate) selections: AgentSelections,
+    selections: AgentSelections,
     /// Which of the composer's modes holds the keys.
-    pub(crate) keys: Keys,
+    keys: Keys,
+    /// When each live output the open Session shows was first sighted.
+    live_outputs: LiveOutputs,
+    /// The Sessions this Client has asked a Move of and not been answered
+    /// about.
+    moves: MovesInFlight,
+    /// Which plan of the open Session's Transcript a Client's drawing of it
+    /// was made from: moved whenever what is drawn is replaced whole — a
+    /// Session hydrating, a claim begun, refused, retried or let go — so a
+    /// cache of the drawing never trusts a revision across a replacement.
+    transcript_generation: u64,
 }
 
 impl ClientModel {
@@ -101,6 +122,9 @@ impl ClientModel {
             submissions: Submissions::default(),
             selections: AgentSelections::default(),
             keys: Keys::default(),
+            live_outputs: LiveOutputs::default(),
+            moves: MovesInFlight::default(),
+            transcript_generation: 0,
         }
     }
 
@@ -114,9 +138,13 @@ impl ClientModel {
     /// population, and handing over the asks it owes.
     ///
     /// It is lent whole, its own methods being the acts on it, as a
-    /// [`SessionView`]'s are on a view, rather than each act standing here as
-    /// one of the model's. Which of the two shapes the model keeps is decided
-    /// with its one entrance for events, which takes every act on it.
+    /// [`SessionView`]'s are on a view. What a reader does to it — its scope,
+    /// its search — stays its own acts until the Sidebar's own issue (#861)
+    /// decides otherwise. A catalog event's share for it is taken through
+    /// its own acts too, by the Client's Sidebar rather than the entrance:
+    /// a Sidebar keeping its reader on a row reads where they stand between
+    /// a reconciled catalog's two acts, `mark_origin_catalog_current` and
+    /// then `mark_origin_answering`, so the two cannot run as one.
     pub fn sidebar_mut(&mut self) -> &mut SidebarListing {
         &mut self.sidebar
     }
@@ -150,7 +178,7 @@ impl ClientModel {
     /// Turns the Client toward another Server. What it had open on the one it
     /// turns from is let go of by whoever turns it, which knows what else
     /// leaving that Session gives up.
-    pub fn turn_to(&mut self, outlook: Outlook) {
+    pub(crate) fn turn_to(&mut self, outlook: Outlook) {
         self.outlook = outlook;
     }
 
@@ -174,7 +202,7 @@ impl ClientModel {
     /// trip — and not the keystroke that started it — move what a Setting
     /// governs. Answers the problems the Server found in its configuration,
     /// which are the reader's to be told of.
-    pub fn take_settings(&mut self, snapshot: SettingsSnapshot) -> Vec<SettingsDiagnostic> {
+    pub(crate) fn take_settings(&mut self, snapshot: SettingsSnapshot) -> Vec<SettingsDiagnostic> {
         // Session views already open keep the posture they opened at: a
         // default is what a view starts from, not something that reaches back
         // and moves what the reader is looking at. An Active Command no longer
@@ -212,7 +240,7 @@ impl ClientModel {
 
     /// Lets go of the Session view `session` names, and the reader's
     /// disclosure with it.
-    pub fn drop_view(&mut self, session: &SessionReference) {
+    pub(crate) fn drop_view(&mut self, session: &SessionReference) {
         self.views.remove(session);
     }
 
@@ -221,21 +249,32 @@ impl ClientModel {
         &self.transcript_plan
     }
 
+    /// Which plan of what the main view draws a Client's drawing of it is
+    /// made from: it moves whenever that is replaced whole.
+    pub fn transcript_generation(&self) -> u64 {
+        self.transcript_generation
+    }
+
+    /// What the main view draws is replaced whole.
+    fn renew_transcript(&mut self) {
+        self.transcript_generation = self.transcript_generation.wrapping_add(1);
+    }
+
     /// Takes one event of the Client's own Server's lifecycle, heard from
     /// `origin`; an event from any other Origin is not its to take.
-    pub fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
+    pub(crate) fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
         self.connection.take_lifecycle(origin, event)
     }
 
     /// Takes what an Origin-stamped catalog event says of that Origin's
     /// reachability.
-    pub fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
         self.connection.take_origin_reachability(origin, event);
     }
 
     /// Notes a Session `origin`'s catalog says was deleted, so nothing offers
     /// the way into it again.
-    pub fn take_departure(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_departure(&mut self, origin: &Outlook, event: &ManagedEvent) {
         if let ManagedEvent::SessionDeleted(deleted) = event {
             self.departed
                 .insert(SessionReference::new(origin.clone(), deleted.session_id));
@@ -248,13 +287,13 @@ impl ClientModel {
     }
 
     /// An Origin answers again, or is past recovering.
-    pub fn end_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn end_recovery(&mut self, origin: &Outlook) {
         self.connection.end_recovery(origin);
     }
 
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
-    pub fn present_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn present_recovery(&mut self, origin: &Outlook) {
         self.connection.present_recovery(origin);
     }
 
@@ -281,37 +320,35 @@ impl ClientModel {
 
     /// Carries the main view into `target` at once, before anything of it
     /// has loaded.
-    pub fn open_route(&mut self, target: SessionReference) {
+    pub(crate) fn open_route(&mut self, target: SessionReference) {
         self.open.open_route(target);
     }
 
     /// Leaves the Session the main view had open, and answers whether there
     /// was one.
-    pub fn leave_route(&mut self) -> bool {
+    pub(crate) fn leave_route(&mut self) -> bool {
         self.open.leave_route()
     }
 
     /// Passes over what the open Session's stream sends until a Session
     /// attaches.
-    pub fn block_session_events(&mut self) {
+    pub(crate) fn block_session_events(&mut self) {
         self.open.block_events();
     }
 
     /// Takes what the open Session's stream sends again.
-    pub fn unblock_session_events(&mut self) {
+    pub(crate) fn unblock_session_events(&mut self) {
         self.open.unblock_events();
     }
 
     /// Keeps the open route while saying why it could not hydrate.
-    pub fn fail_opening(&mut self, error: &str) {
+    pub(crate) fn fail_opening(&mut self, error: &str) {
         self.open.fail_opening(error);
     }
 
     /// Takes an event from the open Session's stream, on the Server the
-    /// Outlook names, and says what it came to. What this Client asked of
-    /// the Session is settled against it by [`Self::reconcile_submissions`],
-    /// which a Client asks for once its own work on the landing is done.
-    pub fn take_session_event(
+    /// Outlook names, and says what it came to.
+    pub(crate) fn take_session_event(
         &mut self,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
@@ -323,9 +360,11 @@ impl ClientModel {
             self.release_claim();
         }
         let taken = self.open.take_event(&self.outlook, event)?;
-        // A Session landing as the main view's is held as a view from then on.
+        // A Session landing as the main view's is held as a view from then on,
+        // and what is drawn of it is drawn afresh.
         if let Some(hydrated) = &taken.hydrated {
             self.hold_view(hydrated.reference.clone());
+            self.renew_transcript();
         }
         // A Turn beginning folds away again every settled Turn the reader had
         // opened, so the work under way is what stands open.

@@ -22,14 +22,15 @@ use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
     client::ClientModel,
+    compaction::CompactionRefusal,
     connection::Lifecycle,
-    entrance::{ModelCommand, ModelEvent, ModelTransition, SubmissionOutcome},
+    entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
-    keys::{InterruptReach, InterruptTarget, QueuedPromptStep},
+    keys::{ClientFacts, InterruptTarget, QueuedPromptStep},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
-    submission::{CreationTaken, LandingStand, PreparationAttempt, Prepared},
-    view::SessionView,
+    submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared},
+    view::{Disclosure, SessionView, UnitPress},
 };
 
 use crate::{
@@ -62,7 +63,7 @@ use super::{
     clipboard_paste::ClipboardPastes,
     commands::{SemanticCommandId, SemanticInvocation, SemanticSubject},
     completion::{CompletionConfirmation, CompletionMode, ComposerCompletion},
-    composer::{ComposerCarets, ComposerKey, Composers, ComposersMut, SelectionMotion},
+    composer::{ComposerCarets, Composers, ComposersMut, DraftKey, SelectionMotion},
     composer_menu::{ComposerMenu, ComposerMenuItem},
     connect_overlay::{ConnectOverlay, ConnectRequest, LoginStep},
     context_overlay::{ContextBreakdownRefusal, ContextOverlay},
@@ -119,10 +120,9 @@ use super::{
     text_binding::{BoundAttachment, attachment_name},
     theme_picker::ThemePicker,
     transcript::{
-        ActivityVisibility, FoldDisclosure, FoldStep, Grouping, MessageStart, PendingPrompt,
-        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
-        streams_live_output,
+        ActivityVisibility, Grouping, MessageStart, PendingPrompt, TranscriptCache,
+        TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
+        TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
     workspace_picker::{WorkspacePicker, WorkspacePickerChoice},
     worktree_picker::{WorktreeChoice, WorktreePickerRow},
@@ -594,9 +594,6 @@ pub struct TuiState {
     /// Workspace to follow once its Server resolves it; taken by
     /// [`Application::take_move_follow`].
     move_follow: Option<ResolveWorkspaceRequest>,
-    /// The Sessions this Client has asked a Move of and not been answered
-    /// about, one entry an ask; see [`Self::is_moving`].
-    moves_in_flight: Vec<SessionReference>,
     /// Whether the open Session has Moved since the Move picker last read it;
     /// taken by [`Application::take_move_picker_read`].
     move_picker_stale: bool,
@@ -658,9 +655,6 @@ pub struct TuiState {
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
     pub(super) attachment_previews: AttachmentPreviews,
-    /// Bumped whenever the Session projection is replaced wholesale, so the
-    /// transcript cache never trusts a revision across snapshot swaps.
-    pub(super) transcript_generation: u64,
     /// Which Spinner frame is showing, advanced by the run loop's tick and
     /// read only at draw time — never by the transcript projection (ADR 0009).
     pub(super) spinner_frame: usize,
@@ -678,10 +672,6 @@ pub struct TuiState {
     pub(super) composer_top_drawn: Cell<Option<SessionId>>,
     /// The composer's caret, which Shaman draws itself (ADR 0075).
     pub(super) caret: super::caret::Caret,
-    /// When each visible Active Command or Tool Call first appeared to this
-    /// client. Time stays out of transcript projection; the spinner tick reads
-    /// these ages and writes Fold overrides only when a threshold is crossed.
-    live_outputs_started_at: HashMap<ActivityId, Instant>,
     presentation_clock: PresentationClock,
     session_clock: SessionClock,
     local_zone: LocalZone,
@@ -801,8 +791,8 @@ enum OutlookTurn {
 }
 
 pub(super) use shaman_client_model::{
-    keys::CommandMode,
-    submission::{ClaimStanding, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt},
+    keys::ComposerMode,
+    submission::{ClaimState, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt},
 };
 
 impl Default for TuiState {
@@ -811,16 +801,7 @@ impl Default for TuiState {
     }
 }
 
-/// How the line beneath the composer begins saying a Move is waiting, which
-/// ends in the Move's destination.
-pub(super) const MOVE_PENDING_SAID: &str = "The session moves once the work under way settles, to ";
-
-/// What is said beneath the composer of a Move waiting to take the Session to
-/// `destination`. With nothing under way it applies before the Session's next
-/// Turn begins, which is as soon as that reads.
-fn move_pending_acknowledgement(destination: &Path) -> String {
-    format!("{MOVE_PENDING_SAID}{}", destination.display())
-}
+pub(super) use shaman_client_model::moves::MOVE_PENDING_SAID;
 
 impl TuiState {
     pub(super) fn new(workspace: impl AsRef<Path>) -> Self {
@@ -857,7 +838,6 @@ impl TuiState {
             pending_workspace_resolutions: HashMap::new(),
             chosen_workspace: None,
             move_follow: None,
-            moves_in_flight: Vec::new(),
             move_picker_stale: false,
             workspace: Workspace::directory(workspace.clone()),
             execution_directory: Some(workspace.clone()),
@@ -880,14 +860,12 @@ impl TuiState {
             resumed_redemption: None,
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
-            transcript_generation: 0,
             spinner_frame: 0,
             shimmer_clock: super::shimmer::Clock::default(),
             rail_origins: RefCell::new(HashMap::new()),
             session_animation_on_screen: Cell::new(false),
             composer_top_drawn: Cell::new(None),
             caret: super::caret::Caret::new(Instant::now()),
-            live_outputs_started_at: HashMap::new(),
             presentation_clock: PresentationClock::default(),
             session_clock: SessionClock::default(),
             local_zone: LocalZone::default(),
@@ -938,13 +916,15 @@ impl TuiState {
     }
 
     fn cancel_worktree_intent(&mut self) {
-        if self.new_worktree.take().is_some()
-            && let Some(id) = self.model.pending_prompt_id()
-        {
-            self.fail_pending_submission(
-                id,
-                "Worktree preparation left in its previous context; draft retained".to_owned(),
-            );
+        if self.new_worktree.take().is_some() {
+            let claim = self.model.provisional_reference();
+            if self
+                .apply_reader(ReaderAct::LeaveWorktreeIntent)
+                .released
+                .is_some()
+            {
+                self.let_go_of_claim(claim);
+            }
         }
     }
 
@@ -1085,13 +1065,12 @@ impl TuiState {
     fn open_session_route(&mut self, target: SessionReference) {
         self.forget_route_resolutions();
         self.opening_led = None;
-        self.abandon_provisional_session();
-        self.model.forget_awaited_withdrawals();
+        self.let_go_of_any_claim();
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
         self.aside.note_opened(&target);
-        self.model.open_route(target);
+        self.apply_reader(ReaderAct::OpenSession(target));
         let deadline = self
             .presentation_clock
             .now()
@@ -1103,32 +1082,17 @@ impl TuiState {
         // Breakdown describes that Session alone, so it goes too.
         self.subagent_picker.close();
         self.context_overlay.close();
-        self.model.close_command_mode();
-        self.model.clear_composer_line();
         self.sync_composer_completion();
     }
 
-    /// Leaves the Session the main view had open, for the Landing or for
-    /// wherever the client is going next, and answers whether there was one.
-    ///
-    /// The route goes with the projection. A Session still loading is one the
-    /// reader is on their way to, and leaving is them saying they are not
-    /// going after all — so it is left behind exactly as a hydrated one is.
-    fn leave_session_route(&mut self) -> bool {
-        self.forget_route_resolutions();
-        self.opening_led = None;
-        self.abandon_provisional_session();
-        self.model.forget_awaited_withdrawals();
-        // A refusal owed to the Landing is said the first time the Landing is
-        // drawn after it, rather than in whatever the reader was looking at,
-        // and the draft it hands back is put there with it.
-        self.model.deliver_deferred_refusal();
+    /// What the TUI's own surfaces give up as the main view leaves a Session,
+    /// once the model has left it.
+    fn leave_route_surfaces(&mut self) {
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
         self.context_overlay.close();
         self.stop_opening_loading();
-        self.model.leave_route()
     }
 
     fn stop_opening_loading(&mut self) {
@@ -1139,7 +1103,7 @@ impl TuiState {
     /// with the client-local reason it could not hydrate.
     fn fail_opening_session(&mut self, error: String) {
         self.stop_opening_loading();
-        self.model.fail_opening(&error);
+        self.apply_event(ClientEvent::SessionAttachFailed(error));
     }
 
     fn turn_outlook(&mut self, outlook: Outlook) {
@@ -1208,8 +1172,18 @@ impl TuiState {
                 Sidebar::adopt_outlook_from_row,
             ),
         };
-        self.model.remember_landing_selection();
-        self.model.turn_to(outlook.clone());
+        // The route is left as the Client turns, which may hand the Landing
+        // back a Prompt written for the Server turned away from; the
+        // Landing's Attachments, stored there, are left behind after that.
+        self.forget_route_resolutions();
+        self.opening_led = None;
+        self.let_go_of_any_claim();
+        let landing = DraftKey::Landing;
+        self.clipboard_pastes.abandon_uploads_into(&landing);
+        self.attachment_checks.forget(&landing);
+        let turned = self.apply_reader(ReaderAct::TurnOutlook(outlook.clone()));
+        self.leave_route_surfaces();
+        self.report_attachments_left_behind(turned.left_behind);
         // The Usage Metrics view stays open over the turn, reading anew what
         // it showed of the Server turned from.
         self.metrics_view.turn_toward(&outlook);
@@ -1232,13 +1206,6 @@ impl TuiState {
             .get(&outlook)
             .cloned()
             .unwrap_or(fallback_execution_directory);
-        self.leave_session_route();
-        // After the route is left, which may hand the Landing back a Prompt
-        // written for the Server just turned away from.
-        self.leave_landing_attachments_behind();
-        self.model.block_session_events();
-        self.model.forget_submissions_in_flight();
-        self.model.resume_landing_selection();
         self.skill_catalog = None;
         self.model_picker.adopt_outlook(outlook.clone());
         self.model_options = ModelOptions::default();
@@ -1258,8 +1225,6 @@ impl TuiState {
             self.workspace_picker.adopt_workspace_paths(paths.clone());
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
-        self.model.close_command_mode();
-        self.model.clear_composer_line();
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn on turning to a Remote and offered again on turning back.
@@ -1438,7 +1403,7 @@ impl TuiState {
 
     fn sync_composer_completion(&mut self) {
         let key = self.composer_key();
-        if let ComposerKey::Session(reference) = &key
+        if let DraftKey::Session(reference) = &key
             && let Some(directory) = self
                 .model
                 .open()
@@ -1554,6 +1519,33 @@ impl TuiState {
         .flatten()
     }
 
+    /// Hands `event` to the model's one entrance.
+    fn apply_event(&mut self, event: ClientEvent) -> Applied {
+        self.model
+            .apply(event)
+            .expect("only a Session's stream event can be refused, and none is handed here")
+    }
+
+    /// Hands what the reader did to the model's one entrance.
+    fn apply_reader(&mut self, act: ReaderAct) -> Applied {
+        self.apply_event(ClientEvent::Reader(act))
+    }
+
+    /// Gives the keys back to the composer's draft.
+    pub(super) fn close_composer_mode(&mut self) {
+        self.apply_reader(ReaderAct::CloseComposerMode);
+    }
+
+    /// Lets go of what the TUI kept for a claim standing, ahead of an act the
+    /// model lets every standing claim go in, while the Landing is still the
+    /// one in view.
+    fn let_go_of_any_claim(&mut self) {
+        let claim = self.model.provisional_reference();
+        if claim.is_some() {
+            self.let_go_of_claim(claim);
+        }
+    }
+
     /// The composers as the TUI reads them: the model's drafts beside the
     /// TUI's own caret in each.
     pub(super) fn composers(&self) -> Composers<'_> {
@@ -1571,14 +1563,14 @@ impl TuiState {
         }
     }
 
-    fn edit_composer(&mut self, edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey)) {
+    fn edit_composer(&mut self, edit: impl FnOnce(&mut ComposersMut<'_>, DraftKey)) {
         let key = self.composer_key();
         edit(&mut self.composers_mut(), key);
         self.model.clear_composer_line();
         self.sync_composer_completion();
     }
 
-    fn navigate_composer(&mut self, navigate: impl FnOnce(&mut ComposersMut<'_>, ComposerKey)) {
+    fn navigate_composer(&mut self, navigate: impl FnOnce(&mut ComposersMut<'_>, DraftKey)) {
         let key = self.composer_key();
         navigate(&mut self.composers_mut(), key);
         self.sync_composer_completion();
@@ -1594,7 +1586,7 @@ impl TuiState {
     }
 
     /// Pastes `text` into `draft` as a bracketed paste into it would.
-    fn paste_into_draft(&mut self, draft: ComposerKey, text: &str) {
+    fn paste_into_draft(&mut self, draft: DraftKey, text: &str) {
         let collapse = self.model.settings().composer.collapse_pastes;
         self.edit_draft_without_completion(draft, |composers, key| {
             composers.paste(key, text, collapse);
@@ -1605,8 +1597,8 @@ impl TuiState {
     /// reader has since moved to another, quietly in its place.
     fn edit_draft_without_completion(
         &mut self,
-        draft: ComposerKey,
-        edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey),
+        draft: DraftKey,
+        edit: impl FnOnce(&mut ComposersMut<'_>, DraftKey),
     ) {
         if draft == self.composer_key() {
             self.edit_composer_without_completion(edit);
@@ -1620,7 +1612,7 @@ impl TuiState {
     /// to. The recalled draft stands bound meanwhile.
     fn restore_composer_history(
         &mut self,
-        restore: impl FnOnce(&mut ComposersMut<'_>, ComposerKey) -> Vec<BoundAttachment>,
+        restore: impl FnOnce(&mut ComposersMut<'_>, DraftKey) -> Vec<BoundAttachment>,
     ) -> ApplicationTransition {
         let draft = self.composer_key();
         let mut recalled = Vec::new();
@@ -1646,25 +1638,22 @@ impl TuiState {
     /// The Server a draft's Prompt goes to, and so the one its Attachments
     /// are uploaded to: its Session's Origin, or the Outlook's for the
     /// Landing.
-    fn draft_origin(&self, draft: &ComposerKey) -> Outlook {
+    fn draft_origin(&self, draft: &DraftKey) -> Outlook {
         match draft {
-            ComposerKey::Session(session) => session.origin.clone(),
-            ComposerKey::Landing => self.model.outlook().clone(),
+            DraftKey::Session(session) => session.origin.clone(),
+            DraftKey::Landing => self.model.outlook().clone(),
         }
     }
 
-    /// Demotes the labels of the Landing's Attachments to plain text once
-    /// the Outlook has turned away from the Server they were pasted to: a
-    /// Prompt from the Landing begins a Session on the new Outlook, which
-    /// never stored them. That goes for the draft, the draft set aside for a
-    /// history walk, and every history entry; a Notice names those the draft
-    /// shows, and the Log has the ids of all of them. Uploads still on their
-    /// way there, and checks asked of the old Server, are abandoned with them.
-    fn leave_landing_attachments_behind(&mut self) {
-        let draft = ComposerKey::Landing;
-        self.clipboard_pastes.abandon_uploads_into(&draft);
-        self.attachment_checks.forget(&draft);
-        let (demoted, elsewhere) = self.composers_mut().leave_attachments_behind(&draft);
+    /// Says which of the Landing's Attachments turning the Outlook left
+    /// behind as plain labels: a Prompt from the Landing begins a Session on
+    /// the new Outlook, which never stored them. That goes for the draft, the
+    /// draft set aside for a history walk, and every history entry; a Notice
+    /// names those the draft shows, and the Log has the ids of all of them.
+    fn report_attachments_left_behind(
+        &mut self,
+        (demoted, elsewhere): (Vec<BoundAttachment>, Vec<BoundAttachment>),
+    ) {
         if !elsewhere.is_empty() {
             let mut ids = elsewhere
                 .iter()
@@ -1711,7 +1700,7 @@ impl TuiState {
 
     fn edit_composer_without_completion(
         &mut self,
-        edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey),
+        edit: impl FnOnce(&mut ComposersMut<'_>, DraftKey),
     ) {
         let key = self.composer_key();
         edit(&mut self.composers_mut(), key);
@@ -1871,10 +1860,19 @@ impl TuiState {
     }
 
     pub fn apply(&mut self, event: ManagedEvent) {
+        let claim = self.model.provisional_reference();
+        let facts = self.client_facts();
+        let applied = self.apply_event(ClientEvent::Lifecycle {
+            event: Box::new(event.clone()),
+            worktree_intended: self.new_worktree.is_some(),
+            facts,
+        });
+        if applied.released.is_some() {
+            self.let_go_of_claim(claim);
+        }
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.adopt_checkout_state(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
-        self.note_departed_session(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
         // Outlook has its own main view and pickers, but Everywhere still
         // keeps the local Origin's Sidebar rows live in the background.
@@ -1892,10 +1890,20 @@ impl TuiState {
             }
             return;
         }
-        self.apply_managed_event(&Outlook::Local, event);
+        self.apply_managed_event(&Outlook::Local, event, &applied);
     }
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
+        let claim = self.model.provisional_reference();
+        let facts = self.client_facts();
+        let applied = self.apply_event(ClientEvent::Catalog {
+            origin: outlook.clone(),
+            event: Box::new(event.clone()),
+            facts,
+        });
+        if applied.released.is_some() {
+            self.let_go_of_claim(claim);
+        }
         // A change passed over is the Origin's own news, whichever Outlook
         // the reader is turned toward.
         if matches!(event, ManagedEvent::ChangeSkipped) {
@@ -1916,13 +1924,9 @@ impl TuiState {
         self.adopt_workspace_paths(outlook, &event);
         self.adopt_checkout_state(outlook, &event);
         self.reconcile_questionnaire_catalog(outlook, &event);
-        self.note_departed_session(outlook, &event);
-        // Reachability is the Origin's own, whether or not the Outlook is
-        // turned toward it: a Remote that stops answering blocks what goes to
-        // that Remote and nothing else. The two events that say nothing but
-        // reachability are answered here in full, so the local Server's own
-        // recovery arm can never be reached by a Remote's loss.
-        self.model.take_origin_reachability(outlook, &event);
+        // The two events that say nothing but reachability, which the model
+        // has taken, are answered here in full for the listings, so the local
+        // Server's own recovery arm can never be reached by a Remote's loss.
         if let ManagedEvent::Recovering(_) = &event {
             self.model
                 .sidebar_mut()
@@ -1949,7 +1953,7 @@ impl TuiState {
             return;
         }
         if outlook == self.model.outlook() {
-            self.apply_managed_event(outlook, event);
+            self.apply_managed_event(outlook, event, &applied);
         } else if event.moves_the_session_catalog() {
             if self.model.sidebar().includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
@@ -1958,13 +1962,6 @@ impl TuiState {
                 self.apply_session_picker_catalog_event(outlook, &event);
             }
         }
-    }
-
-    /// Remembers a Session `origin`'s catalog says was deleted, so nothing
-    /// offers the way into it again — a Sidekick's name above a Prompt it sent
-    /// least of all.
-    fn note_departed_session(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        self.model.take_departure(origin, event);
     }
 
     /// The Session the Subsession row `row` of the open Transcript leads
@@ -2037,7 +2034,7 @@ impl TuiState {
         // A Remote this Client can no longer reach at all is past recovering:
         // leaving it in hand would go on refusing everything bound for it long
         // after a new Pairing had made it reachable again.
-        self.end_recovery(outlook);
+        self.apply_event(ClientEvent::OriginGone(outlook.clone()));
         self.sidebar.end_origin(self.model.sidebar_mut(), outlook);
         self.session_picker.end_origin(outlook);
     }
@@ -2050,27 +2047,20 @@ impl TuiState {
         self.outlook_workspaces.remove(outlook);
         self.outlook_execution_directories.remove(outlook);
         self.outlook_execution_checkouts.remove(outlook);
-        self.model.forget_landing_selection(outlook);
+        self.apply_event(ClientEvent::PairingEnded(outlook.clone()));
         self.workspace_paths.remove(outlook);
         self.remembered_execution_directories
             .retain(|(origin, _), _| origin != outlook);
     }
 
     fn settle_remote_failure(&mut self, message: String) {
-        let outlook = self.model.outlook().clone();
-        self.end_recovery(&outlook);
-        self.model.say(message);
-    }
-
-    /// An Origin answers again.
-    pub(super) fn end_recovery(&mut self, outlook: &Outlook) {
-        self.model.end_recovery(outlook);
+        self.apply_event(ClientEvent::RemoteFailed(message));
     }
 
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
     pub(super) fn present_recovery(&mut self, outlook: &Outlook) {
-        self.model.present_recovery(outlook);
+        self.apply_event(ClientEvent::GraceElapsed(outlook.clone()));
     }
 
     /// Every Origin whose loss is still waiting out its grace period.
@@ -2352,7 +2342,7 @@ impl TuiState {
 
     /// Applies an event of the catalog the Outlook is turned toward, or of
     /// the Client's own Server's lifecycle, heard from `origin`.
-    fn apply_managed_event(&mut self, origin: &Outlook, event: ManagedEvent) {
+    fn apply_managed_event(&mut self, origin: &Outlook, event: ManagedEvent, applied: &Applied) {
         // Every change the session-catalog stream reports leaves the Sidebar
         // asking the server for its listing again. What the change says is
         // taken in place below, so the frame is right before the answer lands;
@@ -2362,18 +2352,10 @@ impl TuiState {
         let outlook = self.model.outlook().clone();
         self.apply_sidebar_catalog_event(&outlook, &event);
         self.session_picker.take_catalog_event(&outlook, &event);
-        // What the lifecycle stream says of this machine's own Server's life is
-        // the model's to take first, whichever Outlook is on screen; the model
-        // takes nothing of it heard from a Remote's catalog, whose own loss is
-        // taken in `apply_origin_catalog`.
-        // A fatal error is the managed Client's own, whichever way it reached
-        // `Application`, so it is the Client's own Server's to take.
-        let lifecycle_origin = if matches!(event, ManagedEvent::Fatal(_)) {
-            &Outlook::Local
-        } else {
-            origin
-        };
-        let lifecycle = self.model.take_lifecycle(lifecycle_origin, &event);
+        // What the event says of this machine's own Server's life, and of the
+        // open Session, the model took first.
+        let _ = origin;
+        let lifecycle = applied.lifecycle.unwrap_or(Lifecycle::Unmoved);
         match event {
             ManagedEvent::Connecting => {
                 self.skill_catalog = None;
@@ -2394,33 +2376,16 @@ impl TuiState {
                     self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
-                    if self.new_worktree.is_some()
-                        && let Some(prompt_id) = self.model.pending_prompt_id()
-                    {
-                        self.fail_pending_submission(prompt_id, "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".into());
-                    }
                     self.questionnaires.discard_origin(self.model.outlook());
-                    if let Some(reference) = self.model.open().reference().cloned() {
-                        self.composers_mut()
-                            .recover_session_to_landing(reference.clone());
-                        self.forget_view(&reference);
-                        self.model.forget_steers_to(&reference);
+                    if let Some(reference) = &applied.ended {
+                        self.session_interactions.remove(reference);
                     }
-                    self.leave_session_route();
-                    self.model.forget_session_selections();
-                    self.model.block_session_events();
-                    self.model.say(if self.new_worktree.is_some() {
-                        "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".to_owned()
-                    } else {
-                        "Session ended because the shared server was replaced".to_owned()
-                    });
+                    self.forget_route_resolutions();
+                    self.opening_led = None;
+                    self.leave_route_surfaces();
                     self.sync_composer_completion();
                 }
-                let landing_in_view = self.model.open().projection().is_none()
-                    && *self.model.outlook() == Outlook::Local;
-                self.model
-                    .take_server_landing_selection(health.landing_agent_selection.clone());
-                if landing_in_view {
+                if applied.landing_selection_taken {
                     self.model_picker
                         .refocus(self.model.landing_agent_selection());
                 }
@@ -2430,8 +2395,8 @@ impl TuiState {
                 self.onboarding.forget_recheck();
                 self.learn_onboarded(onboarded);
             }
-            ManagedEvent::SettingsSnapshot(snapshot) => {
-                self.adopt_settings(snapshot);
+            ManagedEvent::SettingsSnapshot(_) => {
+                self.adopt_settings(applied.diagnostics.clone().unwrap_or_default());
                 self.offer_onboarding();
             }
             // Within a connection a Server only ever comes to be onboarded, so
@@ -2483,7 +2448,13 @@ impl TuiState {
             | ManagedEvent::CheckoutStateChanged(_)
             | ManagedEvent::SessionCreated(_) => {}
             ManagedEvent::SessionDeleted(deleted) => {
-                self.remove_deleted_session(deleted.session_id);
+                self.questionnaires.discard_session(&SessionReference {
+                    origin: self.model.outlook().clone(),
+                    session_id: deleted.session_id,
+                });
+                if let Some(reference) = &applied.ended {
+                    self.session_ended_by_deletion(reference);
+                }
             }
             // Both listings took these above, pending Questionnaires among
             // them, without moving the picker's selection.
@@ -2528,15 +2499,10 @@ impl TuiState {
                     changed.description,
                 );
             }
-            ManagedEvent::SessionCatalogReconciled(snapshot) => {
-                if let Some(session_id) = self
-                    .model
-                    .open()
-                    .projection()
-                    .map(SessionProjection::session_id)
-                    && !snapshot.session_ids.contains(&session_id)
-                {
-                    self.remove_deleted_session(session_id);
+            ManagedEvent::SessionCatalogReconciled(_) => {
+                if let Some(reference) = &applied.ended {
+                    self.questionnaires.discard_session(reference);
+                    self.session_ended_by_deletion(reference);
                 }
             }
             ManagedEvent::Fatal(_) => {}
@@ -2589,14 +2555,11 @@ impl TuiState {
         }
     }
 
-    /// Takes a freshly pushed effective-settings snapshot as the whole truth
-    /// about what every Setting is worth, which is what makes an edit's round
-    /// trip — and not the keystroke that started it — move a settings row.
-    fn adopt_settings(&mut self, snapshot: SettingsSnapshot) {
-        // Session views already open keep the posture they opened at: a
-        // default is what a view starts from, not something that reaches back
-        // and moves what the reader is looking at.
-        let diagnostics = self.model.take_settings(snapshot);
+    /// Takes up a Settings snapshot the model has just taken as the whole
+    /// truth about what every Setting is worth, which is what makes an edit's
+    /// round trip — and not the keystroke that started it — move a settings
+    /// row, and tells the reader of the problems the Server found in it.
+    fn adopt_settings(&mut self, diagnostics: Vec<SettingsDiagnostic>) {
         // The Settings the Sidebar draws under are the ones that act on
         // arrival rather than on the next view opened, because the frames it
         // governs may be on screen already — and so do the picker's.
@@ -2721,29 +2684,14 @@ impl TuiState {
         ApplicationTransition::MarkOnboarded
     }
 
-    fn remove_deleted_session(&mut self, deleted_session_id: SessionId) {
-        self.questionnaires.discard_session(&SessionReference {
-            origin: self.model.outlook().clone(),
-            session_id: deleted_session_id,
-        });
-        let Some(reference) = self
-            .model
-            .open()
-            .reference()
-            .filter(|reference| reference.session_id == deleted_session_id)
-            .cloned()
-        else {
-            return;
-        };
-        self.composers_mut().discard_session(reference.clone());
-        self.forget_view(&reference);
-        self.model.forget_submissions_to(&reference);
-        self.model.forget_selections_of(&reference);
-        self.leave_session_route();
-        self.model.block_session_events();
-        self.model.close_command_mode();
-        self.model
-            .say("Session ended because it was deleted".to_owned());
+    /// What the TUI gives up as the model ends the open Session `reference`
+    /// because it was deleted: the interaction kept for it, and what its own
+    /// surfaces held of the route.
+    fn session_ended_by_deletion(&mut self, reference: &SessionReference) {
+        self.session_interactions.remove(reference);
+        self.forget_route_resolutions();
+        self.opening_led = None;
+        self.leave_route_surfaces();
         self.model_picker
             .refocus(self.model.landing_agent_selection());
         self.sync_composer_completion();
@@ -2760,8 +2708,9 @@ impl TuiState {
         }
     }
 
-    /// Lands `event` on the open Session through the model, and answers what
-    /// it came to: an update the Session already holds, or any event while
+    /// Lands `event` on the open Session through the model's two steps of a
+    /// landing, with the TUI's own work between them, and answers what it
+    /// came to: an update the Session already holds, or any event while
     /// Session events are blocked, is passed over with all it would set off.
     fn apply_session(&mut self, event: SessionEvent) -> Result<SessionEventTaken> {
         // Any claim this client was drawing is answered by a Session arriving,
@@ -2769,10 +2718,15 @@ impl TuiState {
         // before the model holds that Session, so the Landing it gives back is
         // taken while the Landing's own composer is the one in view.
         if self.model.session_event_releases_claim(&event) {
-            let claim = self.model.provisional_reference();
-            self.let_go_of_claim(claim);
+            self.let_go_of_any_claim();
         }
-        let taken = self.model.take_session_event(event)?;
+        let taken = self.model.take_landing(event)?;
+        self.finish_landing(taken)
+    }
+
+    /// What the TUI does between the model's two steps of a landing, and the
+    /// second step.
+    fn finish_landing(&mut self, taken: SessionEventTaken) -> Result<SessionEventTaken> {
         // The open Session is on the Server the Outlook names, and an update
         // passing over a change says that Server is newer, whether or not
         // the rest of it lands.
@@ -2788,38 +2742,16 @@ impl TuiState {
             if let Some(left) = &taken.left_workspace {
                 self.follow_move(left);
             }
-        } else {
-            if let Some(left) = &taken.left_workspace {
-                self.sync_composer_completion();
-                self.follow_move(left);
-            }
-            // Once a Move has settled however it did, what was said of it
-            // waiting no longer holds; and one that could not apply is told
-            // to whoever is viewing the Session, beside the row recording it.
-            if taken.moves_settled_to.iter().any(|destination| {
-                self.model.composer_line()
-                    == Some(move_pending_acknowledgement(destination).as_str())
-            }) {
-                self.model.clear_composer_line();
-            }
-            if let Some(failure) = &taken.move_failed {
-                self.model.say(format!(
-                    "The move to {} failed: {}",
-                    super::sidebar::workspace_name(&failure.destination),
-                    failure
-                        .error
-                        .as_deref()
-                        .unwrap_or("Shaman could not apply it")
-                ));
-            }
+        } else if let Some(left) = &taken.left_workspace {
+            self.sync_composer_completion();
+            self.follow_move(left);
         }
-        self.reconcile_live_output_starts();
-        self.model.reconcile_submissions(&taken);
+        let facts = self.client_facts();
+        self.model.settle_landing(&taken, facts);
         if taken.agent_selection_changed {
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
         }
-        self.reconcile_command_mode();
         self.reconcile_subagent_picker();
         Ok(taken)
     }
@@ -2829,30 +2761,7 @@ impl TuiState {
     /// while, and until the Server answers nothing else on screen says the
     /// Move was heard.
     pub(super) fn is_moving(&self, session: &SessionReference) -> bool {
-        self.moves_in_flight.contains(session)
-    }
-
-    /// Takes the Server's answer to one Move asked of `session`, whatever it
-    /// was.
-    fn move_answered(&mut self, session: &SessionReference) {
-        if let Some(index) = self
-            .moves_in_flight
-            .iter()
-            .position(|moving| moving == session)
-        {
-            self.moves_in_flight.swap_remove(index);
-        }
-    }
-
-    /// Whether the open Session's Transcript holds the Move `activity_id`
-    /// settled.
-    fn move_has_settled(&self, activity_id: crate::protocol::ActivityId) -> bool {
-        self.model.open().projection().is_some_and(|session| {
-            session.snapshot().activities.iter().any(|activity| {
-                activity.id() == activity_id
-                    && activity.status() != Some(crate::protocol::ActivityStatus::Active)
-            })
-        })
+        self.model.is_moving(session)
     }
 
     /// Takes the Client's current Workspace to where the open Session now
@@ -2935,9 +2844,11 @@ impl TuiState {
             self.questionnaires
                 .reconcile_submission(&reference, questionnaire.id, &snapshot);
         }
-        self.model.unblock_session_events();
-        self.apply_session(SessionEvent::snapshot(snapshot))
-            .map(drop)
+        // Attaching takes the stream's events again, so a claim standing is
+        // answered by the Session it lands.
+        self.let_go_of_any_claim();
+        let taken = self.model.take_attached(snapshot)?;
+        self.finish_landing(taken).map(drop)
     }
 
     /// What a Session landing as the main view's sets off in the TUI, once
@@ -2962,104 +2873,12 @@ impl TuiState {
             self.context_overlay.close();
         }
         self.ensure_interaction(reference.clone());
-        self.model.clear_composer_line();
         // The snapshot is the route as much as the projection: a Session
         // reached without an optimistic opening — one just created, or one
         // picked from an overlay — arrives as both at once.
         self.aside.note_opened(reference);
         self.stop_opening_loading();
-        self.transcript_generation = self.transcript_generation.wrapping_add(1);
         self.sync_composer_completion();
-    }
-
-    /// Records the first client-side sighting of every Active Command and
-    /// Tool Call, and forgets clocks for those that settled or left the
-    /// visible Session.
-    fn reconcile_live_output_starts(&mut self) {
-        let active = self
-            .model
-            .open()
-            .projection()
-            .into_iter()
-            .flat_map(|session| &session.snapshot().activities)
-            .filter(|activity| streams_live_output(activity))
-            .map(Activity::id)
-            .collect::<HashSet<_>>();
-        self.live_outputs_started_at
-            .retain(|activity_id, _| active.contains(activity_id));
-        let now = self.presentation_clock.now();
-        for activity_id in active.iter().copied() {
-            self.live_outputs_started_at
-                .entry(activity_id)
-                .or_insert(now);
-        }
-        if let Some(view) = self.current_view() {
-            view.retain_automatic_promotions(&active);
-        }
-    }
-
-    fn promote_aged_live_outputs(&mut self) {
-        let Some(threshold_ms) = self
-            .model
-            .settings()
-            .transcript
-            .command_auto_expand
-            .after_millis()
-        else {
-            return;
-        };
-        let Some(session) = self.model.open().projection() else {
-            return;
-        };
-        let Some(view) = self
-            .model
-            .open()
-            .reference()
-            .and_then(|reference| self.model.view(reference))
-        else {
-            return;
-        };
-        let now = self.presentation_clock.now();
-        // Only a promotion still owed is left to decide. An Activity already
-        // carrying an override — the promotion an earlier tick made, or a Fold
-        // step the reader set by hand, which no promotion overrides — has had
-        // its answer, so a long-running Command costs nothing per tick once it
-        // has grown.
-        let ready = self
-            .live_outputs_started_at
-            .iter()
-            .filter(|(activity_id, started_at)| {
-                now.saturating_duration_since(**started_at).as_millis() >= u128::from(threshold_ms)
-                    && view.can_auto_promote(**activity_id)
-            })
-            .map(|(activity_id, _)| *activity_id)
-            .collect::<Vec<_>>();
-        if ready.is_empty() {
-            return;
-        }
-        // Only a member the reader can see grows: a Command hidden in a
-        // collapsed Group stays hidden, and grows once the reader opens the
-        // Group it is in. Until then its promotion stays owed, and the reading
-        // that keeps it waiting is kept with it rather than planned again
-        // each tick.
-        let visible = view.read(|folds, groups, turns| {
-            self.model.transcript_plan().live_outputs(
-                self.transcript_generation,
-                session.snapshot(),
-                TranscriptDisclosure {
-                    folds,
-                    groups,
-                    turns,
-                    visibility: ActivityVisibility::of(&self.model.settings().transcript),
-                    grouping: Grouping::of(&self.model.settings().transcript),
-                },
-            )
-        });
-        for activity_id in ready.into_iter().filter(|id| visible.contains(id)) {
-            // Peek is the live-tail presentation for an Active Command or
-            // Tool Call; Expanded remains reserved for manual disclosure.
-            view.auto_promote(activity_id);
-        }
     }
 
     fn has_text_selection(&self) -> bool {
@@ -3074,7 +2893,7 @@ impl TuiState {
     /// Session the main view has open — loaded or not. A draft is the
     /// reader's, not the snapshot's, so it is taken and kept under the target
     /// from the first moment.
-    fn composer_key(&self) -> ComposerKey {
+    fn composer_key(&self) -> DraftKey {
         self.model.draft_in_view()
     }
 
@@ -3259,11 +3078,11 @@ impl TuiState {
         let snapshot = self.model.open().projection()?.snapshot();
         let reference = self.model.open().reference()?;
         let view = self.model.view(reference)?;
-        let provisional = self.provisional_prompts(snapshot.session.id);
+        let provisional = self.pending_prompts(snapshot.session.id);
         Some(view.read(|folds, groups, turns| {
             self.transcript_cache.view_with_model_names(
                 self.model.transcript_plan(),
-                self.transcript_generation,
+                self.model.transcript_generation(),
                 snapshot,
                 &provisional.iter().collect::<Vec<_>>(),
                 TranscriptDisclosure {
@@ -3375,12 +3194,6 @@ impl TuiState {
         self.model.view(&session)
     }
 
-    /// Lets go of both halves of the view `session` names.
-    fn forget_view(&mut self, session: &SessionReference) {
-        self.session_interactions.remove(session);
-        self.model.drop_view(session);
-    }
-
     /// The attached Session's interaction state, created if this is the first
     /// thing to reach for it.
     fn current_interaction(&mut self) -> Option<&SessionInteraction> {
@@ -3456,7 +3269,12 @@ impl TuiState {
         {
             return Some(SemanticCommandId::QuestionnaireOpen.on_questionnaire(id));
         }
-        let view = self.current_view()?;
+        self.current_view()?;
+        let press = UnitPress {
+            on_marker: start.marker_row == Some(row),
+            on_header: start.is_header(row),
+            hides_content: start.hides_content,
+        };
         match start.key {
             // The row beneath a Questionnaire's own, naming the Sidekick that
             // answered it, is the way into the Sidekick's Session where that
@@ -3472,38 +3290,15 @@ impl TuiState {
             UnitKey::Activity(activity_id)
             | UnitKey::SidekickAnswer {
                 row: activity_id, ..
-            } => match start.fold {
-                FoldDisclosure::Staged(FoldStep::Folded) => {
-                    if start.hides_content {
-                        view.set_fold_step(activity_id, FoldStep::Peek);
-                    }
-                }
-                FoldDisclosure::Staged(FoldStep::Peek) => {
-                    if start.marker_row == Some(row) {
-                        view.set_fold_step(activity_id, FoldStep::Expanded);
-                    } else if start.is_header(row) {
-                        view.set_fold_step(activity_id, FoldStep::Folded);
-                    }
-                }
-                FoldDisclosure::Staged(FoldStep::Expanded) => {
-                    if start.is_header(row) {
-                        view.set_fold_step(activity_id, FoldStep::Folded);
-                    }
-                }
-                FoldDisclosure::Binary { folded } => {
-                    if start.hides_content {
-                        view.expand_activity(activity_id);
-                    } else if start.is_header(row) && !folded {
-                        view.fold_activity(activity_id);
-                    }
-                }
-            },
+            } => {
+                self.disclose(Disclosure::PressActivity {
+                    activity_id,
+                    fold: start.fold,
+                    press,
+                });
+            }
             UnitKey::Group(group_id) => {
-                if start.hides_content {
-                    view.expand_group(group_id);
-                } else if start.is_header(row) && !view.is_collapsed(group_id) {
-                    view.collapse_group(group_id);
-                }
+                self.disclose(Disclosure::PressGroup { group_id, press });
             }
             UnitKey::TurnFold(turn_id) => {
                 return Some(SemanticCommandId::TranscriptTurnToggle.on_turn(turn_id));
@@ -3538,39 +3333,34 @@ impl TuiState {
         None
     }
 
-    /// Flips the Session view between folded-by-default and expanded-by-default.
-    fn toggle_fold_posture(&mut self) {
-        if let Some(view) = self.current_view() {
-            view.toggle_fold_posture();
+    /// Hands what the reader did to how far the open Session's Transcript is
+    /// opened to the model, with the TUI's half of the view held.
+    fn disclose(&mut self, disclosure: Disclosure) {
+        if self.current_view().is_some() {
+            self.apply_reader(ReaderAct::Disclose(disclosure));
         }
     }
 
+    /// Flips the Session view between folded-by-default and expanded-by-default.
+    fn toggle_fold_posture(&mut self) {
+        self.disclose(Disclosure::ToggleFoldPosture);
+    }
+
     /// Flips the Session view between collapsed-by-default and
-    /// expanded-by-default Groups. With grouping off there is no Group to
-    /// flip, and a posture flipped unseen would only surprise the reader when
-    /// grouping came back, so the command does nothing.
+    /// expanded-by-default Groups, which the model refuses with grouping off.
     fn toggle_group_posture(&mut self) {
-        if Grouping::of(&self.model.settings().transcript) == Grouping::Off {
-            return;
-        }
-        if let Some(view) = self.current_view() {
-            view.toggle_group_posture();
-        }
+        self.disclose(Disclosure::ToggleGroupPosture);
     }
 
     /// Flips the Session view between folded-by-default and
     /// expanded-by-default Turn Folds.
     fn toggle_turn_posture(&mut self) {
-        if let Some(view) = self.current_view() {
-            view.toggle_turn_posture();
-        }
+        self.disclose(Disclosure::ToggleTurnPosture);
     }
 
     /// Flips one settled Turn between its marker and the work behind it.
     fn toggle_turn_fold(&mut self, turn_id: TurnId) {
-        if let Some(view) = self.current_view() {
-            view.toggle_turn(turn_id);
-        }
+        self.disclose(Disclosure::ToggleTurn(turn_id));
     }
 
     fn follow_latest(&mut self) {
@@ -3862,19 +3652,6 @@ impl TuiState {
         }
     }
 
-    /// Gives back the Prompt on its way, as the model does, letting go of the
-    /// claim it stood for where it did.
-    fn fail_pending_submission(&mut self, prompt_id: PromptId, error: String) {
-        let claim = self.model.provisional_reference();
-        if self
-            .model
-            .fail_pending_submission(prompt_id, error)
-            .is_some()
-        {
-            self.let_go_of_claim(claim);
-        }
-    }
-
     /// What the TUI does as the model takes a refusal of a Session this
     /// Client asked for: the claim `claim` named is let go of where the
     /// refusal gave the reader back to the Landing, and otherwise said
@@ -3901,13 +3678,12 @@ impl TuiState {
         if let Some(reference) = self.model.provisional_reference() {
             self.aside.stand_in_for(reference, title, false);
         }
-        self.transcript_generation = self.transcript_generation.wrapping_add(1);
     }
 
     /// The Prompts this Session draws in the Transcript's position as the user
     /// Messages they will become, as the model reads them.
-    pub(super) fn provisional_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
-        self.model.provisional_prompts(session_id)
+    pub(super) fn pending_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
+        self.model.pending_prompts(session_id)
     }
 
     /// What the TUI does as the reader is carried into their own claim on the
@@ -3918,7 +3694,6 @@ impl TuiState {
     fn provisional_session_begun(&mut self) {
         self.forget_route_resolutions();
         self.text_selection.set(None);
-        self.model.close_command_mode();
         let (Some(reference), Some(claim)) =
             (self.model.provisional_reference(), self.model.provisional())
         else {
@@ -3930,7 +3705,6 @@ impl TuiState {
         // The draft's thumbnails are the claim's own Prompt's.
         self.attachment_previews
             .carry_to(PreviewScope::Session(reference));
-        self.transcript_generation = self.transcript_generation.wrapping_add(1);
     }
 
     /// The origin-qualified reference a standing claim is keyed by. It names
@@ -3961,7 +3735,7 @@ impl TuiState {
                     .map(|binding| binding.attachment_id.clone()),
             );
             bound.extend(
-                self.provisional_prompts(snapshot.session.id)
+                self.pending_prompts(snapshot.session.id)
                     .into_iter()
                     .flat_map(|pending| pending.prompt.attachments)
                     .map(|binding| binding.attachment_id),
@@ -3980,13 +3754,10 @@ impl TuiState {
         bound
     }
 
-    /// Whether the Worktree the Landing intends has already been made for the
-    /// Session being created. The reader is standing in it, so the intent has
-    /// nothing left to say about what a submit would do.
     /// Where the Landing stands, as the model is handed it for a Prompt
     /// submitted from it.
-    fn landing_stand(&self) -> LandingStand {
-        LandingStand {
+    fn landing_place(&self) -> LandingPlace {
+        LandingPlace {
             execution_directory: self.execution_directory.clone(),
             execution_status: self.execution_status.clone(),
             new_worktree: self.new_worktree.clone(),
@@ -3996,6 +3767,9 @@ impl TuiState {
         }
     }
 
+    /// Whether the Worktree the Landing intends has already been made for the
+    /// Session being created. The reader is standing in it, so the intent has
+    /// nothing left to say about what a submit would do.
     pub(super) fn intent_already_prepared(&self) -> bool {
         self.model
             .intent_already_prepared(self.execution_directory.as_deref())
@@ -4003,15 +3777,6 @@ impl TuiState {
 
     pub(super) fn provisional_interaction(&self) -> Option<&SessionInteraction> {
         self.session_interaction(&self.provisional_reference()?)
-    }
-
-    /// Gives up a Provisional Session, as the model does, and what the TUI
-    /// kept for it.
-    fn abandon_provisional_session(&mut self) -> Option<ProvisionalSession> {
-        let claim = self.model.provisional_reference();
-        let abandoned = self.model.abandon_provisional_session()?;
-        self.let_go_of_claim(claim);
-        Some(abandoned)
     }
 
     /// Lets go of what the TUI kept for the claim `claim` names, however it
@@ -4023,7 +3788,6 @@ impl TuiState {
         }
         self.return_landing();
         self.aside.drop_stand_in();
-        self.transcript_generation = self.transcript_generation.wrapping_add(1);
     }
 
     /// The Session the Provisional Session draws as, built from what this
@@ -4055,7 +3819,7 @@ impl TuiState {
         let pending = PendingPrompt::users(provisional.prompt().clone());
         Some(self.transcript_cache.view_with_model_names(
             self.model.transcript_plan(),
-            self.transcript_generation,
+            self.model.transcript_generation(),
             snapshot,
             &[&pending],
             TranscriptDisclosure {
@@ -4090,8 +3854,8 @@ impl TuiState {
 
     /// What an interrupt's work stands on beyond the open Session's own
     /// snapshot, at this moment on the presentation clock.
-    fn interrupt_reach(&self) -> InterruptReach {
-        InterruptReach {
+    fn client_facts(&self) -> ClientFacts {
+        ClientFacts {
             subagents_working: !self.working_subagent_references().is_empty(),
             now: self.presentation_clock.now(),
         }
@@ -4106,11 +3870,6 @@ impl TuiState {
         since: crate::protocol::SessionTimestamp,
     ) -> bool {
         self.model.watch_stop_requested(session, since)
-    }
-
-    fn reconcile_command_mode(&mut self) {
-        let reach = self.interrupt_reach();
-        self.model.reconcile_command_mode(reach);
     }
 }
 
@@ -5852,13 +5611,8 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SessionOperationFailed { asked_from, error } => {
-                if self.state.model.open().reference() != asked_from.as_ref() {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                // A Watch stop that failed stopped nothing, so the gesture is
-                // offered again.
-                self.state.model.forget_watch_stop();
-                self.state.model.say(error);
+                self.state
+                    .apply_event(ClientEvent::SessionOperationFailed { asked_from, error });
                 Ok(ApplicationTransition::Continue)
             }
             // A Move that stands reaches this Client on the Session's own
@@ -5866,43 +5620,15 @@ impl Application {
             // One that waits, or changes nothing, is said beneath the composer
             // of the Session it was asked of, if that is still the one open.
             ApplicationEvent::SessionMoved { session, outcome } => {
-                use crate::protocol::MoveOutcome;
-                self.state.move_answered(&session);
-                if self.state.model.open().reference() != Some(&session) {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                let acknowledged = match outcome {
-                    MoveOutcome::Moved { .. } => None,
-                    MoveOutcome::AlreadyThere { .. } => {
-                        Some("The session already works there.".to_owned())
-                    }
-                    MoveOutcome::PendingCancelled { .. } => Some(
-                        "The pending move is cancelled, and the session stays where it works."
-                            .to_owned(),
-                    ),
-                    // The Session's stream may have heard this Move settle
-                    // already, whose answer is then old news.
-                    MoveOutcome::Pending { session } => session
-                        .session
-                        .pending_move
-                        .filter(|pending| !self.state.move_has_settled(pending.activity_id))
-                        .map(|pending| move_pending_acknowledgement(&pending.destination.path)),
-                    MoveOutcome::Unknown => {
-                        Some("The move came to something this Shaman does not know.".to_owned())
-                    }
-                };
-                if acknowledged.is_some() {
-                    self.state.model.set_composer_line(acknowledged);
-                }
+                self.state.apply_event(ClientEvent::SessionMoved {
+                    session,
+                    outcome: Box::new(outcome),
+                });
                 Ok(ApplicationTransition::Continue)
             }
-            // Said beneath the composer of the Session the Move was asked of,
-            // if that is still the one open.
             ApplicationEvent::SessionMoveFailed { session, error } => {
-                self.state.move_answered(&session);
-                if self.state.model.open().reference() == Some(&session) {
-                    self.state.model.say(error);
-                }
+                self.state
+                    .apply_event(ClientEvent::SessionMoveFailed { session, error });
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::TitleProposalOffered { opening, offered } => {
@@ -5987,7 +5713,12 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if let Some(settings) = settings {
-                    self.state.adopt_settings(settings);
+                    let diagnostics = self
+                        .state
+                        .apply_event(ClientEvent::SettingsReported(Box::new(settings)))
+                        .diagnostics
+                        .unwrap_or_default();
+                    self.state.adopt_settings(diagnostics);
                 }
                 self.state
                     .serve_overlay
@@ -6487,13 +6218,13 @@ impl Application {
                     self.list_directory(ask)
                 })),
             ApplicationEvent::PromptAdmissionSucceeded { session, prompt_id } => {
-                self.apply_to_model(ModelEvent::PromptAdmitted { session, prompt_id })
+                self.apply_to_model(ClientEvent::PromptAdmitted { session, prompt_id })
             }
             ApplicationEvent::PromptAdmissionFailed {
                 session,
                 prompt_id,
                 error,
-            } => self.apply_to_model(ModelEvent::PromptAdmissionFailed {
+            } => self.apply_to_model(ClientEvent::PromptAdmissionFailed {
                 session,
                 prompt_id,
                 error,
@@ -6586,10 +6317,10 @@ impl Application {
                 prompt_id,
                 result,
             } => {
-                if !self
-                    .state
-                    .model
-                    .awaits_preparation(preparation_attempt(attempt_id), prompt_id)
+                let Some(attempt) = preparation_attempt(attempt_id) else {
+                    return Ok(ApplicationTransition::Continue);
+                };
+                if !self.state.model.awaits_preparation(attempt, prompt_id)
                     || self
                         .state
                         .new_worktree
@@ -6619,8 +6350,8 @@ impl Application {
                     intent.source = result.preparation.destination.clone();
                 }
                 let claim = self.state.model.provisional_reference();
-                let applied = self.state.model.apply(ModelEvent::CheckoutPrepared {
-                    attempt: preparation_attempt(attempt_id),
+                let applied = self.state.model.apply(ClientEvent::CheckoutPrepared {
+                    attempt,
                     prompt_id,
                     prepared: Prepared {
                         id: result.preparation.id,
@@ -6629,7 +6360,7 @@ impl Application {
                     },
                     error: result.error,
                 })?;
-                if applied.transition == ModelTransition::Continue {
+                if applied.transition == ClientTransition::Continue {
                     // Preparation refusals have the same retry affordance as
                     // creation refusals.
                     self.state.take_refusal(claim, applied.released);
@@ -6642,18 +6373,19 @@ impl Application {
                 prompt_id,
                 error,
             } => {
-                let attempt = preparation_attempt(attempt_id);
-                let awaited = self.state.model.awaits_preparation(attempt, prompt_id);
+                let Some(attempt) = preparation_attempt(attempt_id) else {
+                    return Ok(ApplicationTransition::Continue);
+                };
                 let claim = self.state.model.provisional_reference();
                 let applied = self
                     .state
                     .model
-                    .apply(ModelEvent::CheckoutPreparationFailed {
+                    .apply(ClientEvent::CheckoutPreparationFailed {
                         attempt,
                         prompt_id,
                         error,
                     })?;
-                if awaited {
+                if applied.answered {
                     self.state.take_refusal(claim, applied.released);
                     self.state.sync_composer_completion();
                 }
@@ -6665,12 +6397,14 @@ impl Application {
                 error,
             } => {
                 let claim = self.state.model.provisional_reference();
-                let applied = self.state.model.apply(ModelEvent::SessionCreationFailed {
+                let applied = self.state.model.apply(ClientEvent::SessionCreationFailed {
                     prompt_id,
                     code,
                     error,
                 })?;
-                self.state.take_refusal(claim, applied.released);
+                if applied.answered {
+                    self.state.take_refusal(claim, applied.released);
+                }
                 Ok(application_transition(applied.transition))
             }
             ApplicationEvent::SessionsListed { request, sessions } => {
@@ -7253,7 +6987,7 @@ impl Application {
         match self.state.relay_overlay.log_in_at(address) {
             RelayLoginLead::Now(act) => relay_login_transition(act),
             RelayLoginLead::Listing(request) => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 ApplicationTransition::ListRelays(request)
             }
         }
@@ -7814,7 +7548,7 @@ impl Application {
                     return ApplicationTransition::Continue;
                 }
                 self.state.worktree_picker.open(DestinationPurpose::Landing);
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 let request = self.current_workspace_request();
                 return self.resolve_worktree(WorkspaceResolutionSurface::WorktreeList, request);
             }
@@ -8126,12 +7860,14 @@ impl Application {
         destination: crate::protocol::MoveDestination,
     ) -> ApplicationTransition {
         self.state.close_move_pickers();
-        self.state.model.clear_composer_line();
-        self.state.moves_in_flight.push(session.clone());
-        ApplicationTransition::MoveSession {
-            session,
-            request: crate::protocol::MoveSessionRequest { destination },
-        }
+        application_transition(
+            self.state
+                .apply_reader(ReaderAct::MoveTo {
+                    session,
+                    destination,
+                })
+                .transition,
+        )
     }
 
     /// What a Workspace chosen on `origin`'s Server resolves as: the Client's
@@ -8301,7 +8037,7 @@ impl Application {
             .state
             .directory_browser
             .open(outlook, execution_directory, provenance);
-        self.state.model.close_command_mode();
+        self.state.close_composer_mode();
         self.list_directory(ask)
     }
 
@@ -8781,8 +8517,8 @@ impl Application {
     fn expand_paste(&mut self) -> ApplicationTransition {
         // Asked through the Leader, the command spends it whether or not a
         // paste stands at the cursor.
-        if matches!(self.state.model.command_mode(), CommandMode::Leader) {
-            self.state.model.close_command_mode();
+        if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
+            self.state.close_composer_mode();
         }
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
@@ -9041,34 +8777,32 @@ impl Application {
     /// routed here; any other command leaves the command mode alone.
     fn handle_command_mode_command(&mut self, command: CommandId) -> ApplicationTransition {
         let command = match command {
-            CommandId::BeginLeader => ModelCommand::BeginLeader,
-            CommandId::CloseCommandMode => ModelCommand::CloseCommandMode,
-            CommandId::OpenQueuedPrompts => ModelCommand::OpenQueuedPrompts,
+            CommandId::BeginLeader => ReaderAct::BeginLeader,
+            CommandId::CloseCommandMode => ReaderAct::CloseComposerMode,
+            CommandId::OpenQueuedPrompts => ReaderAct::OpenQueuedPrompts,
             CommandId::SelectPreviousQueuedPrompt => {
-                ModelCommand::SelectQueuedPrompt(QueuedPromptStep::Previous)
+                ReaderAct::SelectQueuedPrompt(QueuedPromptStep::Previous)
             }
             CommandId::SelectNextQueuedPrompt => {
-                ModelCommand::SelectQueuedPrompt(QueuedPromptStep::Next)
+                ReaderAct::SelectQueuedPrompt(QueuedPromptStep::Next)
             }
-            CommandId::PromoteSelectedPrompt => ModelCommand::PromoteSelectedPrompt,
-            CommandId::CancelSelectedPrompt => ModelCommand::CancelSelectedPrompt,
-            CommandId::RequestInterrupt => {
-                ModelCommand::RequestInterrupt(self.state.interrupt_reach())
-            }
+            CommandId::PromoteSelectedPrompt => ReaderAct::PromoteSelectedPrompt,
+            CommandId::CancelSelectedPrompt => ReaderAct::CancelSelectedPrompt,
+            CommandId::RequestInterrupt => ReaderAct::RequestInterrupt(self.state.client_facts()),
             CommandId::ConfirmInterrupt => return self.confirm_interrupt(),
             _ => return ApplicationTransition::Continue,
         };
-        self.apply_to_model(ModelEvent::Command(command))
+        self.apply_to_model(ClientEvent::Reader(command))
             .unwrap_or(ApplicationTransition::Continue)
     }
 
     fn confirm_interrupt(&mut self) -> ApplicationTransition {
         let claim = self.state.model.provisional_reference();
-        let reach = self.state.interrupt_reach();
+        let reach = self.state.client_facts();
         let Ok(applied) = self
             .state
             .model
-            .apply(ModelEvent::Command(ModelCommand::ConfirmInterrupt(reach)))
+            .apply(ClientEvent::Reader(ReaderAct::ConfirmInterrupt(reach)))
         else {
             return ApplicationTransition::Continue;
         };
@@ -9076,25 +8810,25 @@ impl Application {
             // The claim was still preparing its Worktree, and its Prompt is
             // back in the Landing's draft.
             self.state.let_go_of_claim(claim);
-            self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
             self.state.sync_composer_completion();
         }
-        if let ModelTransition::InterruptSession { session } = &applied.transition {
+        if let ClientTransition::InterruptSession { session } = &applied.transition {
             self.state.ensure_interaction(session.clone());
         }
         application_transition(applied.transition)
     }
 
     /// Takes the Session the Server made in place of the claim the client drew
-    /// for it, and answers with the interrupt the reader confirmed while there
-    /// was nothing yet to send it to.
+    /// for it, through the model's steps of a created Session with the TUI's
+    /// own work between them, and answers with the interrupt the reader
+    /// confirmed while there was nothing yet to send it to.
     ///
     /// A claim the reader has since left is not replaced: a newer route stands,
     /// and no late answer pulls them back to a Session they stopped waiting on.
     fn take_created_session(&mut self, snapshot: SessionSnapshot) -> Result<ApplicationTransition> {
         let claimed = self.state.model.provisional_reference();
         let claim = match self.state.model.take_created_session(&snapshot) {
-            CreationTaken::NotTheClaims => return Ok(ApplicationTransition::Continue),
+            CreationTaken::AnswersAnotherClaim => return Ok(ApplicationTransition::Continue),
             CreationTaken::Detached => {
                 self.state.new_worktree = None;
                 return Ok(ApplicationTransition::Continue);
@@ -9105,7 +8839,6 @@ impl Application {
             self.state.let_go_of_claim(claimed);
         }
         self.state.new_worktree = None;
-        self.state.model.unblock_session_events();
         let title = snapshot.title.clone();
         let answered = claim.is_some();
         self.state.apply_session(SessionEvent::snapshot(snapshot))?;
@@ -9119,15 +8852,9 @@ impl Application {
                 .attachment_previews
                 .carry_to(PreviewScope::Session(session));
         }
-        if let Some(claim) = claim.filter(ProvisionalSession::interrupt_intent)
-            && let Some(session) = self.state.model.open().reference().cloned()
-        {
-            self.state
-                .model
-                .await_withdrawal(&session, Some(claim.prompt().id));
-            return Ok(ApplicationTransition::InterruptSession { session });
-        }
-        Ok(ApplicationTransition::Continue)
+        Ok(application_transition(
+            self.state.model.send_held_interrupt(claim.as_ref()),
+        ))
     }
 
     fn submit_prompt(&mut self, delivery: PromptDelivery) -> ApplicationTransition {
@@ -9169,14 +8896,11 @@ impl Application {
         // The draft's Skills are resolved against what this Client knows of
         // its Catalog before the model reads whether they bar it.
         self.state.sync_composer_completion();
-        let landing = self.state.landing_stand();
+        let landing = self.state.landing_place();
         let Ok(applied) = self
             .state
             .model
-            .apply(ModelEvent::Command(ModelCommand::Submit {
-                delivery,
-                landing,
-            }))
+            .apply(ClientEvent::Reader(ReaderAct::Submit { delivery, landing }))
         else {
             return ApplicationTransition::Continue;
         };
@@ -9196,6 +8920,11 @@ impl Application {
             }
             Some(SubmissionOutcome::Admitted) => self.state.sync_composer_completion(),
             Some(SubmissionOutcome::Claimed { retried }) => {
+                // The intent the Worktree is asked for is kept as it was asked,
+                // the Prompt and the Provider written into it.
+                if let ClientTransition::PrepareCheckout { request, .. } = &applied.transition {
+                    self.state.new_worktree = Some(request.clone());
+                }
                 self.state.sync_composer_completion();
                 if retried {
                     if let (Some(claimed), Some(claim)) = (
@@ -9205,8 +8934,6 @@ impl Application {
                         let title = claim.prompt().text.trim().to_owned();
                         self.state.aside.stand_in_for(claimed, title, true);
                     }
-                    self.state.transcript_generation =
-                        self.state.transcript_generation.wrapping_add(1);
                 } else {
                     self.state.provisional_session_begun();
                 }
@@ -9216,25 +8943,10 @@ impl Application {
     }
 
     /// Asks the open Session's Provider to compact its context now, with
-    /// `instructions` for the summary where the reader gave any. What the
-    /// client already knows refuses it before anything is sent, each refusal
-    /// explained where the reader looks for one: no Session open yet — the
-    /// Landing, or a Provisional Session the server has yet to answer — a
-    /// Subagent's Session, and a Provider whose declared capability says no.
-    /// Everything else, the Session being idle above all, is the server's to
-    /// judge, and its typed refusal is explained when it answers.
+    /// `instructions` for the summary where the reader gave any, as the model
+    /// decides; what the Provider declares against it is read off its
+    /// declared capability here, the Provider registry being Shaman's own.
     fn compact_open_session(&mut self, instructions: Option<String>) -> ApplicationTransition {
-        let Some(session) = self.state.open_session_for(
-            "This session has not started yet, so there is nothing to compact",
-            "Open a session to compact its context",
-        ) else {
-            return ApplicationTransition::Continue;
-        };
-        if self.state.open_subagent_parent().is_some() {
-            return self
-                .state
-                .refuse("A subagent's context is compacted only when its provider chooses to");
-        }
         let provider = self
             .state
             .model
@@ -9246,19 +8958,15 @@ impl Application {
                     .iter()
                     .find(|provider| provider.id == selection.provider)
             });
-        if let Some(provider) = provider
-            && let Some(refused) = provider.manual_compaction.refusal(instructions.is_some())
-        {
-            return self.state.refuse(&compaction_refusal_text(
-                refused,
-                Some(&provider.display_name),
-            ));
-        }
-        self.state.model.clear_composer_line();
-        ApplicationTransition::CompactSession {
-            session,
-            request: crate::protocol::CompactSessionRequest { instructions },
-        }
+        let refusal = provider
+            .and_then(|provider| provider.manual_compaction.refusal(instructions.is_some()))
+            .map(compaction_refusal);
+        let act = ReaderAct::Compact {
+            instructions,
+            refusal,
+            provider: provider.map(|provider| provider.display_name.to_string()),
+        };
+        application_transition(self.state.apply_reader(act).transition)
     }
 
     /// Asks the open Session's Server to Move it to `path`, which that
@@ -9267,21 +8975,15 @@ impl Application {
     /// Client viewing the Session on its own stream, this one included, so
     /// only a refusal comes back here.
     fn move_open_session(&mut self, path: Option<String>) -> ApplicationTransition {
-        let Some(session) = self.state.open_session_for(
-            "This session has not started yet, so it has nowhere to move from",
-            "Open a session to move it",
-        ) else {
-            return ApplicationTransition::Continue;
-        };
-        if self.state.open_session_is_sidekicks() {
-            return self.state.refuse(
-                "A sidekick's session never moves: the sidekick workspace is what makes it one",
-            );
+        let sidekicks = self.state.open_session_is_sidekicks();
+        let applied = self.state.apply_reader(ReaderAct::Move {
+            path: path.map(PathBuf::from),
+            sidekicks,
+        });
+        if let Some(session) = applied.opens_move_picker {
+            return self.open_move_picker(session);
         }
-        match path {
-            Some(path) => self.issue_move_to(session, PathBuf::from(path)),
-            None => self.open_move_picker(session),
-        }
+        application_transition(applied.transition)
     }
 
     /// Opens the Move picker on `session`, and reads it.
@@ -9605,7 +9307,7 @@ impl Application {
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
             || self.state.open_subagent_parent().is_some()
-            || !matches!(self.state.model.command_mode(), CommandMode::Composer)
+            || !matches!(self.state.model.composer_mode(), ComposerMode::Draft)
         {
             return ApplicationTransition::Continue;
         }
@@ -9664,8 +9366,8 @@ impl Application {
         }
         self.state.clipboard_pastes.begin_upload(paste);
         let origin = match &draft {
-            ComposerKey::Session(session) => session.origin.clone(),
-            ComposerKey::Landing => self.state.model.outlook().clone(),
+            DraftKey::Session(session) => session.origin.clone(),
+            DraftKey::Landing => self.state.model.outlook().clone(),
         };
         ApplicationTransition::UploadAttachment { paste, origin, png }
     }
@@ -9770,7 +9472,6 @@ impl Application {
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
                 self.state.apply(event);
-                self.state.reconcile_command_mode();
                 if resolve_launch {
                     self.state.initial_context_resolved = true;
                     let request_id = self
@@ -9831,15 +9532,16 @@ impl Application {
     /// be submitted there fails with `message`, and an open Session's composer
     /// and interaction state come home rather than stranding.
     fn leave_current_remote(&mut self, outlook: &Outlook, message: &str) {
-        if let Some(prompt_id) = self.state.model.submission_pending_to(outlook) {
-            self.state
-                .fail_pending_submission(prompt_id, message.to_owned());
+        let claim = self.state.model.provisional_reference();
+        let applied = self.state.apply_event(ClientEvent::RemoteLeft {
+            origin: outlook.clone(),
+            message: message.to_owned(),
+        });
+        if applied.released.is_some() {
+            self.state.let_go_of_claim(claim);
         }
-        if let Some(reference) = self.state.model.open().reference().cloned() {
-            self.state
-                .composers_mut()
-                .recover_session_to_landing(reference.clone());
-            self.state.forget_view(&reference);
+        if let Some(reference) = &applied.ended {
+            self.state.session_interactions.remove(reference);
         }
         self.state.turn_outlook(Outlook::Local);
     }
@@ -9881,7 +9583,6 @@ impl Application {
         }
         let had_session = self.state.model.open().projection().is_some();
         self.state.apply_origin_catalog(&outlook, event);
-        self.state.reconcile_command_mode();
         if had_session && self.state.model.open().projection().is_none() {
             Ok(ApplicationTransition::SessionEnded)
         } else {
@@ -9993,17 +9694,17 @@ impl Application {
         &mut self,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        self.apply_to_model(ModelEvent::LandingAgentSelectionConfirmed(selection))
+        self.apply_to_model(ClientEvent::LandingAgentSelectionConfirmed(selection))
     }
 
     fn fail_landing_agent_selection(&mut self, error: String) -> Result<ApplicationTransition> {
-        self.apply_to_model(ModelEvent::LandingAgentSelectionConfirmationFailed(error))
+        self.apply_to_model(ClientEvent::LandingAgentSelectionConfirmationFailed(error))
     }
 
     /// Hands `event` to the model's one entrance, where the TUI has nothing
     /// of its own to do but let go of a claim the event let go of, and asks
     /// of a Server what the model asks.
-    fn apply_to_model(&mut self, event: ModelEvent) -> Result<ApplicationTransition> {
+    fn apply_to_model(&mut self, event: ClientEvent) -> Result<ApplicationTransition> {
         let claim = self.state.model.provisional_reference();
         let applied = self.state.model.apply(event)?;
         if applied.released.is_some() {
@@ -10017,7 +9718,7 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        self.apply_to_model(ModelEvent::AgentSelectionUpdated {
+        self.apply_to_model(ClientEvent::AgentSelectionUpdated {
             operation_id,
             selection,
         })
@@ -10028,7 +9729,7 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         error: String,
     ) -> Result<ApplicationTransition> {
-        self.apply_to_model(ModelEvent::AgentSelectionUpdateFailed {
+        self.apply_to_model(ClientEvent::AgentSelectionUpdateFailed {
             operation_id,
             error,
         })
@@ -10613,7 +10314,7 @@ impl Application {
                         .sidebar
                         .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
-                    self.state.model.close_command_mode();
+                    self.state.close_composer_mode();
                     self.state
                         .navigate_composer(|composers, key| composers.place_cursor(key, target));
                 }
@@ -10631,7 +10332,7 @@ impl Application {
                         .sidebar
                         .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
-                    self.state.model.close_command_mode();
+                    self.state.close_composer_mode();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -10644,12 +10345,12 @@ impl Application {
             SemanticCommandId::ApplicationExit => Ok(ApplicationTransition::Exit),
             SemanticCommandId::ConnectOpen => {
                 self.state.connect_overlay.open();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => {
                 let machines = self.state.connect_overlay.open_invite_entry();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
@@ -10792,7 +10493,7 @@ impl Application {
             }
             SemanticCommandId::ServeOpen => {
                 let request = self.state.serve_overlay.open();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginServing { request })
             }
             SemanticCommandId::ServePrevious => {
@@ -10872,7 +10573,7 @@ impl Application {
             }
             SemanticCommandId::OnboardingOpen => {
                 self.state.open_onboarding(Opening::Requested);
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersPrevious => {
@@ -10962,7 +10663,7 @@ impl Application {
             }
             SemanticCommandId::RelayOpen => {
                 let request = self.state.relay_overlay.open();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::ListRelays(request))
             }
             SemanticCommandId::RelayPrevious => {
@@ -11042,7 +10743,7 @@ impl Application {
                     provider_scope,
                     ModelPickerPurpose::AgentSelection,
                 );
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::ListModels(request))
             }
             SemanticCommandId::ApprovalPostureOpen => {
@@ -11056,7 +10757,7 @@ impl Application {
                         .map(|posture| posture.value)
                 }) {
                     self.state.approval_posture_picker.open(posture);
-                    self.state.model.close_command_mode();
+                    self.state.close_composer_mode();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -11099,7 +10800,7 @@ impl Application {
                     &self.theme_catalog,
                 );
                 self.resolve_theme();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             command @ (SemanticCommandId::ModelOptions
@@ -11139,7 +10840,7 @@ impl Application {
             }
             SemanticCommandId::SessionList => {
                 let listing = self.state.session_picker.open();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(Self::session_picker_listing_transition(listing))
             }
             SemanticCommandId::ApprovalOpen => {
@@ -11305,7 +11006,7 @@ impl Application {
                     .state
                     .workspace_picker
                     .open(DestinationPurpose::Landing);
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::ListWorkspaces(request))
             }
             SemanticCommandId::WorkspaceBrowse => Ok(self.open_directory_browser()),
@@ -11324,17 +11025,17 @@ impl Application {
             }
             SemanticCommandId::TranscriptFoldsToggle => {
                 self.state.toggle_fold_posture();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::TranscriptGroupsToggle => {
                 self.state.toggle_group_posture();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::TranscriptTurnsToggle => {
                 self.state.toggle_turn_posture();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::SubagentBrowse => {
@@ -11426,7 +11127,7 @@ impl Application {
             // What was typed after `/compact` rides as the invocation's text,
             // the instructions for the summary; a bare `/compact` names none.
             SemanticCommandId::SessionCompact => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 let instructions = match invocation.subject {
                     SemanticSubject::Text(text) => Some(text),
                     _ => None,
@@ -11436,7 +11137,7 @@ impl Application {
             // What was typed after `/move` is the destination, read by the
             // Session's Server; a bare `/move` names none.
             SemanticCommandId::SessionMove => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 let path = match invocation.subject {
                     SemanticSubject::Text(text) => Some(text),
                     _ => None,
@@ -11444,7 +11145,7 @@ impl Application {
                 Ok(self.move_open_session(path))
             }
             SemanticCommandId::SessionContext => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(self.read_open_session_context())
             }
             SemanticCommandId::ContextScrollUp => {
@@ -11468,7 +11169,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::MetricsShow => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 self.state.model.clear_composer_line();
                 // A selection left beneath would take the first Esc or Ctrl+C
                 // ahead of the view, which nothing on screen could explain.
@@ -11654,7 +11355,7 @@ impl Application {
             // so on the Landing there is nothing to set aside and the view
             // stays put.
             command @ (SemanticCommandId::SessionSettle | SemanticCommandId::SessionUnsettle) => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 let settled = command == SemanticCommandId::SessionSettle;
                 let named = match invocation.subject {
                     SemanticSubject::Session(session) => Some(session),
@@ -11682,7 +11383,7 @@ impl Application {
             // since no Icon Shaman derives, stores, or draws would ever show
             // through a Catalog choice made while they are hidden.
             SemanticCommandId::SessionIconChoose => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Session(session) = invocation.subject
                 {
@@ -11698,7 +11399,7 @@ impl Application {
             // build the invocation with one. Inert while Icons are off, for
             // the same reason choosing a Session's Icon is.
             SemanticCommandId::WorkspaceIconChoose => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Workspace {
                         origin,
@@ -11718,7 +11419,7 @@ impl Application {
             // choosing a Session's Icon is, and for Local, which no Remote
             // record stands for.
             SemanticCommandId::RemoteIconChoose => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Origin(Outlook::Remote(name)) = invocation.subject
                 {
@@ -11731,7 +11432,7 @@ impl Application {
             // `/rename` is the Title itself: set at once where it can stand as
             // written, and otherwise opened in the dialog to be put right.
             SemanticCommandId::SessionRename => {
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 let (named, written) = match invocation.subject {
                     SemanticSubject::Session(session) => (Some(session), None),
                     SemanticSubject::Text(text) => (self.session_reference(), Some(text)),
@@ -11836,7 +11537,7 @@ impl Application {
                     let entries = self.aside_focus_entries();
                     self.state.aside.seed_focus(&entries);
                 }
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::AsideLeave => {
@@ -11873,7 +11574,7 @@ impl Application {
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(self.take_session_listing_transition())
             }
             SemanticCommandId::SidebarFocus => {
@@ -11887,7 +11588,7 @@ impl Application {
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 Ok(self.take_session_listing_transition())
             }
             SemanticCommandId::RemoteRetry => Ok(match invocation.subject {
@@ -11967,23 +11668,11 @@ impl Application {
     /// and still working if it is mid-Turn. Only this client stops watching
     /// it, which is why nothing is asked before it happens.
     fn open_landing(&mut self) -> ApplicationTransition {
-        let inherited_selection = self.state.agent_selection().cloned();
-        let source = self.state.composer_key();
-        self.state.composers_mut().clear(source);
-        self.state.composers_mut().clear(ComposerKey::Landing);
-        self.state.model.clear_composer_line();
-        self.state.model.close_command_mode();
-        let detached = self.state.leave_session_route();
-        if detached {
-            self.state
-                .model
-                .land_with_agent_selection(inherited_selection);
-        }
-        if detached {
-            self.state.model.block_session_events();
-        } else {
-            self.state.model.unblock_session_events();
-        }
+        self.state.forget_route_resolutions();
+        self.state.opening_led = None;
+        self.state.let_go_of_any_claim();
+        self.state.apply_reader(ReaderAct::OpenLanding);
+        self.state.leave_route_surfaces();
         self.state.abandon_pending_attach();
         self.state.sync_composer_completion();
         // Detaching whether or not a Session was on screen: a Session being
@@ -12007,7 +11696,7 @@ impl Application {
         let mutation = match command {
             SemanticCommandId::SettingsOpen => {
                 self.state.settings_panel.open();
-                self.state.model.close_command_mode();
+                self.state.close_composer_mode();
                 None
             }
             SemanticCommandId::SettingsPrevious => {
@@ -12319,7 +12008,7 @@ impl Application {
         self.state.model.clear_composer_line();
         let request = self.state.model_picker.begin_refresh();
         self.reconcile_model_options(CatalogListing::InFlight);
-        self.state.model.close_command_mode();
+        self.state.close_composer_mode();
         ApplicationTransition::ListModels(request)
     }
 
@@ -12417,7 +12106,7 @@ impl Application {
         &mut self,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        self.apply_to_model(ModelEvent::Command(ModelCommand::ChooseAgentSelection(
+        self.apply_to_model(ClientEvent::Reader(ReaderAct::ChooseAgentSelection(
             selection,
         )))
     }
@@ -13008,7 +12697,7 @@ impl Application {
             // owns the keys, while a completion list left standing over the
             // composer does not.
             Some(SurfaceAboveInterventions::Sidebar) => {
-                if matches!(self.state.model.command_mode(), CommandMode::Leader) {
+                if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                     return command_for_leader_event(event);
                 }
                 return command_for_sidebar_event(event);
@@ -13016,7 +12705,7 @@ impl Application {
             // The Aside ranks beside the Sidebar, and holds the keys only
             // while the Sidebar does not.
             Some(SurfaceAboveInterventions::Aside) => {
-                if matches!(self.state.model.command_mode(), CommandMode::Leader) {
+                if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                     return command_for_leader_event(event);
                 }
                 return command_for_aside_event(event);
@@ -13030,7 +12719,7 @@ impl Application {
             .approvals
             .is_open(self.state.model.open().reference())
         {
-            if matches!(self.state.model.command_mode(), CommandMode::Leader) {
+            if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                 return command_for_leader_event(event);
             }
             if let Some(command) = super::approval::key(&event) {
@@ -13055,7 +12744,7 @@ impl Application {
             .questionnaires
             .is_open(self.state.model.open().reference())
         {
-            if matches!(self.state.model.command_mode(), CommandMode::Leader) {
+            if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                 return command_for_leader_event(event);
             }
             if let InputEvent::Paste(text) = &event {
@@ -13096,19 +12785,19 @@ impl Application {
             // is nothing left to stop (ADR 0030). Nothing else in this view
             // is interrupted from here.
             let monitoring = self.state.interrupt_target() == Some(InterruptTarget::Watches);
-            return match self.state.model.command_mode() {
+            return match self.state.model.composer_mode() {
                 // The Leader reaches the Aside — the way around a Subagent's
                 // tree — from inside it, and nothing else.
-                CommandMode::Leader => command_for_subagent_view_leader_event(event),
-                CommandMode::InterruptConfirmation { .. } if monitoring => {
+                ComposerMode::Leader => command_for_subagent_view_leader_event(event),
+                ComposerMode::InterruptConfirmation { .. } if monitoring => {
                     command_for_interrupt_confirmation_event(event)
                 }
                 _ if monitoring => command_for_monitoring_subagent_view_event(event),
                 _ => command_for_subagent_view_event(event),
             };
         }
-        match self.state.model.command_mode() {
-            CommandMode::Composer => {
+        match self.state.model.composer_mode() {
+            ComposerMode::Draft => {
                 if matches!(&event, InputEvent::Key(key)
                     if key.kind == KeyEventKind::Press
                         && key.code == KeyCode::Char('x')
@@ -13124,9 +12813,9 @@ impl Application {
                     command_for_terminal_event(event)
                 }
             }
-            CommandMode::Leader => command_for_leader_event(event),
-            CommandMode::QueuedPrompts { .. } => command_for_queued_prompt_event(event),
-            CommandMode::InterruptConfirmation { .. } => {
+            ComposerMode::Leader => command_for_leader_event(event),
+            ComposerMode::QueuedPrompts { .. } => command_for_queued_prompt_event(event),
+            ComposerMode::InterruptConfirmation { .. } => {
                 command_for_interrupt_confirmation_event(event)
             }
         }
@@ -13386,53 +13075,68 @@ impl Application {
         {
             self.update_text_selection_drag(press.pointer, rows);
         }
-        self.state.promote_aged_live_outputs();
-        self.state.reconcile_command_mode();
+        let facts = self.state.client_facts();
+        self.state.apply_event(ClientEvent::Tick(facts));
         self.state.spinner_frame = self.state.spinner_frame.wrapping_add(1);
     }
 }
 
 /// What the TUI asks of a Server for what the model asks of one.
-fn application_transition(transition: ModelTransition) -> ApplicationTransition {
+fn application_transition(transition: ClientTransition) -> ApplicationTransition {
     match transition {
-        ModelTransition::Continue => ApplicationTransition::Continue,
-        ModelTransition::AdmitPrompt { session, request } => {
+        ClientTransition::Continue => ApplicationTransition::Continue,
+        ClientTransition::AdmitPrompt { session, request } => {
             ApplicationTransition::AdmitPrompt { session, request }
         }
-        ModelTransition::PrepareCheckout {
+        ClientTransition::PrepareCheckout {
             attempt,
             prompt_id,
             request,
         } => ApplicationTransition::PrepareCheckout {
-            attempt_id: uuid::Uuid::from_u128(attempt.as_u128()),
+            attempt_id: uuid::Uuid::from_u64_pair(0, attempt.count()),
             prompt_id,
             request,
         },
-        ModelTransition::CreateSession(request) => ApplicationTransition::CreateSession(request),
-        ModelTransition::PromotePrompt { session, prompt_id } => {
+        ClientTransition::CreateSession(request) => ApplicationTransition::CreateSession(request),
+        ClientTransition::PromotePrompt { session, prompt_id } => {
             ApplicationTransition::PromotePrompt { session, prompt_id }
         }
-        ModelTransition::CancelPrompt { session, prompt_id } => {
+        ClientTransition::CancelPrompt { session, prompt_id } => {
             ApplicationTransition::CancelPrompt { session, prompt_id }
         }
-        ModelTransition::InterruptSession { session } => {
+        ClientTransition::InterruptSession { session } => {
             ApplicationTransition::InterruptSession { session }
         }
-        ModelTransition::ViewSession(session) => ApplicationTransition::ViewSession(session),
-        ModelTransition::ConfirmLandingAgentSelection(selection) => {
+        ClientTransition::CompactSession { session, request } => {
+            ApplicationTransition::CompactSession { session, request }
+        }
+        ClientTransition::MoveSession { session, request } => {
+            ApplicationTransition::MoveSession { session, request }
+        }
+        ClientTransition::ViewSession(session) => ApplicationTransition::ViewSession(session),
+        ClientTransition::ConfirmLandingAgentSelection(selection) => {
             ApplicationTransition::ConfirmLandingAgentSelection(selection)
         }
-        ModelTransition::UpdateAgentSelection { session, request } => {
+        ClientTransition::UpdateAgentSelection { session, request } => {
             ApplicationTransition::UpdateAgentSelection { session, request }
         }
     }
 }
 
-/// The model's token for the preparation a Worktree task carries as `attempt`.
-fn preparation_attempt(attempt: uuid::Uuid) -> PreparationAttempt {
-    PreparationAttempt::from_u128(attempt.as_u128())
+/// The model's preparation attempt a Worktree task carries as `attempt`, a
+/// UUID at the TUI's edge whose high half is empty, and `None` for any other,
+/// which is no attempt this Client made.
+fn preparation_attempt(attempt: uuid::Uuid) -> Option<PreparationAttempt> {
+    let (high, count) = attempt.as_u64_pair();
+    (high == 0).then(|| PreparationAttempt::from_count(count))
 }
 
+/// The one reading of a Workspace directory: the canonical path, which is how
+/// the server reads the Workspace it roots a Session at and the one it
+/// narrows a listing by, so the client and the server never hold two
+/// spellings of the same directory. A Workspace Shaman cannot read that way is
+/// not a reason to refuse to work in it, so the path stands as given where
+/// canonicalizing fails.
 fn workspace_reading(workspace: &Path) -> PathBuf {
     crate::paths::canonical(workspace).unwrap_or_else(|_| workspace.to_owned())
 }
@@ -13799,16 +13503,16 @@ pub(super) fn compaction_refusal_text(
     refusal: crate::provider::ManualCompactionRefusal,
     provider: Option<&str>,
 ) -> String {
+    shaman_client_model::compaction::compaction_refusal_text(compaction_refusal(refusal), provider)
+}
+
+/// The model's word for what a Provider declares against a Compaction.
+fn compaction_refusal(refusal: crate::provider::ManualCompactionRefusal) -> CompactionRefusal {
     use crate::provider::ManualCompactionRefusal;
-    let provider = provider.unwrap_or("This session's provider");
     match refusal {
-        ManualCompactionRefusal::Unsupported => {
-            format!(
-                "{provider} compacts only when it chooses to, so it can't be asked to compact now"
-            )
-        }
+        ManualCompactionRefusal::Unsupported => CompactionRefusal::Unsupported,
         ManualCompactionRefusal::InstructionsUnsupported => {
-            format!("{provider} takes no instructions for a compaction; send /compact on its own")
+            CompactionRefusal::InstructionsUnsupported
         }
     }
 }

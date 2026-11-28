@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::protocol::AttachmentId;
 
 use super::{
-    composer::{ComposerKey, DraftGeneration},
+    composer::{DraftGeneration, DraftKey},
     text_binding::BoundAttachment,
 };
 
@@ -38,7 +38,7 @@ pub(super) struct AttachmentChecks {
 /// with the label it stood as.
 #[derive(Clone, Debug)]
 pub(super) struct PendingCheck {
-    pub(super) draft: ComposerKey,
+    pub(super) draft: DraftKey,
     pub(super) generation: DraftGeneration,
     pub(super) recalled: Vec<BoundAttachment>,
 }
@@ -59,7 +59,7 @@ impl AttachmentChecks {
     /// Attachment to ask about, once each.
     pub(super) fn begin(
         &mut self,
-        draft: ComposerKey,
+        draft: DraftKey,
         generation: DraftGeneration,
         recalled: Vec<BoundAttachment>,
     ) -> (AttachmentCheckId, Vec<AttachmentId>) {
@@ -89,7 +89,7 @@ impl AttachmentChecks {
 
     /// Forgets every check asked for `draft`, whose answers no longer speak
     /// for the Server that draft goes to.
-    pub(super) fn forget(&mut self, draft: &ComposerKey) {
+    pub(super) fn forget(&mut self, draft: &DraftKey) {
         self.pending.retain(|_, pending| &pending.draft != draft);
     }
 }

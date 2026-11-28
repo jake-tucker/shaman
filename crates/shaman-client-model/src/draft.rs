@@ -116,6 +116,9 @@ impl Default for Draft {
             skill_issues: Vec::new(),
             highest_image_number: 0,
             highest_paste_number: 0,
+            // Every draft begins under a generation of its own, never shared
+            // with another: a Client keys its caret by generation, so two
+            // drafts sharing one would share a caret.
             generation: DraftGeneration::fresh(),
             handed_back: 0,
             session_directory: None,
@@ -359,7 +362,9 @@ impl Draft {
     /// leaving their labels as plain text. Skill Invocations stay bound.
     /// Answers those dropped from the draft's text, in text order, and then
     /// those dropped from history and the set-aside draft.
-    pub fn leave_attachments_behind(&mut self) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
+    pub(crate) fn leave_attachments_behind(
+        &mut self,
+    ) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
         let in_draft = self.demote_attachments(|_| true);
         let mut elsewhere = Vec::new();
         for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
@@ -743,7 +748,7 @@ impl Drafts {
 
     /// Hands the draft of a Session that cannot be reached to the Landing,
     /// with the Landing's own draft set in its history.
-    pub fn recover_session_to_landing(&mut self, session: SessionReference) {
+    pub(crate) fn recover_session_to_landing(&mut self, session: SessionReference) {
         let Some(mut recovered) = self.drafts.remove(&DraftKey::Session(session.clone())) else {
             return;
         };

@@ -1,17 +1,17 @@
-//! The Agent Selections a reader chooses, with no Server: choices in, what is
-//! asked of a Server and what the composer reads out.
+//! The Agent Selections a reader chooses, through the model's entrance with
+//! no Server: choices in, what is asked of a Server and what the composer
+//! reads out.
 
-use shaman_protocol::{AgentSelection, ModelId, Outlook, ProviderId, SessionRevision, Workspace};
-
-use super::*;
-use crate::{
-    events::SessionEvent,
-    fixtures::{root, snapshot},
+use shaman_protocol::{
+    AgentSelection, AgentSelectionOperationId, ModelId, Outlook, ProviderId, SessionReference,
+    SessionRevision,
 };
 
-fn model() -> ClientModel {
-    ClientModel::new(Workspace::directory(root().to_path_buf()))
-}
+use crate::{
+    client::ClientModel,
+    entrance::{ClientEvent, ClientTransition, ReaderAct},
+    fixtures::{act, apply, land, model, open_on, snapshot},
+};
 
 fn selection(model: &str) -> AgentSelection {
     AgentSelection {
@@ -21,124 +21,157 @@ fn selection(model: &str) -> AgentSelection {
     }
 }
 
-fn open(model: &mut ClientModel) -> SessionReference {
-    let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
-    model.open_route(reference.clone());
-    model.unblock_session_events();
-    model
-        .take_session_event(SessionEvent::snapshot(session))
-        .expect("a snapshot lands");
-    reference
+fn choose(model: &mut ClientModel, chosen: &str) -> ClientTransition {
+    act(model, ReaderAct::ChooseAgentSelection(selection(chosen))).transition
+}
+
+fn confirmed(model: &mut ClientModel, chosen: &str) -> ClientTransition {
+    apply(
+        model,
+        ClientEvent::LandingAgentSelectionConfirmed(selection(chosen)),
+    )
+    .transition
+}
+
+fn updated(
+    model: &mut ClientModel,
+    operation_id: AgentSelectionOperationId,
+    chosen: &str,
+) -> ClientTransition {
+    apply(
+        model,
+        ClientEvent::AgentSelectionUpdated {
+            operation_id,
+            selection: selection(chosen),
+        },
+    )
+    .transition
+}
+
+fn update(transition: ClientTransition) -> (SessionReference, AgentSelectionOperationId) {
+    match transition {
+        ClientTransition::UpdateAgentSelection { session, request } => {
+            (session, request.operation_id)
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
 }
 
 #[test]
 fn the_landing_takes_a_choice_at_once_and_asks_its_server_to_confirm_it() {
     let mut model = model();
 
-    let ask = model.choose_agent_selection(selection("fast"));
-
-    assert_eq!(ask, Some(SelectionAsk::ConfirmLanding(selection("fast"))));
+    assert_eq!(
+        choose(&mut model, "fast"),
+        ClientTransition::ConfirmLandingAgentSelection(selection("fast"))
+    );
     assert_eq!(model.agent_selection(), Some(&selection("fast")));
 }
 
 #[test]
 fn a_landing_choice_made_while_one_is_confirmed_is_asked_once_that_one_is_answered() {
     let mut model = model();
-    model.choose_agent_selection(selection("fast"));
+    choose(&mut model, "fast");
 
-    assert_eq!(model.choose_agent_selection(selection("deep")), None);
+    assert_eq!(choose(&mut model, "deep"), ClientTransition::Continue);
     assert_eq!(
-        model.take_landing_confirmation(selection("fast")),
-        Some(SelectionAsk::ConfirmLanding(selection("deep")))
+        confirmed(&mut model, "fast"),
+        ClientTransition::ConfirmLandingAgentSelection(selection("deep"))
     );
-    assert_eq!(model.take_landing_confirmation(selection("deep")), None);
+    assert_eq!(confirmed(&mut model, "deep"), ClientTransition::Continue);
     assert_eq!(model.landing_agent_selection(), Some(&selection("deep")));
 }
 
 #[test]
 fn a_refused_landing_choice_falls_back_to_the_last_confirmed_and_says_why() {
     let mut model = model();
-    model.choose_agent_selection(selection("fast"));
-    model.take_landing_confirmation(selection("fast"));
-    model.choose_agent_selection(selection("deep"));
+    choose(&mut model, "fast");
+    confirmed(&mut model, "fast");
+    choose(&mut model, "deep");
 
-    assert_eq!(
-        model.take_landing_confirmation_failure("no".to_owned()),
-        None
+    let applied = apply(
+        &mut model,
+        ClientEvent::LandingAgentSelectionConfirmationFailed("no".to_owned()),
     );
 
+    assert_eq!(applied.transition, ClientTransition::Continue);
     assert_eq!(model.landing_agent_selection(), Some(&selection("fast")));
     assert_eq!(model.composer_line(), Some("no"));
 }
 
 #[test]
 fn choices_for_an_open_session_go_one_at_a_time_and_the_newest_waiting_wins() {
-    let mut model = model();
-    let session = open(&mut model);
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
 
-    let Some(SelectionAsk::Update {
-        session: asked,
-        request,
-    }) = model.choose_agent_selection(selection("fast"))
-    else {
-        panic!("the open Session is asked");
-    };
-    assert_eq!(asked, session);
+    let (asked, first) = update(choose(&mut model, "fast"));
+    assert_eq!(asked, reference);
     assert!(model.selection_update_pending());
-    assert_eq!(model.choose_agent_selection(selection("middle")), None);
-    assert_eq!(model.choose_agent_selection(selection("deep")), None);
+    assert_eq!(choose(&mut model, "middle"), ClientTransition::Continue);
+    assert_eq!(choose(&mut model, "deep"), ClientTransition::Continue);
     assert_eq!(model.agent_selection(), Some(&selection("deep")));
 
-    let Some(SelectionAsk::Update { request: next, .. }) =
-        model.take_selection_update(request.operation_id, selection("fast"))
-    else {
-        panic!("the newest waiting choice is asked next");
-    };
-    assert_eq!(next.selection, selection("deep"));
+    let (_, next) = update(updated(&mut model, first, "fast"));
     assert_eq!(
-        model.take_selection_update(next.operation_id, selection("deep")),
-        None
+        updated(&mut model, next, "deep"),
+        ClientTransition::Continue
     );
     assert!(!model.selection_update_pending());
     assert_eq!(model.agent_selection(), Some(&selection("deep")));
 }
 
 #[test]
+fn a_refused_choice_for_an_open_session_is_said_and_a_newer_one_waiting_goes_instead() {
+    let mut model = open_on(&snapshot());
+    let (_, first) = update(choose(&mut model, "fast"));
+
+    let refused = apply(
+        &mut model,
+        ClientEvent::AgentSelectionUpdateFailed {
+            operation_id: first,
+            error: "unknown model".to_owned(),
+        },
+    );
+    assert_eq!(refused.transition, ClientTransition::Continue);
+    assert_eq!(model.composer_line(), Some("unknown model"));
+
+    let (_, second) = update(choose(&mut model, "fast"));
+    choose(&mut model, "deep");
+    let superseded = apply(
+        &mut model,
+        ClientEvent::AgentSelectionUpdateFailed {
+            operation_id: second,
+            error: "unknown model".to_owned(),
+        },
+    );
+    let (_, third) = update(superseded.transition);
+    assert_ne!(third, second);
+}
+
+#[test]
 fn a_stale_answer_moves_nothing() {
-    let mut model = model();
-    open(&mut model);
-    model.choose_agent_selection(selection("fast"));
+    let mut model = open_on(&snapshot());
+    choose(&mut model, "fast");
 
     assert_eq!(
-        model.take_selection_update(
-            shaman_protocol::AgentSelectionOperationId::new(),
-            selection("other")
-        ),
-        None
+        updated(&mut model, AgentSelectionOperationId::new(), "other"),
+        ClientTransition::Continue
     );
     assert!(model.selection_update_pending());
 }
 
 #[test]
 fn the_sessions_own_word_answers_once_a_snapshot_lands() {
-    let mut model = model();
-    open(&mut model);
-    let Some(SelectionAsk::Update { request, .. }) =
-        model.choose_agent_selection(selection("fast"))
-    else {
-        panic!("the open Session is asked");
-    };
-    model.take_selection_update(request.operation_id, selection("fast"));
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let (_, first) = update(choose(&mut model, "fast"));
+    updated(&mut model, first, "fast");
     assert_eq!(model.agent_selection(), Some(&selection("fast")));
 
-    let mut again = snapshot();
-    again.session.id = model.open().reference().expect("open").session_id;
+    let mut again = session.clone();
     again.revision = SessionRevision(2);
-    let taken = model
-        .take_session_event(SessionEvent::snapshot(again))
-        .expect("a snapshot lands");
-    model.reconcile_submissions(&taken);
+    land(&mut model, &again);
 
     assert_eq!(model.agent_selection(), None, "the Session names none");
 }
@@ -146,16 +179,41 @@ fn the_sessions_own_word_answers_once_a_snapshot_lands() {
 #[test]
 fn each_outlook_keeps_its_own_landing_selection() {
     let mut model = model();
-    model.choose_agent_selection(selection("local"));
-    model.take_landing_confirmation(selection("local"));
-    model.remember_landing_selection();
+    choose(&mut model, "local");
+    confirmed(&mut model, "local");
 
-    model.turn_to(Outlook::Remote("studio".to_owned()));
-    model.resume_landing_selection();
+    act(
+        &mut model,
+        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+    );
     assert_eq!(model.landing_agent_selection(), None);
 
-    model.remember_landing_selection();
-    model.turn_to(Outlook::Local);
-    model.resume_landing_selection();
+    act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
     assert_eq!(model.landing_agent_selection(), Some(&selection("local")));
+}
+
+#[test]
+fn turning_the_outlook_lets_go_of_what_was_asked_of_the_session_left() {
+    let mut model = open_on(&snapshot());
+    choose(&mut model, "fast");
+
+    act(
+        &mut model,
+        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+    );
+
+    assert!(!model.selection_update_pending());
+}
+
+#[test]
+fn opening_the_landing_from_a_session_carries_its_selection_over() {
+    let mut model = open_on(&snapshot());
+    let (_, first) = update(choose(&mut model, "fast"));
+    updated(&mut model, first, "fast");
+
+    let applied = act(&mut model, ReaderAct::OpenLanding);
+
+    assert!(applied.left);
+    assert_eq!(model.landing_agent_selection(), Some(&selection("fast")));
+    assert!(model.open().route().is_none());
 }

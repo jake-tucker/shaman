@@ -1,0 +1,269 @@
+//! The composer's modes and the interrupt, as the model sequences them over
+//! the open Session and the claim.
+
+use shaman_protocol::{
+    ActivityStatus, PromptId, SessionReference, SessionTimestamp, TurnId, TurnStatus,
+};
+
+use super::ClientModel;
+use crate::{
+    keys::{ClientFacts, ComposerMode, InterruptTarget, Interrupted, QueuedPromptStep},
+    submission::ProvisionalSession,
+    transcript::{FoldStep, streams_live_output},
+};
+
+impl ClientModel {
+    /// Which of the composer's modes holds the keys.
+    pub fn composer_mode(&self) -> ComposerMode {
+        self.keys.mode()
+    }
+
+    /// Gives the keys back to the draft.
+    pub(crate) fn close_composer_mode(&mut self) {
+        self.keys.close();
+    }
+
+    /// The Leader was pressed.
+    pub(crate) fn begin_leader(&mut self) {
+        self.keys.begin_leader();
+    }
+
+    /// The ids of the open route's queued Prompts, in their order.
+    fn queued_ids(&self) -> Option<Vec<PromptId>> {
+        let session_id = self.open.route()?.session_id;
+        Some(
+            self.queued_prompts(session_id)
+                .iter()
+                .map(|prompt| prompt.id)
+                .collect(),
+        )
+    }
+
+    /// Hands the keys to the open Session's queued Prompts, the first of them
+    /// selected, or back to the draft where none is queued.
+    pub(crate) fn open_queued_prompts(&mut self) {
+        let queued = self.queued_ids().unwrap_or_default();
+        self.keys.open_queue(&queued);
+    }
+
+    /// Selects the queued Prompt beside the one selected.
+    pub(crate) fn select_queued_prompt(&mut self, step: QueuedPromptStep) {
+        let Some(queued) = self.queued_ids() else {
+            return;
+        };
+        self.keys.step_queue(&queued, step);
+    }
+
+    /// Leaves the queued Prompts, answering the one selected and the open
+    /// Session it is queued in, for the act the reader asked of it.
+    pub(crate) fn take_selected_prompt(&mut self) -> Option<(SessionReference, PromptId)> {
+        let session = self.open.reference().cloned()?;
+        let selected = self.keys.take_selected()?;
+        Some((session, selected))
+    }
+
+    fn active_turn_id(&self) -> Option<TurnId> {
+        self.open
+            .snapshot()?
+            .turns
+            .iter()
+            .find(|turn| turn.status == TurnStatus::Active)
+            .map(|turn| turn.id)
+    }
+
+    /// What an interrupt would reach here, and `None` where the gesture has
+    /// nothing to stop and the key stays inert.
+    ///
+    /// A Session Working for a Prompt it has not delivered is one of them: the
+    /// interrupt withdraws that Prompt rather than stopping a Turn that does not
+    /// exist. So is a Provisional Session, whose claim the reader may give up
+    /// before the Server has answered at all.
+    pub fn interrupt_target(&self, subagents_working: bool) -> Option<InterruptTarget> {
+        if let Some(turn_id) = self.active_turn_id() {
+            return Some(InterruptTarget::Turn(turn_id));
+        }
+        if subagents_working {
+            return Some(InterruptTarget::Subagents);
+        }
+        if self.provisional().is_some_and(|claim| !claim.refused()) {
+            return Some(InterruptTarget::Prompt);
+        }
+        let snapshot = self.open.snapshot()?;
+        if snapshot.working_since().is_some() {
+            return Some(InterruptTarget::Prompt);
+        }
+        if snapshot.monitoring_since().is_some() {
+            return Some(InterruptTarget::Watches);
+        }
+        snapshot
+            .session
+            .pending_move
+            .is_some()
+            .then_some(InterruptTarget::PendingMove)
+    }
+
+    /// The first press of the interrupt: the confirmation is armed where there
+    /// is anything to stop. The gesture reaches whatever the Session is
+    /// Working for: the active Turn, the Subagents that outlived it, or the
+    /// Prompt it has admitted and not delivered; or else its Watches, or what
+    /// a pending Move waits on. With none of them there is nothing to stop and
+    /// the key stays inert.
+    pub(crate) fn request_interrupt(&mut self, facts: ClientFacts) {
+        // A claim that has already taken the reader's confirmation is waiting
+        // on the Session to send it to; asking again would arm a gesture that
+        // has nothing left to say.
+        if self
+            .provisional()
+            .is_some_and(ProvisionalSession::interrupt_intent)
+        {
+            return;
+        }
+        if let Some(target) = self.interrupt_target(facts.subagents_working) {
+            self.keys.arm_interrupt(target, facts.now);
+        }
+    }
+
+    /// The second press of the interrupt, which carries it out where its
+    /// confirmation still stands, and is a first press again where it does
+    /// not.
+    pub(crate) fn confirm_interrupt(&mut self, facts: ClientFacts) -> Interrupted {
+        // Validate at the action boundary as well as on presentation ticks: a
+        // delayed second Esc must not interrupt merely because the run loop
+        // had no opportunity to draw between the two presses.
+        self.settle_composer_mode(facts);
+        let confirming = self.keys.confirming();
+        // Worktree preparation precedes Prompt admission. Confirming Escape in
+        // this phase cancels only this client attempt: Git may safely finish in
+        // its spawned task, but its late result no longer has a matching
+        // submission and therefore cannot dispatch Session creation.
+        if confirming && let Some(claim) = self.withdraw_preparing_claim() {
+            self.keys.close();
+            return Interrupted::Withdrew(claim);
+        }
+        // A claim has no Session to interrupt yet. The intent is recorded and
+        // travels with the Session's arrival, so the reader's second Escape
+        // means what it said even though nothing could be sent when they made
+        // it.
+        if self.provisional().is_some() {
+            if confirming {
+                self.keys.close();
+                self.submissions.hold_claim_interrupt();
+            } else {
+                self.request_interrupt(facts);
+            }
+            return Interrupted::Nothing;
+        }
+        let (Some(session), ComposerMode::InterruptConfirmation { turn_id, .. }) =
+            (self.open.reference().cloned(), self.keys.mode())
+        else {
+            // This press was routed as a confirmation from the mode visible
+            // before expiry was reconciled. It becomes the first press of a
+            // fresh two-step gesture instead of interrupting late.
+            self.request_interrupt(facts);
+            return Interrupted::Nothing;
+        };
+        let target = self.interrupt_target(facts.subagents_working);
+        self.keys.close();
+        if let Some(turn_id) = turn_id {
+            self.keep_interrupted_turn_open(turn_id);
+        } else if target == Some(InterruptTarget::Watches) {
+            let stop = self
+                .open
+                .snapshot()
+                .and_then(|snapshot| snapshot.monitoring_since())
+                .map(|since| (session.clone(), since));
+            self.keys.request_watch_stop(stop);
+        } else if target != Some(InterruptTarget::PendingMove) {
+            self.await_withdrawal(&session, None);
+        }
+        Interrupted::Session(session)
+    }
+
+    /// Keeps the reader's place in the Turn they just interrupted. They were
+    /// watching that work, so neither disclosure axis may close over it: the
+    /// Turn Fold the Turn is about to settle into opens ahead of the Settle,
+    /// and every Activity still Active opens behind it — a command or Tool
+    /// Call to its Peek, the tail the reader was watching stream, and
+    /// everything else in full. A member of a collapsed Group stays behind its
+    /// header, and opens at that step once the reader opens it.
+    fn keep_interrupted_turn_open(&mut self, turn_id: TurnId) {
+        let Some(reference) = self.open.reference().cloned() else {
+            return;
+        };
+        let active = self
+            .open
+            .snapshot()
+            .map(|snapshot| {
+                snapshot
+                    .activities
+                    .iter()
+                    .filter(|activity| {
+                        activity.turn_id() == Some(turn_id)
+                            && activity.status() == Some(ActivityStatus::Active)
+                    })
+                    .map(|activity| (activity.id(), streams_live_output(activity)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let view = self.hold_view(reference);
+        view.expand_turn(turn_id);
+        for (activity_id, streams_output) in active {
+            if streams_output {
+                view.set_fold_step(activity_id, FoldStep::Peek);
+            } else {
+                view.expand_activity(activity_id);
+            }
+        }
+    }
+
+    /// Gives the keys back to the draft where what held them no longer
+    /// stands: a queued Prompt no longer queued gives way to the first still
+    /// queued, and an interrupt's confirmation stands only while what it
+    /// would stop is still running and its time has not run out.
+    pub(crate) fn settle_composer_mode(&mut self, facts: ClientFacts) {
+        let queued = self.open.projection().map(|open| {
+            self.queued_prompts(open.session_id())
+                .iter()
+                .map(|prompt| prompt.id)
+                .collect::<Vec<_>>()
+        });
+        self.keys.settle_queue(queued.as_deref());
+        let active = self.active_turn_id();
+        let target = self.interrupt_target(facts.subagents_working);
+        // The confirmation stands only while what it would stop is still
+        // running: the Turn it named, or — for the interrupt owed to
+        // Subagents alone — any Subagent still working.
+        self.keys.settle_interrupt(
+            |turn_id| match turn_id {
+                Some(turn_id) => active == Some(turn_id),
+                None => matches!(
+                    target,
+                    Some(
+                        InterruptTarget::Subagents
+                            | InterruptTarget::Prompt
+                            | InterruptTarget::Watches
+                            | InterruptTarget::PendingMove
+                    )
+                ),
+            },
+            facts.now,
+        );
+    }
+
+    /// Whether the reader has confirmed stopping the Watches of the Monitoring
+    /// `session` has been doing since `since`, so its Working Indicator says
+    /// the stop is under way rather than offering it again.
+    pub fn watch_stop_requested(
+        &self,
+        session: &SessionReference,
+        since: SessionTimestamp,
+    ) -> bool {
+        self.keys.watch_stop_requested(session, since)
+    }
+
+    /// A Watch stop that failed stopped nothing, so the gesture is offered
+    /// again.
+    pub(crate) fn forget_watch_stop(&mut self) {
+        self.keys.request_watch_stop(None);
+    }
+}

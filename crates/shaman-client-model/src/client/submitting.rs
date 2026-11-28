@@ -1,0 +1,903 @@
+//! What a reader asks of a Session from its composer, as the model sequences
+//! it over the drafts, the open Session and the views it holds.
+
+use std::path::Path;
+
+use shaman_protocol::{
+    AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
+    InitialPrompt, Outlook, PreparationPrompt, PromptDelivery, PromptId, PromptStatus,
+    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, Workspace,
+};
+
+use super::ClientModel;
+use crate::{
+    draft::DraftKey,
+    entrance::{ClientTransition, SubmissionOutcome},
+    events::SessionEvent,
+    session::SessionEventTaken,
+    submission::{
+        CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession,
+        QueuedPrompt, SubmissionTarget, initial_prompt,
+    },
+    transcript::PendingPrompt,
+};
+
+/// What a Server's answer to something this Client asked came to: whether it
+/// answered what was awaited, and the claim it let go of, where it did.
+#[derive(Debug, Default)]
+pub(crate) struct Answered {
+    pub(crate) answered: bool,
+    pub(crate) released: Option<ProvisionalSession>,
+}
+
+impl ClientModel {
+    /// What the composer line says, where it says anything.
+    pub fn composer_line(&self) -> Option<&str> {
+        self.submissions.composer_line()
+    }
+
+    /// Says `text` in the composer line, in place of whatever it said.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.submissions.say(text);
+    }
+
+    /// Says `text` in the composer line where there is something to say, and
+    /// nothing otherwise.
+    pub fn set_composer_line(&mut self, text: Option<String>) {
+        self.submissions.set_line(text);
+    }
+
+    /// Stops saying anything in the composer line.
+    pub fn clear_composer_line(&mut self) {
+        self.submissions.clear_line();
+    }
+
+    /// The Provisional Session the main view draws, where a claim stands.
+    pub fn provisional(&self) -> Option<&ProvisionalSession> {
+        self.submissions.provisional()
+    }
+
+    /// The origin-qualified reference a standing claim is keyed by. It names
+    /// nothing on any Server: the identity is this client's own.
+    pub fn provisional_reference(&self) -> Option<SessionReference> {
+        Some(self.in_outlook(self.provisional()?.session_id()))
+    }
+
+    /// Whether a Prompt is on its way and not yet answered.
+    #[cfg(test)]
+    pub(crate) fn submission_pending(&self) -> bool {
+        self.submissions.has_pending()
+    }
+
+    /// The draft the composer the main view shows is kept under.
+    pub fn draft_in_view(&self) -> DraftKey {
+        self.open
+            .route()
+            .cloned()
+            .map_or(DraftKey::Landing, DraftKey::Session)
+    }
+
+    /// Whether the Worktree the Landing intends has already been made for the
+    /// Session being created, the Landing standing in `execution_directory`.
+    /// The reader is standing in it, so the intent has nothing left to say
+    /// about what a submit would do.
+    pub fn intent_already_prepared(&self, execution_directory: Option<&Path>) -> bool {
+        self.provisional()
+            .and_then(ProvisionalSession::prepared)
+            .is_some_and(|prepared| {
+                execution_directory == Some(prepared.destination.path.as_path())
+            })
+    }
+
+    /// Submits the draft in view, to be delivered as `delivery` where it goes
+    /// to a Session, from a Landing standing as `landing` says.
+    ///
+    /// A Client has resolved the draft's Skills against what it knows of its
+    /// Catalog first, and carried out a command the draft spells itself.
+    pub(crate) fn submit(
+        &mut self,
+        delivery: PromptDelivery,
+        landing: &LandingPlace,
+    ) -> (ClientTransition, SubmissionOutcome) {
+        let nothing = (ClientTransition::Continue, SubmissionOutcome::Nothing);
+        // A Subagent's Session refuses Prompts, and its view offers no way to
+        // write one; this guard keeps that true whatever surface asks.
+        if self
+            .open
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.session.parent.is_some())
+        {
+            return nothing;
+        }
+        if self.submissions.pending_prompt_id().is_some() {
+            return nothing;
+        }
+        if self.provisional().is_some_and(ProvisionalSession::refused) {
+            return self.retry_provisional_session(landing);
+        }
+        // A Prompt is delivered to a Session, and a Session still loading is
+        // not one yet. The draft stands where the reader wrote it and the
+        // delivery waits, rather than racing a snapshot that may not come.
+        if self.open.is_loading() {
+            return nothing;
+        }
+        // Nor is a Session begun from a Landing still waiting on its
+        // Workspace: it would begin in the Workspace the reader has left, or
+        // somewhere the Server has yet to say. The draft stands and waits for
+        // the answer, which leaves sending it to the reader, and the Landing
+        // says so as work waiting on an Unreachable Remote does.
+        if let Some(name) = &landing.resolving {
+            self.say(format!(
+                "{name} is still resolving; this waits until its server answers"
+            ));
+            return nothing;
+        }
+        let key = self.draft_in_view();
+        if self.drafts.text(&key).trim().is_empty() {
+            self.say("Prompt must contain non-whitespace text");
+            return nothing;
+        }
+        // New-Worktree preparation has the Server rebind what the Landing's
+        // draft binds. A Session's draft takes no preparation.
+        if let Some(error) = self.drafts.get(&key).and_then(|draft| draft.skill_issue())
+            && (matches!(key, DraftKey::Session(_))
+                || landing.new_worktree.as_ref().is_none_or(|intent| {
+                    landing.execution_directory.as_ref() == Some(&intent.source.path)
+                }))
+        {
+            self.say(error.to_owned());
+            return (
+                ClientTransition::Continue,
+                SubmissionOutcome::SkillRefused { asks_again: true },
+            );
+        }
+        if !matches!(key, DraftKey::Session(_))
+            && landing.new_worktree.is_none()
+            && landing.execution_directory.is_none()
+        {
+            self.say("Choose a working copy before starting a session");
+            return nothing;
+        }
+        if !matches!(key, DraftKey::Session(_))
+            && let ExecutionDirectoryStatus::Unavailable { reason } = &landing.execution_status
+        {
+            self.say(format!("Execution directory unavailable: {reason}"));
+            return nothing;
+        }
+        let prompt = self.drafts.begin_submission(key.clone());
+        self.clear_composer_line();
+        if let DraftKey::Session(session) = &key {
+            self.submissions.send(
+                key.clone(),
+                SubmissionTarget::AdmitPrompt(session.clone(), delivery),
+                prompt.clone(),
+            );
+            return (
+                ClientTransition::AdmitPrompt {
+                    session: session.clone(),
+                    request: AdmitPromptRequest { prompt, delivery },
+                },
+                SubmissionOutcome::Admitted,
+            );
+        }
+        self.submissions
+            .send(key, SubmissionTarget::CreateSession, prompt.clone());
+        (
+            self.begin_provisional_session(prompt, landing),
+            SubmissionOutcome::Claimed { retried: false },
+        )
+    }
+
+    /// Carries the reader into their own claim on the Session they have just
+    /// asked for, before the Server has answered anything about it.
+    ///
+    /// The claim stands in the route's place rather than beside it, so nothing
+    /// that reads the route — the Sidebar's highlight, the composer the keys
+    /// write into, what a Prompt would be delivered to — takes the Provisional
+    /// Session for a Session that exists. The draft stays under the Landing's
+    /// own composer, which is where the migration onto the created Session's
+    /// key reads it from.
+    fn begin_provisional_session(
+        &mut self,
+        prompt: InitialPrompt,
+        landing: &LandingPlace,
+    ) -> ClientTransition {
+        self.keys.close();
+        self.clear_composer_line();
+        self.submissions
+            .claim(prompt.clone(), landing.new_worktree.is_some());
+        self.renew_transcript();
+        self.creation(prompt, landing)
+    }
+
+    /// Asks for the refused Session again.
+    ///
+    /// An empty composer means the very Prompt that was refused — the one place
+    /// an empty submit is not an error — and anything typed replaces it: a new
+    /// Prompt, drawn in the old one's place. Either way the request context the
+    /// reader submitted under is reused, so a retry cannot quietly land
+    /// somewhere else, and the refusal gives way to the Working Indicator.
+    fn retry_provisional_session(
+        &mut self,
+        landing: &LandingPlace,
+    ) -> (ClientTransition, SubmissionOutcome) {
+        let key = DraftKey::Landing;
+        let typed = !self.drafts.text(&key).trim().is_empty();
+        if typed && let Some(error) = self.drafts.get(&key).and_then(|draft| draft.skill_issue()) {
+            self.say(error.to_owned());
+            return (
+                ClientTransition::Continue,
+                SubmissionOutcome::SkillRefused { asks_again: false },
+            );
+        }
+        let prompt = if typed {
+            self.drafts.begin_submission(key.clone())
+        } else {
+            self.provisional()
+                .expect("a retry answers the claim that was refused")
+                .prompt()
+                .clone()
+        };
+        self.submissions.reclaim(prompt.clone());
+        self.renew_transcript();
+        self.clear_composer_line();
+        self.submissions
+            .send(key, SubmissionTarget::CreateSession, prompt.clone());
+        (
+            self.creation(prompt, landing),
+            SubmissionOutcome::Claimed { retried: true },
+        )
+    }
+
+    /// Asks for the Session this Prompt is written for: the Worktree already
+    /// prepared for it, a new one where that intent stands, or the Execution
+    /// Directory the reader is working in.
+    ///
+    /// Both the first submission and every retry come through here, so a retry
+    /// is asked under the context the reader is in rather than one they have
+    /// left, and a Worktree already made for this Prompt is never made twice.
+    fn creation(&mut self, prompt: InitialPrompt, landing: &LandingPlace) -> ClientTransition {
+        // The Worktree this claim's Prompt was prepared for is where it is
+        // asked for again, wherever the reader has moved since: a retry is the
+        // same request, and a claim that prepared a Worktree never prepares a
+        // second one to strand the first.
+        let prepared = self
+            .provisional()
+            .and_then(ProvisionalSession::prepared)
+            .filter(|prepared| prepared.ready)
+            .cloned();
+        if let Some(prepared) = prepared {
+            return ClientTransition::CreateSession(CreateSessionRequest {
+                session_id: None,
+                preparation_id: Some(prepared.id),
+                agent_selection: self.landing_agent_selection().cloned(),
+                execution_directory: prepared.destination,
+                prompt,
+            });
+        }
+        if let Some(intent) = &landing.new_worktree {
+            // The intent is asked as it stands with the Prompt written into
+            // it, which a Client keeps as its intent from then on.
+            let mut request = intent.clone();
+            // The owning Server names the Worktree from the Prompt as bound,
+            // leaving out its Skill markers and Attachment labels itself.
+            request.prompt = PreparationPrompt {
+                text: prompt.text.clone(),
+                skill_invocations: prompt.skill_invocations.clone(),
+                attachments: prompt.attachments.clone(),
+            };
+            if let Some(selection) = self.landing_agent_selection() {
+                request.provider = selection.provider.clone();
+            }
+            let attempt = PreparationAttempt::fresh();
+            self.submissions.await_preparation(attempt);
+            return ClientTransition::PrepareCheckout {
+                attempt,
+                prompt_id: prompt.id,
+                request,
+            };
+        }
+        let Some(path) = landing.execution_directory.clone() else {
+            self.say("Choose a working copy before starting a session");
+            return ClientTransition::Continue;
+        };
+        ClientTransition::CreateSession(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: self.landing_agent_selection().cloned(),
+            execution_directory: ExecutionDirectory { path },
+            prompt,
+        })
+    }
+
+    /// Whether the preparation `attempt` for `prompt_id` is the one the Prompt
+    /// on its way awaits, which a Client asks before it moves its Landing into
+    /// the Worktree prepared.
+    pub fn awaits_preparation(&self, attempt: PreparationAttempt, prompt_id: PromptId) -> bool {
+        self.submissions.awaits_preparation(attempt, prompt_id)
+    }
+
+    /// Takes the Worktree prepared for the Prompt on its way, which the
+    /// Prompt awaits. Where the preparation reports an error the claim is
+    /// refused, keeping the retained Worktree for the next attempt to resume;
+    /// otherwise the Session is asked for in it, from the Landing's Agent
+    /// Selection.
+    pub(crate) fn take_preparation(
+        &mut self,
+        prompt_id: PromptId,
+        prepared: Prepared,
+        error: Option<String>,
+    ) -> (ClientTransition, Option<ProvisionalSession>) {
+        let destination = prepared.destination.clone();
+        let id = prepared.id;
+        self.submissions.take_preparation(prepared);
+        if let Some(error) = error {
+            return (
+                ClientTransition::Continue,
+                self.refuse_creation(prompt_id, error, false),
+            );
+        }
+        let prompt = self
+            .submissions
+            .pending_prompt()
+            .expect("a preparation awaited has its pending submission")
+            .clone();
+        self.submissions.begin_creating();
+        (
+            ClientTransition::CreateSession(CreateSessionRequest {
+                session_id: None,
+                preparation_id: Some(id),
+                agent_selection: self.landing_agent_selection().cloned(),
+                execution_directory: destination,
+                prompt,
+            }),
+            None,
+        )
+    }
+
+    /// Takes the failure of the preparation `attempt` for `prompt_id`.
+    pub(crate) fn take_preparation_failure(
+        &mut self,
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        error: String,
+    ) -> Answered {
+        if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
+            return Answered::default();
+        }
+        Answered {
+            answered: true,
+            released: self.refuse_creation(prompt_id, error, false),
+        }
+    }
+
+    /// Takes the Server's refusal of the Session `prompt_id` asked for.
+    pub(crate) fn take_creation_failure(
+        &mut self,
+        prompt_id: PromptId,
+        code: Option<SessionErrorCode>,
+        error: String,
+    ) -> Answered {
+        if !self.submissions.awaits_creation(prompt_id) {
+            return Answered::default();
+        }
+        Answered {
+            answered: true,
+            released: self.refuse_creation(
+                prompt_id,
+                error,
+                code == Some(SessionErrorCode::InvalidSkillInvocation),
+            ),
+        }
+    }
+
+    /// Takes the Server's word that `session` admitted `prompt_id`.
+    pub(crate) fn take_admission(&mut self, session: &SessionReference, prompt_id: PromptId) {
+        if !self.submissions.awaits_admission(session, prompt_id) {
+            return;
+        }
+        // The reader has walked away from the Session, but the steer is still
+        // this client's: it is followed there for when they come back.
+        if let Some(pending) = self
+            .submissions
+            .take_admitted_elsewhere(prompt_id, self.open.reference())
+        {
+            self.drafts.admission_reconciled(
+                pending.source.clone(),
+                pending.source,
+                &pending.prompt,
+            );
+            self.clear_composer_line();
+            return;
+        }
+        self.reconcile_pending_submission();
+    }
+
+    /// Takes the Server's refusal of `prompt_id` asked of `session`.
+    pub(crate) fn take_admission_failure(
+        &mut self,
+        session: &SessionReference,
+        prompt_id: PromptId,
+        error: String,
+    ) -> Answered {
+        if !self.submissions.awaits_admission(session, prompt_id) {
+            return Answered::default();
+        }
+        Answered {
+            answered: true,
+            released: self.fail_pending_submission(prompt_id, error),
+        }
+    }
+
+    /// Gives back the Prompt on its way, `prompt_id`, with `error` for why:
+    /// its draft is restored to be sent again under its identity, and the
+    /// refusal kept for a Session that may yet report it. Answers the claim it
+    /// let go of.
+    pub(crate) fn fail_pending_submission(
+        &mut self,
+        prompt_id: PromptId,
+        error: String,
+    ) -> Option<ProvisionalSession> {
+        if self.submissions.pending_prompt_id() != Some(prompt_id) {
+            return None;
+        }
+        // A Provisional Session stands for a Server's answer about a Session.
+        // Anything else that stops a submission on its way — a Worktree that
+        // could not be prepared, Skills to reselect in a destination — is about
+        // the draft, so the reader goes back to the Landing holding it rather
+        // than standing in a view whose composer means retry.
+        let abandoned = if self
+            .provisional()
+            .is_some_and(|claim| claim.prompt().id == prompt_id)
+        {
+            self.abandon_provisional_session()
+        } else {
+            None
+        };
+        let route_open = self.open.route().is_some();
+        let failed = self
+            .submissions
+            .fail(prompt_id, error, route_open)
+            .expect("the Prompt on its way was just observed");
+        self.drafts.admission_failed(failed.source, &failed.prompt);
+        abandoned
+    }
+
+    /// Takes the Server's refusal of a Session this client asked for.
+    ///
+    /// A claim still standing for it keeps the view: the user Message stays, the
+    /// Working Indicator gives way to the refusal. Ordinary failures leave an
+    /// empty composer whose Enter retries the Prompt; a destination Skill
+    /// mismatch restores that Prompt for editing unless the reader has already
+    /// typed a newer replacement. A reader who has left is answered at the
+    /// Landing instead, with the draft the refusal hands back. Answers the
+    /// claim it let go of.
+    fn refuse_creation(
+        &mut self,
+        prompt_id: PromptId,
+        error: String,
+        restore_for_editing: bool,
+    ) -> Option<ProvisionalSession> {
+        if !self.submissions.refuses_claim(prompt_id) {
+            return self.fail_pending_submission(prompt_id, error);
+        }
+        let prompt = self.submissions.refuse_claim(error);
+        if restore_for_editing && self.drafts.is_empty(&DraftKey::Landing) {
+            self.drafts.admission_failed(DraftKey::Landing, &prompt);
+        }
+        self.renew_transcript();
+        None
+    }
+
+    /// Gives up a Provisional Session, which a newer route does without pulling
+    /// the client back: the creation goes on, and its answer no longer decides
+    /// where the reader is. A refused Prompt is the reader's again: its text
+    /// goes back to the Landing as a draft, to be resubmitted as the very
+    /// Prompt it was.
+    pub(crate) fn abandon_provisional_session(&mut self) -> Option<ProvisionalSession> {
+        let abandoned = self.release_claim()?;
+        if abandoned.refused() {
+            self.drafts
+                .admission_failed(DraftKey::Landing, abandoned.prompt());
+        }
+        Some(abandoned)
+    }
+
+    /// Lets go of a claim and the view it kept, however it ended: given up by
+    /// the reader, or answered by the Session it was a claim on. Nothing keyed
+    /// by its local identity outlives it.
+    pub(crate) fn release_claim(&mut self) -> Option<ProvisionalSession> {
+        let reference = self.provisional_reference();
+        let released = self.submissions.release_claim()?;
+        if let Some(reference) = reference {
+            self.drop_view(&reference);
+        }
+        self.renew_transcript();
+        Some(released)
+    }
+
+    /// Gives up the claim while it still prepares its Worktree, as the
+    /// reader's confirmed interrupt does: no Prompt is admitted, and its text
+    /// returns to the Landing's draft. Any checkout under way may finish, and
+    /// its late answer no longer has a submission to answer. Answers the claim
+    /// let go of, where one was preparing.
+    pub(crate) fn withdraw_preparing_claim(&mut self) -> Option<ProvisionalSession> {
+        let reference = self.provisional_reference();
+        let claim = self.submissions.withdraw_preparing_claim()?;
+        if let Some(reference) = reference {
+            self.drop_view(&reference);
+        }
+        self.renew_transcript();
+        self.drafts.return_prompt(DraftKey::Landing, claim.prompt());
+        Some(claim)
+    }
+
+    /// Whether `event`, arriving on the open Session's stream, lets go of the
+    /// claim standing: any claim is answered by a snapshot arriving, whether
+    /// or not it is the one the claim was for. A Client with work of its own
+    /// on letting go of a claim does it before handing the event over, while
+    /// the Landing is still the one in view.
+    pub fn session_event_releases_claim(&self, event: &SessionEvent) -> bool {
+        matches!(event, SessionEvent::Snapshot(_))
+            && !self.open.events_blocked()
+            && self.provisional().is_some()
+    }
+
+    /// Takes the Session the Server made, where it answers the claim the
+    /// client drew for it or a creation the reader walked away from: the first
+    /// step of taking a created Session, before it lands as the open one.
+    ///
+    /// A claim is answered by the Session carrying its Prompt and by no other:
+    /// a creation that names a different one is not this claim's answer, so
+    /// the claim stands and the interrupt it holds waits for the Session it
+    /// was meant for.
+    pub fn take_created_session(&mut self, snapshot: &SessionSnapshot) -> CreationTaken {
+        let answers_claim = self.provisional().is_some_and(|claim| {
+            snapshot
+                .prompts
+                .iter()
+                .any(|prompt| prompt.id == claim.prompt().id)
+        });
+        if self.provisional().is_some() && !answers_claim {
+            return CreationTaken::AnswersAnotherClaim;
+        }
+        let released = self.release_claim();
+        // Without a claim, the only creation this client could have walked away
+        // from is the submission still waiting on an answer. A Session arriving
+        // for anything else — a client that never drew a claim for it — is
+        // opened as it always was.
+        if released.is_none()
+            && let Some(pending) = self.submissions.take_creation_made(snapshot)
+        {
+            // The Session is theirs and reaches the Sidebar through the
+            // catalog, but the submission that made it settles where its draft
+            // stands rather than under a Session they are not in.
+            self.drafts.admission_reconciled(
+                pending.source.clone(),
+                pending.source,
+                &pending.prompt,
+            );
+            return CreationTaken::Detached;
+        }
+        self.unblock_session_events();
+        CreationTaken::Open { released }
+    }
+
+    /// Sends the interrupt the claim a created Session answered held for it,
+    /// where it held one: the last step of taking a created Session, once it
+    /// has landed as the open one.
+    pub fn send_held_interrupt(&mut self, claim: Option<&ProvisionalSession>) -> ClientTransition {
+        if let Some(claim) = claim.filter(|claim| claim.interrupt_intent())
+            && let Some(session) = self.open.reference().cloned()
+        {
+            self.await_withdrawal(&session, Some(claim.prompt().id));
+            return ClientTransition::InterruptSession { session };
+        }
+        ClientTransition::Continue
+    }
+
+    /// Hands the reader the refusal owed to the Landing, now that it is the
+    /// Landing they stand on, with the draft it gives back.
+    pub(crate) fn deliver_deferred_refusal(&mut self) {
+        if let Some((error, prompt)) = self.submissions.take_deferred_refusal() {
+            self.drafts.admission_failed(DraftKey::Landing, &prompt);
+            self.say(error);
+        }
+    }
+
+    /// Remembers the one undelivered Prompt an interrupt just asked to withdraw,
+    /// so this client — the one that interrupted — is the one its text comes
+    /// back to when the Session says it was cancelled.
+    ///
+    /// An interrupt withdraws the Prompt the Session is Working for, which is
+    /// the one admitted to begin a Turn and named by no Turn yet: a queued
+    /// Prompt is left where it is, and one a Turn has already taken is being
+    /// delivered rather than waiting. Where more than one could answer that
+    /// description, this client's own is the one it is owed, and the earliest
+    /// admitted otherwise — never more than one, and never in place of a
+    /// withdrawal already awaited.
+    pub(crate) fn await_withdrawal(&mut self, session: &SessionReference, own: Option<PromptId>) {
+        let Some(snapshot) = self.open.snapshot() else {
+            return;
+        };
+        let mut candidates = snapshot
+            .prompts
+            .iter()
+            .filter(|prompt| {
+                prompt.status == PromptStatus::Pending && prompt.delivery == PromptDelivery::Steer
+            })
+            .filter(|prompt| {
+                !snapshot
+                    .turns
+                    .iter()
+                    .any(|turn| turn.prompt_id == Some(prompt.id))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|prompt| prompt.admission_order);
+        let owned = |id: PromptId| own == Some(id) || self.submissions.sent_steer(session, id);
+        let Some(awaited) = candidates
+            .iter()
+            .find(|prompt| owned(prompt.id))
+            .or(candidates.first())
+            .map(|prompt| initial_prompt(prompt))
+        else {
+            return;
+        };
+        self.submissions.await_withdrawal(session, awaited);
+    }
+
+    /// Settles what this Client asked of the open Session against what has
+    /// just landed of it, as `taken` says: an Agent Selection it confirmed
+    /// gives way to the Session's own where that may have changed, the Prompt
+    /// on its way and those refused are found admitted, the steers it follows
+    /// delivered or given back, the Prompts it asked withdrawn handed back,
+    /// and the drafts kept of Prompts delivered let go of.
+    pub(crate) fn reconcile_submissions(&mut self, taken: &SessionEventTaken) {
+        if !taken.landed {
+            return;
+        }
+        if taken.agent_selection_changed {
+            self.selections.session_selection_landed();
+        }
+        self.reconcile_pending_submission();
+        self.reconcile_failed_submissions();
+        self.reconcile_pending_steers();
+        self.reconcile_withdrawn_prompts();
+        self.forget_delivered_drafts();
+    }
+
+    fn reconcile_pending_submission(&mut self) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        let Some(pending) = self.submissions.take_reported(snapshot) else {
+            return;
+        };
+        self.drafts.admission_reconciled(
+            pending.source,
+            DraftKey::Session(session),
+            &pending.prompt,
+        );
+        self.clear_composer_line();
+    }
+
+    fn reconcile_failed_submissions(&mut self) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        let destination = DraftKey::Session(session);
+        for failed in self.submissions.take_reported_refusals(snapshot) {
+            if self.drafts.late_admission_reconciled(
+                failed.source,
+                destination.clone(),
+                &failed.prompt,
+            ) {
+                self.clear_composer_line();
+            }
+        }
+    }
+
+    fn reconcile_pending_steers(&mut self) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        for prompt in self.submissions.settle_steers(&session, snapshot) {
+            self.drafts
+                .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
+        }
+    }
+
+    fn reconcile_withdrawn_prompts(&mut self) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        for prompt in self.submissions.settle_withdrawals(&session, snapshot) {
+            self.drafts
+                .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
+        }
+    }
+
+    /// Lets the open Session's composer go of the folded draft it keeps for
+    /// each Prompt the Session has delivered. Asked after the Prompts the
+    /// Session gave back have been returned, which read those drafts.
+    fn forget_delivered_drafts(&mut self) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        let delivered = snapshot
+            .prompts
+            .iter()
+            .filter(|prompt| prompt.status == PromptStatus::Delivered)
+            .map(|prompt| prompt.id)
+            .collect::<std::collections::HashSet<_>>();
+        self.drafts
+            .forget_delivered(&DraftKey::Session(session), |id| delivered.contains(id));
+    }
+
+    /// The Prompts this Session draws in the Transcript's position as the user
+    /// Messages they will become: the steers waiting to be delivered.
+    ///
+    /// A Prompt admitted to begin a Turn and not yet delivered is one of them
+    /// for every client, read off the Session itself, so no reader waits on the
+    /// Agent to see what was asked. The client that submitted one draws it from
+    /// its own hand first, before the Server has confirmed anything; the two
+    /// readings are the same Prompt, so the identity decides and never the
+    /// source. A Prompt a Sidekick sent is read off the Session like any
+    /// other, and carries its author, so it is drawn as the Sidekick's from
+    /// the moment it is admitted.
+    pub fn pending_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
+        let session = self.in_outlook(session_id);
+        let mut prompts = self
+            .submissions
+            .steers_to(&session)
+            .into_iter()
+            .map(|prompt| PendingPrompt::users(prompt.clone()))
+            .collect::<Vec<_>>();
+        let open = self
+            .open
+            .projection()
+            .filter(|projection| projection.session_id() == session_id);
+        let admitted = open
+            .into_iter()
+            .flat_map(|projection| &projection.snapshot().prompts)
+            .filter(|prompt| {
+                prompt.status == PromptStatus::Pending && prompt.delivery == PromptDelivery::Steer
+            })
+            .filter(|prompt| !prompts.iter().any(|drawn| drawn.prompt.id == prompt.id))
+            .filter(|prompt| {
+                self.open.projection().is_none_or(|projection| {
+                    !projection
+                        .snapshot()
+                        .turns
+                        .iter()
+                        .any(|turn| turn.prompt_id == Some(prompt.id))
+                })
+            })
+            .map(|prompt| PendingPrompt {
+                prompt: initial_prompt(prompt),
+                author: prompt.author.clone(),
+            })
+            .collect::<Vec<_>>();
+        prompts.extend(admitted);
+        prompts
+    }
+
+    /// The Prompts queued to begin Turns of their own in the open Session
+    /// `session_id`, in the order they were admitted, then the one this
+    /// Client is queueing there and has not seen admitted.
+    pub fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
+        let session_reference = self.in_outlook(session_id);
+        let mut queued = self
+            .open
+            .projection()
+            .filter(|session| session.session_id() == session_id)
+            .map(|session| {
+                let mut prompts = session
+                    .snapshot()
+                    .prompts
+                    .iter()
+                    .filter(|prompt| {
+                        prompt.status == PromptStatus::Pending
+                            && prompt.delivery == PromptDelivery::Queue
+                    })
+                    .collect::<Vec<_>>();
+                prompts.sort_unstable_by_key(|prompt| prompt.admission_order);
+                prompts
+                    .into_iter()
+                    .map(|prompt| QueuedPrompt {
+                        id: prompt.id,
+                        text: &prompt.text,
+                        author: prompt.author.as_ref(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(pending) = self
+            .submissions
+            .queueing_to(&session_reference)
+            .filter(|pending| !queued.iter().any(|entry| entry.id == pending.id))
+        {
+            queued.push(QueuedPrompt {
+                id: pending.id,
+                text: &pending.text,
+                author: None,
+            });
+        }
+        queued
+    }
+
+    /// The Session the Provisional Session draws as, built from what this
+    /// client knows and held nowhere: a claim it renders from rather than a
+    /// Session anything may act on. It stands where the Landing stands, in
+    /// `workspace` and `execution_directory`, and describes the Attachments
+    /// its Prompt binds by what this client uploaded, as the Session will once
+    /// it arrives.
+    pub fn provisional_snapshot(
+        &self,
+        workspace: &Workspace,
+        execution_directory: Option<&Path>,
+    ) -> Option<SessionSnapshot> {
+        let provisional = self.provisional()?;
+        Some(SessionSnapshot {
+            title: provisional.prompt().text.trim().to_owned(),
+            icon: None,
+            session: shaman_protocol::Session {
+                pending_move: None,
+                context_fill: None,
+                prompt_cache: None,
+                id: provisional.session_id(),
+                workspace: workspace.clone(),
+                execution_directory: ExecutionDirectory {
+                    path: execution_directory
+                        .map_or_else(|| workspace.path.clone(), Path::to_path_buf),
+                },
+                checkout: None,
+                agent_selection: self.landing_agent_selection().cloned(),
+                agent_selection_availability: shaman_protocol::ModelAvailability::Available,
+                approval_posture: None,
+                status: shaman_protocol::SessionStatus::Active,
+                working_since: None,
+                monitoring_since: None,
+                parent: None,
+                begun_by: None,
+            },
+            revision: shaman_protocol::SessionRevision::INITIAL,
+            prompts: Vec::new(),
+            turns: Vec::new(),
+            messages: Vec::new(),
+            activities: Vec::new(),
+            transcript: Vec::new(),
+            subagent_usage: None,
+            total_cost: None,
+            own_cost: None,
+            subagent_interventions: Vec::new(),
+            pending_approvals: Vec::new(),
+            submitting_approvals: Vec::new(),
+            pending_approvals_revision: shaman_protocol::SessionRevision(0),
+            watches: Vec::new(),
+            attachments: self.drafts.uploaded(&provisional.prompt().attachments),
+            waiting_on_subagents: None,
+            current_model: None,
+        })
+    }
+
+    /// The Prompt on its way where it begins a Session or goes to `origin`.
+    pub(crate) fn submission_pending_to(&self, origin: &Outlook) -> Option<PromptId> {
+        self.submissions.pending_to(origin)
+    }
+
+    /// The Prompt on its way, where one is.
+    pub(crate) fn pending_prompt_id(&self) -> Option<PromptId> {
+        self.submissions.pending_prompt_id()
+    }
+}

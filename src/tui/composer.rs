@@ -16,9 +16,9 @@ use super::{
     text_layout::{CursorTarget, RowDirection, TextLayout},
 };
 
-use crate::protocol::{AttachmentDescriptor, AttachmentId, SessionReference, SkillDescriptor};
+use crate::protocol::{AttachmentDescriptor, AttachmentId, SkillDescriptor};
 
-pub(super) use shaman_client_model::draft::{DraftGeneration, DraftKey as ComposerKey};
+pub(super) use shaman_client_model::draft::{DraftGeneration, DraftKey};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SelectionMotion {
@@ -174,7 +174,7 @@ impl Caret {
 /// The editable rectangle and scroll drawn by the latest frame.
 #[derive(Clone, Debug)]
 struct ComposerFrame {
-    key: ComposerKey,
+    key: DraftKey,
     area: Rect,
     scroll: u16,
 }
@@ -192,7 +192,7 @@ impl ComposerCarets {
         self.frame.replace(None);
     }
 
-    pub(super) fn record_frame(&self, key: ComposerKey, area: Rect, scroll: u16) {
+    pub(super) fn record_frame(&self, key: DraftKey, area: Rect, scroll: u16) {
         self.frame
             .replace(Some(ComposerFrame { key, area, scroll }));
     }
@@ -209,7 +209,7 @@ impl ComposerCarets {
         caret
     }
 
-    fn layout_width(&self, key: &ComposerKey) -> u16 {
+    fn layout_width(&self, key: &DraftKey) -> u16 {
         self.frame
             .borrow()
             .as_ref()
@@ -233,15 +233,15 @@ pub(super) struct ComposersMut<'a> {
 }
 
 impl<'a> Composers<'a> {
-    fn draft(&self, key: &ComposerKey) -> Option<&'a Draft> {
+    fn draft(&self, key: &DraftKey) -> Option<&'a Draft> {
         self.drafts.get(key)
     }
 
-    pub(super) fn record_frame(&self, key: ComposerKey, area: Rect, scroll: u16) {
+    pub(super) fn record_frame(&self, key: DraftKey, area: Rect, scroll: u16) {
         self.carets.record_frame(key, area, scroll);
     }
 
-    fn caret(&self, key: &ComposerKey) -> Option<Caret> {
+    fn caret(&self, key: &DraftKey) -> Option<Caret> {
         Some(self.carets.caret(self.draft(key)?))
     }
 
@@ -265,7 +265,7 @@ impl<'a> Composers<'a> {
     }
 
     /// Selection offsets belong to this draft; its cursor is the focus.
-    pub(super) fn selection_range(&self, key: ComposerKey) -> Option<Range<usize>> {
+    pub(super) fn selection_range(&self, key: DraftKey) -> Option<Range<usize>> {
         let draft = self.draft(&key)?;
         self.carets.caret(draft).selected_range(draft)
     }
@@ -285,7 +285,7 @@ impl<'a> Composers<'a> {
 
     /// The selected text as it is copied, a Collapsed Paste in it as the
     /// words it stands for rather than its label.
-    pub(super) fn copy_selection(&self, key: ComposerKey) -> Option<String> {
+    pub(super) fn copy_selection(&self, key: DraftKey) -> Option<String> {
         let draft = self.draft(&key)?;
         let range = self.carets.caret(draft).selected_range(draft)?;
         Some(super::selection::copy_text(
@@ -295,14 +295,14 @@ impl<'a> Composers<'a> {
 
     /// The draft as its Prompt would carry it, every Collapsed Paste put
     /// back where its label stands.
-    pub(super) fn expanded_text(&self, key: ComposerKey) -> String {
+    pub(super) fn expanded_text(&self, key: DraftKey) -> String {
         self.draft(&key)
             .map_or_else(String::new, Draft::expanded_text)
     }
 
     /// The Collapsed Paste the pointer at `position` is on, where the draft
     /// under `key` is the one drawn there.
-    pub(super) fn paste_under(&self, key: ComposerKey, position: Position) -> Option<Range<usize>> {
+    pub(super) fn paste_under(&self, key: DraftKey, position: Position) -> Option<Range<usize>> {
         let target = self.hit(key.clone(), position)?;
         let draft = self.draft(&key)?;
         draft
@@ -313,7 +313,7 @@ impl<'a> Composers<'a> {
 
     /// Whether the draft's cursor stands on a Collapsed Paste, or just after
     /// one.
-    pub(super) fn cursor_is_beside_paste(&self, key: ComposerKey) -> bool {
+    pub(super) fn cursor_is_beside_paste(&self, key: DraftKey) -> bool {
         self.draft(&key).is_some_and(|draft| {
             let cursor = self.carets.caret(draft).cursor;
             draft
@@ -323,7 +323,7 @@ impl<'a> Composers<'a> {
         })
     }
 
-    pub(super) fn hit(&self, key: ComposerKey, position: Position) -> Option<CursorTarget> {
+    pub(super) fn hit(&self, key: DraftKey, position: Position) -> Option<CursorTarget> {
         let frame = self.carets.frame.borrow();
         let frame = frame.as_ref()?;
         if frame.key != key || !frame.area.contains(position) {
@@ -337,24 +337,24 @@ impl<'a> Composers<'a> {
         )
     }
 
-    pub(super) fn prefers_previous_row(&self, key: ComposerKey) -> bool {
+    pub(super) fn prefers_previous_row(&self, key: DraftKey) -> bool {
         self.caret(&key)
             .is_some_and(|caret| caret.prefer_previous_row)
     }
 
-    pub(super) fn text(&self, key: ComposerKey) -> &'a str {
+    pub(super) fn text(&self, key: DraftKey) -> &'a str {
         self.drafts.text(&key)
     }
 
-    pub(super) fn cursor(&self, key: ComposerKey) -> usize {
+    pub(super) fn cursor(&self, key: DraftKey) -> usize {
         self.caret(&key).map_or(0, |caret| caret.cursor)
     }
 
-    pub(super) fn skill_issue(&self, key: ComposerKey) -> Option<&'a str> {
+    pub(super) fn skill_issue(&self, key: DraftKey) -> Option<&'a str> {
         self.draft(&key).and_then(Draft::skill_issue)
     }
 
-    pub(super) fn bindings(&self, key: ComposerKey) -> ComposerBindings {
+    pub(super) fn bindings(&self, key: DraftKey) -> ComposerBindings {
         let Some(draft) = self.draft(&key) else {
             return ComposerBindings::default();
         };
@@ -374,30 +374,30 @@ impl<'a> Composers<'a> {
 
     pub(super) fn valid_skill_ids(
         &self,
-        key: ComposerKey,
+        key: DraftKey,
     ) -> std::collections::HashSet<crate::protocol::SkillId> {
         self.draft(&key)
             .map(Draft::valid_skill_ids)
             .unwrap_or_default()
     }
 
-    pub(super) fn is_empty(&self, key: ComposerKey) -> bool {
+    pub(super) fn is_empty(&self, key: DraftKey) -> bool {
         self.drafts.is_empty(&key)
     }
 
     /// Whether a draft is still kept under `key`.
-    pub(super) fn has_draft(&self, key: &ComposerKey) -> bool {
+    pub(super) fn has_draft(&self, key: &DraftKey) -> bool {
         self.drafts.holds(key)
     }
 
     /// How many Attachments the draft's text binds.
-    pub(super) fn attachment_count(&self, key: ComposerKey) -> usize {
+    pub(super) fn attachment_count(&self, key: DraftKey) -> usize {
         self.draft(&key)
             .map_or(0, |draft| draft.bindings().attachments().count())
     }
 
     /// Every Attachment the draft under `key` binds.
-    pub(super) fn bound_attachments(&self, key: &ComposerKey) -> Vec<AttachmentId> {
+    pub(super) fn bound_attachments(&self, key: &DraftKey) -> Vec<AttachmentId> {
         self.drafts.bound_attachments(key)
     }
 
@@ -406,7 +406,7 @@ impl<'a> Composers<'a> {
     /// or a strip of their thumbnails where `previews` may draw one.
     pub(super) fn attachment_rows(
         &self,
-        key: ComposerKey,
+        key: DraftKey,
         previews: &AttachmentPreviews,
     ) -> AttachmentRows {
         let Some(draft) = self.draft(&key) else {
@@ -417,12 +417,12 @@ impl<'a> Composers<'a> {
 
     /// Whether the draft binds a Skill carried over a Move and not yet found
     /// in the destination.
-    pub(super) fn has_carried_skills(&self, key: ComposerKey) -> bool {
+    pub(super) fn has_carried_skills(&self, key: DraftKey) -> bool {
         self.draft(&key).is_some_and(Draft::has_carried_skills)
     }
 
     /// Which content the draft under `key` holds, where one is kept.
-    pub(super) fn generation(&self, key: &ComposerKey) -> Option<DraftGeneration> {
+    pub(super) fn generation(&self, key: &DraftKey) -> Option<DraftGeneration> {
         self.drafts.generation(key)
     }
 
@@ -430,7 +430,7 @@ impl<'a> Composers<'a> {
     /// on the last painted Row and no history walk is in progress. That one free
     /// meaning is the only one another surface may take, so caret movement and
     /// history navigation always keep theirs.
-    pub(super) fn down_is_inert(&self, key: ComposerKey) -> bool {
+    pub(super) fn down_is_inert(&self, key: DraftKey) -> bool {
         let width = self.carets.layout_width(&key);
         self.draft(&key).is_none_or(|draft| {
             self.carets
@@ -444,7 +444,7 @@ impl<'a> Composers<'a> {
     /// Whether a label — an Attachment's, or a Collapsed Paste's — ends at
     /// `offset` of the draft under `key`, so that what is written there
     /// stands hard against it.
-    pub(super) fn label_ends_at(&self, key: ComposerKey, offset: usize) -> bool {
+    pub(super) fn label_ends_at(&self, key: DraftKey, offset: usize) -> bool {
         self.draft(&key).is_some_and(|draft| {
             draft
                 .bindings()
@@ -464,7 +464,7 @@ impl ComposersMut<'_> {
 
     /// The draft under `key`, kept where none was, with the TUI's caret in
     /// it as it stands.
-    fn draft_and_caret(&mut self, key: ComposerKey) -> (&mut Draft, Caret) {
+    fn draft_and_caret(&mut self, key: DraftKey) -> (&mut Draft, Caret) {
         let draft = self.drafts.draft_mut(key);
         let caret = self.carets.caret(draft);
         (draft, caret)
@@ -487,7 +487,7 @@ impl ComposersMut<'_> {
     /// Edits the draft under `key` with the caret in it, the way every edit
     /// and navigation does: the pointer's wrap-side preference and the column
     /// a vertical walk keeps are given up first.
-    fn edit<T>(&mut self, key: ComposerKey, act: impl FnOnce(&mut Draft, &mut Caret) -> T) -> T {
+    fn edit<T>(&mut self, key: DraftKey, act: impl FnOnce(&mut Draft, &mut Caret) -> T) -> T {
         self.edit_keeping_column(key, |draft, caret| {
             caret.prefer_previous_row = false;
             caret.preferred_display_column = None;
@@ -499,7 +499,7 @@ impl ComposersMut<'_> {
     /// vertical walk does.
     fn edit_keeping_column<T>(
         &mut self,
-        key: ComposerKey,
+        key: DraftKey,
         act: impl FnOnce(&mut Draft, &mut Caret) -> T,
     ) -> T {
         let (draft, mut caret) = self.draft_and_caret(key.clone());
@@ -513,7 +513,7 @@ impl ComposersMut<'_> {
         answer
     }
 
-    pub(super) fn select(&mut self, key: ComposerKey, anchor: usize, focus: usize) {
+    pub(super) fn select(&mut self, key: DraftKey, anchor: usize, focus: usize) {
         self.edit(key, |draft, caret| {
             let text = draft.text();
             if text.is_char_boundary(anchor) && text.is_char_boundary(focus) {
@@ -533,7 +533,7 @@ impl ComposersMut<'_> {
     }
 
     /// Preserve the focus of an already whole selection, including reverse selections.
-    pub(super) fn select_all(&mut self, key: ComposerKey) -> bool {
+    pub(super) fn select_all(&mut self, key: DraftKey) -> bool {
         let text_len = self.read().text(key.clone()).len();
         if text_len == 0 || self.read().selection_range(key.clone()) == Some(0..text_len) {
             return false;
@@ -544,7 +544,7 @@ impl ComposersMut<'_> {
 
     /// Removes the selected text and answers it, a Collapsed Paste in it as
     /// the words it stands for rather than its label.
-    pub(super) fn cut_selection(&mut self, key: ComposerKey) -> Option<String> {
+    pub(super) fn cut_selection(&mut self, key: DraftKey) -> Option<String> {
         let draft = self.drafts.get(&key)?;
         let range = self.carets.caret(draft).selected_range(draft)?;
         let text = draft.bindings().expanded(draft.text(), range);
@@ -555,7 +555,7 @@ impl ComposersMut<'_> {
     /// Puts the words of the Collapsed Paste the cursor stands beside back in
     /// place of its label, as ordinary text, answering whether one stood
     /// there.
-    pub(super) fn expand_paste(&mut self, key: ComposerKey) -> bool {
+    pub(super) fn expand_paste(&mut self, key: DraftKey) -> bool {
         self.edit(key, |draft, caret| {
             let Some(span) = draft.bindings().paste_beside(draft.text(), caret.cursor) else {
                 return false;
@@ -564,7 +564,7 @@ impl ComposersMut<'_> {
         })
     }
 
-    pub(super) fn place_cursor(&mut self, key: ComposerKey, target: CursorTarget) {
+    pub(super) fn place_cursor(&mut self, key: DraftKey, target: CursorTarget) {
         self.edit(key, |draft, caret| {
             if draft.text().is_char_boundary(target.offset) {
                 let offset = draft
@@ -578,13 +578,13 @@ impl ComposersMut<'_> {
 
     /// Keeps a draft under `key`, empty where nothing was written there yet,
     /// so work begun for it can tell later whether it is still there.
-    pub(super) fn keep_draft(&mut self, key: ComposerKey) {
+    pub(super) fn keep_draft(&mut self, key: DraftKey) {
         self.drafts.keep(key);
     }
 
     /// Writes the next `[Image N]` label and a space where the draft's cursor
     /// stands, bound to the Attachment `descriptor` describes.
-    pub(super) fn insert_attachment(&mut self, key: ComposerKey, descriptor: AttachmentDescriptor) {
+    pub(super) fn insert_attachment(&mut self, key: DraftKey, descriptor: AttachmentDescriptor) {
         let id = descriptor.id.clone();
         self.edit(key, |draft, caret| {
             let range = caret.edited_range(draft);
@@ -593,7 +593,7 @@ impl ComposersMut<'_> {
         self.drafts.record_upload(descriptor);
     }
 
-    pub(super) fn insert(&mut self, key: ComposerKey, text: &str) {
+    pub(super) fn insert(&mut self, key: DraftKey, text: &str) {
         self.edit(key, |draft, caret| {
             let range = caret.edited_range(draft);
             caret.follow_edit(draft.replace(range, text));
@@ -603,7 +603,7 @@ impl ComposersMut<'_> {
     /// Pastes `text` where the draft's cursor stands. Where `collapse`
     /// is asked and the text is large, it goes in as a Collapsed
     /// Paste: the next `[Paste N: …]` label and a space, bound to the text.
-    pub(super) fn paste(&mut self, key: ComposerKey, text: &str, collapse: bool) {
+    pub(super) fn paste(&mut self, key: DraftKey, text: &str, collapse: bool) {
         self.edit(key, |draft, caret| {
             let range = caret.edited_range(draft);
             let end = if collapse && collapses(text) {
@@ -615,7 +615,7 @@ impl ComposersMut<'_> {
         });
     }
 
-    pub(super) fn replace(&mut self, key: ComposerKey, range: Range<usize>, text: &str) -> bool {
+    pub(super) fn replace(&mut self, key: DraftKey, range: Range<usize>, text: &str) -> bool {
         self.edit(key, |draft, caret| {
             caret.follow_edit(draft.replace(range, text))
         })
@@ -623,7 +623,7 @@ impl ComposersMut<'_> {
 
     pub(super) fn insert_skill(
         &mut self,
-        key: ComposerKey,
+        key: DraftKey,
         range: Range<usize>,
         skill: &SkillDescriptor,
     ) -> bool {
@@ -634,19 +634,19 @@ impl ComposersMut<'_> {
 
     /// Notes where the Session a draft belongs to stands, carrying what the
     /// draft binds when that is no longer where it stood.
-    pub(super) fn note_session_directory(&mut self, key: ComposerKey, directory: &Path) {
+    pub(super) fn note_session_directory(&mut self, key: DraftKey, directory: &Path) {
         self.drafts.draft_mut(key).note_session_directory(directory);
     }
 
     pub(super) fn resolve_skills(
         &mut self,
-        key: ComposerKey,
+        key: DraftKey,
         catalog: Option<&crate::protocol::SkillCatalog>,
     ) {
         self.drafts.draft_mut(key).resolve_skills(catalog);
     }
 
-    pub(super) fn delete_backward(&mut self, key: ComposerKey) {
+    pub(super) fn delete_backward(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             if let Some(range) = caret.selected_range(draft) {
                 caret.follow_edit(draft.replace(range, ""));
@@ -668,7 +668,7 @@ impl ComposersMut<'_> {
         });
     }
 
-    pub(super) fn delete_forward(&mut self, key: ComposerKey) {
+    pub(super) fn delete_forward(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             if let Some(range) = caret.selected_range(draft) {
                 caret.follow_edit(draft.replace(range, ""));
@@ -691,7 +691,7 @@ impl ComposersMut<'_> {
         });
     }
 
-    pub(super) fn move_left(&mut self, key: ComposerKey) {
+    pub(super) fn move_left(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             let range = caret.selected_range(draft);
             caret.selection_anchor = None;
@@ -703,7 +703,7 @@ impl ComposersMut<'_> {
         });
     }
 
-    pub(super) fn move_right(&mut self, key: ComposerKey) {
+    pub(super) fn move_right(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             let range = caret.selected_range(draft);
             caret.selection_anchor = None;
@@ -715,14 +715,14 @@ impl ComposersMut<'_> {
         });
     }
 
-    pub(super) fn move_line_start(&mut self, key: ComposerKey) {
+    pub(super) fn move_line_start(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             caret.selection_anchor = None;
             caret.cursor = caret.line_start(draft);
         });
     }
 
-    pub(super) fn move_line_end(&mut self, key: ComposerKey) {
+    pub(super) fn move_line_end(&mut self, key: DraftKey) {
         self.edit(key, |draft, caret| {
             caret.selection_anchor = None;
             caret.cursor = caret.line_end(draft);
@@ -731,7 +731,7 @@ impl ComposersMut<'_> {
 
     /// Extending vertically uses painted Rows and never enters history or a
     /// picker. Home and End continue to use written Lines.
-    pub(super) fn extend_selection(&mut self, key: ComposerKey, motion: SelectionMotion) {
+    pub(super) fn extend_selection(&mut self, key: DraftKey, motion: SelectionMotion) {
         let width = self.carets.layout_width(&key);
         let extend = |draft: &mut Draft, caret: &mut Caret| {
             caret.selection_anchor.get_or_insert(caret.cursor);
@@ -762,7 +762,7 @@ impl ComposersMut<'_> {
 
     /// Moves up a painted Row, or back through history, answering the
     /// Attachments a Prompt recalled from history brings into the draft.
-    pub(super) fn history_previous(&mut self, key: ComposerKey) -> Vec<BoundAttachment> {
+    pub(super) fn history_previous(&mut self, key: DraftKey) -> Vec<BoundAttachment> {
         let width = self.carets.layout_width(&key);
         self.edit_keeping_column(key, |draft, caret| {
             caret.selection_anchor = None;
@@ -777,7 +777,7 @@ impl ComposersMut<'_> {
     /// Attachments a Prompt recalled from history brings into the draft. The
     /// draft set aside when the walk began comes back as it was, and is not
     /// a recall.
-    pub(super) fn history_next(&mut self, key: ComposerKey) -> Vec<BoundAttachment> {
+    pub(super) fn history_next(&mut self, key: DraftKey) -> Vec<BoundAttachment> {
         let width = self.carets.layout_width(&key);
         self.edit_keeping_column(key, |draft, caret| {
             caret.selection_anchor = None;
@@ -788,26 +788,12 @@ impl ComposersMut<'_> {
         })
     }
 
-    /// Drops every Attachment binding the draft under `key` keeps, as
-    /// [`Draft::leave_attachments_behind`] does.
-    pub(super) fn leave_attachments_behind(
-        &mut self,
-        key: &ComposerKey,
-    ) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
-        if !self.drafts.holds(key) {
-            return Default::default();
-        }
-        self.drafts
-            .draft_mut(key.clone())
-            .leave_attachments_behind()
-    }
-
     /// Drops the binding of each Attachment `demote` picks from the draft
     /// under `key`, leaving its label standing as plain text, and answers the
     /// bindings dropped in text order.
     pub(super) fn demote_attachments(
         &mut self,
-        key: &ComposerKey,
+        key: &DraftKey,
         demote: impl Fn(&BoundAttachment) -> bool,
     ) -> Vec<BoundAttachment> {
         if !self.drafts.holds(key) {
@@ -818,15 +804,7 @@ impl ComposersMut<'_> {
             .demote_attachments(demote)
     }
 
-    pub(super) fn clear(&mut self, key: ComposerKey) {
+    pub(super) fn clear(&mut self, key: DraftKey) {
         self.edit(key, |draft, _| draft.clear());
-    }
-
-    pub(super) fn discard_session(&mut self, session: SessionReference) {
-        self.drafts.discard_session(session);
-    }
-
-    pub(super) fn recover_session_to_landing(&mut self, session: SessionReference) {
-        self.drafts.recover_session_to_landing(session);
     }
 }

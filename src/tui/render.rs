@@ -38,7 +38,7 @@ use super::{
     commands::{SemanticCommandId, SemanticInvocation},
     completion::CompletionRow,
     completion_details::CompletionDetails,
-    composer::{ComposerBindings, ComposerKey, Composers},
+    composer::{ComposerBindings, Composers, DraftKey},
     composer_menu::ComposerMenuGeometry,
     composer_top::{ComposerTop, ComposerTopLine},
     connect_overlay::{ConnectDetails, ConnectOverlay, LoginStep},
@@ -83,7 +83,7 @@ use super::{
     },
     spinner,
     state::{
-        ClaimStanding, CommandId, CommandMode, PointableSpan, QueuedPrompt, SessionInteraction,
+        ClaimState, CommandId, ComposerMode, PointableSpan, QueuedPrompt, SessionInteraction,
         TranscriptViewport, TuiState,
     },
     subagent_picker::working_subagents,
@@ -520,7 +520,7 @@ pub(super) fn render_with_slots(
         && !state.icon_picker.is_open()
         && !state.rename_dialog.is_open()
         && state.composer_focused()
-        && matches!(state.model.command_mode(), CommandMode::Composer)
+        && matches!(state.model.composer_mode(), ComposerMode::Draft)
         // The frame may have drawn no composer at all — a Subagent's Session
         // stands one down — and then there is no caret to place.
         && let Some(caret) = composer.cursor
@@ -7082,7 +7082,7 @@ fn render_landing(
     let [main, footer_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer.height())]).areas(area);
     let content = horizontally_inset(main, horizontal_padding(area.width));
-    let key = ComposerKey::Landing;
+    let key = DraftKey::Landing;
     let composer_text = state.composers().text(key.clone());
     let composer_cursor = state.composers().cursor(key.clone());
     let bindings = state.composers().bindings(key.clone());
@@ -7230,7 +7230,7 @@ fn render_opening_session(
 ) -> RenderedComposer {
     let content_column = session_content_area(area, state);
     let content_width = content_column.width;
-    let key = ComposerKey::Session(
+    let key = DraftKey::Session(
         state
             .model
             .open()
@@ -7339,7 +7339,7 @@ struct SessionSurface<'a> {
     /// The composer the keys write into: the Session's own, or the Landing's
     /// while a claim waits for one, which is where the draft migration onto the
     /// created Session's key reads from.
-    composer_key: ComposerKey,
+    composer_key: DraftKey,
     interaction: &'a SessionInteraction,
     transcript: std::cell::Ref<'a, TranscriptView>,
     tail: SessionTail,
@@ -7371,8 +7371,8 @@ enum SessionTail {
 /// to take one otherwise.
 fn interrupt_guidance(state: &TuiState) -> WorkingIndicatorInterrupt {
     if matches!(
-        state.model.command_mode(),
-        CommandMode::InterruptConfirmation { .. }
+        state.model.composer_mode(),
+        ComposerMode::InterruptConfirmation { .. }
     ) {
         WorkingIndicatorInterrupt::Armed
     } else {
@@ -7411,11 +7411,11 @@ fn render_provisional_session(
     let transcript = state
         .provisional_transcript_view(&snapshot, theme, content_width)
         .expect("a provisional session projects the prompt it stands for");
-    let tail = match claim.standing() {
-        ClaimStanding::Refused { error } => SessionTail::Refused(format!(
+    let tail = match claim.state() {
+        ClaimState::Refused { error } => SessionTail::Refused(format!(
             "Could not create session: {error} · Enter to retry, or type a new prompt"
         )),
-        ClaimStanding::Claimed { interrupt_intent } => SessionTail::Working {
+        ClaimState::Claimed { interrupt_intent } => SessionTail::Working {
             state: match claim.phase() {
                 super::state::ProvisionalSessionPhase::PreparingWorktree => {
                     WorkingIndicatorState::CreatingWorktree
@@ -7444,7 +7444,7 @@ fn render_provisional_session(
         truecolor,
         SessionSurface {
             snapshot: &snapshot,
-            composer_key: ComposerKey::Landing,
+            composer_key: DraftKey::Landing,
             interaction,
             transcript,
             tail,
@@ -7545,7 +7545,7 @@ fn render_session(
         truecolor,
         SessionSurface {
             snapshot,
-            composer_key: ComposerKey::Session(session_reference.clone()),
+            composer_key: DraftKey::Session(session_reference.clone()),
             interaction,
             transcript,
             tail,
@@ -7623,7 +7623,7 @@ fn render_session_surface(
                 watching: watching.clone(),
                 current_model: if *indicator_state == WorkingIndicatorState::Working {
                     snapshot.current_model.as_ref().and_then(|current| {
-                        let ComposerKey::Session(reference) = &key else {
+                        let DraftKey::Session(reference) = &key else {
                             return None;
                         };
                         snapshot
@@ -8553,7 +8553,7 @@ fn transcript_viewport_height(area: Rect) -> usize {
 
 struct ComposerContent<'a> {
     memory: Composers<'a>,
-    key: ComposerKey,
+    key: DraftKey,
     text: &'a str,
     cursor: usize,
     bindings: &'a ComposerBindings,
@@ -8694,8 +8694,8 @@ fn render_pending_prompts(
     let leader = binding_label(&CommandId::BeginLeader);
     let queue = binding_label(&CommandId::OpenQueuedPrompts);
     let managing = matches!(
-        state.model.command_mode(),
-        CommandMode::QueuedPrompts { .. }
+        state.model.composer_mode(),
+        ComposerMode::QueuedPrompts { .. }
     );
     let title = if !detail.shows_secondary() {
         " Pending ".to_owned()
@@ -8708,8 +8708,8 @@ fn render_pending_prompts(
     } else {
         format!(" Pending · {leader} {queue} manage ")
     };
-    let selected = match state.model.command_mode() {
-        CommandMode::QueuedPrompts { selected } => Some(selected),
+    let selected = match state.model.composer_mode() {
+        ComposerMode::QueuedPrompts { selected } => Some(selected),
         _ => None,
     };
     let visible_rows = usize::from(area.height.saturating_sub(2));

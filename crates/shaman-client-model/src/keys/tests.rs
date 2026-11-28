@@ -1,59 +1,19 @@
-//! The composer's modes and the interrupt, with no Server and no runtime:
-//! the reader's presses in, what holds the keys and what is asked out.
+//! The composer's modes and the interrupt, through the model's entrance with
+//! no Server and no runtime: the reader's presses in, what holds the keys and
+//! what is asked out.
 
 use std::time::{Duration, Instant};
 
 use shaman_protocol::{
-    ExecutionDirectoryStatus, InitialPrompt, Prompt, PromptDelivery, PromptId, PromptOrder,
-    PromptStatus, SessionRevision, SessionSnapshot, SessionTimestamp, Turn, TurnId, TurnStatus,
-    Workspace,
+    Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, SessionRevision, SessionTimestamp,
+    TurnStatus,
 };
 
 use super::*;
 use crate::{
-    events::SessionEvent,
-    fixtures::{root, snapshot},
-    submission::{LandingStand, Submitted},
+    entrance::{ClientEvent, ClientTransition, ReaderAct},
+    fixtures::{act, apply, facts_at, land, model, open_on, snapshot, submit, turn, write},
 };
-
-fn model() -> ClientModel {
-    ClientModel::new(Workspace::directory(root().to_path_buf()))
-}
-
-fn reach(now: Instant) -> InterruptReach {
-    InterruptReach {
-        subagents_working: false,
-        now,
-    }
-}
-
-fn open_on(session: &SessionSnapshot) -> ClientModel {
-    let mut model = model();
-    model.open_route(model.in_outlook(session.session.id));
-    model.unblock_session_events();
-    model
-        .take_session_event(SessionEvent::snapshot(session.clone()))
-        .expect("a snapshot lands");
-    model
-}
-
-fn turn(status: TurnStatus) -> Turn {
-    Turn {
-        id: TurnId::new(),
-        prompt_id: None,
-        compaction_requested: None,
-        agent: None,
-        status,
-        started_at: Some(SessionTimestamp(1_000)),
-        settled_at: None,
-        last_output_at: None,
-        usage: None,
-        cost: None,
-        cost_basis: None,
-        cost_details: None,
-        model_shares: Vec::new(),
-    }
-}
 
 fn queued(text: &str, order: u64) -> Prompt {
     Prompt {
@@ -78,35 +38,59 @@ fn the_queued_prompts_take_the_keys_and_hand_the_one_selected_to_the_act_asked()
     session.prompts = vec![second.clone(), first.clone()];
     let mut model = open_on(&session);
 
-    model.open_queued_prompts();
+    act(&mut model, ReaderAct::OpenQueuedPrompts);
     assert_eq!(
-        model.command_mode(),
-        CommandMode::QueuedPrompts { selected: first.id },
+        model.composer_mode(),
+        ComposerMode::QueuedPrompts { selected: first.id },
         "the earliest admitted is selected first"
     );
-    model.select_queued_prompt(QueuedPromptStep::Next);
-    model.select_queued_prompt(QueuedPromptStep::Next);
+    act(
+        &mut model,
+        ReaderAct::SelectQueuedPrompt(QueuedPromptStep::Next),
+    );
+    act(
+        &mut model,
+        ReaderAct::SelectQueuedPrompt(QueuedPromptStep::Next),
+    );
     assert_eq!(
-        model.command_mode(),
-        CommandMode::QueuedPrompts {
+        model.composer_mode(),
+        ComposerMode::QueuedPrompts {
             selected: second.id
         }
     );
 
-    let (asked, prompt_id) = model.take_selected_prompt().expect("one is selected");
-    assert_eq!(asked, model.in_outlook(session.session.id));
-    assert_eq!(prompt_id, second.id);
-    assert_eq!(model.command_mode(), CommandMode::Composer);
+    let applied = act(&mut model, ReaderAct::CancelSelectedPrompt);
+    assert_eq!(
+        applied.transition,
+        ClientTransition::CancelPrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: second.id
+        }
+    );
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
 
 #[test]
 fn with_nothing_queued_the_keys_stay_with_the_draft() {
-    let session = snapshot();
-    let mut model = open_on(&session);
+    let mut model = open_on(&snapshot());
 
-    model.open_queued_prompts();
+    act(&mut model, ReaderAct::OpenQueuedPrompts);
 
-    assert_eq!(model.command_mode(), CommandMode::Composer);
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
+    assert_eq!(
+        act(&mut model, ReaderAct::PromoteSelectedPrompt).transition,
+        ClientTransition::Continue
+    );
+}
+
+#[test]
+fn the_leader_holds_the_keys_until_they_are_given_back() {
+    let mut model = model();
+
+    act(&mut model, ReaderAct::BeginLeader);
+    assert_eq!(model.composer_mode(), ComposerMode::Leader);
+    act(&mut model, ReaderAct::CloseComposerMode);
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
 
 #[test]
@@ -116,19 +100,16 @@ fn a_selection_whose_prompt_leaves_the_queue_moves_to_the_first_still_queued() {
     let second = queued("second", 2);
     session.prompts = vec![first.clone(), second.clone()];
     let mut model = open_on(&session);
-    model.open_queued_prompts();
+    act(&mut model, ReaderAct::OpenQueuedPrompts);
 
     let mut next = session.clone();
     next.revision = SessionRevision(2);
     next.prompts[0].status = PromptStatus::Delivered;
-    model
-        .take_session_event(SessionEvent::snapshot(next))
-        .expect("a snapshot lands");
-    model.reconcile_command_mode(reach(Instant::now()));
+    land(&mut model, &next);
 
     assert_eq!(
-        model.command_mode(),
-        CommandMode::QueuedPrompts {
+        model.composer_mode(),
+        ComposerMode::QueuedPrompts {
             selected: second.id
         }
     );
@@ -137,26 +118,28 @@ fn a_selection_whose_prompt_leaves_the_queue_moves_to_the_first_still_queued() {
 #[test]
 fn an_interrupt_asks_for_a_second_press_and_then_stops_the_working_turn_keeping_it_open() {
     let mut session = snapshot();
-    let working = turn(TurnStatus::Active);
+    let working = turn(None, TurnStatus::Active);
     session.turns = vec![working.clone()];
     let mut model = open_on(&session);
     let now = Instant::now();
 
-    model.request_interrupt(reach(now));
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(now)));
     assert_eq!(
-        model.command_mode(),
-        CommandMode::InterruptConfirmation {
+        model.composer_mode(),
+        ComposerMode::InterruptConfirmation {
             turn_id: Some(working.id),
             armed_at: now
         }
     );
 
     let reference = model.in_outlook(session.session.id);
-    match model.confirm_interrupt(reach(now)) {
-        Interrupted::Session(asked) => assert_eq!(asked, reference),
-        other => panic!("expected the Session interrupted, got {other:?}"),
-    }
-    assert_eq!(model.command_mode(), CommandMode::Composer);
+    assert_eq!(
+        act(&mut model, ReaderAct::ConfirmInterrupt(facts_at(now))).transition,
+        ClientTransition::InterruptSession {
+            session: reference.clone()
+        }
+    );
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
     let view = model.view(&reference).expect("the open Session's view");
     view.toggle_turn(working.id);
     assert!(
@@ -166,21 +149,43 @@ fn an_interrupt_asks_for_a_second_press_and_then_stops_the_working_turn_keeping_
 }
 
 #[test]
-fn a_confirmation_left_too_long_is_a_first_press_again() {
+fn a_confirmation_left_too_long_lapses_on_the_tick() {
     let mut session = snapshot();
-    session.turns = vec![turn(TurnStatus::Active)];
+    session.turns = vec![turn(None, TurnStatus::Active)];
     let mut model = open_on(&session);
     let armed = Instant::now();
-    model.request_interrupt(reach(armed));
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(armed)));
+
+    apply(
+        &mut model,
+        ClientEvent::Tick(facts_at(armed + Duration::from_millis(1))),
+    );
+    assert!(matches!(
+        model.composer_mode(),
+        ComposerMode::InterruptConfirmation { .. }
+    ));
+
+    let late = armed + INTERRUPT_CONFIRMATION_TIMEOUT;
+    apply(&mut model, ClientEvent::Tick(facts_at(late)));
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
+}
+
+#[test]
+fn a_confirmation_pressed_too_late_is_a_first_press_again() {
+    let mut session = snapshot();
+    session.turns = vec![turn(None, TurnStatus::Active)];
+    let mut model = open_on(&session);
+    let armed = Instant::now();
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(armed)));
 
     let late = armed + INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(1);
-    assert!(matches!(
-        model.confirm_interrupt(reach(late)),
-        Interrupted::Nothing
-    ));
     assert_eq!(
-        model.command_mode(),
-        CommandMode::InterruptConfirmation {
+        act(&mut model, ReaderAct::ConfirmInterrupt(facts_at(late))).transition,
+        ClientTransition::Continue
+    );
+    assert_eq!(
+        model.composer_mode(),
+        ComposerMode::InterruptConfirmation {
             turn_id: session.turns.first().map(|turn| turn.id),
             armed_at: late
         },
@@ -190,12 +195,14 @@ fn a_confirmation_left_too_long_is_a_first_press_again() {
 
 #[test]
 fn with_nothing_to_stop_the_interrupt_key_is_inert() {
-    let session = snapshot();
-    let mut model = open_on(&session);
+    let mut model = open_on(&snapshot());
 
-    model.request_interrupt(reach(Instant::now()));
+    act(
+        &mut model,
+        ReaderAct::RequestInterrupt(facts_at(Instant::now())),
+    );
 
-    assert_eq!(model.command_mode(), CommandMode::Composer);
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
     assert_eq!(model.interrupt_target(false), None);
     assert_eq!(
         model.interrupt_target(true),
@@ -205,84 +212,27 @@ fn with_nothing_to_stop_the_interrupt_key_is_inert() {
 }
 
 #[test]
-fn an_interrupt_of_a_session_working_for_a_prompt_withdraws_it_back_to_the_draft() {
-    let mut session = snapshot();
-    session.session.working_since = Some(SessionTimestamp(1));
-    let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
-    let key = crate::draft::DraftKey::Session(reference.clone());
-    let draft = model.drafts_mut().draft_mut(key.clone());
-    draft.replace(0..0, "Go").expect("an empty span");
-    let stand = LandingStand {
-        execution_directory: None,
-        execution_status: ExecutionDirectoryStatus::Available,
-        new_worktree: None,
-        resolving: None,
-    };
-    let Submitted::Admit { request, .. } = model.submit(PromptDelivery::Steer, &stand) else {
-        panic!("the Prompt goes to the open Session");
-    };
-    let prompt: InitialPrompt = request.prompt;
-    let mut waiting = session.clone();
-    waiting.revision = SessionRevision(2);
-    waiting.prompts.push(Prompt {
-        delivery: PromptDelivery::Steer,
-        ..queued(&prompt.text, 1)
-    });
-    waiting.prompts[0].id = prompt.id;
-    let taken = model
-        .take_session_event(SessionEvent::snapshot(waiting.clone()))
-        .expect("a snapshot lands");
-    model.reconcile_submissions(&taken);
-    let now = Instant::now();
-
-    model.request_interrupt(reach(now));
-    assert!(matches!(
-        model.confirm_interrupt(reach(now)),
-        Interrupted::Session(_)
-    ));
-
-    let mut withdrawn = waiting.clone();
-    withdrawn.revision = SessionRevision(3);
-    withdrawn.prompts[0].status = PromptStatus::Cancelled;
-    let taken = model
-        .take_session_event(SessionEvent::snapshot(withdrawn))
-        .expect("a snapshot lands");
-    model.reconcile_submissions(&taken);
-    assert_eq!(model.drafts().text(&key), "Go");
-}
-
-#[test]
 fn a_provisional_session_holds_a_confirmed_interrupt_until_its_session_arrives() {
     let mut model = model();
-    let draft = model
-        .drafts_mut()
-        .draft_mut(crate::draft::DraftKey::Landing);
-    draft.replace(0..0, "Begin").expect("an empty span");
-    let stand = LandingStand {
-        execution_directory: Some(root().to_path_buf()),
-        execution_status: ExecutionDirectoryStatus::Available,
-        new_worktree: None,
-        resolving: None,
-    };
-    model.submit(PromptDelivery::Steer, &stand);
+    write(&mut model, "Begin");
+    submit(&mut model, PromptDelivery::Steer);
     let now = Instant::now();
 
-    model.request_interrupt(reach(now));
-    assert!(matches!(
-        model.confirm_interrupt(reach(now)),
-        Interrupted::Nothing
-    ));
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(now)));
+    assert_eq!(
+        act(&mut model, ReaderAct::ConfirmInterrupt(facts_at(now))).transition,
+        ClientTransition::Continue
+    );
 
     assert!(
         model
             .provisional()
             .is_some_and(crate::submission::ProvisionalSession::interrupt_intent)
     );
-    model.request_interrupt(reach(now));
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(now)));
     assert_eq!(
-        model.command_mode(),
-        CommandMode::Composer,
+        model.composer_mode(),
+        ComposerMode::Draft,
         "a claim holding the interrupt arms nothing more"
     );
 }
@@ -295,13 +245,17 @@ fn a_monitoring_sessions_interrupt_stops_its_watches_and_says_so_until_that_fail
     let reference = model.in_outlook(session.session.id);
     let now = Instant::now();
 
-    model.request_interrupt(reach(now));
-    assert!(matches!(
-        model.confirm_interrupt(reach(now)),
-        Interrupted::Session(_)
-    ));
+    act(&mut model, ReaderAct::RequestInterrupt(facts_at(now)));
+    act(&mut model, ReaderAct::ConfirmInterrupt(facts_at(now)));
     assert!(model.watch_stop_requested(&reference, SessionTimestamp(7)));
 
-    model.forget_watch_stop();
+    apply(
+        &mut model,
+        ClientEvent::SessionOperationFailed {
+            asked_from: Some(reference.clone()),
+            error: "could not stop".to_owned(),
+        },
+    );
     assert!(!model.watch_stop_requested(&reference, SessionTimestamp(7)));
+    assert_eq!(model.composer_line(), Some("could not stop"));
 }

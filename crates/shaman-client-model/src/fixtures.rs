@@ -59,3 +59,158 @@ pub(crate) fn recovering(attempt: u32) -> crate::events::RecoveryStatus {
         unreachable: None,
     }
 }
+
+/// The facts a Client hands in, at the moment `now`, with no Subagent at
+/// work beneath the open Session.
+pub(crate) fn facts_at(now: std::time::Instant) -> crate::keys::ClientFacts {
+    crate::keys::ClientFacts {
+        now,
+        subagents_working: false,
+    }
+}
+
+/// The facts a Client hands in, now.
+pub(crate) fn facts() -> crate::keys::ClientFacts {
+    facts_at(std::time::Instant::now())
+}
+
+/// A Landing standing in the fixtures' root, intending no Worktree.
+pub(crate) fn landing() -> crate::submission::LandingPlace {
+    crate::submission::LandingPlace {
+        execution_directory: Some(root().to_path_buf()),
+        execution_status: shaman_protocol::ExecutionDirectoryStatus::Available,
+        new_worktree: None,
+        resolving: None,
+    }
+}
+
+/// A model standing in the fixtures' Workspace, which has heard nothing yet.
+pub(crate) fn model() -> crate::client::ClientModel {
+    crate::client::ClientModel::new(shaman_protocol::Workspace::directory(root().to_path_buf()))
+}
+
+/// Hands `event` to the model's entrance.
+pub(crate) fn apply(
+    model: &mut crate::client::ClientModel,
+    event: crate::entrance::ClientEvent,
+) -> crate::entrance::Applied {
+    model.apply(event).expect("the event lands")
+}
+
+/// Hands what the reader did to the model's entrance.
+pub(crate) fn act(
+    model: &mut crate::client::ClientModel,
+    act: crate::entrance::ReaderAct,
+) -> crate::entrance::Applied {
+    apply(model, crate::entrance::ClientEvent::Reader(act))
+}
+
+/// The reader writes `text` at the end of the draft in view.
+pub(crate) fn write(model: &mut crate::client::ClientModel, text: &str) {
+    let key = model.draft_in_view();
+    let draft = model.drafts_mut().draft_mut(key);
+    let end = draft.text().len();
+    draft.replace(end..end, text).expect("the end is a span");
+}
+
+/// The reader submits the draft in view from the fixtures' Landing.
+pub(crate) fn submit(
+    model: &mut crate::client::ClientModel,
+    delivery: shaman_protocol::PromptDelivery,
+) -> crate::entrance::Applied {
+    act(
+        model,
+        crate::entrance::ReaderAct::Submit {
+            delivery,
+            landing: landing(),
+        },
+    )
+}
+
+/// Lands `session` on the open Session as its stream would.
+pub(crate) fn land(
+    model: &mut crate::client::ClientModel,
+    session: &SessionSnapshot,
+) -> crate::entrance::Applied {
+    apply(
+        model,
+        crate::entrance::ClientEvent::Session {
+            event: crate::events::SessionEvent::snapshot(session.clone()),
+            facts: facts(),
+        },
+    )
+}
+
+/// A model whose main view has `session` open and hydrated.
+pub(crate) fn open_on(session: &SessionSnapshot) -> crate::client::ClientModel {
+    let mut model = model();
+    let target = model.in_outlook(session.session.id);
+    act(&mut model, crate::entrance::ReaderAct::OpenSession(target));
+    apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            facts: facts(),
+        },
+    );
+    model
+}
+
+/// `session` a revision on, holding `prompt` delivered as `delivery` and
+/// standing at `status`.
+pub(crate) fn holding(
+    session: &SessionSnapshot,
+    prompt: &shaman_protocol::InitialPrompt,
+    delivery: shaman_protocol::PromptDelivery,
+    status: shaman_protocol::PromptStatus,
+) -> SessionSnapshot {
+    let mut next = session.clone();
+    next.revision = SessionRevision(session.revision.0 + 1);
+    next.prompts.push(shaman_protocol::Prompt {
+        id: prompt.id,
+        text: prompt.text.clone(),
+        skill_invocations: prompt.skill_invocations.clone(),
+        attachments: prompt.attachments.clone(),
+        delivery,
+        admission_order: shaman_protocol::PromptOrder(next.prompts.len() as u64 + 1),
+        status,
+        withdrawal: None,
+        author: None,
+        taken: None,
+    });
+    next
+}
+
+/// `session` a revision on, with its Prompt `index` standing at `status`.
+pub(crate) fn settling(
+    session: &SessionSnapshot,
+    index: usize,
+    status: shaman_protocol::PromptStatus,
+) -> SessionSnapshot {
+    let mut next = session.clone();
+    next.revision = SessionRevision(session.revision.0 + 1);
+    next.prompts[index].status = status;
+    next
+}
+
+/// A Turn at `status`, begun for `prompt` where one is named.
+pub(crate) fn turn(
+    prompt: Option<shaman_protocol::PromptId>,
+    status: shaman_protocol::TurnStatus,
+) -> shaman_protocol::Turn {
+    shaman_protocol::Turn {
+        id: shaman_protocol::TurnId::new(),
+        prompt_id: prompt,
+        compaction_requested: None,
+        agent: None,
+        status,
+        started_at: Some(shaman_protocol::SessionTimestamp(1_000)),
+        settled_at: None,
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    }
+}

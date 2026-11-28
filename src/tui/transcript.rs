@@ -41,7 +41,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) use shaman_client_model::transcript::{
     ActivityVisibility, FoldStep, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds,
-    TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, UnitKey, streams_live_output,
+    TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, UnitKey,
 };
 use shaman_client_model::transcript::{
     GroupableKind, SettledTurn, TranscriptUnit, TurnMarker, WorkKind, reasoning_heading,
@@ -123,17 +123,7 @@ const REASONING_ACTIVE_LABEL: &str = "Thinking";
 const REASONING_COMPLETED_LABEL: &str = "Thought";
 const REASONING_FAILED_LABEL: &str = "Thinking interrupted";
 
-/// The disclosure grammar and rendered state a projected unit reports to
-/// pointer handling. Binary units need to distinguish a genuinely open
-/// header from a folded row that happens to have nothing to hide. It is the
-/// TUI's own, read off a unit as its rows are drawn: the step a Fold stands at
-/// is the model's, but whether a drawn row offers a staged Fold, a binary one
-/// or none is decided by the drawing.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum FoldDisclosure {
-    Binary { folded: bool },
-    Staged(FoldStep),
-}
+pub(super) use shaman_client_model::view::FoldDisclosure;
 
 /// A kind of Provider stream Shaman stores under a cap. The kind decides what a
 /// truncation marker names, so the marker ends the thing the reader was

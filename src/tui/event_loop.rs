@@ -7833,7 +7833,7 @@ mod ready_event_tests {
             SessionDeleted, SessionErrorCode, SessionId, SessionRevision, SessionSnapshot,
             SessionStatus, SessionTimestamp, SessionUpdate, Workspace,
         },
-        tui::{ApplicationEvent, ApplicationTransition, ModelListRequest, composer::ComposerKey},
+        tui::{ApplicationEvent, ApplicationTransition, ModelListRequest, composer::DraftKey},
     };
 
     /// A clipboard nothing in these tests copies to.
@@ -8734,7 +8734,7 @@ mod ready_event_tests {
             .open()
             .route()
             .cloned()
-            .map_or(ComposerKey::Landing, ComposerKey::Session);
+            .map_or(DraftKey::Landing, DraftKey::Session);
         assert_eq!(
             run.application.state.composers().text(composer),
             "x",
@@ -8812,7 +8812,7 @@ mod ready_event_tests {
             .open()
             .route()
             .cloned()
-            .map_or(ComposerKey::Landing, ComposerKey::Session);
+            .map_or(DraftKey::Landing, DraftKey::Session);
         assert_eq!(
             run.application.state.composers().text(composer),
             "x",

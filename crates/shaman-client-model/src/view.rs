@@ -8,11 +8,99 @@
 //! so whatever comes to drive the view calls the act rather than reaching
 //! into the axes.
 
-use std::{cell::RefCell, collections::HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use shaman_protocol::{ActivityId, TranscriptSettings, TurnId};
 
 use crate::transcript::{FoldStep, TranscriptFolds, TranscriptGroups, TranscriptTurnFolds};
+
+/// The disclosure grammar and state a unit was drawn with, which a Client
+/// reads off the unit as it draws it: the step a Fold stands at is the
+/// model's, but whether a drawn row offers a staged Fold, a binary one or
+/// none is decided by the drawing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FoldDisclosure {
+    Binary { folded: bool },
+    Staged(FoldStep),
+}
+
+/// Where in a drawn unit the reader pressed, resolved by the Client that drew
+/// it: whether on the row its fold marker was drawn on, whether among its
+/// header rows, and whether the unit as drawn holds content back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnitPress {
+    pub on_marker: bool,
+    pub on_header: bool,
+    pub hides_content: bool,
+}
+
+/// When each Active Command or Tool Call a Client shows first appeared to it,
+/// at the moments the Client handed in. Time stays out of the projection:
+/// a tick reads these ages, and a view's Fold grows only when a threshold is
+/// crossed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveOutputs {
+    started_at: HashMap<ActivityId, Instant>,
+}
+
+impl LiveOutputs {
+    /// Records the first sighting of each of `active` at `now`, and forgets
+    /// those no longer among them.
+    pub(crate) fn sight(&mut self, active: &HashSet<ActivityId>, now: Instant) {
+        self.started_at
+            .retain(|activity_id, _| active.contains(activity_id));
+        for activity_id in active.iter().copied() {
+            self.started_at.entry(activity_id).or_insert(now);
+        }
+    }
+
+    /// The live outputs first sighted at least `threshold_ms` before `now`.
+    pub(crate) fn aged(
+        &self,
+        now: Instant,
+        threshold_ms: u64,
+    ) -> impl Iterator<Item = ActivityId> + '_ {
+        self.started_at
+            .iter()
+            .filter(move |(_, started_at)| {
+                now.saturating_duration_since(**started_at).as_millis() >= u128::from(threshold_ms)
+            })
+            .map(|(activity_id, _)| *activity_id)
+    }
+}
+
+/// A reader's act on how far the open Session's Transcript is opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disclosure {
+    /// The reader pressed an Activity, drawn with `fold`, at `press`.
+    PressActivity {
+        activity_id: ActivityId,
+        fold: FoldDisclosure,
+        press: UnitPress,
+    },
+    /// The reader pressed a Group's unit at `press`.
+    PressGroup {
+        group_id: ActivityId,
+        press: UnitPress,
+    },
+    /// The reader flips one settled Turn between its marker and its work.
+    ToggleTurn(TurnId),
+    /// The reader flips every Activity between folded and expanded by
+    /// default.
+    ToggleFoldPosture,
+    /// The reader flips every Group between collapsed and expanded by
+    /// default. With grouping off there is no Group to flip, and a posture
+    /// flipped unseen would only surprise the reader when grouping came back,
+    /// so it does nothing.
+    ToggleGroupPosture,
+    /// The reader flips every settled Turn between folded and expanded by
+    /// default.
+    ToggleTurnPosture,
+}
 
 /// One Session view's disclosure. Each axis sits in a cell, because a Client
 /// drawing from the model reads and moves it while it draws, as an Active
@@ -64,18 +152,67 @@ impl SessionView {
     }
 
     /// The reader sets an Activity to `step`, which no promotion overrides.
-    pub fn set_fold_step(&self, activity_id: ActivityId, step: FoldStep) {
+    pub(crate) fn set_fold_step(&self, activity_id: ActivityId, step: FoldStep) {
         self.folds.borrow_mut().set_step(activity_id, step);
     }
 
     /// The reader opens an Activity in full.
-    pub fn expand_activity(&self, activity_id: ActivityId) {
+    pub(crate) fn expand_activity(&self, activity_id: ActivityId) {
         self.folds.borrow_mut().expand(activity_id);
     }
 
     /// The reader folds an Activity.
     pub fn fold_activity(&self, activity_id: ActivityId) {
         self.folds.borrow_mut().fold(activity_id);
+    }
+
+    /// The reader pressed the Activity `activity_id`, drawn with `fold`, at
+    /// `press`: a folded one holding content back opens to its Peek, a Peek
+    /// opens the rest of the way at its marker and folds at its header, an
+    /// expanded one folds at its header; a binary Fold opens where it holds
+    /// content back and folds at the header of one standing open.
+    pub(crate) fn press_activity(
+        &self,
+        activity_id: ActivityId,
+        fold: FoldDisclosure,
+        press: UnitPress,
+    ) {
+        match fold {
+            FoldDisclosure::Staged(FoldStep::Folded) => {
+                if press.hides_content {
+                    self.set_fold_step(activity_id, FoldStep::Peek);
+                }
+            }
+            FoldDisclosure::Staged(FoldStep::Peek) => {
+                if press.on_marker {
+                    self.set_fold_step(activity_id, FoldStep::Expanded);
+                } else if press.on_header {
+                    self.set_fold_step(activity_id, FoldStep::Folded);
+                }
+            }
+            FoldDisclosure::Staged(FoldStep::Expanded) => {
+                if press.on_header {
+                    self.set_fold_step(activity_id, FoldStep::Folded);
+                }
+            }
+            FoldDisclosure::Binary { folded } => {
+                if press.hides_content {
+                    self.expand_activity(activity_id);
+                } else if press.on_header && !folded {
+                    self.fold_activity(activity_id);
+                }
+            }
+        }
+    }
+
+    /// The reader pressed the Group `group_id` at `press`: one holding
+    /// members back opens, and one standing open collapses at its header.
+    pub(crate) fn press_group(&self, group_id: ActivityId, press: UnitPress) {
+        if press.hides_content {
+            self.expand_group(group_id);
+        } else if press.on_header && !self.is_collapsed(group_id) {
+            self.collapse_group(group_id);
+        }
     }
 
     /// The reader flips every Activity's opening posture.
@@ -85,18 +222,18 @@ impl SessionView {
 
     /// Whether an Active Command or Tool Call is still owed its growth: no
     /// promotion and no step the reader set stands for it yet.
-    pub fn can_auto_promote(&self, activity_id: ActivityId) -> bool {
+    pub(crate) fn can_auto_promote(&self, activity_id: ActivityId) -> bool {
         self.folds.borrow().can_auto_promote(activity_id)
     }
 
     /// An Active Command or Tool Call grows into view, having run long
     /// enough to be watched.
-    pub fn auto_promote(&self, activity_id: ActivityId) {
+    pub(crate) fn auto_promote(&self, activity_id: ActivityId) {
         self.folds.borrow_mut().auto_promote(activity_id);
     }
 
     /// Lets go of the growth of every Activity no longer among `active`.
-    pub fn retain_automatic_promotions(&self, active: &HashSet<ActivityId>) {
+    pub(crate) fn retain_automatic_promotions(&self, active: &HashSet<ActivityId>) {
         self.folds.borrow_mut().retain_automatic_promotions(active);
     }
 
@@ -116,7 +253,7 @@ impl SessionView {
     }
 
     /// The reader collapses a Group.
-    pub fn collapse_group(&self, group_id: ActivityId) {
+    pub(crate) fn collapse_group(&self, group_id: ActivityId) {
         self.groups.borrow_mut().collapse(group_id);
     }
 
@@ -132,12 +269,12 @@ impl SessionView {
     }
 
     /// The reader flips one Turn between its marker and its work.
-    pub fn toggle_turn(&self, turn_id: TurnId) {
+    pub(crate) fn toggle_turn(&self, turn_id: TurnId) {
         self.turns.borrow_mut().toggle(turn_id);
     }
 
     /// Opens one Turn against the axis, as an interrupt does.
-    pub fn expand_turn(&self, turn_id: TurnId) {
+    pub(crate) fn expand_turn(&self, turn_id: TurnId) {
         self.turns.borrow_mut().expand(turn_id);
     }
 

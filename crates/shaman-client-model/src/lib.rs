@@ -13,28 +13,29 @@
 //! What has moved here so far: the events a Client is handed of its Servers,
 //! which are the model's input; the [`client::ClientModel`] a Client holds of
 //! them, with the Outlook, how each Server stands, the open Session as it
-//! lands, each Session view's disclosure of its Transcript, and the listing
-//! the Sidebar draws with the asks that keep it true; the
-//! listing of Sessions; the plan of a Transcript with its units, their keys
-//! and each one's disclosure; the command catalog, with the keys that reach
-//! each command in the model's own chord; each composer's draft, with the
-//! things bound to spans of its text and its Prompt history, which a Client
-//! edits key by key with a caret of its own; what the reader asks of a
-//! Session from its composer — the Prompt on its way, the steers it follows,
-//! the Prompts given back, the Provisional Session — with the composer line
-//! that says what became of it — the Agent Selection, and which of the
-//! composer's modes holds the keys; and completion filtering with the
-//! matching it ranks by.
+//! lands, each Session view's disclosure of its Transcript with the live
+//! outputs growing in it, and the listing the Sidebar draws with the asks
+//! that keep it true; the listing of Sessions; the plan of a Transcript with
+//! its units, their keys and each one's disclosure; the command catalog, with
+//! the keys that reach each command in the model's own chord; each composer's
+//! draft, with the things bound to spans of its text and its Prompt history,
+//! which a Client edits key by key with a caret of its own; what the reader
+//! asks of a Session — the Prompt on its way, the steers it follows, the
+//! Prompts given back, the Provisional Session, a Compaction, a Move — with
+//! the composer line that says what became of it; the Agent Selection; which
+//! of the composer's modes holds the keys, and the interrupt; and completion
+//! filtering with the matching it ranks by.
 //!
-//! What a reader asks of a Session, and what the Servers answer about it,
-//! comes in through one entrance, [`client::ClientModel::apply`]
-//! ([`entrance`]), which takes an event and says what to ask of a Server
-//! next.
+//! What a Server says, and what a reader does to a Session or to where the
+//! main view stands, comes in through one entrance,
+//! [`client::ClientModel::apply`] ([`entrance`]), which takes an event and
+//! says what to ask of a Server next.
 
 pub mod agent_selection;
 pub mod chord;
 pub mod client;
 pub mod commands;
+pub mod compaction;
 pub mod completion;
 pub mod connection;
 pub mod draft;
@@ -47,6 +48,7 @@ pub mod keys;
 pub mod listing;
 pub mod matching;
 pub mod metrics;
+pub mod moves;
 pub mod session;
 pub mod sidebar;
 pub mod submission;

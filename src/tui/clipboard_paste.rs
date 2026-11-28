@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_PROMPT, UploadRefusal};
 
-use super::{clipboard::PasteId, composer::ComposerKey, notice::PasteFailure};
+use super::{clipboard::PasteId, composer::DraftKey, notice::PasteFailure};
 
 /// The pastes still waiting on a read or an upload.
 #[derive(Clone, Debug, Default)]
@@ -20,13 +20,13 @@ pub(super) struct ClipboardPastes {
 
 #[derive(Clone, Debug)]
 struct PendingPaste {
-    draft: ComposerKey,
+    draft: DraftKey,
     uploading: bool,
 }
 
 impl ClipboardPastes {
     /// Starts a paste into `draft`, named by the id its answers carry.
-    pub(super) fn begin(&mut self, draft: ComposerKey) -> PasteId {
+    pub(super) fn begin(&mut self, draft: DraftKey) -> PasteId {
         let paste = self.next;
         self.next = paste.after();
         self.pending.insert(
@@ -40,7 +40,7 @@ impl ClipboardPastes {
     }
 
     /// The draft a paste still waiting belongs to.
-    pub(super) fn draft(&self, paste: PasteId) -> Option<&ComposerKey> {
+    pub(super) fn draft(&self, paste: PasteId) -> Option<&DraftKey> {
         self.pending.get(&paste).map(|pending| &pending.draft)
     }
 
@@ -53,19 +53,19 @@ impl ClipboardPastes {
     }
 
     /// Ends a paste, answering the draft it belonged to.
-    pub(super) fn finish(&mut self, paste: PasteId) -> Option<ComposerKey> {
+    pub(super) fn finish(&mut self, paste: PasteId) -> Option<DraftKey> {
         self.pending.remove(&paste).map(|pending| pending.draft)
     }
 
     /// Abandons every upload on its way into `draft`, whose answer would
     /// bind an Attachment on a Server that draft no longer goes to.
-    pub(super) fn abandon_uploads_into(&mut self, draft: &ComposerKey) {
+    pub(super) fn abandon_uploads_into(&mut self, draft: &DraftKey) {
         self.pending
             .retain(|_, pending| !(pending.uploading && &pending.draft == draft));
     }
 
     /// How many uploads are on their way into `draft`.
-    pub(super) fn uploads_into(&self, draft: &ComposerKey) -> usize {
+    pub(super) fn uploads_into(&self, draft: &DraftKey) -> usize {
         self.pending
             .values()
             .filter(|pending| pending.uploading && &pending.draft == draft)

@@ -154,3 +154,16 @@ fn an_edit_outside_the_text_leaves_the_draft_as_it_was() {
     assert_eq!(draft.replace(3..4, "x"), None);
     assert_eq!(draft.text(), "");
 }
+
+#[test]
+fn two_fresh_drafts_never_share_a_generation() {
+    let mut drafts = Drafts::default();
+    drafts.keep(DraftKey::Landing);
+    let session = session();
+    drafts.keep(session.clone());
+
+    assert_ne!(
+        drafts.generation(&DraftKey::Landing),
+        drafts.generation(&session)
+    );
+}
