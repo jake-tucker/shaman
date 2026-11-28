@@ -9,9 +9,9 @@ use crate::{
 };
 
 impl ClientModel {
-    /// Carries out `disclosure` on the open Session's view.
-    pub(crate) fn disclose(&mut self, disclosure: Unfolding) {
-        if disclosure == Unfolding::ToggleGroupPosture
+    /// Carries out `unfolding` on the open Session's view.
+    pub(crate) fn disclose(&mut self, unfolding: Unfolding) {
+        if unfolding == Unfolding::ToggleGroupPosture
             && Grouping::of(&self.settings.transcript) == Grouping::Off
         {
             return;
@@ -20,7 +20,7 @@ impl ClientModel {
             return;
         };
         let view: &SessionView = self.hold_view(reference);
-        match disclosure {
+        match unfolding {
             Unfolding::Press(PressedUnit::Activity {
                 activity_id,
                 fold,

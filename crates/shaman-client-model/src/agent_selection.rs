@@ -28,9 +28,9 @@ pub(crate) enum SelectionAsk {
     },
 }
 
-/// What a Server's answer about an Agent Selection came to.
+/// What the model took of a Server's word on an Agent Selection.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum SelectionAnswer {
+pub(crate) enum SelectionTaken {
     /// It answered nothing in flight: a newer ask replaced the one it
     /// answers, or none was asked.
     Stale,
@@ -166,35 +166,35 @@ impl AgentSelections {
         &mut self,
         selection: AgentSelection,
         outlook: &Outlook,
-    ) -> SelectionAnswer {
+    ) -> SelectionTaken {
         if self.pending_landing.take().is_none() {
-            return SelectionAnswer::Stale;
+            return SelectionTaken::Stale;
         }
         self.confirmed_landing = Some(selection.clone());
         if let Some(queued) = self.queued_landing.take()
             && queued != selection
         {
-            return SelectionAnswer::Asks(self.begin_landing_confirmation(queued));
+            return SelectionTaken::Asks(self.begin_landing_confirmation(queued));
         }
         self.landing = Some(selection);
         self.by_outlook
             .insert(outlook.clone(), self.landing.clone());
-        SelectionAnswer::Settled
+        SelectionTaken::Settled
     }
 
     /// The Client's own Server refused the Landing's selection: Stale where no
     /// confirmation was awaited, a newer choice asked where one supersedes the
     /// refusal, and otherwise Settled with the last confirmed selection back
     /// in force and the refusal the reader's to be told.
-    pub(crate) fn take_landing_refusal(&mut self) -> SelectionAnswer {
+    pub(crate) fn take_landing_refusal(&mut self) -> SelectionTaken {
         if self.pending_landing.take().is_none() {
-            return SelectionAnswer::Stale;
+            return SelectionTaken::Stale;
         }
         if let Some(queued) = self.queued_landing.take() {
-            return SelectionAnswer::Asks(self.begin_landing_confirmation(queued));
+            return SelectionTaken::Asks(self.begin_landing_confirmation(queued));
         }
         self.landing = self.confirmed_landing.clone();
-        SelectionAnswer::Settled
+        SelectionTaken::Settled
     }
 
     /// Retires the in-flight Agent Selection update named by `operation_id`,
@@ -222,19 +222,19 @@ impl AgentSelections {
         &mut self,
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
-    ) -> SelectionAnswer {
+    ) -> SelectionTaken {
         let Some(session) = self.take_pending(operation_id) else {
-            return SelectionAnswer::Stale;
+            return SelectionTaken::Stale;
         };
         if let Some((queued_session, queued)) = self.queued.take()
             && queued_session == session
             && queued != selection
         {
             self.confirmed = Some((session, selection));
-            return SelectionAnswer::Asks(self.begin_update(queued_session, queued));
+            return SelectionTaken::Asks(self.begin_update(queued_session, queued));
         }
         self.confirmed = Some((session, selection));
-        SelectionAnswer::Settled
+        SelectionTaken::Settled
     }
 
     /// A Session's Server refused the Agent Selection `operation_id` asked
@@ -245,16 +245,16 @@ impl AgentSelections {
     pub(crate) fn take_update_refusal(
         &mut self,
         operation_id: AgentSelectionOperationId,
-    ) -> SelectionAnswer {
+    ) -> SelectionTaken {
         let Some(session) = self.take_pending(operation_id) else {
-            return SelectionAnswer::Stale;
+            return SelectionTaken::Stale;
         };
         if let Some((queued_session, queued)) = self.queued.take()
             && queued_session == session
         {
-            return SelectionAnswer::Asks(self.begin_update(queued_session, queued));
+            return SelectionTaken::Asks(self.begin_update(queued_session, queued));
         }
-        SelectionAnswer::Settled
+        SelectionTaken::Settled
     }
 
     /// Lets go of every Agent Selection asked of a Session.

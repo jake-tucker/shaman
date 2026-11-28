@@ -3,7 +3,7 @@
 use shaman_protocol::{AgentSelection, AgentSelectionOperationId, Outlook};
 
 use super::ClientModel;
-use crate::agent_selection::{SelectionAnswer, SelectionAsk};
+use crate::agent_selection::{SelectionAsk, SelectionTaken};
 
 impl ClientModel {
     /// The Agent Selection the composer in view reads: the Landing's, a
@@ -89,14 +89,14 @@ impl ClientModel {
 
     /// What an acceptance came to: the composer line is cleared once it
     /// answers anything in flight.
-    fn settled_clearing(&mut self, answer: SelectionAnswer) -> Option<SelectionAsk> {
+    fn settled_clearing(&mut self, answer: SelectionTaken) -> Option<SelectionAsk> {
         match answer {
-            SelectionAnswer::Stale => None,
-            SelectionAnswer::Asks(ask) => {
+            SelectionTaken::Stale => None,
+            SelectionTaken::Asks(ask) => {
                 self.submissions.clear_line();
                 Some(ask)
             }
-            SelectionAnswer::Settled => {
+            SelectionTaken::Settled => {
                 self.submissions.clear_line();
                 None
             }
@@ -105,11 +105,11 @@ impl ClientModel {
 
     /// What a refusal came to: `error` is said where nothing newer supersedes
     /// it.
-    fn settled_saying(&mut self, answer: SelectionAnswer, error: String) -> Option<SelectionAsk> {
+    fn settled_saying(&mut self, answer: SelectionTaken, error: String) -> Option<SelectionAsk> {
         match answer {
-            SelectionAnswer::Stale => None,
-            SelectionAnswer::Asks(ask) => Some(ask),
-            SelectionAnswer::Settled => {
+            SelectionTaken::Stale => None,
+            SelectionTaken::Asks(ask) => Some(ask),
+            SelectionTaken::Settled => {
                 self.submissions.say(error);
                 None
             }
