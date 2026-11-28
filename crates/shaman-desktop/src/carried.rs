@@ -25,6 +25,13 @@ pub(crate) fn carried_shaman(executable: &Path, platform: Platform) -> PathBuf {
     }
 }
 
+/// Whether an app whose executable is `executable` runs from a bundle on `platform`: on macOS, from a bundle's
+/// `Contents/MacOS`, the rule [`carried_shaman`] finds the bundle's helper by. Windows and Linux have no bundle.
+pub(crate) fn runs_from_bundle(executable: &Path, platform: Platform) -> bool {
+    platform == Platform::Mac
+        && bundle_contents(executable.parent().unwrap_or(Path::new(""))).is_some()
+}
+
 /// The bundle's `Contents` where `directory` is its `Contents/MacOS`.
 fn bundle_contents(directory: &Path) -> Option<&Path> {
     let contents = directory
@@ -74,6 +81,24 @@ mod tests {
             carried_shaman(&loose.join("shaman-desktop"), Platform::Mac),
             loose.join("shaman")
         );
+    }
+
+    #[test]
+    fn only_a_mac_executable_in_a_bundles_contents_runs_from_it() {
+        let bundle = root().join("Applications").join("Shaman.app");
+        let in_bundle = bundle.join("Contents").join("MacOS").join("shaman-desktop");
+        let built = root().join("target").join("debug").join("shaman-desktop");
+        let loose = root().join("MacOS").join("shaman-desktop");
+        assert!(runs_from_bundle(&in_bundle, Platform::Mac));
+        assert!(!runs_from_bundle(&built, Platform::Mac));
+        assert!(!runs_from_bundle(&loose, Platform::Mac));
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(
+                !runs_from_bundle(&in_bundle, platform),
+                "{} has no bundle",
+                platform.name()
+            );
+        }
     }
 
     #[test]

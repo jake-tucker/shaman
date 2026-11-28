@@ -154,10 +154,10 @@ it does not take, so a run it cannot honour fails rather than passing by running
 - **Each OS service the app calls goes through an interface of its own** in [`src/os.rs`](src/os.rs), with the one
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
-  scene whose handlers reach a service can be handed one too. The single-instance claim, revealing a file, the
-  clipboard and the OS's light or dark appearance (read for "system", and forced on the native frame for a pinned form)
-  are there (`Services` holds the ones a window reaches); Notifications, files dropped in, the App icon and opening a
-  link join them.
+  scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
+  revealing a file, the clipboard and the OS's light or dark appearance (read for "system", and forced on the native
+  frame for a pinned form) are there (`Services` holds the ones a window reaches); Notifications, files dropped in and
+  opening a link join them.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.
 - **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour**, and no code but a test's reads the OS's accent
@@ -166,6 +166,27 @@ it does not take, so a run it cannot honour fails rather than passing by running
 - **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
   argument, and holds no scenes and no fake state. A debug build is a console executable on Windows so `--snap` and
   `--tree` print; a release build is a windows-subsystem one.
+
+## The App icon
+
+Shaman's mark and every form of it are in `assets/icon/` in the repo's root: two sources, the Icon Composer file
+`AppIcon.icon/` for macOS and the whole picture `app-icon.svg` for Windows and Linux, and beside them what
+`scripts/app-icon.sh` derives from them, committed. Whoever changes the artwork runs the script on a Mac with Xcode 26
+or newer and commits what it wrote; its header says what each file is and where it goes. A build only copies them, and
+nothing in CI checks them against the sources.
+
+- **Windows**: `build.rs` links `app-icon.ico` into the executable as icon resource 1, with the app's manifest,
+  `windows/app.manifest`, through `winresource` and the Windows SDK's `rc.exe`; on any other target it does nothing.
+- **The running app** hands Rune its icon before `run` ([`src/app_icon.rs`](src/app_icon.rs)): the resource on Windows,
+  the 256 px PNG it holds on Linux and on a Mac outside a bundle, and nothing inside a bundle, where the system shows
+  the bundle's compiled icon with its dark, tinted and clear forms. Whether it runs from a bundle is the rule the
+  carried `shaman` is found by.
+- **A bundle** carries `Assets.car` and `AppIcon.icns` in `Contents/Resources`, its `Info.plist` naming both
+  (`CFBundleIconName` and `CFBundleIconFile`, each `AppIcon`), as `scripts/desktop-dev.sh` makes the development one.
+- **The app's lowest macOS** is named once, in `macos/minimum-version`: a bundle's `LSMinimumSystemVersion` and the
+  script's compile of the `.icon` both read it.
+
+One icon serves every Channel.
 
 ## Rune's pin
 

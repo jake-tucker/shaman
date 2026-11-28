@@ -3,8 +3,8 @@
 //! A headless test cannot reach what an OS does with a request, so each service the app calls is a trait here with
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
-//! revealing a file, writing to the clipboard and the OS's light or dark appearance are here; posting and withdrawing
-//! a Notification, a file dropped in, the App icon handed to Rune and opening a link follow them as the app reaches
+//! the App icon handed to Rune, revealing a file, writing to the clipboard and the OS's light or dark appearance are
+//! here; posting and withdrawing a Notification, a file dropped in and opening a link follow them as the app reaches
 //! them.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
@@ -269,5 +269,73 @@ impl InstanceClaim for RecordingInstance {
     fn claim(&mut self, id: &str) -> Claim {
         self.claimed.push(id.to_owned());
         self.answer
+    }
+}
+
+/// What the app hands Rune as its App icon, which every window opened afterwards shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppIcon {
+    /// One of the executable's own icon resources, by its id: on Windows, where `build.rs` links the `.ico` in.
+    Resource(u16),
+    /// An image's bytes: the PNG the executable holds.
+    Image(&'static [u8]),
+}
+
+impl std::fmt::Debug for AppIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppIcon::Resource(id) => write!(f, "Resource({id})"),
+            AppIcon::Image(bytes) => write!(f, "Image({} bytes)", bytes.len()),
+        }
+    }
+}
+
+/// Handing Rune the App icon, before `run` so the first window shows it.
+pub(crate) trait AppIconHandover {
+    /// Hands Rune `icon`. Fails where Rune cannot take it.
+    fn hand(&mut self, icon: AppIcon) -> Result<(), String>;
+}
+
+/// The App icon as Rune sets it: on Windows each window loads the resource at the sizes it shows (`LoadImageW`), on
+/// Linux each window carries the image (`xdg-toplevel-icon-v1` or `_NET_WM_ICON`), and on macOS the image is the Dock's
+/// once the app has launched. A headless run sets nothing.
+pub(crate) struct RuneAppIcon;
+
+impl AppIconHandover for RuneAppIcon {
+    fn hand(&mut self, icon: AppIcon) -> Result<(), String> {
+        match icon {
+            AppIcon::Image(bytes) => rune::set_app_icon(bytes),
+            #[cfg(windows)]
+            AppIcon::Resource(id) => {
+                rune::set_app_icon_resource(id);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            AppIcon::Resource(id) => Err(format!(
+                "icon resource {id} is a Windows executable's, and this is not one"
+            )),
+        }
+    }
+}
+
+/// A stand-in that records every App icon it was handed.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the App icon; only tests hand it in"
+    )
+)]
+#[derive(Default)]
+pub(crate) struct RecordingAppIcon {
+    pub(crate) handed: Vec<AppIcon>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl AppIconHandover for RecordingAppIcon {
+    fn hand(&mut self, icon: AppIcon) -> Result<(), String> {
+        self.handed.push(icon);
+        Ok(())
     }
 }

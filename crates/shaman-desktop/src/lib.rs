@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
+mod app_icon;
 mod carried;
 mod launch;
 mod os;
@@ -51,6 +52,14 @@ pub fn main() -> ExitCode {
         }
         Launch::Leave => ExitCode::SUCCESS,
         Launch::Open { channel, serves } => {
+            let executable = own_executable().ok();
+            if let Err(error) = app_icon::hand(
+                platform::Platform::current(),
+                executable.as_deref(),
+                &mut os::RuneAppIcon,
+            ) {
+                eprintln!("shaman-desktop could not set its icon: {error}");
+            }
             let (window, start) = opening(channel, serves, os::Services::rune(), start_config);
             let app = window::app(window);
             let _start = match start {
@@ -97,11 +106,16 @@ fn opening(
 /// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
 /// and the `shaman` the app carries, found from its own executable.
 fn start_config(channel: &Channel) -> anyhow::Result<StartConfig> {
-    let executable = std::env::current_exe().context("find the app's own executable")?;
-    let executable = resolved(executable).context("find where the app's own executable is")?;
+    let executable = own_executable()?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
     Ok(StartConfig::new(client, carried))
+}
+
+/// Where the app's own executable is, through any link it was launched by.
+fn own_executable() -> anyhow::Result<PathBuf> {
+    let executable = std::env::current_exe().context("find the app's own executable")?;
+    resolved(executable).context("find where the app's own executable is")
 }
 
 /// The app's `executable` through any link it was launched by: on macOS and Linux a link to the app's executable (one
