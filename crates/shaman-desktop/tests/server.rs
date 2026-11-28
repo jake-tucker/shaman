@@ -1,5 +1,6 @@
 //! The app's start against real Servers, each on a Channel of the test's own: a Server in this process it attaches to
-//! without replacing it, one it starts where none is ready, and one that exits before it is ready.
+//! without replacing it, one it starts where none is ready, one that exits before it is ready, and one stopped by its
+//! user under the app, which starts another only when asked.
 //!
 //! The `shaman` the app carries is this test's own executable, which serves as `shaman __server` would when it is
 //! launched so: a Server of Shaman's own, in that process, whose one Provider starts no Session. So a start here is a
@@ -59,7 +60,15 @@ const TESTS: &[(&str, fn())] = &[
         "a_carried_shaman_that_exits_fails_the_start_with_its_log_until_asked_again",
         a_carried_shaman_that_exits_fails_the_start_with_its_log_until_asked_again,
     ),
+    (
+        "a_manual_stop_stands_stopped_until_start_server_launches_another",
+        a_manual_stop_stands_stopped_until_start_server_launches_another,
+    ),
 ];
+
+/// How long a test watches for what must not happen: long enough for a client recovering its Server to have set out
+/// to launch another, which it does at once.
+const QUIET: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -357,6 +366,9 @@ impl Started {
             match self.next() {
                 StartEvent::Stage(stage) => stages.push(stage),
                 StartEvent::Failed(failure) => panic!("the start failed: {failure:#?}"),
+                ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_)) => {
+                    panic!("the start ended: {ended:?}")
+                }
                 StartEvent::Server(event) => match *event {
                     ManagedEvent::Connected(health) => answered = Some(health),
                     ManagedEvent::SettingsSnapshot(_) => {
@@ -377,6 +389,9 @@ impl Started {
                 StartEvent::Stage(stage) => stages.push(stage),
                 StartEvent::Failed(failure) => return (stages, failure),
                 StartEvent::Server(event) => panic!("the start attached: {event:?}"),
+                ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_)) => {
+                    panic!("the start ended: {ended:?}")
+                }
             }
         }
     }
@@ -458,6 +473,45 @@ fn a_carried_shaman_that_exits_fails_the_start_with_its_log_until_asked_again() 
     let (stages, failure) = started.until_failed();
     assert_eq!(stages, [ConnectStage::Finding, ConnectStage::Starting]);
     assert_eq!(failure.cause, Cause::Startup(StartupFailure::Exited));
+}
+
+fn a_manual_stop_stands_stopped_until_start_server_launches_another() {
+    let channel = Channel::new("desktop-test-stopped");
+    let started = Started::on(channel.client_config());
+    let _launched = Launched(channel.client_config());
+    let (_, first) = started.until_attached();
+
+    let stopped = runtime().block_on(stop_server(&channel.client_config()));
+    assert!(
+        matches!(stopped, Ok(ServerStop::Stopped(_))),
+        "the Server the app started was running: {stopped:?}"
+    );
+    loop {
+        match started.next() {
+            StartEvent::Stopped => break,
+            StartEvent::Server(_) => {}
+            other => panic!("the start did not end as stopped: {other:?}"),
+        }
+    }
+    // The app starts nothing by itself: no stage, no Server, and no failure.
+    let after = started.events.recv_timeout(QUIET);
+    assert!(after.is_err(), "the start went on by itself: {after:?}");
+
+    // "Start server" is a launch made after the stop, which the stop does not hold back.
+    started.requests.ask(StartRequest::Start);
+    let (stages, second) = started.until_attached();
+    assert_eq!(
+        stages,
+        [
+            ConnectStage::Finding,
+            ConnectStage::Starting,
+            ConnectStage::Attaching
+        ]
+    );
+    assert_ne!(
+        second.identity.instance_id, first.identity.instance_id,
+        "a Server of its own was launched"
+    );
 }
 
 fn log_of(channel: &Channel) -> PathBuf {

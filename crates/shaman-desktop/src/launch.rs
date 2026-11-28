@@ -1,8 +1,10 @@
 //! What a launch of the executable comes to before any window: refusing what it was given, leaving the launch to a
-//! window already open on its Channel, or opening one.
+//! window already open on its Channel, opening one, or opening one that says the app runs from a place that does not
+//! last.
 
 use shaman_managed_client::channel::Channel;
 
+use crate::lasting::Unlasting;
 use crate::os::{Claim, InstanceClaim};
 
 /// The app's id on the release Channel. Every other Channel's id is this with the Channel after it.
@@ -18,6 +20,10 @@ pub(crate) enum Launch {
     /// Open the window, on this Channel, and start its Server where `serves`: a window that only poses a scene
     /// reaches no Server, so looking at a state never attaches to, starts or replaces the one its user works with.
     Open { channel: Channel, serves: bool },
+    /// Open the window on this Channel saying the app runs from a place that does not last, and nothing more: it
+    /// claims nothing, so the app opened again from a place that lasts is not handed to this window, and it neither
+    /// starts a Server nor attaches to one already running.
+    DoesNotLast { channel: Channel, why: Unlasting },
 }
 
 /// Decides a launch from what it was given and the Channel it serves.
@@ -27,11 +33,13 @@ pub(crate) enum Launch {
 /// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `channel` is the
 /// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A run that `poses` a
 /// scene, headless (Rune's `--snap`, `--tree`, `--list-scenes`) or in a window (`--scene` alone), claims nothing, so
-/// it never hands itself to a window already open, and starts no Server.
+/// it never hands itself to a window already open, and starts no Server. Any other is asked whether the place the app
+/// runs from lasts, `unlasting`, before anything is claimed.
 pub(crate) fn launch(
     arguments: &[String],
     channel: Result<Channel, String>,
     poses: bool,
+    unlasting: impl FnOnce() -> Option<Unlasting>,
     instance: &mut dyn InstanceClaim,
 ) -> Launch {
     if let Some(argument) = arguments.first() {
@@ -48,12 +56,21 @@ pub(crate) fn launch(
             ));
         }
     };
-    if !poses && instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
+    if poses {
+        return Launch::Open {
+            channel,
+            serves: false,
+        };
+    }
+    if let Some(why) = unlasting() {
+        return Launch::DoesNotLast { channel, why };
+    }
+    if instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
         return Launch::Leave;
     }
     Launch::Open {
         channel,
-        serves: !poses,
+        serves: true,
     }
 }
 
@@ -84,14 +101,28 @@ mod tests {
     }
 
     fn open(named: Option<&str>, instance: &mut RecordingInstance) -> Launch {
-        launch(&[], chosen(named), false, instance)
+        launch(&[], chosen(named), false, lasts, instance)
+    }
+
+    fn lasts() -> Option<Unlasting> {
+        None
+    }
+
+    fn unread() -> Option<Unlasting> {
+        panic!("where the app runs from is not asked")
     }
 
     #[test]
     fn an_argument_is_refused_before_anything_is_claimed() {
         for argument in ["--bogus", "__server", "__keep-server", "file.txt"] {
             let mut instance = RecordingInstance::answering(Claim::First);
-            let launched = launch(&[argument.to_owned()], chosen(None), false, &mut instance);
+            let launched = launch(
+                &[argument.to_owned()],
+                chosen(None),
+                false,
+                unread,
+                &mut instance,
+            );
             let Launch::Refuse(message) = launched else {
                 panic!("{argument} was not refused: {launched:?}");
             };
@@ -152,7 +183,7 @@ mod tests {
     #[test]
     fn a_run_that_poses_a_scene_claims_nothing_and_starts_no_server() {
         let mut instance = RecordingInstance::answering(Claim::HeldElsewhere);
-        let launched = launch(&[], chosen(Some("debug")), true, &mut instance);
+        let launched = launch(&[], chosen(Some("debug")), true, unread, &mut instance);
         assert_eq!(
             launched,
             Launch::Open {
@@ -161,6 +192,47 @@ mod tests {
             }
         );
         assert!(instance.claimed.is_empty());
+    }
+
+    #[test]
+    fn a_place_that_does_not_last_claims_nothing_and_starts_no_server() {
+        let mut instance = RecordingInstance::answering(Claim::HeldElsewhere);
+        let launched = launch(
+            &[],
+            chosen(Some("debug")),
+            false,
+            || Some(Unlasting::DiskImage),
+            &mut instance,
+        );
+        assert_eq!(
+            launched,
+            Launch::DoesNotLast {
+                channel: Channel::new("debug").unwrap(),
+                why: Unlasting::DiskImage,
+            }
+        );
+        assert!(instance.claimed.is_empty(), "{:?}", instance.claimed);
+    }
+
+    #[test]
+    fn a_place_that_does_not_last_is_asked_after_what_the_launch_was_given() {
+        let mut instance = RecordingInstance::answering(Claim::First);
+        let launched = launch(
+            &["--bogus".to_owned()],
+            chosen(None),
+            false,
+            unread,
+            &mut instance,
+        );
+        assert!(matches!(launched, Launch::Refuse(_)));
+        let launched = launch(
+            &[],
+            chosen(Some("my channel")),
+            false,
+            unread,
+            &mut instance,
+        );
+        assert!(matches!(launched, Launch::Refuse(_)));
     }
 
     #[test]

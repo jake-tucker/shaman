@@ -3,18 +3,16 @@
 //! A headless test cannot reach what an OS does with a request, so each service the app calls is a trait here with
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
-//! the App icon handed to Rune, revealing a file, writing to the clipboard and the OS's light or dark appearance are
-//! here; posting and withdrawing a Notification, a file dropped in and opening a link follow them as the app reaches
-//! them.
+//! the App icon handed to Rune, revealing a file, writing to the clipboard, the OS's light or dark appearance,
+//! quitting, and what the OS says of the place the app runs from are here; posting and withdrawing a Notification, a
+//! file dropped in and opening a link follow them as the app reaches them.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
 //! scene whose handlers reach a service can be handed one as a test is.
 
 #[cfg(any(debug_assertions, test))]
 use std::cell::RefCell;
-use std::path::Path;
-#[cfg(any(debug_assertions, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 
@@ -27,6 +25,7 @@ pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
     pub(crate) clipboard: Box<dyn Clipboard>,
     pub(crate) appearance: Box<dyn Appearance>,
+    pub(crate) quit: Box<dyn Quit>,
 }
 
 impl Services {
@@ -36,6 +35,7 @@ impl Services {
             files: Box::new(RuneFiles),
             clipboard: Box::new(RuneClipboard),
             appearance: Box::new(RuneAppearance),
+            quit: Box::new(RuneQuit),
         }
     }
 
@@ -49,15 +49,18 @@ impl Services {
         let files = RecordingFiles::default();
         let clipboard = RecordingClipboard::default();
         let appearance = RecordingAppearance::default();
+        let quit = RecordingQuit::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             copied: clipboard.copied.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
+            quits: quit.quits.clone(),
         };
         let services = Services {
             files: Box::new(files),
             clipboard: Box::new(clipboard),
             appearance: Box::new(appearance),
+            quit: Box::new(quit),
         };
         (services, recorded)
     }
@@ -73,6 +76,12 @@ pub(crate) trait RevealFile {
 /// Writing text to the system's clipboard, as "Copy details" does.
 pub(crate) trait Clipboard {
     fn copy(&mut self, tx: &mut Tx, text: String);
+}
+
+/// Quitting the app, as a whole-window state's "Quit" does.
+pub(crate) trait Quit {
+    /// Asks for the app to quit once the handler is done. The Server runs on.
+    fn quit(&mut self, tx: &mut Tx);
 }
 
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
@@ -121,6 +130,15 @@ impl RevealFile for RuneFiles {
     }
 }
 
+/// Quitting as Rune does it: every window ends, and with them the process.
+struct RuneQuit;
+
+impl Quit for RuneQuit {
+    fn quit(&mut self, tx: &mut Tx) {
+        tx.quit();
+    }
+}
+
 /// The clipboard as Rune writes it, once the handler is done.
 struct RuneClipboard;
 
@@ -141,6 +159,8 @@ pub(crate) struct Recorded {
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
     /// Every form forced on the native frame and every read of the OS's appearance, in order.
     pub(crate) forced_or_read: Rc<RefCell<Vec<Asked>>>,
+    /// How many times the app was asked to quit.
+    pub(crate) quits: Rc<RefCell<usize>>,
 }
 
 /// What the appearance's stand-in was asked.
@@ -199,6 +219,192 @@ struct RecordingClipboard {
 impl Clipboard for RecordingClipboard {
     fn copy(&mut self, _: &mut Tx, text: String) {
         self.copied.borrow_mut().push(text);
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingQuit {
+    quits: Rc<RefCell<usize>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Quit for RecordingQuit {
+    fn quit(&mut self, _: &mut Tx) {
+        *self.quits.borrow_mut() += 1;
+    }
+}
+
+/// What the OS says of a place the app could run from, which [`crate::lasting`] reads to tell whether it lasts.
+pub(crate) trait Places {
+    /// This user's temporary directories as the OS names them, and where each resolves to where that differs: on
+    /// macOS `$TMPDIR` under `/var/folders`, on Windows `%TEMP%`, and on Linux `$TMPDIR` or `/tmp`.
+    fn temporary(&self) -> Vec<PathBuf>;
+
+    /// Whether `path` lies on a disk image mounted as a volume. Only macOS mounts one an app is opened from, so
+    /// elsewhere it is never so.
+    fn on_disk_image(&self, path: &Path) -> bool;
+}
+
+/// The places as the OS reports them.
+pub(crate) struct OsPlaces;
+
+impl Places for OsPlaces {
+    fn temporary(&self) -> Vec<PathBuf> {
+        let named = std::env::temp_dir();
+        let mut temporary = vec![named.clone()];
+        // A Mac's `$TMPDIR` is under `/var/folders`, a link to `/private/var/folders`, which is where the app's own
+        // executable resolves to. Windows launches the file itself, so its paths are compared as named.
+        #[cfg(unix)]
+        if let Ok(resolved) = std::fs::canonicalize(&named)
+            && resolved != named
+        {
+            temporary.push(resolved);
+        }
+        // Windows' own temporary directory, where a user's may not be.
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            temporary.push(PathBuf::from(root).join("Temp"));
+        }
+        temporary
+    }
+
+    fn on_disk_image(&self, path: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            disk_image::holds(path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+}
+
+/// Whether a path lies on a mounted disk image, as Disk Arbitration describes the volume holding it: a disk image's
+/// device model is "Disk Image", as `diskutil info` shows it, where a Mac's own disk and an external drive name their
+/// hardware.
+#[cfg(target_os = "macos")]
+mod disk_image {
+    use std::ffi::{c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    type CFTypeRef = *const c_void;
+
+    /// `kCFStringEncodingUTF8`.
+    const UTF8: u32 = 0x0800_0100;
+
+    /// The device model Disk Arbitration gives a disk image.
+    const DISK_IMAGE: &str = "Disk Image";
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFTypeRef,
+            buffer: *const u8,
+            length: isize,
+            is_directory: u8,
+        ) -> CFTypeRef;
+        fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFGetTypeID(object: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringGetCString(
+            string: CFTypeRef,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(object: CFTypeRef);
+    }
+
+    #[link(name = "DiskArbitration", kind = "framework")]
+    unsafe extern "C" {
+        static kDADiskDescriptionDeviceModelKey: CFTypeRef;
+        fn DASessionCreate(allocator: CFTypeRef) -> CFTypeRef;
+        fn DADiskCreateFromVolumePath(
+            allocator: CFTypeRef,
+            session: CFTypeRef,
+            path: CFTypeRef,
+        ) -> CFTypeRef;
+        fn DADiskCopyDescription(disk: CFTypeRef) -> CFTypeRef;
+    }
+
+    /// A Core Foundation object this holds a reference to, released as it is dropped. Never null.
+    struct Owned(CFTypeRef);
+
+    impl Owned {
+        fn new(object: CFTypeRef) -> Option<Owned> {
+            (!object.is_null()).then_some(Owned(object))
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the reference is one this holds, from a Create or Copy function, released once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    pub(super) fn holds(path: &Path) -> bool {
+        // Disk Arbitration knows a volume by where it is mounted, through no link.
+        let Some(volume) = std::fs::canonicalize(path)
+            .ok()
+            .and_then(|path| volume(&path))
+        else {
+            return false;
+        };
+        device_model(&volume).is_some_and(|model| model.trim() == DISK_IMAGE)
+    }
+
+    /// Where the volume holding `path` is mounted: the furthest of its directories on the same device.
+    fn volume(path: &Path) -> Option<std::path::PathBuf> {
+        let device = std::fs::metadata(path).ok()?.dev();
+        let mut volume = path;
+        while let Some(parent) = volume.parent() {
+            match std::fs::metadata(parent) {
+                Ok(metadata) if metadata.dev() == device => volume = parent,
+                _ => break,
+            }
+        }
+        Some(volume.to_owned())
+    }
+
+    /// The device model Disk Arbitration describes the volume mounted at `volume` with.
+    fn device_model(volume: &Path) -> Option<String> {
+        let bytes = volume.as_os_str().as_bytes();
+        // SAFETY: each call is given what it documents, a null allocator being the default one, and every object
+        // created or copied is released by `Owned`. The model is read out of the description while it is held.
+        unsafe {
+            let url = Owned::new(CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                isize::try_from(bytes.len()).ok()?,
+                1,
+            ))?;
+            let session = Owned::new(DASessionCreate(std::ptr::null()))?;
+            let disk = Owned::new(DADiskCreateFromVolumePath(
+                std::ptr::null(),
+                session.0,
+                url.0,
+            ))?;
+            let description = Owned::new(DADiskCopyDescription(disk.0))?;
+            let model = CFDictionaryGetValue(description.0, kDADiskDescriptionDeviceModelKey);
+            if model.is_null() || CFGetTypeID(model) != CFStringGetTypeID() {
+                return None;
+            }
+            let mut buffer = [0 as c_char; 256];
+            if CFStringGetCString(model, buffer.as_mut_ptr(), buffer.len() as isize, UTF8) == 0 {
+                return None;
+            }
+            Some(
+                std::ffi::CStr::from_ptr(buffer.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
     }
 }
 

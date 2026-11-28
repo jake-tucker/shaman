@@ -42,6 +42,8 @@ pub(crate) struct Window {
     pub(crate) channel: Channel,
     /// Where the window stands with its Server.
     pub(crate) server: ServerStanding,
+    /// The button the keys were last handed to as a whole-window state came to stand, so each is handed them once.
+    pub(crate) keys_held_by: Option<&'static str>,
     /// Where the window asks the process's start for a start.
     pub(crate) start: StartRequests,
     /// The OS's services, as the window's handlers reach them.
@@ -67,6 +69,7 @@ impl Window {
             platform: Platform::current(),
             channel,
             server: ServerStanding::opening(),
+            keys_held_by: None,
             start,
             services,
             timings: Timings::default(),

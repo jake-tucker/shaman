@@ -13,6 +13,7 @@ use anyhow::Context;
 
 mod app_icon;
 mod carried;
+mod lasting;
 mod launch;
 mod os;
 mod platform;
@@ -26,16 +27,19 @@ mod theme;
 mod whole_window;
 mod window;
 
+use lasting::Unlasting;
 use launch::Launch;
 use shaman_managed_client::ManagedClientConfig;
 use shaman_managed_client::channel::Channel;
 use std::path::PathBuf;
+use whole_window::{ServerStanding, WholeWindow};
 
 use start::{ReceivedRequests, ServerStart, StartConfig, StartRequests};
 
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {
+    let executable = own_executable();
     let launched = launch::launch(
         rune::extra_args(),
         Channel::from_environment().map_err(|error| format!("{error:#}")),
@@ -43,49 +47,55 @@ pub fn main() -> ExitCode {
             rune::is_headless(),
             rune::tooling::Args::parse().scene.as_deref(),
         ),
+        // An executable that cannot be found is no place to judge: its start fails, saying so.
+        || {
+            let executable = executable.as_deref().ok()?;
+            lasting::unlasting(executable, platform::Platform::current(), &os::OsPlaces)
+        },
         &mut os::RuneInstance,
     );
-    match launched {
+    let (channel, serves, unlasting) = match launched {
         Launch::Refuse(message) => {
             eprintln!("{message}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
-        Launch::Leave => ExitCode::SUCCESS,
-        Launch::Open { channel, serves } => {
-            let executable = own_executable();
-            if let Err(error) = app_icon::hand(
-                platform::Platform::current(),
-                executable.as_deref().ok(),
-                &mut os::RuneAppIcon,
-            ) {
-                eprintln!("shaman-desktop could not set its icon: {error}");
-            }
-            let (window, start) = opening(channel, serves, os::Services::rune(), |channel| {
-                start_config(channel, executable)
-            });
-            let app = window::app(window);
-            let _start = match start {
-                None => None,
-                Some((config, received)) => {
-                    let handle = app.handle();
-                    let land: start::Land = Arc::new(move |event| {
-                        handle.update(move |window, tx| window.land(tx, event))
-                    });
-                    match ServerStart::spawn(config, received, land) {
-                        Ok(start) => Some(start),
-                        Err(error) => {
-                            eprintln!(
-                                "shaman-desktop could not start the thread its server starts on: {error}"
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
-            };
-            app.run();
-            ExitCode::SUCCESS
-        }
+        Launch::Leave => return ExitCode::SUCCESS,
+        Launch::Open { channel, serves } => (channel, serves, None),
+        Launch::DoesNotLast { channel, why } => (channel, false, Some(why)),
+    };
+    if let Err(error) = app_icon::hand(
+        platform::Platform::current(),
+        executable.as_deref().ok(),
+        &mut os::RuneAppIcon,
+    ) {
+        eprintln!("shaman-desktop could not set its icon: {error}");
     }
+    let (mut window, start) = opening(channel, serves, os::Services::rune(), |channel| {
+        start_config(channel, executable)
+    });
+    if let Some(why) = unlasting {
+        stranded(&mut window, why);
+    }
+    let app = window::app(window);
+    let _start = match start {
+        None => None,
+        Some((config, received)) => {
+            let handle = app.handle();
+            let land: start::Land =
+                Arc::new(move |event| handle.update(move |window, tx| window.land(tx, event)));
+            match ServerStart::spawn(config, received, land) {
+                Ok(start) => Some(start),
+                Err(error) => {
+                    eprintln!(
+                        "shaman-desktop could not start the thread its server starts on: {error}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    app.run();
+    ExitCode::SUCCESS
 }
 
 /// What the process's start is spawned with: what it starts on, and where it hears the window ask again.
@@ -103,6 +113,11 @@ fn opening(
     let start = serves.then(|| (config(&channel), received));
     let window = window::Window::opening(channel, requests, services);
     (window, start)
+}
+
+/// Stands `window` in the state that says the app runs from a place that does not last, for good: it has no start.
+fn stranded(window: &mut window::Window, why: Unlasting) {
+    window.server = ServerStanding::WholeWindow(WholeWindow::DoesNotLast(why));
 }
 
 /// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
@@ -147,6 +162,20 @@ mod tests {
         assert!(start.is_none());
         // Its asking again reaches nothing, and costs nothing.
         window.start.ask(start::StartRequest::Start);
+    }
+
+    #[test]
+    fn a_launch_from_a_place_that_does_not_last_stands_so_and_starts_nothing() {
+        let channel = Channel::new("issue-886").unwrap();
+        let (mut window, start) = opening(channel, false, os::Services::recording().0, |_| {
+            panic!("a place that does not last works out nothing to start")
+        });
+        assert!(start.is_none());
+        stranded(&mut window, Unlasting::DiskImage);
+        assert!(matches!(
+            window.server,
+            ServerStanding::WholeWindow(WholeWindow::DoesNotLast(Unlasting::DiskImage))
+        ));
     }
 
     #[test]

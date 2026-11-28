@@ -130,9 +130,12 @@ The Server's start belongs to the process (`src/start.rs`): a tokio runtime on a
 function every event reaches the window through. A test calls `land` itself, through `testing::land`, feeding the window
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
 `StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
-its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`); a later state joins as a case
-of `WholeWindow`. Until then the start is still a start, and nothing recovers by itself: a Server stopped, lost or quiet
-for `StartConfig::with_attach_limit` before its Settings fails it, and the client is let go of with its recovery.
+its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`), each a case of `WholeWindow`.
+Until then the start is still a start, and nothing recovers by itself: a Server lost or quiet for
+`StartConfig::with_attach_limit` before its Settings fails it, and the client is let go of with its recovery. A Manual
+stop (`StartEvent::Stopped`) and a Server of another release (`StartEvent::AnotherRelease`) are not failures: either
+ends the start whenever it lands, starting or attached, lets go of the client, and stands the window in its own state.
+A place that does not last (`src/lasting.rs`, through `os::Places`) is decided before any start, and starts none.
 `follow` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing the
 window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
 
@@ -155,8 +158,8 @@ it does not take, so a run it cannot honour fails rather than passing by running
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
-  revealing a file, the clipboard and the OS's light or dark appearance (read for "system", and forced on the native
-  frame for a pinned form) are there (`Services` holds the ones a window reaches); Notifications, files dropped in and
+  revealing a file, the clipboard, the OS's light or dark appearance (read for "system", and forced on the native
+  frame for a pinned form), quitting, and what the OS says of the place the app runs from are there (`Services` holds the ones a window reaches); Notifications, files dropped in and
   opening a link join them.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.

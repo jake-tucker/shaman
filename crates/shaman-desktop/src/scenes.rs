@@ -6,9 +6,10 @@
 
 use std::path::PathBuf;
 
-use shaman_managed_client::StartupFailure;
+use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::AppearanceMode;
 
+use crate::lasting::Unlasting;
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
@@ -43,7 +44,39 @@ pub(crate) const SCENES: &[Scene] = &[
     ("start-failed-wire", |w| {
         failed(w, Cause::Startup(StartupFailure::WireDiffers), false);
     }),
+    // After a Manual stop, or a stop that landed while the app was starting or recovering.
+    ("stopped", |w| stands(w, WholeWindow::Stopped)),
+    // A `shaman` of another release serves the Channel, by the build of the `shaman` the app carries on disk now.
+    ("another-release-updated", |w| {
+        stands(w, WholeWindow::AnotherRelease(AnotherRelease::Updated));
+    }),
+    ("another-release-newer", |w| {
+        stands(w, WholeWindow::AnotherRelease(AnotherRelease::ServerNewer));
+    }),
+    ("another-release-older", |w| {
+        stands(w, WholeWindow::AnotherRelease(AnotherRelease::ServerOlder));
+    }),
+    // Opened from a place that does not last, in each platform's words.
+    ("does-not-last-mac", |w| {
+        w.platform = Platform::Mac;
+        stands(w, WholeWindow::DoesNotLast(Unlasting::DiskImage));
+    }),
+    ("does-not-last-windows", |w| {
+        w.platform = Platform::Windows;
+        let temporary = PathBuf::from(r"C:\Users\someone\AppData\Local\Temp");
+        stands(w, WholeWindow::DoesNotLast(Unlasting::Temporary(temporary)));
+    }),
+    ("does-not-last-linux", |w| {
+        w.platform = Platform::Linux;
+        let temporary = PathBuf::from("/tmp");
+        stands(w, WholeWindow::DoesNotLast(Unlasting::Temporary(temporary)));
+    }),
 ];
+
+/// Standing in the whole-window state `state`.
+fn stands(window: &mut Window, state: WholeWindow) {
+    window.server = ServerStanding::WholeWindow(state);
+}
 
 /// Attached to its Server, whose Settings say "system", laid out for `platform`.
 fn attached(window: &mut Window, platform: Platform) {

@@ -1,16 +1,19 @@
 //! Where the window stands with its Server, and the whole-window states it draws where there is no Server to draw
 //! from: the band, and the state alone.
 //!
-//! These are the desktop's own, over `shaman-managed-client`, since they stand before any model exists. The first
-//! two are here: starting, and a start that failed. Stopped, another release and a path that does not last are cases
-//! of [`WholeWindow`] still to come.
+//! These are the desktop's own, over `shaman-managed-client`, since they stand before any model exists: starting, a
+//! start that failed, stopped after a Manual stop, another release, and a path that does not last. Only a state's own
+//! buttons answer. Its main button holds the keys as it stands: it is the window's default button, which Return
+//! presses wherever focus is, as AppKit's is, and it has focus, so Space presses it too and Tab goes on to the rest.
 
 use std::time::Duration;
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Span, Tx, col, rich, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, Kit};
-use shaman_managed_client::{ConnectStage, ManagedEvent, StartupFailure};
+use shaman_managed_client::{AnotherRelease, ConnectStage, ManagedEvent, StartupFailure};
 
+use crate::lasting::Unlasting;
+use crate::platform::Platform;
 use crate::start::{Cause, StartEvent, StartFailure, StartRequest};
 use crate::window::Window;
 
@@ -19,6 +22,17 @@ pub(crate) const START_FAILED: &str = "Shaman couldn't start its server";
 
 /// What the window says once a start has run for longer than [`Timings::quiet_start`].
 pub(crate) const STARTING: &str = "Starting Shaman…";
+
+/// What the window says after a Manual stop, and what it offers.
+pub(crate) const STOPPED: &str = "Shaman's server was stopped";
+pub(crate) const STOPPED_SAYS: &str = "Sessions are kept. Start the server to carry on.";
+
+/// What a Mac says where the app runs from a disk image or a temporary place.
+pub(crate) const MOVE_TO_APPLICATIONS: &str = "Move Shaman to your Applications folder";
+pub(crate) const MOVE_TO_APPLICATIONS_SAYS: &str = "Shaman is running from a disk image or a temporary place. Move it to Applications and open it from there.";
+
+/// What Windows and Linux say where the app runs from a temporary folder, which [`does_not_last`] names.
+pub(crate) const MOVE_OUT_OF_TEMPORARY: &str = "Move Shaman out of the temporary folder";
 
 /// The script that builds the app and the `shaman` beside it, which a development build's failures name.
 const DEVELOPMENT_SCRIPT: &str = "scripts/desktop-dev.sh";
@@ -63,6 +77,28 @@ pub(crate) enum ServerStanding {
 pub(crate) enum WholeWindow {
     Starting(Starting),
     StartFailed(StartFailed),
+    /// The Channel's Server was stopped by its user, while the app was starting it, recovering it or attached to it.
+    /// Nothing starts by itself: "Start server" is a launch made after the stop.
+    Stopped,
+    /// A `shaman` of another release serves the Channel on a wire the app does not speak, which the app never
+    /// replaces: "Quit" alone, and which side to update.
+    AnotherRelease(AnotherRelease),
+    /// The app runs from a place that does not last, and does nothing at all there: "Quit" alone.
+    DoesNotLast(Unlasting),
+}
+
+impl WholeWindow {
+    /// The key of the button that holds the keys as the state stands, where it has one.
+    fn main_button(&self) -> Option<&'static str> {
+        match self {
+            WholeWindow::Starting(_) => None,
+            WholeWindow::StartFailed(failed) => {
+                offers_try_again(&failed.failure.cause).then_some("try-again")
+            }
+            WholeWindow::Stopped => Some("start-server"),
+            WholeWindow::AnotherRelease(_) | WholeWindow::DoesNotLast(_) => Some("quit"),
+        }
+    }
 }
 
 /// A start under way.
@@ -104,6 +140,15 @@ impl ServerStanding {
     pub(crate) fn opening() -> ServerStanding {
         ServerStanding::WholeWindow(WholeWindow::Starting(Starting::default()))
     }
+
+    /// Whether a start still has the Server to lose, so that a Manual stop or a Server of another release moves the
+    /// window: while it starts, and once attached. A state that waits on a reader has no start under way.
+    fn has_a_start(&self) -> bool {
+        matches!(
+            self,
+            ServerStanding::Attached | ServerStanding::WholeWindow(WholeWindow::Starting(_))
+        )
+    }
 }
 
 impl Window {
@@ -116,6 +161,17 @@ impl Window {
         {
             self.take_settings(tx, snapshot);
         }
+        let event = match event {
+            StartEvent::Stopped if self.server.has_a_start() => {
+                self.server = ServerStanding::WholeWindow(WholeWindow::Stopped);
+                return;
+            }
+            StartEvent::AnotherRelease(release) if self.server.has_a_start() => {
+                self.server = ServerStanding::WholeWindow(self.another_release(release));
+                return;
+            }
+            event => event,
+        };
         let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) = &mut self.server else {
             // Once attached, what the Server says belongs to the model; and a failure stands until "Try again".
             return;
@@ -134,16 +190,45 @@ impl Window {
                 ManagedEvent::SettingsSnapshot(_) => starting.settings_arrived = true,
                 _ => {}
             },
+            StartEvent::Stopped | StartEvent::AnotherRelease(_) => {}
         }
         if starting.answered && starting.settings_arrived {
             self.server = ServerStanding::Attached;
         }
     }
 
-    /// Asks the process's start for a fresh start, and stands starting again.
+    /// What a Server of another release comes to. A development build meets one as it starts only where its `shaman`
+    /// is the Server's own build and the app speaks another wire, so the two were built from different source: that is
+    /// a start that failed, saying to build both together, since no update of either helps.
+    fn another_release(&self, release: AnotherRelease) -> WholeWindow {
+        let starting = matches!(
+            self.server,
+            ServerStanding::WholeWindow(WholeWindow::Starting(_))
+        );
+        if self.development && starting && release == AnotherRelease::Updated {
+            return WholeWindow::StartFailed(StartFailed {
+                failure: StartFailure {
+                    cause: Cause::Startup(StartupFailure::WireDiffers),
+                    error: None,
+                    log: None,
+                    log_tail: None,
+                },
+                log_open: false,
+            });
+        }
+        WholeWindow::AnotherRelease(release)
+    }
+
+    /// Asks the process's start for a fresh start, and stands starting again: "Try again", and "Start server", which
+    /// is a launch made after the stop.
     fn try_again(&mut self) {
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
+    }
+
+    /// Quits the app, leaving the Server as it stands.
+    fn quit(&mut self, tx: &mut Tx) {
+        self.services.quit.quit(tx);
     }
 
     fn start_failed(&mut self) -> Option<&mut StartFailed> {
@@ -154,9 +239,19 @@ impl Window {
     }
 }
 
-/// Moves a start past its quiet time once it has run that long, on the clock Rune polls with; true when that changed
-/// what the window draws.
+/// Hands the keys to a state's main button as it comes to stand, and moves a start past its quiet time once it has run
+/// that long, on the clock Rune polls with; true when that changed what the window draws.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    let main = match &window.server {
+        ServerStanding::WholeWindow(state) => state.main_button(),
+        ServerStanding::Attached => None,
+    };
+    if main != window.keys_held_by {
+        window.keys_held_by = main;
+        if let Some(main) = main {
+            tx.focus_when_shown(main, false);
+        }
+    }
     let quiet = window.timings.quiet_start.as_secs_f64();
     let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) = &mut window.server else {
         return false;
@@ -198,6 +293,25 @@ pub(crate) fn view(window: &Window, state: &WholeWindow, kit: &Kit) -> El {
             );
         }
         WholeWindow::StartFailed(failed) => whole = whole.child(failure(window, failed, kit)),
+        WholeWindow::Stopped => {
+            let start = Button::new("Start server")
+                .variant(ButtonVariant::Contrast)
+                .on_press(Window::try_again)
+                .build(kit)
+                .key("start-server")
+                .default_button();
+            let said = stated("stopped", STOPPED, Some(STOPPED_SAYS), kit);
+            whole = whole.child(said.child(actions([start, quit(kit)])));
+        }
+        WholeWindow::AnotherRelease(release) => {
+            let said = stated("another-release", release.in_a_window(), None, kit);
+            whole = whole.child(said.child(actions([quit(kit).default_button()])));
+        }
+        WholeWindow::DoesNotLast(unlasting) => {
+            let (title, says) = does_not_last(window.platform, unlasting);
+            let said = stated("does-not-last", &title, Some(&says), kit);
+            whole = whole.child(said.child(actions([quit(kit).default_button()])));
+        }
     }
     // Any Channel but the release one is named in every whole-window state.
     if !window.channel.is_release() {
@@ -209,6 +323,88 @@ pub(crate) fn view(window: &Window, state: &WholeWindow, kit: &Kit) -> El {
         );
     }
     whole
+}
+
+/// A state's words, keyed `key`: its title, in which a span between backticks is code, and what it says beneath.
+fn stated(key: &str, title: &str, says: Option<&str>, kit: &Kit) -> El {
+    let (title, spans) = prose(title);
+    let mut stated = col()
+        .key(key)
+        .w_full()
+        .max_w(FAILURE_WIDTH)
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            rich(title, spans)
+                .key("state-title")
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base),
+        );
+    if let Some(says) = says {
+        stated = stated.child(
+            text(says.to_owned())
+                .key("state-says")
+                .font(kit.ty.body)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+    }
+    stated
+}
+
+/// `said` as it reads, its backticks taken out and what they held set in the mono face, as Markdown sets a code span.
+fn prose(said: &str) -> (String, Vec<Span>) {
+    let mut read = String::with_capacity(said.len());
+    let mut spans = Vec::new();
+    for (i, part) in said.split('`').enumerate() {
+        let start = read.len();
+        read.push_str(part);
+        // Every second part was between backticks.
+        if i % 2 == 1 && !part.is_empty() {
+            spans.push(Span::new(start, read.len()).mono());
+        }
+    }
+    (read, spans)
+}
+
+/// A state's buttons, in the order Tab reaches them: the main one first.
+fn actions<const N: usize>(buttons: [El; N]) -> El {
+    buttons
+        .into_iter()
+        .fold(row().key("state-actions").gap(8.0), |actions, button| {
+            actions.child(button)
+        })
+}
+
+fn quit(kit: &Kit) -> El {
+    Button::new("Quit")
+        .on_press_tx(Window::quit)
+        .build(kit)
+        .key("quit")
+}
+
+/// What a window laid out for `platform` says where the app runs from a place that does not last: a Mac's words name
+/// the disk image or temporary place, Windows' and Linux's the temporary folder it runs from.
+pub(crate) fn does_not_last(platform: Platform, unlasting: &Unlasting) -> (String, String) {
+    match (platform, unlasting) {
+        (Platform::Mac, _) => (
+            MOVE_TO_APPLICATIONS.to_owned(),
+            MOVE_TO_APPLICATIONS_SAYS.to_owned(),
+        ),
+        (_, Unlasting::Temporary(folder)) => (
+            MOVE_OUT_OF_TEMPORARY.to_owned(),
+            format!(
+                "Shaman is running from a temporary folder, {}. Move it to a folder of your own and open it from \
+                 there.",
+                folder.display()
+            ),
+        ),
+        (_, Unlasting::DiskImage) => (
+            MOVE_OUT_OF_TEMPORARY.to_owned(),
+            "Shaman is running from a temporary folder. Move it to a folder of your own and open it from there."
+                .to_owned(),
+        ),
+    }
 }
 
 /// What the starting state says at `stage`. Every stage of a connect says the same; reading the shell's environment,
@@ -280,7 +476,8 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
                 .variant(ButtonVariant::Contrast)
                 .on_press(Window::try_again)
                 .build(kit)
-                .key("try-again"),
+                .key("try-again")
+                .default_button(),
         );
     }
     if failed.failure.log.is_some() {
@@ -333,8 +530,9 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
             "This app and the shaman beside it were built from different source: build both together with \
              {DEVELOPMENT_SCRIPT}."
         ),
+        // A release meets this as another release, whose state says which side to update.
         Cause::Startup(StartupFailure::WireDiffers) => {
-            "This app and the shaman it carries don't match: install Shaman again.".to_owned()
+            AnotherRelease::Updated.in_a_window().to_owned()
         }
         Cause::Startup(StartupFailure::Unidentified) => {
             "The shaman this app carries couldn't be read.".to_owned()
@@ -353,7 +551,6 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
             "The server started but didn't let this app attach.".to_owned()
         }
         Cause::Unconfigured => "Shaman couldn't work out how to start its server here.".to_owned(),
-        Cause::Stopped => "The server was stopped while Shaman was starting it.".to_owned(),
         Cause::Lost => "The server stopped answering before it was ready.".to_owned(),
         Cause::Unexplained => "Something unexpected stopped it: the details say what.".to_owned(),
     }
@@ -400,7 +597,7 @@ mod tests {
     use super::*;
     use crate::scenes::start_failure;
     use crate::testing::{
-        Opened, Opening, answered, find, land, opened, pose, press, server, text_of,
+        Opened, Opening, answered, element, find, land, opened, pose, press, server, text_of,
     };
 
     fn opened_on(channel: &'static str) -> Opened {
@@ -688,9 +885,10 @@ mod tests {
         // Real failures, each as the start meets it: what they say stays out of the sentence.
         let state = tempfile::tempdir().unwrap();
         let client = ManagedClientConfig::new(state.path(), "issue-858").unwrap();
-        let stopped = anyhow::Error::new(shaman_managed_client::StoppedDuringLaunch {
-            instance_id: uuid::Uuid::nil(),
-        });
+        let exit = anyhow::Error::new(shaman_managed_client::StartupError::standing_in(
+            StartupFailure::Exited,
+            "detached Shaman server exited before it was ready",
+        ));
         let refused = ManagedClientConfig::new(state.path(), "not a channel")
             .err()
             .unwrap();
@@ -700,17 +898,17 @@ mod tests {
             .unwrap()
             .context("read SHAMAN_IDENTITY_STORE");
         let met = [
-            StartFailure::of_connect(&stopped, &client),
+            StartFailure::of_connect(&exit, &client),
             StartFailure::of_connect(&refused, &client),
             StartFailure::unconfigured(&unreadable),
         ];
         assert_eq!(
             met.each_ref().map(|failure| failure.cause.clone()),
-            [Cause::Stopped, Cause::Unexplained, Cause::Unconfigured]
+            [exited(), Cause::Unexplained, Cause::Unconfigured]
         );
         for failure in &met {
             let said = cause(&failure.cause, true);
-            let raw = failure.error.clone().unwrap_or_else(|| stopped.to_string());
+            let raw = failure.error.clone().unwrap_or_else(|| exit.to_string());
             assert!(!said.contains(&raw), "{said}");
         }
         let mut causes = vec![
@@ -803,5 +1001,401 @@ mod tests {
         let rt = drawn("start-failed-wire");
         assert!(text_of(&rt, "failure-cause").contains("build both together"));
         assert!(find(&rt, "try-again").is_none());
+        let rt = drawn("stopped");
+        assert_eq!(text_of(&rt, "state-title"), STOPPED);
+        assert_eq!(text_of(&rt, "state-says"), STOPPED_SAYS);
+        for (scene, release) in [
+            ("another-release-updated", AnotherRelease::Updated),
+            ("another-release-newer", AnotherRelease::ServerNewer),
+            ("another-release-older", AnotherRelease::ServerOlder),
+        ] {
+            assert_eq!(
+                text_of(&drawn(scene), "state-title"),
+                reads(release.in_a_window()),
+                "{scene}"
+            );
+        }
+        let rt = drawn("does-not-last-mac");
+        assert_eq!(text_of(&rt, "state-title"), MOVE_TO_APPLICATIONS);
+        assert_eq!(text_of(&rt, "state-says"), MOVE_TO_APPLICATIONS_SAYS);
+        for scene in ["does-not-last-windows", "does-not-last-linux"] {
+            let rt = drawn(scene);
+            assert_eq!(
+                text_of(&rt, "state-title"),
+                MOVE_OUT_OF_TEMPORARY,
+                "{scene}"
+            );
+            assert!(
+                text_of(&rt, "state-says").contains("a temporary folder"),
+                "{scene}"
+            );
+        }
+    }
+
+    // ---- Stopped, another release and a place that does not last ----
+
+    /// What a sentence holding a code span reads as, its backticks taken out.
+    fn reads(said: &str) -> String {
+        said.replace('`', "")
+    }
+
+    /// A window attached to its Server, its Settings arrived.
+    fn attached() -> Opened {
+        let mut opened = opened();
+        land(&mut opened.rt, answered());
+        land(
+            &mut opened.rt,
+            server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+        );
+        assert!(find(&opened.rt, "main").is_some());
+        opened
+    }
+
+    /// The keys of the buttons drawn, in the order they stand.
+    fn buttons(rt: &Runtime<Window>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.role == "button" && !e.exiting)
+            .filter_map(|e| e.key)
+            .collect()
+    }
+
+    fn focused(rt: &Runtime<Window>) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    }
+
+    fn key(rt: &mut Runtime<Window>, key: rune::Key) {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn stands_stopped(rt: &Runtime<Window>) {
+        assert!(find(rt, "main").is_none(), "the panes are gone");
+        assert_eq!(text_of(rt, "state-title"), "Shaman's server was stopped");
+        assert_eq!(
+            text_of(rt, "state-says"),
+            "Sessions are kept. Start the server to carry on."
+        );
+        assert_eq!(buttons(rt), ["start-server", "quit"]);
+        for (key, label) in [("start-server", "Start server"), ("quit", "Quit")] {
+            assert_eq!(element(rt, key).label.as_deref(), Some(label));
+        }
+    }
+
+    #[test]
+    fn after_a_manual_stop_the_window_stays_offering_start_server_and_quit() {
+        let Opened { mut rt, .. } = attached();
+        land(&mut rt, StartEvent::Stopped);
+        stands_stopped(&rt);
+        assert_eq!(text_of(&rt, "channel"), "debug");
+    }
+
+    #[test]
+    fn a_stop_that_lands_while_starting_comes_to_the_same_state() {
+        let Opened { mut rt, .. } = opened();
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
+        land(&mut rt, answered());
+        land(&mut rt, StartEvent::Stopped);
+        stands_stopped(&rt);
+    }
+
+    #[test]
+    fn after_a_stop_nothing_starts_until_start_server_is_pressed() {
+        let Opened {
+            mut rt,
+            mut requests,
+            ..
+        } = attached();
+        land(&mut rt, StartEvent::Stopped);
+        for _ in 0..10 {
+            rt.frame(60.0);
+        }
+        assert_eq!(requests.try_next(), None, "nothing starts by itself");
+        press(&mut rt, "start-server");
+        assert_eq!(requests.try_next(), Some(StartRequest::Start));
+        assert_eq!(requests.try_next(), None);
+        assert!(find(&rt, "state-title").is_none());
+        rt.frame(0.5);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+        // And the start attaches as after any restart.
+        land(&mut rt, answered());
+        land(
+            &mut rt,
+            server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+        );
+        assert!(find(&rt, "main").is_some());
+    }
+
+    #[test]
+    fn a_state_that_waits_on_its_reader_is_not_moved_by_what_a_start_says_after() {
+        let Opened { mut rt, .. } = opened();
+        land(&mut rt, failed(exited()));
+        land(&mut rt, StartEvent::Stopped);
+        land(
+            &mut rt,
+            StartEvent::AnotherRelease(AnotherRelease::ServerNewer),
+        );
+        assert_eq!(text_of(&rt, "failure-title"), START_FAILED);
+        let Opened { mut rt, .. } = attached();
+        land(
+            &mut rt,
+            StartEvent::AnotherRelease(AnotherRelease::ServerOlder),
+        );
+        land(&mut rt, StartEvent::Stopped);
+        assert!(text_of(&rt, "state-title").starts_with("An older shaman"));
+    }
+
+    #[test]
+    fn another_release_says_which_side_to_update_and_offers_quit_alone() {
+        for (release, said) in [
+            (
+                AnotherRelease::Updated,
+                "Shaman was updated. Quit and open it again.",
+            ),
+            (
+                AnotherRelease::ServerNewer,
+                "A newer Shaman is running on this machine. Update this app.",
+            ),
+            (
+                AnotherRelease::ServerOlder,
+                "An older shaman started on this machine. Update that one, then open Shaman again.",
+            ),
+        ] {
+            let Opened { mut rt, .. } = attached();
+            land(&mut rt, StartEvent::AnotherRelease(release));
+            assert!(find(&rt, "main").is_none());
+            let title = text_of(&rt, "state-title");
+            assert_eq!(title, said);
+            assert_eq!(title, reads(release.in_a_window()));
+            assert!(find(&rt, "state-says").is_none());
+            assert_eq!(buttons(&rt), ["quit"], "{release:?}");
+            assert!(
+                !title.chars().any(|c| c.is_ascii_digit()),
+                "neither side's number is shown: {title}"
+            );
+            assert!(!title.to_lowercase().contains("version"), "{title}");
+            assert_eq!(text_of(&rt, "channel"), "debug");
+        }
+    }
+
+    #[test]
+    fn a_release_that_meets_another_as_it_starts_says_which_side_to_update() {
+        let Opened { mut rt, .. } = opened();
+        rt.update(|window, _| window.development = false);
+        land(&mut rt, StartEvent::Stage(ConnectStage::Finding));
+        land(&mut rt, StartEvent::AnotherRelease(AnotherRelease::Updated));
+        assert_eq!(
+            text_of(&rt, "state-title"),
+            "Shaman was updated. Quit and open it again."
+        );
+        assert_eq!(buttons(&rt), ["quit"]);
+    }
+
+    #[test]
+    fn in_development_a_wire_that_differs_as_it_starts_says_to_build_both_together() {
+        let Opened { mut rt, .. } = opened();
+        rt.update(|window, _| window.development = true);
+        land(&mut rt, StartEvent::AnotherRelease(AnotherRelease::Updated));
+        let cause = text_of(&rt, "failure-cause");
+        assert!(
+            cause.contains("build both together with scripts/desktop-dev.sh"),
+            "{cause}"
+        );
+        assert!(find(&rt, "try-again").is_none());
+        // Once attached, a development build says what a release says.
+        let Opened { mut rt, .. } = attached();
+        rt.update(|window, _| window.development = true);
+        land(&mut rt, StartEvent::AnotherRelease(AnotherRelease::Updated));
+        assert_eq!(
+            text_of(&rt, "state-title"),
+            "Shaman was updated. Quit and open it again."
+        );
+    }
+
+    #[test]
+    fn the_older_shaman_is_set_as_code() {
+        let (read, spans) = prose(AnotherRelease::ServerOlder.in_a_window());
+        let [span] = spans.as_slice() else {
+            panic!("{spans:?}");
+        };
+        assert!(span.mono);
+        assert_eq!(&read[span.start as usize..span.end as usize], "shaman");
+        assert_eq!(
+            prose("no code here"),
+            ("no code here".to_owned(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_place_that_does_not_last_reads_in_each_platforms_words_with_quit_alone() {
+        let Opened { mut rt, .. } = opened();
+        pose(&mut rt, "does-not-last-mac");
+        assert_eq!(
+            text_of(&rt, "state-title"),
+            "Move Shaman to your Applications folder"
+        );
+        assert_eq!(
+            text_of(&rt, "state-says"),
+            "Shaman is running from a disk image or a temporary place. Move it to Applications and open it from there."
+        );
+        assert_eq!(buttons(&rt), ["quit"]);
+        assert_eq!(text_of(&rt, "channel"), "debug");
+        // A Mac says the same of a temporary place.
+        let temporary = Unlasting::Temporary("/private/var/folders".into());
+        assert_eq!(
+            does_not_last(Platform::Mac, &temporary),
+            does_not_last(Platform::Mac, &Unlasting::DiskImage)
+        );
+        for (scene, folder) in [
+            (
+                "does-not-last-windows",
+                r"C:\Users\someone\AppData\Local\Temp",
+            ),
+            ("does-not-last-linux", "/tmp"),
+        ] {
+            let Opened { mut rt, .. } = opened();
+            pose(&mut rt, scene);
+            assert_eq!(
+                text_of(&rt, "state-title"),
+                "Move Shaman out of the temporary folder"
+            );
+            assert_eq!(
+                text_of(&rt, "state-says"),
+                format!(
+                    "Shaman is running from a temporary folder, {folder}. Move it to a folder of your own and \
+                     open it from there."
+                ),
+            );
+            assert_eq!(buttons(&rt), ["quit"], "{scene}");
+        }
+    }
+
+    #[test]
+    fn quit_quits_the_app_from_each_state_that_offers_it() {
+        for scene in [
+            "stopped",
+            "another-release-updated",
+            "another-release-newer",
+            "another-release-older",
+            "does-not-last-mac",
+            "does-not-last-windows",
+            "does-not-last-linux",
+        ] {
+            let Opened {
+                mut rt,
+                mut requests,
+                recorded,
+            } = opened();
+            pose(&mut rt, scene);
+            press(&mut rt, "quit");
+            assert_eq!(*recorded.quits.borrow(), 1, "{scene}");
+            assert_eq!(requests.try_next(), None, "{scene} started nothing");
+        }
+    }
+
+    #[test]
+    fn a_states_main_button_holds_the_keys_and_quit_is_reached_by_tab() {
+        let Opened {
+            mut rt,
+            mut requests,
+            recorded,
+        } = attached();
+        land(&mut rt, StartEvent::Stopped);
+        assert_eq!(focused(&rt).as_deref(), Some("start-server"));
+        key(&mut rt, rune::Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("quit"));
+        key(&mut rt, rune::Key::Text(" ".into()));
+        assert_eq!(*recorded.quits.borrow(), 1, "Space pressed Quit");
+        assert_eq!(requests.try_next(), None);
+        // Return stays the main button's wherever focus is, as AppKit's default button does.
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(requests.try_next(), Some(StartRequest::Start));
+        assert_eq!(*recorded.quits.borrow(), 1);
+
+        let Opened {
+            mut rt,
+            mut requests,
+            ..
+        } = attached();
+        land(&mut rt, StartEvent::Stopped);
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(
+            requests.try_next(),
+            Some(StartRequest::Start),
+            "Return pressed Start server"
+        );
+
+        // Where "Quit" is the only action, it holds the keys.
+        for scene in ["another-release-newer", "does-not-last-linux"] {
+            let Opened {
+                mut rt, recorded, ..
+            } = opened();
+            pose(&mut rt, scene);
+            rt.frame(0.0);
+            assert_eq!(focused(&rt).as_deref(), Some("quit"), "{scene}");
+            key(&mut rt, rune::Key::Enter);
+            assert_eq!(*recorded.quits.borrow(), 1, "{scene}");
+        }
+
+        // And a start that failed hands them to "Try again".
+        let Opened { mut rt, .. } = opened();
+        land(&mut rt, failed(exited()));
+        assert_eq!(focused(&rt).as_deref(), Some("try-again"));
+    }
+
+    #[test]
+    fn the_release_channel_is_named_in_none_of_these_states_and_another_is_in_each() {
+        for scene in [
+            "stopped",
+            "another-release-updated",
+            "another-release-newer",
+            "another-release-older",
+            "does-not-last-mac",
+            "does-not-last-windows",
+            "does-not-last-linux",
+        ] {
+            let Opened { mut rt, .. } = opened_on(Channel::RELEASE);
+            pose(&mut rt, scene);
+            assert!(find(&rt, "channel").is_none(), "{scene}");
+            let Opened { mut rt, .. } = opened_on("issue-886");
+            pose(&mut rt, scene);
+            assert_eq!(text_of(&rt, "channel"), "issue-886", "{scene}");
+        }
+    }
+
+    #[test]
+    fn no_state_says_version_or_capitalises_a_domain_term() {
+        let mut said = vec![
+            STOPPED.to_owned(),
+            STOPPED_SAYS.to_owned(),
+            MOVE_TO_APPLICATIONS.to_owned(),
+            MOVE_TO_APPLICATIONS_SAYS.to_owned(),
+        ];
+        for platform in Platform::ALL {
+            let (title, says) = does_not_last(platform, &Unlasting::Temporary("/tmp".into()));
+            said.extend([title, says]);
+            let (title, says) = does_not_last(platform, &Unlasting::DiskImage);
+            said.extend([title, says]);
+        }
+        for release in [
+            AnotherRelease::Updated,
+            AnotherRelease::ServerNewer,
+            AnotherRelease::ServerOlder,
+        ] {
+            said.push(release.in_a_window().to_owned());
+        }
+        for said in said {
+            assert!(!said.to_lowercase().contains("version"), "{said}");
+            // "Sessions" begins a sentence, as ordinary English capitalises it.
+            for term in ["Server", "Channel", "Client", "Manual stop"] {
+                assert!(!said.contains(term), "{said}");
+            }
+        }
     }
 }

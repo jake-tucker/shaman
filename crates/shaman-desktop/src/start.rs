@@ -7,6 +7,8 @@
 //! through the one function that lands it there, which the executable calls from `AppHandle::update` and a test calls
 //! directly. Nothing here retries by itself: a start that fails stays failed until it is asked for again, and a start
 //! lasts until the Server's Settings have arrived, so a Server lost before then fails it rather than being recovered.
+//! A Manual stop and a Server of another release are not failures: whenever either lands, starting or attached, the
+//! start says so and lets go of its client, which neither starts the Server again nor replaces it.
 //!
 //! Public, and hidden from the docs, for the Server-backed tests alone, whose test executable is also the `shaman`
 //! the app starts. It names no Rune type.
@@ -18,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shaman_managed_client::{
-    ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, StartupError, StartupFailure,
-    StoppedDuringLaunch,
+    AnotherRelease, ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, StartupError,
+    StartupFailure, StoppedDuringLaunch,
 };
 use tokio::sync::mpsc;
 
@@ -63,6 +65,12 @@ pub enum StartEvent {
     Stage(ConnectStage),
     /// The start failed, and nothing retries it by itself.
     Failed(StartFailure),
+    /// The Channel's Server was stopped by its user, a Manual stop, while the start was under way, while its client
+    /// recovered it, or once attached. Nothing starts it again until a window asks.
+    Stopped,
+    /// The Channel's Server is of another release and speaks a wire the app does not, which the app never replaces:
+    /// found as the start launched, or after a `shaman` of that release replaced the one attached to.
+    AnotherRelease(AnotherRelease),
     /// What the attached Server said: first that it answered, then its Settings, then the rest.
     Server(Box<ManagedEvent>),
 }
@@ -90,8 +98,6 @@ pub enum Cause {
     Unconfigured,
     /// The connect found no Server to attach to, for a reason it names.
     Startup(StartupFailure),
-    /// The Channel's Server was stopped while the start was under way.
-    Stopped,
     /// The Server attached to was lost, or said nothing for the attach limit, before its Settings arrived.
     Lost,
     /// A failure the start has no name for, which [`StartFailure::error`] says.
@@ -129,17 +135,30 @@ impl StartFailure {
         if let Some(startup) = error.downcast_ref::<StartupError>() {
             return StartFailure::new(Cause::Startup(startup.failure()), None, Some(client));
         }
-        if error.downcast_ref::<StoppedDuringLaunch>().is_some() {
-            return StartFailure::new(Cause::Stopped, None, Some(client));
-        }
         StartFailure::new(Cause::Unexplained, Some(format!("{error:#}")), Some(client))
     }
+}
+
+/// What a connect that found no Server to attach to comes to: a Manual stop recorded while it was under way, a
+/// Server of another release, which the launcher meets where its `shaman` on disk is the Server's own build and the
+/// app speaks another wire, or a failure.
+pub(crate) fn of_connect(error: &anyhow::Error, client: &ManagedClientConfig) -> StartEvent {
+    if error.downcast_ref::<StoppedDuringLaunch>().is_some() {
+        return StartEvent::Stopped;
+    }
+    if let Some(release) = error
+        .downcast_ref::<StartupError>()
+        .and_then(StartupError::another_release)
+    {
+        return StartEvent::AnotherRelease(release);
+    }
+    StartEvent::Failed(StartFailure::of_connect(error, client))
 }
 
 /// What a window asks of the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartRequest {
-    /// Start afresh, as "Try again" asks. One already attached is not started again.
+    /// Start afresh, as "Try again" and "Start server" ask. One already attached is not started again.
     Start,
 }
 
@@ -224,8 +243,8 @@ async fn serve(
             attached = match &config {
                 Ok(config) => match attach(config, &*land).await {
                     Ok(client) => Some(tokio::spawn(follow(client, config.clone(), land.clone()))),
-                    Err(failure) => {
-                        land(StartEvent::Failed(failure));
+                    Err(ended) => {
+                        land(ended);
                         None
                     }
                 },
@@ -243,22 +262,27 @@ async fn serve(
 }
 
 /// One start: the Channel's Server attached to, started first where none is ready, its stages landed as the connect
-/// reaches each.
+/// reaches each. Where it attaches to none, what it came to instead: [`StartEvent::Failed`], [`StartEvent::Stopped`]
+/// or [`StartEvent::AnotherRelease`].
 pub async fn attach(
     config: &StartConfig,
     land: &(dyn Fn(StartEvent) + Send + Sync),
-) -> Result<ManagedClient, StartFailure> {
+) -> Result<ManagedClient, StartEvent> {
     if !config.carried.is_file() {
         let cause = Cause::Missing {
             carried: config.carried.clone(),
         };
-        return Err(StartFailure::new(cause, None, Some(&config.client)));
+        return Err(StartEvent::Failed(StartFailure::new(
+            cause,
+            None,
+            Some(&config.client),
+        )));
     }
     ManagedClient::connect_reporting(config.client.clone(), |stage| {
         land(StartEvent::Stage(stage));
     })
     .await
-    .map_err(|error| StartFailure::of_connect(&error, &config.client))
+    .map_err(|error| of_connect(&error, &config.client))
 }
 
 /// What the attached Server says, one event at a time: a [`ManagedClient`], or a test's stand-in for one.
@@ -273,8 +297,9 @@ impl Events for ManagedClient {
 }
 
 /// Lands everything the attached Server says. Until its Settings have arrived the start is not over: a Server that
-/// stops, is lost (its stream failing or ending, or the client setting out to recover it), or says nothing for
-/// [`StartConfig::with_attach_limit`], fails it rather than leaving the window starting. A start that fails lets go of
+/// is lost (its stream failing or ending, or the client setting out to recover it), or says nothing for
+/// [`StartConfig::with_attach_limit`], fails it rather than leaving the window starting. A Manual stop, or a Server of
+/// another release, ends it whenever it lands, starting or attached, and says which. A start that ends lets go of
 /// `events`, which for a [`ManagedClient`] ends the recovery it would otherwise keep up, launching Servers on its
 /// backoff for as long as it is held.
 async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
@@ -291,16 +316,12 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
             return failed(Cause::Lost);
         };
         match event {
-            // The only stop a client is told of: a replacement is followed to the Server that replaces it.
-            Some(ManagedEvent::ServerShutdown(_)) => return failed(Cause::Stopped),
-            // What a lost stream says is a client's words for an engineer: the window says it in its own. A Server
-            // of another release fails the start as a loss does until #886 gives it a sentence of its own.
-            Some(
-                ManagedEvent::Fatal(_)
-                | ManagedEvent::AnotherRelease(_)
-                | ManagedEvent::Recovering(_),
-            )
-            | None => {
+            Some(ManagedEvent::ServerShutdown(_)) => return land(StartEvent::Stopped),
+            Some(ManagedEvent::AnotherRelease(release)) => {
+                return land(StartEvent::AnotherRelease(release));
+            }
+            // What a lost stream says is a client's words for an engineer: the window says it in its own.
+            Some(ManagedEvent::Fatal(_) | ManagedEvent::Recovering(_)) | None => {
                 return failed(Cause::Lost);
             }
             Some(event) => {
@@ -312,9 +333,18 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
             }
         }
     }
-    // Attached: what the Server says from here belongs to the window's model, and its loss to the reconnect overlay.
+    // Attached: what the Server says from here belongs to the window's model, and its loss to the reconnect overlay,
+    // but for the two that leave the window with no Server to draw from.
     while let Some(event) = events.next().await {
-        land(StartEvent::Server(Box::new(event)));
+        match event {
+            // The only stop a client is told of: a replacement is followed to the Server that replaces it, and one
+            // whose wire matches is attached to as after any restart.
+            ManagedEvent::ServerShutdown(_) => return land(StartEvent::Stopped),
+            ManagedEvent::AnotherRelease(release) => {
+                return land(StartEvent::AnotherRelease(release));
+            }
+            event => land(StartEvent::Server(Box::new(event))),
+        }
     }
 }
 
@@ -419,26 +449,74 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_server_stopped_between_answering_and_its_settings_fails_the_start() {
-        let stopped = ManagedEvent::ServerShutdown(ServerShutdown {
+    fn manual_stop() -> ManagedEvent {
+        ManagedEvent::ServerShutdown(ServerShutdown {
             instance_id: uuid::Uuid::nil(),
             reason: ShutdownReason::Manual,
-        });
-        let (landed, let_go) = followed(vec![answered(), stopped], false);
-        assert_eq!(failed_for(&landed), Some(&Cause::Stopped), "{landed:?}");
-        assert!(answered_then_failed(&landed), "{landed:?}");
+        })
+    }
+
+    fn recovering() -> ManagedEvent {
+        ManagedEvent::Recovering(RecoveryStatus {
+            attempt: 1,
+            retry_in: Duration::ZERO,
+            unreachable: None,
+        })
+    }
+
+    #[test]
+    fn a_server_stopped_between_answering_and_its_settings_ends_the_start_as_stopped() {
+        let (landed, let_go) = followed(vec![answered(), manual_stop()], false);
+        assert!(
+            matches!(&landed[..], [StartEvent::Server(_), StartEvent::Stopped]),
+            "{landed:?}"
+        );
         assert!(let_go);
     }
 
     #[test]
+    fn a_server_stopped_once_attached_or_while_recovered_ends_the_start_as_stopped() {
+        for said in [
+            vec![answered(), settings(), manual_stop()],
+            // The client recovering its Server finds the Channel stopped, and says so as the Server would have.
+            vec![answered(), settings(), recovering(), manual_stop()],
+        ] {
+            let count = said.len();
+            let (landed, let_go) = followed(said, false);
+            assert_eq!(landed.len(), count, "{landed:?}");
+            assert!(
+                matches!(landed.last(), Some(StartEvent::Stopped)),
+                "{landed:?}"
+            );
+            assert!(let_go, "the client is let go of, and starts nothing");
+        }
+    }
+
+    #[test]
+    fn a_server_of_another_release_once_attached_ends_the_start_saying_which() {
+        for release in [
+            AnotherRelease::Updated,
+            AnotherRelease::ServerNewer,
+            AnotherRelease::ServerOlder,
+        ] {
+            let said = vec![
+                answered(),
+                settings(),
+                recovering(),
+                ManagedEvent::AnotherRelease(release),
+            ];
+            let (landed, let_go) = followed(said, false);
+            assert!(
+                matches!(landed.last(), Some(StartEvent::AnotherRelease(r)) if *r == release),
+                "{landed:?}"
+            );
+            assert!(let_go, "the client is let go of, and replaces nothing");
+        }
+    }
+
+    #[test]
     fn a_server_killed_before_its_settings_fails_the_start_and_is_not_recovered() {
-        let recovering = ManagedEvent::Recovering(RecoveryStatus {
-            attempt: 1,
-            retry_in: Duration::ZERO,
-            unreachable: None,
-        });
-        let (landed, let_go) = followed(vec![answered(), recovering], false);
+        let (landed, let_go) = followed(vec![answered(), recovering()], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(answered_then_failed(&landed), "{landed:?}");
         assert!(let_go, "the client, and with it its recovery, is let go of");
@@ -459,11 +537,19 @@ mod tests {
     }
 
     #[test]
-    fn a_server_of_another_release_before_the_settings_fails_the_start_at_once() {
+    fn a_server_of_another_release_before_the_settings_ends_the_start_saying_which() {
         let another = ManagedEvent::AnotherRelease(AnotherRelease::ServerNewer);
         let (landed, let_go) = followed(vec![answered(), another], false);
-        assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
-        assert!(answered_then_failed(&landed), "{landed:?}");
+        assert!(
+            matches!(
+                &landed[..],
+                [
+                    StartEvent::Server(_),
+                    StartEvent::AnotherRelease(AnotherRelease::ServerNewer)
+                ]
+            ),
+            "{landed:?}"
+        );
         assert!(let_go);
     }
 
@@ -476,14 +562,16 @@ mod tests {
 
     #[test]
     fn once_the_settings_have_arrived_the_server_is_followed_and_nothing_fails() {
-        let recovering = ManagedEvent::Recovering(RecoveryStatus {
-            attempt: 1,
-            retry_in: Duration::ZERO,
-            unreachable: None,
-        });
-        let (landed, _) = followed(vec![answered(), settings(), recovering], false);
-        assert_eq!(landed.len(), 3, "{landed:?}");
-        assert_eq!(failed_for(&landed), None, "{landed:?}");
+        // A replacement whose wire matches is followed to the Server that replaces it, which answers afresh.
+        let said = vec![answered(), settings(), recovering(), answered(), settings()];
+        let (landed, _) = followed(said, false);
+        assert_eq!(landed.len(), 5, "{landed:?}");
+        assert!(
+            landed
+                .iter()
+                .all(|event| matches!(event, StartEvent::Server(_))),
+            "{landed:?}"
+        );
     }
 
     #[test]
@@ -497,12 +585,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let failure = runtime
+        let ended = runtime
             .block_on(attach(&config, &|event| {
                 stages.lock().unwrap().push(format!("{event:?}"));
             }))
             .err()
             .expect("nothing to start");
+        let StartEvent::Failed(failure) = ended else {
+            panic!("{ended:?}");
+        };
         assert_eq!(failure.cause, Cause::Missing { carried });
         assert!(
             stages.lock().unwrap().is_empty(),
@@ -512,14 +603,41 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_the_connect_names_keeps_none_of_its_words() {
+    fn a_manual_stop_during_the_connect_ends_the_start_as_stopped() {
         let state = tempfile::tempdir().unwrap();
-        let client = ManagedClientConfig::new(state.path(), "issue-858-named").unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-886-stopped").unwrap();
         let stopped = anyhow::Error::new(StoppedDuringLaunch {
             instance_id: uuid::Uuid::nil(),
         });
-        let failure = StartFailure::of_connect(&stopped, &client);
-        assert_eq!((failure.cause, failure.error), (Cause::Stopped, None));
+        assert!(matches!(of_connect(&stopped, &client), StartEvent::Stopped));
+    }
+
+    #[test]
+    fn a_connect_that_meets_another_release_says_which_and_keeps_none_of_its_words() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-886-another").unwrap();
+        let met = StartupError::standing_in(
+            StartupFailure::WireDiffers,
+            AnotherRelease::Updated.in_a_terminal(),
+        );
+        assert!(matches!(
+            of_connect(&anyhow::Error::new(met), &client),
+            StartEvent::AnotherRelease(AnotherRelease::Updated)
+        ));
+    }
+
+    #[test]
+    fn a_failure_the_connect_names_keeps_none_of_its_words() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858-named").unwrap();
+        let exited = StartupError::standing_in(StartupFailure::Exited, "it exited, and said so");
+        let StartEvent::Failed(failure) = of_connect(&anyhow::Error::new(exited), &client) else {
+            panic!("a failure");
+        };
+        assert_eq!(
+            (failure.cause, failure.error),
+            (Cause::Startup(StartupFailure::Exited), None)
+        );
     }
 
     #[test]
