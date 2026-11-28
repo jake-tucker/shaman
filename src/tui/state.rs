@@ -20,21 +20,24 @@ use crossterm::event::{
 };
 use ratatui::{Frame, layout::Position, style::Style};
 
+use shaman_client_model::{
+    client::ClientModel,
+    connection::Lifecycle,
+    events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
+    session::{Hydrated, Landing, SessionProjection},
+};
+
 use crate::{
-    managed_client::{
-        ManagedEvent, RecoveryStatus, SessionEvent, SessionProjection, SubagentTreeEvent,
-    },
     protocol::{
         Activity, ActivityId, ActivityStatus, AdmitPromptRequest, AfterWorktreeCreation,
         AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId, Author,
         CreateSessionRequest, EffectiveSettings, InitialPrompt, ListenerState, MAX_TITLE_CHARS,
         MessageId, ModelCatalog, Outlook, Prompt, PromptDelivery, PromptId, PromptStatus,
-        PromptWithdrawal, QuestionnaireId, RelayState, ResolveWorkspaceRequest, ServerIdentity,
-        SessionChange, SessionErrorCode, SessionId, SessionListItem, SessionReference,
-        SessionSnapshot, SettingMutation, SettingsDiagnostic, SettingsSnapshot, ShutdownReason,
-        SkillCatalog, SkillCatalogRequest, TextSelectionCopy, TranscriptSettings, TurnId,
-        TurnStatus, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
-        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        PromptWithdrawal, QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode,
+        SessionId, SessionListItem, SessionReference, SessionSnapshot, SettingMutation,
+        SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy,
+        TranscriptSettings, TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest,
+        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
     },
     provider::built_in_providers,
     settings::SettingChoiceSurface,
@@ -343,23 +346,6 @@ impl PointableSpan {
     }
 }
 
-/// One Origin's Server recovering: the schedule its stream last reported, and
-/// whether that loss has outlived its grace period and so is the reader's to
-/// see. A loss inside the grace is held but never drawn, which is what keeps a
-/// momentary drop from flickering across the frame.
-#[derive(Clone, Debug)]
-struct OriginRecovery {
-    status: RecoveryStatus,
-    presented: bool,
-    /// Whether this loss has already had its grace period. One loss is served
-    /// once, however many attempts its recovery goes on to make: without this
-    /// every retry would ask for another wakeup, and a loss taken back off the
-    /// frame — as a Fatal error takes the modal down — would be put straight
-    /// back up by the next grace to come due. A fresh loss is a fresh entry,
-    /// and is served afresh.
-    served: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 enum OpeningLoadingState {
     #[default]
@@ -599,6 +585,12 @@ struct LandingLocation {
 
 #[derive(Clone, Debug)]
 pub struct TuiState {
+    /// What this Client holds of the Servers it reads, which it shares with
+    /// every Client that draws from the model (ADR-0084): the Outlook, how
+    /// each Server stands, the open Session as it lands, and the Sessions
+    /// heard to be gone. What is left here is the TUI's own, until each
+    /// surface moves down to the model as the desktop app reaches it.
+    pub(super) model: ClientModel,
     hyperlinks: bool,
     left_press: Option<LeftPress>,
     last_click: Option<LastClick>,
@@ -609,7 +601,6 @@ pub struct TuiState {
     pub(super) text_selection: Cell<Option<TextSelection>>,
     pub(super) selection_frames: RefCell<Vec<SelectionFrame>>,
     pub(super) selection_overlay_area: Cell<Option<ratatui::layout::Rect>>,
-    pub(super) outlook: Outlook,
     outlook_workspaces: HashMap<Outlook, Workspace>,
     outlook_execution_directories: HashMap<Outlook, Option<PathBuf>>,
     remembered_execution_directories:
@@ -640,18 +631,6 @@ pub struct TuiState {
     /// Whether the open Session has Moved since the Move picker last read it;
     /// taken by [`Application::take_move_picker_read`].
     move_picker_stale: bool,
-    pub(super) identity: Option<ServerIdentity>,
-    /// What each Origin's connection is presently recovering from, keyed by
-    /// the Origin whose Server stopped answering. `Outlook::Local` is this
-    /// machine's own Server, whose loss still stands the whole frame down
-    /// (ADR 0002). A Remote key is the narrower thing the glossary calls
-    /// Unreachable — see [`Self::is_unreachable`] — which blocks only what
-    /// goes to that Remote and leaves the rest of the Client as live as it
-    /// ever was.
-    recovering: HashMap<Outlook, OriginRecovery>,
-    /// Manual stop preserves the last confirmed identity as useful final context.
-    pub(super) manually_stopped: bool,
-    pub(super) fatal_error: Option<String>,
     pub(super) workspace: Workspace,
     pub(super) execution_directory: Option<PathBuf>,
     /// The Worktree the next Session would work in on each Outlook, as that
@@ -767,25 +746,10 @@ pub struct TuiState {
     /// an id this never saw, so it presents itself.
     dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
     pub(super) submission_error: Option<String>,
-    /// The Session the main view has open, and `None` on the Landing.
-    ///
-    /// This is the route the reader chose rather than a question about what
-    /// has loaded: opening a Session sets it on the frame they ask, and the
-    /// projection below catches up when the snapshot lands. Every reading of
-    /// *which* Session the reader is in comes from here — the Sidebar's open
-    /// highlight, the composer the keys write into, and what the Sidebar's
-    /// own Enter takes to be the Session already open.
-    pub(super) route: Option<SessionReference>,
     /// The optimistic shell's fixed quiet period and visible feedback. A
     /// reached deadline remains `WaitingUntil` until its wakeup wins selection,
     /// so another ready event cannot silently cancel the redraw it is owed.
     opening_loading: OpeningLoadingState,
-    /// The Session the main view draws from, present only once the route has
-    /// hydrated. A route without one is a Session still loading, and
-    /// everything a Session is read for — its header, Transcript, Working
-    /// state, usage, footer, and Prompt delivery — stands down until the
-    /// snapshot arrives rather than answering for the Session left behind.
-    pub(super) session: Option<SessionProjection>,
     /// This client's own claim on a Session it has asked for and not been
     /// answered about, present exactly while the Provisional Session is the
     /// main view. It stands in place of a route rather than beside one: the
@@ -796,16 +760,6 @@ pub struct TuiState {
     /// its answer belongs where the draft it hands back is: both wait here
     /// until the Landing is next drawn.
     deferred_refusal: Option<DeferredRefusal>,
-    /// Why the open route could not hydrate, if its newest attach failed.
-    ///
-    /// This is client presentation, not Session history: it never enters a
-    /// snapshot, Activity, Turn, or protocol event. Keeping it beside the
-    /// optimistic route lets that route retain its composer while the main
-    /// content speaks the refusal in the Transcript's visual language.
-    pub(super) opening_error: Option<String>,
-    /// The origin-qualified reference of the projection above, and so `Some`
-    /// exactly when it is.
-    pub(super) session_reference: Option<SessionReference>,
     workspace_paths: HashMap<Outlook, crate::protocol::WorkspacePaths>,
     outlook_landing_selections: HashMap<Outlook, Option<AgentSelection>>,
     landing_agent_selection: Option<AgentSelection>,
@@ -817,7 +771,6 @@ pub struct TuiState {
     /// cycles coalesce here so transport stays serialized per Session.
     queued_agent_selection: Option<(SessionReference, AgentSelection)>,
     confirmed_agent_selection: Option<(SessionReference, AgentSelection)>,
-    session_events_blocked: bool,
     pending_submission: Option<PendingSubmission>,
     failed_submissions: HashMap<PromptId, FailedSubmission>,
     pending_steers: Vec<HeldPrompt>,
@@ -876,11 +829,6 @@ pub struct TuiState {
     /// is paired with that has one chosen, by Remote name, as its last
     /// listing of them said, and as a choice made here has since changed it.
     remote_icons: HashMap<String, String>,
-    /// The Sessions this client has heard were deleted. A Sidekick whose
-    /// Session is among them is still named where it sent a Prompt, by the
-    /// Title it sent under, but nothing offers the way into a Session that is
-    /// gone.
-    departed_sessions: HashSet<SessionReference>,
     /// A Session heading a tree of its own that the reader asked to open from
     /// a Transcript entry leading into it — a Sidekick's, from a Prompt it
     /// sent, or a Subsession, from the row recording its beginning — until
@@ -1101,6 +1049,7 @@ impl TuiState {
         // Workspace none of this client's Sessions match.
         let workspace = workspace_reading(workspace.as_ref());
         Self {
+            model: ClientModel::default(),
             hyperlinks: false,
             left_press: None,
             last_click: None,
@@ -1109,7 +1058,6 @@ impl TuiState {
             text_selection: Cell::new(None),
             selection_frames: RefCell::new(Vec::new()),
             selection_overlay_area: Cell::new(None),
-            outlook: Outlook::Local,
             outlook_workspaces: HashMap::from([(
                 Outlook::Local,
                 Workspace::directory(workspace.clone()),
@@ -1130,10 +1078,6 @@ impl TuiState {
             move_follow: None,
             moves_in_flight: Vec::new(),
             move_picker_stale: false,
-            identity: None,
-            recovering: HashMap::new(),
-            manually_stopped: false,
-            fatal_error: None,
             workspace: Workspace::directory(workspace.clone()),
             execution_directory: Some(workspace.clone()),
             outlook_execution_checkouts: HashMap::new(),
@@ -1175,13 +1119,9 @@ impl TuiState {
             intervention_armed_until: None,
             dismissed_interventions: HashMap::new(),
             submission_error: None,
-            route: None,
             opening_loading: OpeningLoadingState::Inactive,
-            session: None,
             provisional: None,
             deferred_refusal: None,
-            opening_error: None,
-            session_reference: None,
             workspace_paths: HashMap::new(),
             outlook_landing_selections: HashMap::from([(Outlook::Local, None)]),
             landing_agent_selection: None,
@@ -1191,7 +1131,6 @@ impl TuiState {
             pending_agent_selection: None,
             queued_agent_selection: None,
             confirmed_agent_selection: None,
-            session_events_blocked: false,
             pending_submission: None,
             failed_submissions: HashMap::new(),
             pending_steers: Vec::new(),
@@ -1219,7 +1158,6 @@ impl TuiState {
             queued_sidekick_names: RefCell::new(Vec::new()),
             pointable_readings: RefCell::new(Vec::new()),
             remote_icons: HashMap::new(),
-            departed_sessions: HashSet::new(),
             opening_led: None,
             connect_overlay: ConnectOverlay::default(),
             serve_overlay: ServeOverlay::default(),
@@ -1258,13 +1196,16 @@ impl TuiState {
 
     fn landing_location(&self) -> LandingLocation {
         LandingLocation {
-            outlook: self.outlook.clone(),
+            outlook: self.model.outlook().clone(),
             workspace: self.workspace.id.clone(),
             remembered: RememberedExecutionContext {
                 directory: self.execution_directory.clone(),
                 status: self.execution_status.clone(),
             },
-            checkout: self.outlook_execution_checkouts.get(&self.outlook).cloned(),
+            checkout: self
+                .outlook_execution_checkouts
+                .get(self.model.outlook())
+                .cloned(),
         }
     }
 
@@ -1291,7 +1232,7 @@ impl TuiState {
                 self.outlook_execution_checkouts.remove(&stood.outlook);
             }
         }
-        if self.outlook == stood.outlook && self.workspace.id == stood.workspace {
+        if *self.model.outlook() == stood.outlook && self.workspace.id == stood.workspace {
             self.execution_directory = stood.remembered.directory.clone();
             self.execution_status = stood.remembered.status.clone();
             self.sync_composer_completion();
@@ -1327,9 +1268,9 @@ impl TuiState {
     fn stand_in(&mut self, context: crate::protocol::ResolvedWorkspace) {
         self.execution_status = context.execution_status.clone();
         self.outlook_execution_checkouts
-            .insert(self.outlook.clone(), ResolvedCheckout::of(&context));
+            .insert(self.model.outlook().clone(), ResolvedCheckout::of(&context));
         self.remembered_execution_directories.insert(
-            (self.outlook.clone(), context.workspace.id.clone()),
+            (self.model.outlook().clone(), context.workspace.id.clone()),
             RememberedExecutionContext {
                 directory: context
                     .execution_directory
@@ -1341,9 +1282,11 @@ impl TuiState {
         self.execution_directory = context.execution_directory.map(|directory| directory.path);
         self.workspace = context.workspace.clone();
         self.outlook_workspaces
-            .insert(self.outlook.clone(), context.workspace.clone());
-        self.outlook_execution_directories
-            .insert(self.outlook.clone(), self.execution_directory.clone());
+            .insert(self.model.outlook().clone(), context.workspace.clone());
+        self.outlook_execution_directories.insert(
+            self.model.outlook().clone(),
+            self.execution_directory.clone(),
+        );
         self.session_picker
             .adopt_workspace(context.workspace.clone());
         self.workspace_picker
@@ -1387,18 +1330,14 @@ impl TuiState {
         self.text_selection.set(None);
         self.composers.clear_selections();
         self.left_press = None;
-        self.session = None;
-        self.session_reference = None;
         self.aside.note_opened(&target);
-        self.route = Some(target);
-        self.opening_error = None;
+        self.model.open_route(target);
         let deadline = self
             .presentation_clock
             .now()
             .checked_add(OPEN_SESSION_LOADING_DELAY)
             .expect("the opening loading delay fits a monotonic clock");
         self.opening_loading = OpeningLoadingState::WaitingUntil(deadline);
-        self.session_events_blocked = true;
         // The picker browses the Session that was open, and the reader has
         // left it; the Subagents it offered are not the target's. A Context
         // Breakdown describes that Session alone, so it goes too.
@@ -1432,11 +1371,8 @@ impl TuiState {
         self.composers.clear_selections();
         self.left_press = None;
         self.context_overlay.close();
-        self.session = None;
-        self.session_reference = None;
-        self.opening_error = None;
         self.stop_opening_loading();
-        self.route.take().is_some()
+        self.model.leave_route()
     }
 
     /// Gives up the withdrawals this client was owed. A Prompt comes back to
@@ -1455,7 +1391,7 @@ impl TuiState {
     /// with the client-local reason it could not hydrate.
     fn fail_opening_session(&mut self, error: String) {
         self.stop_opening_loading();
-        self.opening_error = Some(format!("Could not load session: {error}"));
+        self.model.fail_opening(&error);
     }
 
     fn turn_outlook(&mut self, outlook: Outlook) {
@@ -1499,10 +1435,10 @@ impl TuiState {
     }
 
     fn turn_outlook_with(&mut self, outlook: Outlook, turn: OutlookTurn) {
-        if self.outlook != outlook {
+        if *self.model.outlook() != outlook {
             self.cancel_worktree_intent();
         }
-        if self.outlook == outlook {
+        if *self.model.outlook() == outlook {
             return;
         }
         let (fallback_workspace, fallback_execution_directory, adopt_sidebar): (
@@ -1524,9 +1460,11 @@ impl TuiState {
                 Sidebar::adopt_outlook_from_row,
             ),
         };
-        self.outlook_landing_selections
-            .insert(self.outlook.clone(), self.landing_agent_selection.clone());
-        self.outlook = outlook.clone();
+        self.outlook_landing_selections.insert(
+            self.model.outlook().clone(),
+            self.landing_agent_selection.clone(),
+        );
+        self.model.turn_to(outlook.clone());
         // The Usage Metrics view stays open over the turn, reading anew what
         // it showed of the Server turned from.
         self.metrics_view.turn_toward(&outlook);
@@ -1553,7 +1491,7 @@ impl TuiState {
         // After the route is left, which may hand the Landing back a Prompt
         // written for the Server just turned away from.
         self.leave_landing_attachments_behind();
-        self.session_events_blocked = true;
+        self.model.block_session_events();
         self.pending_submission = None;
         self.pending_steers.clear();
         self.pending_agent_selection = None;
@@ -1589,7 +1527,7 @@ impl TuiState {
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn on turning to a Remote and offered again on turning back.
-        if self.outlook == Outlook::Local {
+        if *self.model.outlook() == Outlook::Local {
             self.offer_onboarding();
         } else {
             self.withdraw_onboarding();
@@ -1603,8 +1541,8 @@ impl TuiState {
         let mut origins = self.sidebar.catalog_origins();
         origins.extend(self.session_picker.catalog_origins());
         origins.extend(self.aside.catalog_origins());
-        if matches!(self.outlook, Outlook::Remote(_)) {
-            origins.insert(self.outlook.clone());
+        if matches!(*self.model.outlook(), Outlook::Remote(_)) {
+            origins.insert(self.model.outlook().clone());
         }
         origins
     }
@@ -1718,8 +1656,9 @@ impl TuiState {
 
     /// Where the open Session works.
     fn open_session_directory(&self) -> Option<PathBuf> {
-        self.session
-            .as_ref()
+        self.model
+            .open()
+            .projection()
             .map(|session| session.snapshot().session.execution_directory.path.clone())
     }
 
@@ -1765,8 +1704,9 @@ impl TuiState {
         let key = self.composer_key();
         if let ComposerKey::Session(reference) = &key
             && let Some(projection) = self
-                .session
-                .as_ref()
+                .model
+                .open()
+                .projection()
                 .filter(|open| open.session_id() == reference.session_id)
         {
             self.composers.note_session_directory(
@@ -1815,11 +1755,12 @@ impl TuiState {
         }
         let selection = self.agent_selection()?;
         let execution_directory = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .map(|session| session.snapshot().session.execution_directory.path.clone())
             .or_else(|| self.execution_directory.clone())?;
-        let execution_directory = match self.outlook {
+        let execution_directory = match *self.model.outlook() {
             Outlook::Local => workspace_reading(&execution_directory),
             Outlook::Remote(_) => execution_directory,
         };
@@ -1943,7 +1884,7 @@ impl TuiState {
     fn draft_origin(&self, draft: &ComposerKey) -> Outlook {
         match draft {
             ComposerKey::Session(session) => session.origin.clone(),
-            ComposerKey::Landing => self.outlook.clone(),
+            ComposerKey::Landing => self.model.outlook().clone(),
         }
     }
 
@@ -2016,7 +1957,7 @@ impl TuiState {
 
     fn adopt_workspace_paths(&mut self, origin: &Outlook, event: &ManagedEvent) {
         if let ManagedEvent::SessionCatalogReconciled(snapshot) = event {
-            if origin == &self.outlook {
+            if origin == self.model.outlook() {
                 self.workspace_picker
                     .adopt_workspace_paths(snapshot.workspace_paths.clone());
             }
@@ -2066,17 +2007,18 @@ impl TuiState {
     /// catalog's live reading answers wherever it has one, and the reading the
     /// owning Server's resolution carried answers until then.
     pub(super) fn execution_checkout_state(&self) -> Option<&crate::protocol::CheckoutSummary> {
-        let resolved = self.outlook_execution_checkouts.get(&self.outlook)?;
+        let resolved = self.outlook_execution_checkouts.get(self.model.outlook())?;
         let association = resolved.association.as_ref()?;
-        self.checkout_state(&self.outlook, &association.id)
+        self.checkout_state(self.model.outlook(), &association.id)
             .or(resolved.reading.as_ref())
     }
 
     pub(super) fn execution_subdirectory(&self) -> Option<String> {
         let path = self.execution_directory.as_deref()?;
-        let checkout = self.outlook_execution_checkouts.get(&self.outlook)?;
+        let checkout = self.outlook_execution_checkouts.get(self.model.outlook())?;
         let root = &checkout.association.as_ref()?.root;
-        self.paths_for(&self.outlook)?.subdirectory(path, root)
+        self.paths_for(self.model.outlook())?
+            .subdirectory(path, root)
     }
 
     /// The Outlook's Workspaces as this client knows them, each once: every
@@ -2171,7 +2113,7 @@ impl TuiState {
         // The managed catalog stream belongs to the local Server. A Remote
         // Outlook has its own main view and pickers, but Everywhere still
         // keeps the local Origin's Sidebar rows live in the background.
-        if self.outlook != Outlook::Local
+        if *self.model.outlook() != Outlook::Local
             && (event.moves_the_session_catalog()
                 || matches!(&event, ManagedEvent::SkillCatalogUpdated(_)))
         {
@@ -2215,8 +2157,8 @@ impl TuiState {
         // that Remote and nothing else. The two events that say nothing but
         // reachability are answered here in full, so the local Server's own
         // recovery arm can never be reached by a Remote's loss.
-        if let ManagedEvent::Recovering(status) = &event {
-            self.begin_recovery(outlook.clone(), status.clone());
+        self.model.take_origin_reachability(outlook, &event);
+        if let ManagedEvent::Recovering(_) = &event {
             self.sidebar.mark_origin_recovering(outlook.clone());
             self.session_picker.mark_origin_recovering(outlook.clone());
             return;
@@ -2225,12 +2167,10 @@ impl TuiState {
         // rows are read afresh before anything carries them; a reconciled
         // catalog is that reading.
         if matches!(&event, ManagedEvent::RemoteRecovered) {
-            self.end_recovery(outlook);
             self.sidebar.mark_origin_answering(outlook);
             self.session_picker.mark_origin_answering(outlook);
         }
         if matches!(&event, ManagedEvent::SessionCatalogReconciled(_)) {
-            self.end_recovery(outlook);
             self.sidebar.mark_origin_catalog_current(outlook);
             self.session_picker.mark_origin_catalog_current(outlook);
         }
@@ -2239,7 +2179,7 @@ impl TuiState {
         if matches!(&event, ManagedEvent::RemoteRecovered) {
             return;
         }
-        if outlook == &self.outlook {
+        if outlook == self.model.outlook() {
             self.apply_managed_event(event);
         } else if event.moves_the_session_catalog() {
             if self.sidebar.includes_origin(outlook) {
@@ -2255,10 +2195,7 @@ impl TuiState {
     /// offers the way into it again — a Sidekick's name above a Prompt it sent
     /// least of all.
     fn note_departed_session(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        if let ManagedEvent::SessionDeleted(deleted) = event {
-            self.departed_sessions
-                .insert(SessionReference::new(origin.clone(), deleted.session_id));
-        }
+        self.model.take_departure(origin, event);
     }
 
     /// The Session the Subsession row `row` of the open Transcript leads
@@ -2271,7 +2208,7 @@ impl TuiState {
         row: ActivityId,
         session_id: SessionId,
     ) -> Option<SessionReference> {
-        let remote = self.session.as_ref().and_then(|session| {
+        let remote = self.model.open().projection().and_then(|session| {
             session
                 .snapshot()
                 .activities
@@ -2284,12 +2221,12 @@ impl TuiState {
         let begun = match remote {
             None => self.reference_in_current_origin(session_id)?,
             Some(remote) => {
-                let current = self.session_reference.as_ref()?;
+                let current = self.model.open().reference()?;
                 (current.origin == Outlook::Local)
                     .then(|| SessionReference::new(Outlook::Remote(remote), session_id))?
             }
         };
-        (!self.departed_sessions.contains(&begun)).then_some(begun)
+        (!self.model.has_departed(&begun)).then_some(begun)
     }
 
     /// Whether a Session a Transcript entry leads into — the Sidekick's that
@@ -2297,7 +2234,7 @@ impl TuiState {
     /// be offered as the way in: a Session not known to be gone.
     pub(super) fn led_session_reachable(&self, session_id: SessionId) -> bool {
         self.reference_in_current_origin(session_id)
-            .is_some_and(|session| !self.departed_sessions.contains(&session))
+            .is_some_and(|session| !self.model.has_departed(&session))
     }
 
     fn reconcile_questionnaire_catalog(&mut self, origin: &Outlook, event: &ManagedEvent) {
@@ -2351,75 +2288,31 @@ impl TuiState {
     }
 
     fn settle_remote_failure(&mut self, message: String) {
-        let outlook = self.outlook.clone();
+        let outlook = self.model.outlook().clone();
         self.end_recovery(&outlook);
         self.submission_error = Some(message);
     }
 
-    /// Notes that one Origin's Server has stopped answering. A loss already
-    /// being drawn goes on being drawn across the attempts that follow, so the
-    /// grace period is served once per loss rather than once per retry.
-    pub(super) fn begin_recovery(&mut self, outlook: Outlook, status: RecoveryStatus) {
-        let (presented, served) = self
-            .recovering
-            .get(&outlook)
-            .map_or((false, false), |held| (held.presented, held.served));
-        self.recovering.insert(
-            outlook,
-            OriginRecovery {
-                status,
-                presented,
-                served,
-            },
-        );
-    }
-
-    /// An Origin answers again. Reconnection is silent: what was drawn about
-    /// the loss simply leaves.
+    /// An Origin answers again.
     pub(super) fn end_recovery(&mut self, outlook: &Outlook) {
-        self.recovering.remove(outlook);
+        self.model.end_recovery(outlook);
     }
 
     /// One Origin's loss has outlived its grace and becomes the reader's to
-    /// see. A loss already served is left exactly as it stands: its grace was
-    /// spent once and cannot put back what something else has since taken off
-    /// the frame.
+    /// see.
     pub(super) fn present_recovery(&mut self, outlook: &Outlook) {
-        if let Some(held) = self.recovering.get_mut(outlook)
-            && !held.served
-        {
-            held.served = true;
-            held.presented = true;
-        }
+        self.model.present_recovery(outlook);
     }
 
-    /// Holds a loss back from the frame again while the recovery itself
-    /// stands, which is what a Fatal error does: the modal comes down, the
-    /// reading behind it does not.
-    pub(super) fn withhold_recovery(&mut self, outlook: &Outlook) {
-        if let Some(held) = self.recovering.get_mut(outlook) {
-            held.presented = false;
-        }
-    }
-
-    /// Every Origin whose loss is still waiting out its grace period — the
-    /// only Origins a wakeup has anything left to do for. An Origin already
-    /// served goes on recovering without asking for another.
+    /// Every Origin whose loss is still waiting out its grace period.
     pub(super) fn origins_awaiting_grace(&self) -> std::collections::BTreeSet<Outlook> {
-        self.recovering
-            .iter()
-            .filter(|(_, held)| !held.served)
-            .map(|(outlook, _)| outlook.clone())
-            .collect()
+        self.model.connection().origins_awaiting_grace()
     }
 
-    /// Whether this Origin is the thing the glossary calls Unreachable: a
-    /// paired Remote that has stopped answering while its Pairing stands, so
-    /// nothing sent to it goes anywhere. This machine's own Server is never
-    /// Unreachable — its loss is the whole-frame modal's to say — so it is
-    /// deliberately not part of this answer.
+    /// Whether this Origin is Unreachable; see
+    /// [`shaman_client_model::connection::Connection::is_unreachable`].
     pub(super) fn is_unreachable(&self, outlook: &Outlook) -> bool {
-        outlook.remote_name().is_some() && self.recovering.contains_key(outlook)
+        self.model.connection().is_unreachable(outlook)
     }
 
     /// Why an Origin cannot be reached, where its reader can do something
@@ -2429,8 +2322,7 @@ impl TuiState {
     /// why: the Remote is tried again, and reads as plainly Unreachable until
     /// it answers or says otherwise.
     pub(super) fn unreachable_reason(&self, outlook: &Outlook) -> Option<&UnreachableReason> {
-        let reason = self.recovering.get(outlook)?.status.unreachable.as_ref()?;
-        match reason {
+        match self.model.connection().unreachable_reason(outlook)? {
             UnreachableReason::RelayLoginNeeded { relay }
                 if self.relay_overlay.held_state(relay) == Some(RelayState::LoggedIn) =>
             {
@@ -2456,8 +2348,10 @@ impl TuiState {
     /// stands each move it — so its rows never say otherwise than the banner.
     fn mark_logins_needed(&mut self) {
         let waiting = self
-            .recovering
-            .keys()
+            .model
+            .connection()
+            .recoveries()
+            .map(|(outlook, _)| outlook)
             .filter(|outlook| self.relay_login_needed(outlook).is_some())
             .cloned()
             .collect();
@@ -2593,9 +2487,10 @@ impl TuiState {
     /// redemption waiting on a login moves on as the picture shows it.
     pub(super) fn picture_relays<T>(&mut self, take: impl FnOnce(&mut RelayOverlay) -> T) -> T {
         let before = self
-            .recovering
-            .values()
-            .filter_map(|held| match &held.status.unreachable {
+            .model
+            .connection()
+            .recoveries()
+            .filter_map(|(_, status)| match &status.unreachable {
                 Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
                 _ => None,
             })
@@ -2654,9 +2549,9 @@ impl TuiState {
     /// Queues every Remote out of reach for want of a login at the Relay at
     /// `relay` to be tried again at once.
     fn retry_remotes_waiting_on(&mut self, relay: &str) {
-        for (outlook, held) in &self.recovering {
+        for (outlook, status) in self.model.connection().recoveries() {
             let waits = matches!(
-                &held.status.unreachable,
+                &status.unreachable,
                 Some(UnreachableReason::RelayLoginNeeded { relay: waited }) if waited == relay
             );
             if waits && !self.relay_retries.contains(outlook) {
@@ -2668,24 +2563,22 @@ impl TuiState {
     /// The loss an Origin is presenting: one that has outlived its grace and
     /// so is the reader's to see.
     pub(super) fn presented_recovery(&self, outlook: &Outlook) -> Option<RecoveryStatus> {
-        self.recovering
-            .get(outlook)
-            .filter(|held| held.presented)
-            .map(|held| held.status.clone())
+        self.model.connection().presented_recovery(outlook).cloned()
     }
 
     /// The Remote the Outlook is turned toward while it is Unreachable, and
     /// the schedule its recovery is on — what the banner above the composer is
     /// drawn from. Nothing is answered for a Remote the Outlook has left.
     pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
-        let status = self.presented_recovery(&self.outlook)?;
-        Some((self.outlook.remote_name()?, status))
+        self.model
+            .unreachable_remote()
+            .map(|(name, status)| (name, status.clone()))
     }
 
     /// Whether the whole-frame modal stands. Only this machine's own Server
     /// going away raises it; a Remote that stops answering is scoped to itself.
     pub(super) fn reconnect_overlay_visible(&self) -> bool {
-        self.presented_recovery(&Outlook::Local).is_some()
+        self.model.connection().local_loss_presented()
     }
 
     fn apply_managed_event(&mut self, event: ManagedEvent) {
@@ -2695,18 +2588,20 @@ impl TuiState {
         // the ask is what carries everything the change does not say — a new
         // Session's Title and Workspace, and the last activity the server
         // moves as a Session is unsettled, most of all.
-        let outlook = self.outlook.clone();
+        let outlook = self.model.outlook().clone();
         self.apply_sidebar_catalog_event(&outlook, &event);
         if event.moves_the_session_catalog() {
             self.session_picker.catch_up_origin(outlook);
         }
+        // The lifecycle stream is this machine's own Server's, so what it says
+        // of that Server's life is the model's to take first, and is the
+        // local Server's whichever Outlook is on screen. A Remote's own loss
+        // arrives Origin-stamped instead, and is taken in
+        // `apply_origin_catalog`.
+        let lifecycle = self.model.take_lifecycle(&event);
         match event {
             ManagedEvent::Connecting => {
                 self.skill_catalog = None;
-                self.identity = None;
-                self.end_recovery(&Outlook::Local);
-                self.manually_stopped = false;
-                self.fatal_error = None;
             }
             ManagedEvent::Connected(health) => {
                 // The Server tells of the offers it holds right after this,
@@ -2714,7 +2609,7 @@ impl TuiState {
                 // up for that: one that has ended says so as it is answered.
                 self.offers = crate::protocol::PairBackOffers::default();
                 self.connect_overlay.forget_offers();
-                if self.outlook == Outlook::Local {
+                if *self.model.outlook() == Outlook::Local {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
                 }
@@ -2722,11 +2617,7 @@ impl TuiState {
                     .insert(Outlook::Local, health.workspace_paths.clone());
                 self.outlook_landing_selections
                     .insert(Outlook::Local, health.landing_agent_selection.clone());
-                let replaced_server = self
-                    .identity
-                    .as_ref()
-                    .is_some_and(|identity| identity.instance_id != health.instance_id);
-                if replaced_server {
+                if lifecycle == (Lifecycle::Connected { replaced: true }) {
                     self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
@@ -2738,8 +2629,8 @@ impl TuiState {
                     {
                         self.fail_pending_submission(prompt_id, "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".into());
                     }
-                    self.questionnaires.discard_origin(&self.outlook);
-                    if let Some(reference) = self.session_reference.clone() {
+                    self.questionnaires.discard_origin(self.model.outlook());
+                    if let Some(reference) = self.model.open().reference().cloned() {
                         self.composers.recover_session_to_landing(reference.clone());
                         self.session_interactions.remove(&reference);
                         self.pending_steers
@@ -2749,7 +2640,7 @@ impl TuiState {
                     self.pending_agent_selection = None;
                     self.queued_agent_selection = None;
                     self.confirmed_agent_selection = None;
-                    self.session_events_blocked = true;
+                    self.model.block_session_events();
                     self.submission_error = Some(if self.new_worktree.is_some() {
                         "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".to_owned()
                     } else {
@@ -2757,7 +2648,9 @@ impl TuiState {
                     });
                     self.sync_composer_completion();
                 }
-                if self.session.is_none() && self.outlook == Outlook::Local {
+                if self.model.open().projection().is_none()
+                    && *self.model.outlook() == Outlook::Local
+                {
                     self.landing_agent_selection = health.landing_agent_selection.clone();
                     self.confirmed_landing_agent_selection = health.landing_agent_selection.clone();
                     self.pending_landing_agent_selection = None;
@@ -2769,10 +2662,6 @@ impl TuiState {
                 // A re-check asked before the reconnect was asked of a
                 // connection that is gone, and the Server pushes what it is now.
                 self.onboarding.forget_recheck();
-                self.identity = Some(health.identity);
-                self.end_recovery(&Outlook::Local);
-                self.manually_stopped = false;
-                self.fatal_error = None;
                 self.learn_onboarded(onboarded);
             }
             ManagedEvent::SettingsSnapshot(snapshot) => {
@@ -2801,16 +2690,7 @@ impl TuiState {
                 };
                 self.load_skill_catalog(request, catalog);
             }
-            // The lifecycle stream belongs to this machine's own Server, so a
-            // recovery it reports is the local one whichever Outlook is on
-            // screen. A Remote's own loss arrives Origin-stamped instead, and
-            // is taken in `apply_origin_catalog`.
-            ManagedEvent::Recovering(status) => {
-                self.begin_recovery(Outlook::Local, status);
-                self.manually_stopped = false;
-                self.fatal_error = None;
-            }
-            ManagedEvent::RemoteRecovered => self.end_recovery(&Outlook::Local),
+            ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered => {}
             // The local Server is never newer than this Client, whose wire to
             // it matches exactly, so its catalog has nothing to pass over.
             ManagedEvent::ChangeSkipped => {}
@@ -2829,14 +2709,7 @@ impl TuiState {
             }
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
             ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
-            ManagedEvent::ServerShutdown(shutdown) => {
-                self.stop_opening_loading();
-                if shutdown.reason == ShutdownReason::Manual {
-                    self.end_recovery(&Outlook::Local);
-                    self.manually_stopped = true;
-                    self.fatal_error = None;
-                }
-            }
+            ManagedEvent::ServerShutdown(_) => self.stop_opening_loading(),
             // A creation says an id and nothing a row is drawn from, so there
             // is nothing to take in place: the catch-up above is the whole of
             // the Sidebar's answer to it.
@@ -2862,7 +2735,7 @@ impl TuiState {
             // as they update the Sidebar, without moving its selection.
             ManagedEvent::SessionStandingInputsChanged(changed) => {
                 self.session_picker.set_standing_inputs(
-                    self.outlook.clone(),
+                    self.model.outlook().clone(),
                     changed.session_id,
                     changed.inputs.clone(),
                 );
@@ -2883,12 +2756,12 @@ impl TuiState {
                     }
                 }
                 self.session_picker.set_workspace_icon_origin(
-                    self.outlook.clone(),
+                    self.model.outlook().clone(),
                     &changed.workspace_id,
                     changed.icon.clone(),
                 );
                 self.workspace_picker.set_workspace_icon_origin(
-                    self.outlook.clone(),
+                    self.model.outlook().clone(),
                     &changed.workspace_id,
                     changed.icon,
                 );
@@ -2904,30 +2777,31 @@ impl TuiState {
                     }
                 }
                 self.workspace_picker.set_workspace_description_origin(
-                    self.outlook.clone(),
+                    self.model.outlook().clone(),
                     &changed.workspace_id,
                     changed.description,
                 );
             }
             ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
                 self.session_picker.set_remote_subsessions_origin(
-                    self.outlook.clone(),
+                    self.model.outlook().clone(),
                     changed.session_id,
                     changed.remote_subsessions,
                 );
             }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 self.session_picker.retain_catalog(&snapshot.session_ids);
-                if let Some(session_id) = self.session.as_ref().map(SessionProjection::session_id)
+                if let Some(session_id) = self
+                    .model
+                    .open()
+                    .projection()
+                    .map(SessionProjection::session_id)
                     && !snapshot.session_ids.contains(&session_id)
                 {
                     self.remove_deleted_session(session_id);
                 }
             }
-            ManagedEvent::Fatal(error) => {
-                self.withhold_recovery(&Outlook::Local);
-                self.fatal_error = Some(error);
-            }
+            ManagedEvent::Fatal(_) => {}
         }
     }
 
@@ -3178,7 +3052,7 @@ impl TuiState {
         if self.local_onboarded == Some(false)
             && !self.onboarding_taken
             && self.settings_received
-            && self.outlook == Outlook::Local
+            && *self.model.outlook() == Outlook::Local
             && !self.onboarding.is_open()
         {
             self.open_onboarding(Opening::Offered);
@@ -3250,12 +3124,13 @@ impl TuiState {
 
     fn remove_deleted_session(&mut self, deleted_session_id: SessionId) {
         self.questionnaires.discard_session(&SessionReference {
-            origin: self.outlook.clone(),
+            origin: self.model.outlook().clone(),
             session_id: deleted_session_id,
         });
         let Some(reference) = self
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .filter(|reference| reference.session_id == deleted_session_id)
             .cloned()
         else {
@@ -3303,7 +3178,7 @@ impl TuiState {
             self.confirmed_agent_selection = None;
         }
         self.leave_session_route();
-        self.session_events_blocked = true;
+        self.model.block_session_events();
         self.command_mode = CommandMode::Composer;
         self.submission_error = Some("Session ended because it was deleted".to_owned());
         self.model_picker
@@ -3322,115 +3197,55 @@ impl TuiState {
         }
     }
 
-    /// Lands `event` on the open Session, answering whether it moved
-    /// anything: an update the Session already holds, or any event while
+    /// Lands `event` on the open Session through the model, and answers what
+    /// it came to: an update the Session already holds, or any event while
     /// Session events are blocked, is passed over with all it would set off.
-    fn apply_session(&mut self, event: SessionEvent) -> Result<bool> {
-        if self.session_events_blocked {
-            return Ok(false);
-        }
+    fn apply_session(&mut self, event: SessionEvent) -> Result<Landing> {
+        let landing = self.model.land_session(event)?;
         // The open Session is on the Server the Outlook names, and an update
         // passing over a change says that Server is newer, whether or not
         // the rest of it lands.
-        if let SessionEvent::Updated(update) = &event
-            && update.skips_a_change()
-        {
-            let outlook = self.outlook.clone();
+        if landing.passed_over_a_change {
+            let outlook = self.model.outlook().clone();
             self.note_newer_server(&outlook);
         }
-        // What the event means for the view, read before the event is consumed.
-        // A Snapshot replaces the Session wholesale, so it always resettles the
-        // agent selection; it reports no Turn beginning, because it carries a
-        // Session's Turns rather than the news of one starting.
-        let (selection_changed, turn_began) = match &event {
-            SessionEvent::Snapshot(_) => (true, false),
-            SessionEvent::Updated(update) => (
-                update
-                    .changes
-                    .iter()
-                    .any(|change| matches!(change, SessionChange::AgentSelectionChanged { .. })),
-                update
-                    .changes
-                    .iter()
-                    .any(|change| matches!(change, SessionChange::TurnAdded { .. })),
-            ),
-        };
-        match event {
-            // A snapshot of the Session already open, standing somewhere else
-            // than it did, Moved while its stream was down.
-            SessionEvent::Snapshot(snapshot) => {
-                let left = self
-                    .session
-                    .as_ref()
-                    .map(|projection| &projection.snapshot().session)
-                    .filter(|open| {
-                        open.id == snapshot.session.id
-                            && (open.workspace.id != snapshot.session.workspace.id
-                                || open.execution_directory != snapshot.session.execution_directory)
-                    })
-                    .map(|open| open.workspace.id.clone());
-                self.hydrate_session(*snapshot);
-                if let Some(left) = left {
-                    self.follow_move(&left);
-                }
+        if !landing.landed {
+            return Ok(landing);
+        }
+        if let Some(hydrated) = &landing.hydrated {
+            self.hydrate_session(hydrated);
+            if let Some(left) = &landing.left_workspace {
+                self.follow_move(left);
             }
-            SessionEvent::Updated(update) => {
-                let Some(session) = self.session.as_mut() else {
-                    return Err(anyhow!("Session update arrived before its snapshot"));
-                };
-                // The Workspace a Move leaves, read before the Move is taken.
-                let left = update
-                    .changes
-                    .iter()
-                    .any(|change| matches!(change, SessionChange::Moved { .. }))
-                    .then(|| session.snapshot().session.workspace.id.clone());
-                // A Move that could not apply when its Turn settled is told to
-                // whoever is viewing the Session, beside the row recording it.
-                let move_failure = update.changes.iter().find_map(|change| match change {
-                    SessionChange::MoveSettled {
-                        status: crate::protocol::ActivityStatus::Failed,
-                        to,
-                        error,
-                        ..
-                    } => Some(format!(
-                        "The move to {} failed: {}",
-                        super::sidebar::workspace_name(&to.execution_directory.path),
-                        error.as_deref().unwrap_or("Shaman could not apply it")
-                    )),
-                    _ => None,
-                });
-                // And once it has settled however it did, what was said of it
-                // waiting no longer holds.
-                let acknowledgement_spent = update.changes.iter().any(|change| {
-                    matches!(change, SessionChange::MoveSettled { to, .. }
-                    if self.submission_error.as_deref()
-                        == Some(
-                            move_pending_acknowledgement(&to.execution_directory.path)
-                                .as_str()
-                        ))
-                });
-                if !session.apply(update)? {
-                    return Ok(false);
-                }
-                if let Some(left) = left {
-                    self.sync_composer_completion();
-                    self.follow_move(&left);
-                }
-                if acknowledgement_spent {
-                    self.submission_error = None;
-                }
-                if move_failure.is_some() {
-                    self.submission_error = move_failure;
-                }
+        } else {
+            if let Some(left) = &landing.left_workspace {
+                self.sync_composer_completion();
+                self.follow_move(left);
+            }
+            // Once a Move has settled however it did, what was said of it
+            // waiting no longer holds; and one that could not apply is told
+            // to whoever is viewing the Session, beside the row recording it.
+            if landing.moves_settled_to.iter().any(|destination| {
+                self.submission_error.as_deref()
+                    == Some(move_pending_acknowledgement(destination).as_str())
+            }) {
+                self.submission_error = None;
+            }
+            if let Some((destination, error)) = &landing.move_failed {
+                self.submission_error = Some(format!(
+                    "The move to {} failed: {}",
+                    super::sidebar::workspace_name(destination),
+                    error.as_deref().unwrap_or("Shaman could not apply it")
+                ));
             }
         }
         self.reconcile_live_output_starts();
-        if selection_changed {
+        if landing.agent_selection_changed {
             self.confirmed_agent_selection = None;
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
         }
-        if turn_began {
+        if landing.turn_began {
             self.refold_expanded_turns();
         }
         self.reconcile_pending_submission();
@@ -3440,7 +3255,7 @@ impl TuiState {
         self.forget_delivered_drafts();
         self.reconcile_command_mode();
         self.reconcile_subagent_picker();
-        Ok(true)
+        Ok(landing)
     }
 
     /// Whether this Client has asked `session`'s Server to Move it and not
@@ -3466,7 +3281,7 @@ impl TuiState {
     /// Whether the open Session's Transcript holds the Move `activity_id`
     /// settled.
     fn move_has_settled(&self, activity_id: crate::protocol::ActivityId) -> bool {
-        self.session.as_ref().is_some_and(|session| {
+        self.model.open().projection().is_some_and(|session| {
             session.snapshot().activities.iter().any(|activity| {
                 activity.id() == activity_id
                     && activity.status() != Some(crate::protocol::ActivityStatus::Active)
@@ -3492,8 +3307,9 @@ impl TuiState {
             return;
         }
         let Some(session) = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .map(|projection| &projection.snapshot().session)
         else {
             return;
@@ -3513,7 +3329,10 @@ impl TuiState {
     /// Whether the open Session is a Sidekick's, standing in its Server's
     /// Sidekick Workspace.
     fn open_session_is_sidekicks(&self) -> bool {
-        let (Some(reference), Some(projection)) = (&self.session_reference, &self.session) else {
+        let (Some(reference), Some(projection)) = (
+            self.model.open().reference(),
+            self.model.open().projection(),
+        ) else {
             return false;
         };
         self.paths_for(&reference.origin).is_some_and(|paths| {
@@ -3532,7 +3351,7 @@ impl TuiState {
     /// refused: `not_started` while the Session is still Provisional,
     /// `none_open` on the Landing.
     fn open_session_for(&mut self, not_started: &str, none_open: &str) -> Option<SessionReference> {
-        let session = self.session_reference.clone();
+        let session = self.model.open().reference().cloned();
         if session.is_none() {
             self.refuse(if self.provisional.is_some() {
                 not_started
@@ -3541,30 +3360,6 @@ impl TuiState {
             });
         }
         session
-    }
-
-    /// The root Session to report Viewed when this event Settles one of its
-    /// Turns or replaces it with a recovery snapshot. A fresh snapshot closes
-    /// the gap while the subscription was down; neither case applies after
-    /// navigation has moved away or while a Subagent is open.
-    fn open_root_viewed_by(&self, event: &SessionEvent) -> Option<SessionReference> {
-        if self.session_events_blocked
-            || self
-                .session
-                .as_ref()
-                .is_none_or(|session| session.snapshot().session.is_subagent())
-        {
-            return None;
-        }
-        let viewed = match event {
-            SessionEvent::Snapshot(_) => true,
-            SessionEvent::Updated(update) => update.changes.iter().any(|change| match change {
-                SessionChange::TurnAdded { turn } => turn.status.is_terminal(),
-                SessionChange::TurnStatusChanged { status, .. } => status.is_terminal(),
-                _ => false,
-            }),
-        };
-        viewed.then(|| self.session_reference.clone()).flatten()
     }
 
     /// Lets go of a creation the reader walked away from before it was
@@ -3596,24 +3391,27 @@ impl TuiState {
     }
 
     fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<()> {
-        let reference = SessionReference::new(self.outlook.clone(), snapshot.session.id);
+        let reference = SessionReference::new(self.model.outlook().clone(), snapshot.session.id);
         for questionnaire in super::questionnaire::pending(&snapshot) {
             self.questionnaires
                 .reconcile_submission(&reference, questionnaire.id, &snapshot);
         }
-        self.session_events_blocked = false;
+        self.model.unblock_session_events();
         self.apply_session(SessionEvent::snapshot(snapshot))
             .map(drop)
     }
 
-    fn hydrate_session(&mut self, snapshot: SessionSnapshot) {
+    /// What a Session landing as the main view's sets off in the TUI, once
+    /// the model holds it as the open Session.
+    fn hydrate_session(&mut self, hydrated: &Hydrated) {
+        let reference = &hydrated.reference;
         // Any claim this client was drawing is answered by a Session arriving,
         // whether or not it is the one the claim was for.
         self.release_claim();
         if self
             .opening_led
             .as_ref()
-            .is_some_and(|opening| opening.session.session_id == snapshot.session.id)
+            .is_some_and(|opening| opening.session.session_id == reference.session_id)
         {
             self.opening_led = None;
         }
@@ -3623,22 +3421,17 @@ impl TuiState {
         // The picker browses the Session that was open, so a swap to another
         // one takes it away rather than leaving it standing over rows it
         // never offered.
-        if self.session.as_ref().map(SessionProjection::session_id) != Some(snapshot.session.id) {
+        if hydrated.replaced_another {
             self.subagent_picker.close();
             self.context_overlay.close();
         }
-        let reference = SessionReference::new(self.outlook.clone(), snapshot.session.id);
         self.ensure_interaction(reference.clone());
         self.submission_error = None;
         // The snapshot is the route as much as the projection: a Session
         // reached without an optimistic opening — one just created, or one
         // picked from an overlay — arrives as both at once.
-        self.aside.note_opened(&reference);
-        self.route = Some(reference.clone());
+        self.aside.note_opened(reference);
         self.stop_opening_loading();
-        self.opening_error = None;
-        self.session_reference = Some(reference);
-        self.session = Some(SessionProjection::new(snapshot));
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
         self.sync_composer_completion();
     }
@@ -3648,8 +3441,9 @@ impl TuiState {
     /// visible Session.
     fn reconcile_live_output_starts(&mut self) {
         let active = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .into_iter()
             .flat_map(|session| &session.snapshot().activities)
             .filter(|activity| streams_live_output(activity))
@@ -3675,12 +3469,13 @@ impl TuiState {
         let Some(threshold_ms) = self.settings.transcript.command_auto_expand.after_millis() else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.model.open().projection() else {
             return;
         };
         let Some(interaction) = self
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .and_then(|reference| self.session_interactions.get(reference))
         else {
             return;
@@ -3743,8 +3538,10 @@ impl TuiState {
     /// reader's, not the snapshot's, so it is taken and kept under the target
     /// from the first moment.
     fn composer_key(&self) -> ComposerKey {
-        self.route
-            .clone()
+        self.model
+            .open()
+            .route()
+            .cloned()
             .map_or(ComposerKey::Landing, ComposerKey::Session)
     }
 
@@ -3752,8 +3549,9 @@ impl TuiState {
         &self,
         session_id: SessionId,
     ) -> Option<SessionReference> {
-        self.session_reference
-            .as_ref()
+        self.model
+            .open()
+            .reference()
             .map(|current| SessionReference::new(current.origin.clone(), session_id))
     }
 
@@ -3762,8 +3560,9 @@ impl TuiState {
     /// reading: Escape returning to the parent, the composer standing down,
     /// and the input mode that keeps Prompt delivery out of reach.
     pub(super) fn open_subagent_parent(&self) -> Option<SessionId> {
-        self.session
-            .as_ref()
+        self.model
+            .open()
+            .projection()
             .and_then(|session| session.snapshot().session.parent)
     }
 
@@ -3772,12 +3571,16 @@ impl TuiState {
     /// Sessions it has a hand in, in the order its Section lists them: the
     /// entries the Subagent Picker browses, each by the Session it opens.
     fn working_subagent_references(&self) -> Vec<SessionReference> {
-        let mut working = self.session.as_ref().map_or_else(Vec::new, |session| {
-            working_subagents(session.snapshot())
-                .iter()
-                .filter_map(|subagent| self.reference_in_current_origin(subagent.session_id))
-                .collect()
-        });
+        let mut working = self
+            .model
+            .open()
+            .projection()
+            .map_or_else(Vec::new, |session| {
+                working_subagents(session.snapshot())
+                    .iter()
+                    .filter_map(|subagent| self.reference_in_current_origin(subagent.session_id))
+                    .collect()
+            });
         working.extend(
             self.working_sessions_beneath()
                 .map(|(reference, _)| reference),
@@ -3808,8 +3611,9 @@ impl TuiState {
     pub(super) fn working_sessions_beneath(
         &self,
     ) -> impl Iterator<Item = (SessionReference, &crate::protocol::SubagentTreeSession)> {
-        self.route
-            .as_ref()
+        self.model
+            .open()
+            .route()
             .map(|open| self.aside.working_sessions_beneath(open))
             .unwrap_or_default()
             .into_iter()
@@ -3865,7 +3669,12 @@ impl TuiState {
             return false;
         }
         let subagent = subagent.session_id;
-        let Some(snapshot) = self.session.as_ref().map(|session| session.snapshot()) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(|session| session.snapshot())
+        else {
             return false;
         };
         let brokered = working_subagents(snapshot)
@@ -3888,7 +3697,7 @@ impl TuiState {
     }
 
     pub(super) fn agent_selection(&self) -> Option<&AgentSelection> {
-        let Some(projection) = self.session.as_ref() else {
+        let Some(projection) = self.model.open().projection() else {
             return self.landing_agent_selection.as_ref();
         };
         if projection.snapshot().session.is_subagent() {
@@ -3900,8 +3709,9 @@ impl TuiState {
                 .map(|agent| &agent.selection);
         }
         let session = self
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .expect("a session projection carries its reference");
         self.queued_agent_selection
             .as_ref()
@@ -3939,7 +3749,12 @@ impl TuiState {
         let Some(pending) = self.pending_submission.as_ref() else {
             return;
         };
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         if !snapshot
@@ -3950,8 +3765,10 @@ impl TuiState {
             return;
         }
         let destination = ComposerKey::Session(
-            self.session_reference
-                .clone()
+            self.model
+                .open()
+                .reference()
+                .cloned()
                 .expect("a session snapshot carries its reference"),
         );
         let pending = self
@@ -3974,7 +3791,7 @@ impl TuiState {
                 && matches!(
                     &pending.target,
                     SubmissionTarget::AdmitPrompt(session, _)
-                        if self.session_reference.as_ref() != Some(session)
+                        if self.model.open().reference() != Some(session)
                 )
         });
         if !detached {
@@ -4012,8 +3829,8 @@ impl TuiState {
         theme: &Theme,
         width: u16,
     ) -> Option<std::cell::Ref<'_, TranscriptView>> {
-        let snapshot = self.session.as_ref()?.snapshot();
-        let reference = self.session_reference.as_ref()?;
+        let snapshot = self.model.open().projection()?.snapshot();
+        let reference = self.model.open().reference()?;
         let interaction = self.session_interaction(reference)?;
         let provisional = self.provisional_prompts(snapshot.session.id);
         Some(self.transcript_cache.view_with_model_names(
@@ -4080,7 +3897,7 @@ impl TuiState {
     }
 
     fn navigate_transcript(&mut self, direction: ScrollDirection, rows: Option<usize>) {
-        let Some(session) = self.session_reference.clone() else {
+        let Some(session) = self.model.open().reference().cloned() else {
             return;
         };
         let Some(interaction) = self.session_interactions.get_mut(&session) else {
@@ -4124,7 +3941,7 @@ impl TuiState {
     /// The attached Session's interaction state, created if this is the first
     /// thing to reach for it.
     fn current_interaction(&mut self) -> Option<&SessionInteraction> {
-        let session = self.session_reference.clone()?;
+        let session = self.model.open().reference().cloned()?;
         Some(self.ensure_interaction(session))
     }
 
@@ -4154,7 +3971,7 @@ impl TuiState {
             .as_ref()
             .and_then(|viewport| viewport.unit_at(position))?;
         if let UnitKey::Activity(activity_id) = start.key
-            && let Some(id) = self.session.as_ref().and_then(|session| {
+            && let Some(id) = self.model.open().projection().and_then(|session| {
                 session
                     .snapshot()
                     .activities
@@ -4175,7 +3992,7 @@ impl TuiState {
             return Some(SemanticCommandId::ApprovalOpen.on_approval(id));
         }
         if let UnitKey::Activity(activity_id) = start.key
-            && let Some(id) = self.session.as_ref().and_then(|session| {
+            && let Some(id) = self.model.open().projection().and_then(|session| {
                 session
                     .snapshot()
                     .activities
@@ -4347,7 +4164,7 @@ impl TuiState {
     /// everything else expands in full. A member of a collapsed Group stays
     /// behind its header, and opens at that step once the reader opens it.
     fn expand_active_activities(&mut self, turn_id: TurnId) {
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.model.open().projection() else {
             return;
         };
         let active = session
@@ -4374,7 +4191,7 @@ impl TuiState {
     }
 
     fn follow_latest(&mut self) {
-        let Some(session) = self.session_reference.clone() else {
+        let Some(session) = self.model.open().reference().cloned() else {
             return;
         };
         let interaction = self.ensure_interaction(session);
@@ -4394,7 +4211,7 @@ impl TuiState {
     /// has loaded, which is why the Sidebar's open highlight is derived from
     /// it and from nothing else.
     pub(super) fn open_session(&self) -> Option<SessionId> {
-        self.route.as_ref().map(|route| route.session_id)
+        self.model.open().route().map(|route| route.session_id)
     }
 
     /// The moment now on the clock a Session's timestamps are read against.
@@ -4403,7 +4220,7 @@ impl TuiState {
     }
 
     pub(super) fn open_session_reference(&self) -> Option<&SessionReference> {
-        self.route.as_ref()
+        self.model.open().route()
     }
 
     /// The Session the Sidebar's open-Session highlight and its starting row
@@ -4417,7 +4234,7 @@ impl TuiState {
     /// Opening a row is not answered from here: from a Subagent's Session the
     /// top-level row is another Session, and choosing it opens it.
     pub(super) fn sidebar_highlight(&self) -> Option<SessionReference> {
-        let open = self.route.as_ref()?;
+        let open = self.model.open().route()?;
         Some(
             self.aside
                 .top_level_of(open)
@@ -4430,15 +4247,16 @@ impl TuiState {
     /// an attach still in flight must not be duplicated, and a hydrated
     /// Session is already open.
     fn open_session_can_retry(&self) -> bool {
-        self.opening_error.is_some()
+        self.model.open().opening_error().is_some()
     }
 
     /// The Session already open, where opening it again would only uncover
     /// it rather than retry a failed attach: what every list that opens a
     /// Session leaves be.
     fn settled_open_session(&self) -> Option<&SessionReference> {
-        self.route
-            .as_ref()
+        self.model
+            .open()
+            .route()
             .filter(|_| !self.open_session_can_retry())
     }
 
@@ -4447,7 +4265,7 @@ impl TuiState {
     /// is what every act needing a Session — delivering a Prompt, choosing an
     /// Agent for it — waits on, because there is no Session to act on yet.
     pub(super) fn open_session_is_loading(&self) -> bool {
-        self.route.is_some() && self.session.is_none()
+        self.model.open().route().is_some() && self.model.open().projection().is_none()
     }
 
     /// Whether the optimistic shell has waited long enough to draw its
@@ -4499,7 +4317,11 @@ impl TuiState {
     /// submitted, so the layout changes once, at submission. `None` on the
     /// Landing.
     pub(super) fn aside_subject(&self) -> Option<SessionReference> {
-        self.route.clone().or_else(|| self.provisional_reference())
+        self.model
+            .open()
+            .route()
+            .cloned()
+            .or_else(|| self.provisional_reference())
     }
 
     fn active_selection_overlay_area(&self) -> Option<ratatui::layout::Rect> {
@@ -4513,7 +4335,7 @@ impl TuiState {
     /// Where the Directory Browser is rooted as it opens on `outlook`'s
     /// Server: the directory the Landing would begin a Session in there.
     fn browse_root(&self, outlook: &Outlook) -> PathBuf {
-        if *outlook == self.outlook {
+        if *outlook == *self.model.outlook() {
             return self
                 .execution_directory
                 .clone()
@@ -4543,8 +4365,8 @@ impl TuiState {
     /// The Title and Icon `session` goes by here: the open Session's own, or
     /// the ones the Sidebar lists it by.
     pub(super) fn titled(&self, session: &SessionReference) -> (String, Option<String>) {
-        if self.session_reference.as_ref() == Some(session)
-            && let Some(open) = &self.session
+        if self.model.open().reference() == Some(session)
+            && let Some(open) = self.model.open().projection()
         {
             let snapshot = open.snapshot();
             return (snapshot.title.clone(), snapshot.icon.clone());
@@ -4654,8 +4476,8 @@ impl TuiState {
             || self.directory_browser.is_open()
             || self.worktree_picker.open
             || self.subagent_picker.is_open()
-            || self.approvals.is_open(self.session_reference.as_ref())
-            || self.questionnaires.is_open(self.session_reference.as_ref())
+            || self.approvals.is_open(self.model.open().reference())
+            || self.questionnaires.is_open(self.model.open().reference())
     }
 
     pub(super) fn composer_border_style(&self, theme: &Theme) -> Style {
@@ -4704,7 +4526,7 @@ impl TuiState {
         // A creation the reader walked away from answers to the Landing, where
         // the draft it just restored stands, rather than to whatever they
         // opened in the meantime.
-        if created_session && self.route.is_some() {
+        if created_session && self.model.open().route().is_some() {
             self.deferred_refusal = Some(DeferredRefusal {
                 error,
                 prompt: pending.prompt,
@@ -4760,12 +4582,19 @@ impl TuiState {
     }
 
     fn reconcile_failed_submissions(&mut self) {
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let destination = ComposerKey::Session(
-            self.session_reference
-                .clone()
+            self.model
+                .open()
+                .reference()
+                .cloned()
                 .expect("a session snapshot carries its reference"),
         );
         let reconciled = self
@@ -4811,7 +4640,7 @@ impl TuiState {
     /// carries its author, so it is drawn as the Sidekick's from the moment it
     /// is admitted.
     pub(super) fn provisional_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
-        let session = SessionReference::new(self.outlook.clone(), session_id);
+        let session = SessionReference::new(self.model.outlook().clone(), session_id);
         let mut prompts = self
             .pending_steers
             .iter()
@@ -4824,8 +4653,9 @@ impl TuiState {
             prompts.push(PendingPrompt::users(pending.prompt.clone()));
         }
         let admitted = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .filter(|projection| projection.session_id() == session_id)
             .into_iter()
             .flat_map(|projection| &projection.snapshot().prompts)
@@ -4834,7 +4664,7 @@ impl TuiState {
             })
             .filter(|prompt| !prompts.iter().any(|drawn| drawn.prompt.id == prompt.id))
             .filter(|prompt| {
-                self.session.as_ref().is_none_or(|projection| {
+                self.model.open().projection().is_none_or(|projection| {
                     !projection
                         .snapshot()
                         .turns
@@ -4889,7 +4719,7 @@ impl TuiState {
         // state — where the Transcript is scrolled, what is folded — from an
         // interaction. It gets one of its own under its local identity, given
         // up with the claim so nothing outlives what it was for.
-        let reference = SessionReference::new(self.outlook.clone(), session_id);
+        let reference = SessionReference::new(self.model.outlook().clone(), session_id);
         self.ensure_interaction(reference.clone());
         // The Aside answers for the claim at once, from what it says.
         self.aside
@@ -4905,7 +4735,7 @@ impl TuiState {
     /// nothing on any Server: the identity is this client's own.
     fn provisional_reference(&self) -> Option<SessionReference> {
         Some(SessionReference::new(
-            self.outlook.clone(),
+            self.model.outlook().clone(),
             self.provisional.as_ref()?.session_id,
         ))
     }
@@ -4916,7 +4746,7 @@ impl TuiState {
     /// the draft in view.
     fn bound_attachments(&self) -> HashSet<crate::protocol::AttachmentId> {
         let mut bound = HashSet::new();
-        if let Some(session) = &self.session {
+        if let Some(session) = self.model.open().projection() {
             let snapshot = session.snapshot();
             let prompts = snapshot
                 .prompts
@@ -5144,8 +4974,8 @@ impl TuiState {
             self.hyperlinks,
             Some(TranscriptModelNames {
                 catalog: self.model_picker.catalog_names(),
-                outlook: &self.outlook,
-                revision: self.model_picker.catalog_revision(&self.outlook),
+                outlook: self.model.outlook(),
+                revision: self.model_picker.catalog_revision(self.model.outlook()),
             }),
         ))
     }
@@ -5162,7 +4992,12 @@ impl TuiState {
     /// admitted otherwise — never more than one, and never in place of a
     /// withdrawal already awaited.
     fn await_withdrawal(&mut self, session: &SessionReference, own: Option<PromptId>) {
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let mut candidates = snapshot
@@ -5219,8 +5054,11 @@ impl TuiState {
     /// Session gave back have been returned, which read those drafts.
     fn forget_delivered_drafts(&mut self) {
         let (Some(snapshot), Some(session)) = (
-            self.session.as_ref().map(SessionProjection::snapshot),
-            self.session_reference.clone(),
+            self.model
+                .open()
+                .projection()
+                .map(SessionProjection::snapshot),
+            self.model.open().reference().cloned(),
         ) else {
             return;
         };
@@ -5234,12 +5072,18 @@ impl TuiState {
     }
 
     fn reconcile_withdrawn_prompts(&mut self) {
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let session = self
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .expect("a session snapshot carries its reference")
             .clone();
         let mut returned = Vec::new();
@@ -5286,12 +5130,19 @@ impl TuiState {
     /// back, so it goes to the client that wrote it. The Prompt says so
     /// itself, so this client need not have seen it held.
     fn reconcile_pending_steers(&mut self) {
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let session = self
-            .session_reference
-            .clone()
+            .model
+            .open()
+            .reference()
+            .cloned()
             .expect("a session snapshot carries its reference");
         let mut returned = Vec::new();
         self.pending_steers.retain(|pending| {
@@ -5321,10 +5172,11 @@ impl TuiState {
     }
 
     pub(super) fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
-        let session_reference = SessionReference::new(self.outlook.clone(), session_id);
+        let session_reference = SessionReference::new(self.model.outlook().clone(), session_id);
         let mut queued = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .filter(|session| session.session_id() == session_id)
             .map(|session| {
                 let mut prompts = session
@@ -5382,7 +5234,7 @@ impl TuiState {
         {
             return Some(InterruptTarget::Prompt);
         }
-        let snapshot = self.session.as_ref()?.snapshot();
+        let snapshot = self.model.open().projection()?.snapshot();
         if snapshot.working_since().is_some() {
             return Some(InterruptTarget::Prompt);
         }
@@ -5413,15 +5265,17 @@ impl TuiState {
     /// Watches, against the Monitoring reading they stop.
     fn request_watch_stop(&mut self, session: &SessionReference) {
         self.watch_stop = self
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .and_then(|projection| projection.snapshot().monitoring_since())
             .map(|since| (session.clone(), since));
     }
 
     fn active_turn_id(&self) -> Option<TurnId> {
-        self.session
-            .as_ref()?
+        self.model
+            .open()
+            .projection()?
             .snapshot()
             .turns
             .iter()
@@ -5432,7 +5286,11 @@ impl TuiState {
     fn reconcile_command_mode(&mut self) {
         match self.command_mode {
             CommandMode::QueuedPrompts { selected } => {
-                let Some(session_id) = self.session.as_ref().map(SessionProjection::session_id)
+                let Some(session_id) = self
+                    .model
+                    .open()
+                    .projection()
+                    .map(SessionProjection::session_id)
                 else {
                     self.command_mode = CommandMode::Composer;
                     return;
@@ -6797,7 +6655,7 @@ impl Application {
     /// and how long until then, as [`Self::composer_top_wakeup`] reads them.
     pub(super) fn composer_top_due(&self) -> Option<(crate::protocol::SessionTimestamp, Duration)> {
         let now = self.state.session_now();
-        let snapshot = self.state.session.as_ref()?.snapshot();
+        let snapshot = self.state.model.open().projection()?.snapshot();
         if self.state.composer_top_drawn.get() != Some(snapshot.session.id) {
             return None;
         }
@@ -6827,9 +6685,10 @@ impl Application {
         self.state.remember_agent_selection_presentation();
         let transition = self.handle_event_inner(event)?;
         self.state.hand_on_relay_outcome();
-        if let (Some(session), Some(projection)) =
-            (&self.state.session_reference, &self.state.session)
-        {
+        if let (Some(session), Some(projection)) = (
+            self.state.model.open().reference(),
+            self.state.model.open().projection(),
+        ) {
             self.state
                 .questionnaires
                 .reconcile(session, projection.snapshot());
@@ -6857,11 +6716,13 @@ impl Application {
     fn hold_attachment_previews(&mut self) {
         let scope = self
             .state
-            .route
-            .clone()
+            .model
+            .open()
+            .route()
+            .cloned()
             .or_else(|| self.state.provisional_reference())
             .map_or_else(
-                || PreviewScope::Landing(self.state.outlook.clone()),
+                || PreviewScope::Landing(self.state.model.outlook().clone()),
                 PreviewScope::Session,
             );
         let mode = PreviewMode::of(
@@ -6885,11 +6746,10 @@ impl Application {
         else {
             return ApplicationTransition::Continue;
         };
-        let origin = self
-            .state
-            .route
-            .as_ref()
-            .map_or_else(|| self.state.outlook.clone(), |route| route.origin.clone());
+        let origin = self.state.model.open().route().map_or_else(
+            || self.state.model.outlook().clone(),
+            |route| route.origin.clone(),
+        );
         ApplicationTransition::FetchAttachment {
             request,
             origin,
@@ -6913,7 +6773,7 @@ impl Application {
     /// before the frame, so the reader never sees a Session that owes them a
     /// Decision without the panel that takes it.
     fn present_intervention(&mut self) {
-        let Some(owner) = self.state.session_reference.clone() else {
+        let Some(owner) = self.state.model.open().reference().cloned() else {
             return;
         };
         self.state.prune_dismissed_interventions();
@@ -7065,8 +6925,10 @@ impl Application {
             }
             ApplicationEvent::Session(event) => {
                 if let SessionEvent::Snapshot(snapshot) = &event {
-                    let reference =
-                        SessionReference::new(self.state.outlook.clone(), snapshot.session.id);
+                    let reference = SessionReference::new(
+                        self.state.model.outlook().clone(),
+                        snapshot.session.id,
+                    );
                     self.state.approvals.reconcile(&reference, snapshot);
                     for questionnaire in super::questionnaire::pending(snapshot) {
                         self.state.questionnaires.reconcile_submission(
@@ -7076,9 +6938,8 @@ impl Application {
                         );
                     }
                 }
-                let viewed = self.state.open_root_viewed_by(&event);
-                let landed = self.state.apply_session(event)?;
-                Ok(viewed.filter(|_| landed).map_or(
+                let landing = self.state.apply_session(event)?;
+                Ok(landing.viewed.filter(|_| landing.landed).map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::ViewSession,
                 ))
@@ -7090,7 +6951,7 @@ impl Application {
                     self.state.note_newer_server(&through.origin);
                     return Ok(ApplicationTransition::Continue);
                 }
-                let open = self.state.route.clone();
+                let open = self.state.model.open().route().cloned();
                 let named = self.state.aside.catalog_origins();
                 self.state.aside.receive_tree(through, event, open.as_ref());
                 // A Sidekick's tree carries the Sessions its picker offers.
@@ -7114,14 +6975,14 @@ impl Application {
             ApplicationEvent::SessionCreated(snapshot) => self.take_created_session(snapshot),
             ApplicationEvent::SessionAttached(snapshot) => {
                 let reference =
-                    SessionReference::new(self.state.outlook.clone(), snapshot.session.id);
+                    SessionReference::new(self.state.model.outlook().clone(), snapshot.session.id);
                 self.attach_session(reference, snapshot)
             }
             ApplicationEvent::OriginSessionAttached {
                 reference,
                 snapshot,
             } => {
-                if reference.origin != self.state.outlook
+                if reference.origin != *self.state.model.outlook()
                     || reference.session_id != snapshot.session.id
                 {
                     return Ok(ApplicationTransition::Continue);
@@ -7130,7 +6991,8 @@ impl Application {
             }
             ApplicationEvent::SessionAttachFailed(error) => {
                 if self.state.sidebar.is_attaching()
-                    || (self.state.route.is_some() && self.state.session.is_none())
+                    || (self.state.model.open().route().is_some()
+                        && self.state.model.open().projection().is_none())
                 {
                     // The target remains the route and the refusal belongs to
                     // its main content, not to the listing that led there.
@@ -7151,10 +7013,12 @@ impl Application {
                         Some(format!("Could not open {}: {error}", opening.named));
                     return Ok(ApplicationTransition::Continue);
                 }
-                if reference.origin != self.state.outlook {
+                if reference.origin != *self.state.model.outlook() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.route.as_ref() == Some(&reference) && self.state.session.is_none() {
+                if self.state.model.open().route() == Some(&reference)
+                    && self.state.model.open().projection().is_none()
+                {
                     Ok(self.fail_open_session_attach(error))
                 } else {
                     Ok(Self::session_picker_listing_transition(
@@ -7177,8 +7041,8 @@ impl Application {
                 error,
             } => {
                 if let Some(snapshot) = snapshot {
-                    if self.state.session_reference.as_ref() == Some(&session)
-                        && self.state.session.as_ref().is_some_and(|current| {
+                    if self.state.model.open().reference() == Some(&session)
+                        && self.state.model.open().projection().is_some_and(|current| {
                             current.snapshot().revision.0 > snapshot.revision.0
                         })
                     {
@@ -7187,8 +7051,8 @@ impl Application {
                     self.state
                         .questionnaires
                         .reconcile_submission(&session, id, &snapshot);
-                    if self.state.session_reference.as_ref() == Some(&session)
-                        && self.state.session.as_ref().is_none_or(|current| {
+                    if self.state.model.open().reference() == Some(&session)
+                        && self.state.model.open().projection().is_none_or(|current| {
                             current.snapshot().revision.0 <= snapshot.revision.0
                         })
                     {
@@ -7196,8 +7060,8 @@ impl Application {
                             .apply_session(SessionEvent::Snapshot(Box::new(snapshot)))?;
                     }
                 }
-                if self.state.session_reference.as_ref() == Some(&session) {
-                    let confirmed = self.state.session.as_ref().is_some_and(|current| current.snapshot().activities.iter().any(|activity| matches!(activity,
+                if self.state.model.open().reference() == Some(&session) {
+                    let confirmed = self.state.model.open().projection().is_some_and(|current| current.snapshot().activities.iter().any(|activity| matches!(activity,
                         Activity::Questionnaire { questionnaire, outcome: crate::protocol::QuestionnaireOutcome::Answered | crate::protocol::QuestionnaireOutcome::Declined, .. } if questionnaire.id == id)));
                     self.state.submission_error = if confirmed { None } else { error };
                 }
@@ -7210,8 +7074,8 @@ impl Application {
                 error,
             } => {
                 if let Some(snapshot) = snapshot {
-                    if self.state.session_reference.as_ref() == Some(&session)
-                        && self.state.session.as_ref().is_some_and(|current| {
+                    if self.state.model.open().reference() == Some(&session)
+                        && self.state.model.open().projection().is_some_and(|current| {
                             current.snapshot().revision.0 > snapshot.revision.0
                         })
                     {
@@ -7220,8 +7084,8 @@ impl Application {
                     self.state
                         .approvals
                         .reconcile_submission(&session, id, &snapshot);
-                    if self.state.session_reference.as_ref() == Some(&session)
-                        && self.state.session.as_ref().is_none_or(|current| {
+                    if self.state.model.open().reference() == Some(&session)
+                        && self.state.model.open().projection().is_none_or(|current| {
                             current.snapshot().revision.0 <= snapshot.revision.0
                         })
                     {
@@ -7229,13 +7093,13 @@ impl Application {
                             .apply_session(SessionEvent::Snapshot(Box::new(snapshot)))?;
                     }
                 }
-                if self.state.session_reference.as_ref() == Some(&session) {
+                if self.state.model.open().reference() == Some(&session) {
                     self.state.submission_error = error;
                 }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SessionOperationFailed { asked_from, error } => {
-                if self.state.session_reference != asked_from {
+                if self.state.model.open().reference() != asked_from.as_ref() {
                     return Ok(ApplicationTransition::Continue);
                 }
                 // A Watch stop that failed stopped nothing, so the gesture is
@@ -7251,7 +7115,7 @@ impl Application {
             ApplicationEvent::SessionMoved { session, outcome } => {
                 use crate::protocol::MoveOutcome;
                 self.state.move_answered(&session);
-                if self.state.session_reference.as_ref() != Some(&session) {
+                if self.state.model.open().reference() != Some(&session) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 let acknowledged = match outcome {
@@ -7283,7 +7147,7 @@ impl Application {
             // if that is still the one open.
             ApplicationEvent::SessionMoveFailed { session, error } => {
                 self.state.move_answered(&session);
-                if self.state.session_reference.as_ref() == Some(&session) {
+                if self.state.model.open().reference() == Some(&session) {
                     self.state.submission_error = Some(error);
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7408,7 +7272,7 @@ impl Application {
                 self.state.know_remote_icons(&remotes);
                 self.state
                     .connect_overlay
-                    .load_remotes(remotes, &self.state.outlook);
+                    .load_remotes(remotes, self.state.model.outlook());
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RemotesKnown(remotes) => {
@@ -7724,7 +7588,7 @@ impl Application {
                 request_id,
                 result,
             } => {
-                if outlook != self.state.outlook
+                if outlook != *self.state.model.outlook()
                     || !self.state.accept_workspace_resolution(surface, request_id)
                 {
                     return Ok(ApplicationTransition::Continue);
@@ -7837,8 +7701,9 @@ impl Application {
                                     .chosen_workspace
                                     .take()
                                     .expect("a workspace picker resolution names its choice");
-                                let name =
-                                    self.state.workspace_name(&self.state.outlook, &chosen.path);
+                                let name = self
+                                    .state
+                                    .workspace_name(self.state.model.outlook(), &chosen.path);
                                 self.state.submission_error =
                                     Some(format!("Could not open the {name} workspace: {error}"));
                             }
@@ -7918,7 +7783,7 @@ impl Application {
                             }
                             if let Some(remembered) =
                                 self.state.remembered_execution_directories.get_mut(&(
-                                    self.state.outlook.clone(),
+                                    self.state.model.outlook().clone(),
                                     checkout.repository.workspace_id(),
                                 ))
                                 && remembered
@@ -8102,7 +7967,7 @@ impl Application {
             ApplicationEvent::SessionsListed { request, sessions } => {
                 match request.surface() {
                     SessionListSurface::SessionPicker => {
-                        let current = self.state.route.clone();
+                        let current = self.state.model.open().route().cloned();
                         self.state
                             .session_picker
                             .load(&request, sessions, current.as_ref());
@@ -8727,14 +8592,16 @@ impl Application {
         match command {
             // A Prompt is delivered to the Session it was written for, or
             // begins one on the Server the Outlook is turned toward.
-            CommandId::SubmitSteer | CommandId::SubmitQueue => Some(
-                self.state
-                    .session_reference
-                    .as_ref()
-                    .map_or_else(|| self.state.outlook.clone(), |open| open.origin.clone()),
-            ),
+            CommandId::SubmitSteer | CommandId::SubmitQueue => {
+                Some(self.state.model.open().reference().map_or_else(
+                    || self.state.model.outlook().clone(),
+                    |open| open.origin.clone(),
+                ))
+            }
             // A picker's choice is applied on the Server it was fetched from.
-            CommandId::SelectModel | CommandId::SelectWorkspace => Some(self.state.outlook.clone()),
+            CommandId::SelectModel | CommandId::SelectWorkspace => {
+                Some(self.state.model.outlook().clone())
+            }
             // Interrupting a Turn, and promoting or withdrawing a Prompt it
             // has not started, are all asked of the Session's own Server.
             CommandId::RequestInterrupt
@@ -8742,8 +8609,9 @@ impl Application {
             | CommandId::PromoteSelectedPrompt
             | CommandId::CancelSelectedPrompt => self
                 .state
-                .session_reference
-                .as_ref()
+                .model
+                .open()
+                .reference()
                 .map(|open| open.origin.clone()),
             // A semantic command is refused in `invoke_semantic`, where the
             // subject it names is known — and where a Sidebar row or a menu
@@ -8769,7 +8637,7 @@ impl Application {
             SemanticSubject::Session(reference) => reference.origin.clone(),
             SemanticSubject::Origin(outlook) => outlook.clone(),
             SemanticSubject::Workspace { origin, .. } => origin.clone(),
-            _ => self.state.outlook.clone(),
+            _ => self.state.model.outlook().clone(),
         })
     }
 
@@ -9016,7 +8884,7 @@ impl Application {
         let header_icon = self.state.header_icon_area.borrow().clone();
         if let Some(icon) = header_icon
             && icon.contains(position)
-            && let Some(session) = self.state.session_reference.clone()
+            && let Some(session) = self.state.model.open().reference().cloned()
         {
             return self.invoke_semantic(SemanticCommandId::SessionIconChoose.on_session(session));
         }
@@ -9024,7 +8892,7 @@ impl Application {
         let header_title = self.state.header_title_area.borrow().clone();
         if let Some(title) = header_title
             && title.contains(position)
-            && let Some(session) = self.state.session_reference.clone()
+            && let Some(session) = self.state.model.open().reference().cloned()
         {
             return self.invoke_semantic(SemanticCommandId::SessionRename.on_session(session));
         }
@@ -9069,7 +8937,7 @@ impl Application {
         if let Some(affordance) = banner
             && affordance.contains(position)
         {
-            let outlook = self.state.outlook.clone();
+            let outlook = self.state.model.outlook().clone();
             return self.invoke_semantic(SemanticCommandId::RemoteRetry.on_origin(outlook));
         }
         // A thumbnail is drawn over the rows of the composer or Transcript it
@@ -9206,7 +9074,7 @@ impl Application {
                     Some("Main checkout cannot be removed. Select a linked worktree".into());
             }
             SemanticCommandId::WorktreeList => {
-                if self.state.session_reference.is_some() {
+                if self.state.model.open().reference().is_some() {
                     self.state.submission_error =
                         Some("Start a new session before choosing a worktree".to_owned());
                     return ApplicationTransition::Continue;
@@ -9296,7 +9164,7 @@ impl Application {
     ) -> ApplicationTransition {
         let request_id = self.state.begin_workspace_resolution(surface);
         ApplicationTransition::ResolveWorkspace {
-            outlook: self.state.outlook.clone(),
+            outlook: self.state.model.outlook().clone(),
             surface,
             request_id,
             request,
@@ -9304,10 +9172,10 @@ impl Application {
     }
 
     pub(super) fn current_workspace_request(&self) -> ResolveWorkspaceRequest {
-        let known = self
-            .state
-            .remembered_execution_directories
-            .contains_key(&(self.state.outlook.clone(), self.state.workspace.id.clone()));
+        let known = self.state.remembered_execution_directories.contains_key(&(
+            self.state.model.outlook().clone(),
+            self.state.workspace.id.clone(),
+        ));
         ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: known
@@ -9568,7 +9436,8 @@ impl Application {
             Destination::Worktree(choice) => self.land_in_worktree(choice),
             Destination::Workspace(workspace) => {
                 self.state.workspace_picker.close();
-                let request = self.workspace_landing_request(&self.state.outlook, &workspace);
+                let request =
+                    self.workspace_landing_request(self.state.model.outlook(), &workspace);
                 self.land_in_chosen_workspace(workspace, request)
             }
             // Until the Server answers, all the client knows of where the
@@ -9660,7 +9529,7 @@ impl Application {
             .begin_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
         self.state.chosen_workspace = Some((request_id, workspace));
         ApplicationTransition::DetachSessionAndResolveWorkspace {
-            outlook: self.state.outlook.clone(),
+            outlook: self.state.model.outlook().clone(),
             request_id,
             request,
         }
@@ -9674,7 +9543,7 @@ impl Application {
     /// the Outlook's Server is the Session's Origin, since turning the Outlook
     /// leaves the Session it viewed.
     fn open_directory_browser(&mut self) -> ApplicationTransition {
-        let outlook = self.state.outlook.clone();
+        let outlook = self.state.model.outlook().clone();
         let provenance = if self.state.worktree_picker.open
             && self.state.worktree_picker.is_moving()
             && let Some(purpose) = self.state.worktree_picker.purpose().cloned()
@@ -9968,7 +9837,7 @@ impl Application {
                 let Some(target) = self.state.session_picker.begin_attach() else {
                     return ApplicationTransition::Continue;
                 };
-                if target.origin == self.state.outlook {
+                if target.origin == *self.state.model.outlook() {
                     self.state.session_picker.close();
                     self.state.open_session_route(target.clone());
                     return ApplicationTransition::ViewAndAttachSession(target);
@@ -10041,7 +9910,7 @@ impl Application {
                     // Session the same way: the route moves now and the
                     // attach follows it.
                     SidebarActivation::Attach { session, context } => {
-                        if session.origin == self.state.outlook {
+                        if session.origin == *self.state.model.outlook() {
                             self.state.open_session_route(session.clone());
                             ApplicationTransition::ViewAndAttachSession(session)
                         } else {
@@ -10652,7 +10521,7 @@ impl Application {
         claim.standing = ClaimStanding::Claimed {
             interrupt_intent: false,
         };
-        let claimed = SessionReference::new(self.state.outlook.clone(), claim.session_id);
+        let claimed = SessionReference::new(self.state.model.outlook().clone(), claim.session_id);
         self.state
             .aside
             .stand_in_for(claimed, prompt.text.trim().to_owned(), true);
@@ -10697,14 +10566,14 @@ impl Application {
             return Ok(ApplicationTransition::Continue);
         }
         self.state.new_worktree = None;
-        self.state.session_events_blocked = false;
+        self.state.model.unblock_session_events();
         let title = snapshot.title.clone();
         let answered = claim.is_some();
         self.state.apply_session(SessionEvent::snapshot(snapshot))?;
         // The Session answering a claim carries on the Aside entry the claim
         // stood in, until the per-tree subscription's tree replaces it in
         // place, so the Aside neither blanks nor says Loading between them.
-        if answered && let Some(session) = self.state.session_reference.clone() {
+        if answered && let Some(session) = self.state.model.open().reference().cloned() {
             self.state.aside.stand_in_for(session.clone(), title, true);
             // So does it carry on the thumbnails the claim held.
             self.state
@@ -10712,7 +10581,7 @@ impl Application {
                 .carry_to(PreviewScope::Session(session));
         }
         if let Some(claim) = claim.filter(ProvisionalSession::interrupt_intent)
-            && let Some(session) = self.state.session_reference.clone()
+            && let Some(session) = self.state.model.open().reference().cloned()
         {
             self.state.await_withdrawal(&session, Some(claim.prompt.id));
             return Ok(ApplicationTransition::InterruptSession { session });
@@ -10786,7 +10655,7 @@ impl Application {
         if let Some(workspace) = self.state.resolving_workspace() {
             let name = self
                 .state
-                .workspace_name(&self.state.outlook, &workspace.path);
+                .workspace_name(self.state.model.outlook(), &workspace.path);
             self.state.submission_error = Some(format!(
                 "{name} is still resolving; this waits until its server answers"
             ));
@@ -10879,8 +10748,9 @@ impl Application {
         }
         let provider = self
             .state
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .and_then(|session| session.snapshot().session.agent_selection.as_ref())
             .and_then(|selection| {
                 built_in_providers()
@@ -10939,7 +10809,13 @@ impl Application {
     /// it stands, on `origin`, its own Server. The answer is the picker's
     /// alone: nothing of the Client's current Workspace or Landing adopts it.
     fn read_move_picker(&mut self, origin: Outlook) -> ApplicationTransition {
-        let Some(snapshot) = self.state.session.as_ref().map(|open| open.snapshot()) else {
+        let Some(snapshot) = self
+            .state
+            .model
+            .open()
+            .projection()
+            .map(|open| open.snapshot())
+        else {
             self.state.close_move_pickers();
             return self.state.refuse("Open a session to move it");
         };
@@ -10971,8 +10847,9 @@ impl Application {
         self.state.submission_error = None;
         let snapshot = self
             .state
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .map(|session| session.snapshot());
         let provider = snapshot
             .and_then(|snapshot| snapshot.session.agent_selection.as_ref())
@@ -11022,8 +10899,10 @@ impl Application {
     fn read_metrics_tab_lacking(&mut self) -> ApplicationTransition {
         let view = &self.state.metrics_view;
         let lacking = match view.tab() {
-            MetricsTab::Overview => view.overview_lacks_report(&self.state.outlook),
-            MetricsTab::Insights => view.insights().lacks(&self.state.outlook, view.range()),
+            MetricsTab::Overview => view.overview_lacks_report(self.state.model.outlook()),
+            MetricsTab::Insights => view
+                .insights()
+                .lacks(self.state.model.outlook(), view.range()),
         };
         if lacking {
             self.read_metrics_tab()
@@ -11061,7 +10940,7 @@ impl Application {
     /// Asks the Server the Outlook is turned toward for the Insights of the
     /// Usage Metrics view's range, cut by the reader's calendar now.
     fn read_insights(&mut self) -> ApplicationTransition {
-        let origin = self.state.outlook.clone();
+        let origin = self.state.model.outlook().clone();
         if self.refuse_if_unreachable(&origin) {
             return ApplicationTransition::Continue;
         }
@@ -11091,7 +10970,10 @@ impl Application {
         let range = view.range();
         let Some(key) = view
             .is_open()
-            .then(|| view.insights().workspace(&self.state.outlook, range, item))
+            .then(|| {
+                view.insights()
+                    .workspace(self.state.model.outlook(), range, item)
+            })
             .flatten()
         else {
             return ApplicationTransition::Continue;
@@ -11127,7 +11009,7 @@ impl Application {
         let view = &mut self.state.metrics_view;
         if view.is_open() {
             let range = view.range();
-            act(view.insights_mut(), &self.state.outlook, range);
+            act(view.insights_mut(), self.state.model.outlook(), range);
         }
         ApplicationTransition::Continue
     }
@@ -11212,7 +11094,7 @@ impl Application {
     fn read_usage_metrics(&mut self) -> ApplicationTransition {
         // A range chosen while the Origin has stopped answering is still
         // chosen, and its read refused in the view.
-        let origin = self.state.outlook.clone();
+        let origin = self.state.model.outlook().clone();
         if self.refuse_if_unreachable(&origin) {
             return ApplicationTransition::Continue;
         }
@@ -11294,7 +11176,7 @@ impl Application {
         self.state.clipboard_pastes.begin_upload(paste);
         let origin = match &draft {
             ComposerKey::Session(session) => session.origin.clone(),
-            ComposerKey::Landing => self.state.outlook.clone(),
+            ComposerKey::Landing => self.state.model.outlook().clone(),
         };
         ApplicationTransition::UploadAttachment { paste, origin, png }
     }
@@ -11396,8 +11278,8 @@ impl Application {
             event => {
                 let resolve_launch = matches!(&event, ManagedEvent::Connected(_))
                     && !self.state.initial_context_resolved
-                    && self.state.outlook == Outlook::Local;
-                let had_session = self.state.session.is_some();
+                    && *self.state.model.outlook() == Outlook::Local;
+                let had_session = self.state.model.open().projection().is_some();
                 self.state.apply(event);
                 self.state.reconcile_command_mode();
                 if resolve_launch {
@@ -11422,7 +11304,7 @@ impl Application {
                         },
                     });
                 }
-                if had_session && self.state.session.is_none() {
+                if had_session && self.state.model.open().projection().is_none() {
                     Ok(ApplicationTransition::SessionEnded)
                 } else {
                     Ok(self.take_session_listing_transition())
@@ -11437,7 +11319,7 @@ impl Application {
     /// its rows leave every listing and the memories held for that Outlook go
     /// with them.
     fn end_pairing(&mut self, outlook: &Outlook, message: &str) -> ApplicationTransition {
-        let was_current = *outlook == self.state.outlook;
+        let was_current = *outlook == *self.state.model.outlook();
         if was_current {
             self.leave_current_remote(outlook, message);
         }
@@ -11473,7 +11355,7 @@ impl Application {
             self.state
                 .fail_pending_submission(prompt_id, message.to_owned());
         }
-        if let Some(reference) = self.state.session_reference.clone() {
+        if let Some(reference) = self.state.model.open().reference().cloned() {
             self.state
                 .composers
                 .recover_session_to_landing(reference.clone());
@@ -11488,7 +11370,7 @@ impl Application {
         event: ManagedEvent,
     ) -> Result<ApplicationTransition> {
         if let ManagedEvent::RemoteFailed { status, message } = &event {
-            let is_current = outlook == self.state.outlook;
+            let is_current = outlook == *self.state.model.outlook();
             let Some(name) = outlook.remote_name().map(str::to_owned) else {
                 return Ok(ApplicationTransition::Continue);
             };
@@ -11517,10 +11399,10 @@ impl Application {
                 catalog_origins: self.state.catalog_origins(),
             });
         }
-        let had_session = self.state.session.is_some();
+        let had_session = self.state.model.open().projection().is_some();
         self.state.apply_origin_catalog(&outlook, event);
         self.state.reconcile_command_mode();
-        if had_session && self.state.session.is_none() {
+        if had_session && self.state.model.open().projection().is_none() {
             Ok(ApplicationTransition::SessionEnded)
         } else {
             Ok(self.take_session_listing_transition())
@@ -11538,7 +11420,7 @@ impl Application {
         let listed_by_sidebar = self.state.sidebar.includes_origin(outlook);
         let listed_by_picker = self.state.session_picker.includes_origin(outlook);
         let named_by_aside = self.state.aside.catalog_origins().contains(outlook);
-        outlook == &self.state.outlook
+        outlook == self.state.model.outlook()
             // That an Origin is newer is said whichever Outlook is turned to.
             || matches!(event, ManagedEvent::ChangeSkipped)
             || matches!(event, ManagedEvent::WorkspaceListing(_))
@@ -11643,7 +11525,7 @@ impl Application {
         }
         self.state.landing_agent_selection = Some(selection);
         self.state.outlook_landing_selections.insert(
-            self.state.outlook.clone(),
+            self.state.model.outlook().clone(),
             self.state.landing_agent_selection.clone(),
         );
         ApplicationTransition::Continue
@@ -11744,8 +11626,9 @@ impl Application {
         }
         let Some(interaction) = self
             .state
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .and_then(|reference| self.state.session_interaction(reference))
         else {
             return;
@@ -11779,8 +11662,9 @@ impl Application {
         }
         let interaction = self
             .state
-            .session_reference
-            .as_ref()
+            .model
+            .open()
+            .reference()
             .and_then(|session| self.state.session_interaction(session))?;
         let viewport = interaction.viewport.borrow();
         let viewport = viewport.as_ref()?;
@@ -11863,7 +11747,7 @@ impl Application {
         }
         let interaction = self
             .state
-            .session_interaction(self.state.session_reference.as_ref()?)?;
+            .session_interaction(self.state.model.open().reference()?)?;
         let viewport = interaction.viewport.borrow();
         let viewport = viewport.as_ref()?;
         if viewport.content_rows == 0 || viewport.content_width == 0 {
@@ -11980,8 +11864,9 @@ impl Application {
             && epoch == self.state.transcript_cache.selection_epoch()
             && let Some(interaction) = self
                 .state
-                .session_reference
-                .as_ref()
+                .model
+                .open()
+                .reference()
                 .and_then(|session| self.state.session_interactions.get(session))
             && let Some(viewport) = interaction.viewport.borrow().as_ref()
             && viewport.content_width > 0
@@ -12032,13 +11917,11 @@ impl Application {
         named: &'static str,
     ) -> ApplicationTransition {
         match subject {
-            SemanticSubject::Session(session)
-                if !self.state.departed_sessions.contains(&session) =>
-            {
+            SemanticSubject::Session(session) if !self.state.model.has_departed(&session) => {
                 // Leaving for another Session takes no selection along, so
                 // the press that asked is a way in and never a copy.
                 self.state.text_selection.set(None);
-                if session.origin != self.state.outlook {
+                if session.origin != *self.state.model.outlook() {
                     return self.open_across_outlook(session);
                 }
                 self.state.opening_led = Some(LedOpening {
@@ -12390,7 +12273,7 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 };
                 self.state.connect_overlay.close();
-                if self.state.outlook == outlook {
+                if *self.state.model.outlook() == outlook {
                     return Ok(ApplicationTransition::Continue);
                 }
                 self.state.turn_outlook(outlook.clone());
@@ -12717,8 +12600,9 @@ impl Application {
                 let current = self.state.agent_selection().cloned();
                 let provider_scope = self
                     .state
-                    .session
-                    .as_ref()
+                    .model
+                    .open()
+                    .projection()
                     .and_then(|_| current.as_ref().map(|selection| selection.provider.clone()));
                 let request = self.state.model_picker.open(
                     current.as_ref(),
@@ -12729,7 +12613,7 @@ impl Application {
                 Ok(ApplicationTransition::ListModels(request))
             }
             SemanticCommandId::ApprovalPostureOpen => {
-                if let Some(posture) = self.state.session.as_ref().and_then(|session| {
+                if let Some(posture) = self.state.model.open().projection().and_then(|session| {
                     (!session.snapshot().session.is_subagent()).then_some(())?;
                     session
                         .snapshot()
@@ -12744,7 +12628,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ApprovalPostureCycle => {
-                let request = self.state.session.as_ref().and_then(|session| {
+                let request = self.state.model.open().projection().and_then(|session| {
                     (!session.snapshot().session.is_subagent()).then_some(())?;
                     session
                         .snapshot()
@@ -12840,7 +12724,8 @@ impl Application {
                         }
                         _ => None,
                     });
-                if let (Some(session), Some(id)) = (self.state.session_reference.clone(), approval)
+                if let (Some(session), Some(id)) =
+                    (self.state.model.open().reference().cloned(), approval)
                 {
                     self.state.questionnaires.hide();
                     self.state.recall_dismissed_interventions();
@@ -12867,7 +12752,7 @@ impl Application {
             | SemanticCommandId::ApprovalDeclineAndInterrupt) => {
                 if self.state.open_approval().is_some()
                     && let Some((id, decision)) = self.state.approvals.command(command)
-                    && let Some(session) = self.state.session_reference.clone()
+                    && let Some(session) = self.state.model.open().reference().cloned()
                 {
                     return Ok(ApplicationTransition::SubmitDecision {
                         session,
@@ -12879,7 +12764,7 @@ impl Application {
             }
             SemanticCommandId::QuestionnaireRequestPrevious
             | SemanticCommandId::QuestionnaireRequestNext => {
-                if let Some(session) = self.state.session_reference.clone() {
+                if let Some(session) = self.state.model.open().reference().cloned() {
                     let requests: Vec<_> = self.state.pending_questionnaires().cloned().collect();
                     if !requests.is_empty() {
                         let current = requests
@@ -12909,7 +12794,7 @@ impl Application {
                     })
                     .cloned();
                 if let (Some(session), Some(questionnaire)) =
-                    (self.state.session_reference.clone(), questionnaire)
+                    (self.state.model.open().reference().cloned(), questionnaire)
                 {
                     self.state.approvals.hide();
                     self.state.recall_dismissed_interventions();
@@ -12926,7 +12811,7 @@ impl Application {
             }
             SemanticCommandId::QuestionnaireDecline => {
                 if let (Some(session), Some(id)) = (
-                    self.state.session_reference.clone(),
+                    self.state.model.open().reference().cloned(),
                     self.state.open_questionnaire().map(|q| q.id),
                 ) {
                     if !self.state.questionnaires.begin_decline() {
@@ -12953,7 +12838,7 @@ impl Application {
             | SemanticCommandId::QuestionnaireSubmit => {
                 if let Some(questionnaire) = self.state.open_questionnaire().cloned()
                     && let Some(answer) = self.state.questionnaires.command(&questionnaire, command)
-                    && let Some(session) = self.state.session_reference.clone()
+                    && let Some(session) = self.state.model.open().reference().cloned()
                 {
                     return Ok(ApplicationTransition::SubmitQuestionnaire {
                         session,
@@ -13030,7 +12915,9 @@ impl Application {
             // Subsession opened on a Remote — and an attach there would be
             // refused for answering from beyond the Outlook.
             SemanticCommandId::SubagentOpen => Ok(match invocation.subject {
-                SemanticSubject::Session(session) if session.origin != self.state.outlook => {
+                SemanticSubject::Session(session)
+                    if session.origin != *self.state.model.outlook() =>
+                {
                     self.open_across_outlook(session)
                 }
                 SemanticSubject::Session(session) => ApplicationTransition::AttachSession(session),
@@ -13570,7 +13457,7 @@ impl Application {
                 // which is what a key press and the banner's own affordance
                 // both mean by it.
                 SemanticSubject::View => {
-                    let outlook = self.state.outlook.clone();
+                    let outlook = self.state.model.outlook().clone();
                     self.retry_origin(outlook)
                 }
                 SemanticSubject::ScreenPosition(_)
@@ -13614,7 +13501,7 @@ impl Application {
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::Sidekick);
         ApplicationTransition::ResolveSidekickWorkspace {
-            outlook: self.state.outlook.clone(),
+            outlook: self.state.model.outlook().clone(),
             request_id,
         }
     }
@@ -13623,7 +13510,7 @@ impl Application {
         &self,
         request: Option<crate::protocol::UpdateApprovalPostureRequest>,
     ) -> ApplicationTransition {
-        match (self.state.session_reference.clone(), request) {
+        match (self.state.model.open().reference().cloned(), request) {
             (Some(session), Some(request)) => {
                 ApplicationTransition::UpdateApprovalPosture { session, request }
             }
@@ -13653,7 +13540,11 @@ impl Application {
             self.state.queued_landing_agent_selection = None;
             self.state.confirmed_agent_selection = None;
         }
-        self.state.session_events_blocked = detached;
+        if detached {
+            self.state.model.block_session_events();
+        } else {
+            self.state.model.unblock_session_events();
+        }
         self.state.abandon_pending_attach();
         self.state.sync_composer_completion();
         // Detaching whether or not a Session was on screen: a Session being
@@ -14452,7 +14343,7 @@ impl Application {
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::Move);
         ApplicationTransition::ResolveWorkspace {
-            outlook: self.state.outlook.clone(),
+            outlook: self.state.model.outlook().clone(),
             surface: WorkspaceResolutionSurface::Move,
             request_id,
             request,
@@ -14731,7 +14622,7 @@ impl Application {
         if self
             .state
             .approvals
-            .is_open(self.state.session_reference.as_ref())
+            .is_open(self.state.model.open().reference())
         {
             if matches!(self.state.command_mode, CommandMode::Leader) {
                 return command_for_leader_event(event);
@@ -14756,7 +14647,7 @@ impl Application {
         if self
             .state
             .questionnaires
-            .is_open(self.state.session_reference.as_ref())
+            .is_open(self.state.model.open().reference())
         {
             if matches!(self.state.command_mode, CommandMode::Leader) {
                 return command_for_leader_event(event);
@@ -14840,7 +14731,7 @@ impl Application {
     }
 
     pub(super) fn session_reference(&self) -> Option<SessionReference> {
-        self.state.session_reference.clone()
+        self.state.model.open().reference().cloned()
     }
 
     /// The Title proposal the rename dialog still waits on, if any. Whatever
@@ -14851,7 +14742,7 @@ impl Application {
     }
 
     pub(super) fn outlook(&self) -> &Outlook {
-        &self.state.outlook
+        self.state.model.outlook()
     }
 
     /// The Session the per-tree subscription should be asked through, or
@@ -14859,7 +14750,7 @@ impl Application {
     /// one subscription open for as long as this names the same Session.
     /// Every entry the Aside's row focus can stand on for the open Session.
     fn aside_focus_entries(&self) -> Vec<super::aside::FocusEntry> {
-        let Some(open) = self.state.route.as_ref() else {
+        let Some(open) = self.state.model.open().route() else {
             return Vec::new();
         };
         let workspace_paths = self.state.paths_for(&open.origin);
@@ -14881,7 +14772,9 @@ impl Application {
     }
 
     pub(super) fn subagent_tree_request(&self) -> Option<SessionReference> {
-        self.state.aside.tree_request(self.state.route.as_ref())
+        self.state
+            .aside
+            .tree_request(self.state.model.open().route())
     }
 
     /// The moment the composer's caret next blinks, and `None` where the
@@ -14897,7 +14790,7 @@ impl Application {
     /// loop arms for it, so a quiet period passing redraws the frame.
     pub(super) fn subagent_tree_loading_deadline(&self) -> Option<Instant> {
         self.state.aside.loading_deadline(
-            self.state.route.as_ref(),
+            self.state.model.open().route(),
             self.state.presentation_clock.now(),
         )
     }
@@ -15220,7 +15113,7 @@ impl TuiState {
             Some(SurfaceAboveInterventions::ApprovalPosture) => Some(PointerList::ApprovalPosture),
             Some(SurfaceAboveInterventions::Sidebar | SurfaceAboveInterventions::Aside) => None,
             Some(SurfaceAboveInterventions::UnreachableOrigin) | None => {
-                let session = self.session_reference.as_ref();
+                let session = self.model.open().reference();
                 if self.approvals.is_open(session) {
                     None
                 } else if self.questionnaires.is_open(session) {
@@ -15300,8 +15193,8 @@ impl TuiState {
     /// are its own Session's, so they present themselves once the reader is
     /// in it, and only mark the listing from anywhere else.
     fn next_intervention(&self) -> Option<PresentableIntervention> {
-        let owner = self.session_reference.as_ref()?;
-        let snapshot = self.session.as_ref()?.snapshot();
+        let owner = self.model.open().reference()?;
+        let snapshot = self.model.open().projection()?.snapshot();
         let dismissed = self.dismissed_interventions.get(owner);
         let next = pending_interventions(snapshot).find(|intervention| {
             if dismissed.is_some_and(|dismissed| dismissed.contains(intervention)) {
@@ -15328,10 +15221,15 @@ impl TuiState {
     /// dismissed, which is what Esc means: not this one, but none of them —
     /// until one arrives the reader has not seen.
     fn dismiss_interventions(&mut self) {
-        let Some(owner) = self.session_reference.clone() else {
+        let Some(owner) = self.model.open().reference().cloned() else {
             return;
         };
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let pending: Vec<_> = pending_interventions(snapshot).collect();
@@ -15349,10 +15247,15 @@ impl TuiState {
         if self.dismissed_interventions.is_empty() {
             return;
         }
-        let Some(owner) = self.session_reference.clone() else {
+        let Some(owner) = self.model.open().reference().cloned() else {
             return;
         };
-        let Some(snapshot) = self.session.as_ref().map(SessionProjection::snapshot) else {
+        let Some(snapshot) = self
+            .model
+            .open()
+            .projection()
+            .map(SessionProjection::snapshot)
+        else {
             return;
         };
         let pending: HashSet<_> = pending_interventions(snapshot).collect();
@@ -15368,7 +15271,7 @@ impl TuiState {
     /// panel by key, slash command, or click is asking for its Session's
     /// Interventions back.
     fn recall_dismissed_interventions(&mut self) {
-        if let Some(owner) = self.session_reference.as_ref() {
+        if let Some(owner) = self.model.open().reference() {
             self.dismissed_interventions.remove(owner);
         }
         self.intervention_armed_until = None;
@@ -15379,25 +15282,27 @@ impl TuiState {
     /// nowhere, so neither the panels nor the notices that name their keys
     /// have anything to say until the Remote answers.
     pub(super) fn interventions_are_held(&self) -> bool {
-        self.session_reference
-            .as_ref()
+        self.model
+            .open()
+            .reference()
             .is_some_and(|session| self.is_unreachable(&session.origin))
     }
 
     pub(super) fn pending_approvals(&self) -> impl Iterator<Item = &Activity> {
-        self.session
-            .as_ref()
+        self.model
+            .open()
+            .projection()
             .filter(|_| !self.interventions_are_held())
             .into_iter()
             .flat_map(|session| super::approval::pending(session.snapshot()))
     }
 
     pub(super) fn open_approval(&self) -> Option<&Activity> {
-        if !self.approvals.is_open(self.session_reference.as_ref()) {
+        if !self.approvals.is_open(self.model.open().reference()) {
             return None;
         }
         let id = self.approvals.id()?;
-        let snapshot = self.session.as_ref()?.snapshot();
+        let snapshot = self.model.open().projection()?.snapshot();
         if !snapshot.pending_approvals.contains(&id) && !snapshot.submitting_approvals.contains(&id)
         {
             return None;
@@ -15410,26 +15315,29 @@ impl TuiState {
     pub(super) fn pending_questionnaires(
         &self,
     ) -> impl Iterator<Item = &crate::protocol::Questionnaire> {
-        self.session
-            .as_ref()
+        self.model
+            .open()
+            .projection()
             .filter(|_| !self.interventions_are_held())
             .into_iter()
             .flat_map(|session| {
                 super::questionnaire::pending(session.snapshot()).filter(|q| {
-                    self.session_reference
-                        .as_ref()
+                    self.model
+                        .open()
+                        .reference()
                         .is_some_and(|owner| self.questionnaires.available(owner, q.id))
                 })
             })
     }
 
     pub(super) fn open_questionnaire(&self) -> Option<&crate::protocol::Questionnaire> {
-        if !self.questionnaires.is_open(self.session_reference.as_ref()) {
+        if !self.questionnaires.is_open(self.model.open().reference()) {
             return None;
         }
         let id = self.questionnaires.id()?;
-        self.session
-            .as_ref()?
+        self.model
+            .open()
+            .projection()?
             .snapshot()
             .activities
             .iter()

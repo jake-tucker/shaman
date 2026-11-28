@@ -1,9 +1,15 @@
-//! The open Session as it lands: the projection a Client keeps of one
-//! Session's stream.
+//! The open Session as it lands: the route the reader chose, the projection
+//! a Client keeps of that Session's stream once it hydrates, and what each
+//! event of the stream came to.
+
+use std::path::PathBuf;
 
 use shaman_protocol::{
-    SessionId, SessionSnapshot, SessionUpdate, session_projection::apply_update,
+    ActivityStatus, Outlook, SessionChange, SessionId, SessionReference, SessionSnapshot,
+    SessionUpdate, WorkspaceId, session_projection::apply_update,
 };
+
+use crate::events::SessionEvent;
 
 #[cfg(test)]
 mod tests;
@@ -56,5 +62,262 @@ impl SessionProjection {
         apply_update(&mut self.snapshot, &update)
             .map_err(|error| UpdateRefused(format!("{error:#}")))?;
         Ok(true)
+    }
+}
+
+/// The Session the main view has open: the route the reader chose, and the
+/// projection of that Session once its snapshot has landed.
+#[derive(Clone, Debug, Default)]
+pub struct OpenSession {
+    /// The Session the main view has open, and `None` on the Landing.
+    ///
+    /// This is the route the reader chose rather than a question about what
+    /// has loaded: opening a Session sets it on the frame they ask, and the
+    /// projection below catches up when the snapshot lands. Every reading of
+    /// *which* Session the reader is in comes from here — the Sidebar's open
+    /// highlight, the composer the keys write into, and what the Sidebar's
+    /// own Enter takes to be the Session already open.
+    route: Option<SessionReference>,
+    /// The Session the main view draws from, present only once the route has
+    /// hydrated, with its origin-qualified reference. A route without one is
+    /// a Session still loading, and everything a Session is read for stands
+    /// down until the snapshot arrives rather than answering for the Session
+    /// left behind.
+    hydrated: Option<(SessionReference, SessionProjection)>,
+    /// Whether what the Session's stream sends is passed over: from the
+    /// moment the reader leaves a Session until the one they go to attaches,
+    /// whatever the stream left behind sends would land on the wrong one.
+    events_blocked: bool,
+    /// Why the open route could not hydrate, if its newest attach failed.
+    ///
+    /// This is client presentation, not Session history: it never enters a
+    /// snapshot, Activity, Turn, or protocol event. Keeping it beside the
+    /// optimistic route lets that route retain its composer while the main
+    /// content speaks the refusal in the Transcript's visual language.
+    opening_error: Option<String>,
+}
+
+/// What one event from the open Session's stream came to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Landing {
+    /// Whether it moved anything: an update the Session already holds, or
+    /// any event while Session events are blocked, is passed over with all
+    /// it would set off.
+    pub landed: bool,
+    /// The Session the event hydrated the main view with, where it was a
+    /// snapshot, and whether that Session replaced another one there.
+    pub hydrated: Option<Hydrated>,
+    /// The root Session to report Viewed, where the event Settled one of its
+    /// Turns or replaced it with a recovery snapshot.
+    pub viewed: Option<SessionReference>,
+    /// Whether the update passed over a change this build does not know,
+    /// which says the Session's Server is newer than it (ADR-0078).
+    pub passed_over_a_change: bool,
+    /// The Workspace the open Session Moved out of, while its stream was down
+    /// or as the update said.
+    pub left_workspace: Option<WorkspaceId>,
+    /// Where a Move that could not apply when its Turn settled was going,
+    /// and why it could not.
+    pub move_failed: Option<(PathBuf, Option<String>)>,
+    /// Where each Move the update settled, however it settled, was going.
+    pub moves_settled_to: Vec<PathBuf>,
+    /// Whether the Session's Agent Selection may have changed: a snapshot
+    /// replaces it wholesale, and an update may say so.
+    pub agent_selection_changed: bool,
+    /// Whether a Turn began. A snapshot reports none: it carries a Session's
+    /// Turns rather than the news of one starting.
+    pub turn_began: bool,
+}
+
+/// A snapshot landed as the open Session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hydrated {
+    pub reference: SessionReference,
+    /// Whether another Session was the one hydrated before, which is what
+    /// takes away whatever browsed that one.
+    pub replaced_another: bool,
+}
+
+impl OpenSession {
+    /// The route the main view has open, hydrated or not; `None` on the
+    /// Landing.
+    pub fn route(&self) -> Option<&SessionReference> {
+        self.route.as_ref()
+    }
+
+    /// The open Session's projection, present only once its route hydrated.
+    pub fn projection(&self) -> Option<&SessionProjection> {
+        self.hydrated.as_ref().map(|(_, projection)| projection)
+    }
+
+    /// The hydrated Session's snapshot.
+    pub fn snapshot(&self) -> Option<&SessionSnapshot> {
+        self.projection().map(SessionProjection::snapshot)
+    }
+
+    /// The origin-qualified reference of the hydrated Session, and so `Some`
+    /// exactly when [`Self::projection`] is.
+    pub fn reference(&self) -> Option<&SessionReference> {
+        self.hydrated.as_ref().map(|(reference, _)| reference)
+    }
+
+    /// Whether the Session the main view has open is still on its way: the
+    /// reader has been carried into it and its snapshot has not landed.
+    pub fn is_loading(&self) -> bool {
+        self.route.is_some() && self.hydrated.is_none()
+    }
+
+    /// Why the open route could not hydrate, if its newest attach failed.
+    pub fn opening_error(&self) -> Option<&str> {
+        self.opening_error.as_deref()
+    }
+
+    /// Whether what the Session's stream sends is passed over for now.
+    pub fn events_blocked(&self) -> bool {
+        self.events_blocked
+    }
+
+    /// The Session already open, where opening it again would only uncover
+    /// it rather than retry a failed attach: what every list that opens a
+    /// Session leaves be.
+    pub fn settled_route(&self) -> Option<&SessionReference> {
+        self.route.as_ref().filter(|_| self.opening_error.is_none())
+    }
+
+    /// Carries the route into `target` at once, before anything of it has
+    /// loaded. The projection the reader was reading is let go of rather than
+    /// redrawn under a Session it is not, and what the stream left behind
+    /// sends is passed over until the target attaches.
+    pub fn open_route(&mut self, target: SessionReference) {
+        self.hydrated = None;
+        self.route = Some(target);
+        self.opening_error = None;
+        self.events_blocked = true;
+    }
+
+    /// Leaves the Session the main view had open, loading or hydrated, and
+    /// answers whether there was one.
+    pub fn leave_route(&mut self) -> bool {
+        self.hydrated = None;
+        self.opening_error = None;
+        self.route.take().is_some()
+    }
+
+    /// Passes over what the Session's stream sends until a Session attaches.
+    pub fn block_events(&mut self) {
+        self.events_blocked = true;
+    }
+
+    /// Takes what the Session's stream sends again, as a Session attaching
+    /// does.
+    pub fn unblock_events(&mut self) {
+        self.events_blocked = false;
+    }
+
+    /// Keeps the route open while saying why it could not hydrate.
+    pub fn fail_opening(&mut self, error: &str) {
+        self.opening_error = Some(format!("Could not load session: {error}"));
+    }
+
+    /// Lands `event` from the open Session's stream, whose Server the Outlook
+    /// `outlook` names, and says what it came to.
+    pub fn land(
+        &mut self,
+        outlook: &Outlook,
+        event: SessionEvent,
+    ) -> Result<Landing, UpdateRefused> {
+        if self.events_blocked {
+            return Ok(Landing::default());
+        }
+        let mut landing = Landing {
+            viewed: self.viewed_by(&event),
+            ..Landing::default()
+        };
+        match event {
+            SessionEvent::Snapshot(snapshot) => {
+                // A snapshot of the Session already open, standing somewhere
+                // else than it did, Moved while its stream was down.
+                landing.left_workspace = self
+                    .snapshot()
+                    .map(|open| &open.session)
+                    .filter(|open| {
+                        open.id == snapshot.session.id
+                            && (open.workspace.id != snapshot.session.workspace.id
+                                || open.execution_directory != snapshot.session.execution_directory)
+                    })
+                    .map(|open| open.workspace.id.clone());
+                let reference = SessionReference::new(outlook.clone(), snapshot.session.id);
+                let replaced_another = self.projection().map(SessionProjection::session_id)
+                    != Some(snapshot.session.id);
+                self.route = Some(reference.clone());
+                self.opening_error = None;
+                self.hydrated = Some((reference.clone(), SessionProjection::new(*snapshot)));
+                landing.hydrated = Some(Hydrated {
+                    reference,
+                    replaced_another,
+                });
+                landing.agent_selection_changed = true;
+            }
+            SessionEvent::Updated(update) => {
+                landing.passed_over_a_change = update.skips_a_change();
+                let Some((_, projection)) = self.hydrated.as_mut() else {
+                    return Err(UpdateRefused(
+                        "Session update arrived before its snapshot".to_owned(),
+                    ));
+                };
+                // The Workspace a Move leaves, read before the Move is taken.
+                landing.left_workspace = update
+                    .changes
+                    .iter()
+                    .any(|change| matches!(change, SessionChange::Moved { .. }))
+                    .then(|| projection.snapshot().session.workspace.id.clone());
+                for change in &update.changes {
+                    match change {
+                        SessionChange::MoveSettled {
+                            status, to, error, ..
+                        } => {
+                            let destination = to.execution_directory.path.clone();
+                            if *status == ActivityStatus::Failed && landing.move_failed.is_none() {
+                                landing.move_failed = Some((destination.clone(), error.clone()));
+                            }
+                            landing.moves_settled_to.push(destination);
+                        }
+                        SessionChange::AgentSelectionChanged { .. } => {
+                            landing.agent_selection_changed = true;
+                        }
+                        SessionChange::TurnAdded { .. } => landing.turn_began = true,
+                        _ => {}
+                    }
+                }
+                if !projection.apply(update)? {
+                    return Ok(Landing {
+                        passed_over_a_change: landing.passed_over_a_change,
+                        ..Landing::default()
+                    });
+                }
+            }
+        }
+        landing.landed = true;
+        Ok(landing)
+    }
+
+    /// The root Session to report Viewed when this event Settles one of its
+    /// Turns or replaces it with a recovery snapshot. A fresh snapshot closes
+    /// the gap while the subscription was down; neither case applies while a
+    /// Subagent is open.
+    fn viewed_by(&self, event: &SessionEvent) -> Option<SessionReference> {
+        let (reference, projection) = self.hydrated.as_ref()?;
+        if projection.snapshot().session.is_subagent() {
+            return None;
+        }
+        let viewed = match event {
+            SessionEvent::Snapshot(_) => true,
+            SessionEvent::Updated(update) => update.changes.iter().any(|change| match change {
+                SessionChange::TurnAdded { turn } => turn.status.is_terminal(),
+                SessionChange::TurnStatusChanged { status, .. } => status.is_terminal(),
+                _ => false,
+            }),
+        };
+        viewed.then(|| reference.clone())
     }
 }

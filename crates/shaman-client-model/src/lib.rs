@@ -7,15 +7,19 @@
 //! it beside the command.
 //!
 //! What has moved here so far: the events a Client is handed of its Servers,
-//! which are the model's input, and the open Session's projection; the
+//! which are the model's input; the [`client::ClientModel`] a Client holds of
+//! them, with the Outlook, how each Server stands and the open Session as it
+//! lands; the
 //! listing of Sessions; the plan of a Transcript with its units, their keys
 //! and each one's disclosure; the command catalog, with the keys that reach
 //! each command in the model's own chord; the things bound to spans of a
 //! draft's text; and completion filtering with the matching it ranks by.
 
 pub mod chord;
+pub mod client;
 pub mod commands;
 pub mod completion;
+pub mod connection;
 pub mod events;
 pub mod figures;
 #[cfg(test)]

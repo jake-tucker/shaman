@@ -171,8 +171,9 @@ fn command(turn_id: TurnId, name: &str, status: ActivityStatus) -> Activity {
 fn update(application: &mut Application, change: SessionChange) {
     let snapshot = application
         .state
-        .session
-        .as_ref()
+        .model
+        .open()
+        .projection()
         .expect("a session is open")
         .snapshot();
     let (session_id, revision) = (snapshot.session.id, snapshot.revision);
@@ -199,8 +200,9 @@ fn tick_at(application: &mut Application, elapsed_ms: &AtomicU64, at: u64) {
 fn open_group(application: &Application, leader: ActivityId) {
     let reference = application
         .state
-        .session_reference
-        .as_ref()
+        .model
+        .open()
+        .reference()
         .expect("a session is open");
     application
         .state
@@ -214,8 +216,9 @@ fn open_group(application: &Application, leader: ActivityId) {
 fn folds(application: &Application) -> Ref<'_, TranscriptFolds> {
     let reference = application
         .state
-        .session_reference
-        .as_ref()
+        .model
+        .open()
+        .reference()
         .expect("a session is open");
     application
         .state
@@ -293,8 +296,10 @@ fn an_aged_command_in_a_collapsed_group_grows_once_the_group_opens() {
 
     let reference = application
         .state
-        .session_reference
-        .clone()
+        .model
+        .open()
+        .reference()
+        .cloned()
         .expect("a session is open");
     application
         .state
@@ -328,8 +333,10 @@ fn a_reader_folding_a_promoted_command_keeps_it_folded() {
 
     let reference = application
         .state
-        .session_reference
-        .clone()
+        .model
+        .open()
+        .reference()
+        .cloned()
         .expect("a session is open");
     application
         .state
@@ -451,7 +458,10 @@ fn the_same_session_on_another_origin_is_read_afresh() {
     // Another Origin holds a Session of the same id at the same revision,
     // running a different Command in a run the same Group leads, and the
     // reader holds that Group open there too.
-    application.state.outlook = Outlook::Remote("elsewhere".to_owned());
+    application
+        .state
+        .model
+        .turn_to(Outlook::Remote("elsewhere".to_owned()));
     let elsewhere = command(turn_id, "cargo test", ActivityStatus::Active);
     let elsewhere_id = elsewhere.id();
     application

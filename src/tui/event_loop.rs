@@ -7988,8 +7988,9 @@ mod ready_event_tests {
         let snapshot = run
             .application
             .state
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .expect("a session is open")
             .snapshot();
         let update = SessionUpdate {
@@ -8014,8 +8015,9 @@ mod ready_event_tests {
         let mut cache = run
             .application
             .state
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .expect("a session is open")
             .snapshot()
             .session
@@ -8446,8 +8448,9 @@ mod ready_event_tests {
         let snapshot = run
             .application
             .state
-            .session
-            .as_ref()
+            .model
+            .open()
+            .projection()
             .expect("the snapshot landed")
             .snapshot();
         (snapshot.revision, snapshot.title.clone())
@@ -8557,7 +8560,10 @@ mod ready_event_tests {
             assert_eq!(step, ControlFlow::Continue(()));
         }
 
-        assert!(run.application.state.session.is_none(), "the session ended");
+        assert!(
+            run.application.state.model.open().projection().is_none(),
+            "the session ended"
+        );
         assert_eq!(
             run.application.state.submission_error.as_deref(),
             Some("Session ended because it was deleted"),
@@ -8614,7 +8620,7 @@ mod ready_event_tests {
             assert_eq!(step, ControlFlow::Continue(()));
         }
 
-        let open = run.application.state.session.as_ref();
+        let open = run.application.state.model.open().projection();
         assert_eq!(
             open.map(|session| session.snapshot().session.id),
             Some(on_screen_id),
@@ -8724,8 +8730,10 @@ mod ready_event_tests {
         let composer = run
             .application
             .state
-            .route
-            .clone()
+            .model
+            .open()
+            .route()
+            .cloned()
             .map_or(ComposerKey::Landing, ComposerKey::Session);
         assert_eq!(
             run.application.state.composers.text(composer),
@@ -8800,8 +8808,10 @@ mod ready_event_tests {
         let composer = run
             .application
             .state
-            .route
-            .clone()
+            .model
+            .open()
+            .route()
+            .cloned()
             .map_or(ComposerKey::Landing, ComposerKey::Session);
         assert_eq!(
             run.application.state.composers.text(composer),

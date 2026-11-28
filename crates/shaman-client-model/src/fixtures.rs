@@ -36,3 +36,26 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         current_model: None,
     }
 }
+
+/// The health a Server answers with, as the instance it names; a fresh
+/// instance is a Server that replaced whatever answered before it.
+pub(crate) fn health(instance: shaman_protocol::SessionId) -> shaman_protocol::Health {
+    shaman_protocol::Health::new(
+        shaman_protocol::ServerIdentity {
+            instance_id: instance.as_uuid(),
+            pid: 1,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "test".to_owned(),
+        },
+        shaman_protocol::LifecycleState::Ready,
+    )
+}
+
+/// A recovery at its `attempt`, waiting a millisecond.
+pub(crate) fn recovering(attempt: u32) -> crate::events::RecoveryStatus {
+    crate::events::RecoveryStatus {
+        attempt,
+        retry_in: std::time::Duration::from_millis(1),
+        unreachable: None,
+    }
+}
