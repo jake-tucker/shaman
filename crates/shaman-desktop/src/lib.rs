@@ -16,13 +16,14 @@ mod theme;
 mod window;
 
 use launch::Launch;
+use shaman_managed_client::channel::Channel;
 
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {
     let launched = launch::launch(
         rune::extra_args(),
-        std::env::var("SHAMAN_CHANNEL").ok(),
+        std::env::var(Channel::ENVIRONMENT_VARIABLE).ok(),
         rune::is_headless(),
         &mut os::RuneInstance,
     );

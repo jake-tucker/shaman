@@ -18,6 +18,10 @@ path = "tests/relay_system.rs"
 members = [
     "crates/shaman-client",
     "crates/shaman-client-model",
+    # The desktop app, the one crate that builds Rune. It is a member so it shares the lock file and Rune's patches
+    # below, and not a default member, so the checks run over the default members build none of Rune; see its
+    # `AGENTS.md` for how it is checked.
+    "crates/shaman-desktop",
     "crates/shaman-icons",
     "crates/shaman-managed-client",
     "crates/shaman-pairing",
@@ -28,10 +32,6 @@ members = [
     "crates/shaman-relay-protocol",
     "crates/shaman-text",
     "crates/shaman-thin-client",
-    # The desktop app, the one crate that builds Rune. It is a member so it shares the lock file and Rune's patches
-    # below, and not a default member, so the checks run over the default members build none of Rune; see its
-    # `AGENTS.md` for how it is checked.
-    "crates/shaman-desktop",
 ]
 # The Relay, the protocol it shares with the Server, the protocol every Client shares with the Server, the readers and
 # commands every Client reads a Server with, the model both Clients draw from, what finds, starts and keeps a machine's

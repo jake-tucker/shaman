@@ -1,6 +1,6 @@
 [package]
 name = "shaman-desktop"
-# Never published. A release names the app by the `shaman` it carries (ADR-0083).
+# Becomes the workspace's version, which the root package shares, once the version moves into the workspace (#827).
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -9,19 +9,20 @@ publish = false
 # knows of Rune, and a workspace member that is not a default member, so `cargo clippy`, `cargo nextest run` and
 # `--package shaman` build none of Rune. `AGENTS.md` here says how it is checked.
 
-[[bin]]
-name = "shaman-desktop"
-path = "src/main.rs"
-
 [dependencies]
-# Every Rune line here, and the eight `[patch.crates-io]` entries in the workspace root, name one revision: Rune's
-# pin, which `ci/check-rune-pins.sh` holds to that. Rune's `tooling` feature stays off, so a release build takes none
-# of Rune's flags and links no headless tooling; a debug build always has it.
+# Every Rune line here and every `[patch.crates-io]` entry in the workspace root names one revision, Rune's pin, which
+# `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none of Rune's
+# flags; a debug build always has it.
 rune = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
 # Rune's components and the neutral kit the theme is drawn from. Its syntax highlighting waits for the Transcript.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5", default-features = false }
+# The Channel, chosen as `shaman` chooses it; and, as the app comes to start and attach to its Server, the rest of
+# what finds, starts and keeps one.
+shaman-managed-client = { path = "../shaman-managed-client" }
 
 [dev-dependencies]
 # Reads the smoke's pictures back, to tell one that is blank. The version Rune already builds.
 png = "0.18.1"
+# Reads `cargo metadata`, which says which crates of the workspace the app depends on.
+serde_json = "1.0.143"
 tempfile = "3.21.0"

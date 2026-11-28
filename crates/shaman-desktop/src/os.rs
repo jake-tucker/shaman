@@ -5,6 +5,9 @@
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim is
 //! the first; posting and withdrawing a Notification, a file dropped in, the App icon handed to Rune, revealing a file
 //! and opening a link follow it here as the app reaches them.
+//!
+//! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
+//! scene whose handlers reach a service can be handed one as a test is.
 
 /// Holding this process as the only one of the app on its Channel.
 pub(crate) trait InstanceClaim {
@@ -38,13 +41,27 @@ impl InstanceClaim for RuneInstance {
 }
 
 /// A stand-in that records every id it was asked to claim and answers as it was told to.
-#[cfg(test)]
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the claim; only tests hand it in"
+    )
+)]
 pub(crate) struct RecordingInstance {
     pub(crate) answer: Claim,
     pub(crate) claimed: Vec<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the claim; only tests hand it in"
+    )
+)]
 impl RecordingInstance {
     pub(crate) fn answering(answer: Claim) -> Self {
         Self {
@@ -54,7 +71,7 @@ impl RecordingInstance {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(debug_assertions, test))]
 impl InstanceClaim for RecordingInstance {
     fn claim(&mut self, id: &str) -> Claim {
         self.claimed.push(id.to_owned());

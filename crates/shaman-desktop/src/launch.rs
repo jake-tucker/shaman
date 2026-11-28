@@ -1,10 +1,9 @@
 //! What a launch of the executable comes to before any window: refusing what it was given, leaving the launch to a
 //! window already open on its Channel, or opening one.
 
-use crate::os::{Claim, InstanceClaim};
+use shaman_managed_client::channel::Channel;
 
-/// The Channel a build that names none serves, as `shaman` chooses it.
-pub(crate) const RELEASE_CHANNEL: &str = "release";
+use crate::os::{Claim, InstanceClaim};
 
 /// The app's id on the release Channel. Every other Channel's id is this with the Channel after it.
 const APP_ID: &str = "ai.shaman.desktop";
@@ -17,19 +16,20 @@ pub(crate) enum Launch {
     /// A window of the app is already open on this Channel and has been handed the launch.
     Leave,
     /// Open the window, on this Channel.
-    Open { channel: String },
+    Open { channel: Channel },
 }
 
 /// Decides a launch from what it was given and the Channel it serves.
 ///
 /// `arguments` are what Rune left the app: in a debug build every argument but Rune's own flags, and in a release
 /// build, where Rune's `tooling` is off, every argument. The app takes none of its own, so any one is refused, and
-/// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `channel` is
-/// `SHAMAN_CHANNEL` where it is set. A headless run (Rune's `--snap`, `--tree`, `--list-scenes`) opens no window and
-/// claims nothing, so it never hands itself to a window already open.
+/// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `named` is what
+/// `SHAMAN_CHANNEL` holds where it is set, and the Channel is chosen from it as `shaman` chooses it. A headless run
+/// (Rune's `--snap`, `--tree`, `--list-scenes`) opens no window and claims nothing, so it never hands itself to a
+/// window already open.
 pub(crate) fn launch(
     arguments: &[String],
-    channel: Option<String>,
+    named: Option<String>,
     headless: bool,
     instance: &mut dyn InstanceClaim,
 ) -> Launch {
@@ -38,42 +38,29 @@ pub(crate) fn launch(
             "shaman-desktop takes no arguments of its own, and was given {argument:?}"
         ));
     }
-    let channel = chosen_channel(channel);
+    let channel = match Channel::chosen(named) {
+        Ok(channel) => channel,
+        Err(error) => {
+            return Launch::Refuse(format!(
+                "shaman-desktop cannot serve the channel {} names: {error:#}",
+                Channel::ENVIRONMENT_VARIABLE
+            ));
+        }
+    };
     if !headless && instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
         return Launch::Leave;
     }
     Launch::Open { channel }
 }
 
-/// The Channel as `shaman` chooses it: `SHAMAN_CHANNEL`, else `debug` in a debug build and `release` in a release one.
-fn chosen_channel(from_environment: Option<String>) -> String {
-    from_environment.unwrap_or_else(|| {
-        if cfg!(debug_assertions) {
-            "debug".to_owned()
-        } else {
-            RELEASE_CHANNEL.to_owned()
-        }
-    })
-}
-
-/// The id a window of the app on `channel` claims, so a second launch finds only a window of its own Channel. Every
-/// character of the Channel but letters, digits, `.`, `-` and `_` becomes `-`, so the id is a name Linux's session bus
-/// and a socket's path both take.
-fn instance_id(channel: &str) -> String {
-    if channel == RELEASE_CHANNEL {
-        return APP_ID.to_owned();
+/// The id a window of the app on `channel` claims, so a second launch finds only a window of its own Channel. A
+/// Channel's name holds nothing an id may not.
+fn instance_id(channel: &Channel) -> String {
+    if channel.is_release() {
+        APP_ID.to_owned()
+    } else {
+        format!("{APP_ID}.{}", channel.as_str())
     }
-    let channel: String = channel
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!("{APP_ID}.{channel}")
 }
 
 #[cfg(test)]
@@ -81,8 +68,12 @@ mod tests {
     use super::*;
     use crate::os::RecordingInstance;
 
-    fn open(channel: Option<&str>, instance: &mut RecordingInstance) -> Launch {
-        launch(&[], channel.map(str::to_owned), false, instance)
+    fn open(named: Option<&str>, instance: &mut RecordingInstance) -> Launch {
+        launch(&[], named.map(str::to_owned), false, instance)
+    }
+
+    fn channel(name: &str) -> Channel {
+        Channel::new(name).unwrap()
     }
 
     #[test]
@@ -119,25 +110,23 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_takes_only_what_an_id_may_hold() {
+    fn a_channel_shaman_would_refuse_is_refused_before_anything_is_claimed() {
         let mut instance = RecordingInstance::answering(Claim::First);
-        open(Some("my channel/ü.v2_x"), &mut instance);
-        assert_eq!(instance.claimed, ["ai.shaman.desktop.my-channel--.v2_x"]);
+        let launched = open(Some("my channel"), &mut instance);
+        let Launch::Refuse(message) = launched else {
+            panic!("the channel was not refused: {launched:?}");
+        };
+        assert!(message.contains("SHAMAN_CHANNEL"), "{message}");
+        assert!(instance.claimed.is_empty(), "{:?}", instance.claimed);
     }
 
     #[test]
     fn with_no_channel_named_the_build_chooses_it_as_shaman_does() {
         let mut instance = RecordingInstance::answering(Claim::First);
-        let launched = open(None, &mut instance);
-        let expected = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
         assert_eq!(
-            launched,
+            open(None, &mut instance),
             Launch::Open {
-                channel: expected.to_owned()
+                channel: Channel::chosen(None).unwrap()
             }
         );
     }
@@ -155,7 +144,7 @@ mod tests {
         assert_eq!(
             launched,
             Launch::Open {
-                channel: "debug".to_owned()
+                channel: channel("debug")
             }
         );
         assert!(instance.claimed.is_empty());

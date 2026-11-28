@@ -26,8 +26,8 @@ impl Platform {
         }
     }
 
-    /// Its name in a scene's name and a test's message.
-    #[cfg(test)]
+    /// Its name: the name of the scene that lays the window out for it, and how a test's message names it.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Platform::Mac => "mac",
@@ -36,11 +36,11 @@ impl Platform {
         }
     }
 
-    /// Whether the app draws the band its window's controls sit over. On macOS the view runs under a transparent title
-    /// bar with the traffic lights in the band, and on Windows the caption buttons sit over its trailing end. On Linux
-    /// the system's frame stays above the window and the band is a plain toolbar beneath it.
-    pub(crate) const fn draws_title_bar(self) -> bool {
-        matches!(self, Platform::Mac | Platform::Windows)
+    /// Whether the system's frame stays above the window, with the window's own controls in it. It does on Linux,
+    /// where the band stands beneath that frame. On macOS the view runs under a transparent title bar with the traffic
+    /// lights in the band, and on Windows the caption buttons sit over the band's trailing end.
+    pub(crate) const fn keeps_system_frame(self) -> bool {
+        matches!(self, Platform::Linux)
     }
 
     /// What the window's own controls take of the band at rest, outside full screen and in a left-to-right language:
@@ -48,7 +48,7 @@ impl Platform {
     /// platform laying out another's window has no such window to ask, so the band keeps this room clear instead.
     pub(crate) const fn controls_at_rest(self) -> Controls {
         match self {
-            // The traffic lights from 16 points in, three of 12 with 8 between, and 8 after them.
+            // The traffic lights: the first 16 points in, three 14 points wide at a pitch of 23.
             Platform::Mac => Controls {
                 leading: 76.0,
                 trailing: 0.0,

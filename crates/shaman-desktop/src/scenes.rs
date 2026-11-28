@@ -9,11 +9,11 @@ use crate::window::Scene;
 #[cfg(test)]
 use crate::window::Window;
 
-/// Every scene, by name.
+/// Every scene, by name. A platform's scene is named by the platform.
 pub(crate) const SCENES: &[Scene] = &[
-    ("mac", |w| w.platform = Platform::Mac),
-    ("windows", |w| w.platform = Platform::Windows),
-    ("linux", |w| w.platform = Platform::Linux),
+    (Platform::Mac.name(), |w| w.platform = Platform::Mac),
+    (Platform::Windows.name(), |w| w.platform = Platform::Windows),
+    (Platform::Linux.name(), |w| w.platform = Platform::Linux),
 ];
 
 /// The scene that lays the window out for `platform`.

@@ -4,7 +4,8 @@
 
 use rune::{App, AppSpec, Cx, El, Titlebar, col, row, text};
 
-use crate::launch::RELEASE_CHANNEL;
+use shaman_managed_client::channel::Channel;
+
 use crate::platform::{Controls, Platform};
 use crate::theme;
 
@@ -25,12 +26,12 @@ pub(crate) struct Window {
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Channel the window serves.
-    pub(crate) channel: String,
+    pub(crate) channel: Channel,
 }
 
 impl Window {
     /// The window as it opens on `channel`, laid out for this build's platform.
-    pub(crate) fn opening(channel: String) -> Window {
+    pub(crate) fn opening(channel: Channel) -> Window {
         Window {
             platform: Platform::current(),
             channel,
@@ -40,17 +41,23 @@ impl Window {
 
 /// The Rune app for a window opening as `window`, as the executable runs it and a test drives it headless.
 pub(crate) fn app(window: Window) -> App<Window> {
-    // The window comes from `App::init` below, so the spec's own `init`, which Rune requires as a plain function, is
+    // The window comes from `App::init` below. Rune requires a plain function as the spec's own `init` too, which is
     // never called.
     let spec = AppSpec {
         scenes: scenes(),
-        ..AppSpec::new("Shaman", SIZE, || Window::opening(String::new()), view)
+        ..AppSpec::new(
+            "Shaman",
+            SIZE,
+            || unreachable!("App::init supplies the window"),
+            view,
+        )
     };
     let app = App::new(spec).init(move || window);
-    if Platform::current().draws_title_bar() {
-        app.titlebar(Titlebar::new(BAND))
-    } else {
+    // Where no frame of the system's stands above the band, Rune keeps the window's own controls over it.
+    if Platform::current().keeps_system_frame() {
         app
+    } else {
+        app.titlebar(Titlebar::new(BAND))
     }
 }
 
@@ -85,8 +92,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
         );
-    // Where the band is the window's title bar, it moves the window as a title bar does.
-    if window.platform.draws_title_bar() {
+    // Where no frame of the system's stands above the band, a drag on the band moves the window.
+    if !window.platform.keeps_system_frame() {
         band = band.window_drag();
     }
     let mut main = col()
@@ -104,9 +111,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         );
     // Any Channel but the release one is named wherever the window stands; the release one, the ordinary case, is
     // never named.
-    if window.channel != RELEASE_CHANNEL {
+    if !window.channel.is_release() {
         main = main.child(
-            text(window.channel.clone())
+            text(window.channel.as_str().to_owned())
                 .key("channel")
                 .font(kit.ty.small)
                 .color(kit.c.text_faint),
@@ -123,25 +130,28 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
 
 #[cfg(test)]
 mod tests {
-    use rune::{Env, Runtime};
+    use rune::{ElementInfo, Env, Runtime};
 
     use super::*;
     use crate::scenes;
 
     fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-        let mut rt =
-            app(Window::opening("debug".to_owned())).headless_runtime(SIZE, Env::new(dark, 2.0));
+        let mut rt = app(Window::opening(Channel::new("debug").unwrap()))
+            .headless_runtime(SIZE, Env::new(dark, 2.0));
         scenes::lay_out_for(platform)(&mut rt.state);
         rt.frame(0.0);
         rt
     }
 
-    fn rect(rt: &Runtime<Window>, key: &str) -> [f32; 4] {
+    fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
         rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("no element keyed {key:?}"))
-            .rect
+    }
+
+    fn rect(rt: &Runtime<Window>, key: &str) -> [f32; 4] {
+        element(rt, key).rect
     }
 
     #[test]
@@ -207,11 +217,7 @@ mod tests {
     fn the_window_is_drawn_in_each_form() {
         for dark in [false, true] {
             let rt = drawn(Platform::current(), dark);
-            let window = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("window"))
-                .expect("the window is drawn");
+            let window = element(&rt, "window");
             assert_eq!(window.fill, theme::kit(dark).c.bg_base, "dark: {dark}");
         }
     }
