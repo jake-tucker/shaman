@@ -30,7 +30,7 @@ SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
 cargo nextest run --locked --release -p shaman-desktop -E 'binary(arguments)'
 
 # Rune's pin agrees with itself. Needs Python 3.11 or newer: `PYTHON=/path/to/python3.12` names one where `python3`
-# is older.
+# is older, and without one it checks nothing and exits 3.
 crates/shaman-desktop/ci/check-rune-pins.sh
 ```
 
@@ -178,15 +178,64 @@ its own beside Rune's, and nobody edits `Cargo.lock` by hand: a resolve that wou
 `cargo update --precise`.
 
 Rune's manifests understate what it needs, and its own `Cargo.lock` is the truth. So every crate both locks hold is
-raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version.
+raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version. A crate only Rune
+brings in is one the lock's graph does not reach from a workspace member other than this crate.
+
+### When it moves
+
+Weekly while the first cut is being built, and whenever the app needs a fix of Rune's sooner; once the first cut ships,
+only with a reason. A bump is started by hand, to the newest commit on Rune's `dev` whose own CI passed: every workflow
+`gh run list -R anomalyco/rune --branch dev --event push` lists for that commit has finished as `success`, and one still
+running has not passed. The pin moves only forward. A failed bump is not retried at an older revision and not bisected
+unless the user asks.
+
+### The steps
+
+1. **Before the pin moves**, on the Mac, at the pin as committed: every scene's picture in both forms, taken with the
+   smoke into a directory of its own, and the frame-cost harness's medians, from a release build. The harness is an
+   ignored test of this crate's that streams a long Message and scrolls a long Transcript through the headless runtime,
+   as `tests/transcript_perf.rs` is for the TUI; where this crate has none yet, the pull request says so.
+2. **`scripts/bump-rune.sh <rev>`.** Its header says what it does, in order, and what each exit status means.
+3. **The toolchain.** Where the script says Rune's toolchain is above Shaman's, or that it cannot compare the two,
+   `rust-toolchain.toml` is settled first, in a commit of its own.
+4. **What it left.** Each line marked `[new]` is a judgement. A crate that would not move, or an edge Cargo did not
+   bring back, is picked with Cargo as "The lock" says, and the script run again with the same revision, which marks
+   the same things new until they are gone. A difference that stands for a reason joins the list under "The lock",
+   with its reason, in the same change.
+5. **Read what changed.** Rune's changelog entries say what may move the app's output without a change here. Where the
+   script says Rune's `crates/rune/src/platform/preferences.rs` changed, read that `resolve_linux_dark` there still
+   resolves a Linux desktop whose portal does not answer to dark: the app's "a Linux desktop with no portal reads dark"
+   is Rune's decision, held by Rune's own test of it and nothing of Shaman's.
+6. **Build it.** Every check under "The checks", at the new pin. An API break is fixed in this crate in the same change.
+7. **After the pin moves**, on the Mac: the pictures and the medians again, as in step 1, and each pair of pictures
+   looked at.
+8. **The pull request** says the revisions moved from and to, what the script left and why each stands, what the
+   pictures showed, and the medians before and after beside those of the previous bump's. It lands once `desktop.yml`
+   and `build.yml` pass on every runner they run on.
+
+### Where Rune breaks or lacks something
+
+A cheap workaround in this crate, with a comment naming what removes it. Otherwise the bump is dropped and the pin
+stays: an agent stops there and hands over which check failed, on which platform, and a drafted issue with the smallest
+reproduction it could make, and opening the issue upstream is a person's to do. Only where it blocks a release and
+upstream has not answered: a fork, made by a person, with every one of the pin's lines pointing at it, dropped at the
+first upstream revision that carries the fix (the script knows only Rune's own repository, so that person writes the
+fork's lines). The choice of framework returns to the user if Rune is archived, changes its licence, or leaves one of
+the three platforms broken at every revision for a month.
+
+### The lock
 
 A `cargo update --precise` moves more than the crate it names. Where a crate's requirement spans several lines
 (`windows-sys = ">=0.52, <0.62"`, `getrandom = ">=0.3, <0.5"`) and the lock holds more than one of them, Cargo picks
 the edge again on every resolve, so an update of one crate can move another crate's edge from one line to the other
 with no version changing. Compare the lock's edges, not only its versions: every crate this lock and Rune's both hold
 should depend on the same lines as in Rune's lock, and every crate the lock held before should keep its edges unless
-Rune's lock asks otherwise. Where one has moved, `cargo update -p <crate>@<version> --precise <version>` on the crate
-or on the dependency it moved to makes Cargo pick it again. These stand apart from Rune's lock, each for its reason:
+Rune's lock asks otherwise. Where one has moved, `cargo update -p <crate>@<version> --precise <version>` on the
+dependency it moved to, or on the crate, makes Cargo pick it again; the script searches this way, and lists an edge
+Cargo moves between two lines at every pick, as `spellbook`'s to `hashbrown` did while the pin was first made. Crates
+that pin each other exactly, as the `wasm-bindgen` family does, move only together.
+
+These stand apart from Rune's lock, each for its reason, and the script lists them on every run:
 
 - `unicode-width` stays at 0.2.0 below Rune's 0.2.2, and `codespan-reporting` depends on it there. `ratatui` 0.29, the
   TUI's, requires exactly 0.2.0, as Shaman's own manifest does for the widths the TUI measures with; it moves when
@@ -195,12 +244,9 @@ or on the dependency it moved to makes Cargo pick it again. These stand apart fr
   one patch above Rune's 0.2.129, since Cargo can only move them together. Nothing native builds them.
 - `rustix` 0.38 depends on `windows-sys` 0.52 where Rune's lock has 0.59: no crate this workspace builds asks for
   0.59, so the lock does not hold it, and `rustix`'s range lands on the 0.52 it already holds.
-- `iana-time-zone` depends on `windows-core` 0.62, where Shaman's lock had 0.61 before Rune: 0.61 left the lock with the
-  crates raised to Rune's versions, and 0.62 is the one Rune's lock holds.
+- `bstr` stands at 1.14.0 above Rune's 1.13.1: `similar`, the root package's, brings it in through an optional
+  dependency the lock holds, so it is a crate the rest of the workspace builds and the floor is all the rule asks.
+- `tungstenite` is held at 0.29 alone, where Rune's lock holds 0.28 for `dioxus-devtools`, which nothing here builds.
 
-The pin moves to the newest commit on Rune's `dev` whose own CI passed (`gh run list -R anomalyco/rune --branch dev
---event push`). Where Rune breaks or lacks something, work around it here if that is cheap, with a comment naming what
-removes the workaround; anything more is a person's to decide. A bump also reads that Rune still resolves a Linux
-desktop whose portal does not answer to dark (`resolve_linux_dark`, in `crates/rune/src/platform/preferences.rs`): the
-app's "a Linux desktop with no portal reads dark" is Rune's decision, held by Rune's own test of it and nothing of
-Shaman's.
+`iana-time-zone`, which Rune's lock does not hold, depends on `windows-core` 0.62, where Shaman's lock had 0.61 before
+Rune: 0.61 left the lock with the crates raised to Rune's versions, and 0.62 is the one Rune's lock holds.
