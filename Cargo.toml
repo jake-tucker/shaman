@@ -1,6 +1,6 @@
 [package]
 name = "shaman"
-version = "0.4.2"
+version.workspace = true
 edition = "2024"
 # The integration tests are one binary, rather than one per file Cargo would discover; see `tests/integration.rs`.
 autotests = false
@@ -55,6 +55,12 @@ default-members = [
     "crates/shaman-text",
     "crates/shaman-thin-client",
 ]
+
+# Shaman's version, which the root package and the desktop app share, so one release names one number for both. The
+# release workflow bumps it here. Every other crate keeps a version of its own: the Relay's is released apart
+# (ADR-0047), and the rest are never released alone.
+[workspace.package]
+version = "0.4.2"
 
 [workspace.dependencies]
 # Reads Agent-authored Markdown for the TUI's transcript and, in the thin Client's core, cuts an agent Message into its

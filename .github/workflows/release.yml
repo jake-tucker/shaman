@@ -1,8 +1,9 @@
 name: Release
 
-# Cuts the next release from main: bumps the version in Cargo.toml, pushes a `chore(release): vX.Y.Z` commit with
-# its tag, opens a draft release noting the Conventional Commits since the previous one, and builds every target
-# into it, each attested. Publishing the draft is left to a person; once published, the release is immutable.
+# Cuts the next release from main: bumps the workspace's version, in `[workspace.package]` of the root Cargo.toml,
+# which the root package and the desktop app inherit, pushes a `chore(release): vX.Y.Z` commit with its tag, opens a
+# draft release noting the Conventional Commits since the previous one, and builds every target into it, each
+# attested. Publishing the draft is left to a person; once published, the release is immutable.
 #
 # Re-running failed jobs is safe throughout: a re-run resumes the version its first attempt pushed rather than
 # cutting another, and the build only rebuilds targets the draft is still missing.
@@ -69,7 +70,12 @@ jobs:
             exit 1
           fi
 
-          current=$(awk -F'"' '/^\[/ { in_package = ($0 == "[package]") } in_package && /^version *=/ { print $2; exit }' Cargo.toml)
+          # The workspace's version, which the root package and the desktop app inherit; every other crate keeps its own.
+          current=$(awk -F'"' '/^\[/ { in_section = ($0 == "[workspace.package]") } in_section && /^version *=/ { print $2; exit }' Cargo.toml)
+          if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml's [workspace.package] names no version like 1.2.3."
+            exit 1
+          fi
           IFS=. read -r major minor patch <<< "$current"
           case "$BUMP" in
             major) next="$((major + 1)).0.0" ;;
@@ -84,8 +90,8 @@ jobs:
           echo "Releasing $tag ($BUMP bump from $current)"
 
           awk -v next_version="$next" '
-            /^\[/ { in_package = ($0 == "[package]") }
-            in_package && /^version *=/ { $0 = "version = \"" next_version "\""; in_package = 0 }
+            /^\[/ { in_section = ($0 == "[workspace.package]") }
+            in_section && /^version *=/ { $0 = "version = \"" next_version "\""; in_section = 0 }
             { print }
           ' Cargo.toml > Cargo.toml.next
           mv Cargo.toml.next Cargo.toml

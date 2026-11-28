@@ -5664,7 +5664,7 @@ dependencies = [
 
 [[package]]
 name = "shaman-desktop"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "png 0.18.1",

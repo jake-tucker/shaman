@@ -1,7 +1,7 @@
 [package]
 name = "shaman-desktop"
-# Becomes the workspace's version, which the root package shares, once the version moves into the workspace (#827).
-version = "0.1.0"
+# The workspace's version, which the root package shares, so the app and the `shaman` it carries name one release.
+version.workspace = true
 edition = "2024"
 publish = false
 
