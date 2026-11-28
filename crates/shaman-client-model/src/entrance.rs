@@ -35,13 +35,15 @@
 //! carried out — the draft is submitted only once neither applies.
 //!
 //! The Client's other events and transitions are not here yet. Those the
-//! runtime carries out — subscribing to and attaching Sessions, listing
-//! Sessions and Workspaces, resolving a Workspace, refreshing Skills,
-//! checking and uploading Attachments and the like — move with the runtime
-//! (#849); a surface's own — the pickers, the overlays, the settings panel,
-//! pairing, Serving, Usage Metrics — move with that surface (slice E). The
-//! Sidebar's share of a catalog event is the Client's Sidebar's, through the
-//! listing it is lent ([`ClientModel::sidebar_mut`]).
+//! runtime carries out of its own — subscribing to and attaching Sessions,
+//! listing Sessions and Workspaces, resolving a Workspace, refreshing
+//! Skills, checking and uploading Attachments and the like — are named by
+//! `shaman-client-runtime`, which hands their answers to a Client to apply
+//! here or in its own half; a surface's own — the pickers, the overlays, the
+//! settings panel, pairing, Serving, Usage Metrics — are still each Client's,
+//! carried through the runtime as its own, and move with that surface
+//! (slice E). The Sidebar's share of a catalog event is the Client's
+//! Sidebar's, through the listing it is lent ([`ClientModel::sidebar_mut`]).
 
 use std::path::PathBuf;
 
