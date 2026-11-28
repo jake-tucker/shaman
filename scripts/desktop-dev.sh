@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Builds the desktop app and the `shaman` it carries together, from this checkout, so the two speak one wire. On a Mac
 # it then puts them in a development bundle, "Shaman Dev" with the id `ai.shaman.desktop.dev`, signed ad hoc, which
-# needs no signing identity. On Windows and Linux the app carries the `shaman` beside it, which is where Cargo builds
+# needs no signing identity. The bundle carries the App icon `scripts/app-icon.sh` compiled, as a release's does, so
+# the app running from it hands Rune none of its own and the Dock shows the bundle's with its dark, tinted and clear
+# forms. On Windows and Linux the app carries the `shaman` beside it, which is where Cargo builds
 # both, so the build is all there is.
 #
 # Usage: scripts/desktop-dev.sh
@@ -56,11 +58,16 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 0
 fi
 
+# The app's lowest macOS, named once in its crate: the one line of the file that is not a comment.
+minimum=$(sed -n '/^[^#]/{p;q;}' "$root/crates/shaman-desktop/macos/minimum-version")
+
 bundle="$built/Shaman Dev.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
 cp -f "$app" "$bundle/Contents/MacOS/shaman-desktop"
 cp -f "$shaman" "$bundle/Contents/Helpers/shaman"
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+# The compiled App icon and its fallback: `CFBundleIconName` names the first, `CFBundleIconFile` the second.
+cp -f "$root/assets/icon/Assets.car" "$root/assets/icon/AppIcon.icns" "$bundle/Contents/Resources/"
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -77,6 +84,12 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>$minimum</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
