@@ -4280,6 +4280,7 @@ fn project_tool_completed(
             } else {
                 ProviderFileChangeStatus::Failed
             },
+            diffs: None,
         }],
         Some(RunningTool::ToolCall { streamed_output }) => {
             settle_tool_call_events(completed, &streamed_output)

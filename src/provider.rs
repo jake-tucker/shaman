@@ -38,6 +38,7 @@ pub use tool_call_presentation::ToolCallInput;
 mod version;
 
 pub use crate::broker::{BrokerEndpoint, BrokerHandoff, BrokerToken};
+pub use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
 pub use claude::{ClaudeCacheLifetimes, ClaudeRuntime};
 pub use codex::CodexRuntime;
 pub use copilot::CopilotRuntime;
@@ -1301,13 +1302,28 @@ pub enum ProviderEvent {
         activity_id: ProviderActivityId,
         changes: Vec<FileChange>,
     },
+    /// The paths of a File Change in progress, as the Provider streams them
+    /// while the change is still being written. What it streams of their
+    /// content is no diff, and is dropped.
     FileChangeUpdated {
         activity_id: ProviderActivityId,
         changes: Vec<FileChange>,
     },
+    /// What the Provider reported of a File Change before writing it: the
+    /// diff it proposes, which an Approval of the change is drawn from, kept
+    /// in place of any proposed before (ADR-0085).
+    FileChangeProposed {
+        activity_id: ProviderActivityId,
+        diffs: Vec<ReportedFileDiff>,
+    },
+    /// The File Change settled, with what the Provider reported of it then,
+    /// where it reported anything. Only a change that was made keeps that
+    /// report, in place of the one proposed; one declined, failed or stopped
+    /// keeps what it proposed (ADR-0085).
     FileChangeCompleted {
         activity_id: ProviderActivityId,
         status: ProviderFileChangeStatus,
+        diffs: Option<Vec<ReportedFileDiff>>,
     },
     /// The Agent began using a Tool that no more specific Activity records.
     /// A Provider opens the row as early as it learns of the use — before an

@@ -708,7 +708,7 @@ fn is_unsupported_interaction(method: &str) -> bool {
     matches!(method, "mcpServer/elicitation/request" | "item/tool/call")
 }
 
-fn decode_notification(
+pub(super) fn decode_notification(
     method: &str,
     params: Option<&Value>,
 ) -> Result<Option<NativeNotification>, ProviderError> {

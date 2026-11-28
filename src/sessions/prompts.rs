@@ -605,6 +605,7 @@ impl SessionStore {
                 unstaged_declarations: Vec::new(),
                 lapse_rates: None,
                 snapshot: snapshot.clone(),
+                file_diffs: HashMap::new(),
                 summary,
                 updates,
                 next_prompt_order: PromptOrder(2),

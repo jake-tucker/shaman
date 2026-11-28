@@ -2561,6 +2561,7 @@ impl ClaudeProjection {
                     } else {
                         ProviderFileChangeStatus::Completed
                     },
+                    diffs: None,
                 },
             ));
             return;
@@ -2809,6 +2810,7 @@ impl ClaudeProjection {
                 } else {
                     ProviderFileChangeStatus::Failed
                 },
+                diffs: None,
             });
         }
         // A Tool Call of the loop's own settles the same way, and a subagent's keeps running.

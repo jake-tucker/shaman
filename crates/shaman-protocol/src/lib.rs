@@ -79,6 +79,7 @@ macro_rules! travels_as {
 }
 
 pub mod approval;
+mod file_change_diffs;
 pub mod questionnaire;
 pub mod session_projection;
 
@@ -88,7 +89,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 120;
+pub const PROTOCOL_VERSION: u32 = 121;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -118,6 +119,7 @@ pub use crate::questionnaire::{
 };
 pub use attachment::*;
 pub use divided_usage::DividedUsage;
+pub use file_change_diffs::*;
 pub use pair_back::*;
 pub use reading::*;
 pub use relay::*;
@@ -3952,6 +3954,11 @@ pub enum Activity {
         turn_id: TurnId,
         status: ActivityStatus,
         changes: Vec<FileChange>,
+        /// What the Server keeps of each file's diff, beside this Activity
+        /// and asked for by its id (ADR-0085); absent where it keeps none,
+        /// as for one recorded before it kept any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diffs: Option<FileChangeDiffs>,
     },
     /// One use of a Tool that no more specific Activity records. A failure
     /// is a Failed row whose `output` carries the Provider's error text.
@@ -4909,6 +4916,7 @@ mod newer_kind_tests {
                 turn_id,
                 status: ActivityStatus::Active,
                 changes: Vec::new(),
+                diffs: None,
             },
             Activity::ToolCall {
                 id: id(),
@@ -7541,6 +7549,13 @@ pub enum SessionChange {
     FileChangeStatusChanged {
         activity_id: ActivityId,
         status: ActivityStatus,
+    },
+    /// What a File Change's Activity says of its diffs, in place of what it
+    /// said before: the patches the Server keeps for it have changed, and a
+    /// Client holding them asks again.
+    FileChangeDiffsChanged {
+        activity_id: ActivityId,
+        diffs: FileChangeDiffs,
     },
     /// A Tool Call's input, rendered once the Provider sent it, in place of
     /// whatever the row held before.

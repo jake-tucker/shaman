@@ -21,8 +21,8 @@ use crate::{
         Usage,
     },
     provider::{
-        BrokerHandoff, ProviderAttachment, ProviderError, exclusive_count, humanized_wire_id,
-        reported_count,
+        BrokerHandoff, ProviderAttachment, ProviderError, ReportedDiffBody, ReportedFileDiff,
+        exclusive_count, humanized_wire_id, reported_count,
     },
 };
 
@@ -1210,10 +1210,16 @@ pub(super) enum NativeCommandStatus {
     Declined,
 }
 
+/// One file of a `fileChange` item, as Codex's `FileUpdateChange` gives it.
 #[derive(Clone, Deserialize)]
 pub(super) struct NativeFileChange {
     path: PathBuf,
     kind: NativeFileChangeKind,
+    /// An update's unified diff, its hunks with one line of context and no
+    /// header, followed by `Moved to:` and the path where it moved; a created
+    /// or deleted file's whole text.
+    #[serde(default)]
+    diff: String,
 }
 
 impl NativeFileChange {
@@ -1224,6 +1230,26 @@ impl NativeFileChange {
         } = &mut self.kind
         {
             redact(path);
+        }
+    }
+
+    pub(super) fn redact_diff(&mut self, redact: impl Fn(&str) -> String) {
+        self.diff = redact(&self.diff);
+    }
+
+    /// What Codex reported of this file's change, as the Server keeps a
+    /// diff from: an update's hunks, whatever follows them dropped there, or
+    /// a created or deleted file's whole text.
+    pub(super) fn reported_diff(&self) -> ReportedFileDiff {
+        let body = match self.kind {
+            NativeFileChangeKind::Add | NativeFileChangeKind::Delete => {
+                ReportedDiffBody::WholeText(self.diff.clone())
+            }
+            NativeFileChangeKind::Update { .. } => ReportedDiffBody::Hunks(self.diff.clone()),
+        };
+        ReportedFileDiff {
+            change: self.clone().into(),
+            body,
         }
     }
 }
@@ -1247,7 +1273,9 @@ enum NativeFileChangeKind {
     Add,
     Delete,
     Update {
-        #[serde(default, rename = "movePath")]
+        // Codex's `PatchChangeKind` renames its variants and not their
+        // fields, so it writes `move_path`.
+        #[serde(default, alias = "movePath")]
         move_path: Option<PathBuf>,
     },
 }

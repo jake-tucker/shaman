@@ -3362,6 +3362,12 @@ fn project_file_change_started(
             "Codex reused an active file-change item identity",
         ));
     }
+    // The started item holds the change before it is written: what an
+    // Approval of it is drawn from.
+    let diffs = changes
+        .iter()
+        .map(NativeFileChange::reported_diff)
+        .collect::<Vec<_>>();
     let changes = changes
         .into_iter()
         .map(FileChange::from)
@@ -3372,12 +3378,16 @@ fn project_file_change_started(
             changes: changes.clone(),
         },
     );
+    let activity_id = ProviderActivityId::new(item_id);
     Ok(attributed(
         &attribution,
-        vec![ProviderEvent::FileChangeStarted {
-            activity_id: ProviderActivityId::new(item_id),
-            changes,
-        }],
+        vec![
+            ProviderEvent::FileChangeStarted {
+                activity_id: activity_id.clone(),
+                changes,
+            },
+            ProviderEvent::FileChangeProposed { activity_id, diffs },
+        ],
     ))
 }
 
@@ -3394,6 +3404,8 @@ fn project_file_change_updated(
     let Some(file_change) = thread.active_file_changes.get_mut(&item_id) else {
         return Ok(Vec::new());
     };
+    // What Codex streams of the patch as the model writes it is no diff of
+    // the change: only its paths are taken.
     let changes = changes
         .into_iter()
         .map(FileChange::from)
@@ -3424,6 +3436,10 @@ fn project_file_change_completed(
             "Codex completed file changes before starting the Activity",
         ));
     };
+    let diffs = changes
+        .iter()
+        .map(NativeFileChange::reported_diff)
+        .collect::<Vec<_>>();
     let changes = changes
         .into_iter()
         .map(FileChange::from)
@@ -3452,6 +3468,7 @@ fn project_file_change_completed(
     projected.push(ProviderEvent::FileChangeCompleted {
         activity_id,
         status,
+        diffs: Some(diffs),
     });
     Ok(attributed(&attribution, projected))
 }
@@ -3709,6 +3726,9 @@ enum NativeClearMapping {
     RemoveOption,
     Select(&'static str),
 }
+
+#[cfg(test)]
+mod file_change_diff_tests;
 
 #[cfg(test)]
 mod tests {

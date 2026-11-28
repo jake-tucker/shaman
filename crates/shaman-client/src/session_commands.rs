@@ -493,6 +493,30 @@ impl SessionCommands {
             .await
     }
 
+    /// The patches the Session's File Change `activity_id` keeps (ADR-0085).
+    /// A Server from before it kept any knows no such route, and is read as
+    /// keeping none, as a File Change recorded before then is.
+    pub async fn file_change_patches(
+        &self,
+        session_id: SessionId,
+        activity_id: crate::protocol::ActivityId,
+    ) -> Result<crate::protocol::FileChangePatches> {
+        let path = session_path(
+            session_id,
+            &format!("/activities/{}/diffs", segment(activity_id)),
+        );
+        match self.get_json(&path, "File Change diffs").await {
+            Err(error)
+                if error
+                    .downcast_ref::<SessionError>()
+                    .is_some_and(|refusal| refusal.code == SessionErrorCode::ServerTooOld) =>
+            {
+                Ok(crate::protocol::FileChangePatches::default())
+            }
+            answered => answered,
+        }
+    }
+
     pub async fn delete_session(&self, session_id: SessionId) -> Result<()> {
         let response = self
             .send(
@@ -1176,6 +1200,61 @@ mod tests {
                 .downcast_ref::<SessionError>()
                 .map(|refusal| refusal.code),
             Some(SessionErrorCode::ServerTooOld)
+        );
+    }
+
+    /// A Server from before File Changes kept diffs answers their route with
+    /// a bare not-found, which reads as a File Change keeping none; one that
+    /// has the route and says what it did not find is still refused.
+    #[tokio::test]
+    async fn a_server_from_before_file_change_diffs_answers_that_it_has_none() {
+        let answering = |status: http::StatusCode, body: &'static str| {
+            SessionCommands::new(
+                Answering::new(move |request| async move {
+                    assert!(
+                        request.uri().path().ends_with("/diffs"),
+                        "{}",
+                        request.uri()
+                    );
+                    let mut response = http::Response::new(full_body(Bytes::from(body)));
+                    *response.status_mut() = status;
+                    Ok(response)
+                }),
+                timings(),
+            )
+        };
+        let ask = |commands: SessionCommands| async move {
+            commands
+                .file_change_patches(SessionId::new(), crate::protocol::ActivityId::new())
+                .await
+        };
+
+        let older = ask(answering(http::StatusCode::NOT_FOUND, "")).await;
+        assert_eq!(
+            older.expect("an older Server's not-found is an answer"),
+            crate::protocol::FileChangePatches::default()
+        );
+
+        let kept = ask(answering(
+            http::StatusCode::OK,
+            r#"{"revision":2,"files":[{"path":"a.rs","patch":"--- a/a.rs\n+++ b/a.rs\n"}]}"#,
+        ))
+        .await
+        .expect("a Server's patches are read");
+        assert_eq!(kept.revision, 2);
+        assert_eq!(kept.files[0].path, std::path::PathBuf::from("a.rs"));
+
+        let missing = ask(answering(
+            http::StatusCode::NOT_FOUND,
+            r#"{"code":"session_not_found","message":"Session does not exist"}"#,
+        ))
+        .await
+        .expect_err("a Session the Server does not hold is no answer");
+        assert_eq!(
+            missing
+                .downcast_ref::<SessionError>()
+                .map(|refusal| refusal.code),
+            Some(SessionErrorCode::SessionNotFound)
         );
     }
 

@@ -18,9 +18,15 @@
 //! chunk, and no second copy of the history is kept for the writer to encode
 //! from.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    time::Instant,
+};
 
-use crate::protocol::{Activity, SessionChange, SessionId, SessionSnapshot, SessionSummary};
+use crate::protocol::{
+    Activity, ActivityId, FileChangePatches, SessionChange, SessionId, SessionSnapshot,
+    SessionSummary,
+};
 
 use super::{
     SessionSave, StorageError, StoredSidekickAct, StoredSubagentIdentity,
@@ -40,6 +46,8 @@ pub(crate) struct SessionRows<'a> {
     /// Where the Session's Agent last worked, while it is owed the note of a
     /// Move (ADR 0059).
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
+    /// The patches its File Changes keep, by their Activities (ADR-0085).
+    pub(crate) file_diffs: &'a HashMap<ActivityId, FileChangePatches>,
 }
 
 /// What one Session owes storage: whether it owes a save at all, which of its
@@ -334,6 +342,10 @@ pub(super) struct UnsavedRows {
     pub(super) turns: BTreeSet<usize>,
     pub(super) messages: BTreeSet<usize>,
     pub(super) activities: BTreeSet<usize>,
+    /// The File Changes whose patches were replaced since storage took them,
+    /// new to storage or not: a File Change's patches are written whole,
+    /// wherever its row stands.
+    pub(super) file_diffs: HashSet<ActivityId>,
 }
 
 impl UnsavedRows {
@@ -346,6 +358,7 @@ impl UnsavedRows {
             turns: BTreeSet::new(),
             messages: BTreeSet::new(),
             activities: BTreeSet::new(),
+            file_diffs: HashSet::new(),
         }
     }
 
@@ -358,6 +371,7 @@ impl UnsavedRows {
             turns: BTreeSet::new(),
             messages: BTreeSet::new(),
             activities: BTreeSet::new(),
+            file_diffs: HashSet::new(),
         }
     }
 
@@ -396,6 +410,11 @@ impl UnsavedRows {
             return;
         }
         debug_assert_eq!(changes.len(), landed.len());
+        self.file_diffs
+            .extend(changes.iter().filter_map(|change| match change {
+                SessionChange::FileChangeDiffsChanged { activity_id, .. } => Some(*activity_id),
+                _ => None,
+            }));
         for (change, &position) in changes.iter().zip(landed) {
             let (Some(position), Some(table)) = (position, moved_row(change)) else {
                 continue;
@@ -456,6 +475,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::CommandStatusChanged { .. }
         | SessionChange::FileChangeUpdated { .. }
         | SessionChange::FileChangeStatusChanged { .. }
+        | SessionChange::FileChangeDiffsChanged { .. }
         | SessionChange::ToolCallInputChanged { .. }
         | SessionChange::ToolCallOutputAppended { .. }
         | SessionChange::ToolCallOutputTruncated { .. }

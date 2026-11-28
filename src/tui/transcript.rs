@@ -8588,6 +8588,7 @@ mod tests {
                     path: PathBuf::from("relative.rs"),
                 },
             ],
+            diffs: None,
         };
         let mut folds = TranscriptFolds::default();
         folds.expand(activity.id());
@@ -8717,6 +8718,7 @@ mod tests {
                     path: format!("src/file{index}.rs").into(),
                 })
                 .collect(),
+            diffs: None,
         };
         let snapshot = transcript_snapshot(vec![Entry::Activity(activity)]);
         let cache = TranscriptCache::default();
@@ -8752,6 +8754,7 @@ mod tests {
                 path: "src/old.rs".into(),
                 moved_to: Some("src/new.rs".into()),
             }],
+            diffs: None,
         };
         for width in [1, 2, 3, 10] {
             let mut lines = Vec::new();

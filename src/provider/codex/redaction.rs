@@ -346,6 +346,7 @@ impl SecretRedactor {
             | Event::FileChangeCompleted { changes, .. } => {
                 for change in changes {
                     change.redact_paths(|path| self.path(path));
+                    change.redact_diff(|diff| self.text(diff));
                 }
             }
             Event::TurnCompleted {

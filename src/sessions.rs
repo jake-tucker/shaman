@@ -12,10 +12,11 @@ use anyhow::anyhow;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::protocol::{
-    AgentSelection, AgentSelectionOperationId, ExecutionDirectory, PromptId, PromptOrder,
-    ProviderId, Session, SessionCatalogChange, SessionCatalogSnapshot, SessionCatalogUpdate,
-    SessionId, SessionListItem, SessionSnapshot, SessionSummary, SessionTimestamp, SessionUpdate,
-    SettingsSnapshot, TurnId, ViewSessionOperationId, Workspace, WorkspaceId,
+    ActivityId, AgentSelection, AgentSelectionOperationId, ExecutionDirectory, FileChangePatches,
+    PromptId, PromptOrder, ProviderId, Session, SessionCatalogChange, SessionCatalogSnapshot,
+    SessionCatalogUpdate, SessionId, SessionListItem, SessionSnapshot, SessionSummary,
+    SessionTimestamp, SessionUpdate, SettingsSnapshot, TurnId, ViewSessionOperationId, Workspace,
+    WorkspaceId,
 };
 use crate::provider::{ProviderResumeState, ProviderWatchId, Report};
 use crate::storage::{
@@ -38,6 +39,7 @@ pub(crate) use eviction::{
 };
 #[cfg(test)]
 mod eviction_tests;
+mod file_diffs;
 mod hydration;
 mod outline;
 mod output;
@@ -302,6 +304,10 @@ struct SessionRecord {
     /// nor is the penalty.
     lapse_rates: Option<prompt_cache::LapseRates>,
     snapshot: SessionSnapshot,
+    /// The patches each of the Session's File Changes keeps, by its
+    /// Activity, which says of them only what a closed row needs (ADR-0085).
+    /// Stored beside the history and read back with it.
+    file_diffs: HashMap<ActivityId, FileChangePatches>,
     summary: SessionSummary,
     updates: broadcast::Sender<SessionUpdate>,
     next_prompt_order: PromptOrder,

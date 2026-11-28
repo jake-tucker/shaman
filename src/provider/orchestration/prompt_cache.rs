@@ -77,6 +77,7 @@ fn cache_output(event: &ProviderEvent) -> Option<CacheOutput> {
         | ProviderEvent::CommandCompleted { .. }
         | ProviderEvent::FileChangeStarted { .. }
         | ProviderEvent::FileChangeUpdated { .. }
+        | ProviderEvent::FileChangeProposed { .. }
         | ProviderEvent::FileChangeCompleted { .. }
         | ProviderEvent::ToolCallStarted { .. }
         | ProviderEvent::ToolCallInputKnown { .. }

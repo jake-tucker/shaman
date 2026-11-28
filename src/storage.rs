@@ -45,13 +45,13 @@ pub(crate) use writer::{
 };
 
 use rows::{
-    ActivityRow, LandingAgentSelectionRow, MessageRow, ModelCatalogRow, MovedPayload, OnboardedRow,
-    PromptRow, ProviderResumeStateRow, ProviderSubagentIdentityRow, SessionRow, SidekickActRow,
-    StoredRows, TurnRow, WorkspaceRow,
+    ActivityRow, FileDiffRow, LandingAgentSelectionRow, MessageRow, ModelCatalogRow, MovedPayload,
+    OnboardedRow, PromptRow, ProviderResumeStateRow, ProviderSubagentIdentityRow, SessionRow,
+    SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261111000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261128000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -208,6 +208,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    file_change_diffs (activity_id) {
+        activity_id -> Text,
+        session_id -> Text,
+        payload -> Text,
+    }
+}
+
+diesel::table! {
     activities (id) {
         id -> Text,
         session_id -> Text,
@@ -261,6 +269,8 @@ pub(crate) struct PersistedSession {
     /// Where the Session's Agent last worked, while the Session has Moved
     /// since and its Agent has yet to be told (ADR 0059).
     pub(crate) moved_from: Option<crate::protocol::ExecutionDirectory>,
+    /// The patches its File Changes keep, by their Activities (ADR-0085).
+    pub(crate) file_diffs: HashMap<crate::protocol::ActivityId, crate::protocol::FileChangePatches>,
 }
 
 impl PersistedSession {
@@ -276,6 +286,7 @@ impl PersistedSession {
             subagent_identity: None,
             brokered: false,
             moved_from: None,
+            file_diffs: HashMap::new(),
         }
     }
 }
@@ -1238,6 +1249,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 subagent_identity: None,
                 brokered,
                 moved_from,
+                file_diffs: HashMap::new(),
             })
         })();
         match result {
@@ -1305,6 +1317,11 @@ fn load_session(
         .first::<ProviderSubagentIdentityRow>(connection)
         .optional()
         .map_err(|error| StorageError::Read(error.to_string()))?;
+    let file_diff_rows = file_change_diffs::table
+        .filter(file_change_diffs::session_id.eq(&stored_session_id))
+        .select(FileDiffRow::as_select())
+        .load::<FileDiffRow>(connection)
+        .map_err(|error| StorageError::Read(error.to_string()))?;
 
     let decode_started = std::time::Instant::now();
     let prompts = prompt_rows
@@ -1326,6 +1343,10 @@ fn load_session(
     let resume_states = resume_state_rows
         .into_iter()
         .map(ProviderResumeStateRow::into_resume_state)
+        .collect::<Result<HashMap<_, _>, StorageError>>()?;
+    let file_diffs = file_diff_rows
+        .into_iter()
+        .map(FileDiffRow::into_patches)
         .collect::<Result<HashMap<_, _>, StorageError>>()?;
     let mut transcript = decoded_messages
         .iter()
@@ -1412,6 +1433,7 @@ fn load_session(
         subagent_identity: subagent_identity_row.map(ProviderSubagentIdentityRow::into_identity),
         brokered,
         moved_from,
+        file_diffs,
     })
 }
 
@@ -1495,6 +1517,10 @@ fn save_rows(
                 .execute(connection)?;
             diesel::delete(activities::table.filter(activities::session_id.eq(session)))
                 .execute(connection)?;
+            diesel::delete(
+                file_change_diffs::table.filter(file_change_diffs::session_id.eq(session)),
+            )
+            .execute(connection)?;
         }
         // A row storage already holds is one it was never meant to.
         let mut inserted = |result: QueryResult<usize>, kind: &str| {
@@ -1585,6 +1611,16 @@ fn save_rows(
                 "Activity",
                 moved,
             )?;
+        }
+        // A File Change's patches are written whole each time they are
+        // replaced, so a row storage holds is written again in place.
+        for diffs in &rows.file_diffs {
+            diesel::insert_into(file_change_diffs::table)
+                .values(diffs)
+                .on_conflict(file_change_diffs::activity_id)
+                .do_update()
+                .set(file_change_diffs::payload.eq(diffs.payload()))
+                .execute(connection)?;
         }
         attachment_table::join_session_attachments(connection, session, &rows.attachment_ids)?;
         if let Some(identity) = &rows.subagent_identity {

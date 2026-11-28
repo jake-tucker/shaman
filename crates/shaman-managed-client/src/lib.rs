@@ -935,6 +935,18 @@ impl ManagedClient {
         self.session_commands().context_breakdown(session_id).await
     }
 
+    /// The patches the Session's File Change `activity_id` keeps: none from
+    /// a Server from before it kept any (ADR-0085).
+    pub async fn file_change_patches(
+        &self,
+        session_id: SessionId,
+        activity_id: crate::protocol::ActivityId,
+    ) -> Result<crate::protocol::FileChangePatches> {
+        self.session_commands()
+            .file_change_patches(session_id, activity_id)
+            .await
+    }
+
     /// Interrupts the Session and reports what the interrupt did: stopped work,
     /// or the undelivered Prompt it withdrew (ADR 0024).
     pub async fn interrupt_session_reporting_outcome(
@@ -1306,6 +1318,19 @@ impl OutlookClient {
         session_id: SessionId,
     ) -> Result<crate::protocol::ContextBreakdown> {
         self.commands.context_breakdown(session_id).await
+    }
+
+    /// The patches the Session's File Change `activity_id` keeps, on the
+    /// Server this Outlook names: none from a Server from before it kept any
+    /// (ADR-0085).
+    pub async fn file_change_patches(
+        &self,
+        session_id: SessionId,
+        activity_id: crate::protocol::ActivityId,
+    ) -> Result<crate::protocol::FileChangePatches> {
+        self.commands
+            .file_change_patches(session_id, activity_id)
+            .await
     }
 
     /// Interrupts the Session and reports what the interrupt did: stopped work,

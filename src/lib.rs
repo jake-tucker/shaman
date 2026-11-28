@@ -4,6 +4,7 @@ mod change_count;
 pub mod cli;
 mod clock;
 mod errands;
+mod file_diffs;
 mod invite_qr;
 pub mod logging;
 pub mod login_start;

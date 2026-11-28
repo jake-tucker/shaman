@@ -1,5 +1,5 @@
 {
-  "protocol_version": 120,
+  "protocol_version": 121,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -204,6 +204,13 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/SessionSnapshot"
+        }
+      }
+    },
+    "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/FileChangePatches"
         }
       }
     },
@@ -932,6 +939,16 @@
               "items": {
                 "$ref": "#/$defs/FileChange"
               }
+            },
+            "diffs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileChangeDiffs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "kind": {
               "type": "string",
@@ -3689,6 +3706,90 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "FileChangeDiffs": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileDiffSummary"
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "files"
+      ]
+    },
+    "FileChangePatches": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FilePatch"
+          },
+          "default": []
+        }
+      },
+      "x-always-written": [
+        "revision",
+        "files"
+      ]
+    },
+    "FileDiffSummary": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "kept": {
+          "type": "boolean"
+        },
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "kept",
+        "added",
+        "removed"
+      ]
+    },
+    "FilePatch": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "patch"
+      ]
     },
     "FreedShare": {
       "type": "object",
@@ -8507,6 +8608,27 @@
             "type",
             "activity_id",
             "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "activity_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "diffs": {
+              "$ref": "#/$defs/FileChangeDiffs"
+            },
+            "type": {
+              "type": "string",
+              "const": "file_change_diffs_changed"
+            }
+          },
+          "required": [
+            "type",
+            "activity_id",
+            "diffs"
           ]
         },
         {

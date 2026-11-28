@@ -118,6 +118,7 @@ impl Built {
                 path,
                 moved_to: None,
             }],
+            diffs: None,
         });
     }
 

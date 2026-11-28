@@ -9,7 +9,9 @@ use crate::protocol::{
     SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
 };
 
-use super::SessionStore;
+use crate::storage::StorageSink;
+
+use super::{SessionStore, SessionStoreState};
 
 impl SessionStore {
     /// Unlike streamed output, measurements can complete after settlement.
@@ -76,8 +78,21 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        state.publish_agent_output(&self.storage, session_id, changes)
+    }
+}
+
+impl SessionStoreState {
+    /// Commits `changes` as Agent output, once each has passed the gate that
+    /// keeps output to an open Turn, or to an open row that outlives one.
+    pub(super) fn publish_agent_output(
+        &mut self,
+        storage: &StorageSink,
+        session_id: SessionId,
+        changes: Vec<SessionChange>,
+    ) -> anyhow::Result<SessionUpdate> {
         {
-            let record = state
+            let record = self
                 .sessions
                 .get(&session_id)
                 .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
@@ -143,7 +158,7 @@ impl SessionStore {
                 }
             }
         }
-        state.commit(&self.storage, session_id, changes)
+        self.commit(storage, session_id, changes)
     }
 }
 
@@ -273,6 +288,7 @@ fn agent_output_turn_id(
         | SessionChange::CommandStatusChanged { activity_id, .. }
         | SessionChange::FileChangeUpdated { activity_id, .. }
         | SessionChange::FileChangeStatusChanged { activity_id, .. }
+        | SessionChange::FileChangeDiffsChanged { activity_id, .. }
         | SessionChange::ToolCallInputChanged { activity_id, .. }
         | SessionChange::ToolCallOutputAppended { activity_id, .. }
         | SessionChange::ToolCallOutputTruncated { activity_id }

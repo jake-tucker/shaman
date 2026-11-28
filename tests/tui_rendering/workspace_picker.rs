@@ -3303,6 +3303,7 @@ fn an_open_sessions_execution_context_is_independent_of_grouping_and_landing() {
         changes: vec![FileChange::Add {
             path: execution.join("created.rs"),
         }],
+        diffs: None,
     };
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))

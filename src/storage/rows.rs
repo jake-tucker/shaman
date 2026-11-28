@@ -15,12 +15,12 @@ use crate::{
     model_catalog::RememberedProviderCatalog,
     protocol::{
         Activity, ActivityId, ActivityStatus, AgentId, AgentIdentity, AgentSelection,
-        AttachmentBinding, Author, Cost, CostBasis, FileChange, Message, MessageId, MessageRole,
-        MessageStatus, ModelDescriptor, ModelId, ModelOptionChoiceId, ModelOptionId,
-        ModelOptionSelection, ModelOptionValue, Outlook, Prompt, PromptCache, PromptDelivery,
-        PromptId, PromptOrder, PromptStatus, PromptWithdrawal, ProviderId, Session, SessionId,
-        SessionRevision, SessionStandingInputs, SessionSummary, SessionTimestamp, SkillId,
-        SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId, TurnStatus,
+        AttachmentBinding, Author, Cost, CostBasis, FileChange, FileChangePatches, Message,
+        MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId, ModelOptionChoiceId,
+        ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook, Prompt, PromptCache,
+        PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, ProviderId, Session,
+        SessionId, SessionRevision, SessionStandingInputs, SessionSummary, SessionTimestamp,
+        SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId, TurnStatus,
         UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
     },
     provider::{ProviderResumeState, ProviderSubagentId},
@@ -29,8 +29,8 @@ use crate::{
 use super::{
     StorageError, StoredResumeState, StoredSidekickAct, StoredSubagentIdentity, StoredWorkspace,
     UnreadableStoredSession, WorkspacePresentation, WorkspaceProvenance, activities,
-    landing_agent_selection, messages, model_catalog, onboarded, prompts, provider_resume_states,
-    provider_subagent_identities, sessions, sidekick_acts, turns,
+    file_change_diffs, landing_agent_selection, messages, model_catalog, onboarded, prompts,
+    provider_resume_states, provider_subagent_identities, sessions, sidekick_acts, turns,
     unsaved::{SessionRows, UnsavedRows},
     workspaces,
 };
@@ -373,6 +373,42 @@ pub(super) struct ActivityRow {
     payload: String,
 }
 
+/// The patches one File Change keeps, as the JSON its route answers them in
+/// (ADR-0085).
+#[derive(Insertable, Queryable, Selectable)]
+#[diesel(table_name = file_change_diffs)]
+pub(super) struct FileDiffRow {
+    activity_id: String,
+    session_id: String,
+    payload: String,
+}
+
+impl FileDiffRow {
+    fn of(
+        session_id: SessionId,
+        activity_id: ActivityId,
+        patches: &FileChangePatches,
+    ) -> Result<Self, StorageError> {
+        Ok(Self {
+            activity_id: activity_id.to_string(),
+            session_id: session_id.to_string(),
+            payload: encode(session_id, "File Change diffs", patches)?,
+        })
+    }
+
+    pub(super) fn payload(&self) -> &str {
+        &self.payload
+    }
+
+    pub(super) fn into_patches(self) -> Result<(ActivityId, FileChangePatches), StorageError> {
+        let activity_id = Uuid::parse_str(&self.activity_id)
+            .map(ActivityId::from_uuid)
+            .map_err(|error| invalid_session(&self.session_id, "File Change diffs", error))?;
+        let patches = decode(&self.session_id, "File Change diffs", &self.payload)?;
+        Ok((activity_id, patches))
+    }
+}
+
 #[derive(Insertable, Queryable, Selectable)]
 #[diesel(table_name = provider_resume_states)]
 pub(super) struct ProviderResumeStateRow {
@@ -454,6 +490,10 @@ pub(super) struct StoredRows {
     /// Prompt or Message binds its Attachments as it is added and never
     /// after, so the rows storage already holds have joined theirs.
     pub(super) attachment_ids: Vec<String>,
+    /// The patches of each File Change whose patches moved, or of every one
+    /// where the Session is written whole, each written in place of what
+    /// storage holds of it.
+    pub(super) file_diffs: Vec<FileDiffRow>,
 }
 
 /// The payloads of rows storage holds whose content has moved, by table.
@@ -509,6 +549,7 @@ impl StoredRows {
             subagent_identity,
             brokered,
             moved_from,
+            file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
         let stored = unsaved.stored_counts();
@@ -642,6 +683,21 @@ impl StoredRows {
         let subagent_identity = subagent_identity
             .filter(|_| whole)
             .map(|identity| ProviderSubagentIdentityRow::from_identity(&id, identity));
+        let file_diffs = if whole {
+            file_diffs
+                .iter()
+                .map(|(activity_id, patches)| FileDiffRow::of(session_id, *activity_id, patches))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            unsaved
+                .file_diffs
+                .iter()
+                .filter_map(|activity_id| {
+                    let patches = file_diffs.get(activity_id)?;
+                    Some(FileDiffRow::of(session_id, *activity_id, patches))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         Ok(Self {
             session_id,
             whole,
@@ -653,6 +709,7 @@ impl StoredRows {
             moved,
             subagent_identity,
             attachment_ids,
+            file_diffs,
         })
     }
 }
@@ -1592,6 +1649,8 @@ enum StoredActivityPayload<'a> {
     FileChange {
         status: ActivityStatus,
         changes: Vec<StoredFileChange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diffs: Option<Cow<'a, crate::protocol::FileChangeDiffs>>,
     },
     ToolCall {
         status: ActivityStatus,
@@ -1750,11 +1809,16 @@ impl StoredActivityPayload<'_> {
                 output_truncated,
                 exit_status,
             },
-            Self::FileChange { status, changes } => Activity::FileChange {
+            Self::FileChange {
+                status,
+                changes,
+                diffs,
+            } => Activity::FileChange {
                 id,
                 turn_id: turn_id?,
                 status,
                 changes: changes.into_iter().map(Into::into).collect(),
+                diffs: diffs.map(Cow::into_owned),
             },
             Self::ToolCall {
                 status,
@@ -1956,7 +2020,10 @@ impl<'a> StoredActivityPayload<'a> {
                 exit_status: *exit_status,
             },
             Activity::FileChange {
-                status, changes, ..
+                status,
+                changes,
+                diffs,
+                ..
             } => Self::FileChange {
                 status: *status,
                 changes: changes
@@ -1964,6 +2031,7 @@ impl<'a> StoredActivityPayload<'a> {
                     .cloned()
                     .filter_map(StoredFileChange::of)
                     .collect(),
+                diffs: diffs.as_ref().map(Cow::Borrowed),
             },
             Activity::ToolCall {
                 status,

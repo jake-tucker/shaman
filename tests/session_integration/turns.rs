@@ -344,6 +344,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
         ProviderEvent::FileChangeCompleted {
             activity_id: ProviderActivityId::new("fixture-file-change"),
             status: ProviderFileChangeStatus::Completed,
+            diffs: None,
         },
         ProviderEvent::AgentMessageStarted,
         ProviderEvent::AgentMessageDelta {

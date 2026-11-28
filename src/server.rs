@@ -34,24 +34,24 @@ use crate::errands::{DEFAULT_ERRAND_TIMEOUT, DEFAULT_WORKTREE_NAMING_TIMEOUT, Er
 use crate::model_catalog::{CatalogMemory, ModelCatalogService};
 use crate::protocol::{
     AUTHOR_HEADER, Activity, AdmitPromptRequest, AgentSelection, Author, CloneWorkspaceRequest,
-    ClonedWorkspace, CompactSessionRequest, CreateSessionRequest, InsightsQuery, InterruptOutcome,
-    IssueInviteRequest, LifecycleState, ListDirectoryRequest, ListenerState,
-    MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT, Message,
-    MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest, ONBOARDED_EVENT,
-    PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProviderId, RELAYS_EVENT, RedeemInviteRequest,
-    RelayListing, Remote, ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT,
-    SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
-    SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
-    SETTINGS_SNAPSHOT_EVENT, SHORT_CODE_EVENT, SKILL_CATALOG_UPDATED_EVENT,
-    SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, ServerIdentity, ServerShutdown,
-    SessionCatalogRevision, SessionChange, SessionError, SessionErrorCode, SessionId,
-    SessionReadingQuery, SessionRevision, SessionTitleProposal, SessionTitleProposalOffer,
-    SessionUpdate, SetRemoteIconRequest, SetSessionIconRequest, SetSessionTitleRequest,
-    SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest, SettingMutation, SettingsSnapshot,
-    SettleSessionRequest, ShortCodeStanding, ShutdownReason, SkillCatalog, SkillCatalogRequest,
-    SubagentTreeRevision, SubagentTreeUpdate, TurnId, UpdateAgentSelectionRequest,
-    UpdateApprovalPostureRequest, UsageMetricsQuery, ViewSessionRequest, WORKSPACE_LISTING_EVENT,
-    WorkspaceListing, WorkspaceListingRevision,
+    ClonedWorkspace, CompactSessionRequest, CreateSessionRequest, FILE_CHANGE_DIFFS_PATH,
+    InsightsQuery, InterruptOutcome, IssueInviteRequest, LifecycleState, ListDirectoryRequest,
+    ListenerState, MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT,
+    Message, MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest,
+    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProviderId, RELAYS_EVENT,
+    RedeemInviteRequest, RelayListing, Remote, ResolveWorkspaceRequest, RuntimeDescriptor,
+    SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT,
+    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
+    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT, SHORT_CODE_EVENT,
+    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
+    ServerIdentity, ServerShutdown, SessionCatalogRevision, SessionChange, SessionError,
+    SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision, SessionTitleProposal,
+    SessionTitleProposalOffer, SessionUpdate, SetRemoteIconRequest, SetSessionIconRequest,
+    SetSessionTitleRequest, SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest,
+    SettingMutation, SettingsSnapshot, SettleSessionRequest, ShortCodeStanding, ShutdownReason,
+    SkillCatalog, SkillCatalogRequest, SubagentTreeRevision, SubagentTreeUpdate, TurnId,
+    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing, WorkspaceListingRevision,
 };
 use crate::provider::{
     ContextBreakdownError, ProviderOrchestrator, ProviderRuntime, ProviderUpdateGate,
@@ -3357,6 +3357,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .post("/v1/sessions/{session_id}/interrupt", interrupt_session)
                 .post("/v1/sessions/{session_id}/compact", compact_session)
                 .get("/v1/sessions/{session_id}/context", context_breakdown)
+                .get(FILE_CHANGE_DIFFS_PATH, file_change_diffs)
                 .get("/v1/sessions/{session_id}/events", session_events)
                 .get(
                     "/v1/sessions/{session_id}/subagent-tree",
@@ -4218,6 +4219,27 @@ async fn context_breakdown(
             StatusCode::BAD_GATEWAY,
             SessionErrorCode::ContextBreakdownFailed,
             message,
+        ),
+    }
+}
+
+/// The patches one of a Session's File Changes keeps (ADR-0085): none where
+/// it keeps none, whatever the Activity is, so a Client reads a File Change
+/// with no diff alike however it came to have none.
+async fn file_change_diffs(
+    State(state): State<AppState>,
+    AxumPath((session_id, activity_id)): AxumPath<(SessionId, crate::protocol::ActivityId)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.sessions.file_change_patches(session_id, activity_id) {
+        Some(patches) => Json(patches).into_response(),
+        None => session_error_response(
+            StatusCode::NOT_FOUND,
+            SessionErrorCode::SessionNotFound,
+            "Session does not exist on this server instance",
         ),
     }
 }

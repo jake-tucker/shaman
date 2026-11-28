@@ -1952,6 +1952,7 @@ mod tests {
                 path: PathBuf::from(ROOT).join("src").join("sync.rs"),
                 moved_to: None,
             }],
+            diffs: None,
         });
         fixture.activity(Activity::ToolCall {
             id: ActivityId::new(),
@@ -3436,6 +3437,7 @@ mod tests {
                     moved_to: Some(root.join("b.rs")),
                 },
             ],
+            diffs: None,
         });
         let subagent = SessionId::new();
         fixture.activity(Activity::Subagent {

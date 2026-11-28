@@ -17,13 +17,14 @@ use shaman_protocol::{
     ACT_HEADER, ATTACHMENT_CONTENT_TYPES, AUTHOR_HEADER, ActId, AdmitPromptRequest, AgentSelection,
     AttachmentDescriptor, Author, CheckoutRemovalPreview, CheckoutRemovalTarget,
     CloneWorkspaceRequest, ClonedWorkspace, CompactSessionRequest, ContextBreakdown,
-    CreateSessionRequest, Decision, DirectoryListing, Health, InsightsQuery, InsightsReport,
-    InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog,
-    MoveOutcome, MoveSessionRequest, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION,
-    PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
-    QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult, ResolveWorkspaceRequest,
-    ResolvedWorkspace, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
-    SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
+    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FileChangePatches,
+    Health, InsightsQuery, InsightsReport, InterruptOutcome, ListDirectoryRequest,
+    ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog, MoveOutcome, MoveSessionRequest,
+    PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION, PrepareCheckoutRequest,
+    PrepareCheckoutResult, Prompt, PromptAdmission, QuestionnaireSubmission, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
+    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
+    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
     SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
     SessionApprovalPosture, SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate,
     SessionError, SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery,
@@ -224,4 +225,6 @@ fn session(wire: &mut WireSchema) {
     wire.api(&at("POST /compact"))
         .body::<CompactSessionRequest>();
     wire.api(&at("GET /context")).answer::<ContextBreakdown>();
+    wire.api(&format!("GET {FILE_CHANGE_DIFFS_PATH}"))
+        .answer::<FileChangePatches>();
 }

@@ -573,6 +573,7 @@ impl SessionStoreState {
                 unstaged_declarations: Vec::new(),
                 lapse_rates: None,
                 snapshot,
+                file_diffs: HashMap::new(),
                 summary,
                 updates,
                 next_prompt_order: PromptOrder(1),

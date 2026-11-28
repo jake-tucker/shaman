@@ -6793,6 +6793,7 @@ fn project_provider_event(
                                     turn_id: active.turn_id,
                                     status: ActivityStatus::Active,
                                     changes,
+                                    diffs: None,
                                 },
                             },
                         )
@@ -6828,9 +6829,30 @@ fn project_provider_event(
                     )
                     .map(|_| ProviderEventProjection::Continue)
             }
+            ProviderEvent::FileChangeProposed { activity_id, diffs } => {
+                let Some(file_change_activity_id) =
+                    active.file_change_activities.get(&activity_id).copied()
+                else {
+                    return fail_invalid_provider_event(
+                        sessions,
+                        session_id,
+                        active,
+                        "Provider proposed file changes before starting the Activity",
+                    );
+                };
+                sessions
+                    .publish_file_change_diffs(
+                        session_id,
+                        file_change_activity_id,
+                        &diffs,
+                        Vec::new(),
+                    )
+                    .map(|_| ProviderEventProjection::Continue)
+            }
             ProviderEvent::FileChangeCompleted {
                 activity_id,
                 status,
+                diffs,
             } => {
                 let Some(file_change_activity_id) =
                     active.file_change_activities.get(&activity_id).copied()
@@ -6842,19 +6864,27 @@ fn project_provider_event(
                         "Provider completed file changes before starting the Activity",
                     );
                 };
-                sessions
-                    .publish_agent_output(
-                        session_id,
-                        SessionChange::FileChangeStatusChanged {
-                            activity_id: file_change_activity_id,
-                            status: match status {
-                                ProviderFileChangeStatus::Completed => ActivityStatus::Completed,
-                                ProviderFileChangeStatus::Failed => ActivityStatus::Failed,
-                                ProviderFileChangeStatus::Interrupted => ActivityStatus::Interrupted,
-                            },
-                        },
-                    )
-                    .map(|_| {
+                let settled = SessionChange::FileChangeStatusChanged {
+                    activity_id: file_change_activity_id,
+                    status: match status {
+                        ProviderFileChangeStatus::Completed => ActivityStatus::Completed,
+                        ProviderFileChangeStatus::Failed => ActivityStatus::Failed,
+                        ProviderFileChangeStatus::Interrupted => ActivityStatus::Interrupted,
+                    },
+                };
+                // What is reported of a change made takes the place of what
+                // it proposed; one that was not made keeps its proposal.
+                match diffs {
+                    Some(diffs) if status == ProviderFileChangeStatus::Completed => sessions
+                        .publish_file_change_diffs(
+                            session_id,
+                            file_change_activity_id,
+                            &diffs,
+                            vec![settled],
+                        ),
+                    _ => sessions.publish_agent_output(session_id, settled),
+                }
+                .map(|_| {
                         active.file_change_activities.remove(&activity_id);
                         ProviderEventProjection::Continue
                     })
