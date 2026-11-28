@@ -6,6 +6,7 @@
 use crate::support::deadlines;
 use crate::support::failing_provider as failing_provider_support;
 
+mod another_release;
 mod approval_posture;
 mod approvals;
 mod aside;

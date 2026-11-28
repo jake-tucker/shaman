@@ -32,6 +32,7 @@
 //! says what to ask of a Server next.
 
 mod agent_selection;
+pub mod another_release;
 pub mod chord;
 pub mod client;
 pub mod commands;

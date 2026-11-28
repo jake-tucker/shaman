@@ -2507,7 +2507,7 @@ impl TuiState {
                     self.session_ended_by_deletion(reference);
                 }
             }
-            ManagedEvent::Fatal(_) => {}
+            ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_) => {}
         }
     }
 
@@ -9438,6 +9438,7 @@ impl Application {
     fn handle_managed_event(&mut self, event: ManagedEvent) -> Result<ApplicationTransition> {
         match event {
             ManagedEvent::Fatal(error) => Err(anyhow!(error)),
+            ManagedEvent::AnotherRelease(release) => Err(anyhow!(release.in_a_terminal())),
             event @ ManagedEvent::ServerShutdown(_) => {
                 self.state.apply(event);
                 Ok(ApplicationTransition::Exit)

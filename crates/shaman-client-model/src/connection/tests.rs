@@ -8,6 +8,7 @@ use shaman_protocol::{
 
 use super::{Connection, Lifecycle};
 use crate::{
+    another_release::AnotherRelease,
     events::ManagedEvent,
     fixtures::{health, recovering},
 };
@@ -121,6 +122,30 @@ fn a_fatal_error_takes_the_loss_off_the_frame_and_a_served_grace_does_not_put_it
 
     connection.present_recovery(&Outlook::Local);
     assert!(!connection.local_loss_presented());
+}
+
+#[test]
+fn a_server_of_another_release_takes_the_loss_off_the_frame_and_holds_the_side_to_update() {
+    let mut connection = Connection::default();
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.present_recovery(&Outlook::Local);
+
+    let older = ManagedEvent::AnotherRelease(AnotherRelease::ServerOlder);
+    assert_eq!(
+        connection.take_lifecycle(&Outlook::Local, &older),
+        Lifecycle::Unmoved
+    );
+    assert_eq!(
+        connection.another_release(),
+        Some(AnotherRelease::ServerOlder)
+    );
+    assert!(!connection.local_loss_presented());
+
+    connection.take_lifecycle(
+        &Outlook::Local,
+        &ManagedEvent::Connected(health(SessionId::new())),
+    );
+    assert_eq!(connection.another_release(), None);
 }
 
 #[test]

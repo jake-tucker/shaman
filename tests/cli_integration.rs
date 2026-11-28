@@ -24,8 +24,9 @@ use futures_util::{StreamExt, stream};
 use shaman::{
     build_identity,
     managed_client::{
-        ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus,
-        StartupError, StartupFailure, StoppedDuringLaunch, start_server, stop_server,
+        AnotherRelease, ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent,
+        RecoveryStatus, StartupError, StartupFailure, StoppedDuringLaunch, start_server,
+        stop_server,
     },
     protocol::{
         Health, LifecycleState, MODEL_CATALOG_EVENT, ModelCatalog, PROTOCOL_VERSION,
@@ -238,10 +239,15 @@ async fn attached_client_reconnects_to_the_replacement() {
     assert_eq!(restarted.build_identity, replacement.build_identity);
 }
 
-#[tokio::test]
-async fn attached_old_client_surfaces_a_strict_fatal_error_for_an_incompatible_replacement() {
+/// What a client attached to a Server of the inert fixture's build says once
+/// that Server is replaced by one of `replacement_build` speaking
+/// `replacement_protocol`. The client's `shaman` on disk is the inert fixture.
+async fn another_release_after_a_replacement(
+    channel: &str,
+    replacement_build: Option<&str>,
+    replacement_protocol: u32,
+) -> ManagedEvent {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let channel = "incompatible-build-replacement-test";
     let inert_build_identity = inert_server_build_identity(state_dir.path());
     let original =
         BuildReplacementFixture::spawn(state_dir.path(), channel, &inert_build_identity).await;
@@ -264,11 +270,11 @@ async fn attached_old_client_surfaces_a_strict_fatal_error_for_an_incompatible_r
     })
     .await
     .expect("original server releases the channel");
-    let incompatible = BuildReplacementFixture::spawn_with_protocol(
+    let _replacement = BuildReplacementFixture::spawn_with_protocol(
         state_dir.path(),
         channel,
-        "shaman@incompatible-build",
-        PROTOCOL_VERSION + 1,
+        replacement_build.unwrap_or(&inert_build_identity),
+        replacement_protocol,
     )
     .await;
 
@@ -285,21 +291,120 @@ async fn attached_old_client_surfaces_a_strict_fatal_error_for_an_incompatible_r
         })
     ));
 
-    let fatal = timeout(PROGRESS_DEADLINE, async {
+    timeout(PROGRESS_DEADLINE, async {
         loop {
             match attached.next().await.expect("managed client remains open") {
                 ManagedEvent::Recovering(_) => {}
-                ManagedEvent::Fatal(error) => break error,
-                event => panic!("expected replacement recovery or fatal error, got {event:?}"),
+                event => break event,
             }
         }
     })
     .await
-    .expect("incompatible replacement is rejected promptly");
-    assert!(fatal.contains("replacement server protocol version"));
-    assert!(fatal.contains("incompatible"));
+    .expect("a replacement of another release is told promptly")
+}
 
-    drop(incompatible);
+#[tokio::test]
+async fn a_newer_replacement_of_another_build_asks_for_this_client_to_be_updated() {
+    let told = another_release_after_a_replacement(
+        "newer-replacement-test",
+        Some("shaman@newer-build"),
+        PROTOCOL_VERSION + 1,
+    )
+    .await;
+    assert_eq!(
+        told,
+        ManagedEvent::AnotherRelease(AnotherRelease::ServerNewer)
+    );
+}
+
+#[tokio::test]
+async fn an_older_replacement_of_another_build_asks_for_that_shaman_to_be_updated() {
+    let told = another_release_after_a_replacement(
+        "older-replacement-test",
+        Some("shaman@older-build"),
+        PROTOCOL_VERSION - 1,
+    )
+    .await;
+    assert_eq!(
+        told,
+        ManagedEvent::AnotherRelease(AnotherRelease::ServerOlder)
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_of_the_build_on_disk_says_shaman_was_updated() {
+    let told =
+        another_release_after_a_replacement("updated-replacement-test", None, PROTOCOL_VERSION + 1)
+            .await;
+    assert_eq!(told, ManagedEvent::AnotherRelease(AnotherRelease::Updated));
+}
+
+#[tokio::test]
+async fn a_client_recovering_from_a_crash_to_an_older_shaman_asks_for_that_one_to_be_updated() {
+    let servers = DetachedServers::new();
+    let channel = "older-recovery-test";
+    let inert_build_identity = inert_server_build_identity(servers.state_dir());
+    let original =
+        BuildReplacementFixture::spawn(servers.state_dir(), channel, &inert_build_identity).await;
+    let mut attached = ManagedClient::connect(
+        ManagedClientConfig::new(servers.state_dir(), channel)
+            .expect("configure attached client")
+            .with_server_executable(inert_server_executable(servers.state_dir())),
+    )
+    .await
+    .expect("attach to the original server");
+    receive_initial_state(&mut attached).await;
+    // The current build replaces it, so the client's own `shaman` on disk is
+    // of another build than the Server it follows, and on a crash it waits
+    // for a Server rather than restoring one.
+    let current = start_server(&servers.client_config(channel))
+        .await
+        .expect("launch the current build as a replacement");
+    let followed = receive_recovered_state(&mut attached, original.descriptor().instance_id).await;
+    assert_eq!(followed.instance_id, current.instance_id);
+
+    crash_registered_server(servers.state_dir(), channel);
+    let lock = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(lock) = try_channel_lock(servers.state_dir(), channel) {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the crashed server releases the channel");
+    let _older = BuildReplacementFixture::spawn_with_lock(
+        servers.state_dir(),
+        channel,
+        "shaman@older-build",
+        PROTOCOL_VERSION - 1,
+        lock,
+    )
+    .await;
+
+    // What the client was told of the Server it followed comes first; what it
+    // says of the Server it found while recovering ends the wait.
+    let told = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let event = attached.next().await.expect("managed client remains open");
+            if matches!(
+                event,
+                ManagedEvent::AnotherRelease(_)
+                    | ManagedEvent::Fatal(_)
+                    | ManagedEvent::Connected(_)
+                    | ManagedEvent::ServerShutdown(_)
+            ) {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a recovery to another release is told promptly");
+    assert_eq!(
+        told,
+        ManagedEvent::AnotherRelease(AnotherRelease::ServerOlder)
+    );
 }
 
 #[tokio::test]
@@ -366,10 +471,13 @@ async fn launcher_rejects_a_protocol_incompatible_matching_build_without_replaci
         Some(StartupFailure::WireDiffers),
         "{error:#}"
     );
-    let error = error.to_string();
-
-    assert!(error.contains("registered Shaman server protocol version"));
-    assert!(error.contains("incompatible"));
+    // The Server is of the build on disk, so it is this client that was left
+    // behind, and only the side to update is said.
+    assert_eq!(
+        error.to_string(),
+        AnotherRelease::Updated.in_a_terminal(),
+        "{error:#}"
+    );
     assert!(incompatible.shutdown_request().is_none());
 }
 
@@ -3615,18 +3723,7 @@ impl BuildReplacementFixture {
     }
 
     fn acquire_channel_lock(state_dir: &std::path::Path, channel: &str) -> File {
-        let runtime_dir = state_dir.join(channel);
-        std::fs::create_dir_all(&runtime_dir).expect("create fixture runtime directory");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(runtime_dir.join("server.lock"))
-            .expect("open old-build channel lock");
-        lock.try_lock_exclusive()
-            .expect("old-build fixture owns the channel");
-        lock
+        try_channel_lock(state_dir, channel).expect("old-build fixture owns the channel")
     }
 
     async fn spawn_with_lock(
@@ -3721,6 +3818,20 @@ impl BuildReplacementFixture {
     fn is_stopped(&self) -> bool {
         self.task.is_finished()
     }
+}
+
+/// The Channel's lock, where no Server holds it now.
+fn try_channel_lock(state_dir: &std::path::Path, channel: &str) -> Option<File> {
+    let runtime_dir = state_dir.join(channel);
+    std::fs::create_dir_all(&runtime_dir).expect("create fixture runtime directory");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(runtime_dir.join("server.lock"))
+        .expect("open old-build channel lock");
+    lock.try_lock_exclusive().ok().map(|()| lock)
 }
 
 impl Drop for BuildReplacementFixture {

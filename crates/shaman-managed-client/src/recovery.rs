@@ -4,6 +4,7 @@ use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Result, anyhow};
 use shaman_client::{RecoveryBackoff, SessionCatalogOutcome};
+use shaman_client_model::another_release::AnotherRelease;
 use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{
@@ -350,12 +351,8 @@ async fn run_managed_client(
                     leave_on_manual_stop(&events, stopped).await;
                     return;
                 }
-                ConnectionWait::Incompatible(protocol_version) => {
-                    let message = format!(
-                        "replacement server protocol version {protocol_version} is incompatible with client protocol version {PROTOCOL_VERSION}"
-                    );
-                    tracing::error!("{message}");
-                    let _ = events.send(ManagedEvent::Fatal(message)).await;
+                ConnectionWait::Incompatible(server) => {
+                    leave_for_another_release(&config, &events, "replacement", &server).await;
                     return;
                 }
                 ConnectionWait::TimedOut => {
@@ -418,12 +415,8 @@ async fn run_managed_client(
                         leave_on_manual_stop(&events, stopped).await;
                         return;
                     }
-                    ConnectionWait::Incompatible(protocol_version) => {
-                        let message = format!(
-                            "recovery server protocol version {protocol_version} is incompatible with client protocol version {PROTOCOL_VERSION}"
-                        );
-                        tracing::error!("{message}");
-                        let _ = events.send(ManagedEvent::Fatal(message)).await;
+                    ConnectionWait::Incompatible(server) => {
+                        leave_for_another_release(&config, &events, "recovery", &server).await;
                         return;
                     }
                     ConnectionWait::TimedOut => {
@@ -470,10 +463,42 @@ async fn leave_on_manual_stop(events: &mpsc::Sender<ManagedEvent>, instance_id: 
         .await;
 }
 
+/// Tells the client that the Server it found while recovering, `server`, is
+/// of another release and speaks a wire it does not, naming which side to
+/// update rather than either side's wire; the log keeps both numbers.
+/// `found` says how the Server was come upon, for the log.
+async fn leave_for_another_release(
+    config: &ManagedClientConfig,
+    events: &mpsc::Sender<ManagedEvent>,
+    found: &str,
+    server: &Health,
+) {
+    let release = another_release(config, server);
+    tracing::error!(
+        server_protocol_version = server.protocol_version,
+        client_protocol_version = PROTOCOL_VERSION,
+        server_build_identity = %server.build_identity,
+        ?release,
+        "the {found} Shaman server is of another release and speaks another wire"
+    );
+    let _ = events.send(ManagedEvent::AnotherRelease(release)).await;
+}
+
+/// Which side to update where `server` is of another release than this
+/// client: told by the build of the `shaman` the client starts, read on disk
+/// now, and by whose wire is the newer. A `shaman` that cannot be read is
+/// told as one of another build than the Server's.
+fn another_release(config: &ManagedClientConfig, server: &Health) -> AnotherRelease {
+    let on_disk_is_the_servers = crate::build_identity::for_executable(&config.server_executable)
+        .is_ok_and(|identity| identity == server.build_identity);
+    AnotherRelease::told(on_disk_is_the_servers, server.protocol_version)
+}
+
 enum ConnectionProbe {
     Pending,
     Ready(Box<ActiveConnection>),
-    Incompatible(u32),
+    /// A Server ready on a wire other than the client's.
+    Incompatible(Box<Health>),
     /// A Manual stop of this instance was recorded since the client's
     /// baseline.
     Stopped(uuid::Uuid),
@@ -486,7 +511,8 @@ enum ActiveStreamResult {
 
 enum ConnectionWait {
     Ready(Box<ActiveConnection>),
-    Incompatible(u32),
+    /// A Server ready on a wire other than the client's.
+    Incompatible(Box<Health>),
     TimedOut,
     /// A Manual stop of this instance was recorded since the client's
     /// baseline, which ends the wait as it ends the client.
@@ -516,8 +542,8 @@ async fn wait_for_protocol_compatible_connection(
         .await
         {
             ConnectionProbe::Ready(connection) => return ConnectionWait::Ready(connection),
-            ConnectionProbe::Incompatible(protocol_version) => {
-                return ConnectionWait::Incompatible(protocol_version);
+            ConnectionProbe::Incompatible(server) => {
+                return ConnectionWait::Incompatible(server);
             }
             ConnectionProbe::Stopped(stopped) => return ConnectionWait::Stopped(stopped),
             ConnectionProbe::Pending => {}
@@ -553,7 +579,7 @@ async fn probe_protocol_compatible_connection(
         return ConnectionProbe::Pending;
     }
     if health.protocol_version != PROTOCOL_VERSION {
-        return ConnectionProbe::Incompatible(health.protocol_version);
+        return ConnectionProbe::Incompatible(Box::new(health));
     }
     let Ok(streams) =
         open_managed_streams(http, &descriptor, deadline, config.startup_timeout).await

@@ -54,6 +54,7 @@ pub use shaman_client::{
 // What the managed Client hands a Client is the model's input, which the model defines beneath anything that finds a
 // Server (ADR-0084); it is named here too, where a Client has always found it.
 pub use shaman_client_model::{
+    another_release::AnotherRelease,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     session::SessionProjection,
 };

@@ -10,6 +10,8 @@
 
 use std::time::Duration;
 
+use crate::another_release::AnotherRelease;
+
 use shaman_protocol::{
     CheckoutStateChanged, Health, ModelCatalog, ServerShutdown, SessionCatalogSnapshot,
     SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
@@ -183,6 +185,10 @@ pub enum ManagedEvent {
     /// know, being newer than it, and it was passed over (ADR-0078).
     ChangeSkipped,
     Fatal(String),
+    /// The Server the managed Client recovered to is of another release, and
+    /// speaks a wire the Client does not: the Client follows no Server from
+    /// here, and says which side to update.
+    AnotherRelease(AnotherRelease),
 }
 
 impl ManagedEvent {

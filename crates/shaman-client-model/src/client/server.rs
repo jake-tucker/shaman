@@ -75,9 +75,13 @@ impl ClientModel {
         event: &ManagedEvent,
         worktree_intended: bool,
     ) -> Applied {
-        // A fatal error is the managed Client's own, whichever way it reached
-        // the Client, so it is the Client's own Server's to take.
-        let lifecycle_origin = if matches!(event, ManagedEvent::Fatal(_)) {
+        // A fatal error, and a Server of another release, are the managed
+        // Client's own, whichever way they reached the Client, so they are the
+        // Client's own Server's to take.
+        let lifecycle_origin = if matches!(
+            event,
+            ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_)
+        ) {
             &Outlook::Local
         } else {
             origin

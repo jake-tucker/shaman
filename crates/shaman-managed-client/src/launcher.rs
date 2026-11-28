@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 
+use shaman_client_model::another_release::AnotherRelease;
 use shaman_private_files::protect_current_user_file;
 
 use crate::{
@@ -155,14 +156,18 @@ pub(super) async fn ensure_server(
                 LifecycleState::Ready
                     if registration.health.protocol_version != PROTOCOL_VERSION =>
                 {
-                    return Err(startup_error(
-                        config,
-                        StartupFailure::WireDiffers,
-                        &format!(
-                            "registered Shaman server protocol version {} is incompatible with client protocol version {PROTOCOL_VERSION}",
-                            registration.health.protocol_version
-                        ),
-                    ));
+                    // The Server is of the build on disk, so this client is the one left behind:
+                    // its own executable was replaced since it started.
+                    tracing::error!(
+                        server_protocol_version = registration.health.protocol_version,
+                        client_protocol_version = PROTOCOL_VERSION,
+                        "the registered Shaman server is of the build this client launches, and speaks another wire"
+                    );
+                    return Err(StartupError {
+                        failure: StartupFailure::WireDiffers,
+                        message: AnotherRelease::Updated.in_a_terminal().to_owned(),
+                    }
+                    .into());
                 }
                 LifecycleState::Ready => return Ok(registration),
                 LifecycleState::Starting => {
@@ -413,7 +418,8 @@ pub enum StartupFailure {
     ReportedFailed,
     /// The Channel's Server is of the build the client launches, so it is not replaced, and speaks
     /// a wire other than the client's: the client was built from other source than the Server's
-    /// executable.
+    /// executable, which was replaced since the client started where the two are one `shaman`.
+    /// Its [`StartupError`] says so as [`AnotherRelease::Updated`] does in a terminal.
     WireDiffers,
     /// The Channel's Server was ready and did not open the streams a client attaches by.
     StreamsDidNotOpen,
@@ -421,7 +427,8 @@ pub enum StartupFailure {
 
 /// A connect that found no Server to attach to, for a [`StartupFailure`]. It says what happened
 /// and, where the Channel's log holds anything, the log's tail, as every connect's failure always
-/// has.
+/// has; but for [`StartupFailure::WireDiffers`], which no log or retry helps, and which says only
+/// which side to update.
 #[derive(Debug)]
 pub struct StartupError {
     failure: StartupFailure,

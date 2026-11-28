@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use shaman_protocol::{Outlook, ServerIdentity, ShutdownReason, UnreachableReason};
 
+use crate::another_release::AnotherRelease;
 use crate::events::{ManagedEvent, RecoveryStatus};
 
 #[cfg(test)]
@@ -45,6 +46,7 @@ pub struct Connection {
     /// context.
     manually_stopped: bool,
     fatal_error: Option<String>,
+    another_release: Option<AnotherRelease>,
 }
 
 /// What one event of the Client's own Server's lifecycle came to, where a
@@ -79,6 +81,12 @@ impl Connection {
         self.fatal_error.as_deref()
     }
 
+    /// Which side to update where the Server the managed Client recovered to
+    /// is of another release, until it connects again.
+    pub fn another_release(&self) -> Option<AnotherRelease> {
+        self.another_release
+    }
+
     /// Takes one event of the Client's own Server's lifecycle, heard from
     /// `origin`, and says what it came to. Only this machine's own Server has
     /// a lifecycle this Client follows, so anything of it heard from a
@@ -96,6 +104,7 @@ impl Connection {
                 self.end_recovery(&Outlook::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
+                self.another_release = None;
                 Lifecycle::Unmoved
             }
             ManagedEvent::Connected(health) => {
@@ -107,12 +116,14 @@ impl Connection {
                 self.end_recovery(&Outlook::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
+                self.another_release = None;
                 Lifecycle::Connected { replaced }
             }
             ManagedEvent::Recovering(status) => {
                 self.begin_recovery(Outlook::Local, status.clone());
                 self.manually_stopped = false;
                 self.fatal_error = None;
+                self.another_release = None;
                 Lifecycle::Unmoved
             }
             ManagedEvent::RemoteRecovered => {
@@ -124,12 +135,18 @@ impl Connection {
                     self.end_recovery(&Outlook::Local);
                     self.manually_stopped = true;
                     self.fatal_error = None;
+                    self.another_release = None;
                 }
                 Lifecycle::Unmoved
             }
             ManagedEvent::Fatal(error) => {
                 self.withhold_recovery(&Outlook::Local);
                 self.fatal_error = Some(error.clone());
+                Lifecycle::Unmoved
+            }
+            ManagedEvent::AnotherRelease(release) => {
+                self.withhold_recovery(&Outlook::Local);
+                self.another_release = Some(*release);
                 Lifecycle::Unmoved
             }
             _ => Lifecycle::Unmoved,
