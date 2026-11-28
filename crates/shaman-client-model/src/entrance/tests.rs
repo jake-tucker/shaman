@@ -838,3 +838,64 @@ fn the_leader_stands_across_a_replaced_server() {
 
     assert_eq!(model.composer_mode(), ComposerMode::Leader);
 }
+
+fn attach(model: &mut ClientModel, session: &SessionSnapshot) -> Applied {
+    let target = model.in_outlook(session.session.id);
+    act(model, ReaderAct::OpenSession(target));
+    apply(
+        model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            moment: moment(),
+        },
+    )
+}
+
+#[test]
+fn attaching_a_root_session_asks_to_view_it_and_a_subagents_asks_nothing() {
+    let mut model = model();
+    let root_session = snapshot();
+
+    assert_eq!(
+        attach(&mut model, &root_session).transition,
+        ClientTransition::ViewSession(model.in_outlook(root_session.session.id))
+    );
+
+    let mut child = snapshot();
+    child.session.parent = Some(root_session.session.id);
+    assert_eq!(
+        attach(&mut model, &child).transition,
+        ClientTransition::Continue
+    );
+}
+
+#[test]
+fn attaching_one_session_over_another_asks_to_view_the_one_attached() {
+    let first = snapshot();
+    let second = snapshot();
+    let mut model = open_on(&first);
+
+    assert_eq!(
+        attach(&mut model, &second).transition,
+        ClientTransition::ViewSession(model.in_outlook(second.session.id))
+    );
+}
+
+#[test]
+fn opening_the_landing_passes_over_what_the_left_sessions_stream_still_sends() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    write(&mut model, "left behind");
+
+    let applied = act(&mut model, ReaderAct::OpenLanding);
+    assert!(applied.left);
+    assert!(model.drafts().is_empty(&DraftKey::Landing));
+
+    let mut later = session.clone();
+    later.revision = shaman_protocol::SessionRevision(2);
+    let taken = land(&mut model, &later)
+        .taken
+        .expect("a stream event is taken");
+    assert!(!taken.landed, "the left Session's stream is passed over");
+    assert!(model.open().route().is_none());
+}

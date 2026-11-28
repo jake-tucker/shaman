@@ -199,8 +199,6 @@ pub enum ReaderAct {
     Disclose(Disclosure),
     /// Open `target` as the main view's Session, before anything of it loads.
     OpenSession(SessionReference),
-    /// Leave the Session the main view has open, or is on its way to.
-    LeaveSession,
     /// Open the Landing with a cleared composer.
     OpenLanding,
     /// Turn the Client toward another Server.
@@ -601,14 +599,6 @@ impl ClientModel {
                 Applied::default()
             }
             ReaderAct::OpenSession(target) => Applied::releasing(self.open_session(target)),
-            ReaderAct::LeaveSession => {
-                let (left, released) = self.leave_session();
-                Applied {
-                    left,
-                    released,
-                    ..Applied::default()
-                }
-            }
             ReaderAct::OpenLanding => {
                 let (left, released) = self.open_landing();
                 Applied {

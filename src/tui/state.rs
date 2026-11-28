@@ -2838,7 +2838,7 @@ impl TuiState {
         session
     }
 
-    fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<()> {
+    fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<SessionEventTaken> {
         let reference = self.model.in_outlook(snapshot.session.id);
         for questionnaire in super::questionnaire::pending(&snapshot) {
             self.questionnaires
@@ -2848,7 +2848,7 @@ impl TuiState {
         // answered by the Session it lands.
         self.let_go_of_any_claim();
         let taken = self.model.take_attached(snapshot)?;
-        self.finish_landing(taken).map(drop)
+        self.finish_landing(taken)
     }
 
     /// What a Session landing as the main view's sets off in the TUI, once
@@ -8984,6 +8984,10 @@ impl Application {
         if let Some(session) = applied.opens_move_picker {
             return self.open_move_picker(session);
         }
+        // A Move asked is done with every picker that led toward one.
+        if matches!(applied.transition, ClientTransition::MoveSession { .. }) {
+            self.state.close_move_pickers();
+        }
         application_transition(applied.transition)
     }
 
@@ -9625,19 +9629,18 @@ impl Application {
     ) -> Result<ApplicationTransition> {
         let closes_picker = self.state.session_picker.attaching_to(&reference);
         let answers_sidebar = self.state.sidebar.attaching_to(&reference);
-        let views_root = !snapshot.session.is_subagent();
-        self.state.apply_attached_session(snapshot)?;
+        let taken = self.state.apply_attached_session(snapshot)?;
         if closes_picker {
             self.state.session_picker.close();
         }
         if answers_sidebar {
             self.state.sidebar.finish_attach();
         }
-        Ok(if views_root {
-            ApplicationTransition::ViewSession(reference)
-        } else {
-            ApplicationTransition::Continue
-        })
+        // The model answers the viewing of the Session attached, a root.
+        Ok(taken.viewed.map_or(
+            ApplicationTransition::Continue,
+            ApplicationTransition::ViewSession,
+        ))
     }
 
     fn fail_open_session_attach(&mut self, error: String) -> ApplicationTransition {

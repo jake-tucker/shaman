@@ -31,7 +31,7 @@
 //! [`client::ClientModel::apply`] ([`entrance`]), which takes an event and
 //! says what to ask of a Server next.
 
-pub mod agent_selection;
+mod agent_selection;
 pub mod chord;
 pub mod client;
 pub mod commands;

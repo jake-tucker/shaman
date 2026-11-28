@@ -62,13 +62,21 @@ impl ClientModel {
 
     /// The first step of the Session the route attached to landing: what its
     /// stream sends is taken again from here, and the snapshot is taken as a
-    /// landing is.
+    /// landing is. The Session attached is the one to report Viewed, where it
+    /// is a root: a Subagent's is never reported so.
     pub fn take_attached(
         &mut self,
         snapshot: SessionSnapshot,
     ) -> Result<SessionEventTaken, UpdateRefused> {
         self.unblock_session_events();
-        self.take_landing(SessionEvent::snapshot(snapshot))
+        let root = !snapshot.session.is_subagent();
+        let mut taken = self.take_landing(SessionEvent::snapshot(snapshot))?;
+        taken.viewed = taken
+            .hydrated
+            .as_ref()
+            .filter(|_| root)
+            .map(|hydrated| hydrated.reference.clone());
+        Ok(taken)
     }
 
     /// The second step of a landing, once a Client's own work on it is done:
