@@ -20,8 +20,7 @@ than assuming POSIX: `Path::is_absolute` is platform-defined, so `/home/user` is
 that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
 - A crate outside the default members is not built by the workspace's checks, so check it by name: `cargo clippy
 --locked -p <crate> --all-targets -- -D warnings` and `cargo nextest run --locked -p <crate>`. The desktop app,
-`shaman-desktop`, is one; `crates/shaman-desktop/AGENTS.md` says how to draw its scenes, take their pictures and run
-its checks.
+`shaman-desktop`, is one; see `crates/shaman-desktop/AGENTS.md`.
 - Run tests with `cargo nextest run` (parallelizes across test binaries and reports per-test timings); `cargo test` also works. Tests must not wait out production-scale delays: timing constants (timeouts, backoff, keepalive) are injectable via builders such as `ManagedClientConfig::with_startup_timeout`, `ServerTimings`, and `CodexRuntime::with_interrupt_request_timeout`, so inject millisecond-scale values instead of sleeping. On macOS, `scripts/test-on-ramdisk.sh` runs the same suite faster, with TMPDIR on a RAM disk. Tests reach loopback Servers through `support::loopback_client()` (`runtime::loopback_http_client()` in `src`), which skips the system HTTP proxy lookup that costs `reqwest::Client::new()` most of a second per test process on macOS.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
 - Use conventional commits

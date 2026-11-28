@@ -26,16 +26,18 @@ Two more checks run in CI (`.github/workflows/desktop.yml`) and can be run by ha
 SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
   cargo nextest run --locked -p shaman-desktop --run-ignored only -E 'binary(smoke)'
 
-# The release executable refuses every argument, Rune's own flags included (its `tooling` feature is off).
+# The argument tests against a release build, which is what ships.
 cargo nextest run --locked --release -p shaman-desktop -E 'binary(arguments)'
 
-# Rune's pin agrees with itself (Python 3.11 or newer).
+# Rune's pin agrees with itself. Needs Python 3.11 or newer: `PYTHON=/path/to/python3.12` names one where `python3`
+# is older.
 crates/shaman-desktop/ci/check-rune-pins.sh
 ```
 
 `desktop.yml` runs on a pull request touching this crate, a crate it depends on, the root `Cargo.toml`, `Cargo.lock`
-or `rust-toolchain.toml`. When this crate comes to depend on another crate of the workspace, add that crate to the
-workflow's `paths`: `tests/workflow.rs` fails until you do.
+or `rust-toolchain.toml`. When this crate comes to depend on another crate of the workspace, directly or through
+another, add that crate to the workflow's `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships
+depends on the root package; a test may take `shaman` as a dev-dependency, and then `src/**` joins the paths.
 
 ## Running the window
 
@@ -43,10 +45,10 @@ workflow's `paths`: `tests/workflow.rs` fails until you do.
 cargo run -p shaman-desktop
 ```
 
-A debug build serves the `debug` Channel, as `shaman` does, and `SHAMAN_CHANNEL` names another. The executable takes no
-argument of its own: anything Rune does not take is refused with exit code 2 before any window opens, and a release
-build, where Rune takes nothing, refuses every argument. A second launch on the same Channel hands itself to the window
-already open (`rune::single_instance`) and exits.
+The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-managed-client`): `SHAMAN_CHANNEL`, else
+`debug` in a debug build. The executable takes no argument of its own: anything Rune does not take is refused with exit
+code 2 before any window opens. A second launch on the same Channel hands itself to the window already open
+(`rune::single_instance`) and exits.
 
 ## Scenes and pictures
 
@@ -83,7 +85,8 @@ of the view's contract; a control is also checked for its role and label, which 
 tree is stored and compared. See `window::tests` for the shape:
 
 ```rust
-let mut rt = app(Window::opening("debug".to_owned())).headless_runtime(SIZE, Env::new(dark, 2.0));
+let channel = Channel::new("debug").unwrap();
+let mut rt = app(Window::opening(channel)).headless_runtime(SIZE, Env::new(dark, 2.0));
 scenes::scene("windows")(&mut rt.state);
 rt.frame(0.0);                                          // builds and lays out the view
 let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-title")).unwrap();
@@ -108,22 +111,32 @@ app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/
   platform's room at rest, which a test on each platform holds to Rune's report there.
 - **Each OS service the app calls goes through an interface of its own** in [`src/os.rs`](src/os.rs), with the one
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
-  requested of it. The single-instance claim is the first; Notifications, files dropped in, the App icon, revealing a
+  requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
+  scene whose handlers reach a service can be handed one too. The single-instance claim is the first; Notifications, files dropped in, the App icon, revealing a
   file and opening a link join it.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window.
 - **Colours and type come from [`src/theme.rs`](src/theme.rs)**; views build none of their own.
-- **A released executable** has Rune's `tooling` feature off, holds no scenes and takes no argument. A debug build is a
-  console executable on Windows so `--snap` and `--tree` print; a release build is a windows-subsystem one.
+- **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
+  argument, and holds no scenes. A debug build is a console executable on Windows so `--snap` and `--tree` print; a
+  release build is a windows-subsystem one.
 
 ## Rune's pin
 
-Shaman stays on one git revision of Rune's `dev` branch: the `rune` and `rune-kit` lines in this crate's `Cargo.toml`
-and the eight `[patch.crates-io]` entries in the workspace's root `Cargo.toml` (`winit`, `sctk-adwaita`,
-`parley_engine`, `wgpu-hal`, `naga` and three `accesskit_*` crates), which Rune needs because Cargo does not inherit a
-dependency's patches. Every one names the same revision, and the patches are exactly the list in Rune's root
-`Cargo.toml` at that revision; `ci/check-rune-pins.sh` checks both with `ci/check_rune_pins.py`, a copy of Rune's own
-`scripts/check_rune_pins.py`. Shaman never adds a `[patch]` entry of its own beside Rune's, and nobody edits
-`Cargo.lock` by hand: a resolve that would need it is fixed at its cause or with `cargo update --precise`.
+Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it (`rune`,
+and `rune-kit` beside it, so a bump rewrites one more line than the spec's nine), and so does every `[patch.crates-io]`
+entry in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a dependency's patches. The
+patches are exactly the list in Rune's root `Cargo.toml` at that revision. `ci/check-rune-pins.sh` checks all of this
+with `ci/check_rune_pins.py`, a copy of Rune's own `scripts/check_rune_pins.py`. Shaman never adds a `[patch]` entry of
+its own beside Rune's, and nobody edits `Cargo.lock` by hand: a resolve that would need it is fixed at its cause or with
+`cargo update --precise`.
+
+Rune's manifests understate what it needs, and its own `Cargo.lock` is the truth. So every crate both locks hold is
+raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version. Two exceptions stand:
+
+- `unicode-width` stays at 0.2.0 below Rune's 0.2.2. `ratatui` 0.29, the TUI's, requires exactly 0.2.0, as Shaman's
+  own manifest does for the widths the TUI measures with; it moves when `ratatui` does.
+- `wasm-bindgen` and the crates that pin it exactly (`js-sys`, `web-sys`, `wasm-bindgen-futures` and its macros) can
+  only move together, so they stand one patch above Rune's 0.2.129. Nothing native builds them.
 
 The pin moves to the newest commit on Rune's `dev` whose own CI passed (`gh run list -R anomalyco/rune --branch dev
 --event push`). Where Rune breaks or lacks something, work around it here if that is cheap, with a comment naming what
