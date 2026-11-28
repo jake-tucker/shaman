@@ -493,7 +493,7 @@ impl SessionCommands {
             .await
     }
 
-    /// The patches the Session's File Change `activity_id` keeps (ADR-0085).
+    /// The diffs the Session's File Change `activity_id` keeps (ADR-0085).
     /// A Server from before it kept any knows no such route, and is read as
     /// keeping none, as a File Change recorded before then is.
     pub async fn file_change_diffs(
@@ -501,10 +501,7 @@ impl SessionCommands {
         session_id: SessionId,
         activity_id: crate::protocol::ActivityId,
     ) -> Result<crate::protocol::FileChangeDiffs> {
-        let path = session_path(
-            session_id,
-            &format!("/activities/{}/diffs", segment(activity_id)),
-        );
+        let path = crate::protocol::file_change_diffs_path(session_id, activity_id);
         match self.get_json(&path, "File Change diffs").await {
             Err(error)
                 if error
@@ -1240,7 +1237,7 @@ mod tests {
             r#"{"revision":2,"files":[{"path":"a.rs","patch":"--- a/a.rs\n+++ b/a.rs\n"}]}"#,
         ))
         .await
-        .expect("a Server's patches are read");
+        .expect("a Server's diffs are read");
         assert_eq!(kept.revision, 2);
         assert_eq!(kept.files[0].path, std::path::PathBuf::from("a.rs"));
 

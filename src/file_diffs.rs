@@ -100,12 +100,12 @@ pub(crate) fn keep(reported: &[ReportedFileDiff]) -> KeptDiffs {
             Some(_) => (None, Some(DiffNotKept::TooLarge)),
             None => (None, None),
         };
-        kept.summaries.push(FileDiffSummary {
-            path: built.path.clone(),
-            kept: text.is_some(),
-            added: built.added,
-            removed: built.removed,
-            not_kept,
+        kept.summaries.push(match (&text, not_kept) {
+            (Some(_), _) => FileDiffSummary::kept(&built.path, built.added, built.removed),
+            (None, Some(reason)) => {
+                FileDiffSummary::not_kept_because(&built.path, built.added, built.removed, reason)
+            }
+            (None, None) => FileDiffSummary::not_kept(&built.path, built.added, built.removed),
         });
         if let Some(text) = text {
             total += text.len();
@@ -330,20 +330,22 @@ mod tests {
     }
 
     fn summary(path: &str, kept: bool, added: u32, removed: u32) -> FileDiffSummary {
-        FileDiffSummary {
-            path: path.into(),
-            kept,
-            added,
-            removed,
-            not_kept: None,
+        if kept {
+            FileDiffSummary::kept(path, added, removed)
+        } else {
+            FileDiffSummary::not_kept(path, added, removed)
         }
     }
 
     fn too_large(path: &str, added: u32) -> FileDiffSummary {
-        FileDiffSummary {
-            not_kept: Some(DiffNotKept::TooLarge),
-            ..summary(path, false, added, 0)
-        }
+        FileDiffSummary::not_kept_because(path, added, 0, DiffNotKept::TooLarge)
+    }
+
+    /// The limits as B1 gives them.
+    #[test]
+    fn the_limits_are_256_kib_for_one_file_and_1_mib_for_one_file_change() {
+        assert_eq!(MAX_FILE_PATCH_BYTES, 262_144);
+        assert_eq!(MAX_FILE_CHANGE_PATCH_BYTES, 1_048_576);
     }
 
     fn diff(path: &str, patch: &str) -> FileDiff {
@@ -564,7 +566,7 @@ mod tests {
 
         let fits = keep(&[filled.to_vec(), vec![created_of_length("5.txt", 100)]].concat());
         assert!(
-            fits.summaries.iter().all(|file| file.kept),
+            fits.summaries.iter().all(FileDiffSummary::is_kept),
             "{:?}",
             fits.summaries
         );
@@ -588,7 +590,7 @@ mod tests {
             .concat(),
         );
         assert_eq!(over.summaries[4], too_large("5.txt", 1));
-        assert!(over.summaries[5].kept);
+        assert!(over.summaries[5].is_kept());
         assert_eq!(
             over.diffs
                 .iter()
@@ -609,7 +611,7 @@ mod tests {
         ]);
 
         assert_eq!(kept.summaries[0], too_large("large.txt", 1));
-        assert!(kept.summaries[1..].iter().all(|file| file.kept));
+        assert!(kept.summaries[1..].iter().all(FileDiffSummary::is_kept));
     }
 
     #[test]

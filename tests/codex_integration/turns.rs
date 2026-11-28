@@ -560,14 +560,14 @@ async fn scripted_codex_runs_initial_prompt_through_stdio_and_session_sse() {
         "Codex file-change updates must update one transcript row"
     );
     // Codex's completed item holds what it made: the created and deleted
-    // files' whole texts, kept as patches under the Server's own header, and
+    // files' whole texts, kept as diffs under the Server's own header, and
     // an update whose report has no hunk, which keeps no diff.
-    let patches = client
+    let diffs = client
         .file_change_diffs(created.session.id, *file_change_activity_id)
         .await
         .expect("ask for the File Change's diffs");
     assert_eq!(
-        patches
+        diffs
             .files
             .iter()
             .map(|file| (

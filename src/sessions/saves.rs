@@ -57,6 +57,11 @@ impl SessionStoreState {
     /// carries an act naming it, so the act finds it stored. A Session that
     /// cannot be encoded keeps owing its save, and the take says why.
     pub(super) fn take_saves(&mut self, only: Option<&HashSet<SessionId>>) -> TakenSaves {
+        // What a save that has landed since the last take wrote of a settled
+        // File Change's diffs, storage now answers for.
+        for record in self.sessions.values_mut() {
+            record.let_go_of_landed_diffs();
+        }
         let owing = self
             .sessions
             .iter()

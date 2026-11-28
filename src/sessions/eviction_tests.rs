@@ -12,9 +12,11 @@ use super::{
     DeliveredTurnStatus, ProviderActors, ProviderTurnOutcome, Released, SessionStore, StoreOutcome,
 };
 use crate::{
+    file_diffs::{ReportedDiffBody, ReportedFileDiff},
     protocol::{
-        AdmitPromptRequest, AttachmentDescriptor, CreateSessionRequest, InitialPrompt, Message,
-        MessageId, MessageRole, MessageStatus, PromptDelivery, PromptId, SessionChange, SessionId,
+        Activity, ActivityId, ActivityStatus, AdmitPromptRequest, AttachmentDescriptor,
+        CreateSessionRequest, FileChange, FileChangeDiffs, InitialPrompt, Message, MessageId,
+        MessageRole, MessageStatus, PromptDelivery, PromptId, SessionChange, SessionId,
         SessionListItem, SessionSnapshot, TurnId,
     },
     provider::{ProviderSubagentId, ProviderWatchId},
@@ -940,22 +942,21 @@ async fn a_tree_whose_subagents_intervention_has_closed_is_evicted_once_idle() {
     writer.shutdown().await.unwrap();
 }
 
-/// The diffs a Session's File Changes recorded are held only until its tree
-/// is evicted, and a File Change read in again reads its diffs from storage.
-#[tokio::test]
-async fn an_evicted_session_holds_none_of_its_diffs_and_reads_them_from_storage() {
-    use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
-    use crate::protocol::{Activity, ActivityId, ActivityStatus, FileChange};
+/// A store whose writer takes no idle tick of its own, so a test says when
+/// each save is taken and landed.
+async fn store_ticking_never(data_dir: &Path) -> (StorageRepository, StorageWriter, SessionStore) {
+    store_over(
+        StorageRepository::open(data_dir)
+            .await
+            .unwrap()
+            .with_idle_flush_delay(Duration::from_secs(60 * 60)),
+    )
+    .await
+}
 
-    let data_dir = tempfile::tempdir().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let (repository, writer, store) = store(data_dir.path()).await;
-    let (session_id, turn_id) = working(&store, workspace.path());
+/// A File Change of `turn_id` added to `session_id`, at work.
+fn file_change(store: &SessionStore, session_id: SessionId, turn_id: TurnId) -> ActivityId {
     let activity_id = ActivityId::new();
-    let change = FileChange::Update {
-        path: "src/lib.rs".into(),
-        moved_to: None,
-    };
     store
         .publish(
             session_id,
@@ -964,18 +965,30 @@ async fn an_evicted_session_holds_none_of_its_diffs_and_reads_them_from_storage(
                     id: activity_id,
                     turn_id,
                     status: ActivityStatus::Active,
-                    changes: vec![change.clone()],
+                    changes: vec![lib_rs()],
                     diff_summary: None,
                 },
             }],
         )
         .unwrap();
+    activity_id
+}
+
+fn lib_rs() -> FileChange {
+    FileChange::Update {
+        path: "src/lib.rs".into(),
+        moved_to: None,
+    }
+}
+
+/// Records the diffs of the File Change `activity_id`, settling it made.
+fn made(store: &SessionStore, session_id: SessionId, activity_id: ActivityId) -> FileChangeDiffs {
     store
         .publish_file_change_diffs(
             session_id,
             activity_id,
             &[ReportedFileDiff {
-                change,
+                change: lib_rs(),
                 body: ReportedDiffBody::Hunks("@@ -1 +1 @@\n-a\n+b\n".to_owned()),
             }],
             vec![SessionChange::FileChangeStatusChanged {
@@ -984,30 +997,156 @@ async fn an_evicted_session_holds_none_of_its_diffs_and_reads_them_from_storage(
             }],
         )
         .unwrap();
-    let super::HeldFileChangeDiffs::Here(recorded) =
-        store.file_change_diffs(session_id, activity_id)
-    else {
-        panic!("diffs recorded in this process are held");
-    };
-    assert_eq!(recorded.revision, 1);
-    settle(&store, session_id, turn_id);
+    store.state.lock().unwrap().sessions[&session_id].file_diffs[&activity_id]
+        .diffs()
+        .clone()
+}
 
+/// How many File Changes' diffs `session_id` holds in memory.
+fn held(store: &SessionStore, session_id: SessionId) -> usize {
+    store.state.lock().unwrap().sessions[&session_id]
+        .file_diffs
+        .len()
+}
+
+/// Takes what every Session owes storage, as the writer's idle tick does,
+/// without landing it; letting go first of what landed saves wrote.
+fn take(store: &SessionStore) -> Vec<crate::storage::SessionSave> {
+    store.state.lock().unwrap().take_saves(None).saves
+}
+
+async fn answered(
+    store: &SessionStore,
+    session_id: SessionId,
+    activity_id: ActivityId,
+) -> FileChangeDiffs {
+    store
+        .file_change_diffs(session_id, activity_id)
+        .await
+        .unwrap()
+        .expect("the Session is held")
+}
+
+/// A settled File Change's diffs are held until the save writing them has
+/// landed, answered from memory until then and from storage after; an open
+/// one's stay held.
+#[tokio::test]
+async fn a_file_changes_diffs_are_held_until_it_settles_and_their_save_lands() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store_ticking_never(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    let settled = file_change(&store, session_id, turn_id);
+    let recorded = made(&store, session_id, settled);
+    let open = file_change(&store, session_id, turn_id);
+    store
+        .publish_file_change_diffs(
+            session_id,
+            open,
+            &[ReportedFileDiff {
+                change: lib_rs(),
+                body: ReportedDiffBody::Hunks("@@ -1 +1 @@\n-b\n+c\n".to_owned()),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(held(&store, session_id), 2);
+
+    // Taken and queued, not yet landed: still answered from memory.
+    let saves = take(&store);
+    assert!(!saves.is_empty());
+    assert!(take(&store).is_empty(), "nothing more is owed");
+    assert_eq!(held(&store, session_id), 2, "no save has landed");
+    assert_eq!(answered(&store, session_id, settled).await, recorded);
+    assert_eq!(
+        repository
+            .file_change_diffs(session_id, settled)
+            .await
+            .unwrap(),
+        None,
+        "storage has yet to take them"
+    );
+
+    assert!(store.storage.save(saves).unwrap(), "the save lands");
+    take(&store);
+    assert_eq!(
+        held(&store, session_id),
+        1,
+        "the settled File Change's are let go, the open one's kept"
+    );
+    assert!(
+        store.state.lock().unwrap().sessions[&session_id]
+            .file_diffs
+            .contains_key(&open)
+    );
+    assert_eq!(
+        answered(&store, session_id, settled).await,
+        recorded,
+        "answered from storage now"
+    );
+
+    // An evicted Session holds none, and reading it in reads none back.
+    settle(&store, session_id, turn_id);
+    save_now(&store, session_id);
     assert_eq!(
         store.evict_idle_trees(Duration::ZERO, &NoActors).await,
         vec![session_id]
     );
-    let held = |store: &SessionStore| {
-        let state = store.state.lock().unwrap();
-        state.sessions[&session_id].file_diffs.len()
-    };
-    assert_eq!(held(&store), 0, "an evicted Session holds no diffs");
-
+    assert_eq!(held(&store, session_id), 0);
     store.hydrate(session_id).await.unwrap();
-    assert_eq!(held(&store), 0, "reading the history in reads no diffs");
-    assert!(matches!(
-        store.file_change_diffs(session_id, activity_id),
-        super::HeldFileChangeDiffs::InStorage
-    ));
+    assert_eq!(
+        held(&store, session_id),
+        0,
+        "reading the history in reads none"
+    );
+    assert_eq!(answered(&store, session_id, settled).await, recorded);
+    assert_eq!(
+        answered(&store, session_id, ActivityId::new()).await,
+        FileChangeDiffs::default(),
+        "what keeps none is answered with none"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// A save storage refuses is tried again, and the diffs it carries stay
+/// held, and answered, until it lands.
+#[tokio::test]
+async fn a_refused_save_lets_go_of_no_diff_until_it_lands() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store_ticking_never(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    save_now(&store, session_id);
+    let activity_id = file_change(&store, session_id, turn_id);
+    let recorded = made(&store, session_id, activity_id);
+    database(data_dir.path())
+        .batch_execute(
+            "CREATE TRIGGER refuse_diffs BEFORE INSERT ON file_change_diffs \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    assert!(
+        !store.storage.save(take(&store)).unwrap(),
+        "storage refuses it"
+    );
+    take(&store);
+    assert_eq!(
+        held(&store, session_id),
+        1,
+        "the refused save has not landed"
+    );
+    assert_eq!(answered(&store, session_id, activity_id).await, recorded);
+
+    database(data_dir.path())
+        .batch_execute("DROP TRIGGER refuse_diffs;")
+        .unwrap();
+    assert!(
+        store.storage.save(Vec::new()).unwrap(),
+        "it lands when tried again"
+    );
+    take(&store);
+    assert_eq!(held(&store, session_id), 0);
     assert_eq!(
         repository
             .file_change_diffs(session_id, activity_id)
@@ -1015,12 +1154,47 @@ async fn an_evicted_session_holds_none_of_its_diffs_and_reads_them_from_storage(
             .unwrap(),
         Some(recorded)
     );
-    assert!(
-        matches!(
-            store.file_change_diffs(session_id, ActivityId::new()),
-            super::HeldFileChangeDiffs::Here(none) if none.files.is_empty()
-        ),
-        "what keeps no diff is answered without asking storage"
-    );
     writer.shutdown().await.unwrap();
+}
+
+/// A save storage is found out of step with is let go, and the diffs it
+/// carried stay held for the Session's save written whole.
+#[tokio::test]
+async fn a_save_out_of_step_lets_go_of_no_diff_and_the_whole_save_writes_it() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store_ticking_never(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    let activity_id = file_change(&store, session_id, turn_id);
+    save_now(&store, session_id);
+    // Storage loses the File Change's row, so the save settling it finds
+    // nothing to build on.
+    database(data_dir.path())
+        .batch_execute(&format!(
+            "DELETE FROM activities WHERE id = '{activity_id}';"
+        ))
+        .unwrap();
+    let recorded = made(&store, session_id, activity_id);
+
+    store.storage.save(take(&store)).unwrap();
+    take(&store);
+    assert_eq!(held(&store, session_id), 1, "the save let go never landed");
+    assert_eq!(answered(&store, session_id, activity_id).await, recorded);
+    assert_eq!(
+        repository
+            .file_change_diffs(session_id, activity_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Stopping, the writer takes the Session's save written whole.
+    writer.shutdown().await.unwrap();
+    assert_eq!(
+        repository
+            .file_change_diffs(session_id, activity_id)
+            .await
+            .unwrap(),
+        Some(recorded)
+    );
 }

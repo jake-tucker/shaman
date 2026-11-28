@@ -46,10 +46,12 @@ fn turn(thread: &str, turn: &str) -> NativeCorrelation {
     correlation
 }
 
-/// What one File Change's reports came to, as its expected file spells it.
+/// What one File Change's reports came to, as its expected file spells it:
+/// each proposal in turn, so one made of what Codex streams as the model
+/// writes the patch would show.
 #[derive(Default)]
 struct Reported {
-    proposed: Option<Value>,
+    proposed: Vec<Value>,
     settled: Option<&'static str>,
     reported: Option<Value>,
 }
@@ -111,7 +113,7 @@ fn run(path: &Path) -> Value {
             let reported = &mut by_item[position].2;
             match event.event {
                 ProviderEvent::FileChangeProposed { diffs, .. } => {
-                    reported.proposed = Some(kept(&diffs));
+                    reported.proposed.push(kept(&diffs));
                 }
                 ProviderEvent::FileChangeCompleted { status, diffs, .. } => {
                     reported.settled = Some(match status {

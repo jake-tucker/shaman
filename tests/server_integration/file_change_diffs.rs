@@ -88,11 +88,11 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
             activity_id,
             "{way}: the Activity says it keeps diffs"
         );
-        let patches = client
+        let diffs = client
             .file_change_diffs(session_id, activity_id)
             .await
             .unwrap_or_else(|error| panic!("{way}: {error:#}"));
-        assert_eq!(patches, expected, "{way}");
+        assert_eq!(diffs, expected, "{way}");
     }
 
     // A Serving Server answers a route it lacks with a bare not-found, as one

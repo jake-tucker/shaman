@@ -7551,7 +7551,7 @@ pub enum SessionChange {
         status: ActivityStatus,
     },
     /// What a File Change's Activity says of its diffs, in place of what it
-    /// said before: the patches the Server keeps for it have changed, and a
+    /// said before: the diffs the Server keeps for it have changed, and a
     /// Client holding them asks again.
     FileChangeDiffSummaryChanged {
         activity_id: ActivityId,

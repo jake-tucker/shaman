@@ -12,8 +12,8 @@ use anyhow::anyhow;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::protocol::{
-    ActivityId, AgentSelection, AgentSelectionOperationId, ExecutionDirectory, FileChangeDiffs,
-    PromptId, PromptOrder, ProviderId, Session, SessionCatalogChange, SessionCatalogSnapshot,
+    ActivityId, AgentSelection, AgentSelectionOperationId, ExecutionDirectory, PromptId,
+    PromptOrder, ProviderId, Session, SessionCatalogChange, SessionCatalogSnapshot,
     SessionCatalogUpdate, SessionId, SessionListItem, SessionSnapshot, SessionSummary,
     SessionTimestamp, SessionUpdate, SettingsSnapshot, TurnId, ViewSessionOperationId, Workspace,
     WorkspaceId,
@@ -40,7 +40,6 @@ pub(crate) use eviction::{
 #[cfg(test)]
 mod eviction_tests;
 mod file_diffs;
-pub(crate) use file_diffs::HeldFileChangeDiffs;
 mod hydration;
 mod outline;
 mod output;
@@ -305,11 +304,12 @@ struct SessionRecord {
     /// nor is the penalty.
     lapse_rates: Option<prompt_cache::LapseRates>,
     snapshot: SessionSnapshot,
-    /// The diffs recorded for the Session's File Changes since its history
-    /// was read in, by their Activities, whose summaries say of them only
-    /// what a closed row needs (ADR-0085). Its saves write them, and they go
-    /// as it is evicted; those recorded before are read from storage.
-    file_diffs: HashMap<ActivityId, FileChangeDiffs>,
+    /// The diffs of the Session's File Changes held in memory, by their
+    /// Activities, whose summaries say of them only what a closed row needs
+    /// (ADR-0085): each from when it is recorded until its File Change has
+    /// settled and a save that writes it has landed, and none once the
+    /// Session is evicted. Storage answers for the rest.
+    file_diffs: HashMap<ActivityId, crate::storage::HeldDiffs>,
     summary: SessionSummary,
     updates: broadcast::Sender<SessionUpdate>,
     next_prompt_order: PromptOrder,

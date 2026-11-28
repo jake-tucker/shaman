@@ -20,6 +20,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -46,8 +50,59 @@ pub(crate) struct SessionRows<'a> {
     /// Where the Session's Agent last worked, while it is owed the note of a
     /// Move (ADR 0059).
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
-    /// The patches its File Changes keep, by their Activities (ADR-0085).
-    pub(crate) file_diffs: &'a HashMap<ActivityId, FileChangeDiffs>,
+    /// The diffs of its File Changes it holds, by their Activities
+    /// (ADR-0085).
+    pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,
+}
+
+/// Whether a save has landed: shared between the Session it was taken from
+/// and the writer, which sets it once storage has taken the save.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SaveLanded(Arc<AtomicBool>);
+
+impl SaveLanded {
+    pub(crate) fn has_landed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// One File Change's diffs as its Session holds them, from when they are
+/// recorded until the save that writes them has landed and the File Change
+/// has settled, by when storage is where they are read from (ADR-0085).
+#[derive(Debug)]
+pub(crate) struct HeldDiffs {
+    diffs: FileChangeDiffs,
+    /// The latest save taken that writes these diffs; none while they wait
+    /// for one.
+    saved_by: Option<SaveLanded>,
+}
+
+impl HeldDiffs {
+    /// Diffs just recorded, which no save has yet been taken to write.
+    pub(crate) fn recorded(diffs: FileChangeDiffs) -> Self {
+        Self {
+            diffs,
+            saved_by: None,
+        }
+    }
+
+    pub(crate) fn diffs(&self) -> &FileChangeDiffs {
+        &self.diffs
+    }
+
+    /// Notes that `save`, just taken, writes these diffs.
+    pub(crate) fn saved_by(&mut self, save: SaveLanded) {
+        self.saved_by = Some(save);
+    }
+
+    /// Whether storage has taken these diffs, so they may be read from it.
+    pub(crate) fn landed(&self) -> bool {
+        self.saved_by.as_ref().is_some_and(SaveLanded::has_landed)
+    }
 }
 
 /// What one Session owes storage: whether it owes a save at all, which of its
@@ -246,6 +301,7 @@ impl Unsaved {
         Ok(Some(SessionSave {
             rows,
             acts: std::mem::take(&mut self.acts),
+            landed: SaveLanded::default(),
         }))
     }
 }
@@ -342,8 +398,8 @@ pub(super) struct UnsavedRows {
     pub(super) turns: BTreeSet<usize>,
     pub(super) messages: BTreeSet<usize>,
     pub(super) activities: BTreeSet<usize>,
-    /// The File Changes whose patches were replaced since storage took them,
-    /// new to storage or not: a File Change's patches are written whole,
+    /// The File Changes whose diffs were replaced since storage took them,
+    /// new to storage or not: a File Change's diffs are written whole,
     /// wherever its row stands.
     pub(super) file_diffs: HashSet<ActivityId>,
 }

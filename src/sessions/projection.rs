@@ -902,14 +902,18 @@ impl SessionRecord {
     /// history: `None` where it owes none. One that cannot be encoded keeps
     /// owing it, and says why.
     pub(super) fn take_save(&mut self) -> Result<Option<SessionSave>, StorageError> {
-        self.unsaved.take(SessionRows {
+        let save = self.unsaved.take(SessionRows {
             summary: &self.summary,
             snapshot: &self.snapshot,
             subagent_identity: self.subagent_identity.as_ref(),
             brokered: self.brokered,
             moved_from: self.moved_from.as_ref(),
             file_diffs: &self.file_diffs,
-        })
+        })?;
+        if let Some(save) = &save {
+            self.note_diffs_saved(save);
+        }
+        Ok(save)
     }
 
     /// Checks `changes` as the Session's next revision without moving

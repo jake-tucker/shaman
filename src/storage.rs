@@ -38,16 +38,18 @@ mod unsaved;
 mod writer;
 
 pub(crate) use activity_rows::{ActivityRowSink, ActivityTallyRow, Spelled};
-pub(crate) use unsaved::{AddedActivity, LocationLanding, SessionRows, SettledActivity, Unsaved};
+pub(crate) use unsaved::{
+    AddedActivity, HeldDiffs, LocationLanding, SaveLanded, SessionRows, SettledActivity, Unsaved,
+};
 pub(crate) use writer::{
     Deletion, HeldSessions, IDLE_FLUSH_DELAY, SAVE_RETRY_INTERVAL, StorageSink, StorageWriter,
     TakenSaves, is_turn_boundary,
 };
 
 use rows::{
-    ActivityRow, FileDiffRow, LandingAgentSelectionRow, MessageRow, ModelCatalogRow, MovedPayload,
-    OnboardedRow, PromptRow, ProviderResumeStateRow, ProviderSubagentIdentityRow, SessionRow,
-    SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
+    ActivityRow, FileChangeDiffsRow, LandingAgentSelectionRow, MessageRow, ModelCatalogRow,
+    MovedPayload, OnboardedRow, PromptRow, ProviderResumeStateRow, ProviderSubagentIdentityRow,
+    SessionRow, SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
 };
 
 const DATABASE_FILE: &str = "shaman.db";
@@ -581,12 +583,11 @@ impl StorageRepository {
             let row = file_change_diffs::table
                 .filter(file_change_diffs::activity_id.eq(activity_id.to_string()))
                 .filter(file_change_diffs::session_id.eq(session_id.to_string()))
-                .select(FileDiffRow::as_select())
-                .first::<FileDiffRow>(&mut connection)
+                .select(FileChangeDiffsRow::as_select())
+                .first::<FileChangeDiffsRow>(&mut connection)
                 .optional()
                 .map_err(|error| StorageError::Read(error.to_string()))?;
-            row.map(|row| row.into_diffs().map(|(_, diffs)| diffs))
-                .transpose()
+            row.map(FileChangeDiffsRow::into_diffs).transpose()
         })
         .await
     }
@@ -1062,12 +1063,13 @@ impl StorageRepository {
     /// longer be built on, and the Session is to be written whole instead.
     fn land_save(&self, connection: &mut SqliteConnection, save: &SessionSave) -> Landing {
         match save_rows(connection, &save.rows, &save.acts) {
-            Ok(kept_back) => Landing::Landed(
+            Ok(kept_back) => Landing::Landed({
+                save.landed.mark();
                 kept_back
                     .into_iter()
                     .map(|index| save.acts[index].clone())
-                    .collect(),
-            ),
+                    .collect()
+            }),
             Err(SaveRefusal::OutOfStep(found)) => Landing::OutOfStep(found),
             Err(SaveRefusal::Refused(error)) => Landing::Refused(error),
         }
@@ -1453,11 +1455,23 @@ fn load_session(
 pub(crate) struct SessionSave {
     rows: StoredRows,
     acts: Vec<StoredSidekickAct>,
+    /// Set once storage has taken the save.
+    landed: SaveLanded,
 }
 
 impl SessionSave {
     pub(crate) fn session_id(&self) -> SessionId {
         self.rows.session_id
+    }
+
+    /// What the Session it was taken from reads to learn it has landed.
+    pub(crate) fn landed(&self) -> SaveLanded {
+        self.landed.clone()
+    }
+
+    /// The File Changes whose diffs the save writes.
+    pub(crate) fn file_change_diffs_written(&self) -> &[crate::protocol::ActivityId] {
+        &self.rows.file_diff_activities
     }
 
     /// Whether the save writes its Session whole.

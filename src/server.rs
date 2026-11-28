@@ -1551,9 +1551,6 @@ struct AppState {
     timings: ServerTimings,
     /// The Attachments uploaded to this server, stored beside its Sessions.
     attachments: crate::attachments::AttachmentStore,
-    /// Where the diffs of File Changes recorded before their Session was
-    /// last read in are read from, by id (ADR-0085).
-    storage: crate::storage::StorageRepository,
     /// The Workspace this Server owns, whose Sessions' Agents are Sidekicks.
     sidekick_workspace: crate::sidekick::SidekickWorkspace,
     /// How many outlines of its Session trees this Server has served.
@@ -1836,7 +1833,6 @@ async fn start(
     // What this run's Clones make is recorded beside everything else, so
     // what one left when its Server died is what the next start removes.
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
-    let diff_storage = repository.clone();
     let (storage_writer, storage) = StorageWriter::spawn(repository);
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = runtimes.clone();
@@ -2150,7 +2146,6 @@ async fn start(
         shutdown: shutdown.clone(),
         timings,
         attachments: attachment_store,
-        storage: diff_storage,
         sidekick_workspace,
         outlines_served: Arc::default(),
         cache_rates: crate::provider::HostedCacheRates::new(runtimes.clone()),
@@ -4239,30 +4234,22 @@ async fn file_change_diffs(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let diffs = match state.sessions.file_change_diffs(session_id, activity_id) {
-        crate::sessions::HeldFileChangeDiffs::Here(diffs) => diffs,
-        crate::sessions::HeldFileChangeDiffs::InStorage => {
-            match state
-                .storage
-                .file_change_diffs(session_id, activity_id)
-                .await
-            {
-                Ok(diffs) => diffs.unwrap_or_default(),
-                Err(error) => {
-                    tracing::warn!("File Change diffs could not be read: {error}");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            }
+    match state
+        .sessions
+        .file_change_diffs(session_id, activity_id)
+        .await
+    {
+        Ok(Some(diffs)) => Json(diffs).into_response(),
+        Ok(None) => session_error_response(
+            StatusCode::NOT_FOUND,
+            SessionErrorCode::SessionNotFound,
+            "Session does not exist on this server instance",
+        ),
+        Err(error) => {
+            tracing::warn!("File Change diffs could not be read: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-        crate::sessions::HeldFileChangeDiffs::SessionNotHeld => {
-            return session_error_response(
-                StatusCode::NOT_FOUND,
-                SessionErrorCode::SessionNotFound,
-                "Session does not exist on this server instance",
-            );
-        }
-    };
-    Json(diffs).into_response()
+    }
 }
 
 /// Usage Metrics of every Session living on this Server, and of the

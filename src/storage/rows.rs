@@ -373,26 +373,26 @@ pub(super) struct ActivityRow {
     payload: String,
 }
 
-/// The patches one File Change keeps, as the JSON its route answers them in
+/// The diffs one File Change keeps, as the JSON its route answers them in
 /// (ADR-0085).
 #[derive(Insertable, Queryable, Selectable)]
 #[diesel(table_name = file_change_diffs)]
-pub(super) struct FileDiffRow {
+pub(super) struct FileChangeDiffsRow {
     activity_id: String,
     session_id: String,
     payload: String,
 }
 
-impl FileDiffRow {
+impl FileChangeDiffsRow {
     fn of(
         session_id: SessionId,
         activity_id: ActivityId,
-        patches: &FileChangeDiffs,
+        diffs: &FileChangeDiffs,
     ) -> Result<Self, StorageError> {
         Ok(Self {
             activity_id: activity_id.to_string(),
             session_id: session_id.to_string(),
-            payload: encode(session_id, "File Change diffs", patches)?,
+            payload: encode(session_id, "File Change diffs", diffs)?,
         })
     }
 
@@ -400,12 +400,8 @@ impl FileDiffRow {
         &self.payload
     }
 
-    pub(super) fn into_diffs(self) -> Result<(ActivityId, FileChangeDiffs), StorageError> {
-        let activity_id = Uuid::parse_str(&self.activity_id)
-            .map(ActivityId::from_uuid)
-            .map_err(|error| invalid_session(&self.session_id, "File Change diffs", error))?;
-        let patches = decode(&self.session_id, "File Change diffs", &self.payload)?;
-        Ok((activity_id, patches))
+    pub(super) fn into_diffs(self) -> Result<FileChangeDiffs, StorageError> {
+        decode(&self.session_id, "File Change diffs", &self.payload)
     }
 }
 
@@ -490,10 +486,12 @@ pub(super) struct StoredRows {
     /// Prompt or Message binds its Attachments as it is added and never
     /// after, so the rows storage already holds have joined theirs.
     pub(super) attachment_ids: Vec<String>,
-    /// The patches of each File Change whose patches moved, or of every one
-    /// where the Session is written whole, each written in place of what
-    /// storage holds of it.
-    pub(super) file_diffs: Vec<FileDiffRow>,
+    /// The diffs of each File Change whose diffs were replaced, or of every
+    /// one the Session holds where it is written whole, each written in place
+    /// of what storage holds of it.
+    pub(super) file_diffs: Vec<FileChangeDiffsRow>,
+    /// The File Changes whose diffs [`Self::file_diffs`] writes.
+    pub(super) file_diff_activities: Vec<ActivityId>,
 }
 
 /// The payloads of rows storage holds whose content has moved, by table.
@@ -683,21 +681,24 @@ impl StoredRows {
         let subagent_identity = subagent_identity
             .filter(|_| whole)
             .map(|identity| ProviderSubagentIdentityRow::from_identity(&id, identity));
-        let file_diffs = if whole {
-            file_diffs
-                .iter()
-                .map(|(activity_id, patches)| FileDiffRow::of(session_id, *activity_id, patches))
-                .collect::<Result<Vec<_>, _>>()?
+        // Every File Change's diffs the Session holds where it is written
+        // whole, and otherwise those replaced since its last save.
+        let file_diff_activities = if whole {
+            file_diffs.keys().copied().collect::<Vec<_>>()
         } else {
             unsaved
                 .file_diffs
                 .iter()
-                .filter_map(|activity_id| {
-                    let patches = file_diffs.get(activity_id)?;
-                    Some(FileDiffRow::of(session_id, *activity_id, patches))
-                })
-                .collect::<Result<Vec<_>, _>>()?
+                .copied()
+                .filter(|activity_id| file_diffs.contains_key(activity_id))
+                .collect()
         };
+        let file_diffs = file_diff_activities
+            .iter()
+            .map(|activity_id| {
+                FileChangeDiffsRow::of(session_id, *activity_id, file_diffs[activity_id].diffs())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             session_id,
             whole,
@@ -710,6 +711,7 @@ impl StoredRows {
             subagent_identity,
             attachment_ids,
             file_diffs,
+            file_diff_activities,
         })
     }
 }

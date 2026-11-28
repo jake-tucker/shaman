@@ -935,7 +935,7 @@ impl ManagedClient {
         self.session_commands().context_breakdown(session_id).await
     }
 
-    /// The patches the Session's File Change `activity_id` keeps: none from
+    /// The diffs the Session's File Change `activity_id` keeps: none from
     /// a Server from before it kept any (ADR-0085).
     pub async fn file_change_diffs(
         &self,
@@ -1320,7 +1320,7 @@ impl OutlookClient {
         self.commands.context_breakdown(session_id).await
     }
 
-    /// The patches the Session's File Change `activity_id` keeps, on the
+    /// The diffs the Session's File Change `activity_id` keeps, on the
     /// Server this Outlook names: none from a Server from before it kept any
     /// (ADR-0085).
     pub async fn file_change_diffs(

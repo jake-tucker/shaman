@@ -2,22 +2,25 @@
 //! never in them (ADR-0085): recorded as a Provider reports them, saved with
 //! the rest of the Session's history, and gone with it.
 //!
-//! A Session holds in memory only the diffs recorded since it was read in,
-//! which its saves write, and only until it is evicted, by when they have
-//! landed. Its history read in again brings none of them back: a Client's
-//! ask for one File Change's diffs is answered from storage instead, so a
-//! Session weighs no more in memory, nor on its stream, for the diffs its
-//! File Changes keep.
+//! A Session holds a File Change's diffs in memory only from when they are
+//! recorded until the File Change has settled and the save that writes them
+//! has landed, and holds none once evicted; its history read in again brings
+//! none back. A Client's ask for a File Change's diffs is answered from
+//! memory while they are held there and from storage after, so what a
+//! Session weighs in memory, and on its stream, does not grow with the diffs
+//! its settled File Changes keep. A save refused or found out of step has not
+//! landed, so the diffs it carried stay held until one that writes them does.
 
 use anyhow::anyhow;
 
 use crate::file_diffs::{KeptDiffs, ReportedFileDiff};
 use crate::protocol::{
-    Activity, ActivityId, FileChangeDiffSummary, FileChangeDiffs, SessionChange, SessionId,
-    SessionUpdate,
+    Activity, ActivityId, ActivityStatus, FileChangeDiffSummary, FileChangeDiffs, SessionChange,
+    SessionId, SessionUpdate,
 };
+use crate::storage::{HeldDiffs, SessionSave, StorageError};
 
-use super::SessionStore;
+use super::{SessionRecord, SessionStore};
 
 impl SessionStore {
     /// Commits `changes` as Agent output, with `reported` taking the place of
@@ -53,15 +56,15 @@ impl SessionStore {
                 "Provider reported diffs of an Activity that is no File Change"
             ));
         };
-        // Only an open File Change is reported, and a Session read in has
-        // none open, so the diffs a report would replace are held here.
+        // Only an open File Change is reported, and its diffs are held until
+        // it settles, so the diffs a report would replace are held here.
         let unchanged = held
             .as_ref()
             .is_some_and(|held| held.files == kept.summaries)
             && record
                 .file_diffs
                 .get(&activity_id)
-                .is_some_and(|held| held.files == kept.diffs);
+                .is_some_and(|held| held.diffs().files == kept.diffs);
         if kept.is_empty() || unchanged {
             return state.publish_agent_output(&self.storage, session_id, changes);
         }
@@ -90,54 +93,82 @@ impl SessionStore {
             .file_diffs
             .insert(
                 activity_id,
-                FileChangeDiffs {
+                HeldDiffs::recorded(FileChangeDiffs {
                     revision,
                     files: diffs,
-                },
+                }),
             );
         Ok(update)
     }
 
-    /// Where the diffs the Session `session_id` keeps for its File Change
-    /// `activity_id` are to be read from.
-    pub(crate) fn file_change_diffs(
+    /// The diffs the Session `session_id` keeps for its File Change
+    /// `activity_id`, wherever they are: none where it keeps none, and
+    /// `None` where the Session is not held here.
+    pub(crate) async fn file_change_diffs(
         &self,
         session_id: SessionId,
         activity_id: ActivityId,
-    ) -> HeldFileChangeDiffs {
-        let state = self
-            .state
-            .lock()
-            .expect("Session store lock is not poisoned");
-        if state.is_deferred(session_id) {
-            return HeldFileChangeDiffs::SessionNotHeld;
-        }
-        let Some(record) = state.sessions.get(&session_id) else {
-            return HeldFileChangeDiffs::SessionNotHeld;
+    ) -> Result<Option<FileChangeDiffs>, StorageError> {
+        let repository = {
+            let state = self
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned");
+            if state.is_deferred(session_id) {
+                return Ok(None);
+            }
+            let Some(record) = state.sessions.get(&session_id) else {
+                return Ok(None);
+            };
+            if let Some(held) = record.file_diffs.get(&activity_id) {
+                return Ok(Some(held.diffs().clone()));
+            }
+            let keeps_some = record.snapshot.activities.iter().any(|activity| {
+                matches!(activity, Activity::FileChange { id, diff_summary: Some(_), .. }
+                    if *id == activity_id)
+            });
+            match state.deferred.as_ref() {
+                Some(deferred) if keeps_some => deferred.repository.clone(),
+                // What keeps none is answered without asking storage, as is
+                // a store holding no storage to ask.
+                _ => return Ok(Some(FileChangeDiffs::default())),
+            }
         };
-        if let Some(recorded) = record.file_diffs.get(&activity_id) {
-            return HeldFileChangeDiffs::Here(recorded.clone());
-        }
-        let keeps_some = record.snapshot.activities.iter().any(|activity| {
-            matches!(activity, Activity::FileChange { id, diff_summary: Some(_), .. }
-                if *id == activity_id)
-        });
-        if keeps_some {
-            HeldFileChangeDiffs::InStorage
-        } else {
-            HeldFileChangeDiffs::Here(FileChangeDiffs::default())
-        }
+        // Diffs are let go only once storage holds them, so once they are not
+        // held, storage has them.
+        Ok(Some(
+            repository
+                .file_change_diffs(session_id, activity_id)
+                .await?
+                .unwrap_or_default(),
+        ))
     }
 }
 
-/// Where a File Change's diffs are to be read from.
-pub(crate) enum HeldFileChangeDiffs {
-    /// The Session is not held on this Server.
-    SessionNotHeld,
-    /// They are these: recorded since the Session was read in, or none, for
-    /// what keeps none.
-    Here(FileChangeDiffs),
-    /// They were recorded before the Session was last read in, and storage
-    /// holds them.
-    InStorage,
+impl SessionRecord {
+    /// Lets go of the diffs of each File Change that has settled and whose
+    /// diffs a landed save wrote, which storage answers for from now on.
+    pub(super) fn let_go_of_landed_diffs(&mut self) {
+        if self.file_diffs.is_empty() {
+            return;
+        }
+        let activities = &self.snapshot.activities;
+        self.file_diffs.retain(|activity_id, held| {
+            let open = activities.iter().any(|activity| {
+                matches!(activity, Activity::FileChange { id, status: ActivityStatus::Active, .. }
+                    if id == activity_id)
+            });
+            open || !held.landed()
+        });
+    }
+
+    /// Notes that `save`, just taken from this Session, writes the diffs it
+    /// names.
+    pub(super) fn note_diffs_saved(&mut self, save: &SessionSave) {
+        for activity_id in save.file_change_diffs_written() {
+            if let Some(held) = self.file_diffs.get_mut(activity_id) {
+                held.saved_by(save.landed());
+            }
+        }
+    }
 }

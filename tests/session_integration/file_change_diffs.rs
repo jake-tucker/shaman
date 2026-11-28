@@ -140,12 +140,10 @@ async fn diffs_of(fixture: &WorkingTurn, activity_id: ActivityId) -> FileChangeD
 }
 
 fn summary(path: &str, kept: bool, added: u32, removed: u32) -> FileDiffSummary {
-    FileDiffSummary {
-        path: path.into(),
-        kept,
-        added,
-        removed,
-        not_kept: None,
+    if kept {
+        FileDiffSummary::kept(path, added, removed)
+    } else {
+        FileDiffSummary::not_kept(path, added, removed)
     }
 }
 
@@ -328,16 +326,13 @@ async fn a_patch_past_its_limit_is_not_kept_and_its_file_keeps_its_counts() {
     assert_eq!(
         diffs.expect("the File Change says what it kept").files,
         [
-            FileDiffSummary {
-                not_kept: Some(DiffNotKept::TooLarge),
-                ..summary("large.txt", false, 4_096, 0)
-            },
+            FileDiffSummary::not_kept_because("large.txt", 4_096, 0, DiffNotKept::TooLarge),
             summary("small.txt", true, 1, 0),
         ]
     );
-    let patches = diffs_of(&fixture, activity_id).await;
+    let diffs = diffs_of(&fixture, activity_id).await;
     assert_eq!(
-        patches
+        diffs
             .files
             .iter()
             .map(|file| file.path.to_string_lossy().into_owned())
@@ -390,7 +385,7 @@ async fn what_keeps_no_diff_is_answered_with_none_and_a_session_not_held_is_refu
     fixture.server.shutdown().await.unwrap();
 }
 
-/// How many rows of patches storage holds for `session_id`.
+/// How many File Changes' diffs storage holds for `session_id`.
 fn stored_diffs(state: &std::path::Path, channel: &str, session_id: SessionId) -> i64 {
     #[derive(diesel::QueryableByName)]
     struct Count {
@@ -407,7 +402,7 @@ fn stored_diffs(state: &std::path::Path, channel: &str, session_id: SessionId) -
         "SELECT COUNT(*) AS count FROM file_change_diffs WHERE session_id = '{session_id}'"
     ))
     .get_result::<Count>(&mut connection)
-    .expect("count the stored patches")
+    .expect("count the stored diffs")
     .count
 }
 
@@ -476,4 +471,87 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
         0,
         "the diffs go with their Session"
     );
+}
+
+/// The revision of the diffs storage holds for `session_id`'s one File
+/// Change, where it holds any.
+fn stored_revision(state: &std::path::Path, channel: &str, session_id: SessionId) -> Option<i64> {
+    #[derive(diesel::QueryableByName)]
+    struct Revision {
+        #[diesel(sql_type = BigInt)]
+        revision: i64,
+    }
+    let config = ServerConfig::new(state, channel).expect("configure server");
+    let database = config.data_dir().join("shaman.db");
+    let mut connection = diesel::SqliteConnection::establish(
+        database.to_str().expect("the database path is valid UTF-8"),
+    )
+    .expect("open the database");
+    diesel::sql_query(format!(
+        "SELECT json_extract(payload, '$.revision') AS revision FROM file_change_diffs \
+         WHERE session_id = '{session_id}'"
+    ))
+    .get_result::<Revision>(&mut connection)
+    .ok()
+    .map(|stored| stored.revision)
+}
+
+#[tokio::test]
+async fn diffs_replaced_after_storage_took_the_proposal_are_read_back_replaced() {
+    let state = tempfile::tempdir().unwrap();
+    let channel = "file-change-diffs-replaced";
+    let fixture = working_turn(state.path(), channel).await;
+    let session_id = fixture.session_id;
+    let session = &fixture.provider_session;
+    session.emit(started(vec![update("src/lib.rs")]));
+    session.emit(proposed(vec![hunks("src/lib.rs", "@@ -1 +1 @@\n-a\n+b\n")]));
+    tokio::time::timeout(PROGRESS_DEADLINE, async {
+        while stored_revision(state.path(), channel, session_id) != Some(1) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("storage takes the proposal");
+
+    session.emit(completed(
+        ProviderFileChangeStatus::Completed,
+        Some(vec![hunks("src/lib.rs", "@@ -1 +1,2 @@\n-a\n+b\n+c\n")]),
+    ));
+    let (activity_id, _, _) = file_change_until(
+        &fixture,
+        session_id,
+        "the File Change is made",
+        |status, _| status == ActivityStatus::Completed,
+    )
+    .await;
+    fixture.server.shutdown().await.unwrap();
+    assert_eq!(
+        stored_revision(state.path(), channel, session_id),
+        Some(2),
+        "the diffs made are written over those proposed"
+    );
+
+    let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
+    let restarted = server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).expect("configure server"),
+        runtime,
+    )
+    .await
+    .expect("restart the server");
+    let client = crate::support::loopback_client();
+    let descriptor = restarted.descriptor().clone();
+    let (_, status, summary) = the_file_change(
+        &crate::session_integration::support::read_session(&descriptor, session_id).await,
+    );
+    assert_eq!(status, ActivityStatus::Completed);
+    assert_eq!(summary.map(|summary| summary.revision), Some(2));
+    let read = ask(&client, &descriptor, session_id, activity_id).await;
+    assert!(read.status().is_success(), "{}", read.status());
+    let diffs = read.json::<FileChangeDiffs>().await.unwrap();
+    assert_eq!(diffs.revision, 2, "the diffs the summary names");
+    assert_eq!(
+        diffs.files[0].patch, "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-a\n+b\n+c\n",
+        "the diff made, not the one proposed"
+    );
+    restarted.shutdown().await.unwrap();
 }
