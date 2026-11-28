@@ -520,7 +520,7 @@ pub(super) fn render_with_slots(
         && !state.icon_picker.is_open()
         && !state.rename_dialog.is_open()
         && state.composer_focused()
-        && matches!(state.command_mode, CommandMode::Composer)
+        && matches!(state.model.command_mode(), CommandMode::Composer)
         // The frame may have drawn no composer at all — a Subagent's Session
         // stands one down — and then there is no caret to place.
         && let Some(caret) = composer.cursor
@@ -7371,7 +7371,7 @@ enum SessionTail {
 /// to take one otherwise.
 fn interrupt_guidance(state: &TuiState) -> WorkingIndicatorInterrupt {
     if matches!(
-        state.command_mode,
+        state.model.command_mode(),
         CommandMode::InterruptConfirmation { .. }
     ) {
         WorkingIndicatorInterrupt::Armed
@@ -8693,7 +8693,10 @@ fn render_pending_prompts(
 ) {
     let leader = binding_label(&CommandId::BeginLeader);
     let queue = binding_label(&CommandId::OpenQueuedPrompts);
-    let managing = matches!(state.command_mode, CommandMode::QueuedPrompts { .. });
+    let managing = matches!(
+        state.model.command_mode(),
+        CommandMode::QueuedPrompts { .. }
+    );
     let title = if !detail.shows_secondary() {
         " Pending ".to_owned()
     } else if managing {
@@ -8705,7 +8708,7 @@ fn render_pending_prompts(
     } else {
         format!(" Pending · {leader} {queue} manage ")
     };
-    let selected = match state.command_mode {
+    let selected = match state.model.command_mode() {
         CommandMode::QueuedPrompts { selected } => Some(selected),
         _ => None,
     };

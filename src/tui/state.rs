@@ -25,6 +25,7 @@ use shaman_client_model::{
     client::ClientModel,
     connection::Lifecycle,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
+    keys::{InterruptReach, InterruptTarget, Interrupted, QueuedPromptStep},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     submission::{
@@ -36,13 +37,13 @@ use shaman_client_model::{
 
 use crate::{
     protocol::{
-        Activity, ActivityId, ActivityStatus, AdmitPromptRequest, AfterWorktreeCreation,
-        AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId, CreateSessionRequest,
+        Activity, ActivityId, AdmitPromptRequest, AfterWorktreeCreation, AgentSelection,
+        AgentSelectionOperationId, ApprovalId, AttachmentId, CreateSessionRequest,
         EffectiveSettings, ListenerState, MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook,
         PromptDelivery, PromptId, QuestionnaireId, RelayState, ResolveWorkspaceRequest,
         SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
         SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest,
-        TextSelectionCopy, TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest,
+        TextSelectionCopy, TurnId, UnreachableReason, UpdateAgentSelectionRequest,
         UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
         settings::SettingChoiceSurface,
     },
@@ -138,7 +139,6 @@ pub(super) const WHEEL_SCROLL_ROWS: usize = 3;
 /// [`WHEEL_SCROLL_ROWS`] as the rows the Insights panels scroll through
 /// their body.
 const METRICS_WHEEL_ROWS: u16 = WHEEL_SCROLL_ROWS as u16;
-const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an optimistic Session shell stays visually quiet before it asks
 /// the reader to wait. This is fixed presentation behavior, not a Setting.
 const OPEN_SESSION_LOADING_DELAY: Duration = Duration::from_millis(300);
@@ -681,13 +681,6 @@ pub struct TuiState {
     pub(super) composer_top_drawn: Cell<Option<SessionId>>,
     /// The composer's caret, which Shaman draws itself (ADR 0075).
     pub(super) caret: super::caret::Caret,
-    /// The Monitoring Session whose Watches the reader has confirmed stopping,
-    /// with when that Monitoring began. The stop settles nothing itself — the
-    /// Session stops Monitoring once the Watches settle — so the Working
-    /// Indicator says the stop is under way until then. Keyed by the reading
-    /// it was confirmed against, so Monitoring that ends and begins again
-    /// offers the gesture afresh.
-    watch_stop: Option<(SessionReference, crate::protocol::SessionTimestamp)>,
     /// When each visible Active Command or Tool Call first appeared to this
     /// client. Time stays out of transcript projection; the spinner tick reads
     /// these ages and writes Fold overrides only when a threshold is crossed.
@@ -709,7 +702,6 @@ pub struct TuiState {
     /// so another ready event cannot silently cancel the redraw it is owed.
     opening_loading: OpeningLoadingState,
     workspace_paths: HashMap<Outlook, crate::protocol::WorkspacePaths>,
-    pub(super) command_mode: CommandMode,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
     skill_catalog: Option<(SkillCatalogRequest, SkillCatalog)>,
@@ -811,26 +803,10 @@ enum OutlookTurn {
     },
 }
 
-pub(super) use shaman_client_model::submission::{
-    ClaimStanding, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt,
+pub(super) use shaman_client_model::{
+    keys::CommandMode,
+    submission::{ClaimStanding, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt},
 };
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum CommandMode {
-    #[default]
-    Composer,
-    Leader,
-    QueuedPrompts {
-        selected: PromptId,
-    },
-    InterruptConfirmation {
-        /// The active Turn the interrupt will reach, kept so the reader's
-        /// place in it survives the settle — or `None` when only working
-        /// Subagents keep the Session going and the interrupt is theirs.
-        turn_id: Option<TurnId>,
-        armed_at: Instant,
-    },
-}
 
 impl Default for TuiState {
     fn default() -> Self {
@@ -914,7 +890,6 @@ impl TuiState {
             session_animation_on_screen: Cell::new(false),
             composer_top_drawn: Cell::new(None),
             caret: super::caret::Caret::new(Instant::now()),
-            watch_stop: None,
             live_outputs_started_at: HashMap::new(),
             presentation_clock: PresentationClock::default(),
             session_clock: SessionClock::default(),
@@ -924,7 +899,6 @@ impl TuiState {
             dismissed_interventions: HashMap::new(),
             opening_loading: OpeningLoadingState::Inactive,
             workspace_paths: HashMap::new(),
-            command_mode: CommandMode::Composer,
             composer_completion: ComposerCompletion::default(),
             composer_menu: ComposerMenu::default(),
             skill_catalog: None,
@@ -1132,7 +1106,7 @@ impl TuiState {
         // Breakdown describes that Session alone, so it goes too.
         self.subagent_picker.close();
         self.context_overlay.close();
-        self.command_mode = CommandMode::Composer;
+        self.model.close_command_mode();
         self.model.clear_composer_line();
         self.sync_composer_completion();
     }
@@ -1287,7 +1261,7 @@ impl TuiState {
             self.workspace_picker.adopt_workspace_paths(paths.clone());
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
-        self.command_mode = CommandMode::Composer;
+        self.model.close_command_mode();
         self.model.clear_composer_line();
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
@@ -2770,7 +2744,7 @@ impl TuiState {
         self.model.forget_selections_of(&reference);
         self.leave_session_route();
         self.model.block_session_events();
-        self.command_mode = CommandMode::Composer;
+        self.model.close_command_mode();
         self.model
             .say("Session ended because it was deleted".to_owned());
         self.model_picker
@@ -3606,49 +3580,6 @@ impl TuiState {
         }
     }
 
-    /// Keeps the reader's place in the Turn they just interrupted. They were
-    /// watching that work, so neither disclosure axis may close over it: the
-    /// Turn Fold the Turn is about to settle into opens ahead of the Settle,
-    /// and every Activity still Active opens behind it.
-    fn keep_interrupted_turn_open(&mut self, turn_id: TurnId) {
-        if let Some(view) = self.current_view() {
-            view.expand_turn(turn_id);
-        }
-        self.expand_active_activities(turn_id);
-    }
-
-    /// Opens every Activity still Active in `turn_id`. An interrupted Turn
-    /// leaves its work half-done, and the reader was already watching it, so
-    /// the Fold must not hide what they were reading. A command or Tool Call
-    /// opens to its Peek — the tail the reader was watching stream — while
-    /// everything else expands in full. A member of a collapsed Group stays
-    /// behind its header, and opens at that step once the reader opens it.
-    fn expand_active_activities(&mut self, turn_id: TurnId) {
-        let Some(session) = self.model.open().projection() else {
-            return;
-        };
-        let active = session
-            .snapshot()
-            .activities
-            .iter()
-            .filter(|activity| {
-                activity.turn_id() == Some(turn_id)
-                    && activity.status() == Some(ActivityStatus::Active)
-            })
-            .map(|activity| (activity.id(), streams_live_output(activity)))
-            .collect::<Vec<_>>();
-        let Some(view) = self.current_view() else {
-            return;
-        };
-        for (activity_id, streams_output) in active {
-            if streams_output {
-                view.set_fold_step(activity_id, FoldStep::Peek);
-            } else {
-                view.expand_activity(activity_id);
-            }
-        }
-    }
-
     fn follow_latest(&mut self) {
         let Some(session) = self.model.open().reference().cloned() else {
             return;
@@ -3994,7 +3925,7 @@ impl TuiState {
     fn provisional_session_begun(&mut self) {
         self.forget_route_resolutions();
         self.text_selection.set(None);
-        self.command_mode = CommandMode::Composer;
+        self.model.close_command_mode();
         let (Some(reference), Some(claim)) =
             (self.model.provisional_reference(), self.model.provisional())
         else {
@@ -4161,39 +4092,20 @@ impl TuiState {
         self.model.queued_prompts(session_id)
     }
 
-    /// What an interrupt would reach here, and `None` where the gesture has
-    /// nothing to stop and the key stays inert.
-    ///
-    /// A Session Working for a Prompt it has not delivered is one of them: the
-    /// interrupt withdraws that Prompt rather than stopping a Turn that does not
-    /// exist. So is a Provisional Session, whose claim the reader may give up
-    /// before the Server has answered at all.
+    /// What an interrupt would reach here, as the model reads it with what
+    /// the Aside knows of the Sessions beneath the open one.
     fn interrupt_target(&self) -> Option<InterruptTarget> {
-        if let Some(turn_id) = self.active_turn_id() {
-            return Some(InterruptTarget::Turn(turn_id));
+        self.model
+            .interrupt_target(!self.working_subagent_references().is_empty())
+    }
+
+    /// What an interrupt's work stands on beyond the open Session's own
+    /// snapshot, at this moment on the presentation clock.
+    fn interrupt_reach(&self) -> InterruptReach {
+        InterruptReach {
+            subagents_working: !self.working_subagent_references().is_empty(),
+            now: self.presentation_clock.now(),
         }
-        if !self.working_subagent_references().is_empty() {
-            return Some(InterruptTarget::Subagents);
-        }
-        if self
-            .model
-            .provisional()
-            .is_some_and(|claim| !claim.refused())
-        {
-            return Some(InterruptTarget::Prompt);
-        }
-        let snapshot = self.model.open().projection()?.snapshot();
-        if snapshot.working_since().is_some() {
-            return Some(InterruptTarget::Prompt);
-        }
-        if snapshot.monitoring_since().is_some() {
-            return Some(InterruptTarget::Watches);
-        }
-        snapshot
-            .session
-            .pending_move
-            .is_some()
-            .then_some(InterruptTarget::PendingMove)
     }
 
     /// Whether the reader has confirmed stopping the Watches of the Monitoring
@@ -4204,106 +4116,13 @@ impl TuiState {
         session: &SessionReference,
         since: crate::protocol::SessionTimestamp,
     ) -> bool {
-        self.watch_stop
-            .as_ref()
-            .is_some_and(|(requested, at)| requested == session && *at == since)
-    }
-
-    /// Remembers that the reader confirmed stopping the open Session's
-    /// Watches, against the Monitoring reading they stop.
-    fn request_watch_stop(&mut self, session: &SessionReference) {
-        self.watch_stop = self
-            .model
-            .open()
-            .projection()
-            .and_then(|projection| projection.snapshot().monitoring_since())
-            .map(|since| (session.clone(), since));
-    }
-
-    fn active_turn_id(&self) -> Option<TurnId> {
-        self.model
-            .open()
-            .projection()?
-            .snapshot()
-            .turns
-            .iter()
-            .find(|turn| turn.status == TurnStatus::Active)
-            .map(|turn| turn.id)
+        self.model.watch_stop_requested(session, since)
     }
 
     fn reconcile_command_mode(&mut self) {
-        match self.command_mode {
-            CommandMode::QueuedPrompts { selected } => {
-                let Some(session_id) = self
-                    .model
-                    .open()
-                    .projection()
-                    .map(SessionProjection::session_id)
-                else {
-                    self.command_mode = CommandMode::Composer;
-                    return;
-                };
-                let queued = self.queued_prompts(session_id);
-                if !queued.iter().any(|prompt| prompt.id == selected) {
-                    self.command_mode = queued.first().map_or(CommandMode::Composer, |prompt| {
-                        CommandMode::QueuedPrompts {
-                            selected: prompt.id,
-                        }
-                    });
-                }
-            }
-            CommandMode::InterruptConfirmation { turn_id, armed_at } => {
-                // The confirmation stands only while what it would stop is
-                // still running: the Turn it named, or — for the interrupt
-                // owed to Subagents alone — any Subagent still working.
-                let still_running = match turn_id {
-                    Some(turn_id) => self.active_turn_id() == Some(turn_id),
-                    None => matches!(
-                        self.interrupt_target(),
-                        Some(
-                            InterruptTarget::Subagents
-                                | InterruptTarget::Prompt
-                                | InterruptTarget::Watches
-                                | InterruptTarget::PendingMove
-                        )
-                    ),
-                };
-                let expired = self
-                    .presentation_clock
-                    .now()
-                    .saturating_duration_since(armed_at)
-                    >= INTERRUPT_CONFIRMATION_TIMEOUT;
-                if !still_running || expired {
-                    self.command_mode = CommandMode::Composer;
-                }
-            }
-            _ => {}
-        }
+        let reach = self.interrupt_reach();
+        self.model.reconcile_command_mode(reach);
     }
-}
-
-/// What the interrupt gesture would reach.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InterruptTarget {
-    Turn(TurnId),
-    Subagents,
-    /// A Prompt admitted and not yet delivered — including one this client has
-    /// only claimed, with no Session to send anything to yet. Interrupting
-    /// withdraws it instead of stopping a Turn.
-    Prompt,
-    /// Nothing is Working, but the Session is Monitoring: interrupting stops
-    /// the Watches it waits on, and settles nothing (ADR 0030).
-    Watches,
-    /// Nothing reads as at work, but a Move is pending: all that can hold it
-    /// is a Continuation owed, which interrupting stands down (ADR 0059).
-    PendingMove,
-}
-
-/// Which neighbour a queued Prompt selection command moves to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QueuedPromptStep {
-    Previous,
-    Next,
 }
 
 /// Whether the Model catalog listing behind a result has finished, so pending
@@ -6049,7 +5868,7 @@ impl Application {
                 }
                 // A Watch stop that failed stopped nothing, so the gesture is
                 // offered again.
-                self.state.watch_stop = None;
+                self.state.model.forget_watch_stop();
                 self.state.model.say(error);
                 Ok(ApplicationTransition::Continue)
             }
@@ -7450,7 +7269,7 @@ impl Application {
         match self.state.relay_overlay.log_in_at(address) {
             RelayLoginLead::Now(act) => relay_login_transition(act),
             RelayLoginLead::Listing(request) => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 ApplicationTransition::ListRelays(request)
             }
         }
@@ -8011,7 +7830,7 @@ impl Application {
                     return ApplicationTransition::Continue;
                 }
                 self.state.worktree_picker.open(DestinationPurpose::Landing);
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 let request = self.current_workspace_request();
                 return self.resolve_worktree(WorkspaceResolutionSurface::WorktreeList, request);
             }
@@ -8498,7 +8317,7 @@ impl Application {
             .state
             .directory_browser
             .open(outlook, execution_directory, provenance);
-        self.state.command_mode = CommandMode::Composer;
+        self.state.model.close_command_mode();
         self.list_directory(ask)
     }
 
@@ -8978,8 +8797,8 @@ impl Application {
     fn expand_paste(&mut self) -> ApplicationTransition {
         // Asked through the Leader, the command spends it whether or not a
         // paste stands at the cursor.
-        if matches!(self.state.command_mode, CommandMode::Leader) {
-            self.state.command_mode = CommandMode::Composer;
+        if matches!(self.state.model.command_mode(), CommandMode::Leader) {
+            self.state.model.close_command_mode();
         }
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
@@ -9238,24 +9057,36 @@ impl Application {
     /// routed here; any other command leaves the command mode alone.
     fn handle_command_mode_command(&mut self, command: CommandId) -> ApplicationTransition {
         match command {
-            CommandId::BeginLeader => self.state.command_mode = CommandMode::Leader,
-            CommandId::CloseCommandMode => self.state.command_mode = CommandMode::Composer,
-            CommandId::OpenQueuedPrompts => self.open_queued_prompts(),
+            CommandId::BeginLeader => self.state.model.begin_leader(),
+            CommandId::CloseCommandMode => self.state.model.close_command_mode(),
+            CommandId::OpenQueuedPrompts => self.state.model.open_queued_prompts(),
             CommandId::SelectPreviousQueuedPrompt => {
-                self.select_queued_prompt(QueuedPromptStep::Previous);
+                self.state
+                    .model
+                    .select_queued_prompt(QueuedPromptStep::Previous);
             }
             CommandId::SelectNextQueuedPrompt => {
-                self.select_queued_prompt(QueuedPromptStep::Next);
+                self.state
+                    .model
+                    .select_queued_prompt(QueuedPromptStep::Next);
             }
             CommandId::PromoteSelectedPrompt => {
-                return self.apply_to_selected_prompt(|session, prompt_id| {
-                    ApplicationTransition::PromotePrompt { session, prompt_id }
-                });
+                return self.state.model.take_selected_prompt().map_or(
+                    ApplicationTransition::Continue,
+                    |(session, prompt_id)| ApplicationTransition::PromotePrompt {
+                        session,
+                        prompt_id,
+                    },
+                );
             }
             CommandId::CancelSelectedPrompt => {
-                return self.apply_to_selected_prompt(|session, prompt_id| {
-                    ApplicationTransition::CancelPrompt { session, prompt_id }
-                });
+                return self.state.model.take_selected_prompt().map_or(
+                    ApplicationTransition::Continue,
+                    |(session, prompt_id)| ApplicationTransition::CancelPrompt {
+                        session,
+                        prompt_id,
+                    },
+                );
             }
             CommandId::RequestInterrupt => self.request_interrupt(),
             CommandId::ConfirmInterrupt => return self.confirm_interrupt(),
@@ -9264,147 +9095,27 @@ impl Application {
         ApplicationTransition::Continue
     }
 
-    fn open_queued_prompts(&mut self) {
-        let Some(session_id) = self.session_id() else {
-            self.state.command_mode = CommandMode::Composer;
-            return;
-        };
-        self.state.command_mode =
-            self.state
-                .queued_prompts(session_id)
-                .first()
-                .map_or(CommandMode::Composer, |prompt| CommandMode::QueuedPrompts {
-                    selected: prompt.id,
-                });
-    }
-
-    fn select_queued_prompt(&mut self, step: QueuedPromptStep) {
-        let (Some(session_id), CommandMode::QueuedPrompts { selected }) =
-            (self.session_id(), self.state.command_mode)
-        else {
-            return;
-        };
-        let queued = self.state.queued_prompts(session_id);
-        let Some(index) = queued.iter().position(|prompt| prompt.id == selected) else {
-            return;
-        };
-        let next = match step {
-            QueuedPromptStep::Previous => index.saturating_sub(1),
-            QueuedPromptStep::Next => (index + 1).min(queued.len().saturating_sub(1)),
-        };
-        self.state.command_mode = CommandMode::QueuedPrompts {
-            selected: queued[next].id,
-        };
-    }
-
-    /// Leaves the queued Prompt mode, handing the selected Prompt to `act`.
-    fn apply_to_selected_prompt(
-        &mut self,
-        act: impl FnOnce(SessionReference, PromptId) -> ApplicationTransition,
-    ) -> ApplicationTransition {
-        let (Some(session), CommandMode::QueuedPrompts { selected }) =
-            (self.session_reference(), self.state.command_mode)
-        else {
-            return ApplicationTransition::Continue;
-        };
-        self.state.command_mode = CommandMode::Composer;
-        act(session, selected)
-    }
-
     fn confirm_interrupt(&mut self) -> ApplicationTransition {
-        // Validate at the action boundary as well as on presentation ticks: a
-        // delayed second Esc must not interrupt merely because the run loop
-        // had no opportunity to draw between the two presses.
-        self.state.reconcile_command_mode();
-        // Worktree preparation precedes Prompt admission. Confirming Escape in
-        // this phase cancels only this client attempt: Git may safely finish in
-        // its spawned task, but its late result no longer has a matching
-        // submission and therefore cannot dispatch Session creation.
-        if matches!(
-            self.state.command_mode,
-            CommandMode::InterruptConfirmation { .. }
-        ) {
-            let claim = self.state.model.provisional_reference();
-            if self.state.model.withdraw_preparing_claim().is_some() {
-                self.state.command_mode = CommandMode::Composer;
+        let claim = self.state.model.provisional_reference();
+        let reach = self.state.interrupt_reach();
+        match self.state.model.confirm_interrupt(reach) {
+            Interrupted::Nothing => ApplicationTransition::Continue,
+            Interrupted::Withdrew(_) => {
                 self.state.let_go_of_claim(claim);
                 self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
                 self.state.sync_composer_completion();
-                return ApplicationTransition::Continue;
+                ApplicationTransition::Continue
+            }
+            Interrupted::Session(session) => {
+                self.state.ensure_interaction(session.clone());
+                ApplicationTransition::InterruptSession { session }
             }
         }
-        // A claim has no Session to interrupt yet. The intent is recorded and
-        // travels with the Session's arrival, so the reader's second Escape
-        // means what it said even though nothing could be sent when they made
-        // it.
-        if self.state.model.provisional().is_some() {
-            if matches!(
-                self.state.command_mode,
-                CommandMode::InterruptConfirmation { .. }
-            ) {
-                self.state.command_mode = CommandMode::Composer;
-                self.state.model.hold_claim_interrupt();
-            } else {
-                self.request_interrupt();
-            }
-            return ApplicationTransition::Continue;
-        }
-        let (
-            Some(session),
-            CommandMode::InterruptConfirmation {
-                turn_id,
-                armed_at: _,
-            },
-        ) = (self.session_reference(), self.state.command_mode)
-        else {
-            // This press was routed as a confirmation from the mode visible
-            // before expiry was reconciled. It becomes the first press of a
-            // fresh two-step gesture instead of interrupting late.
-            self.request_interrupt();
-            return ApplicationTransition::Continue;
-        };
-        let target = self.state.interrupt_target();
-        self.state.command_mode = CommandMode::Composer;
-        if let Some(turn_id) = turn_id {
-            self.state.keep_interrupted_turn_open(turn_id);
-        } else if target == Some(InterruptTarget::Watches) {
-            self.state.request_watch_stop(&session);
-        } else if target != Some(InterruptTarget::PendingMove) {
-            self.state.model.await_withdrawal(&session, None);
-        }
-        ApplicationTransition::InterruptSession { session }
     }
 
     fn request_interrupt(&mut self) {
-        // The gesture reaches whatever the Session is Working for: the active
-        // Turn, the Subagents that outlived it, or the Prompt it has admitted
-        // and not delivered; or else its Watches, or what a pending Move waits
-        // on. With none of them there is nothing to stop and the key stays
-        // inert.
-        // A claim that has already taken the reader's confirmation is waiting
-        // on the Session to send it to; asking again would arm a gesture that
-        // has nothing left to say.
-        if self
-            .state
-            .model
-            .provisional()
-            .is_some_and(ProvisionalSession::interrupt_intent)
-        {
-            return;
-        }
-        let Some(target) = self.state.interrupt_target() else {
-            return;
-        };
-        self.state.command_mode = CommandMode::InterruptConfirmation {
-            turn_id: match target {
-                InterruptTarget::Turn(turn_id) => Some(turn_id),
-                InterruptTarget::Subagents
-                | InterruptTarget::Prompt
-                | InterruptTarget::Watches
-                | InterruptTarget::PendingMove => None,
-            },
-            armed_at: self.state.presentation_clock.now(),
-        };
+        let reach = self.state.interrupt_reach();
+        self.state.model.request_interrupt(reach);
     }
 
     /// Takes the Session the Server made in place of the claim the client drew
@@ -9933,7 +9644,7 @@ impl Application {
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
             || self.state.open_subagent_parent().is_some()
-            || !matches!(self.state.command_mode, CommandMode::Composer)
+            || !matches!(self.state.model.command_mode(), CommandMode::Composer)
         {
             return ApplicationTransition::Continue;
         }
@@ -10931,7 +10642,7 @@ impl Application {
                         .sidebar
                         .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
-                    self.state.command_mode = CommandMode::Composer;
+                    self.state.model.close_command_mode();
                     self.state
                         .navigate_composer(|composers, key| composers.place_cursor(key, target));
                 }
@@ -10949,7 +10660,7 @@ impl Application {
                         .sidebar
                         .hand_back_keys(self.state.model.sidebar());
                     self.state.aside.hand_back_keys();
-                    self.state.command_mode = CommandMode::Composer;
+                    self.state.model.close_command_mode();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -10962,12 +10673,12 @@ impl Application {
             SemanticCommandId::ApplicationExit => Ok(ApplicationTransition::Exit),
             SemanticCommandId::ConnectOpen => {
                 self.state.connect_overlay.open();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => {
                 let machines = self.state.connect_overlay.open_invite_entry();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
@@ -11110,7 +10821,7 @@ impl Application {
             }
             SemanticCommandId::ServeOpen => {
                 let request = self.state.serve_overlay.open();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::BeginServing { request })
             }
             SemanticCommandId::ServePrevious => {
@@ -11190,7 +10901,7 @@ impl Application {
             }
             SemanticCommandId::OnboardingOpen => {
                 self.state.open_onboarding(Opening::Requested);
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersPrevious => {
@@ -11280,7 +10991,7 @@ impl Application {
             }
             SemanticCommandId::RelayOpen => {
                 let request = self.state.relay_overlay.open();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::ListRelays(request))
             }
             SemanticCommandId::RelayPrevious => {
@@ -11360,7 +11071,7 @@ impl Application {
                     provider_scope,
                     ModelPickerPurpose::AgentSelection,
                 );
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::ListModels(request))
             }
             SemanticCommandId::ApprovalPostureOpen => {
@@ -11374,7 +11085,7 @@ impl Application {
                         .map(|posture| posture.value)
                 }) {
                     self.state.approval_posture_picker.open(posture);
-                    self.state.command_mode = CommandMode::Composer;
+                    self.state.model.close_command_mode();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -11417,7 +11128,7 @@ impl Application {
                     &self.theme_catalog,
                 );
                 self.resolve_theme();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             command @ (SemanticCommandId::ModelOptions
@@ -11457,7 +11168,7 @@ impl Application {
             }
             SemanticCommandId::SessionList => {
                 let listing = self.state.session_picker.open();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(Self::session_picker_listing_transition(listing))
             }
             SemanticCommandId::ApprovalOpen => {
@@ -11623,7 +11334,7 @@ impl Application {
                     .state
                     .workspace_picker
                     .open(DestinationPurpose::Landing);
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::ListWorkspaces(request))
             }
             SemanticCommandId::WorkspaceBrowse => Ok(self.open_directory_browser()),
@@ -11642,17 +11353,17 @@ impl Application {
             }
             SemanticCommandId::TranscriptFoldsToggle => {
                 self.state.toggle_fold_posture();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::TranscriptGroupsToggle => {
                 self.state.toggle_group_posture();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::TranscriptTurnsToggle => {
                 self.state.toggle_turn_posture();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::SubagentBrowse => {
@@ -11744,7 +11455,7 @@ impl Application {
             // What was typed after `/compact` rides as the invocation's text,
             // the instructions for the summary; a bare `/compact` names none.
             SemanticCommandId::SessionCompact => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 let instructions = match invocation.subject {
                     SemanticSubject::Text(text) => Some(text),
                     _ => None,
@@ -11754,7 +11465,7 @@ impl Application {
             // What was typed after `/move` is the destination, read by the
             // Session's Server; a bare `/move` names none.
             SemanticCommandId::SessionMove => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 let path = match invocation.subject {
                     SemanticSubject::Text(text) => Some(text),
                     _ => None,
@@ -11762,7 +11473,7 @@ impl Application {
                 Ok(self.move_open_session(path))
             }
             SemanticCommandId::SessionContext => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(self.read_open_session_context())
             }
             SemanticCommandId::ContextScrollUp => {
@@ -11786,7 +11497,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::MetricsShow => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 self.state.model.clear_composer_line();
                 // A selection left beneath would take the first Esc or Ctrl+C
                 // ahead of the view, which nothing on screen could explain.
@@ -11972,7 +11683,7 @@ impl Application {
             // so on the Landing there is nothing to set aside and the view
             // stays put.
             command @ (SemanticCommandId::SessionSettle | SemanticCommandId::SessionUnsettle) => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 let settled = command == SemanticCommandId::SessionSettle;
                 let named = match invocation.subject {
                     SemanticSubject::Session(session) => Some(session),
@@ -12000,7 +11711,7 @@ impl Application {
             // since no Icon Shaman derives, stores, or draws would ever show
             // through a Catalog choice made while they are hidden.
             SemanticCommandId::SessionIconChoose => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Session(session) = invocation.subject
                 {
@@ -12016,7 +11727,7 @@ impl Application {
             // build the invocation with one. Inert while Icons are off, for
             // the same reason choosing a Session's Icon is.
             SemanticCommandId::WorkspaceIconChoose => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Workspace {
                         origin,
@@ -12036,7 +11747,7 @@ impl Application {
             // choosing a Session's Icon is, and for Local, which no Remote
             // record stands for.
             SemanticCommandId::RemoteIconChoose => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Origin(Outlook::Remote(name)) = invocation.subject
                 {
@@ -12049,7 +11760,7 @@ impl Application {
             // `/rename` is the Title itself: set at once where it can stand as
             // written, and otherwise opened in the dialog to be put right.
             SemanticCommandId::SessionRename => {
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 let (named, written) = match invocation.subject {
                     SemanticSubject::Session(session) => (Some(session), None),
                     SemanticSubject::Text(text) => (self.session_reference(), Some(text)),
@@ -12154,7 +11865,7 @@ impl Application {
                     let entries = self.aside_focus_entries();
                     self.state.aside.seed_focus(&entries);
                 }
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::AsideLeave => {
@@ -12191,7 +11902,7 @@ impl Application {
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(self.take_session_listing_transition())
             }
             SemanticCommandId::SidebarFocus => {
@@ -12205,7 +11916,7 @@ impl Application {
                 if self.state.sidebar.column().claims_keys() {
                     self.state.aside.hand_back_keys();
                 }
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 Ok(self.take_session_listing_transition())
             }
             SemanticCommandId::RemoteRetry => Ok(match invocation.subject {
@@ -12290,7 +12001,7 @@ impl Application {
         self.state.composers_mut().clear(source);
         self.state.composers_mut().clear(ComposerKey::Landing);
         self.state.model.clear_composer_line();
-        self.state.command_mode = CommandMode::Composer;
+        self.state.model.close_command_mode();
         let detached = self.state.leave_session_route();
         if detached {
             self.state
@@ -12325,7 +12036,7 @@ impl Application {
         let mutation = match command {
             SemanticCommandId::SettingsOpen => {
                 self.state.settings_panel.open();
-                self.state.command_mode = CommandMode::Composer;
+                self.state.model.close_command_mode();
                 None
             }
             SemanticCommandId::SettingsPrevious => {
@@ -12637,7 +12348,7 @@ impl Application {
         self.state.model.clear_composer_line();
         let request = self.state.model_picker.begin_refresh();
         self.reconcile_model_options(CatalogListing::InFlight);
-        self.state.command_mode = CommandMode::Composer;
+        self.state.model.close_command_mode();
         ApplicationTransition::ListModels(request)
     }
 
@@ -13326,7 +13037,7 @@ impl Application {
             // owns the keys, while a completion list left standing over the
             // composer does not.
             Some(SurfaceAboveInterventions::Sidebar) => {
-                if matches!(self.state.command_mode, CommandMode::Leader) {
+                if matches!(self.state.model.command_mode(), CommandMode::Leader) {
                     return command_for_leader_event(event);
                 }
                 return command_for_sidebar_event(event);
@@ -13334,7 +13045,7 @@ impl Application {
             // The Aside ranks beside the Sidebar, and holds the keys only
             // while the Sidebar does not.
             Some(SurfaceAboveInterventions::Aside) => {
-                if matches!(self.state.command_mode, CommandMode::Leader) {
+                if matches!(self.state.model.command_mode(), CommandMode::Leader) {
                     return command_for_leader_event(event);
                 }
                 return command_for_aside_event(event);
@@ -13348,7 +13059,7 @@ impl Application {
             .approvals
             .is_open(self.state.model.open().reference())
         {
-            if matches!(self.state.command_mode, CommandMode::Leader) {
+            if matches!(self.state.model.command_mode(), CommandMode::Leader) {
                 return command_for_leader_event(event);
             }
             if let Some(command) = super::approval::key(&event) {
@@ -13373,7 +13084,7 @@ impl Application {
             .questionnaires
             .is_open(self.state.model.open().reference())
         {
-            if matches!(self.state.command_mode, CommandMode::Leader) {
+            if matches!(self.state.model.command_mode(), CommandMode::Leader) {
                 return command_for_leader_event(event);
             }
             if let InputEvent::Paste(text) = &event {
@@ -13414,7 +13125,7 @@ impl Application {
             // is nothing left to stop (ADR 0030). Nothing else in this view
             // is interrupted from here.
             let monitoring = self.state.interrupt_target() == Some(InterruptTarget::Watches);
-            return match self.state.command_mode {
+            return match self.state.model.command_mode() {
                 // The Leader reaches the Aside — the way around a Subagent's
                 // tree — from inside it, and nothing else.
                 CommandMode::Leader => command_for_subagent_view_leader_event(event),
@@ -13425,7 +13136,7 @@ impl Application {
                 _ => command_for_subagent_view_event(event),
             };
         }
-        match self.state.command_mode {
+        match self.state.model.command_mode() {
             CommandMode::Composer => {
                 if matches!(&event, InputEvent::Key(key)
                     if key.kind == KeyEventKind::Press

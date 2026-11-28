@@ -16,6 +16,7 @@ use crate::{
     connection::{Connection, Lifecycle},
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
+    keys::Keys,
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
     submission::Submissions,
@@ -77,6 +78,8 @@ pub struct ClientModel {
     /// The Agent Selections the reader chose, the Landing's and the open
     /// Session's, until their Servers confirm them.
     pub(crate) selections: AgentSelections,
+    /// Which of the composer's modes holds the keys.
+    pub(crate) keys: Keys,
 }
 
 impl ClientModel {
@@ -97,6 +100,7 @@ impl ClientModel {
             drafts: Drafts::default(),
             submissions: Submissions::default(),
             selections: AgentSelections::default(),
+            keys: Keys::default(),
         }
     }
 

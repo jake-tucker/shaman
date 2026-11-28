@@ -36,6 +36,7 @@ pub mod events;
 pub mod figures;
 #[cfg(test)]
 mod fixtures;
+pub mod keys;
 pub mod listing;
 pub mod matching;
 pub mod metrics;
