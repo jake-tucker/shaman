@@ -218,7 +218,6 @@ fn an_interrupt_of_a_session_working_for_a_prompt_withdraws_it_back_to_the_draft
         execution_status: ExecutionDirectoryStatus::Available,
         new_worktree: None,
         resolving: None,
-        agent_selection: None,
     };
     let Submitted::Admit { request, .. } = model.submit(PromptDelivery::Steer, &stand) else {
         panic!("the Prompt goes to the open Session");
@@ -265,7 +264,6 @@ fn a_provisional_session_holds_a_confirmed_interrupt_until_its_session_arrives()
         execution_status: ExecutionDirectoryStatus::Available,
         new_worktree: None,
         resolving: None,
-        agent_selection: None,
     };
     model.submit(PromptDelivery::Steer, &stand);
     let now = Instant::now();

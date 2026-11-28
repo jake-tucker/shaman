@@ -24,7 +24,6 @@ fn landing() -> LandingStand {
         execution_status: ExecutionDirectoryStatus::Available,
         new_worktree: None,
         resolving: None,
-        agent_selection: None,
     }
 }
 
@@ -108,7 +107,7 @@ fn a_landing_prompt_claims_a_provisional_session_and_asks_for_it_where_the_landi
     assert_eq!(claim.phase(), ProvisionalSessionPhase::CreatingSession);
     assert!(model.drafts().is_empty(&DraftKey::Landing));
     let drawn = model
-        .provisional_snapshot(&Workspace::directory(root().to_path_buf()), None, None)
+        .provisional_snapshot(&Workspace::directory(root().to_path_buf()), None)
         .expect("the claim draws a Session");
     assert_eq!(drawn.title, "Fix the bug");
     assert_eq!(drawn.session.id, claim.session_id());
@@ -361,8 +360,7 @@ fn a_new_worktree_is_prepared_first_and_the_session_asked_for_in_it() {
         destination: destination.clone(),
         ready: true,
     };
-    let PreparationTaken::Create(create) = model.take_preparation(prompt_id, prepared, None, None)
-    else {
+    let PreparationTaken::Create(create) = model.take_preparation(prompt_id, prepared, None) else {
         panic!("a ready Worktree asks for the Session");
     };
     assert_eq!(create.preparation_id, Some(intent.id));

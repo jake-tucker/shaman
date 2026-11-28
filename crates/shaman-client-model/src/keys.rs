@@ -80,7 +80,7 @@ pub struct InterruptReach {
 
 /// What confirming an interrupt came to.
 #[derive(Clone, Debug)]
-pub enum Interrupted {
+pub(crate) enum Interrupted {
     /// Nothing is sent: the press armed the confirmation afresh, or a claim
     /// with no Session yet holds the interrupt for when one arrives.
     Nothing,
@@ -116,13 +116,13 @@ impl ClientModel {
     }
 
     /// The Leader was pressed.
-    pub fn begin_leader(&mut self) {
+    pub(crate) fn begin_leader(&mut self) {
         self.keys.mode = CommandMode::Leader;
     }
 
     /// Hands the keys to the open Session's queued Prompts, the first of them
     /// selected, or back to the draft where none is queued.
-    pub fn open_queued_prompts(&mut self) {
+    pub(crate) fn open_queued_prompts(&mut self) {
         let Some(session_id) = self.open.route().map(|route| route.session_id) else {
             self.keys.mode = CommandMode::Composer;
             return;
@@ -136,7 +136,7 @@ impl ClientModel {
     }
 
     /// Selects the queued Prompt beside the one selected.
-    pub fn select_queued_prompt(&mut self, step: QueuedPromptStep) {
+    pub(crate) fn select_queued_prompt(&mut self, step: QueuedPromptStep) {
         let (Some(session_id), CommandMode::QueuedPrompts { selected }) = (
             self.open.route().map(|route| route.session_id),
             self.keys.mode,
@@ -158,7 +158,7 @@ impl ClientModel {
 
     /// Leaves the queued Prompts, answering the one selected and the open
     /// Session it is queued in, for the act the reader asked of it.
-    pub fn take_selected_prompt(&mut self) -> Option<(SessionReference, PromptId)> {
+    pub(crate) fn take_selected_prompt(&mut self) -> Option<(SessionReference, PromptId)> {
         let (Some(session), CommandMode::QueuedPrompts { selected }) =
             (self.open.reference().cloned(), self.keys.mode)
         else {
@@ -214,7 +214,7 @@ impl ClientModel {
     /// Prompt it has admitted and not delivered; or else its Watches, or what
     /// a pending Move waits on. With none of them there is nothing to stop and
     /// the key stays inert.
-    pub fn request_interrupt(&mut self, reach: InterruptReach) {
+    pub(crate) fn request_interrupt(&mut self, reach: InterruptReach) {
         // A claim that has already taken the reader's confirmation is waiting
         // on the Session to send it to; asking again would arm a gesture that
         // has nothing left to say.
@@ -242,7 +242,7 @@ impl ClientModel {
     /// The second press of the interrupt, which carries it out where its
     /// confirmation still stands, and is a first press again where it does
     /// not.
-    pub fn confirm_interrupt(&mut self, reach: InterruptReach) -> Interrupted {
+    pub(crate) fn confirm_interrupt(&mut self, reach: InterruptReach) -> Interrupted {
         // Validate at the action boundary as well as on presentation ticks: a
         // delayed second Esc must not interrupt merely because the run loop
         // had no opportunity to draw between the two presses.

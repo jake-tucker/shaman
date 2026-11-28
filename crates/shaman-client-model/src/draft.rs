@@ -650,7 +650,7 @@ impl Drafts {
     /// What each Attachment `bindings` name was stored as, where this client
     /// uploaded it, once each and in id order: all a Session this client has
     /// only claimed knows to describe its Prompt's Attachments with.
-    pub fn uploaded(&self, bindings: &[AttachmentBinding]) -> Vec<AttachmentDescriptor> {
+    pub(crate) fn uploaded(&self, bindings: &[AttachmentBinding]) -> Vec<AttachmentDescriptor> {
         let mut uploaded = Vec::with_capacity(bindings.len());
         describe_attachments(
             &mut uploaded,
@@ -676,7 +676,11 @@ impl Drafts {
     /// Lets go of what the draft under `key` keeps of each Prompt `delivered`
     /// picks: one its Session has delivered never comes back to be written
     /// again.
-    pub fn forget_delivered(&mut self, key: &DraftKey, delivered: impl Fn(&PromptId) -> bool) {
+    pub(crate) fn forget_delivered(
+        &mut self,
+        key: &DraftKey,
+        delivered: impl Fn(&PromptId) -> bool,
+    ) {
         if let Some(draft) = self.drafts.get_mut(key) {
             draft.sent_folded.retain(|id, _| !delivered(id));
         }

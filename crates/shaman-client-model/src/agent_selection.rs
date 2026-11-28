@@ -19,7 +19,7 @@ mod tests;
 
 /// What a Client asks a Server for the Agent Selection a reader chose.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SelectionAsk {
+pub(crate) enum SelectionAsk {
     /// Ask the Client's own Server to confirm what a Session begun on the
     /// Landing would begin from.
     ConfirmLanding(AgentSelection),
@@ -112,7 +112,10 @@ impl ClientModel {
     /// anything; a choice made while another is in flight waits for its
     /// answer. A Session still loading has no Selection to change, and the
     /// Landing it has already left is not the one to change instead.
-    pub fn choose_agent_selection(&mut self, selection: AgentSelection) -> Option<SelectionAsk> {
+    pub(crate) fn choose_agent_selection(
+        &mut self,
+        selection: AgentSelection,
+    ) -> Option<SelectionAsk> {
         if self.open.is_loading() {
             return None;
         }
@@ -160,7 +163,10 @@ impl ClientModel {
     }
 
     /// The Client's own Server confirmed `selection` for the Landing.
-    pub fn take_landing_confirmation(&mut self, selection: AgentSelection) -> Option<SelectionAsk> {
+    pub(crate) fn take_landing_confirmation(
+        &mut self,
+        selection: AgentSelection,
+    ) -> Option<SelectionAsk> {
         self.selections.pending_landing.take()?;
         self.selections.confirmed_landing = Some(selection.clone());
         self.clear_composer_line();
@@ -177,7 +183,10 @@ impl ClientModel {
     }
 
     /// The Client's own Server refused the Landing's selection, for `error`.
-    pub fn take_landing_confirmation_failure(&mut self, error: String) -> Option<SelectionAsk> {
+    pub(crate) fn take_landing_confirmation_failure(
+        &mut self,
+        error: String,
+    ) -> Option<SelectionAsk> {
         self.selections.pending_landing.take()?;
         if let Some(queued) = self.selections.queued_landing.take() {
             return Some(self.begin_landing_confirmation(queued));
@@ -210,7 +219,7 @@ impl ClientModel {
 
     /// A Session's Server took the Agent Selection `operation_id` asked for,
     /// as `selection`.
-    pub fn take_selection_update(
+    pub(crate) fn take_selection_update(
         &mut self,
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
@@ -230,7 +239,7 @@ impl ClientModel {
 
     /// A Session's Server refused the Agent Selection `operation_id` asked
     /// for, for `error`.
-    pub fn take_selection_update_failure(
+    pub(crate) fn take_selection_update_failure(
         &mut self,
         operation_id: AgentSelectionOperationId,
         error: String,

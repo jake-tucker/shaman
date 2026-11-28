@@ -19,10 +19,10 @@ use std::{
 };
 
 use shaman_protocol::{
-    AdmitPromptRequest, AgentSelection, CreateSessionRequest, ExecutionDirectory,
-    ExecutionDirectoryStatus, InitialPrompt, PreparationId, PreparationPrompt,
-    PrepareCheckoutRequest, Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal,
-    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, Workspace,
+    AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
+    InitialPrompt, PreparationId, PreparationPrompt, PrepareCheckoutRequest, Prompt,
+    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionErrorCode, SessionId,
+    SessionReference, SessionSnapshot, Workspace,
 };
 
 use crate::{
@@ -70,8 +70,6 @@ pub struct LandingStand {
     /// The Workspace the Landing waits on its Server to resolve, by the name
     /// a reader knows it by.
     pub resolving: Option<String>,
-    /// The Agent Selection a Session begun here begins from.
-    pub agent_selection: Option<AgentSelection>,
 }
 
 /// The Session view a client draws from the moment the Landing's first Prompt
@@ -266,7 +264,7 @@ pub(crate) struct Submissions {
 
 /// What submitting the draft in view came to.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Submitted {
+pub(crate) enum Submitted {
     /// Nothing was asked of a Server; where the draft was refused, the
     /// composer line says why.
     Nothing,
@@ -290,7 +288,7 @@ pub enum Submitted {
 
 /// What a Provisional Session asks of its Server.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Creation {
+pub(crate) enum Creation {
     /// Prepare the Worktree the Session is to begin in.
     PrepareCheckout {
         attempt: PreparationAttempt,
@@ -323,13 +321,13 @@ pub enum CreationTaken {
 /// What a refusal of a Session this Client asked for came to: the claim it
 /// let go of, where it gave the reader back to the Landing.
 #[derive(Clone, Debug)]
-pub struct Refusal {
+pub(crate) struct Refusal {
     pub released: Option<ProvisionalSession>,
 }
 
 /// What the Worktree prepared for a Provisional Session came to.
 #[derive(Clone, Debug)]
-pub enum PreparationTaken {
+pub(crate) enum PreparationTaken {
     /// The Session is asked for in it.
     Create(CreateSessionRequest),
     /// The preparation reported an error, which refused the claim.
@@ -372,7 +370,8 @@ impl ClientModel {
     }
 
     /// Whether a Prompt is on its way and not yet answered.
-    pub fn submission_pending(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn submission_pending(&self) -> bool {
         self.submissions.pending.is_some()
     }
 
@@ -424,7 +423,7 @@ impl ClientModel {
     ///
     /// A Client has resolved the draft's Skills against what it knows of its
     /// Catalog first, and carried out a command the draft spells itself.
-    pub fn submit(&mut self, delivery: PromptDelivery, landing: &LandingStand) -> Submitted {
+    pub(crate) fn submit(&mut self, delivery: PromptDelivery, landing: &LandingStand) -> Submitted {
         // A Subagent's Session refuses Prompts, and its view offers no way to
         // write one; this guard keeps that true whatever surface asks.
         if self
@@ -619,7 +618,7 @@ impl ClientModel {
             return Creation::CreateSession(CreateSessionRequest {
                 session_id: None,
                 preparation_id: Some(prepared.id),
-                agent_selection: landing.agent_selection.clone(),
+                agent_selection: self.landing_agent_selection().cloned(),
                 execution_directory: prepared.destination,
                 prompt,
             });
@@ -633,7 +632,7 @@ impl ClientModel {
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),
             };
-            if let Some(selection) = &landing.agent_selection {
+            if let Some(selection) = self.landing_agent_selection() {
                 request.provider = selection.provider.clone();
             }
             let attempt = PreparationAttempt::fresh();
@@ -653,7 +652,7 @@ impl ClientModel {
         Creation::CreateSession(CreateSessionRequest {
             session_id: None,
             preparation_id: None,
-            agent_selection: landing.agent_selection.clone(),
+            agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
         })
@@ -671,13 +670,13 @@ impl ClientModel {
     /// has found it awaits: the preparation `id`, made at `destination` and
     /// `ready` or not. Where the preparation reports an error the claim is
     /// refused, keeping the retained Worktree for the next attempt to resume;
-    /// otherwise the Session is asked for in it.
-    pub fn take_preparation(
+    /// otherwise the Session is asked for in it, from the Landing's Agent
+    /// Selection.
+    pub(crate) fn take_preparation(
         &mut self,
         prompt_id: PromptId,
         prepared: Prepared,
         error: Option<String>,
-        agent_selection: Option<AgentSelection>,
     ) -> PreparationTaken {
         let Prepared {
             id,
@@ -715,7 +714,7 @@ impl ClientModel {
         PreparationTaken::Create(CreateSessionRequest {
             session_id: None,
             preparation_id: Some(id),
-            agent_selection,
+            agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: destination,
             prompt,
         })
@@ -723,7 +722,7 @@ impl ClientModel {
 
     /// Takes the failure of the preparation `attempt` for `prompt_id`, where
     /// it is the one awaited, and answers `None` where it was not.
-    pub fn take_preparation_failure(
+    pub(crate) fn take_preparation_failure(
         &mut self,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
@@ -741,7 +740,7 @@ impl ClientModel {
 
     /// Takes the Server's refusal of the Session `prompt_id` asked for, where
     /// it is the one awaited, and answers `None` where it was not.
-    pub fn take_creation_failure(
+    pub(crate) fn take_creation_failure(
         &mut self,
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
@@ -760,7 +759,7 @@ impl ClientModel {
     }
 
     /// Takes the Server's word that `session` admitted `prompt_id`.
-    pub fn take_admission(&mut self, session: &SessionReference, prompt_id: PromptId) {
+    pub(crate) fn take_admission(&mut self, session: &SessionReference, prompt_id: PromptId) {
         if self.awaits_admission(session, prompt_id) {
             self.acknowledge_pending_submission(prompt_id);
         }
@@ -768,7 +767,7 @@ impl ClientModel {
 
     /// Takes the Server's refusal of `prompt_id` asked of `session`, and
     /// answers what claim it let go of.
-    pub fn take_admission_failure(
+    pub(crate) fn take_admission_failure(
         &mut self,
         session: &SessionReference,
         prompt_id: PromptId,
@@ -914,7 +913,7 @@ impl ClientModel {
     /// Lets go of a claim and the view it kept, however it ended: given up by
     /// the reader, or answered by the Session it was a claim on. Nothing keyed
     /// by its local identity outlives it.
-    pub fn release_claim(&mut self) -> Option<ProvisionalSession> {
+    pub(crate) fn release_claim(&mut self) -> Option<ProvisionalSession> {
         let reference = self.provisional_reference();
         let released = self.submissions.provisional.take()?;
         if let Some(reference) = reference {
@@ -928,7 +927,7 @@ impl ClientModel {
     /// returns to the Landing's draft. Any checkout under way may finish, and
     /// its late answer no longer has a submission to answer. Answers the claim
     /// let go of, where one was preparing.
-    pub fn withdraw_preparing_claim(&mut self) -> Option<ProvisionalSession> {
+    pub(crate) fn withdraw_preparing_claim(&mut self) -> Option<ProvisionalSession> {
         if self
             .submissions
             .provisional
@@ -954,7 +953,7 @@ impl ClientModel {
     /// Records the reader's confirmed interrupt on the claim, which has no
     /// Session to send it to yet, and answers whether it had not already
     /// taken one.
-    pub fn hold_claim_interrupt(&mut self) -> bool {
+    pub(crate) fn hold_claim_interrupt(&mut self) -> bool {
         self.submissions
             .provisional
             .as_mut()
@@ -1474,7 +1473,6 @@ impl ClientModel {
         &self,
         workspace: &Workspace,
         execution_directory: Option<&Path>,
-        agent_selection: Option<&AgentSelection>,
     ) -> Option<SessionSnapshot> {
         let provisional = self.submissions.provisional.as_ref()?;
         Some(SessionSnapshot {
@@ -1491,7 +1489,7 @@ impl ClientModel {
                         .map_or_else(|| workspace.path.clone(), Path::to_path_buf),
                 },
                 checkout: None,
-                agent_selection: agent_selection.cloned(),
+                agent_selection: self.landing_agent_selection().cloned(),
                 agent_selection_availability: shaman_protocol::ModelAvailability::Available,
                 approval_posture: None,
                 status: shaman_protocol::SessionStatus::Active,

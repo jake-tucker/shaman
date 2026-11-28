@@ -22,8 +22,14 @@
 //! edits key by key with a caret of its own; what the reader asks of a
 //! Session from its composer — the Prompt on its way, the steers it follows,
 //! the Prompts given back, the Provisional Session — with the composer line
-//! that says what became of it; and completion filtering with the matching
-//! it ranks by.
+//! that says what became of it — the Agent Selection, and which of the
+//! composer's modes holds the keys; and completion filtering with the
+//! matching it ranks by.
+//!
+//! What a reader asks of a Session, and what the Servers answer about it,
+//! comes in through one entrance, [`client::ClientModel::apply`]
+//! ([`entrance`]), which takes an event and says what to ask of a Server
+//! next.
 
 pub mod agent_selection;
 pub mod chord;
@@ -32,6 +38,7 @@ pub mod commands;
 pub mod completion;
 pub mod connection;
 pub mod draft;
+pub mod entrance;
 pub mod events;
 pub mod figures;
 #[cfg(test)]

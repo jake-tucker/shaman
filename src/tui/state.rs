@@ -21,17 +21,14 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
-    agent_selection::SelectionAsk,
     client::ClientModel,
     connection::Lifecycle,
+    entrance::{ModelCommand, ModelEvent, ModelTransition, SubmissionOutcome},
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
-    keys::{InterruptReach, InterruptTarget, Interrupted, QueuedPromptStep},
+    keys::{InterruptReach, InterruptTarget, QueuedPromptStep},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
-    submission::{
-        Creation, CreationTaken, LandingStand, PreparationAttempt, PreparationTaken, Prepared,
-        Submitted,
-    },
+    submission::{CreationTaken, LandingStand, PreparationAttempt, Prepared},
     view::SessionView,
 };
 
@@ -3078,11 +3075,7 @@ impl TuiState {
     /// reader's, not the snapshot's, so it is taken and kept under the target
     /// from the first moment.
     fn composer_key(&self) -> ComposerKey {
-        self.model
-            .open()
-            .route()
-            .cloned()
-            .map_or(ComposerKey::Landing, ComposerKey::Session)
+        self.model.draft_in_view()
     }
 
     pub(super) fn reference_in_current_origin(
@@ -4000,7 +3993,6 @@ impl TuiState {
             resolving: self
                 .resolving_workspace()
                 .map(|workspace| self.workspace_name(self.model.outlook(), &workspace.path)),
-            agent_selection: self.model.landing_agent_selection().cloned(),
         }
     }
 
@@ -4040,11 +4032,8 @@ impl TuiState {
     /// binds by what this client uploaded, as the Session will once it
     /// arrives.
     pub(super) fn provisional_snapshot(&self) -> Option<SessionSnapshot> {
-        self.model.provisional_snapshot(
-            &self.workspace,
-            self.execution_directory.as_deref(),
-            self.model.landing_agent_selection(),
-        )
+        self.model
+            .provisional_snapshot(&self.workspace, self.execution_directory.as_deref())
     }
 
     /// The Provisional Session's one row, projected exactly as the Transcript
@@ -6498,25 +6487,17 @@ impl Application {
                     self.list_directory(ask)
                 })),
             ApplicationEvent::PromptAdmissionSucceeded { session, prompt_id } => {
-                self.state.model.take_admission(&session, prompt_id);
-                Ok(ApplicationTransition::Continue)
+                self.apply_to_model(ModelEvent::PromptAdmitted { session, prompt_id })
             }
             ApplicationEvent::PromptAdmissionFailed {
                 session,
                 prompt_id,
                 error,
-            } => {
-                let claim = self.state.model.provisional_reference();
-                if self
-                    .state
-                    .model
-                    .take_admission_failure(&session, prompt_id, error)
-                    .is_some()
-                {
-                    self.state.let_go_of_claim(claim);
-                }
-                Ok(ApplicationTransition::Continue)
-            }
+            } => self.apply_to_model(ModelEvent::PromptAdmissionFailed {
+                session,
+                prompt_id,
+                error,
+            }),
             ApplicationEvent::CheckoutRemoval { request_id, result } => {
                 let picker = &mut self.state.worktree_picker;
                 if picker.removal_request == Some(request_id) {
@@ -6638,41 +6619,45 @@ impl Application {
                     intent.source = result.preparation.destination.clone();
                 }
                 let claim = self.state.model.provisional_reference();
-                match self.state.model.take_preparation(
+                let applied = self.state.model.apply(ModelEvent::CheckoutPrepared {
+                    attempt: preparation_attempt(attempt_id),
                     prompt_id,
-                    Prepared {
+                    prepared: Prepared {
                         id: result.preparation.id,
                         destination: result.preparation.destination,
                         ready: result.preparation.ready,
                     },
-                    result.error,
-                    self.state.model.landing_agent_selection().cloned(),
-                ) {
-                    PreparationTaken::Create(request) => {
-                        Ok(ApplicationTransition::CreateSession(request))
-                    }
-                    PreparationTaken::Refused { released } => {
-                        self.state.take_refusal(claim, released);
-                        self.state.sync_composer_completion();
-                        Ok(ApplicationTransition::Continue)
-                    }
+                    error: result.error,
+                })?;
+                if applied.transition == ModelTransition::Continue {
+                    // Preparation refusals have the same retry affordance as
+                    // creation refusals.
+                    self.state.take_refusal(claim, applied.released);
+                    self.state.sync_composer_completion();
                 }
+                Ok(application_transition(applied.transition))
             }
             ApplicationEvent::CheckoutPreparationFailed {
                 attempt_id,
                 prompt_id,
                 error,
             } => {
+                let attempt = preparation_attempt(attempt_id);
+                let awaited = self.state.model.awaits_preparation(attempt, prompt_id);
                 let claim = self.state.model.provisional_reference();
-                if let Some(refusal) = self.state.model.take_preparation_failure(
-                    preparation_attempt(attempt_id),
-                    prompt_id,
-                    error,
-                ) {
-                    self.state.take_refusal(claim, refusal.released);
+                let applied = self
+                    .state
+                    .model
+                    .apply(ModelEvent::CheckoutPreparationFailed {
+                        attempt,
+                        prompt_id,
+                        error,
+                    })?;
+                if awaited {
+                    self.state.take_refusal(claim, applied.released);
                     self.state.sync_composer_completion();
                 }
-                Ok(ApplicationTransition::Continue)
+                Ok(application_transition(applied.transition))
             }
             ApplicationEvent::SessionCreationFailed {
                 prompt_id,
@@ -6680,14 +6665,13 @@ impl Application {
                 error,
             } => {
                 let claim = self.state.model.provisional_reference();
-                if let Some(refusal) = self
-                    .state
-                    .model
-                    .take_creation_failure(prompt_id, code, error)
-                {
-                    self.state.take_refusal(claim, refusal.released);
-                }
-                Ok(ApplicationTransition::Continue)
+                let applied = self.state.model.apply(ModelEvent::SessionCreationFailed {
+                    prompt_id,
+                    code,
+                    error,
+                })?;
+                self.state.take_refusal(claim, applied.released);
+                Ok(application_transition(applied.transition))
             }
             ApplicationEvent::SessionsListed { request, sessions } => {
                 match request.surface() {
@@ -6759,10 +6743,10 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::LandingAgentSelectionConfirmed(selection) => {
-                Ok(self.confirm_landing_agent_selection(selection))
+                self.confirm_landing_agent_selection(selection)
             }
             ApplicationEvent::LandingAgentSelectionConfirmationFailed(error) => {
-                Ok(self.fail_landing_agent_selection(error))
+                self.fail_landing_agent_selection(error)
             }
             ApplicationEvent::AgentSelectionUpdated {
                 operation_id,
@@ -9056,66 +9040,49 @@ impl Application {
     /// Handles the leader, queued Prompt, and interrupt confirmation commands
     /// routed here; any other command leaves the command mode alone.
     fn handle_command_mode_command(&mut self, command: CommandId) -> ApplicationTransition {
-        match command {
-            CommandId::BeginLeader => self.state.model.begin_leader(),
-            CommandId::CloseCommandMode => self.state.model.close_command_mode(),
-            CommandId::OpenQueuedPrompts => self.state.model.open_queued_prompts(),
+        let command = match command {
+            CommandId::BeginLeader => ModelCommand::BeginLeader,
+            CommandId::CloseCommandMode => ModelCommand::CloseCommandMode,
+            CommandId::OpenQueuedPrompts => ModelCommand::OpenQueuedPrompts,
             CommandId::SelectPreviousQueuedPrompt => {
-                self.state
-                    .model
-                    .select_queued_prompt(QueuedPromptStep::Previous);
+                ModelCommand::SelectQueuedPrompt(QueuedPromptStep::Previous)
             }
             CommandId::SelectNextQueuedPrompt => {
-                self.state
-                    .model
-                    .select_queued_prompt(QueuedPromptStep::Next);
+                ModelCommand::SelectQueuedPrompt(QueuedPromptStep::Next)
             }
-            CommandId::PromoteSelectedPrompt => {
-                return self.state.model.take_selected_prompt().map_or(
-                    ApplicationTransition::Continue,
-                    |(session, prompt_id)| ApplicationTransition::PromotePrompt {
-                        session,
-                        prompt_id,
-                    },
-                );
+            CommandId::PromoteSelectedPrompt => ModelCommand::PromoteSelectedPrompt,
+            CommandId::CancelSelectedPrompt => ModelCommand::CancelSelectedPrompt,
+            CommandId::RequestInterrupt => {
+                ModelCommand::RequestInterrupt(self.state.interrupt_reach())
             }
-            CommandId::CancelSelectedPrompt => {
-                return self.state.model.take_selected_prompt().map_or(
-                    ApplicationTransition::Continue,
-                    |(session, prompt_id)| ApplicationTransition::CancelPrompt {
-                        session,
-                        prompt_id,
-                    },
-                );
-            }
-            CommandId::RequestInterrupt => self.request_interrupt(),
             CommandId::ConfirmInterrupt => return self.confirm_interrupt(),
-            _ => {}
-        }
-        ApplicationTransition::Continue
+            _ => return ApplicationTransition::Continue,
+        };
+        self.apply_to_model(ModelEvent::Command(command))
+            .unwrap_or(ApplicationTransition::Continue)
     }
 
     fn confirm_interrupt(&mut self) -> ApplicationTransition {
         let claim = self.state.model.provisional_reference();
         let reach = self.state.interrupt_reach();
-        match self.state.model.confirm_interrupt(reach) {
-            Interrupted::Nothing => ApplicationTransition::Continue,
-            Interrupted::Withdrew(_) => {
-                self.state.let_go_of_claim(claim);
-                self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
-                self.state.sync_composer_completion();
-                ApplicationTransition::Continue
-            }
-            Interrupted::Session(session) => {
-                self.state.ensure_interaction(session.clone());
-                ApplicationTransition::InterruptSession { session }
-            }
+        let Ok(applied) = self
+            .state
+            .model
+            .apply(ModelEvent::Command(ModelCommand::ConfirmInterrupt(reach)))
+        else {
+            return ApplicationTransition::Continue;
+        };
+        if applied.released.is_some() {
+            // The claim was still preparing its Worktree, and its Prompt is
+            // back in the Landing's draft.
+            self.state.let_go_of_claim(claim);
+            self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
+            self.state.sync_composer_completion();
         }
-    }
-
-    fn request_interrupt(&mut self) {
-        let reach = self.state.interrupt_reach();
-        self.state.model.request_interrupt(reach);
+        if let ModelTransition::InterruptSession { session } = &applied.transition {
+            self.state.ensure_interaction(session.clone());
+        }
+        application_transition(applied.transition)
     }
 
     /// Takes the Session the Server made in place of the claim the client drew
@@ -9203,24 +9170,32 @@ impl Application {
         // its Catalog before the model reads whether they bar it.
         self.state.sync_composer_completion();
         let landing = self.state.landing_stand();
-        match self.state.model.submit(delivery, &landing) {
-            Submitted::Nothing => ApplicationTransition::Continue,
-            Submitted::SkillRefused { asks_again } => {
+        let Ok(applied) = self
+            .state
+            .model
+            .apply(ModelEvent::Command(ModelCommand::Submit {
+                delivery,
+                landing,
+            }))
+        else {
+            return ApplicationTransition::Continue;
+        };
+        match applied.submitted {
+            None | Some(SubmissionOutcome::Nothing) => {}
+            Some(SubmissionOutcome::SkillRefused { asks_again }) => {
                 self.state.composer_completion.dismiss_active();
                 if !asks_again {
                     return ApplicationTransition::Continue;
                 }
-                self.state
+                return self
+                    .state
                     .carried_skills_retry_request()
                     .map_or(ApplicationTransition::Continue, |request| {
                         ApplicationTransition::RefreshSkills(request)
-                    })
+                    });
             }
-            Submitted::Admit { session, request } => {
-                self.state.sync_composer_completion();
-                ApplicationTransition::AdmitPrompt { session, request }
-            }
-            Submitted::Claimed { retried, creation } => {
+            Some(SubmissionOutcome::Admitted) => self.state.sync_composer_completion(),
+            Some(SubmissionOutcome::Claimed { retried }) => {
                 self.state.sync_composer_completion();
                 if retried {
                     if let (Some(claimed), Some(claim)) = (
@@ -9235,23 +9210,9 @@ impl Application {
                 } else {
                     self.state.provisional_session_begun();
                 }
-                match creation {
-                    Creation::PrepareCheckout {
-                        attempt,
-                        prompt_id,
-                        request,
-                    } => ApplicationTransition::PrepareCheckout {
-                        attempt_id: uuid::Uuid::from_u128(attempt.as_u128()),
-                        prompt_id,
-                        request,
-                    },
-                    Creation::CreateSession(request) => {
-                        ApplicationTransition::CreateSession(request)
-                    }
-                    Creation::Nowhere => ApplicationTransition::Continue,
-                }
             }
         }
+        application_transition(applied.transition)
     }
 
     /// Asks the open Session's Provider to compact its context now, with
@@ -10031,12 +9992,24 @@ impl Application {
     fn confirm_landing_agent_selection(
         &mut self,
         selection: AgentSelection,
-    ) -> ApplicationTransition {
-        selection_transition(self.state.model.take_landing_confirmation(selection))
+    ) -> Result<ApplicationTransition> {
+        self.apply_to_model(ModelEvent::LandingAgentSelectionConfirmed(selection))
     }
 
-    fn fail_landing_agent_selection(&mut self, error: String) -> ApplicationTransition {
-        selection_transition(self.state.model.take_landing_confirmation_failure(error))
+    fn fail_landing_agent_selection(&mut self, error: String) -> Result<ApplicationTransition> {
+        self.apply_to_model(ModelEvent::LandingAgentSelectionConfirmationFailed(error))
+    }
+
+    /// Hands `event` to the model's one entrance, where the TUI has nothing
+    /// of its own to do but let go of a claim the event let go of, and asks
+    /// of a Server what the model asks.
+    fn apply_to_model(&mut self, event: ModelEvent) -> Result<ApplicationTransition> {
+        let claim = self.state.model.provisional_reference();
+        let applied = self.state.model.apply(event)?;
+        if applied.released.is_some() {
+            self.state.let_go_of_claim(claim);
+        }
+        Ok(application_transition(applied.transition))
     }
 
     fn accept_agent_selection_update(
@@ -10044,11 +10017,10 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        Ok(selection_transition(
-            self.state
-                .model
-                .take_selection_update(operation_id, selection),
-        ))
+        self.apply_to_model(ModelEvent::AgentSelectionUpdated {
+            operation_id,
+            selection,
+        })
     }
 
     fn fail_agent_selection_update(
@@ -10056,11 +10028,10 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         error: String,
     ) -> Result<ApplicationTransition> {
-        Ok(selection_transition(
-            self.state
-                .model
-                .take_selection_update_failure(operation_id, error),
-        ))
+        self.apply_to_model(ModelEvent::AgentSelectionUpdateFailed {
+            operation_id,
+            error,
+        })
     }
 
     /// Input may arrive after a Session update and before the next draw. Resolve
@@ -12446,9 +12417,9 @@ impl Application {
         &mut self,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        Ok(selection_transition(
-            self.state.model.choose_agent_selection(selection),
-        ))
+        self.apply_to_model(ModelEvent::Command(ModelCommand::ChooseAgentSelection(
+            selection,
+        )))
     }
 
     fn reconcile_model_options(&mut self, listing: CatalogListing) {
@@ -13421,20 +13392,37 @@ impl Application {
     }
 }
 
-/// The one reading of a Workspace directory: the canonical path, which is how
-/// the server reads the Workspace it roots a Session at and the one it
-/// narrows a listing by, so the client and the server never hold two
-/// spellings of the same directory. A Workspace Shaman cannot read that way is
-/// not a reason to refuse to work in it, so the path stands as given where
-/// canonicalizing fails.
-/// What the TUI asks of a Server for an Agent Selection the model asked for.
-fn selection_transition(ask: Option<SelectionAsk>) -> ApplicationTransition {
-    match ask {
-        None => ApplicationTransition::Continue,
-        Some(SelectionAsk::ConfirmLanding(selection)) => {
+/// What the TUI asks of a Server for what the model asks of one.
+fn application_transition(transition: ModelTransition) -> ApplicationTransition {
+    match transition {
+        ModelTransition::Continue => ApplicationTransition::Continue,
+        ModelTransition::AdmitPrompt { session, request } => {
+            ApplicationTransition::AdmitPrompt { session, request }
+        }
+        ModelTransition::PrepareCheckout {
+            attempt,
+            prompt_id,
+            request,
+        } => ApplicationTransition::PrepareCheckout {
+            attempt_id: uuid::Uuid::from_u128(attempt.as_u128()),
+            prompt_id,
+            request,
+        },
+        ModelTransition::CreateSession(request) => ApplicationTransition::CreateSession(request),
+        ModelTransition::PromotePrompt { session, prompt_id } => {
+            ApplicationTransition::PromotePrompt { session, prompt_id }
+        }
+        ModelTransition::CancelPrompt { session, prompt_id } => {
+            ApplicationTransition::CancelPrompt { session, prompt_id }
+        }
+        ModelTransition::InterruptSession { session } => {
+            ApplicationTransition::InterruptSession { session }
+        }
+        ModelTransition::ViewSession(session) => ApplicationTransition::ViewSession(session),
+        ModelTransition::ConfirmLandingAgentSelection(selection) => {
             ApplicationTransition::ConfirmLandingAgentSelection(selection)
         }
-        Some(SelectionAsk::Update { session, request }) => {
+        ModelTransition::UpdateAgentSelection { session, request } => {
             ApplicationTransition::UpdateAgentSelection { session, request }
         }
     }
