@@ -23,6 +23,7 @@ mod interruption;
 mod model_shares;
 mod models;
 mod monitoring;
+mod promoted_prompt;
 mod prompt_cache;
 mod reroutes;
 mod resume;

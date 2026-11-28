@@ -92,7 +92,7 @@ pub trait Host {
 }
 
 /// Whether the Agent whose log is `agent_log` was ever sent `text`.
-fn sent(agent_log: &Path, text: &str) -> bool {
+pub fn sent(agent_log: &Path, text: &str) -> bool {
     std::fs::read_to_string(agent_log).is_ok_and(|log| log.contains(text))
 }
 
@@ -108,7 +108,10 @@ pub enum Reading {
 
 /// Starts a Server and begins a Session on it whose first Turn the Agent
 /// holds open, answering once that Turn works.
-async fn working_session(host: &mut impl Host, workspace: &Path) -> (RuntimeDescriptor, SessionId) {
+pub async fn working_session(
+    host: &mut impl Host,
+    workspace: &Path,
+) -> (RuntimeDescriptor, SessionId) {
     let first = host.start().await;
     if host.discovers_models() {
         wait_for_a_model(&first).await;
@@ -472,7 +475,7 @@ pub async fn a_steer_waiting_on_the_working_turn_is_withdrawn(
     host.stop(Stop::Manual, &[]).await;
 }
 
-fn prompt(text: &str) -> InitialPrompt {
+pub fn prompt(text: &str) -> InitialPrompt {
     InitialPrompt {
         id: PromptId::new(),
         text: text.to_owned(),
@@ -481,7 +484,7 @@ fn prompt(text: &str) -> InitialPrompt {
     }
 }
 
-fn request(
+pub fn request(
     descriptor: &RuntimeDescriptor,
     method: reqwest::Method,
     path: &str,
@@ -492,7 +495,7 @@ fn request(
         .timeout(PROGRESS_DEADLINE)
 }
 
-async fn admit(
+pub async fn admit(
     descriptor: &RuntimeDescriptor,
     session_id: SessionId,
     prompt: InitialPrompt,
@@ -510,7 +513,7 @@ async fn admit(
     .status()
 }
 
-async fn read(descriptor: &RuntimeDescriptor, session_id: SessionId) -> SessionSnapshot {
+pub async fn read(descriptor: &RuntimeDescriptor, session_id: SessionId) -> SessionSnapshot {
     request(
         descriptor,
         reqwest::Method::GET,
@@ -564,7 +567,7 @@ async fn wait_for_a_model(descriptor: &RuntimeDescriptor) {
     .expect("the scripted Agent's Models are discovered");
 }
 
-async fn read_until(
+pub async fn read_until(
     descriptor: &RuntimeDescriptor,
     session_id: SessionId,
     what: &str,

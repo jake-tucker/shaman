@@ -8,6 +8,7 @@ pub mod failing_provider;
 #[cfg(unix)]
 pub mod managed_worktree;
 pub mod observed_tcp_proxy;
+pub mod promoted_prompt;
 pub mod provider;
 pub mod qr_code;
 pub mod queued_at_stop;
