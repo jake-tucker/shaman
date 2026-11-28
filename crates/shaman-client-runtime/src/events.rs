@@ -19,6 +19,25 @@ use shaman_protocol::{
 
 use crate::Client;
 
+/// An event as the runtime hands it out: with the ticket the reply that
+/// answers it names, and, where it answers something awaited, how many
+/// replies the runtime had carried out when it judged it still awaited.
+pub struct Handed<C: Client> {
+    pub ticket: crate::Ticket,
+    pub event: Event<C>,
+    pub(crate) judged_after: Option<u64>,
+}
+
+impl<C: Client> Handed<C> {
+    pub(crate) fn new(ticket: crate::Ticket, event: Event<C>, judged_after: Option<u64>) -> Self {
+        Self {
+            ticket,
+            event,
+            judged_after,
+        }
+    }
+}
+
 /// One event the runtime hands its Client.
 #[allow(
     clippy::large_enum_variant,
@@ -120,8 +139,9 @@ pub enum RuntimeEvent {
         prompt_id: PromptId,
         error: String,
     },
-    /// The Session an attach asked for, as its Server answered. Its stream
-    /// is adopted where the Client, having taken it, has it open.
+    /// The Session an attach asked for, as its Server answered, while that
+    /// attach is still the one awaited. Its stream is adopted where the
+    /// Client, having taken it, has it open.
     SessionAttached {
         reference: SessionReference,
         snapshot: Box<SessionSnapshot>,

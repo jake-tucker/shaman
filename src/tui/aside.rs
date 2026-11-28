@@ -455,7 +455,7 @@ impl Aside {
     ///
     /// A tree whose subscription ended — it could not be read, or it was
     /// deleted — is not asked for again until a Session of it is next opened
-    /// (see [`Self::note_opened`]), so the run loop lets the ended
+    /// (see [`Self::note_opened`]), so the runtime lets the ended
     /// subscription go and starts a fresh one then.
     pub(super) fn tree_request(&self, open: Option<&SessionReference>) -> Option<SessionReference> {
         let open = open?;

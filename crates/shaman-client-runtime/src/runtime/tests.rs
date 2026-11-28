@@ -11,9 +11,9 @@ use shaman_protocol::{
 
 use super::Runtime;
 use crate::{
-    Client, Event, OwnRequestContext, Reply, RuntimeEvent, RuntimeTimings, Standing,
+    Client, Event, OwnRequestContext, Reply, RuntimeEvent, RuntimeTimings, Ticket, Whereabouts,
     attach::AttachOperationId,
-    spawn::{Arrival, PickerResult, SubmissionResult},
+    spawn::{Arrival, ListingOrAttach, SubmissionResult},
 };
 
 /// A Client supplying nothing a test here reaches.
@@ -42,12 +42,12 @@ fn studio() -> Outlook {
     Outlook::Remote("studio".to_owned())
 }
 
-/// A runtime of no Server whose Client stands as `standing`.
-fn standing_as(standing: Standing) -> Runtime<Nothing> {
+/// A runtime of no Server whose Client is where `whereabouts` says.
+fn whereabouts_as(whereabouts: Whereabouts) -> Runtime<Nothing> {
     Runtime::new(
         ManagedClient::offline(),
         Nothing,
-        standing,
+        whereabouts,
         RuntimeTimings::default(),
     )
 }
@@ -89,7 +89,7 @@ async fn an_answer_for_a_session_left_is_dropped() {
         SessionReference::new(Outlook::Local, SessionId::new()),
         SessionReference::new(Outlook::Local, SessionId::new()),
     );
-    let mut runtime = standing_as(Standing {
+    let mut runtime = whereabouts_as(Whereabouts {
         outlook: Outlook::Local,
         session: Some(open.clone()),
     });
@@ -106,7 +106,7 @@ async fn an_answer_for_a_session_left_is_dropped() {
 /// heard.
 #[tokio::test]
 async fn an_answer_from_a_server_turned_away_from_is_dropped() {
-    let mut runtime = standing_as(Standing {
+    let mut runtime = whereabouts_as(Whereabouts {
         outlook: studio(),
         session: None,
     });
@@ -124,19 +124,19 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
 #[tokio::test]
 async fn an_attach_is_settled_by_its_own_reply_and_by_no_act() {
     let session = SessionReference::new(Outlook::Local, SessionId::new());
-    let mut runtime = standing_as(Standing::default());
+    let mut runtime = whereabouts_as(Whereabouts::default());
     let (_feed, subscription) = SessionSubscription::fed_by(1);
     let operation = attach_awaited(&mut runtime, &session);
     let event = runtime
-        .arrival(Arrival::Picker(PickerResult::Attached {
+        .arrival(Arrival::Picker(ListingOrAttach::Attached {
             reference: session.clone(),
             operation,
             snapshot: Box::new(snapshot_of(session.session_id)),
             subscription,
         }))
         .expect("the attach awaited is handed over");
-    let (ticket, _) = runtime.hand_out(event);
-    let open = Standing {
+    let ticket = runtime.hand_out(event).ticket;
+    let open = Whereabouts {
         outlook: Outlook::Local,
         session: Some(session),
     };
@@ -193,4 +193,65 @@ fn attach_awaited(runtime: &mut Runtime<Nothing>, session: &SessionReference) ->
         tokio::spawn(std::future::pending())
     });
     begun.expect("the attach began")
+}
+
+/// `run` hands out one event at a time: with two answers waiting, the
+/// second goes out only once the reply naming the first's ticket is carried
+/// out, and neither a reader's act nor a reply naming another ticket lets it
+/// go.
+#[tokio::test(start_paused = true)]
+async fn run_hands_out_the_next_event_only_once_the_one_before_is_answered() {
+    let (_lifecycle, managed) = ManagedClient::fed_by(1);
+    let runtime = Runtime::new(
+        managed,
+        Nothing,
+        Whereabouts::default(),
+        RuntimeTimings::default(),
+    );
+    let first_paste = shaman_client_model::attachments::PasteId::default();
+    for paste in [first_paste, first_paste.after()] {
+        runtime
+            .arrivals
+            .send(Arrival::Answer(RuntimeEvent::ClipboardRead {
+                paste,
+                read: ClipboardRead::Empty,
+            }))
+            .expect("the runtime takes answers");
+    }
+    let (mut replier, replies) = crate::replies::<Nothing>();
+    let (handed, mut handed_out) = tokio::sync::mpsc::unbounded_channel();
+    let running =
+        tokio::spawn(runtime.run(move |event| handed.send(event.ticket).is_ok(), replies));
+    let wait = std::time::Duration::from_secs(1);
+    let first = tokio::time::timeout(wait, handed_out.recv())
+        .await
+        .expect("the first answer is handed out")
+        .expect("the runtime runs");
+
+    replier.send(Reply::asking(Whereabouts::default(), []));
+    assert!(
+        tokio::time::timeout(wait, handed_out.recv()).await.is_err(),
+        "a reader's act answers no event"
+    );
+    replier.send(Reply::answering(
+        Ticket(first.0 + 7),
+        Whereabouts::default(),
+        [],
+    ));
+    assert!(
+        tokio::time::timeout(wait, handed_out.recv()).await.is_err(),
+        "a reply naming another ticket does not answer the first"
+    );
+    replier.send(Reply::answering(first, Whereabouts::default(), []));
+    let second = tokio::time::timeout(wait, handed_out.recv())
+        .await
+        .expect("the second answer is handed out once the first is answered")
+        .expect("the runtime runs");
+    assert_ne!(second, first);
+
+    replier.send(Reply::asking(Whereabouts::default(), [crate::Ask::Exit]));
+    running
+        .await
+        .expect("the runtime's task ends")
+        .expect("the runtime ends cleanly");
 }

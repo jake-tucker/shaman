@@ -37,8 +37,8 @@ use ratatui::{
 };
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_runtime::{
-    Ask, Event, Reply, Runtime, RuntimeEvent, RuntimeRequest, RuntimeTimings, Standing, Ticket,
-    Wants,
+    Ask, Event, Reply, Runtime, RuntimeEvent, RuntimeRequest, RuntimeTimings, Ticket, Wants,
+    Whereabouts,
 };
 use termina::Terminal as _;
 
@@ -219,9 +219,12 @@ async fn run_loop(
                 copy_to_terminal(&mut TerminalOutput(terminal.backend_mut()), &text);
                 ControlFlow::Continue(())
             }
+            // The Application is beside the loop, so whatever the runtime
+            // judged still awaited it judged as the Application now stands,
+            // and the TUI takes every event it hands out.
             handed = run.runtime.next() => {
-                let (ticket, event) = handed?;
-                run.receive(Some(ticket), event)?
+                let handed = handed?;
+                run.receive(Some(handed.ticket), handed.event)?
             }
             () = wait_for_caret_blink(&mut run.caret_blink) => {
                 // The frame reads the caret's phase off the presentation
@@ -295,13 +298,13 @@ fn draw_frame<B: Backend + std::io::Write>(
 
 impl RunLoop {
     fn new(application: Application, client: ManagedClient) -> Self {
-        let standing = standing_of(&application);
+        let whereabouts = whereabouts_of(&application);
         Self {
             application,
             runtime: Runtime::new(
                 client,
                 TuiClient::new(),
-                standing,
+                whereabouts,
                 RuntimeTimings {
                     reconnect_grace: RECONNECT_GRACE_PERIOD,
                     tick: shimmer::TICK_PERIOD,
@@ -380,10 +383,10 @@ impl RunLoop {
     /// woken the loop itself.
     fn take_ready_session_events(&mut self) -> Result<ControlFlow<Exit>> {
         for _ in 0..SESSION_EVENT_BATCH {
-            let Some((ticket, event)) = self.runtime.ready_session_event()? else {
+            let Some(handed) = self.runtime.ready_session_event()? else {
                 break;
             };
-            let step = self.receive(Some(ticket), event)?;
+            let step = self.receive(Some(handed.ticket), handed.event)?;
             if step.is_break() {
                 return Ok(step);
             }
@@ -463,7 +466,7 @@ impl RunLoop {
             tree_loading: application.subagent_tree_loading_deadline(),
             ticking: application.wants_spinner(),
         };
-        let reply = Reply::asking(standing_of(application), after_frame).wanting(wants);
+        let reply = Reply::asking(whereabouts_of(application), after_frame).wanting(wants);
         let _ = self.runtime.carry_out(reply);
     }
 
@@ -471,7 +474,7 @@ impl RunLoop {
     /// stands.
     fn carry_out(&mut self, asks: Vec<TuiAsk>) -> ControlFlow<()> {
         self.runtime
-            .carry_out(Reply::asking(standing_of(&self.application), asks))
+            .carry_out(Reply::asking(whereabouts_of(&self.application), asks))
     }
 
     /// Carries out the transition a terminal command produced, asking the
@@ -892,10 +895,10 @@ impl RunLoop {
             }
             Event::Own(answer) => self.receive_own(answer, &mut asks)?,
         }
-        let standing = standing_of(&self.application);
+        let whereabouts = whereabouts_of(&self.application);
         let reply = match ticket {
-            Some(ticket) => Reply::answering(ticket, standing, asks),
-            None => Reply::asking(standing, asks),
+            Some(ticket) => Reply::answering(ticket, whereabouts, asks),
+            None => Reply::asking(whereabouts, asks),
         };
         Ok(match self.runtime.carry_out(reply) {
             ControlFlow::Continue(()) => ControlFlow::Continue(()),
@@ -1592,8 +1595,8 @@ impl RunLoop {
 }
 
 /// Where the Application stands, as the runtime reads its Servers' answers.
-fn standing_of(application: &Application) -> Standing {
-    Standing {
+fn whereabouts_of(application: &Application) -> Whereabouts {
+    Whereabouts {
         outlook: application.outlook().clone(),
         session: application.session_reference(),
     }
@@ -4589,7 +4592,7 @@ mod ready_event_tests {
     /// takes it, until it holds no stream.
     async fn next_session_event(
         run: &mut RunLoop,
-    ) -> Option<(shaman_client_runtime::Ticket, super::TuiEvent)> {
+    ) -> Option<shaman_client_runtime::Handed<super::TuiClient>> {
         tokio::time::timeout(
             Duration::from_secs(10),
             run.runtime.next_session_event_for_tests(),
@@ -4624,7 +4627,7 @@ mod ready_event_tests {
     async fn a_providers_recheck_leaves_the_model_listing_in_flight_alone() {
         let mut run = offline_run_loop(Application::default());
         let listing = ModelListRequest::new(1, Outlook::Remote("studio".to_owned()));
-        run.runtime.client_mut().listing_models =
+        run.runtime.client_mut_for_tests().listing_models =
             Some((listing.clone(), tokio::spawn(std::future::pending())));
 
         let _ = run.dispatch_transition(ApplicationTransition::RecheckProviders {
@@ -4633,7 +4636,7 @@ mod ready_event_tests {
 
         let (in_flight, task) = run
             .runtime
-            .client()
+            .client_for_tests()
             .listing_models
             .as_ref()
             .expect("the picker's listing is still in flight");
@@ -4705,15 +4708,15 @@ mod ready_event_tests {
             .expect("open the session");
         let subscription = run
             .runtime
-            .managed()
+            .managed_for_tests()
             .attach_session(session_id)
             .await
             .expect("attach the session");
         run.runtime.adopt_for_tests(subscription);
 
-        while let Some((ticket, event)) = next_session_event(&mut run).await {
+        while let Some(handed) = next_session_event(&mut run).await {
             let step = run
-                .receive(Some(ticket), event)
+                .receive(Some(handed.ticket), handed.event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }
@@ -4763,7 +4766,7 @@ mod ready_event_tests {
             .expect("open the session");
         let mut subscription = run
             .runtime
-            .managed()
+            .managed_for_tests()
             .attach_session(left_behind.session.id)
             .await
             .expect("attach the session left behind");
@@ -4771,9 +4774,9 @@ mod ready_event_tests {
         assert!(hydration.is_ok(), "the session left behind was read once");
         run.runtime.adopt_for_tests(subscription);
 
-        while let Some((ticket, event)) = next_session_event(&mut run).await {
+        while let Some(handed) = next_session_event(&mut run).await {
             let step = run
-                .receive(Some(ticket), event)
+                .receive(Some(handed.ticket), handed.event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }

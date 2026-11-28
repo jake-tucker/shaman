@@ -36,8 +36,8 @@ use shaman_client_model::{
     listing::{SessionListScope, SessionListSurface, SessionListing},
 };
 use shaman_client_runtime::{
-    Ask, Client, Event, OwnRequestContext, Reply, Runtime, RuntimeEvent, RuntimeRequest,
-    RuntimeTimings, Standing, Ticket, Wants,
+    Ask, Client, Event, Handed, OwnRequestContext, Replier, Reply, Runtime, RuntimeEvent,
+    RuntimeRequest, RuntimeTimings, Ticket, Wants, Whereabouts,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -393,20 +393,23 @@ pub type TestAsk = Ask<Supplied>;
 pub struct Held {
     pub model: ClientModel,
     pub listing: SessionListing,
-    /// Every event the model was handed, by what kind it was, so a test can
-    /// say what the runtime handed over.
+    /// Every event the runtime handed the model's thread, by [`kind`],
+    /// whether the model took it or refused it.
     pub handed: Vec<&'static str>,
+    /// Every event the model took, by what kind it was, so a test can say
+    /// what reached the model.
+    pub taken: Vec<&'static str>,
     /// Whether the reader looks at something that moves of its own accord,
     /// which the runtime's tick answers.
     pub ticking: bool,
     /// How many ticks the model has been handed.
     pub ticks: usize,
     /// The one route every reply the model makes takes back to the runtime.
-    replies: mpsc::UnboundedSender<Reply<Supplied>>,
+    replier: Replier<Supplied>,
 }
 
 impl Held {
-    fn new(workspace: &Path, replies: mpsc::UnboundedSender<Reply<Supplied>>) -> Self {
+    fn new(workspace: &Path, replier: Replier<Supplied>) -> Self {
         let workspace = Workspace::directory(workspace.to_owned());
         Self {
             model: ClientModel::new(workspace.clone()),
@@ -418,21 +421,35 @@ impl Held {
                 SessionListScope::AllWorkspaces,
             ),
             handed: Vec::new(),
+            taken: Vec::new(),
             ticking: false,
             ticks: 0,
-            replies,
+            replier,
         }
     }
 
     /// Hands the runtime what the reader's act asks, on the route the
     /// model's every reply takes.
-    fn reply(&self, asks: Vec<TestAsk>) {
-        let reply = Reply::asking(self.standing(), asks).wanting(self.wants());
-        let _ = self.replies.send(reply);
+    fn reply(&mut self, asks: Vec<TestAsk>) {
+        let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
+        let _ = self.replier.send(reply);
     }
 
-    pub fn standing(&self) -> Standing {
-        Standing {
+    /// Takes one event the runtime handed over and answers it, or, where the
+    /// model has replied since the runtime judged it still awaited, refuses
+    /// it, to be judged again.
+    fn answer(&mut self, handed: Handed<Supplied>) {
+        self.handed.push(kind(&handed.event));
+        let reply = if self.replier.takes(&handed) {
+            self.take(handed.ticket, handed.event)
+        } else {
+            Reply::refusing(handed, self.whereabouts())
+        };
+        let _ = self.replier.send(reply);
+    }
+
+    pub fn whereabouts(&self) -> Whereabouts {
+        Whereabouts {
             outlook: self.model.outlook().clone(),
             session: self.model.open().reference().cloned(),
         }
@@ -453,14 +470,14 @@ impl Held {
             Event::Runtime(event) => self.take_runtime(event),
             Event::Thumbnail { .. } | Event::Own(()) => Vec::new(),
         };
-        Reply::answering(ticket, self.standing(), asks).wanting(self.wants())
+        Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants())
     }
 
     fn take_runtime(&mut self, event: RuntimeEvent) -> Vec<TestAsk> {
         let moment = moment();
         let applied = match event {
             RuntimeEvent::Lifecycle(event) => {
-                self.handed.push("lifecycle");
+                self.taken.push("lifecycle");
                 let applied = self.apply(ClientEvent::Lifecycle {
                     event: Box::new(event),
                     worktree_intended: false,
@@ -474,7 +491,7 @@ impl Held {
             }
             RuntimeEvent::Catalog { origin, event }
             | RuntimeEvent::SessionStreamFailed { origin, event } => {
-                self.handed.push("catalog");
+                self.taken.push("catalog");
                 self.apply(ClientEvent::Catalog {
                     origin,
                     event: Box::new(event),
@@ -482,11 +499,11 @@ impl Held {
                 })
             }
             RuntimeEvent::Session(event) => {
-                self.handed.push("session");
+                self.taken.push("session");
                 self.apply(ClientEvent::Session { event, moment })
             }
             RuntimeEvent::SessionStreamEnded => {
-                self.handed.push("session ended");
+                self.taken.push("session ended");
                 return self
                     .model
                     .open()
@@ -497,15 +514,15 @@ impl Held {
                     .collect();
             }
             RuntimeEvent::SessionAttached { snapshot, .. } => {
-                self.handed.push("attached");
+                self.taken.push("attached");
                 self.apply(ClientEvent::SessionAttached { snapshot, moment })
             }
             RuntimeEvent::SessionAttachFailed { error, .. } => {
-                self.handed.push("attach failed");
+                self.taken.push("attach failed");
                 self.apply(ClientEvent::SessionAttachFailed(error))
             }
             RuntimeEvent::SessionCreated(snapshot) => {
-                self.handed.push("created");
+                self.taken.push("created");
                 self.apply(ClientEvent::SessionCreated { snapshot, moment })
             }
             RuntimeEvent::SessionCreationFailed {
@@ -518,7 +535,7 @@ impl Held {
                 error,
             }),
             RuntimeEvent::PromptAdmitted { session, prompt_id } => {
-                self.handed.push("admitted");
+                self.taken.push("admitted");
                 self.apply(ClientEvent::PromptAdmitted { session, prompt_id })
             }
             RuntimeEvent::PromptAdmissionFailed {
@@ -531,7 +548,7 @@ impl Held {
                 error,
             }),
             RuntimeEvent::SessionsListed { request, sessions } => {
-                self.handed.push("listed");
+                self.taken.push("listed");
                 self.listing.load(&request, sessions);
                 return Vec::new();
             }
@@ -539,6 +556,7 @@ impl Held {
                 self.apply(ClientEvent::SessionOperationFailed { asked_from, error })
             }
             RuntimeEvent::Tick => {
+                self.taken.push("tick");
                 self.ticks += 1;
                 self.apply(ClientEvent::Tick(moment))
             }
@@ -573,6 +591,25 @@ impl Held {
             reference.clone(),
         ))));
         asks.push(Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)));
+        asks
+    }
+
+    /// Leaves the Session open for the Landing, as a reader beginning a new
+    /// Session would.
+    pub fn leave(&mut self) -> Vec<TestAsk> {
+        asks_of(self.apply(ClientEvent::Reader(ReaderAct::Command(
+            shaman_client_model::entrance::SemanticSessionCommand::on_view(
+                shaman_client_model::commands::SemanticCommandId::SessionNew,
+            ),
+        ))))
+    }
+
+    /// Turns the Client toward `outlook`, following no Remote's catalog.
+    pub fn turn_outlook(&mut self, outlook: shaman::protocol::Outlook) -> Vec<TestAsk> {
+        let mut asks = asks_of(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
+        asks.push(Ask::Runtime(RuntimeRequest::TurnOutlook {
+            catalog_origins: Default::default(),
+        }));
         asks
     }
 
@@ -633,8 +670,8 @@ fn moment() -> Moment {
 }
 
 /// What reaches the test Client's thread.
-enum Message {
-    Event(Ticket, Box<Event<Supplied>>),
+enum ToModel {
+    Event(Box<Handed<Supplied>>),
     Do(Box<dyn FnOnce(&mut Held) + Send>),
 }
 
@@ -643,6 +680,9 @@ fn kind(event: &Event<Supplied>) -> &'static str {
     match event {
         Event::Runtime(RuntimeEvent::SessionCreated(_)) => "created",
         Event::Runtime(RuntimeEvent::SessionAttached { .. }) => "attached",
+        Event::Runtime(RuntimeEvent::Session(_)) => "session",
+        Event::Runtime(RuntimeEvent::SessionsListed { .. }) => "listed",
+        Event::Runtime(RuntimeEvent::Tick) => "tick",
         Event::Runtime(_) => "runtime",
         Event::Thumbnail { .. } => "thumbnail",
         Event::Own(()) => "own",
@@ -666,7 +706,7 @@ type Ahead = Arc<
 /// the model makes, to an event or for what the reader did, crosses back on
 /// one route in the order it made them.
 pub struct TestClient {
-    to_model: std::sync::mpsc::Sender<Message>,
+    to_model: std::sync::mpsc::Sender<ToModel>,
     ahead: Ahead,
     running: tokio::task::JoinHandle<anyhow::Result<()>>,
     model_thread: Option<std::thread::JoinHandle<()>>,
@@ -681,42 +721,42 @@ impl TestClient {
 
     pub fn start_with(managed: ManagedClient, workspace: &Path, timings: RuntimeTimings) -> Self {
         let workspace: PathBuf = workspace.to_owned();
-        let (to_model, messages) = std::sync::mpsc::channel::<Message>();
-        let (replies, replied) = mpsc::unbounded_channel::<Reply<Supplied>>();
+        let (to_model, messages) = std::sync::mpsc::channel::<ToModel>();
+        let (replier, replies) = shaman_client_runtime::replies::<Supplied>();
         let model_thread = std::thread::spawn(move || {
-            let mut held = Held::new(&workspace, replies);
+            let mut held = Held::new(&workspace, replier);
             while let Ok(message) = messages.recv() {
                 match message {
-                    Message::Event(ticket, event) => {
-                        let reply = held.take(ticket, *event);
-                        let _ = held.replies.send(reply);
-                    }
-                    Message::Do(act) => act(&mut held),
+                    ToModel::Event(handed) => held.answer(*handed),
+                    ToModel::Do(act) => act(&mut held),
                 }
             }
         });
         let ahead = Ahead::default();
-        let runtime = Runtime::new(managed, Supplied::default(), Standing::default(), timings);
+        let runtime = Runtime::new(
+            managed,
+            Supplied::default(),
+            Whereabouts::default(),
+            timings,
+        );
         let hand = {
             let to_model = to_model.clone();
             let ahead = ahead.clone();
-            move |ticket, event: Event<Supplied>| {
+            move |handed: Handed<Supplied>| {
                 let act = ahead
                     .lock()
                     .unwrap()
-                    .take_if(|(ahead, _)| *ahead == kind(&event));
+                    .take_if(|(ahead, _)| *ahead == kind(&handed.event));
                 if let Some((_, act)) = act {
-                    let _ = to_model.send(Message::Do(Box::new(move |held| {
+                    let _ = to_model.send(ToModel::Do(Box::new(move |held| {
                         let asks = act(held);
                         held.reply(asks);
                     })));
                 }
-                to_model
-                    .send(Message::Event(ticket, Box::new(event)))
-                    .is_ok()
+                to_model.send(ToModel::Event(Box::new(handed))).is_ok()
             }
         };
-        let running = tokio::spawn(runtime.run(hand, replied));
+        let running = tokio::spawn(runtime.run(hand, replies));
         Self {
             to_model,
             ahead,
@@ -732,7 +772,7 @@ impl TestClient {
     ) -> T {
         let (answer, answered) = oneshot::channel();
         self.to_model
-            .send(Message::Do(Box::new(move |held| {
+            .send(ToModel::Do(Box::new(move |held| {
                 let _ = answer.send(read(held));
             })))
             .expect("the model's thread runs");
@@ -764,7 +804,7 @@ impl TestClient {
     pub async fn act(&self, act: impl FnOnce(&mut Held) -> Vec<TestAsk> + Send + 'static) {
         let (done, acted) = oneshot::channel();
         self.to_model
-            .send(Message::Do(Box::new(move |held| {
+            .send(ToModel::Do(Box::new(move |held| {
                 let asks = act(held);
                 held.reply(asks);
                 let _ = done.send(());

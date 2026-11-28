@@ -381,6 +381,12 @@ impl SessionTasks {
     }
 
     /// Whether a finished attach is still the one the reader is waiting
+    /// on, forgetting nothing.
+    pub(crate) fn awaits_attach(&self, operation: AttachOperationId) -> bool {
+        self.session_attach.awaits(operation)
+    }
+
+    /// Whether a finished attach is still the one the reader is waiting
     /// on, forgetting it when it is.
     pub(crate) fn settle_attach(&mut self, operation: AttachOperationId) -> AttachOutcome {
         self.session_attach.settle(operation)

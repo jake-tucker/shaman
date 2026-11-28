@@ -34,7 +34,7 @@ use crate::{Client, RuntimeEvent, attach::AttachOperationId};
 /// anything out.
 pub(crate) enum Arrival {
     Submission(SubmissionResult),
-    Picker(PickerResult),
+    Picker(ListingOrAttach),
     Skills(SkillCatalogResult),
     Workspace(WorkspaceResolutionResult),
     Catalog {
@@ -131,7 +131,8 @@ pub(crate) enum SubmissionResult {
     },
 }
 
-pub(crate) enum PickerResult {
+/// What a listing of Sessions or Workspaces, or an attach, answered.
+pub(crate) enum ListingOrAttach {
     Listed {
         request: SessionListRequest,
         sessions: Vec<SessionListItem>,
@@ -639,8 +640,8 @@ pub(crate) fn spawn_session_listing(
             .list_workspace_sessions(request.scope().workspace_filter())
             .await
         {
-            Ok(sessions) => PickerResult::Listed { request, sessions },
-            Err(error) => PickerResult::ListingFailed {
+            Ok(sessions) => ListingOrAttach::Listed { request, sessions },
+            Err(error) => ListingOrAttach::ListingFailed {
                 request,
                 error: error.to_string(),
             },
@@ -658,8 +659,8 @@ pub(crate) fn spawn_workspace_listing(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = match commands.list_workspaces().await {
-            Ok(listing) => PickerResult::WorkspacesListed { request, listing },
-            Err(error) => PickerResult::WorkspaceListingFailed {
+            Ok(listing) => ListingOrAttach::WorkspacesListed { request, listing },
+            Err(error) => ListingOrAttach::WorkspaceListingFailed {
                 request,
                 error: error.to_string(),
             },
@@ -688,7 +689,7 @@ pub(crate) fn spawn_session_attach(
             let SessionEvent::Snapshot(snapshot) = event else {
                 return Err(anyhow!("target session updated before hydration"));
             };
-            Ok::<_, anyhow::Error>(PickerResult::Attached {
+            Ok::<_, anyhow::Error>(ListingOrAttach::Attached {
                 reference: reference.clone(),
                 operation,
                 snapshot,
@@ -696,7 +697,7 @@ pub(crate) fn spawn_session_attach(
             })
         }
         .await
-        .unwrap_or_else(|error| PickerResult::AttachFailed {
+        .unwrap_or_else(|error| ListingOrAttach::AttachFailed {
             reference,
             operation,
             error: error.to_string(),

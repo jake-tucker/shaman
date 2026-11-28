@@ -39,10 +39,10 @@
 //! listing Sessions and Workspaces, resolving a Workspace, refreshing
 //! Skills, checking and uploading Attachments and the like — are named by
 //! `shaman-client-runtime`, which hands their answers to a Client to apply
-//! here or in its own half; a surface's own — the pickers, the overlays, the
-//! settings panel, pairing, Serving, Usage Metrics — are still each Client's,
-//! carried through the runtime as its own, and move with that surface
-//! (slice E). The Sidebar's share of a catalog event is the Client's
+//! here or in its own half, a Usage Metrics view's reads among them; a
+//! surface's own — the pickers, the overlays, the settings panel, pairing,
+//! Serving, rename and Icons — are still each Client's, carried through the
+//! runtime as its own, and move with that surface (slice E). The Sidebar's share of a catalog event is the Client's
 //! Sidebar's, through the listing it is lent ([`ClientModel::sidebar_mut`]).
 
 use std::path::PathBuf;

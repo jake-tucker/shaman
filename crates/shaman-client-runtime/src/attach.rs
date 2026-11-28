@@ -36,12 +36,6 @@ pub(crate) enum AttachOutcome {
     Superseded,
 }
 
-impl AttachOutcome {
-    pub(crate) const fn is_current(self) -> bool {
-        matches!(self, Self::Current)
-    }
-}
-
 /// The one Session attach the reader is waiting on, if any.
 ///
 /// There is only ever one: navigating supersedes rather than queues, because
@@ -93,6 +87,12 @@ impl SessionAttach {
     /// result. What the reader is on is theirs to say, and they have said it.
     pub(crate) fn abandon(&mut self) {
         self.pending = None;
+    }
+
+    /// Whether a finished attach is still the one waited on, forgetting
+    /// nothing.
+    pub(crate) fn awaits(&self, operation: AttachOperationId) -> bool {
+        self.pending.as_ref().map(|pending| pending.operation) == Some(operation)
     }
 
     /// Answers what a finished attach may do, and forgets it once it is

@@ -105,9 +105,9 @@ async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
         })
         .await;
 
-    let handed = client.read(|held| held.handed.clone()).await;
+    let taken = client.read(|held| held.taken.clone()).await;
     for kind in ["lifecycle", "listed", "attached", "session", "admitted"] {
-        assert!(handed.contains(&kind), "{kind} was handed over: {handed:?}");
+        assert!(taken.contains(&kind), "{kind} was taken: {taken:?}");
     }
     client.stop().await;
 }
@@ -208,6 +208,123 @@ async fn an_act_made_before_an_event_is_taken_is_carried_out_before_its_reply() 
                 .then_some(())
         })
         .await;
+    client.stop().await;
+}
+
+/// An attach the reader walked away from before the model took its answer
+/// is no answer to them: the model refuses it, having replied since it was
+/// judged, and the runtime, judging it again once the reader's leaving is
+/// carried out, drops it. The Landing stays open, and no stream of the
+/// Session left is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
+    let server = TestServer::start("runtime-attach-left").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let session = server.begin(&workspace, "Draw the invite").await;
+    let script = server.script_after(0).await;
+    let client = TestClient::start(server.connect().await, &workspace);
+    client.act(|held| held.list()).await;
+    client
+        .until("the Session is listed", move |held| {
+            (!held.listing.sessions().is_empty()).then_some(())
+        })
+        .await;
+
+    client.act_ahead_of("attached", |held| held.leave());
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the reader is back on the Landing", |held| {
+            (held.model.open().route().is_none() && held.handed.contains(&"attached")).then_some(())
+        })
+        .await;
+
+    // Were the stream of the Session left held, what it says next would be
+    // handed over before what is asked after it.
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Still here.".to_owned(),
+            },
+        ],
+    );
+    client
+        .act(|held| {
+            held.ticking = true;
+            Vec::new()
+        })
+        .await;
+    client
+        .until("the runtime has carried out what came after", |held| {
+            held.taken.contains(&"tick").then_some(())
+        })
+        .await;
+    let (route, snapshot, taken) = client
+        .read(|held| {
+            (
+                held.model.open().route().cloned(),
+                held.model.open().snapshot().is_some(),
+                held.taken.clone(),
+            )
+        })
+        .await;
+    assert_eq!((route, snapshot), (None, false), "the Landing stays open");
+    assert!(
+        !taken.contains(&"attached") && !taken.contains(&"session"),
+        "nothing of the Session left was taken: {taken:?}"
+    );
+    client.stop().await;
+}
+
+/// An answer from a Server the reader turned the Outlook away from before
+/// the model took it is no answer to them: the Session its Server made is
+/// never taken, and nothing opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_created_after_the_outlook_turned_away_lands_nowhere() {
+    let server = TestServer::start("runtime-outlook-turned").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let client = TestClient::start(server.connect().await, &workspace);
+    client
+        .until("the Client is connected", |held| {
+            held.model.settings_received().then_some(())
+        })
+        .await;
+
+    client.act_ahead_of("created", |held| {
+        held.turn_outlook(shaman::protocol::Outlook::Remote("studio".to_owned()))
+    });
+    let landing = workspace.clone();
+    client
+        .act(move |held| held.submit("Begin with the overlay", &landing))
+        .await;
+    client
+        .until("the Session is created", |held| {
+            held.handed.contains(&"created").then_some(())
+        })
+        .await;
+    client
+        .act(|held| {
+            held.ticking = true;
+            Vec::new()
+        })
+        .await;
+    client
+        .until("the runtime has carried out what came after", |held| {
+            held.taken.contains(&"tick").then_some(())
+        })
+        .await;
+
+    let (snapshot, taken) = client
+        .read(|held| (held.model.open().snapshot().is_some(), held.taken.clone()))
+        .await;
+    assert!(!snapshot, "nothing opens");
+    assert!(
+        !taken.contains(&"created"),
+        "the Session made by the Server turned from was not taken: {taken:?}"
+    );
     client.stop().await;
 }
 

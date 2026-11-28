@@ -1013,7 +1013,7 @@ impl TuiState {
     /// shell holds the target's composer and nothing else until the snapshot
     /// lands.
     ///
-    /// The Session left behind keeps its own stream until then — the run loop
+    /// The Session left behind keeps its own stream until then — the runtime
     /// holds it open so the target's arrival is the one moment the client
     /// swaps — and what it sends is taken and dropped rather than drawn,
     /// because a projection under this route would be the wrong Session.

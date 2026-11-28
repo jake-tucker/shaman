@@ -11,7 +11,7 @@ use std::{collections::HashMap, future::Future, time::Duration};
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use shaman_client_runtime::{Client, OwnRequestContext, Standing};
+use shaman_client_runtime::{Client, OwnRequestContext, Whereabouts};
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
 use crate::{
@@ -161,7 +161,7 @@ impl Client for TuiClient {
         }
     }
 
-    fn answered(&mut self, answer: &TuiAnswer, standing: &Standing) {
+    fn answered(&mut self, answer: &TuiAnswer, whereabouts: &Whereabouts) {
         match answer {
             TuiAnswer::Models(result) => {
                 let (request, settled) = match result {
@@ -169,7 +169,7 @@ impl Client for TuiClient {
                     ModelPickerResult::Refreshed { request, .. }
                     | ModelPickerResult::Failed { request, .. } => (request, true),
                 };
-                if settled || request.outlook() != &standing.outlook {
+                if settled || request.outlook() != &whereabouts.outlook {
                     self.listing_models
                         .take_if(|(listing, _)| listing == request);
                 }
@@ -223,7 +223,7 @@ impl TuiClient {
         context: &OwnRequestContext<'_, TuiAnswer>,
     ) {
         let managed = context.managed;
-        let outlook = || context.standing.outlook.clone();
+        let outlook = || context.whereabouts.outlook.clone();
         let submissions = || Answers::to(context, TuiAnswer::Submission);
         let pairing = || Answers::to(context, TuiAnswer::Pairing);
         let relays = || Answers::to(context, TuiAnswer::Relay);
@@ -232,7 +232,7 @@ impl TuiClient {
             spawn_own_session_operation(
                 managed.session_commands_for(session.origin.clone()),
                 session,
-                context.standing.session.clone(),
+                context.whereabouts.session.clone(),
                 operation,
                 submissions(),
             );
@@ -401,7 +401,7 @@ impl TuiClient {
                 spawn_approval_posture_update(
                     managed.session_commands_for(session.origin.clone()),
                     session,
-                    context.standing.session.clone(),
+                    context.whereabouts.session.clone(),
                     request,
                     submissions(),
                 );
@@ -1691,6 +1691,11 @@ fn spawn_onboarded_mark(commands: Administration) {
     });
 }
 
+/// Asks `operation` of `session`, answering as the Session open when it was
+/// asked, `asked_from`, says. It is the runtime's own
+/// `spawn_session_operation` in the TUI's own types: each answers in the
+/// types of its half, which neither names of the other, and the two become
+/// one as the TUI's own surfaces move their requests to the runtime.
 fn spawn_own_session_operation(
     commands: SessionCommands,
     session: SessionReference,

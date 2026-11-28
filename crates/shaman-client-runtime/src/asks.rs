@@ -33,7 +33,11 @@ use crate::Client;
 pub struct Reply<C: Client> {
     /// The event this reply answers, or `None` for a reader's act.
     pub answers: Option<Ticket>,
-    pub standing: Standing,
+    /// The event answered, handed back where the Client's model refused it,
+    /// having replied since the runtime judged it still awaited
+    /// ([`Replier::takes`]).
+    pub(crate) refused: Option<crate::Event<C>>,
+    pub whereabouts: Whereabouts,
     pub asks: Vec<Ask<C>>,
     /// What to keep as things now stand, for a Client that has settled: the
     /// TUI says so once it has drawn.
@@ -41,11 +45,12 @@ pub struct Reply<C: Client> {
 }
 
 impl<C: Client> Reply<C> {
-    /// What the reader's act asks, the Client standing as `standing` says.
-    pub fn asking(standing: Standing, asks: impl IntoIterator<Item = Ask<C>>) -> Self {
+    /// What the reader's act asks, the Client's whereabouts as `whereabouts` says.
+    pub fn asking(whereabouts: Whereabouts, asks: impl IntoIterator<Item = Ask<C>>) -> Self {
         Self {
             answers: None,
-            standing,
+            refused: None,
+            whereabouts,
             asks: asks.into_iter().collect(),
             wants: None,
         }
@@ -54,12 +59,25 @@ impl<C: Client> Reply<C> {
     /// The answer to the event handed out with `ticket`.
     pub fn answering(
         ticket: Ticket,
-        standing: Standing,
+        whereabouts: Whereabouts,
         asks: impl IntoIterator<Item = Ask<C>>,
     ) -> Self {
         Self {
             answers: Some(ticket),
-            ..Self::asking(standing, asks)
+            ..Self::asking(whereabouts, asks)
+        }
+    }
+
+    /// The refusal of `handed`, which the Client's model may not take as it
+    /// stands, having replied since the runtime judged it
+    /// ([`Replier::takes`]): the runtime judges it again once those replies
+    /// are carried out, and hands it out again only where it is still
+    /// awaited.
+    pub fn refusing(handed: crate::Handed<C>, whereabouts: Whereabouts) -> Self {
+        Self {
+            answers: Some(handed.ticket),
+            refused: Some(handed.event),
+            ..Self::asking(whereabouts, [])
         }
     }
 
@@ -74,11 +92,60 @@ impl<C: Client> Reply<C> {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Ticket(pub(crate) u64);
 
-/// Where a Client stands, which the runtime reads a Server's answers by: an
-/// answer from a Server the Outlook has turned from is dropped, and a
-/// Session stream is kept only for the Session open.
+/// The two ends of the one route a Client's replies take back to
+/// [`crate::Runtime::run`]: the [`Replier`] the Client's model sends every
+/// reply it makes through, and the [`Replies`] the runtime reads them from,
+/// in the order the model made them.
+pub fn replies<C: Client>() -> (Replier<C>, Replies<C>) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (Replier { sender, made: 0 }, Replies(receiver))
+}
+
+/// Where a Client's model sends every reply it makes, counting them. There
+/// is one for a model, and none other: what the runtime hands out of the
+/// answers it awaits is judged against the replies it has carried out, and
+/// only this count tells the model whether that judgment is still true.
+pub struct Replier<C: Client> {
+    sender: tokio::sync::mpsc::UnboundedSender<Reply<C>>,
+    made: u64,
+}
+
+impl<C: Client> Replier<C> {
+    /// Sends a reply the model made, answering whether the runtime is still
+    /// there to carry it out.
+    pub fn send(&mut self, reply: Reply<C>) -> bool {
+        self.made = self.made.wrapping_add(1);
+        self.sender.send(reply).is_ok()
+    }
+
+    /// Whether the model may take `handed` as it now stands: it may, unless
+    /// the runtime judged the answer still awaited before carrying out a
+    /// reply the model has made since — the reader having turned the
+    /// Outlook, left the Session or opened another meanwhile. Where it may
+    /// not, the model answers it with [`Reply::refusing`].
+    pub fn takes(&self, handed: &crate::Handed<C>) -> bool {
+        handed
+            .judged_after
+            .is_none_or(|carried| carried == self.made)
+    }
+}
+
+/// What [`crate::Runtime::run`] reads a Client's replies from, in the order
+/// its model made them.
+pub struct Replies<C: Client>(tokio::sync::mpsc::UnboundedReceiver<Reply<C>>);
+
+impl<C: Client> Replies<C> {
+    pub(crate) async fn next(&mut self) -> Option<Reply<C>> {
+        self.0.recv().await
+    }
+}
+
+/// Where a Client is — the Server it is turned toward and the Session it has
+/// open — which the runtime judges a Server's answers by: an answer from a
+/// Server the Outlook has turned from is dropped, and a Session stream is
+/// kept only for the Session open.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Standing {
+pub struct Whereabouts {
     /// The Server the Client is turned toward.
     pub outlook: Outlook,
     /// The Session the main view has open, if any.

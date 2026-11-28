@@ -15,10 +15,11 @@ use tokio::{
 };
 
 use crate::{
-    Ask, Client, Event, OwnRequestContext, Reply, RuntimeEvent, RuntimeRequest, Standing, Ticket,
-    Wants,
+    Ask, Client, Event, Handed, OwnRequestContext, Replies, Reply, RuntimeEvent, RuntimeRequest,
+    Ticket, Wants, Whereabouts,
+    attach::AttachOperationId,
     spawn::{
-        Arrival, PickerResult, SessionOperation, SkillCatalogResult, SubmissionResult,
+        Arrival, ListingOrAttach, SessionOperation, SkillCatalogResult, SubmissionResult,
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_insights_read,
@@ -61,7 +62,7 @@ pub struct Runtime<C: Client> {
     managed: ManagedClient,
     client: C,
     timings: RuntimeTimings,
-    standing: Standing,
+    whereabouts: Whereabouts,
     tasks: SessionTasks,
     arrivals: UnboundedSender<Arrival>,
     arrived: UnboundedReceiver<Arrival>,
@@ -80,11 +81,48 @@ pub struct Runtime<C: Client> {
     /// Armed only while the Client is ticking, so a Client still costs no
     /// wakeups (ADR 0009). Re-armed on every fire.
     tick: Option<Pin<Box<Sleep>>>,
-    /// What the event handed out with the ticket beside it left for the
-    /// reply answering it to settle.
-    settling: Option<(Ticket, Settling)>,
+    /// What the event being taken leaves for its reply, until it is handed
+    /// out.
+    taking: Taking,
+    /// The event handed out last, and what its reply settles.
+    answering: Option<Answering>,
+    /// An event a Client refused, judged again and still awaited, to be
+    /// handed out again before anything else is taken.
+    again: Option<(Event<C>, Taking)>,
     /// How many events have been handed out, which numbers each ticket.
     handed: u64,
+    /// How many replies have been carried out, which is what an event judged
+    /// still awaited was judged against.
+    carried: u64,
+}
+
+/// Why an answer is still awaited, judged as it is taken against where the
+/// Client stood as it last replied, and judged again where its model had
+/// replied since and so refused it.
+#[derive(Clone, Debug)]
+enum Judgment {
+    /// An answer from this Server, awaited while the Outlook is turned
+    /// toward it.
+    Outlook(Outlook),
+    /// An answer for this Session, awaited while it is open.
+    Session(SessionReference),
+    /// The answer to this attach, awaited while no other has superseded it
+    /// and the reader has not left for elsewhere.
+    Attach(AttachOperationId),
+}
+
+/// What the event being taken leaves for the reply that answers it.
+#[derive(Default)]
+struct Taking {
+    judgment: Option<Judgment>,
+    settling: Option<Settling>,
+}
+
+/// The event handed out last, and what the reply naming its ticket settles.
+struct Answering {
+    ticket: Ticket,
+    judgment: Option<Judgment>,
+    settling: Option<Settling>,
 }
 
 /// What an event handed out leaves for the reply that answers it.
@@ -118,12 +156,12 @@ enum Source<C: Client> {
 
 impl<C: Client> Runtime<C> {
     /// The runtime of a Client supplying `client`, reading its Servers
-    /// through `managed`, the Client standing as `standing` says. It must be
+    /// through `managed`, the Client's whereabouts as `whereabouts` says. It must be
     /// made on the tokio runtime it is to run on.
     pub fn new(
         managed: ManagedClient,
         client: C,
-        standing: Standing,
+        whereabouts: Whereabouts,
         timings: RuntimeTimings,
     ) -> Self {
         let (arrivals, arrived) = unbounded_channel();
@@ -133,7 +171,7 @@ impl<C: Client> Runtime<C> {
             managed,
             client,
             timings,
-            standing,
+            whereabouts,
             tasks: SessionTasks::default(),
             arrivals,
             arrived,
@@ -145,29 +183,31 @@ impl<C: Client> Runtime<C> {
             opening_loading: None,
             tree_loading: None,
             tick: None,
-            settling: None,
+            taking: Taking::default(),
+            answering: None,
+            again: None,
             handed: 0,
+            carried: 0,
         }
     }
 
-    /// The managed Client the runtime reads its Servers through.
-    pub fn managed(&self) -> &ManagedClient {
+    /// The managed Client the runtime reads its Servers through, for a test
+    /// that asks of its Server what the runtime would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn managed_for_tests(&self) -> &ManagedClient {
         &self.managed
     }
 
-    /// What the Client supplies.
-    pub fn client(&self) -> &C {
+    /// What the Client supplies, for a test to read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn client_for_tests(&self) -> &C {
         &self.client
     }
 
-    /// What the Client supplies, to change.
-    pub fn client_mut(&mut self) -> &mut C {
+    /// What the Client supplies, for a test to change.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn client_mut_for_tests(&mut self) -> &mut C {
         &mut self.client
-    }
-
-    /// Where the Client stood as it last replied.
-    pub fn standing(&self) -> &Standing {
-        &self.standing
     }
 
     /// The next event to hand the Client, with the ticket the reply that
@@ -176,7 +216,11 @@ impl<C: Client> Runtime<C> {
     ///
     /// It fails where the managed Client stops, or the open Session's stream
     /// fails in a way no recovery mends.
-    pub async fn next(&mut self) -> Result<(Ticket, Event<C>)> {
+    pub async fn next(&mut self) -> Result<Handed<C>> {
+        if let Some((event, taking)) = self.again.take() {
+            self.taking = taking;
+            return Ok(self.hand_out(event));
+        }
         loop {
             let source = tokio::select! {
                 event = self.managed.next() => Source::Lifecycle(event),
@@ -198,7 +242,7 @@ impl<C: Client> Runtime<C> {
     /// An event of the open Session's stream that has already arrived, if
     /// any, taken exactly as [`Self::next`] would take it. A Client takes in
     /// a run of them at once this way, to draw them in one frame.
-    pub fn ready_session_event(&mut self) -> Result<Option<(Ticket, Event<C>)>> {
+    pub fn ready_session_event(&mut self) -> Result<Option<Handed<C>>> {
         // An event can end the subscription — its stream ending, or the
         // Session it was for going — so it is looked up afresh each time.
         let Some(event) = self
@@ -221,11 +265,20 @@ impl<C: Client> Runtime<C> {
     /// — then each ask, and last what it wants kept, where it says. It breaks
     /// at [`Ask::Exit`], carrying out nothing after it.
     pub fn carry_out(&mut self, reply: Reply<C>) -> ControlFlow<()> {
-        self.standing = reply.standing;
-        if let Some(answered) = reply.answers
-            && let Some((_, settling)) = self.settling.take_if(|(ticket, _)| *ticket == answered)
-        {
-            self.settle(settling);
+        self.carried = self.carried.wrapping_add(1);
+        self.whereabouts = reply.whereabouts;
+        if let Some(answered) = reply.answers {
+            match self
+                .answering
+                .take_if(|answering| answering.ticket == answered)
+            {
+                Some(answering) => self.answered(answering, reply.refused),
+                None => tracing::warn!(
+                    ?answered,
+                    "a reply answers no event awaiting its answer; a Client driven by run hands \
+                     out nothing more until the event it holds is answered"
+                ),
+            }
         }
         for ask in reply.asks {
             self.ask(ask)?;
@@ -242,20 +295,34 @@ impl<C: Client> Runtime<C> {
     /// event, or for something its reader did — comes back on `replies`, one
     /// route, in the order the model made them, and is carried out in that
     /// order. No event is handed out while the one before it is unanswered,
-    /// so what an event leaves is settled by its own reply. It ends when
-    /// `hand` says the model is gone, a reply says so, or `replies` closes.
+    /// so what an event leaves is settled by its own reply.
+    ///
+    /// What the runtime drops as no longer awaited — an answer from a Server
+    /// the Outlook has turned from, one for a Session left, an attach the
+    /// reader moved on from — it judges as it takes the answer, against the
+    /// replies it has carried out; its model may have replied since. So the
+    /// model takes a handed event only where its [`crate::Replier`] says the
+    /// judgment still holds, and otherwise refuses it
+    /// ([`crate::Reply::refusing`]); the runtime judges a refused event again
+    /// once the replies before the refusal are carried out, handing it out
+    /// again where it is still awaited and dropping it whole where it is not.
+    /// No take-time judgment is acted on but one made against every reply
+    /// the model had made when it took the event.
+    ///
+    /// It ends when `hand` says the model is gone, a reply says so, or
+    /// `replies` closes.
     pub async fn run(
         mut self,
-        mut hand: impl FnMut(Ticket, Event<C>) -> bool,
-        mut replies: UnboundedReceiver<Reply<C>>,
+        mut hand: impl FnMut(Handed<C>) -> bool,
+        mut replies: Replies<C>,
     ) -> Result<()> {
         let mut unanswered = None;
         let ended = loop {
             let flow = tokio::select! {
                 handed = self.next(), if unanswered.is_none() => match handed {
-                    Ok((ticket, event)) => {
-                        unanswered = Some(ticket);
-                        if hand(ticket, event) {
+                    Ok(handed) => {
+                        unanswered = Some(handed.ticket);
+                        if hand(handed) {
                             ControlFlow::Continue(())
                         } else {
                             ControlFlow::Break(())
@@ -263,7 +330,7 @@ impl<C: Client> Runtime<C> {
                     }
                     Err(error) => break Err(error),
                 },
-                reply = replies.recv() => match reply {
+                reply = replies.next() => match reply {
                     Some(reply) => {
                         if reply.answers.is_some() && reply.answers == unanswered {
                             unanswered = None;
@@ -309,7 +376,7 @@ impl<C: Client> Runtime<C> {
     /// [`Self::next`] takes it, or `None` where no stream is held: for a test
     /// whose managed Client reports no lifecycle.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn next_session_event_for_tests(&mut self) -> Result<Option<(Ticket, Event<C>)>> {
+    pub async fn next_session_event_for_tests(&mut self) -> Result<Option<Handed<C>>> {
         let Some(subscription) = self.tasks.subscription.as_mut() else {
             return Ok(None);
         };
@@ -319,15 +386,68 @@ impl<C: Client> Runtime<C> {
             .map(|event| self.hand_out(event)))
     }
 
-    /// Numbers `event` as it is handed out.
-    fn hand_out(&mut self, event: Event<C>) -> (Ticket, Event<C>) {
+    /// Numbers `event` as it is handed out, with what the reply naming its
+    /// ticket settles.
+    fn hand_out(&mut self, event: Event<C>) -> Handed<C> {
         self.handed = self.handed.wrapping_add(1);
-        (Ticket(self.handed), event)
+        let ticket = Ticket(self.handed);
+        let Taking { judgment, settling } = std::mem::take(&mut self.taking);
+        let judged_after = judgment.as_ref().map(|_| self.carried);
+        self.answering = Some(Answering {
+            ticket,
+            judgment,
+            settling,
+        });
+        Handed::new(ticket, event, judged_after)
     }
 
-    /// The ticket the event being taken will be handed out with.
-    fn ticket_ahead(&self) -> Ticket {
-        Ticket(self.handed.wrapping_add(1))
+    /// Settles what an event answered left: where its Client took it, the
+    /// attach it answers is let go of and its stream adopted, or the Session
+    /// it made subscribed to, as the reply says the Client stands; where its
+    /// Client refused it, having replied since it was judged, it is judged
+    /// again against where the Client now stands, and handed out again if it
+    /// is still awaited or dropped whole if it is not.
+    fn answered(&mut self, answering: Answering, refused: Option<Event<C>>) {
+        let Answering {
+            judgment, settling, ..
+        } = answering;
+        if let Some(event) = refused {
+            if judgment
+                .as_ref()
+                .is_none_or(|judgment| self.still_awaited(judgment))
+            {
+                self.again = Some((event, Taking { judgment, settling }));
+            }
+            return;
+        }
+        if let Some(Judgment::Attach(operation)) = judgment {
+            let _ = self.tasks.settle_attach(operation);
+        }
+        if let Some(settling) = settling {
+            self.settle(settling);
+        }
+    }
+
+    /// Whether what `judgment` says an answer answers is still awaited, as
+    /// the Client stood as it last replied.
+    fn still_awaited(&self, judgment: &Judgment) -> bool {
+        match judgment {
+            Judgment::Outlook(outlook) => &self.whereabouts.outlook == outlook,
+            Judgment::Session(session) => self.whereabouts.session.as_ref() == Some(session),
+            Judgment::Attach(operation) => self.tasks.awaits_attach(*operation),
+        }
+    }
+
+    /// Takes the answer being taken as still awaited for `judgment`, or
+    /// drops it, and what it would have left, where it is not.
+    fn judge(&mut self, judgment: Judgment) -> Option<()> {
+        if self.still_awaited(&judgment) {
+            self.taking.judgment = Some(judgment);
+            Some(())
+        } else {
+            self.taking = Taking::default();
+            None
+        }
     }
 
     /// Settles what an answered event left, as the reply answering it says
@@ -338,7 +458,7 @@ impl<C: Client> Runtime<C> {
                 reference,
                 subscription,
             } => {
-                if self.standing.session.as_ref() == Some(&reference) {
+                if self.whereabouts.session.as_ref() == Some(&reference) {
                     self.tasks.adopt(subscription);
                     self.tasks.abort_subscribing();
                 }
@@ -352,7 +472,7 @@ impl<C: Client> Runtime<C> {
                 session_id,
             } => {
                 let open = self
-                    .standing
+                    .whereabouts
                     .session
                     .as_ref()
                     .map(|session| session.session_id);
@@ -371,7 +491,7 @@ impl<C: Client> Runtime<C> {
     /// what it now wants.
     fn keep(&mut self, wants: &Wants) {
         if let Some(request) = &wants.skills {
-            let outlook = self.standing.outlook.clone();
+            let outlook = self.whereabouts.outlook.clone();
             self.tasks.list_skills_if_needed(
                 self.commands_for(outlook.clone()),
                 outlook,
@@ -401,6 +521,7 @@ impl<C: Client> Runtime<C> {
     }
 
     fn take(&mut self, source: Source<C>) -> Result<Option<Event<C>>> {
+        self.taking = Taking::default();
         Ok(match source {
             Source::Lifecycle(event) => {
                 let event = event.ok_or_else(|| anyhow!("managed client stopped unexpectedly"))?;
@@ -439,7 +560,7 @@ impl<C: Client> Runtime<C> {
             }
             Source::Own(answer) => {
                 let answer = answer.ok_or_else(|| anyhow!("Client task channel stopped"))?;
-                self.client.answered(&answer, &self.standing);
+                self.client.answered(&answer, &self.whereabouts);
                 Some(Event::Own(answer))
             }
         })
@@ -475,7 +596,7 @@ impl<C: Client> Runtime<C> {
             Some(Err(error)) => {
                 if let Some(event) = remote_failure_from_session_error(&error) {
                     RuntimeEvent::SessionStreamFailed {
-                        origin: self.standing.outlook.clone(),
+                        origin: self.whereabouts.outlook.clone(),
                         event,
                     }
                 } else if let Some(session_id) = error.deleted_session() {
@@ -484,7 +605,7 @@ impl<C: Client> Runtime<C> {
                     // catalog may be behind it, or never bring it at all.
                     self.tasks.end_subscription();
                     RuntimeEvent::SessionStreamFailed {
-                        origin: self.standing.outlook.clone(),
+                        origin: self.whereabouts.outlook.clone(),
                         event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
                     }
                 } else if !error.is_recoverable() {
@@ -515,9 +636,7 @@ impl<C: Client> Runtime<C> {
                 request,
                 catalog,
             }) => {
-                if self.standing.outlook != outlook {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(outlook))?;
                 RuntimeEvent::SkillsListed { request, catalog }
             }
             Arrival::Skills(SkillCatalogResult::Failed {
@@ -525,9 +644,7 @@ impl<C: Client> Runtime<C> {
                 request,
                 error,
             }) => {
-                if self.standing.outlook != outlook {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(outlook))?;
                 RuntimeEvent::SkillListingFailed { request, error }
             }
             Arrival::Workspace(result) => {
@@ -549,7 +666,7 @@ impl<C: Client> Runtime<C> {
                 subscription,
             } => {
                 self.tasks.finish_subscribing(&reference);
-                if self.standing.session.as_ref() == Some(&reference) {
+                if self.whereabouts.session.as_ref() == Some(&reference) {
                     self.tasks.adopt(subscription);
                 }
                 return None;
@@ -563,7 +680,6 @@ impl<C: Client> Runtime<C> {
     /// turned from the Server that answered or left the Session it answers
     /// for.
     fn submission(&mut self, result: SubmissionResult) -> Option<RuntimeEvent> {
-        let outlook = &self.standing.outlook;
         Some(match result {
             SubmissionResult::CheckoutPrepared {
                 outlook: answered,
@@ -571,9 +687,7 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 result,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(answered.clone()))?;
                 RuntimeEvent::CheckoutPrepared {
                     attempt,
                     prompt_id,
@@ -586,9 +700,7 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 error,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(answered.clone()))?;
                 RuntimeEvent::CheckoutPreparationFailed {
                     attempt,
                     prompt_id,
@@ -599,16 +711,11 @@ impl<C: Client> Runtime<C> {
                 outlook: answered,
                 snapshot,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
-                self.settling = Some((
-                    self.ticket_ahead(),
-                    Settling::Created {
-                        outlook: answered,
-                        session_id: snapshot.session.id,
-                    },
-                ));
+                self.judge(Judgment::Outlook(answered.clone()))?;
+                self.taking.settling = Some(Settling::Created {
+                    outlook: answered,
+                    session_id: snapshot.session.id,
+                });
                 RuntimeEvent::SessionCreated(snapshot)
             }
             SubmissionResult::PromptAdmitted { session, prompt_id } => {
@@ -621,9 +728,7 @@ impl<C: Client> Runtime<C> {
                 code,
                 error,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(answered.clone()))?;
                 match session {
                     Some(session) => RuntimeEvent::PromptAdmissionFailed {
                         session,
@@ -644,9 +749,7 @@ impl<C: Client> Runtime<C> {
                 asked_from,
                 error,
             } => {
-                if outlook != &session.origin {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(session.origin))?;
                 RuntimeEvent::SessionOperationFailed { asked_from, error }
             }
             // Heard whichever way the Outlook is turned: the answer is what
@@ -662,18 +765,14 @@ impl<C: Client> Runtime<C> {
                 outlook: answered,
                 selection,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(answered.clone()))?;
                 RuntimeEvent::LandingAgentSelectionConfirmed(selection)
             }
             SubmissionResult::LandingAgentSelectionConfirmationFailed {
                 outlook: answered,
                 error,
             } => {
-                if outlook != &answered {
-                    return None;
-                }
+                self.judge(Judgment::Outlook(answered.clone()))?;
                 RuntimeEvent::LandingAgentSelectionConfirmationFailed(error)
             }
             SubmissionResult::AgentSelectionUpdated {
@@ -681,9 +780,7 @@ impl<C: Client> Runtime<C> {
                 operation_id,
                 selection,
             } => {
-                if self.standing.session.as_ref() != Some(&session) {
-                    return None;
-                }
+                self.judge(Judgment::Session(session))?;
                 RuntimeEvent::AgentSelectionUpdated {
                     operation_id,
                     selection,
@@ -694,9 +791,7 @@ impl<C: Client> Runtime<C> {
                 operation_id,
                 error,
             } => {
-                if self.standing.session.as_ref() != Some(&session) {
-                    return None;
-                }
+                self.judge(Judgment::Session(session))?;
                 RuntimeEvent::AgentSelectionUpdateFailed {
                     operation_id,
                     error,
@@ -705,21 +800,21 @@ impl<C: Client> Runtime<C> {
         })
     }
 
-    fn picker(&mut self, result: PickerResult) -> Option<RuntimeEvent> {
+    fn picker(&mut self, result: ListingOrAttach) -> Option<RuntimeEvent> {
         Some(match result {
-            PickerResult::Listed { request, sessions } => {
+            ListingOrAttach::Listed { request, sessions } => {
                 self.tasks.finish_listing_sessions(&request);
                 RuntimeEvent::SessionsListed { request, sessions }
             }
-            PickerResult::ListingFailed { request, error } => {
+            ListingOrAttach::ListingFailed { request, error } => {
                 self.tasks.finish_listing_sessions(&request);
                 RuntimeEvent::SessionListingFailed { request, error }
             }
-            PickerResult::WorkspacesListed { request, listing } => {
+            ListingOrAttach::WorkspacesListed { request, listing } => {
                 self.tasks.finish_listing_workspaces(&request);
                 RuntimeEvent::WorkspacesListed { request, listing }
             }
-            PickerResult::WorkspaceListingFailed { request, error } => {
+            ListingOrAttach::WorkspaceListingFailed { request, error } => {
                 self.tasks.finish_listing_workspaces(&request);
                 RuntimeEvent::WorkspaceListingFailed { request, error }
             }
@@ -727,35 +822,28 @@ impl<C: Client> Runtime<C> {
             // anything reads it: its snapshot never becomes the open
             // Session, its subscription goes with it rather than replacing
             // the one still open, and its failure is never shown them.
-            PickerResult::Attached {
+            ListingOrAttach::Attached {
                 reference,
                 operation,
                 snapshot,
                 subscription,
             } => {
-                if !self.tasks.settle_attach(operation).is_current() {
-                    return None;
-                }
-                self.settling = Some((
-                    self.ticket_ahead(),
-                    Settling::Attached {
-                        reference: reference.clone(),
-                        subscription,
-                    },
-                ));
+                self.judge(Judgment::Attach(operation))?;
+                self.taking.settling = Some(Settling::Attached {
+                    reference: reference.clone(),
+                    subscription,
+                });
                 RuntimeEvent::SessionAttached {
                     reference,
                     snapshot,
                 }
             }
-            PickerResult::AttachFailed {
+            ListingOrAttach::AttachFailed {
                 reference,
                 operation,
                 error,
             } => {
-                if !self.tasks.settle_attach(operation).is_current() {
-                    return None;
-                }
+                self.judge(Judgment::Attach(operation))?;
                 RuntimeEvent::SessionAttachFailed { reference, error }
             }
         })
@@ -783,7 +871,7 @@ impl<C: Client> Runtime<C> {
             }
             Ask::Own(request) => self.client.carry_out(
                 request,
-                OwnRequestContext::new(&self.managed, &self.standing, &self.answers),
+                OwnRequestContext::new(&self.managed, &self.whereabouts, &self.answers),
             ),
         }
         ControlFlow::Continue(())
@@ -803,7 +891,7 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 request,
             } => {
-                let outlook = self.standing.outlook.clone();
+                let outlook = self.whereabouts.outlook.clone();
                 spawn_checkout_preparation(
                     self.commands_for(outlook.clone()),
                     outlook,
@@ -814,7 +902,7 @@ impl<C: Client> Runtime<C> {
                 );
             }
             ClientTransition::CreateSession(request) => {
-                let outlook = self.standing.outlook.clone();
+                let outlook = self.whereabouts.outlook.clone();
                 spawn_session_creation(
                     self.commands_for(outlook.clone()),
                     outlook,
@@ -864,7 +952,7 @@ impl<C: Client> Runtime<C> {
                 spawn_session_view(self.commands_for(session.origin.clone()), session);
             }
             ClientTransition::ConfirmLandingAgentSelection(selection) => {
-                let outlook = self.standing.outlook.clone();
+                let outlook = self.whereabouts.outlook.clone();
                 spawn_landing_agent_selection_confirmation(
                     self.commands_for(outlook.clone()),
                     outlook,
@@ -887,7 +975,7 @@ impl<C: Client> Runtime<C> {
         spawn_session_operation(
             self.commands_for(session.origin.clone()),
             session,
-            self.standing.session.clone(),
+            self.whereabouts.session.clone(),
             operation,
             self.arrivals.clone(),
         );

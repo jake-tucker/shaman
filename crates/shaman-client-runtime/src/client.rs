@@ -5,7 +5,7 @@ use shaman_client_model::attachments::ClipboardRead;
 use shaman_managed_client::ManagedClient;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::Standing;
+use crate::Whereabouts;
 
 /// What a Client supplies the runtime, which holds it on the runtime's own
 /// thread: the clipboard, opening a link, turning an image's bytes into
@@ -41,7 +41,7 @@ pub trait Client: Send + 'static {
 
     /// Sees an answer to one of its own requests before it is handed out,
     /// to let go of what it held for the request.
-    fn answered(&mut self, _answer: &Self::Answer, _standing: &Standing) {}
+    fn answered(&mut self, _answer: &Self::Answer, _standing: &Whereabouts) {}
 
     /// Reads the host clipboard for a paste, off the runtime's thread,
     /// answering through `done`.
@@ -62,19 +62,19 @@ pub trait Client: Send + 'static {
 /// where the Client stood as it asked, and the way its answers come back.
 pub struct OwnRequestContext<'a, A> {
     pub managed: &'a ManagedClient,
-    pub standing: &'a Standing,
+    pub whereabouts: &'a Whereabouts,
     answers: &'a UnboundedSender<A>,
 }
 
 impl<'a, A> OwnRequestContext<'a, A> {
     pub(crate) fn new(
         managed: &'a ManagedClient,
-        standing: &'a Standing,
+        whereabouts: &'a Whereabouts,
         answers: &'a UnboundedSender<A>,
     ) -> Self {
         Self {
             managed,
-            standing,
+            whereabouts,
             answers,
         }
     }

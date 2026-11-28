@@ -10,10 +10,12 @@
 //! the model lives and hands back a [`Reply`] naming that ticket, which
 //! [`Runtime::carry_out`] carries out, as it does a reply to what the reader
 //! did. A Client whose model lives on another thread is driven by
-//! [`Runtime::run`], its replies coming back on one route in the order its
-//! model made them; the TUI, whose model is beside its loop, calls the two in
-//! that loop between reading its terminal and drawing, and says what it
-//! wants kept ([`Wants`]) on the reply it makes once it has drawn.
+//! [`Runtime::run`], its replies coming back through a [`Replier`] on one
+//! route in the order its model made them, and its model refusing an answer
+//! the runtime judged still awaited before a reply it has made since; the
+//! TUI, whose model is beside its loop and so never moves on unseen, calls
+//! the two in that loop between reading its terminal and drawing, and says
+//! what it wants kept ([`Wants`]) on the reply it makes once it has drawn.
 //!
 //! A Client supplies what only its platform can do ([`Client`]): reading the
 //! clipboard, opening a link, turning an image's bytes into something it can
@@ -41,7 +43,7 @@ mod spawn;
 mod tasks;
 mod timers;
 
-pub use asks::{Ask, Reply, RuntimeRequest, Standing, Ticket, Wants};
+pub use asks::{Ask, Replier, Replies, Reply, RuntimeRequest, Ticket, Wants, Whereabouts, replies};
 pub use client::{Client, OwnRequestContext};
-pub use events::{Event, RuntimeEvent};
+pub use events::{Event, Handed, RuntimeEvent};
 pub use runtime::{Runtime, RuntimeTimings};
