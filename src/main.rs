@@ -8,8 +8,8 @@ use shaman::{
     logging,
     login_start::{self, KeeperArguments, LoginStart, ServiceManagerStandIn},
     managed_client::{
-        ManagedClient, ManagedClientConfig, ServerStatus, ServerStop, server_status, start_server,
-        stop_server,
+        ManagedClient, ManagedClientConfig, ServerStatus, ServerStop, channel::Channel,
+        server_status, start_server, stop_server,
     },
     server::{self, ServerConfig},
     tui,
@@ -339,13 +339,7 @@ fn default_client_config() -> Result<ManagedClientConfig> {
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         dirs::home_dir().as_deref(),
     );
-    let channel = std::env::var("SHAMAN_CHANNEL").unwrap_or_else(|_| {
-        if cfg!(debug_assertions) {
-            "debug".to_owned()
-        } else {
-            "release".to_owned()
-        }
-    });
+    let channel = Channel::from_environment()?;
     let identity_store = match std::env::var("SHAMAN_IDENTITY_STORE") {
         Ok(store) => Some(
             store
@@ -356,7 +350,7 @@ fn default_client_config() -> Result<ManagedClientConfig> {
         Err(error) => return Err(error).context("read SHAMAN_IDENTITY_STORE"),
     };
     let mut config =
-        ManagedClientConfig::new(state_base_dir, channel)?.with_data_dir(data_base_dir);
+        ManagedClientConfig::new(state_base_dir, channel.as_str())?.with_data_dir(data_base_dir);
     if let Some(config_dir) = config_dir {
         config = config.with_config_dir(config_dir);
     }

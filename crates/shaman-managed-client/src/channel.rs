@@ -19,11 +19,19 @@ const RUNTIME_FILE: &str = "runtime.json";
 const LOCK_FILE: &str = "server.lock";
 const LAST_STOP_FILE: &str = "last-stop.json";
 
-#[derive(Clone, Debug)]
-struct Channel(String);
+/// The build variant whose Sessions and runtime state are kept apart from every other's: `release`, or a development
+/// one. Its name holds only letters, digits, `.`, `-` and `_`, so it is safe in a path and in any id made from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Channel(String);
 
 impl Channel {
-    fn new(channel: impl Into<String>) -> Result<Self> {
+    /// The Channel a release build serves where none is named, and the one a Client says nothing of.
+    pub const RELEASE: &str = "release";
+
+    /// The environment variable that names a Channel.
+    pub const ENVIRONMENT_VARIABLE: &str = "SHAMAN_CHANNEL";
+
+    pub fn new(channel: impl Into<String>) -> Result<Self> {
         let channel = channel.into();
         let is_safe = !channel.is_empty()
             && channel != "."
@@ -37,12 +45,34 @@ impl Channel {
         Ok(Self(channel))
     }
 
-    fn as_str(&self) -> &str {
+    /// The Channel every Shaman executable serves: the one `named` (what [`Self::ENVIRONMENT_VARIABLE`] holds, where
+    /// it is set), else `debug` in a debug build and `release` in a release one.
+    pub fn chosen(named: Option<String>) -> Result<Self> {
+        Self::new(named.unwrap_or_else(|| {
+            if cfg!(debug_assertions) {
+                "debug".to_owned()
+            } else {
+                Self::RELEASE.to_owned()
+            }
+        }))
+    }
+
+    /// [`Self::chosen`] from this process's environment.
+    pub fn from_environment() -> Result<Self> {
+        Self::chosen(std::env::var(Self::ENVIRONMENT_VARIABLE).ok())
+            .with_context(|| format!("read {}", Self::ENVIRONMENT_VARIABLE))
+    }
+
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    pub fn is_release(&self) -> bool {
+        self.0 == Self::RELEASE
+    }
+
     fn resolve_root(&self, base_dir: &Path) -> PathBuf {
-        if self.0 == "release" {
+        if self.is_release() {
             base_dir.to_path_buf()
         } else {
             base_dir.join(&self.0)
@@ -539,6 +569,37 @@ fn sync_runtime_directory(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_channel_is_served_and_none_named_is_the_builds() {
+        assert_eq!(
+            Channel::chosen(Some("issue-855".to_owned()))
+                .unwrap()
+                .as_str(),
+            "issue-855"
+        );
+        let by_build = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        assert_eq!(Channel::chosen(None).unwrap().as_str(), by_build);
+        assert!(
+            Channel::chosen(Some("release".to_owned()))
+                .unwrap()
+                .is_release()
+        );
+    }
+
+    #[test]
+    fn a_channel_holding_more_than_a_name_may_is_refused() {
+        for named in ["", ".", "..", "a b", "a/b", "ü"] {
+            assert!(
+                Channel::chosen(Some(named.to_owned())).is_err(),
+                "{named:?}"
+            );
+        }
+    }
 
     fn channel_with_directories(state: &Path) -> RuntimeConfig {
         let config = RuntimeConfig::new(state, "stop-with-no-server").unwrap();
