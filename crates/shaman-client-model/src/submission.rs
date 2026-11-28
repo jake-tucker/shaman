@@ -1,12 +1,18 @@
 //! What a reader asks of a Session from its composer, as one Client holds it
 //! until the Session says what became of it: the Prompt on its way, those
-//! refused and waiting to be found admitted after all, the steers it sent and
-//! follows to the end, the Prompts it asked a Session to withdraw and is owed
-//! back, and the Provisional Session it draws from the Landing's first Prompt
-//! until the Server answers with the Session it made. What a Session gives
-//! back goes to the draft it was written in, by the rule a withdrawn Prompt
-//! has: into the draft where it is empty, otherwise into that composer's
-//! Prompt history.
+//! refused and waiting to be found admitted after all, the Prompts it admitted
+//! and follows to the end, the Prompts it asked a Session to withdraw and is
+//! owed back, and the Provisional Session it draws from the Landing's first
+//! Prompt until the Server answers with the Session it made. What a Session
+//! gives back goes to the draft it was written in, by the rule a withdrawn
+//! Prompt has: into the draft where it is empty, otherwise into that
+//! composer's Prompt history.
+//!
+//! Nothing a Session says of a Prompt names the Client that wrote it, so a
+//! Client knows its own by remembering them: each Prompt it admitted, steer or
+//! queued, is followed by its identity until its Session delivers or withdraws
+//! it. A Prompt another Client wrote is never followed here, and is shown as
+//! its Session reports it.
 //!
 //! The composer line is held here too: the one place a Client says what the
 //! composer cannot do as things stand, or what became of something asked of
@@ -26,6 +32,8 @@ use shaman_protocol::{
 
 use crate::draft::DraftKey;
 
+#[cfg(test)]
+mod stop_tests;
 #[cfg(test)]
 mod tests;
 
@@ -195,15 +203,32 @@ struct DeferredRefusal {
     prompt: InitialPrompt,
 }
 
-/// A Prompt one client is holding on a Session's behalf: a steer it has
-/// admitted and drawn before the Session reports it, or one it has asked the
-/// Session to withdraw and owes the reader back. Both are the same shape
-/// because both are the same fact — this client, that Session, that Prompt —
-/// read at different moments.
+/// A Prompt one client has asked a Session to withdraw and owes the reader
+/// back.
 #[derive(Clone, Debug)]
 struct HeldPrompt {
     session: SessionReference,
     prompt: InitialPrompt,
+}
+
+/// A Prompt this Client admitted to a Session, followed until the Session
+/// delivers or withdraws it: a steer it draws from its own hand before the
+/// Session reports it, and any Prompt of its own a Session withdrew without
+/// being asked, which is the reader's back.
+#[derive(Clone, Debug)]
+struct FollowedPrompt {
+    session: SessionReference,
+    prompt: InitialPrompt,
+    /// The delivery it was admitted under. A queued one promoted since is
+    /// drawn as a steer from what its Session reports, not from here.
+    delivery: PromptDelivery,
+    /// Whether the Server it was admitted to has gone away since its Session
+    /// was last read afresh. A stop withdraws every Prompt still waiting
+    /// (ADR 0029), and a crash may lose one storage had not yet taken, so the
+    /// next fresh reading that finds it withdrawn or not held at all gives it
+    /// back. Without a stop between, a Prompt of its own found cancelled was
+    /// cancelled by a reader who asked, and nothing is owed.
+    outlived_server: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,9 +267,9 @@ pub enum CreationTaken {
 pub(crate) struct Submissions {
     pending: Option<PendingSubmission>,
     failed: HashMap<PromptId, FailedSubmission>,
-    /// The steers this Client admitted, followed until their Session delivers
-    /// or withdraws them.
-    steers: Vec<HeldPrompt>,
+    /// The Prompts this Client admitted, in the order admitted, followed until
+    /// their Session delivers or withdraws them.
+    followed: Vec<FollowedPrompt>,
     /// The undelivered Prompts this client asked a Session to withdraw. Their
     /// text is this reader's to get back, which is why it is remembered here
     /// rather than derived from a Session every viewer reads the same.
@@ -527,8 +552,8 @@ impl Submissions {
     }
 
     /// The Prompt on its way, `prompt_id`, was admitted to a Session other
-    /// than `open`, the one the reader stands in: it is taken, a steer
-    /// followed there for when they come back, and answered. `None` where it
+    /// than `open`, the one the reader stands in: it is taken, followed there
+    /// for when they come back, and answered. `None` where it
     /// went to the Session the reader stands in, which reports it itself.
     pub(crate) fn take_admitted_elsewhere(
         &mut self,
@@ -549,9 +574,7 @@ impl Submissions {
             .pending
             .take()
             .expect("detached pending submission was just observed");
-        if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
-            self.follow_steer(session.clone(), pending.prompt.clone());
-        }
+        self.follow(&pending.target, &pending.prompt);
         Some(pending)
     }
 
@@ -566,10 +589,10 @@ impl Submissions {
         self.withdrawing.clear();
     }
 
-    /// Lets go of what was asked of `session`, which is gone: the steers
+    /// Lets go of what was asked of `session`, which is gone: the Prompts
     /// followed there, the Prompt on its way to it, and those it refused.
     pub(crate) fn forget_to(&mut self, session: &SessionReference) {
-        self.forget_steers_to(session);
+        self.forget_followed_to(session);
         if self.pending.as_ref().is_some_and(|submission| {
             matches!(
                 &submission.target,
@@ -586,32 +609,79 @@ impl Submissions {
         });
     }
 
-    pub(crate) fn forget_steers_to(&mut self, session: &SessionReference) {
-        self.steers.retain(|steer| &steer.session != session);
+    /// Lets go of every Prompt followed to `session`.
+    pub(crate) fn forget_followed_to(&mut self, session: &SessionReference) {
+        self.followed
+            .retain(|followed| &followed.session != session);
     }
 
-    /// Lets go of the Prompt on its way and every steer followed.
+    /// Lets go of the Prompt on its way and every Prompt followed.
     pub(crate) fn forget_in_flight(&mut self) {
         self.pending = None;
-        self.steers.clear();
+        self.followed.clear();
     }
 
-    fn follow_steer(&mut self, session: SessionReference, prompt: InitialPrompt) {
+    /// Follows `prompt`, admitted to `target`, where that is a Session's.
+    fn follow(&mut self, target: &SubmissionTarget, prompt: &InitialPrompt) {
+        let SubmissionTarget::AdmitPrompt(session, delivery) = target else {
+            return;
+        };
         if self
-            .steers
+            .followed
             .iter()
-            .any(|pending| pending.prompt.id == prompt.id)
+            .any(|followed| followed.prompt.id == prompt.id)
         {
             return;
         }
-        self.steers.push(HeldPrompt { session, prompt });
+        self.followed.push(FollowedPrompt {
+            session: session.clone(),
+            prompt: prompt.clone(),
+            delivery: *delivery,
+            outlived_server: false,
+        });
     }
 
-    /// Whether this Client sent `prompt_id` to steer `session`.
-    pub(crate) fn sent_steer(&self, session: &SessionReference, prompt_id: PromptId) -> bool {
-        self.steers
+    /// Whether this Client wrote `prompt_id`, which it admitted to `session`.
+    pub(crate) fn wrote(&self, session: &SessionReference, prompt_id: PromptId) -> bool {
+        self.followed
             .iter()
-            .any(|held| &held.session == session && held.prompt.id == prompt_id)
+            .any(|followed| &followed.session == session && followed.prompt.id == prompt_id)
+    }
+
+    /// The Server of `origin` has gone away, stopped or no longer answering:
+    /// every Prompt followed there may not have outlived it, which the next
+    /// fresh reading of its Session says.
+    pub(crate) fn outlive_server(&mut self, origin: &Outlook) {
+        for followed in &mut self.followed {
+            if followed.session.origin == *origin {
+                followed.outlived_server = true;
+            }
+        }
+    }
+
+    /// Lets go of every Prompt followed to `session`, on a Server that has
+    /// been replaced and which the reader leaves unread, answering them in
+    /// the order admitted: none was delivered, since the new Server
+    /// withdrew whatever still waited, or never held it.
+    pub(crate) fn give_back_followed_to(
+        &mut self,
+        session: &SessionReference,
+    ) -> Vec<InitialPrompt> {
+        let mut returned = Vec::new();
+        self.followed.retain(|followed| {
+            if &followed.session != session {
+                return true;
+            }
+            if !self
+                .withdrawing
+                .iter()
+                .any(|awaited| awaited.prompt.id == followed.prompt.id)
+            {
+                returned.push(followed.prompt.clone());
+            }
+            false
+        });
+        returned
     }
 
     /// Owes the reader `prompt` back once `session` withdraws it, where it is
@@ -630,9 +700,9 @@ impl Submissions {
         });
     }
 
-    /// Takes the Prompt on its way where `snapshot` holds it; a steer is this
-    /// Client's to follow to the end, whatever the Session first shows of it,
-    /// since one already withdrawn may be owed back.
+    /// Takes the Prompt on its way where `snapshot` holds it, to be followed
+    /// to the end, whatever the Session first shows of it, since one already
+    /// withdrawn may be owed back.
     pub(crate) fn take_reported(
         &mut self,
         snapshot: &SessionSnapshot,
@@ -649,14 +719,11 @@ impl Submissions {
             .pending
             .take()
             .expect("pending submission was just observed");
-        if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
-            self.follow_steer(session.clone(), pending.prompt.clone());
-        }
+        self.follow(&pending.target, &pending.prompt);
         Some(pending)
     }
 
-    /// Takes each refused Prompt `snapshot` holds after all, following each
-    /// steer among them.
+    /// Takes each refused Prompt `snapshot` holds after all, following each.
     pub(crate) fn take_reported_refusals(
         &mut self,
         snapshot: &SessionSnapshot,
@@ -678,45 +745,71 @@ impl Submissions {
                 .failed
                 .remove(&prompt_id)
                 .expect("failed submission identity was just observed");
-            if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &failed.target {
-                self.follow_steer(session.clone(), failed.prompt.clone());
-            }
+            self.follow(&failed.target, &failed.prompt);
             taken.push(failed);
         }
         taken
     }
 
-    /// Lets go of each steer to `session` its `snapshot` has delivered or
-    /// withdrawn, and answers those owed back to the composer they were
-    /// written in: the ones withdrawn because the requested Compaction they
-    /// were held behind never completed (ADR 0041). No one asked for that
-    /// Prompt back, so it goes to the client that wrote it. The Prompt says
-    /// so itself, so this client need not have seen it held.
-    pub(crate) fn settle_steers(
+    /// Lets go of each Prompt followed to `session` its `snapshot` has
+    /// delivered or withdrawn, and answers, in the order admitted, those owed
+    /// back to the composer they were written in. No one asked for any of
+    /// them back, so each goes to the client that wrote it:
+    ///
+    /// - one withdrawn because the requested Compaction it was held behind
+    ///   never completed (ADR 0041), which the Prompt says itself, so this
+    ///   client need not have seen it held;
+    /// - one whose Server went away since, found withdrawn, queued or
+    ///   steering, or not held at all, where `fresh` says the Session was read
+    ///   afresh: a stop withdraws every Prompt still waiting, as cancelled
+    ///   with no reason named, and a crash may lose one storage had not yet
+    ///   taken. Found still waiting, it is shown as reported and followed on.
+    ///
+    /// One this client also asked to withdraw comes back by that withdrawal
+    /// alone.
+    pub(crate) fn settle_followed(
         &mut self,
         session: &SessionReference,
         snapshot: &SessionSnapshot,
+        fresh: bool,
     ) -> Vec<InitialPrompt> {
         let mut returned = Vec::new();
-        self.steers.retain(|pending| {
-            if &pending.session != session {
+        let withdrawing = &self.withdrawing;
+        self.followed.retain_mut(|followed| {
+            if &followed.session != session {
                 return true;
             }
-            match snapshot
+            // What lands before the Session is read afresh was sent by the
+            // Server that went away, and cannot say what the next one holds.
+            if followed.outlived_server && !fresh {
+                return true;
+            }
+            let owed = match snapshot
                 .prompts
                 .iter()
-                .find(|prompt| prompt.id == pending.prompt.id)
+                .find(|prompt| prompt.id == followed.prompt.id)
             {
-                Some(prompt) if prompt.status == PromptStatus::Pending => true,
+                Some(prompt) if prompt.status == PromptStatus::Pending => {
+                    followed.outlived_server = false;
+                    return true;
+                }
                 Some(Prompt {
                     withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
                     ..
-                }) => {
-                    returned.push(pending.prompt.clone());
-                    false
+                }) => true,
+                Some(prompt) => {
+                    followed.outlived_server && prompt.status == PromptStatus::Cancelled
                 }
-                _ => false,
+                None => followed.outlived_server,
+            };
+            if owed
+                && !withdrawing
+                    .iter()
+                    .any(|awaited| awaited.prompt.id == followed.prompt.id)
+            {
+                returned.push(followed.prompt.clone());
             }
+            false
         });
         returned
     }
@@ -755,10 +848,12 @@ impl Submissions {
     /// then the one on its way there.
     pub(crate) fn steers_to(&self, session: &SessionReference) -> Vec<&InitialPrompt> {
         let mut steers = self
-            .steers
+            .followed
             .iter()
-            .filter(|steer| &steer.session == session)
-            .map(|steer| &steer.prompt)
+            .filter(|followed| {
+                &followed.session == session && followed.delivery == PromptDelivery::Steer
+            })
+            .map(|followed| &followed.prompt)
             .collect::<Vec<_>>();
         if let Some(pending) = self.pending.as_ref().filter(|pending| {
             pending.target == SubmissionTarget::AdmitPrompt(session.clone(), PromptDelivery::Steer)

@@ -20,7 +20,7 @@
 //! the keys that reach each command in the model's own chord; each composer's
 //! draft, with the things bound to spans of its text and its Prompt history,
 //! which a Client edits key by key with a caret of its own; what the reader
-//! asks of a Session — the Prompt on its way, the steers it follows, the
+//! asks of a Session — the Prompt on its way, the Prompts it follows, the
 //! Prompts given back, the Provisional Session, a Compaction, a Move — with
 //! the composer line that says what became of it; the Agent Selection; which
 //! of the composer's modes holds the keys, and the interrupt; and completion

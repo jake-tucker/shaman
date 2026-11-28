@@ -629,7 +629,7 @@ impl ClientModel {
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable_by_key(|prompt| prompt.admission_order);
-        let owned = |id: PromptId| own == Some(id) || self.submissions.sent_steer(session, id);
+        let owned = |id: PromptId| own == Some(id) || self.submissions.wrote(session, id);
         let Some(awaited) = candidates
             .iter()
             .find(|prompt| owned(prompt.id))
@@ -644,7 +644,7 @@ impl ClientModel {
     /// Settles what this Client asked of the open Session against what has
     /// just landed of it, as `taken` says: an Agent Selection it confirmed
     /// gives way to the Session's own where that may have changed, the Prompt
-    /// on its way and those refused are found admitted, the steers it follows
+    /// on its way and those refused are found admitted, the Prompts it follows
     /// delivered or given back, the Prompts it asked withdrawn handed back,
     /// and the drafts kept of Prompts delivered let go of.
     pub(crate) fn reconcile_submissions(&mut self, taken: &SessionEventTaken) {
@@ -656,7 +656,7 @@ impl ClientModel {
         }
         self.reconcile_pending_submission();
         self.reconcile_failed_submissions();
-        self.reconcile_pending_steers();
+        self.reconcile_followed_prompts(taken.hydrated.is_some());
         self.reconcile_withdrawn_prompts();
         self.forget_delivered_drafts();
     }
@@ -696,13 +696,15 @@ impl ClientModel {
         }
     }
 
-    fn reconcile_pending_steers(&mut self) {
+    /// Settles the Prompts this Client follows in the open Session against
+    /// what just landed of it, read afresh where `fresh`.
+    fn reconcile_followed_prompts(&mut self, fresh: bool) {
         let (Some(snapshot), Some(session)) =
             (self.open.snapshot(), self.open.reference().cloned())
         else {
             return;
         };
-        for prompt in self.submissions.settle_steers(&session, snapshot) {
+        for prompt in self.submissions.settle_followed(&session, snapshot, fresh) {
             self.drafts
                 .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
         }

@@ -7,7 +7,8 @@ use shaman_protocol::{Outlook, SessionReference};
 
 use super::ClientModel;
 use crate::{
-    connection::Lifecycle, entrance::Applied, events::ManagedEvent, submission::ProvisionalSession,
+    connection::Lifecycle, draft::DraftKey, entrance::Applied, events::ManagedEvent,
+    submission::ProvisionalSession,
 };
 
 /// The words the composer line gives a Worktree preparation a replaced Server
@@ -23,6 +24,7 @@ impl ClientModel {
         worktree_intended: bool,
     ) -> Applied {
         self.take_departure(&Outlook::Local, event);
+        self.take_server_loss(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
         // what the Sidebar lists of it, which the Sidebar takes itself.
         if self.outlook != Outlook::Local
@@ -51,6 +53,7 @@ impl ClientModel {
             _ => {}
         }
         self.take_departure(origin, event);
+        self.take_server_loss(origin, event);
         // Reachability is the Origin's own, whether or not the Outlook is
         // turned toward it: a Remote that stops answering blocks what goes to
         // that Remote and nothing else.
@@ -65,6 +68,18 @@ impl ClientModel {
             return Applied::default();
         }
         self.take_news(origin, event, false)
+    }
+
+    /// What `event` says of `origin`'s Server going away, stopping or no
+    /// longer answering, which a Prompt this Client follows there may not
+    /// outlive: the next fresh reading of its Session says whether it did.
+    fn take_server_loss(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        if matches!(
+            event,
+            ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
+        ) {
+            self.submissions.outlive_server(origin);
+        }
     }
 
     /// What an event of the Server the Outlook is turned toward says of the
@@ -124,9 +139,14 @@ impl ClientModel {
     /// back, the open Session's draft comes home to the Landing, and the
     /// Session is left, with what was asked of it.
     ///
-    /// A Prompt this Client holds as pending is let go of as it stands; the
-    /// rule that hands one the new Server does not hold back to its writer
-    /// comes here (#836).
+    /// No Prompt this Client admitted to the open Session and followed as
+    /// pending outlives its Server: the new one withdrew whatever still
+    /// waited, or never held it. Each goes back to the Session's draft, by the
+    /// rule a withdrawn Prompt has, in the order admitted, ahead of the draft
+    /// coming home, so the reader finds it there and nothing is sent again by
+    /// itself. The Session is left unread, so nothing reads what the new
+    /// Server holds of it. Those followed in the Client's own Server's other
+    /// Sessions are settled as each is next read.
     fn server_replaced(
         &mut self,
         worktree_intended: bool,
@@ -135,11 +155,18 @@ impl ClientModel {
         if worktree_intended && let Some(prompt_id) = self.pending_prompt_id() {
             released = self.fail_pending_submission(prompt_id, PREPARATION_INTERRUPTED.to_owned());
         }
+        self.submissions.outlive_server(&Outlook::Local);
         let ended = self.open.reference().cloned();
         if let Some(reference) = &ended {
+            if reference.origin == Outlook::Local {
+                for prompt in self.submissions.give_back_followed_to(reference) {
+                    self.drafts
+                        .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
+                }
+            }
             self.drafts.recover_session_to_landing(reference.clone());
             self.drop_view(reference);
-            self.submissions.forget_steers_to(reference);
+            self.submissions.forget_followed_to(reference);
         }
         let (_, left_claim) = self.leave_session();
         self.selections.forget_session_selections();
