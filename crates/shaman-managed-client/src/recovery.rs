@@ -13,7 +13,7 @@ use crate::protocol::{
 use super::{
     ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, Upkeep,
     event_stream::{self, StreamOutcome},
-    launcher,
+    launcher::{self, ConnectStage, StartupFailure},
     lifecycle::{self, Registration},
     loopback,
 };
@@ -30,11 +30,15 @@ struct ManagedStreamResponses {
     catalog: reqwest::Response,
 }
 
-pub(super) async fn connect(config: ManagedClientConfig) -> Result<ManagedClient> {
+pub(super) async fn connect(
+    config: ManagedClientConfig,
+    stages: launcher::Stages<'_>,
+) -> Result<ManagedClient> {
+    stages(ConnectStage::Finding);
     let baseline = launcher::StopBaseline::read(&config);
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
     let http = crate::loopback_http_client();
-    let connection = establish_connection(&config, &http, deadline, baseline).await?;
+    let connection = establish_connection(&config, &http, deadline, baseline, stages).await?;
     let (events_tx, events) = mpsc::channel(32);
     let (descriptor_tx, descriptor) = watch::channel(connection.descriptor.clone());
     let task = tokio::spawn(run_managed_client(
@@ -63,7 +67,7 @@ pub(super) async fn for_one_command(
     let published = lifecycle::published_instance(&config);
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
     let Registration { descriptor, health } =
-        launcher::ensure_server(&config, deadline, baseline).await?;
+        launcher::ensure_server(&config, deadline, baseline, &|_| {}).await?;
     let brought_about = published != Some(descriptor.identity.instance_id);
     // Nothing reports events to it.
     let (_, events) = mpsc::channel(1);
@@ -105,9 +109,11 @@ async fn establish_connection(
     http: &reqwest::Client,
     deadline: tokio::time::Instant,
     baseline: launcher::StopBaseline,
+    stages: launcher::Stages<'_>,
 ) -> Result<ActiveConnection> {
     let Registration { descriptor, health } =
-        launcher::ensure_server(config, deadline, baseline).await?;
+        launcher::ensure_server(config, deadline, baseline, stages).await?;
+    stages(ConnectStage::Attaching);
     // The server found ready may be stopped manually before its streams
     // open, and then that stop is why they did not.
     let streams =
@@ -115,7 +121,11 @@ async fn establish_connection(
             Ok(streams) => streams,
             Err(error) => {
                 baseline.ensure_not_stopped(config)?;
-                return Err(launcher::startup_error(config, &error.to_string()));
+                return Err(launcher::startup_error(
+                    config,
+                    StartupFailure::StreamsDidNotOpen,
+                    &error.to_string(),
+                ));
             }
         };
     Ok(ActiveConnection {
@@ -395,7 +405,8 @@ async fn run_managed_client(
             }
             let deadline = tokio::time::Instant::now() + config.startup_timeout;
             let recovery = if configured_build_can_restore {
-                establish_connection(&config, &http, deadline, baseline).await
+                // A recovery reports no stages: the client's events say how it stands.
+                establish_connection(&config, &http, deadline, baseline, &|_| {}).await
             } else {
                 match wait_for_protocol_compatible_connection(
                     &config, &http, None, deadline, baseline,

@@ -79,14 +79,23 @@ pub(super) async fn ensure_server(
     config: &ManagedClientConfig,
     deadline: tokio::time::Instant,
     baseline: StopBaseline,
+    stages: Stages<'_>,
 ) -> Result<Registration> {
     let launching_build_identity = build_identity::for_executable(&config.server_executable)
         .map_err(|error| {
             startup_error(
                 config,
+                StartupFailure::Unidentified,
                 &format!("could not identify the Shaman server executable: {error:#}"),
             )
         })?;
+    // Launching a Server and replacing one of another build are one stage: a Server is being started.
+    let mut starting = false;
+    let mut report_starting = || {
+        if !std::mem::replace(&mut starting, true) {
+            stages(ConnectStage::Starting);
+        }
+    };
     let mut spawned = None;
     let mut registration_seen = false;
     let mut awaiting_election = false;
@@ -94,6 +103,7 @@ pub(super) async fn ensure_server(
     if tokio::time::Instant::now() >= deadline {
         return Err(startup_error(
             config,
+            StartupFailure::TimedOut,
             &format!(
                 "detached Shaman server did not become ready within {:?}",
                 config.startup_timeout
@@ -109,6 +119,7 @@ pub(super) async fn ensure_server(
                 Err(_) if tokio::time::Instant::now() >= deadline => {
                     return Err(startup_error(
                         config,
+                        StartupFailure::TimedOut,
                         &format!(
                             "detached Shaman server did not become ready within {:?}",
                             config.startup_timeout
@@ -130,6 +141,7 @@ pub(super) async fn ensure_server(
                 {
                     spawned = None;
                     registration_seen = true;
+                    report_starting();
                     lifecycle::shutdown_registered_instance(
                         config,
                         &registration,
@@ -144,6 +156,9 @@ pub(super) async fn ensure_server(
                 {
                     return Err(startup_error(
                         config,
+                        StartupFailure::WireDiffers {
+                            server_protocol_version: registration.health.protocol_version,
+                        },
                         &format!(
                             "registered Shaman server protocol version {} is incompatible with client protocol version {PROTOCOL_VERSION}",
                             registration.health.protocol_version
@@ -158,6 +173,7 @@ pub(super) async fn ensure_server(
                 LifecycleState::Failed => {
                     return Err(startup_error(
                         config,
+                        StartupFailure::ReportedFailed,
                         "registered Shaman server reported failed startup",
                     ));
                 }
@@ -168,9 +184,11 @@ pub(super) async fn ensure_server(
             Err(error) => {
                 if spawned.is_none() && !awaiting_election {
                     registration_seen |= config.descriptor_path().exists();
+                    report_starting();
                     spawned = Some(spawn_detached(config, baseline.0).map_err(|spawn_error| {
                         startup_error(
                             config,
+                            StartupFailure::Unlaunchable,
                             &format!(
                                 "could not launch the detached Shaman server: {spawn_error:#}"
                             ),
@@ -201,6 +219,7 @@ pub(super) async fn ensure_server(
             } else {
                 return Err(startup_error(
                     config,
+                    StartupFailure::Exited,
                     &format!(
                         "detached Shaman server exited before becoming ready ({})",
                         describe_exit(status)
@@ -214,6 +233,7 @@ pub(super) async fn ensure_server(
         if tokio::time::Instant::now() >= deadline {
             return Err(startup_error(
                 config,
+                StartupFailure::TimedOut,
                 &format!(
                     "detached Shaman server did not become ready within {:?}: {error:#}",
                     config.startup_timeout
@@ -362,22 +382,87 @@ fn describe_exit(status: ExitStatus) -> String {
     )
 }
 
-pub(super) fn startup_error(config: &ManagedClientConfig, message: &str) -> anyhow::Error {
-    tracing::error!("{message}");
-    let log_path = log_path(config);
-    match read_log_tail(&log_path) {
-        Ok(tail) if !tail.is_empty() => anyhow!(
-            "{message}. Inspect {log_path:?} and retry.\nRecent server log ({log_path:?}):\n{tail}"
-        ),
-        _ => anyhow!("{message}. Inspect {log_path:?} and retry."),
+/// How far a connect has come, as [`crate::ManagedClient::connect_reporting`] reports it to a client that shows its
+/// reader the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// Looking for the Channel's Server.
+    Finding,
+    /// None was ready to attach to, or one of another build is being replaced: the configured executable is being
+    /// launched and waited on.
+    Starting,
+    /// A Server is ready, and the streams a client attaches by are being opened.
+    Attaching,
+}
+
+/// Where a connect reports its stages.
+pub(super) type Stages<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
+
+/// Why a connect found no Server to attach to, for a client that says so in its own words. Every connect that fails
+/// for one of these fails with a [`StartupError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFailure {
+    /// The Server's executable could not be read to tell its build: it is missing, say.
+    Unidentified,
+    /// The Server's executable could not be launched.
+    Unlaunchable,
+    /// The Server launched exited before it was ready.
+    Exited,
+    /// No Server was ready within the startup timeout.
+    TimedOut,
+    /// The Channel's Server reported that its start failed.
+    ReportedFailed,
+    /// The Channel's Server is of the build the client launches, so it is not replaced, and speaks a wire other than
+    /// the client's: the client was built from other source than the Server's executable.
+    WireDiffers { server_protocol_version: u32 },
+    /// The Channel's Server was ready and did not open the streams a client attaches by.
+    StreamsDidNotOpen,
+}
+
+/// A connect that found no Server to attach to, for a [`StartupFailure`]. It says what happened and, where the
+/// Channel's log holds anything, the log's tail, as every connect's failure always has.
+#[derive(Debug)]
+pub struct StartupError {
+    failure: StartupFailure,
+    message: String,
+}
+
+impl StartupError {
+    pub fn failure(&self) -> StartupFailure {
+        self.failure
     }
 }
 
-fn log_path(config: &ManagedClientConfig) -> PathBuf {
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StartupError {}
+
+pub(super) fn startup_error(
+    config: &ManagedClientConfig,
+    failure: StartupFailure,
+    message: &str,
+) -> anyhow::Error {
+    tracing::error!("{message}");
+    let log_path = log_path(config);
+    let message = match read_log_tail(&log_path) {
+        Ok(tail) if !tail.is_empty() => format!(
+            "{message}. Inspect {log_path:?} and retry.\nRecent server log ({log_path:?}):\n{tail}"
+        ),
+        _ => format!("{message}. Inspect {log_path:?} and retry."),
+    };
+    StartupError { failure, message }.into()
+}
+
+pub(super) fn log_path(config: &ManagedClientConfig) -> PathBuf {
     config.state_dir().join(SERVER_LOG_FILE)
 }
 
-fn read_log_tail(path: &Path) -> Result<String> {
+/// The last [`SERVER_LOG_TAIL_BYTES`] of the log at `path`, trimmed.
+pub(super) fn read_log_tail(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open server log {path:?}"))?;
     let length = file.metadata().context("read server log metadata")?.len();
     file.seek(SeekFrom::Start(

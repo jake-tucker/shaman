@@ -24,8 +24,8 @@ use futures_util::{StreamExt, stream};
 use shaman::{
     build_identity,
     managed_client::{
-        ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, StoppedDuringLaunch,
-        start_server, stop_server,
+        ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus,
+        StartupError, StartupFailure, StoppedDuringLaunch, start_server, stop_server,
     },
     protocol::{
         Health, LifecycleState, MODEL_CATALOG_EVENT, ModelCatalog, PROTOCOL_VERSION,
@@ -133,6 +133,46 @@ async fn configured_executable_replaced_at_the_same_path_replaces_then_reuses_se
         .await
         .expect("reuse rebuilt configured executable");
     assert_eq!(reused.instance_id, replacement.instance_id);
+}
+
+/// The stages a connect on `config` reports, in order, and the client it made.
+async fn connect_reporting_stages(
+    config: ManagedClientConfig,
+) -> (ManagedClient, Vec<ConnectStage>) {
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let reported = stages.clone();
+    let client = ManagedClient::connect_reporting(config, move |stage| {
+        reported.lock().unwrap().push(stage);
+    })
+    .await
+    .expect("connect");
+    let stages = stages.lock().unwrap().clone();
+    (client, stages)
+}
+
+#[tokio::test]
+async fn a_connect_reports_starting_a_server_only_where_none_was_ready() {
+    let servers = DetachedServers::new();
+    let config = servers.client_config("connect-stages");
+
+    let (mut launched, stages) = connect_reporting_stages(config.clone()).await;
+    assert_eq!(
+        stages,
+        [
+            ConnectStage::Finding,
+            ConnectStage::Starting,
+            ConnectStage::Attaching
+        ]
+    );
+    let launched = receive_initial_state(&mut launched).await;
+
+    let (mut attached, stages) = connect_reporting_stages(config).await;
+    assert_eq!(stages, [ConnectStage::Finding, ConnectStage::Attaching]);
+    assert_eq!(
+        receive_initial_state(&mut attached).await.instance_id,
+        launched.instance_id,
+        "the second connect attached to the Server the first started"
+    );
 }
 
 #[tokio::test]
@@ -311,8 +351,17 @@ async fn launcher_rejects_a_protocol_incompatible_matching_build_without_replaci
 
     let error = start_server(&config)
         .await
-        .expect_err("matching build with an incompatible protocol cannot be reused")
-        .to_string();
+        .expect_err("matching build with an incompatible protocol cannot be reused");
+    assert_eq!(
+        error
+            .downcast_ref::<StartupError>()
+            .map(StartupError::failure),
+        Some(StartupFailure::WireDiffers {
+            server_protocol_version: PROTOCOL_VERSION - 1
+        }),
+        "{error:#}"
+    );
+    let error = error.to_string();
 
     assert!(error.contains("registered Shaman server protocol version"));
     assert!(error.contains("incompatible"));
@@ -2701,8 +2750,16 @@ async fn managed_client_reports_a_bounded_log_tail_when_startup_fails() {
         .expect("startup failure is reported without waiting for the full deadline");
     let error = match result {
         Ok(_) => panic!("managed client unexpectedly connected"),
-        Err(error) => format!("{error:#}"),
+        Err(error) => error,
     };
+    assert_eq!(
+        error
+            .downcast_ref::<StartupError>()
+            .map(StartupError::failure),
+        Some(StartupFailure::Exited),
+        "{error:#}"
+    );
+    let error = format!("{error:#}");
 
     assert!(error.contains("detached Shaman server exited before becoming ready"));
     assert!(error.contains("Recent server log"));

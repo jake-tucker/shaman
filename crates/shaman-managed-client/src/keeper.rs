@@ -180,7 +180,7 @@ pub async fn keep_server(
     // As `shaman server start` does, so a Server of another build still running
     // is replaced here as any Client replaces one. Only here: from now on, what
     // stands is what its user or their Clients have left standing.
-    match launcher::ensure_server(config, startup, baseline).await {
+    match launcher::ensure_server(config, startup, baseline, &|_| {}).await {
         Ok(registration) => tracing::info!(
             instance_id = %registration.health.instance_id,
             "keeping the channel's server"

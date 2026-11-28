@@ -49,9 +49,9 @@ mod session_projection;
 
 pub use administration::Administration;
 pub use keeper::{KeeperTimings, keep_server};
-pub use launcher::StoppedDuringLaunch;
 #[doc(hidden)]
 pub use launcher::launch_detached;
+pub use launcher::{ConnectStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use session_projection::SessionProjection;
 pub use shaman_client::{
     RecoveryBackoff, RecoveryStatus, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
@@ -253,6 +253,18 @@ impl ManagedClientConfig {
 
     pub fn channel(&self) -> &str {
         self.runtime.channel()
+    }
+
+    /// The log a Server this client launches writes its output to, in the Channel's state directory.
+    pub fn server_log_path(&self) -> PathBuf {
+        launcher::log_path(self)
+    }
+
+    /// The last of [`Self::server_log_path`], trimmed; none where the log cannot be read or holds nothing.
+    pub fn server_log_tail(&self) -> Option<String> {
+        launcher::read_log_tail(&self.server_log_path())
+            .ok()
+            .filter(|tail| !tail.is_empty())
     }
 
     fn descriptor_path(&self) -> PathBuf {
@@ -560,7 +572,17 @@ impl std::fmt::Display for ServerStatus {
 
 impl ManagedClient {
     pub async fn connect(config: ManagedClientConfig) -> Result<Self> {
-        recovery::connect(config).await
+        recovery::connect(config, &|_| {}).await
+    }
+
+    /// [`Self::connect`], reporting each [`ConnectStage`] to `stages` as the connect reaches it, for a client that
+    /// shows its reader how the start is going. A connect that finds no Server to attach to for a reason a
+    /// [`StartupFailure`] names fails with a [`StartupError`].
+    pub async fn connect_reporting(
+        config: ManagedClientConfig,
+        stages: impl Fn(ConnectStage) + Send + Sync,
+    ) -> Result<Self> {
+        recovery::connect(config, &stages).await
     }
 
     /// A client for one command: it reaches the Channel's Server just as
@@ -1509,7 +1531,7 @@ impl OutlookClient {
 pub async fn start_server(config: &ManagedClientConfig) -> Result<Health> {
     let baseline = launcher::StopBaseline::read(config);
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
-    launcher::ensure_server(config, deadline, baseline)
+    launcher::ensure_server(config, deadline, baseline, &|_| {})
         .await
         .map(|registration| registration.health)
 }
