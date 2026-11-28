@@ -154,10 +154,12 @@ fn every_crate_the_app_depends_on_starts_its_workflow() {
 }
 
 #[test]
-fn the_app_the_lock_and_the_toolchain_start_its_workflow() {
+fn the_app_its_icon_the_lock_and_the_toolchain_start_its_workflow() {
     let paths = workflow_paths();
     for wanted in [
         "crates/shaman-desktop/**",
+        // The App icon, which the executable holds and on Windows links in.
+        "assets/icon/**",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",

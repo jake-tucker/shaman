@@ -44,8 +44,14 @@ tempfile = "3.21.0"
 shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
 uuid = "1.18.1"
 
+[build-dependencies]
+# Links the App icon and the manifest into the Windows executable through the resource compiler; `build.rs` calls it
+# only when the target is Windows. Its `toml` feature, which reads `[package.metadata.winresource]`, is not needed.
+winresource = { version = "0.1.34", default-features = false }
+
 # The Server-backed tests, whose executable is also the `shaman` they start, so they take `__server`, which libtest
 # does not; their own harness answers what nextest and `cargo test` ask of it.
 [[test]]
 name = "server"
 harness = false
+

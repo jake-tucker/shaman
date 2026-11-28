@@ -7,14 +7,17 @@ name: Desktop
 # not take. The pictures are kept for a person or an agent to look at; none is compared. A release does not run it
 # again.
 #
-# It runs on a pull request that touches the app's crate, a crate it depends on, the workspace's manifest (where
-# Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes to depend on joins `paths`
-# below as it is added; `tests/workflow.rs` in the app's crate fails while one is missing.
+# It runs on a pull request that touches the app's crate, its App icon, a crate it depends on, the workspace's manifest
+# (where Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes to depend on joins `paths`
+# below as it is added; `tests/workflow.rs` in the app's crate fails while one is missing. On the Windows runners the
+# build puts the App icon's `.ico` and the app's manifest through the resource compiler, `rc.exe`.
 
 on:
   pull_request:
     paths:
       - crates/shaman-desktop/**
+      # The App icon the executable holds, and on Windows links in.
+      - assets/icon/**
       # The crates of the workspace the app depends on, directly or through another, its tests' among them.
       - crates/shaman-build-id/**
       - crates/shaman-client/**
