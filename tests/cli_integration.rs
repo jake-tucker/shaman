@@ -3788,7 +3788,7 @@ async fn build_replacement_stop(
 fn crash_registered_server(state_dir: &std::path::Path, channel: &str) {
     let descriptor_path = test_runtime_root(state_dir, channel).join("runtime.json");
     let descriptor = read_runtime_descriptor(descriptor_path);
-    let mut system = System::new_all();
+    let mut system = System::new_all().expect("read the processes");
     system.refresh_all();
     let process = system
         .process(Pid::from_u32(descriptor.pid))
@@ -3804,7 +3804,7 @@ fn describe_test_registration(state_dir: &std::path::Path, channel: &str) -> Str
     let Ok(descriptor) = serde_json::from_slice::<RuntimeDescriptor>(&contents) else {
         return format!("runtime registration unreadable at {descriptor_path:?}");
     };
-    let mut system = System::new_all();
+    let mut system = System::new_all().expect("read the processes");
     system.refresh_all();
     let process_state = if system.process(Pid::from_u32(descriptor.pid)).is_some() {
         "running"

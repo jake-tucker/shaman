@@ -304,7 +304,7 @@ struct TestProcess {
 impl TestProcess {
     fn current() -> Self {
         let pid = sysinfo::Pid::from_u32(std::process::id());
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().expect("read the processes");
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         Self {
             pid: pid.as_u32(),
@@ -327,7 +327,7 @@ impl TestProcess {
     /// parent to collect it.
     fn is_running(self) -> bool {
         let pid = sysinfo::Pid::from_u32(self.pid);
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().expect("read the processes");
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         system.process(pid).is_some_and(|process| {
             process.start_time() == self.started

@@ -449,7 +449,7 @@ struct Processes {
 impl Processes {
     fn new() -> Self {
         Self {
-            system: System::new(),
+            system: System::new().expect("read the processes"),
         }
     }
 

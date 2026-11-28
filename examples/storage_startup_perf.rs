@@ -173,7 +173,7 @@ async fn prepare(
 }
 fn memory() -> u64 {
     let pid = sysinfo::get_current_pid().unwrap();
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().unwrap();
     system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,

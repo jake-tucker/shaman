@@ -169,7 +169,9 @@ shaman-build-id = { path = "crates/shaman-build-id" }
 # from the crate rather than pinning a literal that silently rots on an upgrade.
 copilot-sdk = { version = "2.0.1", default-features = false }
 portable-pty = "0.9.0"
-sysinfo = "0.37.2"
+# Finds, reads and kills the processes a test started. Only its process API: its GPU readings, on by default, would
+# open a performance counter for every process each time a test reads the processes on Windows.
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 # The Claude fixtures verify the spawn-time session identifier is a well-formed UUID.
 uuid = "1.18.1"
 # Reads a QR code drawn for an Invite back to the Invite, as a phone's scanner would. Without its defaults it compiles no

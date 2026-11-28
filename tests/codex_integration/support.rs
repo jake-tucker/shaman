@@ -245,7 +245,11 @@ pub async fn receive_initial_state(client: &mut ManagedClient) {
 pub async fn assert_process_exited(pid: u32) {
     if timeout(PROGRESS_DEADLINE, async {
         loop {
-            if System::new_all().process(Pid::from_u32(pid)).is_none() {
+            if System::new_all()
+                .expect("read the processes")
+                .process(Pid::from_u32(pid))
+                .is_none()
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -254,7 +258,7 @@ pub async fn assert_process_exited(pid: u32) {
     .await
     .is_err()
     {
-        let system = System::new_all();
+        let system = System::new_all().expect("read the processes");
         if let Some(process) = system.process(Pid::from_u32(pid)) {
             let _ = process.kill();
         }
