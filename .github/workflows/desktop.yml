@@ -1,0 +1,132 @@
+name: Desktop
+
+# Checks the desktop app, `crates/shaman-desktop`, which is not a default member and so is built by none of
+# `build.yml`'s checks. On the five runners `build.yml` uses: clippy and nextest for the app's crate, then the smoke,
+# where the debug executable pictures every scene light and dark through the platform's own GPU backend (Metal,
+# D3D12, Vulkan), each exiting 0 with a picture that is not blank, then the release executable refusing what it does
+# not take. The pictures are kept for a person or an agent to look at; none is compared. A release does not run it
+# again.
+#
+# It runs on a pull request that touches the app's crate, a crate it depends on, the workspace's manifest (where
+# Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes to depend on joins `paths`
+# below as it is added; `tests/workflow.rs` in the app's crate fails while one is missing.
+
+on:
+  pull_request:
+    paths:
+      - crates/shaman-desktop/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/desktop.yml
+  workflow_dispatch:
+
+concurrency:
+  # A new push supersedes a PR's run.
+  group: ${{ github.event_name == 'pull_request' && format('desktop-pr-{0}', github.event.pull_request.number) || format('desktop-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A copy of Rune's own check of an app's pin: one git URL and one revision on every Rune line, exactly Rune's list
+  # of patches, one Rune commit in `Cargo.lock`. The same files on every platform, so it runs once.
+  rune-pins:
+    name: Rune's pin
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: crates/shaman-desktop/ci/check-rune-pins.sh
+
+  desktop:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        # Linux runners leave about 14 GB free; the SDKs Shaman never uses hold far more than that.
+        if: contains(matrix.target, 'linux')
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Install Linux dependencies
+        # Rune links libxkbcommon and libwayland-client, so their development packages are needed to build. The smoke
+        # draws with lavapipe, Mesa's software Vulkan driver, since the runners have no GPU; it needs no display.
+        # Windows and macOS install nothing.
+        if: contains(matrix.target, 'linux')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers pkg-config lld
+          # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower.
+          if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # A cache of its own beside `build.yml`'s, since it builds Rune and builds the root package's crates
+          # differently.
+          key: desktop-${{ matrix.target }}
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --locked -p shaman-desktop --all-targets --target "$TARGET" -- -D warnings
+
+      - name: Test
+        # Every failure in one run, rather than only the first.
+        run: cargo nextest run --locked --no-fail-fast -p shaman-desktop --target "$TARGET"
+
+      - name: Smoke
+        if: ${{ !cancelled() }}
+        env:
+          SHAMAN_DESKTOP_PICTURES: ${{ runner.temp }}/pictures
+        run: |
+          cargo nextest run --locked -p shaman-desktop --target "$TARGET" \
+            --run-ignored only -E 'binary(smoke)'
+
+      - name: Refuse arguments in a release build
+        # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked --release -p shaman-desktop --target "$TARGET" -E 'binary(arguments)'
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-pictures-${{ matrix.target }}
+          path: ${{ runner.temp }}/pictures/
+          retention-days: 7
+          if-no-files-found: warn
