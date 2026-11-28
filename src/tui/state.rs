@@ -25,6 +25,7 @@ use shaman_client_model::{
     connection::Lifecycle,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     session::{Hydrated, SessionEventTaken, SessionProjection},
+    view::SessionView,
 };
 
 use crate::{
@@ -36,8 +37,8 @@ use crate::{
         PromptWithdrawal, QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode,
         SessionId, SessionListItem, SessionReference, SessionSnapshot, SettingMutation,
         SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy,
-        TranscriptSettings, TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest,
-        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
+        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
     },
     provider::built_in_providers,
     settings::SettingChoiceSurface,
@@ -117,8 +118,8 @@ use super::{
     transcript::{
         ActivityVisibility, FoldDisclosure, FoldStep, Grouping, MessageStart, PendingPrompt,
         TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptModelNames, TranscriptPlanner, TranscriptTurnFolds, TranscriptView, UnitKey,
-        UnitStart, streams_live_output,
+        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
+        streams_live_output,
     },
     workspace_picker::{WorkspacePicker, WorkspacePickerChoice},
     worktree_picker::{WorktreeChoice, WorktreePickerRow},
@@ -438,37 +439,27 @@ impl ModelListRequest {
     }
 }
 
+/// The terminal's half of one Session view: where the reader is scrolled to
+/// and what the last frame drew of the Transcript. Its other half, the
+/// reader's disclosure of that Transcript, is the model's
+/// ([`shaman_client_model::view::SessionView`]), held under the same Session;
+/// the two are made and let go of together.
 #[derive(Clone, Debug)]
 pub(super) struct SessionInteraction {
     pub(super) follow_latest: Cell<bool>,
     pub(super) anchor: Cell<Option<TranscriptAnchor>>,
     /// Rendering records the latest terminal geometry so semantic page commands can use it.
     pub(super) viewport: RefCell<Option<TranscriptViewport>>,
-    /// How this client presents each foldable Activity. Folds are view state,
-    /// so they live here rather than in the Session and are dropped whenever
-    /// the Session's interaction is.
-    pub(super) folds: RefCell<TranscriptFolds>,
-    /// Which Groups this client has expanded, held beside the Folds because
-    /// the disclosure axes are view state of the same locality.
-    pub(super) groups: RefCell<TranscriptGroups>,
-    /// Which settled Turns this client has expanded out of their Turn Fold,
-    /// the third axis of that same locality: per-Session, in memory, and gone
-    /// with the Session's interaction.
-    pub(super) turns: RefCell<TranscriptTurnFolds>,
 }
 
 impl SessionInteraction {
-    /// A Session view the reader has not touched yet. The Fold and Group axes
-    /// take their opening postures from Settings; the Turn Fold axis has no
-    /// Setting of its own and always opens closed.
-    fn opening_at(transcript: &TranscriptSettings) -> Self {
+    /// A Session view the reader has not scrolled yet, which follows the
+    /// latest of its Transcript.
+    fn following_latest() -> Self {
         Self {
             follow_latest: Cell::new(true),
             anchor: Cell::new(None),
             viewport: RefCell::new(None),
-            folds: RefCell::new(TranscriptFolds::opening_at(transcript.default_fold_posture)),
-            groups: RefCell::new(TranscriptGroups::opening_at(transcript.groups)),
-            turns: RefCell::new(TranscriptTurnFolds::default()),
         }
     }
 }
@@ -684,10 +675,6 @@ pub struct TuiState {
     /// The redemption a login at a Relay was awaited for, now that it is
     /// done, to be asked afresh at once.
     resumed_redemption: Option<(ConnectRequest, crate::protocol::RedeemInviteRequest)>,
-    /// The plan of the open Session's Transcript, kept by the model until
-    /// the Transcript or the reader's disclosure moves. Drawing and the
-    /// presentation tick read the same plan.
-    pub(super) transcript_plan: TranscriptPlanner,
     pub(super) transcript_cache: TranscriptCache,
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
@@ -1087,7 +1074,6 @@ impl TuiState {
             relay_notices_claiming: HashSet::new(),
             relay_retries: Vec::new(),
             resumed_redemption: None,
-            transcript_plan: TranscriptPlanner::default(),
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
             transcript_generation: 0,
@@ -2618,7 +2604,7 @@ impl TuiState {
                     self.questionnaires.discard_origin(self.model.outlook());
                     if let Some(reference) = self.model.open().reference().cloned() {
                         self.composers.recover_session_to_landing(reference.clone());
-                        self.session_interactions.remove(&reference);
+                        self.forget_view(&reference);
                         self.pending_steers
                             .retain(|steer| steer.session != reference);
                     }
@@ -2816,18 +2802,6 @@ impl TuiState {
         // default is what a view starts from, not something that reaches back
         // and moves what the reader is looking at.
         let diagnostics = self.model.take_settings(snapshot);
-        if self
-            .model
-            .settings()
-            .transcript
-            .command_auto_expand
-            .after_millis()
-            .is_none()
-        {
-            for interaction in self.session_interactions.values() {
-                interaction.folds.borrow_mut().clear_automatic_promotions();
-            }
-        }
         // The Settings the Sidebar draws under are the ones that act on
         // arrival rather than on the next view opened, because the frames it
         // governs may be on screen already — and so do the picker's.
@@ -2965,7 +2939,7 @@ impl TuiState {
             return;
         };
         self.composers.discard_session(reference.clone());
-        self.session_interactions.remove(&reference);
+        self.forget_view(&reference);
         self.pending_steers
             .retain(|steer| steer.session != reference);
         if self.pending_submission.as_ref().is_some_and(|submission| {
@@ -3082,9 +3056,6 @@ impl TuiState {
             self.confirmed_agent_selection = None;
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
-        }
-        if taken.turn_began {
-            self.refold_expanded_turns();
         }
         self.reconcile_pending_submission();
         self.reconcile_failed_submissions();
@@ -3292,9 +3263,8 @@ impl TuiState {
                 .entry(activity_id)
                 .or_insert(now);
         }
-        if let Some(interaction) = self.current_interaction() {
-            interaction
-                .folds
+        if let Some(view) = self.current_view() {
+            view.folds()
                 .borrow_mut()
                 .retain_automatic_promotions(&active);
         }
@@ -3313,11 +3283,11 @@ impl TuiState {
         let Some(session) = self.model.open().projection() else {
             return;
         };
-        let Some(interaction) = self
+        let Some(view) = self
             .model
             .open()
             .reference()
-            .and_then(|reference| self.session_interactions.get(reference))
+            .and_then(|reference| self.model.view(reference))
         else {
             return;
         };
@@ -3328,7 +3298,7 @@ impl TuiState {
         // its answer, so a long-running Command costs nothing per tick once it
         // has grown.
         let ready = {
-            let folds = interaction.folds.borrow();
+            let folds = view.folds().borrow();
             self.live_outputs_started_at
                 .iter()
                 .filter(|(activity_id, started_at)| {
@@ -3347,18 +3317,18 @@ impl TuiState {
         // Group it is in. Until then its promotion stays owed, and the reading
         // that keeps it waiting is kept with it rather than planned again
         // each tick.
-        let visible = self.transcript_plan.live_outputs(
+        let visible = self.model.transcript_plan().live_outputs(
             self.transcript_generation,
             session.snapshot(),
             TranscriptDisclosure {
-                folds: &interaction.folds.borrow(),
-                groups: &interaction.groups.borrow(),
-                turns: &interaction.turns.borrow(),
+                folds: &view.folds().borrow(),
+                groups: &view.groups().borrow(),
+                turns: &view.turns().borrow(),
                 visibility: ActivityVisibility::of(&self.model.settings().transcript),
                 grouping: Grouping::of(&self.model.settings().transcript),
             },
         );
-        let mut folds = interaction.folds.borrow_mut();
+        let mut folds = view.folds().borrow_mut();
         for activity_id in ready.into_iter().filter(|id| visible.contains(id)) {
             // Peek is the live-tail presentation for an Active Command or
             // Tool Call; Expanded remains reserved for manual disclosure.
@@ -3672,17 +3642,17 @@ impl TuiState {
     ) -> Option<std::cell::Ref<'_, TranscriptView>> {
         let snapshot = self.model.open().projection()?.snapshot();
         let reference = self.model.open().reference()?;
-        let interaction = self.session_interaction(reference)?;
+        let view = self.model.view(reference)?;
         let provisional = self.provisional_prompts(snapshot.session.id);
         Some(self.transcript_cache.view_with_model_names(
-            &self.transcript_plan,
+            self.model.transcript_plan(),
             self.transcript_generation,
             snapshot,
             &provisional.iter().collect::<Vec<_>>(),
             TranscriptDisclosure {
-                folds: &interaction.folds.borrow(),
-                groups: &interaction.groups.borrow(),
-                turns: &interaction.turns.borrow(),
+                folds: &view.folds().borrow(),
+                groups: &view.groups().borrow(),
+                turns: &view.turns().borrow(),
                 visibility: ActivityVisibility::of(&self.settings().transcript),
                 grouping: Grouping::of(&self.settings().transcript),
             },
@@ -3773,10 +3743,24 @@ impl TuiState {
     /// expecting it to be there, so hydrating a Session view calls this before
     /// the first frame.
     fn ensure_interaction(&mut self, session: SessionReference) -> &mut SessionInteraction {
-        let transcript = self.model.settings().transcript;
+        self.model.hold_view(session.clone());
         self.session_interactions
             .entry(session)
-            .or_insert_with(|| SessionInteraction::opening_at(&transcript))
+            .or_insert_with(SessionInteraction::following_latest)
+    }
+
+    /// The attached Session's disclosure, the model's half of its view, held
+    /// with its terminal half if this is the first thing to reach for it.
+    fn current_view(&mut self) -> Option<&SessionView> {
+        let session = self.model.open().reference().cloned()?;
+        self.ensure_interaction(session.clone());
+        self.model.view(&session)
+    }
+
+    /// Lets go of both halves of the view `session` names.
+    fn forget_view(&mut self, session: &SessionReference) {
+        self.session_interactions.remove(session);
+        self.model.drop_view(session);
     }
 
     /// The attached Session's interaction state, created if this is the first
@@ -3854,7 +3838,7 @@ impl TuiState {
         {
             return Some(SemanticCommandId::QuestionnaireOpen.on_questionnaire(id));
         }
-        let interaction = self.current_interaction()?;
+        let view = self.current_view()?;
         match start.key {
             // The row beneath a Questionnaire's own, naming the Sidekick that
             // answered it, is the way into the Sidekick's Session where that
@@ -3871,7 +3855,7 @@ impl TuiState {
             | UnitKey::SidekickAnswer {
                 row: activity_id, ..
             } => {
-                let mut folds = interaction.folds.borrow_mut();
+                let mut folds = view.folds().borrow_mut();
                 match start.fold {
                     FoldDisclosure::Staged(FoldStep::Folded) => {
                         if start.hides_content {
@@ -3900,7 +3884,7 @@ impl TuiState {
                 }
             }
             UnitKey::Group(group_id) => {
-                let mut groups = interaction.groups.borrow_mut();
+                let mut groups = view.groups().borrow_mut();
                 if start.hides_content {
                     groups.expand(group_id);
                 } else if start.is_header(row) && !groups.is_collapsed(group_id) {
@@ -3942,8 +3926,8 @@ impl TuiState {
 
     /// Flips the Session view between folded-by-default and expanded-by-default.
     fn toggle_fold_posture(&mut self) {
-        if let Some(interaction) = self.current_interaction() {
-            interaction.folds.borrow_mut().toggle_posture();
+        if let Some(view) = self.current_view() {
+            view.folds().borrow_mut().toggle_posture();
         }
     }
 
@@ -3955,23 +3939,23 @@ impl TuiState {
         if Grouping::of(&self.model.settings().transcript) == Grouping::Off {
             return;
         }
-        if let Some(interaction) = self.current_interaction() {
-            interaction.groups.borrow_mut().toggle_posture();
+        if let Some(view) = self.current_view() {
+            view.groups().borrow_mut().toggle_posture();
         }
     }
 
     /// Flips the Session view between folded-by-default and
     /// expanded-by-default Turn Folds.
     fn toggle_turn_posture(&mut self) {
-        if let Some(interaction) = self.current_interaction() {
-            interaction.turns.borrow_mut().toggle_posture();
+        if let Some(view) = self.current_view() {
+            view.turns().borrow_mut().toggle_posture();
         }
     }
 
     /// Flips one settled Turn between its marker and the work behind it.
     fn toggle_turn_fold(&mut self, turn_id: TurnId) {
-        if let Some(interaction) = self.current_interaction() {
-            interaction.turns.borrow_mut().toggle(turn_id);
+        if let Some(view) = self.current_view() {
+            view.turns().borrow_mut().toggle(turn_id);
         }
     }
 
@@ -3980,22 +3964,10 @@ impl TuiState {
     /// Turn Fold the Turn is about to settle into opens ahead of the Settle,
     /// and every Activity still Active opens behind it.
     fn keep_interrupted_turn_open(&mut self, turn_id: TurnId) {
-        if let Some(interaction) = self.current_interaction() {
-            interaction.turns.borrow_mut().expand(turn_id);
+        if let Some(view) = self.current_view() {
+            view.turns().borrow_mut().expand(turn_id);
         }
         self.expand_active_activities(turn_id);
-    }
-
-    /// Folds back the Turns the reader had opened, which is what a newer Turn
-    /// beginning means for the ones before it. A Turn Fold's expansion is
-    /// deliberately not sticky the way a per-entry Fold's override is: the fold
-    /// exists to compress past work, so moving on tidies the old expansions
-    /// away — including the one an interrupt opened, which lasts only until the
-    /// reader's next Turn starts.
-    fn refold_expanded_turns(&mut self) {
-        if let Some(interaction) = self.current_interaction() {
-            interaction.turns.borrow_mut().refold_expanded_turns();
-        }
     }
 
     /// Opens every Activity still Active in `turn_id`. An interrupted Turn
@@ -4018,10 +3990,10 @@ impl TuiState {
             })
             .map(|activity| (activity.id(), streams_live_output(activity)))
             .collect::<Vec<_>>();
-        let Some(interaction) = self.current_interaction() else {
+        let Some(view) = self.current_view() else {
             return;
         };
-        let mut folds = interaction.folds.borrow_mut();
+        let mut folds = view.folds().borrow_mut();
         for (activity_id, streams_output) in active {
             if streams_output {
                 folds.set_step(activity_id, FoldStep::Peek);
@@ -4706,7 +4678,7 @@ impl TuiState {
         let reference = self.provisional_reference();
         let released = self.provisional.take()?;
         if let Some(reference) = reference {
-            self.session_interactions.remove(&reference);
+            self.forget_view(&reference);
         }
         self.return_landing();
         self.aside.drop_stand_in();
@@ -4784,7 +4756,7 @@ impl TuiState {
         // The reader's own first Prompt, which no one sent on their behalf.
         let pending = PendingPrompt::users(provisional.prompt.clone());
         Some(self.transcript_cache.view_with_model_names(
-            &self.transcript_plan,
+            self.model.transcript_plan(),
             self.transcript_generation,
             snapshot,
             &[&pending],
@@ -11186,7 +11158,7 @@ impl Application {
             self.state
                 .composers
                 .recover_session_to_landing(reference.clone());
-            self.state.session_interactions.remove(&reference);
+            self.state.forget_view(&reference);
         }
         self.state.turn_outlook(Outlook::Local);
     }

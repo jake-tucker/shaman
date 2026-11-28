@@ -512,3 +512,191 @@ fn an_update_changing_the_agent_selection_says_so_and_one_that_does_not_is_silen
     assert!(unrelated.landed);
     assert!(!unrelated.agent_selection_changed);
 }
+
+/// A second Session than `snapshot()`'s, on `origin`.
+fn another_on(origin: Outlook) -> SessionReference {
+    SessionReference::new(origin, SessionId::new())
+}
+
+#[test]
+fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force() {
+    use shaman_protocol::{FoldPosture, GroupPosture, SettingsSnapshot};
+
+    let mut model = ClientModel::default();
+    let mut settings = SettingsSnapshot::default();
+    settings.settings.transcript.default_fold_posture = FoldPosture::Expanded;
+    settings.settings.transcript.groups = GroupPosture::Expanded;
+    model.take_settings(settings);
+    let session = snapshot();
+    let reference = model.in_outlook(session.session.id);
+    assert!(model.view(&reference).is_none());
+
+    model.open_route(reference.clone());
+    model.unblock_session_events();
+    model
+        .take_session_event(SessionEvent::snapshot(session))
+        .expect("a snapshot lands");
+
+    let view = model
+        .view(&reference)
+        .expect("the open Session is held as a view");
+    let activity = ActivityId::new();
+    assert!(!view.folds().borrow().is_folded(activity));
+    assert!(!view.groups().borrow().is_collapsed(activity));
+}
+
+#[test]
+fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let open = model.in_outlook(session.session.id);
+    let held = another_on(Outlook::Local);
+    let elsewhere = another_on(Outlook::Remote("studio".to_owned()));
+    let opened_turn = TurnId::new();
+    for view in [&open, &held, &elsewhere] {
+        model
+            .hold_view(view.clone())
+            .turns()
+            .borrow_mut()
+            .expand(opened_turn);
+    }
+
+    model
+        .take_session_event(SessionEvent::Updated(update(
+            &session,
+            vec![SessionChange::TurnAdded {
+                turn: turn(TurnStatus::Active),
+            }],
+        )))
+        .expect("the Turn lands");
+
+    let folded = |reference: &SessionReference| {
+        model
+            .view(reference)
+            .expect("the view is held")
+            .turns()
+            .borrow()
+            .is_folded(opened_turn)
+    };
+    assert!(
+        folded(&open),
+        "the open view folds back the Turn it had opened"
+    );
+    assert!(
+        !folded(&held),
+        "another view this Client holds is left as it was"
+    );
+    assert!(!folded(&elsewhere), "and so is a view on another Origin");
+}
+
+#[test]
+fn each_held_view_keeps_its_own_disclosure_and_is_let_go_of_alone() {
+    let mut model = ClientModel::default();
+    let (first, second) = (another_on(Outlook::Local), another_on(Outlook::Local));
+    let group = ActivityId::new();
+
+    model
+        .hold_view(first.clone())
+        .groups()
+        .borrow_mut()
+        .expand(group);
+    model.hold_view(second.clone());
+    // Holding a view already held keeps what the reader did in it.
+    model.hold_view(first.clone());
+
+    assert!(
+        !model
+            .view(&first)
+            .expect("held")
+            .groups()
+            .borrow()
+            .is_collapsed(group)
+    );
+    assert!(
+        model
+            .view(&second)
+            .expect("held")
+            .groups()
+            .borrow()
+            .is_collapsed(group)
+    );
+
+    model.drop_view(&first);
+    assert!(model.view(&first).is_none());
+    assert!(model.view(&second).is_some());
+}
+
+#[test]
+fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
+    use shaman_protocol::{CommandAutoExpand, SettingsSnapshot};
+
+    let mut model = ClientModel::default();
+    let mut growing = SettingsSnapshot::default();
+    growing.settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(500);
+    model.take_settings(growing.clone());
+    let views = [
+        another_on(Outlook::Local),
+        another_on(Outlook::Local),
+        another_on(Outlook::Remote("studio".to_owned())),
+    ];
+    let (grown, set_by_hand) = (ActivityId::new(), ActivityId::new());
+    for view in &views {
+        let view = model.hold_view(view.clone());
+        view.folds().borrow_mut().auto_promote(grown);
+        view.folds().borrow_mut().expand(set_by_hand);
+    }
+
+    // Settings that still grow Commands leave every promotion standing.
+    model.take_settings(growing);
+    for view in &views {
+        assert!(
+            !model
+                .view(view)
+                .expect("held")
+                .folds()
+                .borrow()
+                .can_auto_promote(grown)
+        );
+    }
+
+    model.take_settings(SettingsSnapshot::default());
+    for view in &views {
+        let folds = model.view(view).expect("held").folds().borrow().clone();
+        assert!(folds.can_auto_promote(grown), "the growth is taken back");
+        assert!(
+            !folds.is_folded(set_by_hand),
+            "and what the reader set stands"
+        );
+    }
+}
+
+#[test]
+fn a_view_already_held_keeps_the_posture_it_opened_at_when_the_settings_change() {
+    use shaman_protocol::{FoldPosture, SettingsSnapshot};
+
+    let mut model = ClientModel::default();
+    let held = another_on(Outlook::Local);
+    model.hold_view(held.clone());
+    let mut expanded = SettingsSnapshot::default();
+    expanded.settings.transcript.default_fold_posture = FoldPosture::Expanded;
+
+    model.take_settings(expanded);
+
+    let activity = ActivityId::new();
+    assert!(
+        model
+            .view(&held)
+            .expect("held")
+            .folds()
+            .borrow()
+            .is_folded(activity)
+    );
+    let opened_since = another_on(Outlook::Local);
+    assert!(
+        !model
+            .hold_view(opened_since)
+            .folds()
+            .borrow()
+            .is_folded(activity)
+    );
+}

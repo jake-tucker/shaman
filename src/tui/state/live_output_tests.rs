@@ -206,9 +206,10 @@ fn open_group(application: &Application, leader: ActivityId) {
         .expect("a session is open");
     application
         .state
-        .session_interaction(reference)
+        .model
+        .view(reference)
         .expect("the open session has view state")
-        .groups
+        .groups()
         .borrow_mut()
         .expand(leader);
 }
@@ -222,9 +223,10 @@ fn folds(application: &Application) -> Ref<'_, TranscriptFolds> {
         .expect("a session is open");
     application
         .state
-        .session_interaction(reference)
+        .model
+        .view(reference)
         .expect("the open session has view state")
-        .folds
+        .folds()
         .borrow()
 }
 
@@ -235,7 +237,7 @@ fn step(application: &Application, activity_id: ActivityId) -> FoldStep {
 }
 
 fn plans(application: &Application) -> usize {
-    application.state.transcript_plan.plans()
+    application.state.model.transcript_plan().plans()
 }
 
 #[test]
@@ -303,9 +305,10 @@ fn an_aged_command_in_a_collapsed_group_grows_once_the_group_opens() {
         .expect("a session is open");
     application
         .state
-        .session_interaction(&reference)
+        .model
+        .view(&reference)
         .expect("the open session has view state")
-        .groups
+        .groups()
         .borrow_mut()
         .expand(ids[0]);
     tick_at(&mut application, &elapsed_ms, 128);
@@ -340,9 +343,10 @@ fn a_reader_folding_a_promoted_command_keeps_it_folded() {
         .expect("a session is open");
     application
         .state
-        .session_interaction(&reference)
+        .model
+        .view(&reference)
         .expect("the open session has view state")
-        .folds
+        .folds()
         .borrow_mut()
         .fold(ids[0]);
     for at in [32, 64, 96] {

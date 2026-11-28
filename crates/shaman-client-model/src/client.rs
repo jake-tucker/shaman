@@ -4,7 +4,7 @@
 //! Server's answers and gives readings back; a Client draws from those in its
 //! own way, and does what a transition asks of a Server itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use shaman_protocol::{
     EffectiveSettings, Outlook, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
@@ -14,6 +14,8 @@ use crate::{
     connection::{Connection, Lifecycle},
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     session::{OpenSession, SessionEventTaken, UpdateRefused},
+    transcript::TranscriptPlanner,
+    view::SessionView,
 };
 
 #[cfg(test)]
@@ -43,6 +45,13 @@ pub struct ClientModel {
     /// The dotted keys a Config Document pins, from the same snapshot, so a
     /// reader's own choice can be told from a built-in default.
     pinned_settings: Vec<String>,
+    /// Each Session view this Client holds, the open Session's and any it has
+    /// held on to since, with the reader's disclosure of its Transcript.
+    views: HashMap<SessionReference, SessionView>,
+    /// The plan of the open Session's Transcript, kept until the Transcript
+    /// or the reader's disclosure moves, so every reading of it is planned
+    /// once.
+    transcript_plan: TranscriptPlanner,
 }
 
 impl ClientModel {
@@ -89,10 +98,50 @@ impl ClientModel {
     /// governs. Answers the problems the Server found in its configuration,
     /// which are the reader's to be told of.
     pub fn take_settings(&mut self, snapshot: SettingsSnapshot) -> Vec<SettingsDiagnostic> {
+        // Session views already open keep the posture they opened at: a
+        // default is what a view starts from, not something that reaches back
+        // and moves what the reader is looking at. An Active Command no longer
+        // grows by itself, though, once the Setting that grew it is off.
         self.settings = snapshot.settings;
         self.settings_received = true;
         self.pinned_settings = snapshot.pinned.into_keys().collect();
+        if self
+            .settings
+            .transcript
+            .command_auto_expand
+            .after_millis()
+            .is_none()
+        {
+            for view in self.views.values() {
+                view.folds().borrow_mut().clear_automatic_promotions();
+            }
+        }
         snapshot.diagnostics
+    }
+
+    /// The Session view `session` names, where this Client holds one.
+    pub fn view(&self, session: &SessionReference) -> Option<&SessionView> {
+        self.views.get(session)
+    }
+
+    /// The Session view `session` names, opened at the posture the Settings
+    /// in force ask for if this Client holds none yet.
+    pub fn hold_view(&mut self, session: SessionReference) -> &SessionView {
+        let transcript = &self.settings.transcript;
+        self.views
+            .entry(session)
+            .or_insert_with(|| SessionView::opening_at(transcript))
+    }
+
+    /// Lets go of the Session view `session` names, and the reader's
+    /// disclosure with it.
+    pub fn drop_view(&mut self, session: &SessionReference) {
+        self.views.remove(session);
+    }
+
+    /// The plan of the open Session's Transcript, as the model keeps it.
+    pub fn transcript_plan(&self) -> &TranscriptPlanner {
+        &self.transcript_plan
     }
 
     /// Takes one event of the Client's own Server's lifecycle, heard from
@@ -181,6 +230,21 @@ impl ClientModel {
         &mut self,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
-        self.open.take_event(&self.outlook, event)
+        let taken = self.open.take_event(&self.outlook, event)?;
+        // A Session landing as the main view's is held as a view from then on.
+        if let Some(hydrated) = &taken.hydrated {
+            self.hold_view(hydrated.reference.clone());
+        }
+        // A Turn beginning folds away again every settled Turn the reader had
+        // opened, so the work under way is what stands open.
+        if taken.turn_began
+            && let Some(reference) = self.open.reference().cloned()
+        {
+            self.hold_view(reference)
+                .turns()
+                .borrow_mut()
+                .refold_expanded_turns();
+        }
+        Ok(taken)
     }
 }
