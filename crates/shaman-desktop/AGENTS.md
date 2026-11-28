@@ -22,7 +22,7 @@ Two more checks run in CI (`.github/workflows/desktop.yml`) and can be run by ha
 
 ```sh
 # The smoke: every scene pictured light and dark by the debug executable, through the GPU (Metal, D3D12, Vulkan).
-# Each must exit 0 and write a picture that is not blank. Needs a GPU adapter; on Linux, `mesa-vulkan-drivers` does.
+# Each must exit 0 and write a picture that is not blank.
 SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
   cargo nextest run --locked -p shaman-desktop --run-ignored only -E 'binary(smoke)'
 
@@ -34,10 +34,9 @@ cargo nextest run --locked --release -p shaman-desktop -E 'binary(arguments)'
 crates/shaman-desktop/ci/check-rune-pins.sh
 ```
 
-`desktop.yml` runs on a pull request touching this crate, a crate it depends on, the root `Cargo.toml`, `Cargo.lock`
-or `rust-toolchain.toml`. When this crate comes to depend on another crate of the workspace, directly or through
-another, add that crate to the workflow's `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships
-depends on the root package; a test may take `shaman` as a dev-dependency, and then `src/**` joins the paths.
+When this crate comes to depend on another crate of the workspace, directly or through another, add that crate to
+`desktop.yml`'s `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships depends on the root
+package; a test may take `shaman` as a dev-dependency, and then what the root package is built from joins the paths.
 
 ## Running the window
 
@@ -55,7 +54,7 @@ code 2 before any window opens. A second launch on the same Channel hands itself
 A **scene** is a named state of the window: a function over [`Window`](src/window.rs), listed in `SCENES` in
 [`src/scenes.rs`](src/scenes.rs). The same scenes are what `--snap` pictures and what the tests draw, so a state worth
 looking at is a scene, and a test that draws it uses it by name (`scenes::scene("mac")`). The module is compiled into
-debug and test builds only, so a released executable holds no scene and no fake state.
+debug and test builds only.
 
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The form (light or dark) is not
 part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test.
@@ -65,36 +64,46 @@ may not be `./target`; `cargo metadata --format-version 1 --no-deps` names it as
 
 ```sh
 cargo build -p shaman-desktop
-exe="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/shaman-desktop"
+target=$(cargo metadata --format-version 1 --no-deps |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+exe="$target/debug/shaman-desktop"
 "$exe" --list-scenes                                    # the scenes' names
 "$exe" --snap out.png --scene windows --theme dark --scale 2   # one picture, 2560 by 1600 pixels
 "$exe" --snap out.png --scene mac --theme light --size 960x720  # another size, in points
 "$exe" --tree tree.json --scene linux                   # every element: key, role, label, text, rect, colours
 ```
 
-A picture needs a GPU adapter and no display. Open the PNG to look at it (an agent reads it as an image). The smoke
-above takes every scene in both forms into `SHAMAN_DESKTOP_PICTURES` at once, which is how to look at everything before
-and after a change. No picture is ever compared with another, in CI or anywhere: text renders differently on each OS,
-so pictures are for looking at, and tests assert on elements.
+A picture needs a GPU adapter (on Linux, `mesa-vulkan-drivers` is one) and no display. Open the PNG to look at it (an
+agent reads it as an image). The smoke above takes every scene in both forms into `SHAMAN_DESKTOP_PICTURES` at once,
+which is how to look at everything before and after a change. No picture is ever compared with another, in CI or
+anywhere: text renders differently on each OS, so pictures are for looking at, and tests assert on elements.
 
 ## Tests
 
 A test drives Rune's headless `Runtime`, which needs no GPU and no display, and asserts what a reader would see: an
 element found by its key, its text, where it stands against another, and what an input did to the state. Keys are part
 of the view's contract; a control is also checked for its role and label, which is what a screen reader is told. No
-tree is stored and compared. See `window::tests` for the shape:
+tree is stored and compared. `window::tests` has the shape: `drawn(platform, dark)` builds the runtime from the window
+as it opens, lays it out for a platform with that platform's scene and frames it once, and `element(&rt, key)` finds
+what was drawn:
 
 ```rust
-let channel = Channel::new("debug").unwrap();
-let mut rt = app(Window::opening(channel)).headless_runtime(SIZE, Env::new(dark, 2.0));
-scenes::scene("windows")(&mut rt.state);
-rt.frame(0.0);                                          // builds and lays out the view
-let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-title")).unwrap();
-let (x, y) = rt.find("band").unwrap();                  // an element's centre, to press or point at
-rt.pointer_down(x, y);
-rt.pointer_up(x, y);
-rt.frame(1.0 / 60.0);                                   // time in a test is the dt it passes; nothing sleeps
+fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
+    let window = Window::opening(Channel::new("debug").unwrap());
+    let size = window.size;
+    let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
+    scenes::lay_out_for(platform)(&mut rt.state);
+    rt.frame(0.0); // builds and lays out the view
+    rt
+}
+
+let rt = drawn(Platform::Windows, false);
+let title = element(&rt, "band-title"); // its rect, text, role, label, colours
 ```
+
+To act on what is drawn, `rt.find(key)` gives an element's centre to press with `rt.pointer_down(x, y)` and
+`rt.pointer_up(x, y)`, and `rt.frame(1.0 / 60.0)` moves time on: time in a test is the `dt` it passes, so nothing
+sleeps.
 
 `App::headless_runtime` builds the runtime as the executable's window is built, from `window::app`, so a test runs the
 app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
@@ -112,18 +121,18 @@ app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/
 - **Each OS service the app calls goes through an interface of its own** in [`src/os.rs`](src/os.rs), with the one
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
-  scene whose handlers reach a service can be handed one too. The single-instance claim is the first; Notifications, files dropped in, the App icon, revealing a
-  file and opening a link join it.
+  scene whose handlers reach a service can be handed one too. The single-instance claim is the first; Notifications,
+  files dropped in, the App icon, revealing a file and opening a link join it.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window.
 - **Colours and type come from [`src/theme.rs`](src/theme.rs)**; views build none of their own.
 - **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
-  argument, and holds no scenes. A debug build is a console executable on Windows so `--snap` and `--tree` print; a
-  release build is a windows-subsystem one.
+  argument, and holds no scenes and no fake state. A debug build is a console executable on Windows so `--snap` and
+  `--tree` print; a release build is a windows-subsystem one.
 
 ## Rune's pin
 
-Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it (`rune`,
-and `rune-kit` beside it, so a bump rewrites one more line than the spec's nine), and so does every `[patch.crates-io]`
+Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it, `rune`
+and `rune-kit` beside it (so a bump rewrites more lines than the spec counts), and so does every `[patch.crates-io]`
 entry in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a dependency's patches. The
 patches are exactly the list in Rune's root `Cargo.toml` at that revision. `ci/check-rune-pins.sh` checks all of this
 with `ci/check_rune_pins.py`, a copy of Rune's own `scripts/check_rune_pins.py`. Shaman never adds a `[patch]` entry of

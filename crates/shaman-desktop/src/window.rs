@@ -9,8 +9,8 @@ use shaman_managed_client::channel::Channel;
 use crate::platform::{Controls, Platform};
 use crate::theme;
 
-/// The size the window opens at, in points.
-pub(crate) const SIZE: (f32, f32) = (1280.0, 800.0);
+/// The size the window opens at, in points, the size the prototypes were drawn at.
+const OPENING_SIZE: (f32, f32) = (1280.0, 800.0);
 
 /// The band's height, in points. On macOS the traffic lights are centred in it.
 pub(crate) const BAND: f32 = 40.0;
@@ -23,6 +23,8 @@ pub(crate) type Scene = (&'static str, fn(&mut Window));
 
 /// What a window holds: Rune's state for it.
 pub(crate) struct Window {
+    /// The window's size as it opens, in points.
+    pub(crate) size: (f32, f32),
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Channel the window serves.
@@ -30,9 +32,11 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// The window as it opens on `channel`, laid out for this build's platform.
+    /// The window as it opens on `channel`, laid out for this build's platform: the one place its opening state is
+    /// made, which nothing else sets at start.
     pub(crate) fn opening(channel: Channel) -> Window {
         Window {
+            size: OPENING_SIZE,
             platform: Platform::current(),
             channel,
         }
@@ -47,7 +51,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
         scenes: scenes(),
         ..AppSpec::new(
             "Shaman",
-            SIZE,
+            window.size,
             || unreachable!("App::init supplies the window"),
             view,
         )
@@ -136,8 +140,9 @@ mod tests {
     use crate::scenes;
 
     fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-        let mut rt = app(Window::opening(Channel::new("debug").unwrap()))
-            .headless_runtime(SIZE, Env::new(dark, 2.0));
+        let window = Window::opening(Channel::new("debug").unwrap());
+        let size = window.size;
+        let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
         scenes::lay_out_for(platform)(&mut rt.state);
         rt.frame(0.0);
         rt
@@ -211,6 +216,21 @@ mod tests {
             "Rune's window controls on {} take other room than the band keeps for them on the others",
             Platform::current().name()
         );
+    }
+
+    #[test]
+    fn the_band_follows_what_rune_reports_of_this_platforms_window() {
+        let mut rt = drawn(Platform::current(), false);
+        let at_rest = rect(&rt, "band-title")[0];
+        // As in full screen, where the window's controls take nothing of the band.
+        rt.set_chrome_insets(rune::ChromeInsets::default());
+        rt.frame(0.0);
+        assert_eq!(rect(&rt, "band-title")[0], BAND_INSET, "was {at_rest}");
+        let mut reported = rune::ChromeInsets::default();
+        reported.leading = 100.0;
+        rt.set_chrome_insets(reported);
+        rt.frame(0.0);
+        assert_eq!(rect(&rt, "band-title")[0], 100.0 + BAND_INSET);
     }
 
     #[test]

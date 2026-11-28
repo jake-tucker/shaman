@@ -3,8 +3,8 @@
 //! is compared with another; they are kept for a person or an agent to look at.
 //!
 //! Ignored by default, since it needs a GPU adapter (on Linux without one, `mesa-vulkan-drivers`). Run it with
-//! `cargo nextest run -p shaman-desktop --run-ignored only -E 'binary(smoke)'`; `SHAMAN_DESKTOP_PICTURES=<dir>` keeps the pictures
-//! there, as `desktop.yml` does.
+//! `cargo nextest run -p shaman-desktop --run-ignored only -E 'binary(smoke)'`; `SHAMAN_DESKTOP_PICTURES=<dir>` keeps
+//! the pictures there, as `desktop.yml` does.
 
 mod support;
 

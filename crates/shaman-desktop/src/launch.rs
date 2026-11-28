@@ -23,13 +23,13 @@ pub(crate) enum Launch {
 ///
 /// `arguments` are what Rune left the app: in a debug build every argument but Rune's own flags, and in a release
 /// build, where Rune's `tooling` is off, every argument. The app takes none of its own, so any one is refused, and
-/// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `named` is what
-/// `SHAMAN_CHANNEL` holds where it is set, and the Channel is chosen from it as `shaman` chooses it. A headless run
+/// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `channel` is the
+/// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A headless run
 /// (Rune's `--snap`, `--tree`, `--list-scenes`) opens no window and claims nothing, so it never hands itself to a
 /// window already open.
 pub(crate) fn launch(
     arguments: &[String],
-    named: Option<String>,
+    channel: Result<Channel, String>,
     headless: bool,
     instance: &mut dyn InstanceClaim,
 ) -> Launch {
@@ -38,11 +38,11 @@ pub(crate) fn launch(
             "shaman-desktop takes no arguments of its own, and was given {argument:?}"
         ));
     }
-    let channel = match Channel::chosen(named) {
+    let channel = match channel {
         Ok(channel) => channel,
         Err(error) => {
             return Launch::Refuse(format!(
-                "shaman-desktop cannot serve the channel {} names: {error:#}",
+                "shaman-desktop cannot serve the channel {} names: {error}",
                 Channel::ENVIRONMENT_VARIABLE
             ));
         }
@@ -68,19 +68,20 @@ mod tests {
     use super::*;
     use crate::os::RecordingInstance;
 
-    fn open(named: Option<&str>, instance: &mut RecordingInstance) -> Launch {
-        launch(&[], named.map(str::to_owned), false, instance)
+    /// The Channel chosen as `shaman` chooses it from `named`, as `SHAMAN_CHANNEL` would name it.
+    fn chosen(named: Option<&str>) -> Result<Channel, String> {
+        Channel::chosen(named.map(str::to_owned)).map_err(|error| format!("{error:#}"))
     }
 
-    fn channel(name: &str) -> Channel {
-        Channel::new(name).unwrap()
+    fn open(named: Option<&str>, instance: &mut RecordingInstance) -> Launch {
+        launch(&[], chosen(named), false, instance)
     }
 
     #[test]
     fn an_argument_is_refused_before_anything_is_claimed() {
         for argument in ["--bogus", "__server", "__keep-server", "file.txt"] {
             let mut instance = RecordingInstance::answering(Claim::First);
-            let launched = launch(&[argument.to_owned()], None, false, &mut instance);
+            let launched = launch(&[argument.to_owned()], chosen(None), false, &mut instance);
             let Launch::Refuse(message) = launched else {
                 panic!("{argument} was not refused: {launched:?}");
             };
@@ -140,11 +141,11 @@ mod tests {
     #[test]
     fn a_headless_run_claims_nothing() {
         let mut instance = RecordingInstance::answering(Claim::HeldElsewhere);
-        let launched = launch(&[], Some("debug".to_owned()), true, &mut instance);
+        let launched = launch(&[], chosen(Some("debug")), true, &mut instance);
         assert_eq!(
             launched,
             Launch::Open {
-                channel: channel("debug")
+                channel: Channel::new("debug").unwrap()
             }
         );
         assert!(instance.claimed.is_empty());

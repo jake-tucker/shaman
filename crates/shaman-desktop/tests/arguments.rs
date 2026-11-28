@@ -1,8 +1,8 @@
 //! The executable refuses what it was given before any window opens.
 //!
-//! Run under `--release` too (`desktop.yml` does), where Rune's `tooling` is off: there even Rune's own flags are refused,
-//! which is how a released executable is seen to take none of them and to hold no scenes to picture. A run that opened
-//! a window instead would not end of itself, and is killed and failed at the deadline.
+//! Run under `--release` too (`desktop.yml` does), where Rune's `tooling` is off: there even Rune's own flags are
+//! refused, which is how a released executable is seen to take none of them and to hold no scenes to picture. A run
+//! that opened a window instead would not end of itself, and is killed and failed at the deadline.
 
 mod support;
 

@@ -23,7 +23,7 @@ use shaman_managed_client::channel::Channel;
 pub fn main() -> ExitCode {
     let launched = launch::launch(
         rune::extra_args(),
-        std::env::var(Channel::ENVIRONMENT_VARIABLE).ok(),
+        Channel::from_environment().map_err(|error| format!("{error:#}")),
         rune::is_headless(),
         &mut os::RuneInstance,
     );

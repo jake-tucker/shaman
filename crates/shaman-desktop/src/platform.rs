@@ -78,6 +78,12 @@ impl Controls {
     /// has. Where the run's own platform is the one laid out for, Rune's report is the truth, full screen and a
     /// right-to-left language included; otherwise the run has no window of that platform and the band keeps its room
     /// at rest.
+    ///
+    /// Why the room at rest is a constant and not what a run tells Rune with `Runtime::set_chrome_insets`: a picture is
+    /// taken by `--snap`, which reports the controls of the machine it runs on and gives a scene no runtime to tell
+    /// otherwise, so a Mac picturing the Windows scene would keep the traffic lights' room. A test still tells Rune
+    /// this platform's report with `set_chrome_insets`, and `this_platforms_controls_take_what_rune_says_they_do`
+    /// holds each constant to Rune's report on its own platform.
     pub(crate) fn of(platform: Platform, reported: rune::ChromeInsets) -> Controls {
         if platform == Platform::current() {
             Controls {

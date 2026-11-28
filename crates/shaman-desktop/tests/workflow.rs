@@ -16,6 +16,10 @@ fn root() -> PathBuf {
         .unwrap()
 }
 
+/// What the root package is built from beside the workspace's manifest and lock: its source, and the migrations
+/// `embed_migrations!` compiles into it.
+const ROOT_PACKAGE_SOURCES: [&str; 2] = ["src/**", "migrations/**"];
+
 /// A package of the workspace: the directory it is in, and the workspace packages it depends on by kind.
 struct Package {
     dir: PathBuf,
@@ -131,16 +135,36 @@ fn every_crate_the_app_depends_on_starts_its_workflow() {
     let paths = workflow_paths();
     for name in depended_on {
         let dir = &workspace[&name].dir;
-        // The root package is Shaman's own source, beneath `src`.
-        let wanted = if *dir == root {
-            "src/**".to_owned()
+        let wanted: Vec<String> = if *dir == root {
+            ROOT_PACKAGE_SOURCES.iter().map(|&p| p.to_owned()).collect()
         } else {
             let relative = dir.strip_prefix(&root).unwrap();
-            format!("{}/**", relative.to_string_lossy().replace('\\', "/"))
+            vec![format!(
+                "{}/**",
+                relative.to_string_lossy().replace('\\', "/")
+            )]
         };
+        for wanted in wanted {
+            assert!(
+                paths.contains(&wanted),
+                "desktop.yml does not run when {wanted} changes, though the app depends on {name}: {paths:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_app_the_lock_and_the_toolchain_start_its_workflow() {
+    let paths = workflow_paths();
+    for wanted in [
+        "crates/shaman-desktop/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+    ] {
         assert!(
-            paths.contains(&wanted),
-            "desktop.yml does not run when {wanted} changes, though the app depends on {name}: {paths:?}"
+            paths.iter().any(|path| path == wanted),
+            "desktop.yml does not run when {wanted} changes: {paths:?}"
         );
     }
 }
