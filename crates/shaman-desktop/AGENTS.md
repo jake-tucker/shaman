@@ -71,8 +71,11 @@ A scene never reaches a Server. A run that names one, headless or in a window (`
 `--snap`), claims no instance and starts nothing (`launch::poses`), so the window stays as the scene set it and no
 Server on any Channel is attached to, started or replaced.
 
-To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The form (light or dark) is not
-part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test.
+To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The OS's form (light or dark) is
+not part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test, and the window paints in
+it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
+is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another by setting it, as
+`theme::tests` draws one in `ODD`.
 
 Rune's tooling is built into every debug build. Build, then find the executable under Cargo's target directory (which
 may not be `./target`; `cargo metadata --format-version 1 --no-deps` names it as `target_directory`):
@@ -160,12 +163,19 @@ it does not take, so a run it cannot honour fails rather than passing by running
 - **Each OS service the app calls goes through an interface of its own** in [`src/os.rs`](src/os.rs), with the one
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
-  scene whose handlers reach a service can be handed one too. The single-instance claim, revealing a file and the
-  clipboard are there (`Services` holds the ones a window's handlers reach); Notifications, files dropped in, the App
-  icon and opening a link join them.
+  scene whose handlers reach a service can be handed one too. The single-instance claim, revealing a file, the
+  clipboard and the OS's light or dark appearance (read for "system", and forced on the native frame for a pinned form)
+  are there (`Services` holds the ones a window reaches); Notifications, files dropped in, the App icon and opening a
+  link join them.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.
-- **Colours and type come from [`src/theme.rs`](src/theme.rs)**; views build none of their own.
+- **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour.** The view builds what it draws in, `Styles` (Rune's
+  kit whole, the syntax theme, the Markdown style and the 16 ANSI colours), with `theme::styles` from the window's
+  theme and form each time it runs, and views read Rune's role names off it (`kit.c.text_muted`). Taking a theme's
+  colour at an alpha (`.alpha(0.5)`) is not building one. A test in `theme::tests` reads every file of `src` and
+  `tests` and fails on any but the theme's that builds a kit or a colour, and on any that reads the OS's accent colour,
+  which the app does not follow; its doc names the ways of building one it knows. A second theme, `theme::tests::ODD`,
+  exists only in tests, so the seam carries two.
 - **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
   argument, and holds no scenes and no fake state. A debug build is a console executable on Windows so `--snap` and
   `--tree` print; a release build is a windows-subsystem one.

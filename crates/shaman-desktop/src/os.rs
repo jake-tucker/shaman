@@ -3,26 +3,31 @@
 //! A headless test cannot reach what an OS does with a request, so each service the app calls is a trait here with
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
-//! revealing a file and writing to the clipboard are here; posting and withdrawing a Notification, a file dropped in,
-//! the App icon handed to Rune and opening a link follow them as the app reaches them.
+//! revealing a file, writing to the clipboard and the OS's light or dark appearance are here; posting and withdrawing
+//! a Notification, a file dropped in, the App icon handed to Rune and opening a link follow them as the app reaches
+//! them.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
 //! scene whose handlers reach a service can be handed one as a test is.
 
 #[cfg(any(debug_assertions, test))]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 #[cfg(any(debug_assertions, test))]
 use std::path::PathBuf;
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 
-use rune::Tx;
+use rune::{ColorScheme, Cx, Tx};
 
-/// The services a window's handlers reach, each through its own interface.
+use crate::theme::Form;
+use crate::window::Window;
+
+/// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
     pub(crate) clipboard: Box<dyn Clipboard>,
+    pub(crate) appearance: Box<dyn Appearance>,
 }
 
 impl Services {
@@ -31,6 +36,7 @@ impl Services {
         Services {
             files: Box::new(RuneFiles),
             clipboard: Box::new(RuneClipboard),
+            appearance: Box::new(RuneAppearance),
         }
     }
 
@@ -43,13 +49,17 @@ impl Services {
     pub(crate) fn recording() -> (Services, Recorded) {
         let files = RecordingFiles::default();
         let clipboard = RecordingClipboard::default();
+        let appearance = RecordingAppearance::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             copied: clipboard.copied.clone(),
+            appearance: appearance.asked.clone(),
+            unanswered: appearance.unanswered.clone(),
         };
         let services = Services {
             files: Box::new(files),
             clipboard: Box::new(clipboard),
+            appearance: Box::new(appearance),
         };
         (services, recorded)
     }
@@ -65,6 +75,39 @@ pub(crate) trait RevealFile {
 /// Writing text to the system's clipboard, as "Copy details" does.
 pub(crate) trait Clipboard {
     fn copy(&mut self, tx: &mut Tx, text: String);
+}
+
+/// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
+/// it paints in.
+pub(crate) trait Appearance {
+    /// The form of the OS's appearance as it stands for the view `cx` runs, or None where the OS answers none. The view
+    /// runs again whenever it changes.
+    fn system(&self, cx: &Cx<Window>) -> Option<Form>;
+
+    /// Forces the window's native frame (its title bar, and on a Mac its traffic lights) into `form` once the handler
+    /// is done, or with None clears what was forced, so the frame follows the OS again.
+    fn force(&mut self, tx: &mut Tx, form: Option<Form>);
+}
+
+/// The appearance as Rune reads and sets it. Rune reads the OS's from the window's own event on macOS and Windows and
+/// from the XDG desktop portal on Linux, and where the portal does not answer it says dark, so it always answers.
+/// Forcing a form sets the window's `ColorScheme`: on Windows its title bar, on macOS its `NSWindow.appearance`, on
+/// Wayland its client-side frame and on X11 `_GTK_THEME_VARIANT`. Everywhere but X11 a forced form then echoes back
+/// as the OS's, which is why the window never reads the OS's while it forces one.
+struct RuneAppearance;
+
+impl Appearance for RuneAppearance {
+    fn system(&self, cx: &Cx<Window>) -> Option<Form> {
+        Some(Form::of_dark(cx.system_dark()))
+    }
+
+    fn force(&mut self, tx: &mut Tx, form: Option<Form>) {
+        tx.set_color_scheme(match form {
+            None => ColorScheme::System,
+            Some(Form::Light) => ColorScheme::Light,
+            Some(Form::Dark) => ColorScheme::Dark,
+        });
+    }
 }
 
 /// The file manager as Rune reaches it, off the UI thread once the frame is done.
@@ -96,6 +139,44 @@ impl Clipboard for RuneClipboard {
 pub(crate) struct Recorded {
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
+    /// Every read of the OS's appearance and every form forced, in order.
+    pub(crate) appearance: Rc<RefCell<Vec<Asked>>>,
+    /// Set, the OS answers no form, as a Linux desktop whose portal does not answer; otherwise it answers what Rune's
+    /// runtime says, which a test sets.
+    pub(crate) unanswered: Rc<Cell<bool>>,
+}
+
+/// What the appearance's stand-in was asked.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// The OS's form was read.
+    Read,
+    /// The native frame was forced into a form, or with None let follow the OS.
+    Forced(Option<Form>),
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingAppearance {
+    asked: Rc<RefCell<Vec<Asked>>>,
+    unanswered: Rc<Cell<bool>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Appearance for RecordingAppearance {
+    fn system(&self, cx: &Cx<Window>) -> Option<Form> {
+        self.asked.borrow_mut().push(Asked::Read);
+        (!self.unanswered.get()).then(|| Form::of_dark(cx.system_dark()))
+    }
+
+    fn force(&mut self, _: &mut Tx, form: Option<Form>) {
+        self.asked.borrow_mut().push(Asked::Forced(form));
+    }
 }
 
 #[cfg(any(debug_assertions, test))]

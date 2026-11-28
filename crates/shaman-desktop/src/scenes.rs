@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use shaman_managed_client::StartupFailure;
+use shaman_protocol::AppearanceMode;
 
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
@@ -18,6 +19,9 @@ pub(crate) const SCENES: &[Scene] = &[
     (Platform::Mac.name(), |w| attached(w, Platform::Mac)),
     (Platform::Windows.name(), |w| attached(w, Platform::Windows)),
     (Platform::Linux.name(), |w| attached(w, Platform::Linux)),
+    // Attached, under Settings that pin a form: with `--theme` the other way, a form pinned against the OS's.
+    ("pinned-light", |w| pinned(w, AppearanceMode::Light)),
+    ("pinned-dark", |w| pinned(w, AppearanceMode::Dark)),
     // The first half second of a start: the band alone.
     ("opening", |w| {
         w.server = ServerStanding::opening();
@@ -41,9 +45,18 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
 ];
 
+/// Attached to its Server, whose Settings say "system", laid out for `platform`.
 fn attached(window: &mut Window, platform: Platform) {
     window.platform = platform;
     window.server = ServerStanding::Attached;
+    window.mode = Some(AppearanceMode::System);
+}
+
+/// Attached, laid out for this build's platform, under Settings that pin the form `mode` names. A scene sets no
+/// native frame, which a scene's picture does not hold: the frame is forced as Settings land.
+fn pinned(window: &mut Window, mode: AppearanceMode) {
+    attached(window, Platform::current());
+    window.mode = Some(mode);
 }
 
 /// A development build's start that failed for `cause`, its log's tail shown where `log_open`.

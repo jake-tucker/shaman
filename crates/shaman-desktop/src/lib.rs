@@ -55,8 +55,9 @@ pub fn main() -> ExitCode {
                 None => None,
                 Some((config, received)) => {
                     let handle = app.handle();
-                    let land: start::Land =
-                        Arc::new(move |event| handle.update(move |window, _| window.land(event)));
+                    let land: start::Land = Arc::new(move |event| {
+                        handle.update(move |window, tx| window.land(tx, event))
+                    });
                     match ServerStart::spawn(config, received, land) {
                         Ok(start) => Some(start),
                         Err(error) => {

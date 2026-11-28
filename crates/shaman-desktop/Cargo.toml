@@ -14,12 +14,15 @@ publish = false
 # `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none of Rune's
 # flags; a debug build always has it.
 rune = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-# Rune's components and the neutral kit the theme is drawn from. Its syntax highlighting waits for the Transcript.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5", default-features = false }
+# Rune's components and the neutral kit the theme is drawn from, with the Markdown style the theme holds for the
+# Transcript (`markdown`, which brings Rune's syntax highlighting with it).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5", default-features = false, features = ["markdown"] }
 # The Channel, chosen as `shaman` chooses it, and the connect that finds, starts and attaches to its Server.
 shaman-managed-client = { path = "../shaman-managed-client" }
 # The errors a start fails with before any connect, which `shaman-managed-client` speaks too.
 anyhow = "1.0.99"
+# The mode `appearance.mode` picks, as a Server's Settings carry it, and the rest a test feeds the window.
+shaman-protocol = { path = "../shaman-protocol" }
 # The runtime the Server's start runs on, on a thread of its own beside Rune's.
 tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
 
@@ -37,8 +40,6 @@ png = "0.18.1"
 # Reads `cargo metadata`, which says which crates of the workspace the app depends on.
 serde_json = "1.0.143"
 tempfile = "3.21.0"
-# A Server's health and Settings, as a test feeds them to the window.
-shaman-protocol = { path = "../shaman-protocol" }
 # A connect's failure as the launcher fails, stood in by a test.
 shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
 uuid = "1.18.1"

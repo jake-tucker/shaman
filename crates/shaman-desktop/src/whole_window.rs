@@ -109,7 +109,13 @@ impl ServerStanding {
 impl Window {
     /// Lands what the process's start said: the one function every start event reaches the window through, from
     /// `AppHandle::update` in the executable and directly in a test.
-    pub(crate) fn land(&mut self, event: StartEvent) {
+    pub(crate) fn land(&mut self, tx: &mut Tx, event: StartEvent) {
+        // The Settings are taken however the window stands, since they change after it has attached too.
+        if let StartEvent::Server(event) = &event
+            && let ManagedEvent::SettingsSnapshot(snapshot) = &**event
+        {
+            self.take_settings(tx, snapshot);
+        }
         let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) = &mut self.server else {
             // Once attached, what the Server says belongs to the model; and a failure stands until "Try again".
             return;
@@ -447,7 +453,7 @@ mod tests {
     }
 
     fn land(rt: &mut Runtime<Window>, event: StartEvent) {
-        rt.update(move |window, _| window.land(event));
+        rt.update(move |window, tx| window.land(tx, event));
         rt.frame(0.0);
     }
 
