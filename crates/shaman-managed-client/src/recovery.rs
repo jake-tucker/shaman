@@ -14,7 +14,7 @@ use crate::protocol::{
 use super::{
     ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, Upkeep,
     event_stream::{self, StreamOutcome},
-    launcher::{self, ConnectStage, StartupFailure},
+    launcher::{self, ConnectStage, StartupError, StartupFailure},
     lifecycle::{self, Registration},
     loopback,
 };
@@ -429,6 +429,16 @@ async fn run_managed_client(
                     connection = recovered;
                     break;
                 }
+                // A Server of the build on disk speaking another wire: the build on disk changed
+                // under this client since it last connected, and no retry meets that Server.
+                Err(error)
+                    if let Some(release) = error
+                        .downcast_ref::<StartupError>()
+                        .and_then(StartupError::another_release) =>
+                {
+                    let _ = events.send(ManagedEvent::AnotherRelease(release)).await;
+                    return;
+                }
                 // A Manual stop recorded during the attempt — ending the
                 // server it launched, or the one it found ready before its
                 // streams opened — means the user stopped the Channel while
@@ -489,9 +499,8 @@ async fn leave_for_another_release(
 /// now, and by whose wire is the newer. A `shaman` that cannot be read is
 /// told as one of another build than the Server's.
 fn another_release(config: &ManagedClientConfig, server: &Health) -> AnotherRelease {
-    let on_disk_is_the_servers = crate::build_identity::for_executable(&config.server_executable)
-        .is_ok_and(|identity| identity == server.build_identity);
-    AnotherRelease::told(on_disk_is_the_servers, server.protocol_version)
+    let on_disk = crate::build_identity::for_executable(&config.server_executable).ok();
+    AnotherRelease::between(on_disk.as_deref(), &server.identity)
 }
 
 enum ConnectionProbe {

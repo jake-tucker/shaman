@@ -73,7 +73,7 @@ pub struct StartFailure {
     pub cause: Cause,
     /// What the start said of it, where its cause is one the window has no sentence of its own for: shown in the
     /// failure's disclosure and copied with it. A cause the window says in its own words keeps nothing more, since
-    /// the launcher's words for it are an engineer's (a wire that differs is told in version numbers).
+    /// the launcher's words for it are a terminal's or an engineer's.
     pub error: Option<String>,
     /// The Channel's `server.log`, where there is one to show.
     pub log: Option<PathBuf>,
@@ -293,9 +293,14 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
         match event {
             // The only stop a client is told of: a replacement is followed to the Server that replaces it.
             Some(ManagedEvent::ServerShutdown(_)) => return failed(Cause::Stopped),
-            // What a lost stream says is a client's words for an engineer, its wire's number among them: the window
-            // says it in its own.
-            Some(ManagedEvent::Fatal(_) | ManagedEvent::Recovering(_)) | None => {
+            // What a lost stream says is a client's words for an engineer: the window says it in its own. A Server
+            // of another release fails the start as a loss does until #886 gives it a sentence of its own.
+            Some(
+                ManagedEvent::Fatal(_)
+                | ManagedEvent::AnotherRelease(_)
+                | ManagedEvent::Recovering(_),
+            )
+            | None => {
                 return failed(Cause::Lost);
             }
             Some(event) => {
@@ -318,7 +323,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use shaman_managed_client::RecoveryStatus;
+    use shaman_managed_client::{AnotherRelease, RecoveryStatus};
     use shaman_protocol::{
         Health, LifecycleState, ServerIdentity, ServerShutdown, SettingsSnapshot, ShutdownReason,
     };
@@ -441,10 +446,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_fails_or_ends_before_the_settings_fails_the_start() {
-        let fatal = ManagedEvent::Fatal(
-            "replacement server protocol version 1 is incompatible with client protocol version 2"
-                .to_owned(),
-        );
+        let fatal = ManagedEvent::Fatal("server sent unknown event type 'future_event'".to_owned());
         let (landed, _) = followed(vec![answered(), fatal], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(answered_then_failed(&landed), "{landed:?}");
@@ -454,6 +456,15 @@ mod tests {
         assert_eq!(failure.error, None, "a lost stream's words are not kept");
         let (landed, _) = followed(vec![answered()], true);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
+    }
+
+    #[test]
+    fn a_server_of_another_release_before_the_settings_fails_the_start_at_once() {
+        let another = ManagedEvent::AnotherRelease(AnotherRelease::ServerNewer);
+        let (landed, let_go) = followed(vec![answered(), another], false);
+        assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
+        assert!(answered_then_failed(&landed), "{landed:?}");
+        assert!(let_go);
     }
 
     #[test]

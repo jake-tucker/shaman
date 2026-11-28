@@ -158,14 +158,20 @@ pub(super) async fn ensure_server(
                 {
                     // The Server is of the build on disk, so this client is the one left behind:
                     // its own executable was replaced since it started.
+                    let release = AnotherRelease::between(
+                        Some(&launching_build_identity),
+                        &registration.health.identity,
+                    );
                     tracing::error!(
                         server_protocol_version = registration.health.protocol_version,
                         client_protocol_version = PROTOCOL_VERSION,
+                        ?release,
                         "the registered Shaman server is of the build this client launches, and speaks another wire"
                     );
                     return Err(StartupError {
                         failure: StartupFailure::WireDiffers,
-                        message: AnotherRelease::Updated.in_a_terminal().to_owned(),
+                        message: release.in_a_terminal().to_owned(),
+                        another_release: Some(release),
                     }
                     .into());
                 }
@@ -419,7 +425,8 @@ pub enum StartupFailure {
     /// The Channel's Server is of the build the client launches, so it is not replaced, and speaks
     /// a wire other than the client's: the client was built from other source than the Server's
     /// executable, which was replaced since the client started where the two are one `shaman`.
-    /// Its [`StartupError`] says so as [`AnotherRelease::Updated`] does in a terminal.
+    /// Its [`StartupError`] holds that as [`AnotherRelease::Updated`], and says it as a terminal
+    /// does.
     WireDiffers,
     /// The Channel's Server was ready and did not open the streams a client attaches by.
     StreamsDidNotOpen,
@@ -433,11 +440,18 @@ pub enum StartupFailure {
 pub struct StartupError {
     failure: StartupFailure,
     message: String,
+    another_release: Option<AnotherRelease>,
 }
 
 impl StartupError {
     pub fn failure(&self) -> StartupFailure {
         self.failure
+    }
+
+    /// Which side to update, where the connect met a Server of another release: always so for
+    /// [`StartupFailure::WireDiffers`], and never for any other failure.
+    pub fn another_release(&self) -> Option<AnotherRelease> {
+        self.another_release
     }
 
     /// A connect's failure for `failure`, saying `message`, as a test of a client stands one in.
@@ -446,6 +460,8 @@ impl StartupError {
         Self {
             failure,
             message: message.into(),
+            another_release: (failure == StartupFailure::WireDiffers)
+                .then_some(AnotherRelease::Updated),
         }
     }
 }
@@ -471,7 +487,12 @@ pub(super) fn startup_error(
         ),
         _ => format!("{message}. Inspect {log_path:?} and retry."),
     };
-    StartupError { failure, message }.into()
+    StartupError {
+        failure,
+        message,
+        another_release: None,
+    }
+    .into()
 }
 
 pub(super) fn log_path(config: &ManagedClientConfig) -> PathBuf {

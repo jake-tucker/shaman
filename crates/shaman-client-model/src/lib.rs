@@ -24,7 +24,9 @@
 //! Prompts given back, the Provisional Session, a Compaction, a Move — with
 //! the composer line that says what became of it; the Agent Selection; which
 //! of the composer's modes holds the keys, and the interrupt; and completion
-//! filtering with the matching it ranks by.
+//! filtering with the matching it ranks by. Beside them, new here rather than
+//! moved: which side to update where a Server is of another release, with the
+//! words each Client says it in ([`another_release`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,

@@ -1,7 +1,7 @@
 //! Which side a Client of another release than its Server names, and that
 //! neither form of its words shows a number.
 
-use shaman_protocol::PROTOCOL_VERSION;
+use shaman_protocol::{PROTOCOL_VERSION, ServerIdentity};
 
 use super::AnotherRelease;
 
@@ -11,23 +11,40 @@ const EVERY: [AnotherRelease; 3] = [
     AnotherRelease::ServerOlder,
 ];
 
+/// A Server of the build `build`, speaking `protocol_version`.
+fn server(build: &str, protocol_version: u32) -> ServerIdentity {
+    ServerIdentity {
+        instance_id: shaman_protocol::SessionId::new().as_uuid(),
+        pid: 1,
+        protocol_version,
+        build_identity: build.to_owned(),
+    }
+}
+
 #[test]
 fn a_shaman_on_disk_of_the_servers_build_says_shaman_was_updated_whichever_wire_is_newer() {
-    for server in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
-        assert_eq!(AnotherRelease::told(true, server), AnotherRelease::Updated);
+    for wire in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        assert_eq!(
+            AnotherRelease::between(Some("shaman@served"), &server("shaman@served", wire)),
+            AnotherRelease::Updated
+        );
     }
 }
 
 #[test]
 fn a_shaman_on_disk_of_another_build_names_whichever_side_is_older() {
-    assert_eq!(
-        AnotherRelease::told(false, PROTOCOL_VERSION + 1),
-        AnotherRelease::ServerNewer
-    );
-    assert_eq!(
-        AnotherRelease::told(false, PROTOCOL_VERSION - 1),
-        AnotherRelease::ServerOlder
-    );
+    for on_disk in [Some("shaman@on-disk"), None] {
+        assert_eq!(
+            AnotherRelease::between(on_disk, &server("shaman@served", PROTOCOL_VERSION + 1)),
+            AnotherRelease::ServerNewer,
+            "{on_disk:?}"
+        );
+        assert_eq!(
+            AnotherRelease::between(on_disk, &server("shaman@served", PROTOCOL_VERSION - 1)),
+            AnotherRelease::ServerOlder,
+            "{on_disk:?}"
+        );
+    }
 }
 
 #[test]

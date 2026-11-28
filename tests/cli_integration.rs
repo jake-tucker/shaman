@@ -44,8 +44,9 @@ use uuid::Uuid;
 use crate::support;
 
 use support::{
-    detached_servers::DetachedServers, mark_onboarded, read_runtime_descriptor,
-    receive_initial_state, request_server_shutdown, write_runtime_descriptor,
+    detached_servers::DetachedServers, mark_onboarded, observed_tcp_proxy::ObservedTcpProxy,
+    read_runtime_descriptor, receive_initial_state, request_server_shutdown,
+    write_runtime_descriptor,
 };
 
 fn shaman_binary_build_identity() -> String {
@@ -405,6 +406,74 @@ async fn a_client_recovering_from_a_crash_to_an_older_shaman_asks_for_that_one_t
         told,
         ManagedEvent::AnotherRelease(AnotherRelease::ServerOlder)
     );
+}
+
+#[tokio::test]
+async fn a_client_restoring_its_server_that_meets_one_of_its_build_on_another_wire_says_shaman_was_updated()
+ {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let channel = "updated-restore-test";
+    // The client's `shaman` on disk is the inert fixture, which can be read and
+    // never launched, so every restore it attempts launches nothing.
+    let on_disk = inert_server_build_identity(state_dir.path());
+    let original = BuildReplacementFixture::spawn(state_dir.path(), channel, &on_disk).await;
+    // The client reaches the Server it follows through a route the test takes
+    // down, as a crash would end its streams.
+    let descriptor_path = state_dir.path().join(channel).join("runtime.json");
+    let mut descriptor = original.descriptor();
+    let mut route = ObservedTcpProxy::start(
+        descriptor
+            .base_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("read the fixture's address"),
+    )
+    .await;
+    descriptor.base_url = format!("http://{}", route.address);
+    write_runtime_descriptor(&descriptor_path, &descriptor);
+    let mut attached = ManagedClient::connect(
+        ManagedClientConfig::new(state_dir.path(), channel)
+            .expect("configure attached client")
+            .with_server_executable(inert_server_executable(state_dir.path())),
+    )
+    .await
+    .expect("attach to the server of the build on disk");
+    receive_initial_state(&mut attached).await;
+
+    route.set_online(false).await;
+    drop(original);
+    let lock = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(lock) = try_channel_lock(state_dir.path(), channel) {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the lost server releases the channel");
+    // A Server of the build on disk comes up speaking another wire, as one does
+    // where the `shaman` on disk was upgraded while the client restored.
+    let _upgraded = BuildReplacementFixture::spawn_with_lock(
+        state_dir.path(),
+        channel,
+        &on_disk,
+        PROTOCOL_VERSION + 1,
+        lock,
+    )
+    .await;
+
+    let told = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let event = attached.next().await.expect("managed client remains open");
+            if !matches!(event, ManagedEvent::Recovering(_)) {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a restore that meets another release says so promptly");
+    assert_eq!(told, ManagedEvent::AnotherRelease(AnotherRelease::Updated));
 }
 
 #[tokio::test]

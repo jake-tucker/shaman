@@ -29,6 +29,6 @@ fn the_tui_leaves_a_server_of_another_release_naming_the_side_to_update() {
                 release,
             )))
             .expect_err("the TUI cannot go on with a Server of another release");
-        assert_eq!(format!("{left:?}"), said, "{release:?}");
+        assert_eq!(left.to_string(), said, "{release:?}");
     }
 }

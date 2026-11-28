@@ -599,15 +599,13 @@ mod tests {
     }
 
     #[test]
-    fn what_is_copied_of_a_wire_that_differs_names_no_version() {
-        // The failure as the app makes it of the launcher's, whose words name both wires' numbers.
+    fn what_is_copied_of_a_wire_that_differs_keeps_none_of_the_launchers_words() {
+        // The failure as the app makes it of the launcher's, whose words are a terminal's.
         let state = tempfile::tempdir().unwrap();
         let client = ManagedClientConfig::new(state.path(), "issue-858").unwrap();
-        let launcher = shaman_managed_client::StartupError::standing_in(
-            StartupFailure::WireDiffers,
-            "registered Shaman server protocol version 120 is incompatible with client protocol \
-             version 121. Inspect \"server.log\" and retry.",
-        );
+        let said = shaman_managed_client::AnotherRelease::Updated.in_a_terminal();
+        let launcher =
+            shaman_managed_client::StartupError::standing_in(StartupFailure::WireDiffers, said);
         let failure = StartFailure::of_connect(&anyhow::Error::new(launcher), &client);
         let Opened {
             mut rt, recorded, ..
@@ -616,6 +614,7 @@ mod tests {
         press(&mut rt, "copy-details");
         press(&mut rt, "details/trigger");
         let copied = recorded.copied.borrow();
+        assert!(!copied[0].contains(said), "{copied:?}");
         assert!(!copied[0].to_lowercase().contains("version"), "{copied:?}");
         assert!(find(&rt, "failure-error").is_none());
     }

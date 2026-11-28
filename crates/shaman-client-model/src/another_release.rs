@@ -7,7 +7,7 @@
 //! The words are kept here once, in a window's form and in a terminal's, so
 //! the desktop app and the TUI say the same three things.
 
-use shaman_protocol::PROTOCOL_VERSION;
+use shaman_protocol::{PROTOCOL_VERSION, ServerIdentity};
 
 #[cfg(test)]
 mod tests;
@@ -30,13 +30,14 @@ pub enum AnotherRelease {
 }
 
 impl AnotherRelease {
-    /// The case that holds for a Server speaking `server_protocol_version`,
-    /// where `on_disk_is_the_servers` says whether the build of the `shaman`
-    /// the Client starts, read on disk now, is the Server's.
-    pub fn told(on_disk_is_the_servers: bool, server_protocol_version: u32) -> Self {
-        if on_disk_is_the_servers {
+    /// Which side to update, between the `shaman` the Client starts, whose
+    /// build read on disk now is `on_disk_build` (none where it cannot be
+    /// read, which is told as another build than the Server's), and the
+    /// Server, which speaks a wire other than the Client's.
+    pub fn between(on_disk_build: Option<&str>, server: &ServerIdentity) -> Self {
+        if on_disk_build == Some(server.build_identity.as_str()) {
             Self::Updated
-        } else if server_protocol_version > PROTOCOL_VERSION {
+        } else if server.protocol_version > PROTOCOL_VERSION {
             Self::ServerNewer
         } else {
             Self::ServerOlder
