@@ -17,14 +17,17 @@
 //! the Sidebar draws with the asks that keep it true; the
 //! listing of Sessions; the plan of a Transcript with its units, their keys
 //! and each one's disclosure; the command catalog, with the keys that reach
-//! each command in the model's own chord; the things bound to spans of a
-//! draft's text; and completion filtering with the matching it ranks by.
+//! each command in the model's own chord; each composer's draft, with the
+//! things bound to spans of its text and its Prompt history, which a Client
+//! edits key by key with a caret of its own; and completion filtering with
+//! the matching it ranks by.
 
 pub mod chord;
 pub mod client;
 pub mod commands;
 pub mod completion;
 pub mod connection;
+pub mod draft;
 pub mod events;
 pub mod figures;
 #[cfg(test)]

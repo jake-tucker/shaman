@@ -13,6 +13,7 @@ use shaman_protocol::{
 
 use crate::{
     connection::{Connection, Lifecycle},
+    draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
@@ -66,6 +67,8 @@ pub struct ClientModel {
     transcript_plan: TranscriptPlanner,
     /// The listing the Sidebar draws, with the asks that keep it true.
     sidebar: SidebarListing,
+    /// What the reader has written in each composer and not yet submitted.
+    drafts: Drafts,
 }
 
 impl ClientModel {
@@ -83,6 +86,7 @@ impl ClientModel {
             views: HashMap::new(),
             transcript_plan: TranscriptPlanner::default(),
             sidebar: SidebarListing::new(current_workspace),
+            drafts: Drafts::default(),
         }
     }
 
@@ -101,6 +105,17 @@ impl ClientModel {
     /// with its one entrance for events, which takes every act on it.
     pub fn sidebar_mut(&mut self) -> &mut SidebarListing {
         &mut self.sidebar
+    }
+
+    /// What the reader has written in each composer and not yet submitted.
+    pub fn drafts(&self) -> &Drafts {
+        &self.drafts
+    }
+
+    /// The drafts, for a Client's editor to edit through each draft's own
+    /// acts, key by key: it is lent whole, as the Sidebar's listing is.
+    pub fn drafts_mut(&mut self) -> &mut Drafts {
+        &mut self.drafts
     }
 
     /// The Server the Client is turned toward.

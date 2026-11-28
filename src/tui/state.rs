@@ -60,7 +60,7 @@ use super::{
     clipboard_paste::ClipboardPastes,
     commands::{SemanticCommandId, SemanticInvocation, SemanticSubject},
     completion::{CompletionConfirmation, CompletionMode, ComposerCompletion},
-    composer::{ComposerKey, ComposerMemory, SelectionMotion},
+    composer::{ComposerCarets, ComposerKey, Composers, ComposersMut, SelectionMotion},
     composer_menu::{ComposerMenu, ComposerMenuItem},
     connect_overlay::{ConnectOverlay, ConnectRequest, LoginStep},
     context_overlay::{ContextBreakdownRefusal, ContextOverlay},
@@ -613,7 +613,8 @@ pub struct TuiState {
     outlook_execution_checkouts: HashMap<Outlook, ResolvedCheckout>,
     checkout_states:
         HashMap<(Outlook, crate::protocol::CheckoutId), crate::protocol::CheckoutSummary>,
-    pub(super) composers: ComposerMemory,
+    /// The TUI's caret in each draft the model keeps.
+    pub(super) composer_carets: ComposerCarets,
     /// The pastes from the clipboard still waiting on a read or an upload,
     /// each bound for the draft it was asked for.
     clipboard_pastes: ClipboardPastes,
@@ -1040,7 +1041,7 @@ impl TuiState {
             execution_directory: Some(workspace.clone()),
             outlook_execution_checkouts: HashMap::new(),
             checkout_states: HashMap::new(),
-            composers: ComposerMemory::default(),
+            composer_carets: ComposerCarets::default(),
             clipboard_pastes: ClipboardPastes::default(),
             attachment_checks: AttachmentChecks::default(),
             approvals: super::approval::ApprovalPanel::default(),
@@ -1282,7 +1283,7 @@ impl TuiState {
         self.abandon_provisional_session();
         self.forget_awaited_withdrawals();
         self.text_selection.set(None);
-        self.composers.clear_selections();
+        self.composers_mut().clear_selections();
         self.left_press = None;
         self.aside.note_opened(&target);
         self.model.open_route(target);
@@ -1317,12 +1318,12 @@ impl TuiState {
         // drawn after it, rather than in whatever the reader was looking at,
         // and the draft it hands back is put there with it.
         if let Some(refusal) = self.deferred_refusal.take() {
-            self.composers
+            self.composers_mut()
                 .admission_failed(ComposerKey::Landing, &refusal.prompt);
             self.submission_error = Some(refusal.error);
         }
         self.text_selection.set(None);
-        self.composers.clear_selections();
+        self.composers_mut().clear_selections();
         self.left_press = None;
         self.context_overlay.close();
         self.stop_opening_loading();
@@ -1659,31 +1660,42 @@ impl TuiState {
     fn sync_composer_completion(&mut self) {
         let key = self.composer_key();
         if let ComposerKey::Session(reference) = &key
-            && let Some(projection) = self
+            && let Some(directory) = self
                 .model
                 .open()
                 .projection()
                 .filter(|open| open.session_id() == reference.session_id)
+                .map(|projection| {
+                    projection
+                        .snapshot()
+                        .session
+                        .execution_directory
+                        .path
+                        .clone()
+                })
         {
-            self.composers.note_session_directory(
-                key.clone(),
-                &projection.snapshot().session.execution_directory.path,
-            );
+            self.composers_mut()
+                .note_session_directory(key.clone(), &directory);
         }
         let catalog = self.current_skill_catalog().cloned();
-        let issue_said = self.composers.skill_issue(key.clone()).map(str::to_owned);
-        self.composers.resolve_skills(key.clone(), catalog.as_ref());
+        let issue_said = self.composers().skill_issue(key.clone()).map(str::to_owned);
+        self.composers_mut()
+            .resolve_skills(key.clone(), catalog.as_ref());
         // A refusal to submit said of an issue goes as that issue does.
         if issue_said.is_some() && self.submission_error == issue_said {
-            self.submission_error = self.composers.skill_issue(key.clone()).map(str::to_owned);
+            self.submission_error = self.composers().skill_issue(key.clone()).map(str::to_owned);
         }
-        let bound_skills = self.composers.valid_skill_ids(key.clone());
+        let bound_skills = self.composers().valid_skill_ids(key.clone());
+        let composers = Composers {
+            drafts: self.model.drafts(),
+            carets: &self.composer_carets,
+        };
         self.composer_completion.sync(
-            self.composers.text(key.clone()),
-            self.composers.cursor(key.clone()),
+            composers.text(key.clone()),
+            composers.cursor(key.clone()),
             catalog.as_ref(),
             &bound_skills,
-            |offset| self.composers.label_ends_at(key.clone(), offset),
+            |offset| composers.label_ends_at(key.clone(), offset),
         );
     }
 
@@ -1746,7 +1758,7 @@ impl TuiState {
     /// over a Move waits on a destination Catalog that could not be read:
     /// nothing else would ask, and a Server keeps answering with that failure.
     fn carried_skills_retry_request(&self) -> Option<SkillCatalogRequest> {
-        if !self.composers.has_carried_skills(self.composer_key()) {
+        if !self.composers().has_carried_skills(self.composer_key()) {
             return None;
         }
         self.failed_skill_catalog_request()
@@ -1762,16 +1774,33 @@ impl TuiState {
         .flatten()
     }
 
-    fn edit_composer(&mut self, edit: impl FnOnce(&mut ComposerMemory, ComposerKey)) {
+    /// The composers as the TUI reads them: the model's drafts beside the
+    /// TUI's own caret in each.
+    pub(super) fn composers(&self) -> Composers<'_> {
+        Composers {
+            drafts: self.model.drafts(),
+            carets: &self.composer_carets,
+        }
+    }
+
+    /// The composers as the TUI edits them, key by key.
+    pub(super) fn composers_mut(&mut self) -> ComposersMut<'_> {
+        ComposersMut {
+            drafts: self.model.drafts_mut(),
+            carets: &mut self.composer_carets,
+        }
+    }
+
+    fn edit_composer(&mut self, edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey)) {
         let key = self.composer_key();
-        edit(&mut self.composers, key);
+        edit(&mut self.composers_mut(), key);
         self.submission_error = None;
         self.sync_composer_completion();
     }
 
-    fn navigate_composer(&mut self, navigate: impl FnOnce(&mut ComposerMemory, ComposerKey)) {
+    fn navigate_composer(&mut self, navigate: impl FnOnce(&mut ComposersMut<'_>, ComposerKey)) {
         let key = self.composer_key();
-        navigate(&mut self.composers, key);
+        navigate(&mut self.composers_mut(), key);
         self.sync_composer_completion();
     }
 
@@ -1797,12 +1826,12 @@ impl TuiState {
     fn edit_draft_without_completion(
         &mut self,
         draft: ComposerKey,
-        edit: impl FnOnce(&mut ComposerMemory, ComposerKey),
+        edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey),
     ) {
         if draft == self.composer_key() {
             self.edit_composer_without_completion(edit);
         } else {
-            edit(&mut self.composers, draft);
+            edit(&mut self.composers_mut(), draft);
         }
     }
 
@@ -1811,7 +1840,7 @@ impl TuiState {
     /// to. The recalled draft stands bound meanwhile.
     fn restore_composer_history(
         &mut self,
-        restore: impl FnOnce(&mut ComposerMemory, ComposerKey) -> Vec<BoundAttachment>,
+        restore: impl FnOnce(&mut ComposersMut<'_>, ComposerKey) -> Vec<BoundAttachment>,
     ) -> ApplicationTransition {
         let draft = self.composer_key();
         let mut recalled = Vec::new();
@@ -1823,7 +1852,7 @@ impl TuiState {
         }
         let origin = self.draft_origin(&draft);
         let generation = self
-            .composers
+            .composers()
             .generation(&draft)
             .expect("a recall leaves its draft kept");
         let (check, attachments) = self.attachment_checks.begin(draft, generation, recalled);
@@ -1855,7 +1884,7 @@ impl TuiState {
         let draft = ComposerKey::Landing;
         self.clipboard_pastes.abandon_uploads_into(&draft);
         self.attachment_checks.forget(&draft);
-        let (demoted, elsewhere) = self.composers.leave_attachments_behind(&draft);
+        let (demoted, elsewhere) = self.composers_mut().leave_attachments_behind(&draft);
         if !elsewhere.is_empty() {
             let mut ids = elsewhere
                 .iter()
@@ -1902,10 +1931,10 @@ impl TuiState {
 
     fn edit_composer_without_completion(
         &mut self,
-        edit: impl FnOnce(&mut ComposerMemory, ComposerKey),
+        edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey),
     ) {
         let key = self.composer_key();
-        edit(&mut self.composers, key);
+        edit(&mut self.composers_mut(), key);
         self.submission_error = None;
         self.sync_composer_completion();
         self.composer_completion.dismiss_active();
@@ -2597,7 +2626,8 @@ impl TuiState {
                     }
                     self.questionnaires.discard_origin(self.model.outlook());
                     if let Some(reference) = self.model.open().reference().cloned() {
-                        self.composers.recover_session_to_landing(reference.clone());
+                        self.composers_mut()
+                            .recover_session_to_landing(reference.clone());
                         self.forget_view(&reference);
                         self.pending_steers
                             .retain(|steer| steer.session != reference);
@@ -2935,7 +2965,7 @@ impl TuiState {
         else {
             return;
         };
-        self.composers.discard_session(reference.clone());
+        self.composers_mut().discard_session(reference.clone());
         self.forget_view(&reference);
         self.pending_steers
             .retain(|steer| steer.session != reference);
@@ -3189,7 +3219,7 @@ impl TuiState {
             .pending_submission
             .take()
             .expect("the settling submission was just observed");
-        self.composers.admission_reconciled(
+        self.composers_mut().admission_reconciled(
             pending.source.clone(),
             pending.source,
             &pending.prompt,
@@ -3220,7 +3250,7 @@ impl TuiState {
             self.opening_led = None;
         }
         self.text_selection.set(None);
-        self.composers.clear_selections();
+        self.composers_mut().clear_selections();
         self.left_press = None;
         // The picker browses the Session that was open, so a swap to another
         // one takes it away rather than leaving it standing over rows it
@@ -3333,7 +3363,7 @@ impl TuiState {
     fn has_text_selection(&self) -> bool {
         self.text_selection.get().is_some()
             || self
-                .composers
+                .composers()
                 .selection_range(self.composer_key())
                 .is_some()
     }
@@ -3498,7 +3528,7 @@ impl TuiState {
     }
 
     fn composer_down_is_inert(&self) -> bool {
-        self.composers.down_is_inert(self.composer_key())
+        self.composers().down_is_inert(self.composer_key())
     }
 
     pub(super) fn agent_selection(&self) -> Option<&AgentSelection> {
@@ -3585,7 +3615,7 @@ impl TuiState {
         if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
             self.track_pending_steer(session.clone(), pending.prompt.clone());
         }
-        self.composers
+        self.composers_mut()
             .admission_reconciled(pending.source, destination, &pending.prompt);
         self.submission_error = None;
     }
@@ -3612,7 +3642,7 @@ impl TuiState {
         if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
             self.track_pending_steer(session.clone(), pending.prompt.clone());
         }
-        self.composers.admission_reconciled(
+        self.composers_mut().admission_reconciled(
             pending.source.clone(),
             pending.source,
             &pending.prompt,
@@ -4276,7 +4306,7 @@ impl TuiState {
     }
 
     pub(super) fn composer_border_style(&self, theme: &Theme) -> Style {
-        if self.composers.skill_issue(self.composer_key()).is_some() {
+        if self.composers().skill_issue(self.composer_key()).is_some() {
             theme.form_field.invalid
         } else {
             theme.accent.primary
@@ -4308,7 +4338,7 @@ impl TuiState {
         {
             self.abandon_provisional_session();
         }
-        self.composers
+        self.composers_mut()
             .admission_failed(pending.source.clone(), &pending.prompt);
         self.failed_submissions.insert(
             pending.prompt.id,
@@ -4359,8 +4389,8 @@ impl TuiState {
             .prompt
             .clone();
         self.pending_submission = None;
-        if restore_for_editing && self.composers.is_empty(ComposerKey::Landing) {
-            self.composers
+        if restore_for_editing && self.composers().is_empty(ComposerKey::Landing) {
+            self.composers_mut()
                 .admission_failed(ComposerKey::Landing, &prompt);
         }
         self.provisional
@@ -4412,7 +4442,7 @@ impl TuiState {
             if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &failed.target {
                 self.track_pending_steer(session.clone(), failed.prompt.clone());
             }
-            if self.composers.late_admission_reconciled(
+            if self.composers_mut().late_admission_reconciled(
                 failed.source,
                 destination.clone(),
                 &failed.prompt,
@@ -4569,7 +4599,7 @@ impl TuiState {
                     .map(|binding| binding.attachment_id.clone()),
             );
         }
-        bound.extend(self.composers.bound_attachments(&self.composer_key()));
+        bound.extend(self.composers().bound_attachments(&self.composer_key()));
         bound
     }
 
@@ -4658,7 +4688,7 @@ impl TuiState {
         // A refused Prompt is the reader's again: its text goes back to the
         // Landing as a draft, to be resubmitted as the very Prompt it was.
         if abandoned.refused() {
-            self.composers
+            self.composers_mut()
                 .admission_failed(ComposerKey::Landing, &abandoned.prompt);
         }
         Some(abandoned)
@@ -4725,7 +4755,7 @@ impl TuiState {
             submitting_approvals: Vec::new(),
             pending_approvals_revision: crate::protocol::SessionRevision(0),
             watches: Vec::new(),
-            attachments: self.composers.uploaded(&provisional.prompt.attachments),
+            attachments: self.composers().uploaded(&provisional.prompt.attachments),
             waiting_on_subagents: None,
             current_model: None,
         })
@@ -4854,13 +4884,14 @@ impl TuiState {
         ) else {
             return;
         };
-        self.composers
-            .forget_delivered(&ComposerKey::Session(session), |id| {
-                snapshot
-                    .prompts
-                    .iter()
-                    .any(|prompt| prompt.id == *id && prompt.status == PromptStatus::Delivered)
-            });
+        let delivered = snapshot
+            .prompts
+            .iter()
+            .filter(|prompt| prompt.status == PromptStatus::Delivered)
+            .map(|prompt| prompt.id)
+            .collect::<HashSet<_>>();
+        self.composers_mut()
+            .forget_delivered(&ComposerKey::Session(session), |id| delivered.contains(id));
     }
 
     fn reconcile_withdrawn_prompts(&mut self) {
@@ -4899,7 +4930,7 @@ impl TuiState {
             }
         });
         for prompt in returned {
-            self.composers
+            self.composers_mut()
                 .return_withdrawn_prompt(ComposerKey::Session(session.clone()), &prompt);
         }
     }
@@ -4958,7 +4989,7 @@ impl TuiState {
             }
         });
         for prompt in returned {
-            self.composers
+            self.composers_mut()
                 .return_withdrawn_prompt(ComposerKey::Session(session.clone()), &prompt);
         }
     }
@@ -8031,7 +8062,7 @@ impl Application {
                 let composer_anchor = selection_anchor
                     .filter(|(_, _, surface)| *surface == SelectionSurface::Composer)
                     .and_then(|(cell, _, _)| {
-                        self.state.composers.selection_frame()?.cell_range(cell)
+                        self.state.composers().selection_frame()?.cell_range(cell)
                     });
                 self.state.left_press = Some(LeftPress {
                     position,
@@ -8465,7 +8496,7 @@ impl Application {
         match command {
             CommandId::ClearOrExit => {
                 let key = self.state.composer_key();
-                if self.state.composers.is_empty(key) {
+                if self.state.composers().is_empty(key) {
                     return ApplicationTransition::Exit;
                 }
                 self.state
@@ -8504,7 +8535,8 @@ impl Application {
                     .navigate_composer(|composers, key| composers.extend_selection(key, motion));
             }
             CommandId::SelectAll => {
-                if self.state.composers.select_all(self.state.composer_key()) {
+                let key = self.state.composer_key();
+                if self.state.composers_mut().select_all(key) {
                     self.state.text_selection.set(None);
                     self.state.sync_composer_completion();
                 }
@@ -8541,7 +8573,7 @@ impl Application {
             // does nothing. With nothing to browse the open ask leaves the
             // view put, so the key stays as inert as it was.
             CommandId::HistoryNext => {
-                self.state.composers.clear_selections();
+                self.state.composers_mut().clear_selections();
                 if self.state.composer_down_is_inert() {
                     self.state.open_subagent_picker();
                 } else {
@@ -8766,7 +8798,7 @@ impl Application {
         }
         if let Some(target) = self
             .state
-            .composers
+            .composers()
             .hit(self.state.composer_key(), position)
         {
             return self.invoke_semantic(SemanticInvocation {
@@ -9589,7 +9621,7 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 let key = self.state.composer_key();
-                self.state.composers.clear(key);
+                self.state.composers_mut().clear(key);
                 self.state.sync_composer_completion();
                 self.invoke_semantic(command)
             }
@@ -9823,7 +9855,7 @@ impl Application {
         }
         let Some(paste) = self
             .state
-            .composers
+            .composers()
             .paste_under(self.state.composer_key(), position)
         else {
             return false;
@@ -9881,7 +9913,7 @@ impl Application {
             || self.state.open_subagent_parent().is_some()
             || !self
                 .state
-                .composers
+                .composers()
                 .cursor_is_beside_paste(self.state.composer_key())
         {
             return ApplicationTransition::Continue;
@@ -10239,7 +10271,7 @@ impl Application {
                 self.state.pending_submission = None;
             }
             self.state
-                .composers
+                .composers_mut()
                 .return_prompt(ComposerKey::Landing, &claim.prompt);
             self.state.submission_error = None;
             self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
@@ -10332,14 +10364,14 @@ impl Application {
     fn retry_provisional_session(&mut self) -> ApplicationTransition {
         let key = ComposerKey::Landing;
         self.state.sync_composer_completion();
-        let typed = !self.state.composers.text(key.clone()).trim().is_empty();
-        if typed && let Some(error) = self.state.composers.skill_issue(key.clone()) {
+        let typed = !self.state.composers().text(key.clone()).trim().is_empty();
+        if typed && let Some(error) = self.state.composers().skill_issue(key.clone()) {
             self.state.submission_error = Some(error.to_owned());
             self.state.composer_completion.dismiss_active();
             return ApplicationTransition::Continue;
         }
         let prompt = if typed {
-            let prompt = self.state.composers.begin_submission(key.clone());
+            let prompt = self.state.composers_mut().begin_submission(key.clone());
             self.state.sync_composer_completion();
             prompt
         } else {
@@ -10438,10 +10470,10 @@ impl Application {
         // takes its text with every paste put back.
         let key = self.state.composer_key();
         if let Some((command, _)) =
-            super::commands::slash_text_invocation(self.state.composers.text(key.clone()))
+            super::commands::slash_text_invocation(self.state.composers().text(key.clone()))
         {
             let text = super::commands::slash_text_invocation(
-                &self.state.composers.expanded_text(key.clone()),
+                &self.state.composers().expanded_text(key.clone()),
             )
             .and_then(|(_, text)| text);
             let invocation = text.map_or_else(|| command.into(), |text| command.on_text(text));
@@ -10449,7 +10481,7 @@ impl Application {
                 .invoke_semantic(invocation)
                 .unwrap_or(ApplicationTransition::Continue);
             if transition != ApplicationTransition::Continue {
-                self.state.composers.clear(key);
+                self.state.composers_mut().clear(key);
                 self.state.sync_composer_completion();
             }
             return transition;
@@ -10458,7 +10490,7 @@ impl Application {
         // mistyped command, not a Prompt: it is refused with the name it
         // spelled, and the draft stays to be corrected.
         if let Some(name) =
-            super::commands::unknown_slash_command(self.state.composers.text(key.clone()))
+            super::commands::unknown_slash_command(self.state.composers().text(key.clone()))
         {
             self.state.submission_error = Some(format!("Unknown command /{name}"));
             return ApplicationTransition::Continue;
@@ -10500,7 +10532,7 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         let key = self.state.composer_key();
-        if self.state.composers.text(key.clone()).trim().is_empty() {
+        if self.state.composers().text(key.clone()).trim().is_empty() {
             self.state.submission_error =
                 Some("Prompt must contain non-whitespace text".to_owned());
             return ApplicationTransition::Continue;
@@ -10508,7 +10540,7 @@ impl Application {
         self.state.sync_composer_completion();
         // New-Worktree preparation has the Server rebind what the Landing's
         // draft binds. A Session's draft takes no preparation.
-        if let Some(error) = self.state.composers.skill_issue(key.clone())
+        if let Some(error) = self.state.composers().skill_issue(key.clone())
             && (matches!(key, ComposerKey::Session(_))
                 || self.state.new_worktree.as_ref().is_none_or(|intent| {
                     self.state.execution_directory.as_ref() == Some(&intent.source.path)
@@ -10539,7 +10571,7 @@ impl Application {
                 Some(format!("Execution directory unavailable: {reason}"));
             return ApplicationTransition::Continue;
         }
-        let prompt = self.state.composers.begin_submission(key.clone());
+        let prompt = self.state.composers_mut().begin_submission(key.clone());
         self.state.sync_composer_completion();
         self.state.failed_submissions.remove(&prompt.id);
         self.state.submission_error = None;
@@ -10959,7 +10991,7 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         let draft = self.state.composer_key();
-        self.state.composers.keep_draft(draft.clone());
+        self.state.composers_mut().keep_draft(draft.clone());
         ApplicationTransition::ReadClipboard(self.state.clipboard_pastes.begin(draft))
     }
 
@@ -10974,7 +11006,7 @@ impl Application {
         let Some(draft) = self.state.clipboard_pastes.draft(paste).cloned() else {
             return ApplicationTransition::Continue;
         };
-        if !self.state.composers.has_draft(&draft) {
+        if !self.state.composers().has_draft(&draft) {
             self.state.clipboard_pastes.finish(paste);
             return ApplicationTransition::Continue;
         }
@@ -11004,7 +11036,7 @@ impl Application {
         };
         if let Some(refusal) = super::clipboard_paste::refuse_image(
             &png,
-            self.state.composers.attachment_count(draft.clone()),
+            self.state.composers().attachment_count(draft.clone()),
             self.state.clipboard_pastes.uploads_into(&draft),
         ) {
             self.state.clipboard_pastes.finish(paste);
@@ -11028,11 +11060,11 @@ impl Application {
         let Some(draft) = self.state.clipboard_pastes.finish(paste) else {
             return;
         };
-        if !self.state.composers.has_draft(&draft) {
+        if !self.state.composers().has_draft(&draft) {
             return;
         }
         if let Some(refusal) = super::clipboard_paste::refuse_binding(
-            self.state.composers.attachment_count(draft.clone()),
+            self.state.composers().attachment_count(draft.clone()),
         ) {
             self.paste_failed(paste, refusal);
             return;
@@ -11072,7 +11104,7 @@ impl Application {
         // a Prompt back, or walked to another entry — owes this answer
         // nothing, even where a paste since binds the same image.
         if missing.is_empty()
-            || self.state.composers.generation(&pending.draft) != Some(pending.generation)
+            || self.state.composers().generation(&pending.draft) != Some(pending.generation)
         {
             return;
         }
@@ -11195,7 +11227,7 @@ impl Application {
         }
         if let Some(reference) = self.state.model.open().reference().cloned() {
             self.state
-                .composers
+                .composers_mut()
                 .recover_session_to_landing(reference.clone());
             self.state.forget_view(&reference);
         }
@@ -11563,7 +11595,7 @@ impl Application {
         let Some((anchor, focus)) = bounds else {
             return;
         };
-        self.state.composers.clear_selections();
+        self.state.composers_mut().clear_selections();
         self.state.text_selection.set(Some(TextSelection {
             surface: SelectionSurface::Transcript,
             anchor,
@@ -11649,7 +11681,7 @@ impl Application {
         press.move_to(position);
         if let Some(anchor) = press.composer_anchor.clone() {
             if press.dragged
-                && let Some(frame) = self.state.composers.selection_frame()
+                && let Some(frame) = self.state.composers().selection_frame()
                 && let Some(cell) = frame.cell(position)
                 && let Some(focus) = frame.cell_range(cell)
             {
@@ -11661,9 +11693,8 @@ impl Application {
                     (anchor.start, anchor.start)
                 };
                 self.state.text_selection.set(None);
-                self.state
-                    .composers
-                    .select(self.state.composer_key(), anchor, focus);
+                let key = self.state.composer_key();
+                self.state.composers_mut().select(key, anchor, focus);
             }
             return;
         }
@@ -11971,7 +12002,7 @@ impl Application {
             }
             SemanticCommandId::TextSelectionClear => {
                 self.state.text_selection.set(None);
-                self.state.composers.clear_selections();
+                self.state.composers_mut().clear_selections();
                 if let Some(press) = &mut self.state.left_press {
                     press.selection_anchor = None;
                     press.composer_anchor = None;
@@ -11981,7 +12012,7 @@ impl Application {
             SemanticCommandId::TextSelectionCopy => {
                 if let Some(text) = self
                     .state
-                    .composers
+                    .composers()
                     .copy_selection(self.state.composer_key())
                 {
                     return Ok(ApplicationTransition::CopyToClipboard(text.into()));
@@ -13378,8 +13409,8 @@ impl Application {
     fn open_landing(&mut self) -> ApplicationTransition {
         let inherited_selection = self.state.agent_selection().cloned();
         let source = self.state.composer_key();
-        self.state.composers.clear(source);
-        self.state.composers.clear(ComposerKey::Landing);
+        self.state.composers_mut().clear(source);
+        self.state.composers_mut().clear(ComposerKey::Landing);
         self.state.submission_error = None;
         self.state.command_mode = CommandMode::Composer;
         let detached = self.state.leave_session_route();
@@ -14344,7 +14375,7 @@ impl Application {
         if matches!(&event, InputEvent::Resize(..))
             && self
                 .state
-                .composers
+                .composers()
                 .selection_range(self.state.composer_key())
                 .is_none()
         {
@@ -14570,7 +14601,7 @@ impl Application {
                         && key.modifiers == KeyModifiers::CONTROL)
                     && self
                         .state
-                        .composers
+                        .composers()
                         .selection_range(self.state.composer_key())
                         .is_some()
                 {

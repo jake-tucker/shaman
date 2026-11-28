@@ -1,0 +1,764 @@
+//! The drafts a Client keeps: what a reader has written in each composer and
+//! not yet submitted, with the things bound into its text, the Prompt history
+//! that composer recalls, and what it keeps of the Prompts it sent so one
+//! given back returns as it was written.
+//!
+//! Editing a draft key by key, with a caret and a selection, is each
+//! Client's (ADR-0084). A Client edits a draft through its acts here, each
+//! naming the span of text it changes, and places its own caret from what the
+//! act answers. Where the model replaces a draft whole itself — recalling an
+//! earlier Prompt, handing a Prompt back, submitting — the draft takes a new
+//! [`DraftGeneration`], and a Client's caret for the draft it held before
+//! stands at the new draft's end.
+
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use shaman_protocol::{
+    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, PromptId,
+    SessionReference, SkillCatalog, SkillDescriptor, SkillId,
+    session_projection::describe_attachments,
+};
+
+use crate::text_binding::{BoundAttachment, SkillIssue, TextBindings, image_label, paste_label};
+
+#[cfg(test)]
+mod tests;
+
+/// The composer a draft is kept under: the Landing's, or a Session's.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum DraftKey {
+    Landing,
+    Session(SessionReference),
+}
+
+/// Which content a draft holds: renewed whenever the draft is replaced or
+/// reset whole — a history walk, a clear, a submission, a Prompt handed back
+/// — and kept through the reader's edits. Work begun for one content, such as
+/// a check of a recall's Attachments, answers only the content it was begun
+/// for, and never one a draft under the same key holds later. A Client's
+/// caret is the caret of one generation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DraftGeneration(u64);
+
+impl DraftGeneration {
+    fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// What composer history keeps of a Prompt, or of a draft set aside for one:
+/// its text with everything bound to spans of it, so recalling it brings its
+/// Skill Invocations and Attachments back with its words.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct HistoryEntry {
+    text: String,
+    bindings: TextBindings,
+}
+
+/// One composer's draft.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    text: String,
+    history: Vec<HistoryEntry>,
+    history_position: Option<usize>,
+    /// The draft set aside when the history walk began, bound as it was.
+    history_scratch: Option<HistoryEntry>,
+    /// The rejected Prompt this draft was restored from, whose id it is sent
+    /// again under for as long as its text and bindings are unchanged.
+    retry: Option<InitialPrompt>,
+    bindings: TextBindings,
+    skill_issues: Vec<SkillIssue>,
+    /// The highest `N` any `[Image N]` label in this draft has used, so a
+    /// label deleted is never reused before the draft is submitted or cleared.
+    highest_image_number: u32,
+    /// The highest `N` any `[Paste N: …]` label in this draft has used, kept
+    /// as the image labels' is.
+    highest_paste_number: u32,
+    generation: DraftGeneration,
+    /// The Execution Directory of the Session this draft belongs to, as last
+    /// consulted: a draft is kept across Sessions being opened and left, so a
+    /// Move is known by the Session no longer standing here, however the
+    /// Client came to hear of it. `None` on the Landing, or until consulted.
+    session_directory: Option<PathBuf>,
+    /// Where each Prompt this Client sent from this draft's Session stood when
+    /// it went, so one coming back is carried only if the Session has left
+    /// there. Read by identity rather than held with the Prompt, because a
+    /// withdrawn Prompt comes back rebuilt from the Session's own snapshot.
+    sent_from: HashMap<PromptId, PathBuf>,
+    /// Each draft this Client sent with a Collapsed Paste in it, as it stood
+    /// when it went, so the Prompt it became comes back folded as it was
+    /// written rather than as the full text it was sent as. A Prompt can
+    /// come back more than once — refused, and then found admitted after all
+    /// — so one is kept until its Session delivers the Prompt.
+    sent_folded: HashMap<PromptId, HistoryEntry>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            history: Vec::new(),
+            history_position: None,
+            history_scratch: None,
+            retry: None,
+            bindings: TextBindings::default(),
+            skill_issues: Vec::new(),
+            highest_image_number: 0,
+            highest_paste_number: 0,
+            generation: DraftGeneration::fresh(),
+            session_directory: None,
+            sent_from: HashMap::new(),
+            sent_folded: HashMap::new(),
+        }
+    }
+}
+
+impl Draft {
+    /// The draft's text as it is written, a Collapsed Paste as its label.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// What is bound to spans of the draft's text.
+    pub fn bindings(&self) -> &TextBindings {
+        &self.bindings
+    }
+
+    /// Which content the draft holds.
+    pub fn generation(&self) -> DraftGeneration {
+        self.generation
+    }
+
+    /// Every span a Skill issue stands against, in text order.
+    pub fn skill_issues(&self) -> &[SkillIssue] {
+        &self.skill_issues
+    }
+
+    /// What keeps the draft from being submitted, in words, where a Skill it
+    /// binds does.
+    pub fn skill_issue(&self) -> Option<&str> {
+        self.skill_issues
+            .first()
+            .map(|issue| issue.message.as_str())
+    }
+
+    /// The Skills the draft binds that no issue stands against.
+    pub fn valid_skill_ids(&self) -> HashSet<SkillId> {
+        self.bindings.valid_skill_ids(&self.skill_issues)
+    }
+
+    /// The draft as its Prompt would carry it, every Collapsed Paste put
+    /// back where its label stands.
+    pub fn expanded_text(&self) -> String {
+        self.bindings.expanded(&self.text, 0..self.text.len())
+    }
+
+    /// Whether the draft is walking its Prompt history.
+    pub fn is_recalling(&self) -> bool {
+        self.history_position.is_some()
+    }
+
+    /// Writes `replacement` in place of `range`, which bindings follow: one
+    /// wholly after the edit moves with it, one it reaches into is dropped.
+    /// Answers where the edit ends, or `None` where `range` is no span of the
+    /// text, which leaves the draft as it was.
+    pub fn replace(&mut self, range: Range<usize>, replacement: &str) -> Option<usize> {
+        if range.start > range.end
+            || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start)
+            || !self.text.is_char_boundary(range.end)
+        {
+            return None;
+        }
+        self.leave_history_navigation();
+        self.bindings.follow_edit(range.clone(), replacement.len());
+        let end = range.start + replacement.len();
+        self.text.replace_range(range, replacement);
+        self.invalidate_retry_after_edit();
+        Some(end)
+    }
+
+    /// Writes `$name` and a space in place of `range`, bound to `skill`, and
+    /// answers where the edit ends.
+    pub fn insert_skill(&mut self, range: Range<usize>, skill: &SkillDescriptor) -> Option<usize> {
+        let written = format!("${}", skill.name);
+        let replacement = format!("{written} ");
+        let start = range.start;
+        let end = self.replace(range, &replacement)?;
+        self.bindings
+            .bind_skill(start..start + written.len(), skill);
+        Some(end)
+    }
+
+    /// Writes the next `[Image N]` label and a space in place of `range`,
+    /// bound to `attachment_id`, and answers where the edit ends.
+    pub fn insert_attachment(
+        &mut self,
+        range: Range<usize>,
+        attachment_id: AttachmentId,
+    ) -> Option<usize> {
+        let number = self
+            .highest_image_number
+            .max(self.bindings.highest_image_number())
+            + 1;
+        self.highest_image_number = number;
+        let label = image_label(number);
+        let start = range.start;
+        let end = self.replace(range, &format!("{label} "))?;
+        let span = start..start + label.len();
+        self.bindings.bind_attachment(span, attachment_id, label);
+        Some(end)
+    }
+
+    /// Writes `pasted` in place of `range` as a Collapsed Paste — the next
+    /// `[Paste N: …]` label and a space, bound to the text — and answers
+    /// where the edit ends.
+    pub fn insert_paste(&mut self, range: Range<usize>, pasted: &str) -> Option<usize> {
+        let number = self
+            .highest_paste_number
+            .max(self.bindings.highest_paste_number())
+            + 1;
+        self.highest_paste_number = number;
+        let label = paste_label(number, pasted);
+        let start = range.start;
+        let end = self.replace(range, &format!("{label} "))?;
+        let span = start..start + label.len();
+        self.bindings.bind_paste(span, label, pasted.to_owned());
+        Some(end)
+    }
+
+    /// Puts the words of the Collapsed Paste at `span` back in place of its
+    /// label, as ordinary text, and answers where they end.
+    pub fn expand_paste(&mut self, span: Range<usize>) -> Option<usize> {
+        let pasted = self.bindings.pasted_text(&span)?.to_owned();
+        self.replace(span, &pasted)
+    }
+
+    /// Recalls the Prompt before the one recalled, or the latest where no walk
+    /// has begun, setting the draft aside at the walk's end. Answers the
+    /// Attachments the recalled Prompt brings into the draft, or `None` where
+    /// there is no history to walk.
+    pub fn recall_previous(&mut self) -> Option<Vec<BoundAttachment>> {
+        if self.history.is_empty() {
+            return None;
+        }
+        let position = self.history_position.map_or_else(
+            || {
+                self.history_scratch = Some(HistoryEntry {
+                    text: self.text.clone(),
+                    bindings: self.bindings.clone(),
+                });
+                self.history.len() - 1
+            },
+            |position| position.saturating_sub(1),
+        );
+        self.history_position = Some(position);
+        Some(self.restore(self.history[position].clone()))
+    }
+
+    /// Recalls the Prompt after the one recalled, or the draft set aside where
+    /// the walk is at its end, which is not a recall. Answers the Attachments
+    /// a recalled Prompt brings into the draft, or `None` where no walk is
+    /// under way.
+    pub fn recall_next(&mut self) -> Option<Vec<BoundAttachment>> {
+        let position = self.history_position?;
+        if position + 1 < self.history.len() {
+            let next = position + 1;
+            self.history_position = Some(next);
+            Some(self.restore(self.history[next].clone()))
+        } else {
+            self.history_position = None;
+            let scratch = self.history_scratch.take().unwrap_or_default();
+            self.restore(scratch);
+            Some(Vec::new())
+        }
+    }
+
+    /// Puts `entry` in the draft's place and answers the Attachments it
+    /// binds. A label number it uses is never reused by a later paste into
+    /// the draft.
+    fn restore(&mut self, entry: HistoryEntry) -> Vec<BoundAttachment> {
+        self.generation = DraftGeneration::fresh();
+        self.text = entry.text;
+        self.bindings = entry.bindings;
+        self.highest_image_number = self
+            .highest_image_number
+            .max(self.bindings.highest_image_number());
+        self.highest_paste_number = self
+            .highest_paste_number
+            .max(self.bindings.highest_paste_number());
+        self.bindings
+            .attachments()
+            .map(|(_, attachment)| attachment.clone())
+            .collect()
+    }
+
+    /// Notes where the Session the draft belongs to stands, carrying what the
+    /// draft binds when that is no longer where it stood.
+    pub fn note_session_directory(&mut self, directory: &Path) {
+        // A Move is inferred from the path the Server stores, which has one
+        // spelling, so a difference here is never the same directory re-spelled.
+        if self
+            .session_directory
+            .as_deref()
+            .is_some_and(|stood| stood != directory)
+        {
+            self.bindings.carry_skills();
+            for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
+                entry.bindings.carry_skills();
+            }
+        }
+        self.session_directory = Some(directory.to_owned());
+    }
+
+    /// Whether the draft binds a Skill carried over a Move and not yet found
+    /// in the destination.
+    pub fn has_carried_skills(&self) -> bool {
+        self.bindings.has_carried_skills()
+    }
+
+    /// Settles the draft's Skill Invocations against `catalog`.
+    pub fn resolve_skills(&mut self, catalog: Option<&SkillCatalog>) {
+        self.bindings.retain_recognized(&self.text);
+        self.skill_issues = self.bindings.resolve_skills(&self.text, catalog);
+    }
+
+    /// Drops the binding of each Attachment `demote` picks, leaving its label
+    /// standing as plain text, and answers the bindings dropped in text order.
+    pub fn demote_attachments(
+        &mut self,
+        demote: impl Fn(&BoundAttachment) -> bool,
+    ) -> Vec<BoundAttachment> {
+        let demoted = self.bindings.drop_attachments(demote);
+        if !demoted.is_empty() {
+            self.invalidate_retry_after_edit();
+        }
+        demoted
+    }
+
+    /// Drops every Attachment binding the draft keeps — in its text, in the
+    /// draft set aside for a history walk, and in each history entry —
+    /// leaving their labels as plain text. Skill Invocations stay bound.
+    /// Answers those dropped from the draft's text, in text order, and then
+    /// those dropped from history and the set-aside draft.
+    pub fn leave_attachments_behind(&mut self) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
+        let in_draft = self.demote_attachments(|_| true);
+        let mut elsewhere = Vec::new();
+        for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
+            elsewhere.extend(entry.bindings.drop_attachments(|_| true));
+        }
+        (in_draft, elsewhere)
+    }
+
+    /// Empties the draft, which forgets the walk and the Prompt it was a
+    /// retry of.
+    pub fn clear(&mut self) {
+        self.generation = DraftGeneration::fresh();
+        self.text.clear();
+        self.history_position = None;
+        self.history_scratch = None;
+        self.retry = None;
+        self.bindings.clear();
+        self.skill_issues.clear();
+        self.highest_image_number = 0;
+        self.highest_paste_number = 0;
+    }
+
+    /// Spends the draft as the Prompt it becomes: under the identity of the
+    /// Prompt it is a retry of while it still reads as that one, and a new
+    /// one otherwise.
+    pub fn begin_submission(&mut self) -> InitialPrompt {
+        self.generation = DraftGeneration::fresh();
+        let text = std::mem::take(&mut self.text);
+        let bindings = std::mem::take(&mut self.bindings);
+        self.highest_image_number = 0;
+        self.highest_paste_number = 0;
+        let id = self
+            .retry
+            .as_ref()
+            .filter(|retry| bindings.lowers_to(&text, retry))
+            .map_or_else(PromptId::new, |retry| retry.id);
+        if let Some(directory) = &self.session_directory {
+            self.sent_from.insert(id, directory.clone());
+        }
+        if bindings.has_pastes() {
+            self.sent_folded.insert(
+                id,
+                HistoryEntry {
+                    text: text.clone(),
+                    bindings: bindings.clone(),
+                },
+            );
+        }
+        self.skill_issues.clear();
+        self.history_position = None;
+        self.history_scratch = None;
+        bindings.into_prompt(id, text)
+    }
+
+    /// Restores `prompt` as a draft the reader may send again under the same
+    /// identity, which a Server reads as a retry of the admission it may
+    /// already have made rather than a second Prompt.
+    pub fn admission_failed(&mut self, prompt: &InitialPrompt) {
+        self.restore_prompt(prompt);
+        self.retry = Some(prompt.clone());
+    }
+
+    /// Hands a Prompt back, ready to be sent again as the very Prompt it was.
+    ///
+    /// A draft the reader has since written in keeps what they wrote: work
+    /// coming back to them is never worth a draft they are in the middle of, so
+    /// the returned text waits in the composer's history instead.
+    pub fn return_prompt(&mut self, prompt: &InitialPrompt) {
+        if self.text.is_empty() {
+            self.admission_failed(prompt);
+        } else {
+            self.push_returned_prompt(prompt);
+        }
+    }
+
+    /// Hands a Prompt its Session withdrew back, as [`Self::return_prompt`]
+    /// does, but to be sent again as a new Prompt. The one it was is withdrawn
+    /// for good, and a Session answers its identity with that withdrawal, so
+    /// sending it under that identity again would ask for nothing (ADR 0024).
+    pub fn return_withdrawn_prompt(&mut self, prompt: &InitialPrompt) {
+        if self.text.is_empty() {
+            self.restore_prompt(prompt);
+        } else {
+            self.push_returned_prompt(prompt);
+        }
+    }
+
+    /// Puts `prompt`'s text and what is bound to it back as the draft,
+    /// setting aside whatever draft stood there in history. Sent again, it is
+    /// a new Prompt.
+    fn restore_prompt(&mut self, prompt: &InitialPrompt) {
+        if !self.text.is_empty() {
+            self.push_history(HistoryEntry {
+                text: self.text.clone(),
+                bindings: self.bindings.clone(),
+            });
+        }
+        let returned = self.returned(prompt);
+        self.generation = DraftGeneration::fresh();
+        self.text = returned.text;
+        self.bindings = returned.bindings;
+        self.highest_image_number = self.bindings.highest_image_number();
+        self.highest_paste_number = self.bindings.highest_paste_number();
+        self.skill_issues.clear();
+        self.history_position = None;
+        self.history_scratch = None;
+        self.retry = None;
+    }
+
+    fn admission_reconciled(&mut self, prompt: &InitialPrompt) {
+        self.push_returned_prompt(prompt);
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.id == prompt.id)
+        {
+            self.retry = None;
+        }
+    }
+
+    fn late_admission_reconciled(&mut self, prompt: &InitialPrompt) -> bool {
+        self.push_returned_prompt(prompt);
+        let restored_was_current = self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.id == prompt.id && self.reads_as(retry));
+        if restored_was_current {
+            self.generation = DraftGeneration::fresh();
+            self.text.clear();
+            self.bindings.clear();
+            self.highest_image_number = 0;
+            self.highest_paste_number = 0;
+            self.skill_issues.clear();
+            self.history_position = None;
+            self.history_scratch = None;
+        }
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.id == prompt.id)
+        {
+            self.retry = None;
+        }
+        restored_was_current
+    }
+
+    /// Whether the draft would be sent as the words `prompt` carries.
+    fn reads_as(&self, prompt: &InitialPrompt) -> bool {
+        self.expanded_text() == prompt.text
+    }
+
+    /// Forgets the Session, for a draft handed to the Landing: there a binding
+    /// is judged by the Landing's rule alone.
+    fn leave_session(&mut self) {
+        self.session_directory = None;
+        self.sent_from.clear();
+        self.bindings.settle_carried_skills();
+        for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
+            entry.bindings.settle_carried_skills();
+        }
+    }
+
+    /// `prompt` as the draft it comes back as, with what it binds: carried
+    /// where this Client sent it from a directory the Session has since left.
+    /// Bound anywhere else — here, or by another Client — it is judged as any
+    /// binding is.
+    ///
+    /// A Prompt this Client sent with Collapsed Pastes in it comes back as
+    /// the draft it was, labels and all, for as long as it still reads as
+    /// that draft did; any other comes back as the text it carries.
+    fn returned(&self, prompt: &InitialPrompt) -> HistoryEntry {
+        let folded = self.sent_folded.get(&prompt.id).and_then(|sent| {
+            let bindings = sent.bindings.folded_over(&sent.text, prompt)?;
+            Some(HistoryEntry {
+                text: sent.text.clone(),
+                bindings,
+            })
+        });
+        let mut returned = folded.unwrap_or_else(|| HistoryEntry {
+            text: prompt.text.clone(),
+            bindings: TextBindings::from_prompt(prompt),
+        });
+        if self
+            .sent_from
+            .get(&prompt.id)
+            .is_some_and(|sent_from| self.session_directory.as_ref() != Some(sent_from))
+        {
+            returned.bindings.carry_skills();
+        }
+        returned
+    }
+
+    fn push_returned_prompt(&mut self, prompt: &InitialPrompt) {
+        self.push_history(self.returned(prompt));
+    }
+
+    fn leave_history_navigation(&mut self) {
+        self.history_position = None;
+        self.history_scratch = None;
+    }
+
+    fn invalidate_retry_after_edit(&mut self) {
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| !self.bindings.lowers_to(&self.text, retry))
+        {
+            self.retry = None;
+        }
+    }
+
+    fn push_history(&mut self, entry: HistoryEntry) {
+        if !entry.text.is_empty() && self.history.last() != Some(&entry) {
+            self.history.push(entry);
+        }
+    }
+}
+
+/// Every draft a Client keeps, by the composer it was written in, with what
+/// each Attachment this Client uploaded was stored as.
+#[derive(Clone, Debug, Default)]
+pub struct Drafts {
+    drafts: HashMap<DraftKey, Draft>,
+    /// What each Attachment this client uploaded was stored as, for the line
+    /// that describes it beneath any draft whose text binds it. An id names
+    /// the same bytes wherever it is bound, so one record serves every draft.
+    attachments: HashMap<AttachmentId, AttachmentDescriptor>,
+}
+
+impl Drafts {
+    /// The draft kept under `key`, where one is.
+    pub fn get(&self, key: &DraftKey) -> Option<&Draft> {
+        self.drafts.get(key)
+    }
+
+    /// The draft kept under `key`, an empty one kept there where none was.
+    pub fn draft_mut(&mut self, key: DraftKey) -> &mut Draft {
+        self.drafts.entry(key).or_default()
+    }
+
+    /// The draft's text under `key`, empty where none is kept.
+    pub fn text(&self, key: &DraftKey) -> &str {
+        self.get(key).map_or("", Draft::text)
+    }
+
+    /// Whether the draft under `key` holds no text.
+    pub fn is_empty(&self, key: &DraftKey) -> bool {
+        self.text(key).is_empty()
+    }
+
+    /// Keeps a draft under `key`, empty where nothing was written there yet,
+    /// so work begun for it can tell later whether it is still there.
+    pub fn keep(&mut self, key: DraftKey) {
+        self.drafts.entry(key).or_default();
+    }
+
+    /// Whether a draft is still kept under `key`: one discarded with its
+    /// Session, or carried to the Session its Prompt began, is gone, and
+    /// nothing arriving for it may make it again.
+    pub fn holds(&self, key: &DraftKey) -> bool {
+        self.drafts.contains_key(key)
+    }
+
+    /// Whether any draft kept holds the content `generation` names.
+    pub fn holds_generation(&self, generation: DraftGeneration) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.generation == generation)
+    }
+
+    /// Which content the draft under `key` holds, where one is kept.
+    pub fn generation(&self, key: &DraftKey) -> Option<DraftGeneration> {
+        self.get(key).map(Draft::generation)
+    }
+
+    /// Records what an Attachment this Client uploaded was stored as.
+    pub fn record_upload(&mut self, descriptor: AttachmentDescriptor) {
+        self.attachments.insert(descriptor.id.clone(), descriptor);
+    }
+
+    /// What the Attachment `id` was stored as, where this Client uploaded it.
+    pub fn uploaded_attachment(&self, id: &AttachmentId) -> Option<&AttachmentDescriptor> {
+        self.attachments.get(id)
+    }
+
+    /// What each Attachment `bindings` name was stored as, where this client
+    /// uploaded it, once each and in id order: all a Session this client has
+    /// only claimed knows to describe its Prompt's Attachments with.
+    pub fn uploaded(&self, bindings: &[AttachmentBinding]) -> Vec<AttachmentDescriptor> {
+        let mut uploaded = Vec::with_capacity(bindings.len());
+        describe_attachments(
+            &mut uploaded,
+            bindings
+                .iter()
+                .filter_map(|binding| self.attachments.get(&binding.attachment_id))
+                .cloned(),
+        );
+        uploaded
+    }
+
+    /// Every Attachment the draft under `key` binds.
+    pub fn bound_attachments(&self, key: &DraftKey) -> Vec<AttachmentId> {
+        self.get(key).map_or_else(Vec::new, |draft| {
+            draft
+                .bindings
+                .attachments()
+                .map(|(_, attachment)| attachment.attachment_id().clone())
+                .collect()
+        })
+    }
+
+    /// Lets go of what the draft under `key` keeps of each Prompt `delivered`
+    /// picks: one its Session has delivered never comes back to be written
+    /// again.
+    pub fn forget_delivered(&mut self, key: &DraftKey, delivered: impl Fn(&PromptId) -> bool) {
+        if let Some(draft) = self.drafts.get_mut(key) {
+            draft.sent_folded.retain(|id, _| !delivered(id));
+        }
+    }
+
+    /// Lets go of the draft of a Session gone for good.
+    pub fn discard_session(&mut self, session: SessionReference) {
+        self.drafts.remove(&DraftKey::Session(session));
+    }
+
+    /// Spends the draft under `key` as the Prompt it becomes.
+    pub fn begin_submission(&mut self, key: DraftKey) -> InitialPrompt {
+        self.draft_mut(key).begin_submission()
+    }
+
+    /// Restores a refused Prompt as the draft under `key`, to be sent again
+    /// under its identity.
+    pub fn admission_failed(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+        self.draft_mut(key).admission_failed(prompt);
+    }
+
+    /// Hands a Prompt back to the draft under `key`.
+    pub fn return_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+        self.draft_mut(key).return_prompt(prompt);
+    }
+
+    /// Hands a Prompt its Session withdrew back to the draft under `key`.
+    pub fn return_withdrawn_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+        self.draft_mut(key).return_withdrawn_prompt(prompt);
+    }
+
+    /// A Prompt sent from the draft under `source` was found admitted, and the
+    /// draft goes on under `destination`, the Session it was admitted to,
+    /// with the Prompt in its history.
+    pub fn admission_reconciled(
+        &mut self,
+        source: DraftKey,
+        destination: DraftKey,
+        prompt: &InitialPrompt,
+    ) {
+        self.with_migrated_draft(source, destination, |draft| {
+            draft.admission_reconciled(prompt);
+        });
+    }
+
+    /// A Prompt refused and restored to the draft under `source` was found
+    /// admitted after all. The draft goes on under `destination` with the
+    /// Prompt in its history, emptied where it still read as that Prompt;
+    /// answers whether it did.
+    pub fn late_admission_reconciled(
+        &mut self,
+        source: DraftKey,
+        destination: DraftKey,
+        prompt: &InitialPrompt,
+    ) -> bool {
+        self.with_migrated_draft(source, destination, |draft| {
+            draft.late_admission_reconciled(prompt)
+        })
+    }
+
+    /// Hands the draft of a Session that cannot be reached to the Landing,
+    /// with the Landing's own draft set in its history.
+    pub fn recover_session_to_landing(&mut self, session: SessionReference) {
+        let Some(mut recovered) = self.drafts.remove(&DraftKey::Session(session.clone())) else {
+            return;
+        };
+        if recovered.text.is_empty() {
+            self.drafts.insert(DraftKey::Session(session), recovered);
+            return;
+        }
+        if let Some(landing) = self.drafts.remove(&DraftKey::Landing) {
+            for entry in landing.history {
+                recovered.push_history(entry);
+            }
+            recovered.push_history(HistoryEntry {
+                text: landing.text,
+                bindings: landing.bindings,
+            });
+            recovered.sent_folded.extend(landing.sent_folded);
+        }
+        recovered.leave_session();
+        self.drafts.insert(DraftKey::Landing, recovered);
+    }
+
+    fn with_migrated_draft<T>(
+        &mut self,
+        source: DraftKey,
+        destination: DraftKey,
+        operation: impl FnOnce(&mut Draft) -> T,
+    ) -> T {
+        if source == destination {
+            return operation(self.draft_mut(destination));
+        }
+        let mut draft = self.drafts.remove(&source).unwrap_or_default();
+        let result = operation(&mut draft);
+        self.drafts.insert(destination, draft);
+        result
+    }
+}

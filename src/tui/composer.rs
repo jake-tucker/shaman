@@ -1,20 +1,18 @@
-//! Client-local multiline composer memory keyed by landing route or Session.
+//! The TUI's half of each composer: the caret and selection it edits a draft
+//! with, key by key, and where the last frame drew the draft. The draft
+//! itself — its text, what is bound into it, its Prompt history — is the
+//! model's ([`shaman_client_model::draft`]); the TUI edits it through the
+//! draft's own acts and places its caret from what each answers.
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::{cell::RefCell, collections::HashMap, ops::Range, path::Path};
 
 use ratatui::layout::{Position, Rect};
 
+use shaman_client_model::draft::{Draft, Drafts};
+
 use super::{
     attachment_preview::{AttachmentPreviews, AttachmentRows},
-    text_binding::{
-        BoundAttachment, SkillIssue, TextBinding, TextBindings, UnitEdge, collapses, image_label,
-        paste_label,
-    },
+    text_binding::{BoundAttachment, TextBinding, UnitEdge, collapses},
     text_layout::{CursorTarget, RowDirection, TextLayout},
 };
 
@@ -23,11 +21,7 @@ use crate::protocol::{
     SessionReference, SkillDescriptor,
 };
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) enum ComposerKey {
-    Landing,
-    Session(SessionReference),
-}
+pub(super) use shaman_client_model::draft::{DraftGeneration, DraftKey as ComposerKey};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SelectionMotion {
@@ -39,14 +33,140 @@ pub(super) enum SelectionMotion {
     LineEnd,
 }
 
+/// Where the TUI's caret stands in each draft, and where the latest frame
+/// drew the draft in view.
+///
+/// A caret belongs to one content of a draft, its [`DraftGeneration`]: where
+/// the model replaces a draft whole, the caret for the new content stands at
+/// its end, and one following a draft carried to another composer goes with
+/// it.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ComposerMemory {
-    composers: HashMap<ComposerKey, ComposerState>,
-    /// What each Attachment this client uploaded was stored as, for the line
-    /// that describes it beneath any draft whose text binds it. An id names
-    /// the same bytes wherever it is bound, so one record serves every draft.
-    attachments: HashMap<AttachmentId, AttachmentDescriptor>,
+pub(super) struct ComposerCarets {
+    carets: HashMap<DraftGeneration, Caret>,
     frame: RefCell<Option<ComposerFrame>>,
+}
+
+/// The TUI's caret in one draft.
+#[derive(Clone, Copy, Debug)]
+struct Caret {
+    cursor: usize,
+    selection_anchor: Option<usize>,
+    // Pointer placement may choose the end of the row before a wrap;
+    // ordinary editing and navigation return to the default wrap side.
+    prefer_previous_row: bool,
+    // Vertical movement preserves the painted terminal column even when an
+    // intervening Row is too short to reach it.
+    preferred_display_column: Option<u16>,
+}
+
+impl Caret {
+    /// The caret of a draft the TUI has not edited: at its end.
+    fn at_end_of(draft: &Draft) -> Self {
+        Self {
+            cursor: draft.text().len(),
+            selection_anchor: None,
+            prefer_previous_row: false,
+            preferred_display_column: None,
+        }
+    }
+
+    /// The selected text, taking whole any unit either end reaches into.
+    fn selected_range(&self, draft: &Draft) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        let range = draft
+            .bindings()
+            .covering_units(anchor.min(self.cursor)..anchor.max(self.cursor));
+        (!range.is_empty() && draft.text().get(range.clone()).is_some()).then_some(range)
+    }
+
+    /// Where an edit lands: over the selection, or at the cursor.
+    fn edited_range(&self, draft: &Draft) -> Range<usize> {
+        self.selected_range(draft)
+            .unwrap_or(self.cursor..self.cursor)
+    }
+
+    /// Follows an edit that ended at `end`, where it landed.
+    fn follow_edit(&mut self, end: Option<usize>) -> bool {
+        let Some(end) = end else {
+            return false;
+        };
+        self.cursor = end;
+        self.selection_anchor = None;
+        true
+    }
+
+    fn line_start(&self, draft: &Draft) -> usize {
+        draft.text()[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1)
+    }
+
+    fn line_end(&self, draft: &Draft) -> usize {
+        let text = draft.text();
+        text[self.cursor..]
+            .find('\n')
+            .map_or(text.len(), |offset| self.cursor + offset)
+    }
+
+    fn move_left(&mut self, draft: &Draft) {
+        if self.cursor == 0 {
+            return;
+        }
+        if let Some(unit) = draft.bindings().unit_before(self.cursor) {
+            self.cursor = unit.start;
+            return;
+        }
+        self.cursor = draft.text()[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+    }
+
+    fn move_right(&mut self, draft: &Draft) {
+        let text = draft.text();
+        if self.cursor == text.len() {
+            return;
+        }
+        if let Some(unit) = draft.bindings().unit_after(self.cursor) {
+            self.cursor = unit.end;
+            return;
+        }
+        self.cursor = text[self.cursor..]
+            .char_indices()
+            .nth(1)
+            .map_or(text.len(), |(offset, _)| self.cursor + offset);
+    }
+
+    fn vertical_target(
+        &self,
+        draft: &Draft,
+        width: u16,
+        direction: RowDirection,
+    ) -> Option<(CursorTarget, u16)> {
+        let layout = TextLayout::new(draft.text(), width);
+        let column = self.preferred_display_column.unwrap_or_else(|| {
+            layout
+                .cursor_position_with_affinity(self.cursor, self.prefer_previous_row)
+                .1
+        });
+        layout
+            .adjacent_cursor_target(self.cursor, self.prefer_previous_row, column, direction)
+            .map(|target| (target, column))
+    }
+
+    fn move_vertical(&mut self, draft: &Draft, width: u16, direction: RowDirection) -> bool {
+        let Some((target, column)) = self.vertical_target(draft, width, direction) else {
+            return false;
+        };
+        let edge = match direction {
+            RowDirection::Previous => UnitEdge::Start,
+            RowDirection::Next => UnitEdge::End,
+        };
+        self.cursor = draft.bindings().unit_boundary(target.offset, edge);
+        self.prefer_previous_row = target.prefer_previous_row && self.cursor == target.offset;
+        self.preferred_display_column = Some(column);
+        true
+    }
 }
 
 /// The editable rectangle and scroll drawn by the latest frame.
@@ -57,74 +177,6 @@ struct ComposerFrame {
     scroll: u16,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ComposerState {
-    text: String,
-    cursor: usize,
-    selection_anchor: Option<usize>,
-    // Pointer placement may choose the end of the row before a wrap;
-    // ordinary editing and navigation return to the default wrap side.
-    prefer_previous_row: bool,
-    // Vertical movement preserves the painted terminal column even when an
-    // intervening Row is too short to reach it.
-    preferred_display_column: Option<u16>,
-    history: Vec<HistoryEntry>,
-    history_position: Option<usize>,
-    /// The draft set aside when the history walk began, bound as it was.
-    history_scratch: Option<HistoryEntry>,
-    /// The rejected Prompt this draft was restored from, whose id it is sent
-    /// again under for as long as its text and bindings are unchanged.
-    retry: Option<InitialPrompt>,
-    bindings: TextBindings,
-    skill_issues: Vec<SkillIssue>,
-    /// The highest `N` any `[Image N]` label in this draft has used, so a
-    /// label deleted is never reused before the draft is submitted or cleared.
-    highest_image_number: u32,
-    /// The highest `N` any `[Paste N: …]` label in this draft has used, kept
-    /// as the image labels' is.
-    highest_paste_number: u32,
-    generation: DraftGeneration,
-    /// The Execution Directory of the Session this draft belongs to, as last
-    /// consulted: a draft is kept across Sessions being opened and left, so a
-    /// Move is known by the Session no longer standing here, however the
-    /// Client came to hear of it. `None` on the Landing, or until consulted.
-    session_directory: Option<PathBuf>,
-    /// Where each Prompt this Client sent from this draft's Session stood when
-    /// it went, so one coming back is carried only if the Session has left
-    /// there. Read by identity rather than held with the Prompt, because a
-    /// withdrawn Prompt comes back rebuilt from the Session's own snapshot.
-    sent_from: HashMap<PromptId, PathBuf>,
-    /// Each draft this Client sent with a Collapsed Paste in it, as it stood
-    /// when it went, so the Prompt it became comes back folded as it was
-    /// written rather than as the full text it was sent as. A Prompt can
-    /// come back more than once — refused, and then found admitted after all
-    /// — so one is kept until its Session delivers the Prompt.
-    sent_folded: HashMap<PromptId, HistoryEntry>,
-}
-
-/// Which content a draft holds: renewed whenever the draft is replaced or
-/// reset whole — a history walk, a clear, a submission, a Prompt handed back
-/// — and kept through the reader's edits. Work begun for one content, such as
-/// a check of a recall's Attachments, answers only the content it was begun
-/// for, and never one a draft under the same key holds later.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct DraftGeneration(uuid::Uuid);
-
-impl DraftGeneration {
-    fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4())
-    }
-}
-
-/// What composer history keeps of a Prompt, or of a draft set aside for one:
-/// its text with everything bound to spans of it, so recalling it brings its
-/// Skill Invocations and Attachments back with its words.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct HistoryEntry {
-    text: String,
-    bindings: TextBindings,
-}
-
 /// What a composer draws over its text: each binding without an issue in its
 /// kind's style, and every span a Skill issue stands against as an error.
 #[derive(Clone, Debug, Default)]
@@ -133,7 +185,7 @@ pub(super) struct ComposerBindings {
     pub(super) invalid: Vec<Range<usize>>,
 }
 
-impl ComposerMemory {
+impl ComposerCarets {
     pub(super) fn forget_frame(&self) {
         self.frame.replace(None);
     }
@@ -143,8 +195,51 @@ impl ComposerMemory {
             .replace(Some(ComposerFrame { key, area, scroll }));
     }
 
+    fn caret(&self, draft: &Draft) -> Caret {
+        self.carets
+            .get(&draft.generation())
+            .copied()
+            .unwrap_or_else(|| Caret::at_end_of(draft))
+    }
+
+    fn layout_width(&self, key: &ComposerKey) -> u16 {
+        self.frame
+            .borrow()
+            .as_ref()
+            .filter(|frame| &frame.key == key)
+            .map_or(u16::MAX, |frame| frame.area.width.max(1))
+    }
+}
+
+/// The composers as the TUI reads them: the model's drafts beside its own
+/// carets.
+#[derive(Clone, Copy)]
+pub(super) struct Composers<'a> {
+    pub(super) drafts: &'a Drafts,
+    pub(super) carets: &'a ComposerCarets,
+}
+
+/// The composers as the TUI edits them.
+pub(super) struct ComposersMut<'a> {
+    pub(super) drafts: &'a mut Drafts,
+    pub(super) carets: &'a mut ComposerCarets,
+}
+
+impl<'a> Composers<'a> {
+    fn draft(&self, key: &ComposerKey) -> Option<&'a Draft> {
+        self.drafts.get(key)
+    }
+
+    pub(super) fn record_frame(&self, key: ComposerKey, area: Rect, scroll: u16) {
+        self.carets.record_frame(key, area, scroll);
+    }
+
+    fn caret(&self, key: &ComposerKey) -> Option<Caret> {
+        Some(self.carets.caret(self.draft(key)?))
+    }
+
     pub(super) fn selection_frame(&self) -> Option<super::selection::SelectionFrame> {
-        let frame = self.frame.borrow();
+        let frame = self.carets.frame.borrow();
         let frame = frame.as_ref()?;
         let text = self.text(frame.key.clone());
         let layout = TextLayout::new(text, frame.area.width);
@@ -164,29 +259,12 @@ impl ComposerMemory {
 
     /// Selection offsets belong to this draft; its cursor is the focus.
     pub(super) fn selection_range(&self, key: ComposerKey) -> Option<Range<usize>> {
-        let composer = self.composers.get(&key)?;
-        composer.selected_range()
-    }
-
-    pub(super) fn select(&mut self, key: ComposerKey, anchor: usize, focus: usize) {
-        let composer = self.composer_mut(key);
-        if composer.text.is_char_boundary(anchor) && composer.text.is_char_boundary(focus) {
-            let anchor = composer.bindings.unit_boundary(anchor, UnitEdge::Nearer);
-            let focus = composer.bindings.unit_boundary(focus, UnitEdge::Nearer);
-            composer.selection_anchor = (anchor != focus).then_some(anchor);
-            composer.cursor = focus;
-            composer.prefer_previous_row = false;
-        }
-    }
-
-    pub(super) fn clear_selections(&mut self) {
-        for composer in self.composers.values_mut() {
-            composer.selection_anchor = None;
-        }
+        let draft = self.draft(&key)?;
+        self.carets.caret(draft).selected_range(draft)
     }
 
     pub(super) fn highlight_selection(&self, buffer: &mut ratatui::buffer::Buffer) {
-        let recorded = self.frame.borrow();
+        let recorded = self.carets.frame.borrow();
         let Some(recorded) = recorded.as_ref() else {
             return;
         };
@@ -198,71 +276,48 @@ impl ComposerMemory {
         }
     }
 
-    /// Preserve the focus of an already whole selection, including reverse selections.
-    pub(super) fn select_all(&mut self, key: ComposerKey) -> bool {
-        let text_len = self.text(key.clone()).len();
-        if text_len == 0 || self.selection_range(key.clone()) == Some(0..text_len) {
-            return false;
-        }
-        self.select(key, 0, text_len);
-        true
-    }
-
-    /// Removes the selected text and answers it, a Collapsed Paste in it as
-    /// the words it stands for rather than its label.
-    pub(super) fn cut_selection(&mut self, key: ComposerKey) -> Option<String> {
-        let text = self.composers.get(&key)?.selected_text()?;
-        self.composer_mut(key).insert("");
-        Some(text)
-    }
-
     /// The selected text as it is copied, a Collapsed Paste in it as the
     /// words it stands for rather than its label.
     pub(super) fn copy_selection(&self, key: ComposerKey) -> Option<String> {
-        let text = self.composers.get(&key)?.selected_text()?;
-        Some(super::selection::copy_text(&text))
+        let draft = self.draft(&key)?;
+        let range = self.carets.caret(draft).selected_range(draft)?;
+        Some(super::selection::copy_text(
+            &draft.bindings().expanded(draft.text(), range),
+        ))
     }
 
     /// The draft as its Prompt would carry it, every Collapsed Paste put
     /// back where its label stands.
     pub(super) fn expanded_text(&self, key: ComposerKey) -> String {
-        self.composers
-            .get(&key)
-            .map_or_else(String::new, |composer| {
-                composer
-                    .bindings
-                    .expanded(&composer.text, 0..composer.text.len())
-            })
+        self.draft(&key)
+            .map_or_else(String::new, Draft::expanded_text)
     }
 
     /// The Collapsed Paste the pointer at `position` is on, where the draft
     /// under `key` is the one drawn there.
     pub(super) fn paste_under(&self, key: ComposerKey, position: Position) -> Option<Range<usize>> {
         let target = self.hit(key.clone(), position)?;
-        let composer = self.composers.get(&key)?;
-        composer
-            .bindings
+        let draft = self.draft(&key)?;
+        draft
+            .bindings()
             .unit_after(target.offset)
-            .filter(|unit| composer.bindings.pasted_text(unit).is_some())
+            .filter(|unit| draft.bindings().pasted_text(unit).is_some())
     }
 
     /// Whether the draft's cursor stands on a Collapsed Paste, or just after
     /// one.
     pub(super) fn cursor_is_beside_paste(&self, key: ComposerKey) -> bool {
-        self.composers
-            .get(&key)
-            .is_some_and(|composer| composer.paste_beside_cursor().is_some())
-    }
-
-    /// Puts the words of the Collapsed Paste the cursor stands beside back in
-    /// place of its label, as ordinary text, answering whether one stood
-    /// there.
-    pub(super) fn expand_paste(&mut self, key: ComposerKey) -> bool {
-        self.composer_mut(key).expand_paste()
+        self.draft(&key).is_some_and(|draft| {
+            let cursor = self.carets.caret(draft).cursor;
+            draft
+                .bindings()
+                .paste_beside(draft.text(), cursor)
+                .is_some()
+        })
     }
 
     pub(super) fn hit(&self, key: ComposerKey, position: Position) -> Option<CursorTarget> {
-        let frame = self.frame.borrow();
+        let frame = self.carets.frame.borrow();
         let frame = frame.as_ref()?;
         if frame.key != key || !frame.area.contains(position) {
             return None;
@@ -275,53 +330,34 @@ impl ComposerMemory {
         )
     }
 
-    pub(super) fn place_cursor(&mut self, key: ComposerKey, target: CursorTarget) {
-        let composer = self.composer_mut(key);
-        if composer.text.is_char_boundary(target.offset) {
-            let offset = composer
-                .bindings
-                .unit_boundary(target.offset, UnitEdge::Nearer);
-            composer.cursor = offset;
-            composer.prefer_previous_row = target.prefer_previous_row && offset == target.offset;
-        }
-    }
-
     pub(super) fn prefers_previous_row(&self, key: ComposerKey) -> bool {
-        self.composers
-            .get(&key)
-            .is_some_and(|composer| composer.prefer_previous_row)
+        self.caret(&key)
+            .is_some_and(|caret| caret.prefer_previous_row)
     }
 
-    pub(super) fn text(&self, key: ComposerKey) -> &str {
-        self.composers
-            .get(&key)
-            .map_or("", |composer| composer.text.as_str())
+    pub(super) fn text(&self, key: ComposerKey) -> &'a str {
+        self.drafts.text(&key)
     }
 
     pub(super) fn cursor(&self, key: ComposerKey) -> usize {
-        self.composers
-            .get(&key)
-            .map_or(0, |composer| composer.cursor)
+        self.caret(&key).map_or(0, |caret| caret.cursor)
     }
 
-    pub(super) fn skill_issue(&self, key: ComposerKey) -> Option<&str> {
-        self.composers
-            .get(&key)
-            .and_then(|composer| composer.skill_issues.first())
-            .map(|issue| issue.message.as_str())
+    pub(super) fn skill_issue(&self, key: ComposerKey) -> Option<&'a str> {
+        self.draft(&key).and_then(Draft::skill_issue)
     }
 
     pub(super) fn bindings(&self, key: ComposerKey) -> ComposerBindings {
-        let Some(composer) = self.composers.get(&key) else {
+        let Some(draft) = self.draft(&key) else {
             return ComposerBindings::default();
         };
-        let invalid = composer
-            .skill_issues
+        let invalid = draft
+            .skill_issues()
             .iter()
             .map(|issue| issue.span.clone())
             .collect::<Vec<_>>();
-        let bound = composer
-            .bindings
+        let bound = draft
+            .bindings()
             .iter()
             .filter(|binding| !invalid.contains(&binding.span))
             .cloned()
@@ -329,54 +365,33 @@ impl ComposerMemory {
         ComposerBindings { bound, invalid }
     }
 
-    pub(super) fn valid_skill_ids(&self, key: ComposerKey) -> HashSet<crate::protocol::SkillId> {
-        self.composers
-            .get(&key)
-            .map(|composer| composer.bindings.valid_skill_ids(&composer.skill_issues))
+    pub(super) fn valid_skill_ids(
+        &self,
+        key: ComposerKey,
+    ) -> std::collections::HashSet<crate::protocol::SkillId> {
+        self.draft(&key)
+            .map(Draft::valid_skill_ids)
             .unwrap_or_default()
     }
 
     pub(super) fn is_empty(&self, key: ComposerKey) -> bool {
-        self.text(key).is_empty()
+        self.drafts.is_empty(&key)
     }
 
-    /// Keeps a draft under `key`, empty where nothing was written there yet,
-    /// so work begun for it can tell later whether it is still there.
-    pub(super) fn keep_draft(&mut self, key: ComposerKey) {
-        self.composers.entry(key).or_default();
-    }
-
-    /// Whether a draft is still kept under `key`: one discarded with its
-    /// Session, or carried to the Session its Prompt began, is gone, and
-    /// nothing arriving for it may make it again.
+    /// Whether a draft is still kept under `key`.
     pub(super) fn has_draft(&self, key: &ComposerKey) -> bool {
-        self.composers.contains_key(key)
+        self.drafts.holds(key)
     }
 
     /// How many Attachments the draft's text binds.
     pub(super) fn attachment_count(&self, key: ComposerKey) -> usize {
-        self.composers
-            .get(&key)
-            .map_or(0, |composer| composer.bindings.attachments().count())
-    }
-
-    /// Writes the next `[Image N]` label and a space where the draft's cursor
-    /// stands, bound to the Attachment `descriptor` describes.
-    pub(super) fn insert_attachment(&mut self, key: ComposerKey, descriptor: AttachmentDescriptor) {
-        self.composer_mut(key)
-            .insert_attachment(descriptor.id.clone());
-        self.attachments.insert(descriptor.id.clone(), descriptor);
+        self.draft(&key)
+            .map_or(0, |draft| draft.bindings().attachments().count())
     }
 
     /// Every Attachment the draft under `key` binds.
     pub(super) fn bound_attachments(&self, key: &ComposerKey) -> Vec<AttachmentId> {
-        self.composers.get(key).map_or_else(Vec::new, |composer| {
-            composer
-                .bindings
-                .attachments()
-                .map(|(_, attachment)| attachment.attachment_id().clone())
-                .collect()
-        })
+        self.drafts.bound_attachments(key)
     }
 
     /// How the Attachments the draft binds present beside its text: one line
@@ -387,45 +402,222 @@ impl ComposerMemory {
         key: ComposerKey,
         previews: &AttachmentPreviews,
     ) -> AttachmentRows {
-        let Some(composer) = self.composers.get(&key) else {
+        let Some(draft) = self.draft(&key) else {
             return AttachmentRows::Lines(Vec::new());
         };
-        previews.rows(&composer.bindings, |id| self.attachments.get(id))
+        previews.rows(draft.bindings(), |id| self.drafts.uploaded_attachment(id))
     }
 
     /// What each Attachment `bindings` name was stored as, where this client
-    /// uploaded it, once each and in id order: all a Session this client has
-    /// only claimed knows to describe its Prompt's Attachments with.
+    /// uploaded it.
     pub(super) fn uploaded(&self, bindings: &[AttachmentBinding]) -> Vec<AttachmentDescriptor> {
-        let mut uploaded = Vec::with_capacity(bindings.len());
-        crate::session_projection::describe_attachments(
-            &mut uploaded,
-            bindings
-                .iter()
-                .filter_map(|binding| self.attachments.get(&binding.attachment_id))
-                .cloned(),
-        );
-        uploaded
+        self.drafts.uploaded(bindings)
+    }
+
+    /// Whether the draft binds a Skill carried over a Move and not yet found
+    /// in the destination.
+    pub(super) fn has_carried_skills(&self, key: ComposerKey) -> bool {
+        self.draft(&key).is_some_and(Draft::has_carried_skills)
+    }
+
+    /// Which content the draft under `key` holds, where one is kept.
+    pub(super) fn generation(&self, key: &ComposerKey) -> Option<DraftGeneration> {
+        self.drafts.generation(key)
+    }
+
+    /// Whether Down would do nothing in this composer: the caret already rests
+    /// on the last painted Row and no history walk is in progress. That one free
+    /// meaning is the only one another surface may take, so caret movement and
+    /// history navigation always keep theirs.
+    pub(super) fn down_is_inert(&self, key: ComposerKey) -> bool {
+        let width = self.carets.layout_width(&key);
+        self.draft(&key).is_none_or(|draft| {
+            self.carets
+                .caret(draft)
+                .vertical_target(draft, width, RowDirection::Next)
+                .is_none()
+                && !draft.is_recalling()
+        })
+    }
+
+    /// Whether a label — an Attachment's, or a Collapsed Paste's — ends at
+    /// `offset` of the draft under `key`, so that what is written there
+    /// stands hard against it.
+    pub(super) fn label_ends_at(&self, key: ComposerKey, offset: usize) -> bool {
+        self.draft(&key).is_some_and(|draft| {
+            draft
+                .bindings()
+                .unit_before(offset)
+                .is_some_and(|unit| unit.end == offset)
+        })
+    }
+}
+
+impl ComposersMut<'_> {
+    pub(super) fn read(&self) -> Composers<'_> {
+        Composers {
+            drafts: self.drafts,
+            carets: self.carets,
+        }
+    }
+
+    /// The draft under `key`, kept where none was, with the TUI's caret in
+    /// it as it stands.
+    fn draft_and_caret(&mut self, key: ComposerKey) -> (&mut Draft, Caret) {
+        let draft = self.drafts.draft_mut(key);
+        let caret = self.carets.caret(draft);
+        (draft, caret)
+    }
+
+    /// Keeps `caret` as the caret of the content `draft` holds now, letting go
+    /// of the carets of contents no draft holds any longer.
+    fn keep_caret(
+        carets: &mut ComposerCarets,
+        drafts: &Drafts,
+        generation: DraftGeneration,
+        caret: Caret,
+    ) {
+        carets.carets.insert(generation, caret);
+        carets
+            .carets
+            .retain(|generation, _| drafts.holds_generation(*generation));
+    }
+
+    /// Edits the draft under `key` with the caret in it, the way every edit
+    /// and navigation does: the pointer's wrap-side preference and the column
+    /// a vertical walk keeps are given up first.
+    fn edit<T>(&mut self, key: ComposerKey, act: impl FnOnce(&mut Draft, &mut Caret) -> T) -> T {
+        self.edit_keeping_column(key, |draft, caret| {
+            caret.prefer_previous_row = false;
+            caret.preferred_display_column = None;
+            act(draft, caret)
+        })
+    }
+
+    /// Edits as [`Self::edit`] does, keeping the caret's preferences, as a
+    /// vertical walk does.
+    fn edit_keeping_column<T>(
+        &mut self,
+        key: ComposerKey,
+        act: impl FnOnce(&mut Draft, &mut Caret) -> T,
+    ) -> T {
+        let (draft, mut caret) = self.draft_and_caret(key.clone());
+        let generation = draft.generation();
+        let answer = act(draft, &mut caret);
+        // An act that replaced the draft whole leaves the caret of the content
+        // it replaced behind: the new one's stands at its end.
+        if self.drafts.generation(&key) == Some(generation) {
+            Self::keep_caret(self.carets, self.drafts, generation, caret);
+        }
+        answer
+    }
+
+    pub(super) fn select(&mut self, key: ComposerKey, anchor: usize, focus: usize) {
+        self.edit(key, |draft, caret| {
+            let text = draft.text();
+            if text.is_char_boundary(anchor) && text.is_char_boundary(focus) {
+                let anchor = draft.bindings().unit_boundary(anchor, UnitEdge::Nearer);
+                let focus = draft.bindings().unit_boundary(focus, UnitEdge::Nearer);
+                caret.selection_anchor = (anchor != focus).then_some(anchor);
+                caret.cursor = focus;
+                caret.prefer_previous_row = false;
+            }
+        });
+    }
+
+    pub(super) fn clear_selections(&mut self) {
+        for caret in self.carets.carets.values_mut() {
+            caret.selection_anchor = None;
+        }
+    }
+
+    /// Preserve the focus of an already whole selection, including reverse selections.
+    pub(super) fn select_all(&mut self, key: ComposerKey) -> bool {
+        let text_len = self.read().text(key.clone()).len();
+        if text_len == 0 || self.read().selection_range(key.clone()) == Some(0..text_len) {
+            return false;
+        }
+        self.select(key, 0, text_len);
+        true
+    }
+
+    /// Removes the selected text and answers it, a Collapsed Paste in it as
+    /// the words it stands for rather than its label.
+    pub(super) fn cut_selection(&mut self, key: ComposerKey) -> Option<String> {
+        let draft = self.drafts.get(&key)?;
+        let range = self.carets.caret(draft).selected_range(draft)?;
+        let text = draft.bindings().expanded(draft.text(), range);
+        self.insert(key, "");
+        Some(text)
+    }
+
+    /// Puts the words of the Collapsed Paste the cursor stands beside back in
+    /// place of its label, as ordinary text, answering whether one stood
+    /// there.
+    pub(super) fn expand_paste(&mut self, key: ComposerKey) -> bool {
+        self.edit(key, |draft, caret| {
+            let Some(span) = draft.bindings().paste_beside(draft.text(), caret.cursor) else {
+                return false;
+            };
+            caret.follow_edit(draft.expand_paste(span))
+        })
+    }
+
+    pub(super) fn place_cursor(&mut self, key: ComposerKey, target: CursorTarget) {
+        self.edit(key, |draft, caret| {
+            if draft.text().is_char_boundary(target.offset) {
+                let offset = draft
+                    .bindings()
+                    .unit_boundary(target.offset, UnitEdge::Nearer);
+                caret.cursor = offset;
+                caret.prefer_previous_row = target.prefer_previous_row && offset == target.offset;
+            }
+        });
+    }
+
+    /// Keeps a draft under `key`, empty where nothing was written there yet,
+    /// so work begun for it can tell later whether it is still there.
+    pub(super) fn keep_draft(&mut self, key: ComposerKey) {
+        self.drafts.keep(key);
+    }
+
+    /// Writes the next `[Image N]` label and a space where the draft's cursor
+    /// stands, bound to the Attachment `descriptor` describes.
+    pub(super) fn insert_attachment(&mut self, key: ComposerKey, descriptor: AttachmentDescriptor) {
+        let id = descriptor.id.clone();
+        self.edit(key, |draft, caret| {
+            let range = caret.edited_range(draft);
+            caret.follow_edit(draft.insert_attachment(range, id));
+        });
+        self.drafts.record_upload(descriptor);
     }
 
     pub(super) fn insert(&mut self, key: ComposerKey, text: &str) {
-        self.composer_mut(key).insert(text);
+        self.edit(key, |draft, caret| {
+            let range = caret.edited_range(draft);
+            caret.follow_edit(draft.replace(range, text));
+        });
     }
 
     /// Pastes `text` where the draft's cursor stands. Where `collapse`
     /// is asked and the text is large, it goes in as a Collapsed
     /// Paste: the next `[Paste N: …]` label and a space, bound to the text.
     pub(super) fn paste(&mut self, key: ComposerKey, text: &str, collapse: bool) {
-        let composer = self.composer_mut(key);
-        if collapse && collapses(text) {
-            composer.insert_paste(text);
-        } else {
-            composer.insert(text);
-        }
+        self.edit(key, |draft, caret| {
+            let range = caret.edited_range(draft);
+            let end = if collapse && collapses(text) {
+                draft.insert_paste(range, text)
+            } else {
+                draft.replace(range, text)
+            };
+            caret.follow_edit(end);
+        });
     }
 
     pub(super) fn replace(&mut self, key: ComposerKey, range: Range<usize>, text: &str) -> bool {
-        self.composer_mut(key).replace(range, text)
+        self.edit(key, |draft, caret| {
+            caret.follow_edit(draft.replace(range, text))
+        })
     }
 
     pub(super) fn insert_skill(
@@ -434,24 +626,15 @@ impl ComposerMemory {
         range: Range<usize>,
         skill: &SkillDescriptor,
     ) -> bool {
-        self.composer_mut(key).insert_skill(range, skill)
+        self.edit(key, |draft, caret| {
+            caret.follow_edit(draft.insert_skill(range, skill))
+        })
     }
 
     /// Notes where the Session a draft belongs to stands, carrying what the
     /// draft binds when that is no longer where it stood.
     pub(super) fn note_session_directory(&mut self, key: ComposerKey, directory: &Path) {
-        self.composers
-            .entry(key)
-            .or_default()
-            .note_session_directory(directory);
-    }
-
-    /// Whether the draft binds a Skill carried over a Move and not yet found
-    /// in the destination.
-    pub(super) fn has_carried_skills(&self, key: ComposerKey) -> bool {
-        self.composers
-            .get(&key)
-            .is_some_and(|composer| composer.bindings.has_carried_skills())
+        self.drafts.draft_mut(key).note_session_directory(directory);
     }
 
     pub(super) fn resolve_skills(
@@ -459,88 +642,134 @@ impl ComposerMemory {
         key: ComposerKey,
         catalog: Option<&crate::protocol::SkillCatalog>,
     ) {
-        self.composers
-            .entry(key)
-            .or_default()
-            .resolve_skills(catalog);
+        self.drafts.draft_mut(key).resolve_skills(catalog);
     }
 
     pub(super) fn delete_backward(&mut self, key: ComposerKey) {
-        self.composer_mut(key).delete_backward();
+        self.edit(key, |draft, caret| {
+            if let Some(range) = caret.selected_range(draft) {
+                caret.follow_edit(draft.replace(range, ""));
+                return;
+            }
+            if caret.cursor == 0 {
+                caret.selection_anchor = None;
+                return;
+            }
+            if let Some(unit) = draft.bindings().unit_before(caret.cursor) {
+                caret.follow_edit(draft.replace(unit, ""));
+                return;
+            }
+            let previous = draft.text()[..caret.cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            caret.follow_edit(draft.replace(previous..caret.cursor, ""));
+        });
     }
 
     pub(super) fn delete_forward(&mut self, key: ComposerKey) {
-        self.composer_mut(key).delete_forward();
+        self.edit(key, |draft, caret| {
+            if let Some(range) = caret.selected_range(draft) {
+                caret.follow_edit(draft.replace(range, ""));
+                return;
+            }
+            let text = draft.text();
+            if caret.cursor == text.len() {
+                caret.selection_anchor = None;
+                return;
+            }
+            if let Some(unit) = draft.bindings().unit_after(caret.cursor) {
+                caret.follow_edit(draft.replace(unit, ""));
+                return;
+            }
+            let next = text[caret.cursor..]
+                .char_indices()
+                .nth(1)
+                .map_or(text.len(), |(offset, _)| caret.cursor + offset);
+            caret.follow_edit(draft.replace(caret.cursor..next, ""));
+        });
     }
 
     pub(super) fn move_left(&mut self, key: ComposerKey) {
-        let range = self.selection_range(key.clone());
-        let composer = self.composer_mut(key);
-        composer.selection_anchor = None;
-        if let Some(range) = range {
-            composer.cursor = range.start;
-        } else {
-            composer.move_left();
-        }
+        self.edit(key, |draft, caret| {
+            let range = caret.selected_range(draft);
+            caret.selection_anchor = None;
+            if let Some(range) = range {
+                caret.cursor = range.start;
+            } else {
+                caret.move_left(draft);
+            }
+        });
     }
 
     pub(super) fn move_right(&mut self, key: ComposerKey) {
-        let range = self.selection_range(key.clone());
-        let composer = self.composer_mut(key);
-        composer.selection_anchor = None;
-        if let Some(range) = range {
-            composer.cursor = range.end;
-        } else {
-            composer.move_right();
-        }
+        self.edit(key, |draft, caret| {
+            let range = caret.selected_range(draft);
+            caret.selection_anchor = None;
+            if let Some(range) = range {
+                caret.cursor = range.end;
+            } else {
+                caret.move_right(draft);
+            }
+        });
     }
 
     pub(super) fn move_line_start(&mut self, key: ComposerKey) {
-        let composer = self.composer_mut(key);
-        composer.selection_anchor = None;
-        composer.cursor = composer.line_start();
+        self.edit(key, |draft, caret| {
+            caret.selection_anchor = None;
+            caret.cursor = caret.line_start(draft);
+        });
     }
 
     pub(super) fn move_line_end(&mut self, key: ComposerKey) {
-        let composer = self.composer_mut(key);
-        composer.selection_anchor = None;
-        composer.cursor = composer.line_end();
+        self.edit(key, |draft, caret| {
+            caret.selection_anchor = None;
+            caret.cursor = caret.line_end(draft);
+        });
     }
 
     /// Extending vertically uses painted Rows and never enters history or a
     /// picker. Home and End continue to use written Lines.
     pub(super) fn extend_selection(&mut self, key: ComposerKey, motion: SelectionMotion) {
-        let width = self.layout_width(key.clone());
-        let composer = match motion {
-            SelectionMotion::Up | SelectionMotion::Down => self.composers.entry(key).or_default(),
-            _ => self.composer_mut(key),
+        let width = self.carets.layout_width(&key);
+        let extend = |draft: &mut Draft, caret: &mut Caret| {
+            caret.selection_anchor.get_or_insert(caret.cursor);
+            match motion {
+                SelectionMotion::Left => caret.move_left(draft),
+                SelectionMotion::Right => caret.move_right(draft),
+                SelectionMotion::Up
+                    if !caret.move_vertical(draft, width, RowDirection::Previous) =>
+                {
+                    caret.cursor = 0;
+                    caret.prefer_previous_row = false;
+                }
+                SelectionMotion::Up => {}
+                SelectionMotion::Down if !caret.move_vertical(draft, width, RowDirection::Next) => {
+                    caret.cursor = draft.text().len();
+                    caret.prefer_previous_row = false;
+                }
+                SelectionMotion::Down => {}
+                SelectionMotion::LineStart => caret.cursor = caret.line_start(draft),
+                SelectionMotion::LineEnd => caret.cursor = caret.line_end(draft),
+            }
         };
-        composer.selection_anchor.get_or_insert(composer.cursor);
         match motion {
-            SelectionMotion::Left => composer.move_left(),
-            SelectionMotion::Right => composer.move_right(),
-            SelectionMotion::Up if !composer.move_vertical(width, RowDirection::Previous) => {
-                composer.cursor = 0;
-                composer.prefer_previous_row = false;
-            }
-            SelectionMotion::Up => {}
-            SelectionMotion::Down if !composer.move_vertical(width, RowDirection::Next) => {
-                composer.cursor = composer.text.len();
-                composer.prefer_previous_row = false;
-            }
-            SelectionMotion::Down => {}
-            SelectionMotion::LineStart => composer.cursor = composer.line_start(),
-            SelectionMotion::LineEnd => composer.cursor = composer.line_end(),
+            SelectionMotion::Up | SelectionMotion::Down => self.edit_keeping_column(key, extend),
+            _ => self.edit(key, extend),
         }
     }
 
     /// Moves up a painted Row, or back through history, answering the
     /// Attachments a Prompt recalled from history brings into the draft.
     pub(super) fn history_previous(&mut self, key: ComposerKey) -> Vec<BoundAttachment> {
-        let width = self.layout_width(key.clone());
-        let composer = self.composers.entry(key).or_default();
-        composer.selection_anchor = None;
-        composer.history_previous(width)
+        let width = self.carets.layout_width(&key);
+        self.edit_keeping_column(key, |draft, caret| {
+            caret.selection_anchor = None;
+            if caret.move_vertical(draft, width, RowDirection::Previous) {
+                return Vec::new();
+            }
+            draft.recall_previous().unwrap_or_default()
+        })
     }
 
     /// Moves down a painted Row, or forward through history, answering the
@@ -548,31 +777,28 @@ impl ComposerMemory {
     /// draft set aside when the walk began comes back as it was, and is not
     /// a recall.
     pub(super) fn history_next(&mut self, key: ComposerKey) -> Vec<BoundAttachment> {
-        let width = self.layout_width(key.clone());
-        let composer = self.composers.entry(key).or_default();
-        composer.selection_anchor = None;
-        composer.history_next(width)
+        let width = self.carets.layout_width(&key);
+        self.edit_keeping_column(key, |draft, caret| {
+            caret.selection_anchor = None;
+            if caret.move_vertical(draft, width, RowDirection::Next) {
+                return Vec::new();
+            }
+            draft.recall_next().unwrap_or_default()
+        })
     }
 
-    /// Which content the draft under `key` holds, where one is kept.
-    pub(super) fn generation(&self, key: &ComposerKey) -> Option<DraftGeneration> {
-        self.composers.get(key).map(|composer| composer.generation)
-    }
-
-    /// Drops every Attachment binding the draft under `key` keeps — in its
-    /// text, in the draft set aside for a history walk, and in each history
-    /// entry — leaving their labels as plain text, as an Outlook turned away
-    /// from the Server they were uploaded to calls for. Skill Invocations
-    /// stay bound. Answers those dropped from the draft's text, in text
-    /// order, and then those dropped from history and the set-aside draft.
+    /// Drops every Attachment binding the draft under `key` keeps, as
+    /// [`Draft::leave_attachments_behind`] does.
     pub(super) fn leave_attachments_behind(
         &mut self,
         key: &ComposerKey,
     ) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
-        self.composers
-            .get_mut(key)
-            .map(ComposerState::leave_attachments_behind)
-            .unwrap_or_default()
+        if !self.drafts.holds(key) {
+            return Default::default();
+        }
+        self.drafts
+            .draft_mut(key.clone())
+            .leave_attachments_behind()
     }
 
     /// Drops the binding of each Attachment `demote` picks from the draft
@@ -583,91 +809,51 @@ impl ComposerMemory {
         key: &ComposerKey,
         demote: impl Fn(&BoundAttachment) -> bool,
     ) -> Vec<BoundAttachment> {
-        self.composers
-            .get_mut(key)
-            .map(|composer| composer.demote_attachments(demote))
-            .unwrap_or_default()
-    }
-
-    /// Whether Down would do nothing in this composer: the caret already rests
-    /// on the last painted Row and no history walk is in progress. That one free
-    /// meaning is the only one another surface may take, so caret movement and
-    /// history navigation always keep theirs.
-    pub(super) fn down_is_inert(&self, key: ComposerKey) -> bool {
-        let width = self.layout_width(key.clone());
-        self.composers
-            .get(&key)
-            .is_none_or(|composer| composer.down_is_inert(width))
+        if !self.drafts.holds(key) {
+            return Vec::new();
+        }
+        self.drafts
+            .draft_mut(key.clone())
+            .demote_attachments(demote)
     }
 
     pub(super) fn clear(&mut self, key: ComposerKey) {
-        self.composer_mut(key).clear();
+        self.edit(key, |draft, _| draft.clear());
     }
 
     /// Lets go of what the draft under `key` keeps of each Prompt `delivered`
-    /// picks: one its Session has delivered never comes back to be written
-    /// again.
+    /// picks.
     pub(super) fn forget_delivered(
         &mut self,
         key: &ComposerKey,
         delivered: impl Fn(&PromptId) -> bool,
     ) {
-        if let Some(composer) = self.composers.get_mut(key) {
-            composer.sent_folded.retain(|id, _| !delivered(id));
-        }
-    }
-
-    /// Whether a label — an Attachment's, or a Collapsed Paste's — ends at
-    /// `offset` of the draft under `key`, so that what is written there
-    /// stands hard against it.
-    pub(super) fn label_ends_at(&self, key: ComposerKey, offset: usize) -> bool {
-        self.composers.get(&key).is_some_and(|composer| {
-            composer
-                .bindings
-                .unit_before(offset)
-                .is_some_and(|unit| unit.end == offset)
-        })
+        self.drafts.forget_delivered(key, delivered);
     }
 
     pub(super) fn discard_session(&mut self, session: SessionReference) {
-        self.composers.remove(&ComposerKey::Session(session));
+        self.drafts.discard_session(session);
     }
 
     /// Hands a Prompt back to the composer it was written in, cursor at its
     /// end, ready to be sent again as the very Prompt it was.
-    ///
-    /// A composer the reader has since written in keeps what they wrote: work
-    /// coming back to them is never worth a draft they are in the middle of, so
-    /// the returned text waits in that composer's history instead.
     pub(super) fn return_prompt(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        let composer = self.composer_mut(key);
-        if composer.text.is_empty() {
-            composer.admission_failed(prompt);
-        } else {
-            composer.push_returned_prompt(prompt);
-        }
+        self.edit(key, |draft, _| draft.return_prompt(prompt));
     }
 
     /// Hands a Prompt its Session withdrew back to the composer it was written
     /// in, as [`Self::return_prompt`] does, but to be sent again as a new
-    /// Prompt. The one it was is withdrawn for good, and a Session answers its
-    /// identity with that withdrawal, so sending it under that identity again
-    /// would ask for nothing (ADR 0024).
+    /// Prompt.
     pub(super) fn return_withdrawn_prompt(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        let composer = self.composer_mut(key);
-        if composer.text.is_empty() {
-            composer.restore_prompt(prompt);
-        } else {
-            composer.push_returned_prompt(prompt);
-        }
+        self.edit(key, |draft, _| draft.return_withdrawn_prompt(prompt));
     }
 
     pub(super) fn begin_submission(&mut self, key: ComposerKey) -> InitialPrompt {
-        self.composer_mut(key).begin_submission()
+        self.edit(key, |draft, _| draft.begin_submission())
     }
 
     pub(super) fn admission_failed(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        self.composer_mut(key).admission_failed(prompt);
+        self.edit(key, |draft, _| draft.admission_failed(prompt));
     }
 
     pub(super) fn admission_reconciled(
@@ -676,9 +862,11 @@ impl ComposerMemory {
         destination: ComposerKey,
         prompt: &InitialPrompt,
     ) {
-        self.with_migrated_composer(source, destination, |composer| {
-            composer.admission_reconciled(prompt);
-        });
+        if source == destination {
+            self.edit(destination.clone(), |_, _| ());
+        }
+        self.drafts
+            .admission_reconciled(source, destination, prompt);
     }
 
     pub(super) fn late_admission_reconciled(
@@ -687,561 +875,14 @@ impl ComposerMemory {
         destination: ComposerKey,
         prompt: &InitialPrompt,
     ) -> bool {
-        self.with_migrated_composer(source, destination, |composer| {
-            composer.late_admission_reconciled(prompt)
-        })
+        if source == destination {
+            self.edit(destination.clone(), |_, _| ());
+        }
+        self.drafts
+            .late_admission_reconciled(source, destination, prompt)
     }
 
     pub(super) fn recover_session_to_landing(&mut self, session: SessionReference) {
-        let Some(mut recovered) = self
-            .composers
-            .remove(&ComposerKey::Session(session.clone()))
-        else {
-            return;
-        };
-        if recovered.text.is_empty() {
-            self.composers
-                .insert(ComposerKey::Session(session), recovered);
-            return;
-        }
-        if let Some(landing) = self.composers.remove(&ComposerKey::Landing) {
-            for entry in landing.history {
-                recovered.push_history(entry);
-            }
-            recovered.push_history(HistoryEntry {
-                text: landing.text,
-                bindings: landing.bindings,
-            });
-            recovered.sent_folded.extend(landing.sent_folded);
-        }
-        recovered.leave_session();
-        self.composers.insert(ComposerKey::Landing, recovered);
-    }
-
-    /// Prepares an edit or navigation, clearing the pointer's wrap-side
-    /// preference. Catalog-only refreshes bypass this because they leave the
-    /// insertion point untouched.
-    fn composer_mut(&mut self, key: ComposerKey) -> &mut ComposerState {
-        let composer = self.composers.entry(key).or_default();
-        composer.prefer_previous_row = false;
-        composer.preferred_display_column = None;
-        composer
-    }
-
-    fn layout_width(&self, key: ComposerKey) -> u16 {
-        self.frame
-            .borrow()
-            .as_ref()
-            .filter(|frame| frame.key == key)
-            .map_or(u16::MAX, |frame| frame.area.width.max(1))
-    }
-
-    fn with_migrated_composer<T>(
-        &mut self,
-        source: ComposerKey,
-        destination: ComposerKey,
-        operation: impl FnOnce(&mut ComposerState) -> T,
-    ) -> T {
-        if source == destination {
-            return operation(self.composer_mut(destination));
-        }
-        let mut composer = self.composers.remove(&source).unwrap_or_default();
-        let result = operation(&mut composer);
-        self.composers.insert(destination, composer);
-        result
-    }
-}
-
-impl ComposerState {
-    fn note_session_directory(&mut self, directory: &Path) {
-        // A Move is inferred from the path the Server stores, which has one
-        // spelling, so a difference here is never the same directory re-spelled.
-        if self
-            .session_directory
-            .as_deref()
-            .is_some_and(|stood| stood != directory)
-        {
-            self.bindings.carry_skills();
-            for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
-                entry.bindings.carry_skills();
-            }
-        }
-        self.session_directory = Some(directory.to_owned());
-    }
-
-    /// Forgets the Session, for a draft handed to the Landing: there a binding
-    /// is judged by the Landing's rule alone.
-    fn leave_session(&mut self) {
-        self.session_directory = None;
-        self.sent_from.clear();
-        self.bindings.settle_carried_skills();
-        for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
-            entry.bindings.settle_carried_skills();
-        }
-    }
-
-    /// `prompt` as the draft it comes back as, with what it binds: carried
-    /// where this Client sent it from a directory the Session has since left.
-    /// Bound anywhere else — here, or by another Client — it is judged as any
-    /// binding is.
-    ///
-    /// A Prompt this Client sent with Collapsed Pastes in it comes back as
-    /// the draft it was, labels and all, for as long as it still reads as
-    /// that draft did; any other comes back as the text it carries.
-    fn returned(&self, prompt: &InitialPrompt) -> HistoryEntry {
-        let folded = self.sent_folded.get(&prompt.id).and_then(|sent| {
-            let bindings = sent.bindings.folded_over(&sent.text, prompt)?;
-            Some(HistoryEntry {
-                text: sent.text.clone(),
-                bindings,
-            })
-        });
-        let mut returned = folded.unwrap_or_else(|| HistoryEntry {
-            text: prompt.text.clone(),
-            bindings: TextBindings::from_prompt(prompt),
-        });
-        if self
-            .sent_from
-            .get(&prompt.id)
-            .is_some_and(|sent_from| self.session_directory.as_ref() != Some(sent_from))
-        {
-            returned.bindings.carry_skills();
-        }
-        returned
-    }
-
-    fn push_returned_prompt(&mut self, prompt: &InitialPrompt) {
-        self.push_history(self.returned(prompt));
-    }
-
-    fn resolve_skills(&mut self, catalog: Option<&crate::protocol::SkillCatalog>) {
-        self.bindings.retain_recognized(&self.text);
-        self.skill_issues = self.bindings.resolve_skills(&self.text, catalog);
-    }
-
-    /// The selected text as it leaves the draft, with every Collapsed Paste
-    /// in it put back.
-    fn selected_text(&self) -> Option<String> {
-        let range = self.selected_range()?;
-        Some(self.bindings.expanded(&self.text, range))
-    }
-
-    /// The selected text, taking whole any unit either end reaches into.
-    fn selected_range(&self) -> Option<Range<usize>> {
-        let anchor = self.selection_anchor?;
-        let range = self
-            .bindings
-            .covering_units(anchor.min(self.cursor)..anchor.max(self.cursor));
-        (!range.is_empty() && self.text.get(range.clone()).is_some()).then_some(range)
-    }
-
-    fn insert(&mut self, text: &str) {
-        let range = self.selected_range().unwrap_or(self.cursor..self.cursor);
-        self.replace(range, text);
-    }
-
-    fn replace(&mut self, range: Range<usize>, replacement: &str) -> bool {
-        if range.start > range.end
-            || range.end > self.text.len()
-            || !self.text.is_char_boundary(range.start)
-            || !self.text.is_char_boundary(range.end)
-        {
-            return false;
-        }
-        self.leave_history_navigation();
-        self.bindings.follow_edit(range.clone(), replacement.len());
-        let cursor = range.start + replacement.len();
-        self.text.replace_range(range, replacement);
-        self.cursor = cursor;
-        self.selection_anchor = None;
-        self.invalidate_retry_after_edit();
-        true
-    }
-
-    fn insert_skill(&mut self, range: Range<usize>, skill: &SkillDescriptor) -> bool {
-        let written = format!("${}", skill.name);
-        let replacement = format!("{written} ");
-        let start = range.start;
-        if !self.replace(range, &replacement) {
-            return false;
-        }
-        self.bindings
-            .bind_skill(start..start + written.len(), skill);
-        true
-    }
-
-    fn insert_attachment(&mut self, attachment_id: AttachmentId) {
-        let number = self
-            .highest_image_number
-            .max(self.bindings.highest_image_number())
-            + 1;
-        self.highest_image_number = number;
-        let label = image_label(number);
-        let range = self.selected_range().unwrap_or(self.cursor..self.cursor);
-        let start = range.start;
-        if self.replace(range, &format!("{label} ")) {
-            let span = start..start + label.len();
-            self.bindings.bind_attachment(span, attachment_id, label);
-        }
-    }
-
-    fn insert_paste(&mut self, pasted: &str) {
-        let number = self
-            .highest_paste_number
-            .max(self.bindings.highest_paste_number())
-            + 1;
-        self.highest_paste_number = number;
-        let label = paste_label(number, pasted);
-        let range = self.selected_range().unwrap_or(self.cursor..self.cursor);
-        let start = range.start;
-        if self.replace(range, &format!("{label} ")) {
-            let span = start..start + label.len();
-            self.bindings.bind_paste(span, label, pasted.to_owned());
-        }
-    }
-
-    fn paste_beside_cursor(&self) -> Option<Range<usize>> {
-        self.bindings.paste_beside(&self.text, self.cursor)
-    }
-
-    fn expand_paste(&mut self) -> bool {
-        let Some(span) = self.paste_beside_cursor() else {
-            return false;
-        };
-        let Some(pasted) = self.bindings.pasted_text(&span).map(str::to_owned) else {
-            return false;
-        };
-        self.replace(span, &pasted)
-    }
-
-    fn delete_backward(&mut self) {
-        if let Some(range) = self.selected_range() {
-            self.replace(range, "");
-            return;
-        }
-        if self.cursor == 0 {
-            self.selection_anchor = None;
-            return;
-        }
-        if let Some(unit) = self.bindings.unit_before(self.cursor) {
-            self.replace(unit, "");
-            return;
-        }
-        let previous = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-        self.replace(previous..self.cursor, "");
-    }
-
-    fn delete_forward(&mut self) {
-        if let Some(range) = self.selected_range() {
-            self.replace(range, "");
-            return;
-        }
-        if self.cursor == self.text.len() {
-            self.selection_anchor = None;
-            return;
-        }
-        if let Some(unit) = self.bindings.unit_after(self.cursor) {
-            self.replace(unit, "");
-            return;
-        }
-        let next = self.text[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map_or(self.text.len(), |(offset, _)| self.cursor + offset);
-        self.replace(self.cursor..next, "");
-    }
-
-    fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        if let Some(unit) = self.bindings.unit_before(self.cursor) {
-            self.cursor = unit.start;
-            return;
-        }
-        self.cursor = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-    }
-
-    fn move_right(&mut self) {
-        if self.cursor == self.text.len() {
-            return;
-        }
-        if let Some(unit) = self.bindings.unit_after(self.cursor) {
-            self.cursor = unit.end;
-            return;
-        }
-        self.cursor = self.text[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map_or(self.text.len(), |(offset, _)| self.cursor + offset);
-    }
-
-    fn vertical_target(&self, width: u16, direction: RowDirection) -> Option<(CursorTarget, u16)> {
-        let layout = TextLayout::new(&self.text, width);
-        let column = self.preferred_display_column.unwrap_or_else(|| {
-            layout
-                .cursor_position_with_affinity(self.cursor, self.prefer_previous_row)
-                .1
-        });
-        layout
-            .adjacent_cursor_target(self.cursor, self.prefer_previous_row, column, direction)
-            .map(|target| (target, column))
-    }
-
-    fn move_vertical(&mut self, width: u16, direction: RowDirection) -> bool {
-        let Some((target, column)) = self.vertical_target(width, direction) else {
-            return false;
-        };
-        let edge = match direction {
-            RowDirection::Previous => UnitEdge::Start,
-            RowDirection::Next => UnitEdge::End,
-        };
-        self.cursor = self.bindings.unit_boundary(target.offset, edge);
-        self.prefer_previous_row = target.prefer_previous_row && self.cursor == target.offset;
-        self.preferred_display_column = Some(column);
-        true
-    }
-
-    fn history_previous(&mut self, width: u16) -> Vec<BoundAttachment> {
-        if self.move_vertical(width, RowDirection::Previous) || self.history.is_empty() {
-            return Vec::new();
-        }
-        let position = self.history_position.map_or_else(
-            || {
-                self.history_scratch = Some(HistoryEntry {
-                    text: self.text.clone(),
-                    bindings: self.bindings.clone(),
-                });
-                self.history.len() - 1
-            },
-            |position| position.saturating_sub(1),
-        );
-        self.history_position = Some(position);
-        self.restore(self.history[position].clone())
-    }
-
-    fn down_is_inert(&self, width: u16) -> bool {
-        self.vertical_target(width, RowDirection::Next).is_none() && self.history_position.is_none()
-    }
-
-    fn history_next(&mut self, width: u16) -> Vec<BoundAttachment> {
-        if self.move_vertical(width, RowDirection::Next) {
-            return Vec::new();
-        }
-        let Some(position) = self.history_position else {
-            return Vec::new();
-        };
-        if position + 1 < self.history.len() {
-            let next = position + 1;
-            self.history_position = Some(next);
-            self.restore(self.history[next].clone())
-        } else {
-            self.history_position = None;
-            let scratch = self.history_scratch.take().unwrap_or_default();
-            self.restore(scratch);
-            Vec::new()
-        }
-    }
-
-    /// Puts `entry` in the draft's place, cursor at its end, and answers the
-    /// Attachments it binds. A label number it uses is never reused by a
-    /// later paste into the draft.
-    fn restore(&mut self, entry: HistoryEntry) -> Vec<BoundAttachment> {
-        self.generation = DraftGeneration::fresh();
-        self.text = entry.text;
-        self.bindings = entry.bindings;
-        self.highest_image_number = self
-            .highest_image_number
-            .max(self.bindings.highest_image_number());
-        self.highest_paste_number = self
-            .highest_paste_number
-            .max(self.bindings.highest_paste_number());
-        self.cursor = self.text.len();
-        self.prefer_previous_row = false;
-        self.preferred_display_column = None;
-        self.bindings
-            .attachments()
-            .map(|(_, attachment)| attachment.clone())
-            .collect()
-    }
-
-    fn demote_attachments(
-        &mut self,
-        demote: impl Fn(&BoundAttachment) -> bool,
-    ) -> Vec<BoundAttachment> {
-        let demoted = self.bindings.drop_attachments(demote);
-        if !demoted.is_empty() {
-            self.invalidate_retry_after_edit();
-        }
-        demoted
-    }
-
-    fn leave_attachments_behind(&mut self) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
-        let in_draft = self.demote_attachments(|_| true);
-        let mut elsewhere = Vec::new();
-        for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
-            elsewhere.extend(entry.bindings.drop_attachments(|_| true));
-        }
-        (in_draft, elsewhere)
-    }
-
-    fn clear(&mut self) {
-        self.generation = DraftGeneration::fresh();
-        self.text.clear();
-        self.selection_anchor = None;
-        self.cursor = 0;
-        self.history_position = None;
-        self.history_scratch = None;
-        self.retry = None;
-        self.bindings.clear();
-        self.skill_issues.clear();
-        self.highest_image_number = 0;
-        self.highest_paste_number = 0;
-    }
-
-    fn begin_submission(&mut self) -> InitialPrompt {
-        self.generation = DraftGeneration::fresh();
-        let text = std::mem::take(&mut self.text);
-        let bindings = std::mem::take(&mut self.bindings);
-        self.highest_image_number = 0;
-        self.highest_paste_number = 0;
-        let id = self
-            .retry
-            .as_ref()
-            .filter(|retry| bindings.lowers_to(&text, retry))
-            .map_or_else(PromptId::new, |retry| retry.id);
-        if let Some(directory) = &self.session_directory {
-            self.sent_from.insert(id, directory.clone());
-        }
-        if bindings.has_pastes() {
-            self.sent_folded.insert(
-                id,
-                HistoryEntry {
-                    text: text.clone(),
-                    bindings: bindings.clone(),
-                },
-            );
-        }
-        self.skill_issues.clear();
-        self.selection_anchor = None;
-        self.cursor = 0;
-        self.history_position = None;
-        self.history_scratch = None;
-        bindings.into_prompt(id, text)
-    }
-
-    /// Restores `prompt` as a draft the reader may send again under the same
-    /// identity, which a Server reads as a retry of the admission it may
-    /// already have made rather than a second Prompt.
-    fn admission_failed(&mut self, prompt: &InitialPrompt) {
-        self.restore_prompt(prompt);
-        self.retry = Some(prompt.clone());
-    }
-
-    /// Puts `prompt`'s text and what is bound to it back as the draft, cursor
-    /// at its end, setting aside whatever draft stood there in history. Sent
-    /// again, it is a new Prompt.
-    fn restore_prompt(&mut self, prompt: &InitialPrompt) {
-        if !self.text.is_empty() {
-            self.push_history(HistoryEntry {
-                text: self.text.clone(),
-                bindings: self.bindings.clone(),
-            });
-        }
-        let returned = self.returned(prompt);
-        self.generation = DraftGeneration::fresh();
-        self.text = returned.text;
-        self.selection_anchor = None;
-        self.bindings = returned.bindings;
-        self.highest_image_number = self.bindings.highest_image_number();
-        self.highest_paste_number = self.bindings.highest_paste_number();
-        self.skill_issues.clear();
-        self.cursor = self.text.len();
-        self.history_position = None;
-        self.history_scratch = None;
-        self.retry = None;
-    }
-
-    fn admission_reconciled(&mut self, prompt: &InitialPrompt) {
-        self.push_returned_prompt(prompt);
-        if self
-            .retry
-            .as_ref()
-            .is_some_and(|retry| retry.id == prompt.id)
-        {
-            self.retry = None;
-        }
-    }
-
-    fn late_admission_reconciled(&mut self, prompt: &InitialPrompt) -> bool {
-        self.push_returned_prompt(prompt);
-        let restored_was_current = self
-            .retry
-            .as_ref()
-            .is_some_and(|retry| retry.id == prompt.id && self.reads_as(retry));
-        if restored_was_current {
-            self.generation = DraftGeneration::fresh();
-            self.text.clear();
-            self.selection_anchor = None;
-            self.bindings.clear();
-            self.highest_image_number = 0;
-            self.highest_paste_number = 0;
-            self.skill_issues.clear();
-            self.cursor = 0;
-            self.history_position = None;
-            self.history_scratch = None;
-        }
-        if self
-            .retry
-            .as_ref()
-            .is_some_and(|retry| retry.id == prompt.id)
-        {
-            self.retry = None;
-        }
-        restored_was_current
-    }
-
-    /// Whether the draft would be sent as the words `prompt` carries.
-    fn reads_as(&self, prompt: &InitialPrompt) -> bool {
-        self.bindings.expanded(&self.text, 0..self.text.len()) == prompt.text
-    }
-
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor]
-            .rfind('\n')
-            .map_or(0, |index| index + 1)
-    }
-
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..]
-            .find('\n')
-            .map_or(self.text.len(), |offset| self.cursor + offset)
-    }
-
-    fn leave_history_navigation(&mut self) {
-        self.history_position = None;
-        self.history_scratch = None;
-    }
-
-    fn invalidate_retry_after_edit(&mut self) {
-        if self
-            .retry
-            .as_ref()
-            .is_some_and(|retry| !self.bindings.lowers_to(&self.text, retry))
-        {
-            self.retry = None;
-        }
-    }
-
-    fn push_history(&mut self, entry: HistoryEntry) {
-        if !entry.text.is_empty() && self.history.last() != Some(&entry) {
-            self.history.push(entry);
-        }
+        self.drafts.recover_session_to_landing(session);
     }
 }

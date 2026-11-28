@@ -7,8 +7,7 @@ use ratatui::style::Style;
 use crate::theme::Theme;
 
 pub(super) use shaman_client_model::text_binding::{
-    BindingKind, BoundAttachment, SkillIssue, TextBinding, TextBindings, UnitEdge, attachment_name,
-    collapses, image_label, paste_label,
+    BindingKind, BoundAttachment, TextBinding, TextBindings, UnitEdge, attachment_name, collapses,
 };
 
 /// What the TUI draws a binding's kind in, which the model names.

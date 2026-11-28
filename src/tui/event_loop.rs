@@ -8736,7 +8736,7 @@ mod ready_event_tests {
             .cloned()
             .map_or(ComposerKey::Landing, ComposerKey::Session);
         assert_eq!(
-            run.application.state.composers.text(composer),
+            run.application.state.composers().text(composer),
             "x",
             "the keypress was handled in the same frame as the batch"
         );
@@ -8814,7 +8814,7 @@ mod ready_event_tests {
             .cloned()
             .map_or(ComposerKey::Landing, ComposerKey::Session);
         assert_eq!(
-            run.application.state.composers.text(composer),
+            run.application.state.composers().text(composer),
             "x",
             "input waiting behind the ended stream is still handled"
         );

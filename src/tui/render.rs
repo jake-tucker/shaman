@@ -38,7 +38,7 @@ use super::{
     commands::{SemanticCommandId, SemanticInvocation},
     completion::CompletionRow,
     completion_details::CompletionDetails,
-    composer::{ComposerBindings, ComposerKey, ComposerMemory},
+    composer::{ComposerBindings, ComposerKey, Composers},
     composer_menu::ComposerMenuGeometry,
     composer_top::{ComposerTop, ComposerTopLine},
     connect_overlay::{ConnectDetails, ConnectOverlay, LoginStep},
@@ -179,7 +179,7 @@ pub(super) fn render_with_slots(
     // resolves against.
     state.aside.forget_frame();
     // A frame without an editable composer must leave no pointer target.
-    state.composers.forget_frame();
+    state.composer_carets.forget_frame();
     // Strips are reserved, covered, and drawn anew by every frame, and a
     // thumbnail's click target is wherever the last frame drew it.
     state.attachment_previews.begin_frame();
@@ -298,8 +298,8 @@ pub(super) fn render_with_slots(
     } else {
         render_landing(frame, state, main, slots, theme)
     };
-    state.composers.highlight_selection(frame.buffer_mut());
-    if let Some(surface) = state.composers.selection_frame() {
+    state.composers().highlight_selection(frame.buffer_mut());
+    if let Some(surface) = state.composers().selection_frame() {
         state.selection_frames.borrow_mut().push(surface);
     }
     // A Remote that has stopped answering says so on one line directly above
@@ -7083,11 +7083,11 @@ fn render_landing(
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer.height())]).areas(area);
     let content = horizontally_inset(main, horizontal_padding(area.width));
     let key = ComposerKey::Landing;
-    let composer_text = state.composers.text(key.clone());
-    let composer_cursor = state.composers.cursor(key.clone());
-    let bindings = state.composers.bindings(key.clone());
+    let composer_text = state.composers().text(key.clone());
+    let composer_cursor = state.composers().cursor(key.clone());
+    let bindings = state.composers().bindings(key.clone());
     let attachments = state
-        .composers
+        .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
     let composer_height = composer_block_height(
         area.height,
@@ -7147,7 +7147,7 @@ fn render_landing(
         frame,
         composer_area,
         ComposerContent {
-            memory: &state.composers,
+            memory: state.composers(),
             key,
             text: composer_text,
             cursor: composer_cursor,
@@ -7238,11 +7238,11 @@ fn render_opening_session(
             .cloned()
             .expect("the opening shell is drawn for the session the route names"),
     );
-    let composer_text = state.composers.text(key.clone());
-    let composer_cursor = state.composers.cursor(key.clone());
-    let bindings = state.composers.bindings(key.clone());
+    let composer_text = state.composers().text(key.clone());
+    let composer_cursor = state.composers().cursor(key.clone());
+    let bindings = state.composers().bindings(key.clone());
     let attachments = state
-        .composers
+        .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
     let desired_composer_height = composer_block_height(
         area.height,
@@ -7295,7 +7295,7 @@ fn render_opening_session(
         frame,
         composer_area,
         ComposerContent {
-            memory: &state.composers,
+            memory: state.composers(),
             key,
             text: composer_text,
             cursor: composer_cursor,
@@ -7583,11 +7583,11 @@ fn render_session_surface(
     // stands down for a one-line way back, and Escape means leaving rather
     // than interrupting.
     let subagent_view = snapshot.session.parent.is_some();
-    let composer_text = state.composers.text(key.clone());
-    let composer_cursor = state.composers.cursor(key.clone());
-    let bindings = state.composers.bindings(key.clone());
+    let composer_text = state.composers().text(key.clone());
+    let composer_cursor = state.composers().cursor(key.clone());
+    let bindings = state.composers().bindings(key.clone());
     let attachments = state
-        .composers
+        .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
     let desired_composer_height = if subagent_view {
         1
@@ -7993,7 +7993,7 @@ fn render_session_surface(
             frame,
             composer_area,
             ComposerContent {
-                memory: &state.composers,
+                memory: state.composers(),
                 key,
                 text: composer_text,
                 cursor: composer_cursor,
@@ -8552,7 +8552,7 @@ fn transcript_viewport_height(area: Rect) -> usize {
 }
 
 struct ComposerContent<'a> {
-    memory: &'a ComposerMemory,
+    memory: Composers<'a>,
     key: ComposerKey,
     text: &'a str,
     cursor: usize,

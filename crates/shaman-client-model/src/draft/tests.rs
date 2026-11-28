@@ -1,0 +1,156 @@
+use shaman_protocol::{AttachmentId, Outlook, SessionId};
+
+use super::*;
+
+fn session() -> DraftKey {
+    DraftKey::Session(SessionReference::new(Outlook::Local, SessionId::new()))
+}
+
+fn written(drafts: &mut Drafts, key: DraftKey, text: &str) {
+    let draft = drafts.draft_mut(key);
+    let end = draft.text().len();
+    draft.replace(end..end, text).expect("the end is a span");
+}
+
+#[test]
+fn a_submitted_draft_becomes_its_prompt_and_is_emptied_under_a_new_generation() {
+    let mut drafts = Drafts::default();
+    written(&mut drafts, DraftKey::Landing, "Fix the bug");
+    let before = drafts.generation(&DraftKey::Landing);
+
+    let prompt = drafts.begin_submission(DraftKey::Landing);
+
+    assert_eq!(prompt.text, "Fix the bug");
+    assert!(drafts.is_empty(&DraftKey::Landing));
+    assert_ne!(drafts.generation(&DraftKey::Landing), before);
+}
+
+#[test]
+fn a_refused_prompt_comes_back_and_is_sent_again_under_its_identity_until_edited() {
+    let mut drafts = Drafts::default();
+    written(&mut drafts, DraftKey::Landing, "Fix the bug");
+    let prompt = drafts.begin_submission(DraftKey::Landing);
+
+    drafts.admission_failed(DraftKey::Landing, &prompt);
+    assert_eq!(drafts.text(&DraftKey::Landing), "Fix the bug");
+    assert_eq!(drafts.begin_submission(DraftKey::Landing).id, prompt.id);
+
+    drafts.admission_failed(DraftKey::Landing, &prompt);
+    written(&mut drafts, DraftKey::Landing, " now");
+    assert_ne!(drafts.begin_submission(DraftKey::Landing).id, prompt.id);
+}
+
+#[test]
+fn a_prompt_given_back_to_a_draft_being_written_waits_in_its_history() {
+    let mut drafts = Drafts::default();
+    let key = session();
+    written(&mut drafts, key.clone(), "First");
+    let first = drafts.begin_submission(key.clone());
+    written(&mut drafts, key.clone(), "Second, half written");
+
+    drafts.return_withdrawn_prompt(key.clone(), &first);
+
+    let draft = drafts.draft_mut(key);
+    assert_eq!(draft.text(), "Second, half written");
+    draft
+        .recall_previous()
+        .expect("the history holds the Prompt");
+    assert_eq!(draft.text(), "First");
+}
+
+#[test]
+fn a_withdrawn_prompt_comes_back_into_an_empty_draft_as_a_new_prompt() {
+    let mut drafts = Drafts::default();
+    let key = session();
+    written(&mut drafts, key.clone(), "Steer this way");
+    let steer = drafts.begin_submission(key.clone());
+
+    drafts.return_withdrawn_prompt(key.clone(), &steer);
+
+    assert_eq!(drafts.text(&key), "Steer this way");
+    assert_ne!(drafts.begin_submission(key).id, steer.id);
+}
+
+#[test]
+fn recalling_walks_history_and_comes_back_to_the_draft_set_aside() {
+    let mut drafts = Drafts::default();
+    let key = DraftKey::Landing;
+    for text in ["one", "two"] {
+        written(&mut drafts, key.clone(), text);
+        let prompt = drafts.begin_submission(key.clone());
+        drafts.admission_reconciled(key.clone(), key.clone(), &prompt);
+    }
+    written(&mut drafts, key.clone(), "draft");
+    let draft = drafts.draft_mut(key);
+
+    draft.recall_previous().expect("two Prompts were sent");
+    assert_eq!(draft.text(), "two");
+    draft.recall_previous().expect("one more");
+    assert_eq!(draft.text(), "one");
+    assert!(draft.is_recalling());
+    draft.recall_next().expect("the walk is under way");
+    draft.recall_next().expect("the walk is under way");
+    assert_eq!(draft.text(), "draft");
+    assert!(!draft.is_recalling());
+    assert!(draft.recall_next().is_none());
+}
+
+#[test]
+fn an_admitted_landing_draft_goes_on_under_its_session_keeping_its_generation() {
+    let mut drafts = Drafts::default();
+    written(&mut drafts, DraftKey::Landing, "Begin");
+    let prompt = drafts.begin_submission(DraftKey::Landing);
+    written(&mut drafts, DraftKey::Landing, "typed while waiting");
+    let generation = drafts.generation(&DraftKey::Landing);
+    let key = session();
+
+    drafts.admission_reconciled(DraftKey::Landing, key.clone(), &prompt);
+
+    assert!(!drafts.holds(&DraftKey::Landing));
+    assert_eq!(drafts.text(&key), "typed while waiting");
+    assert_eq!(drafts.generation(&key), generation);
+}
+
+#[test]
+fn a_late_admission_empties_the_draft_still_reading_as_the_refused_prompt() {
+    let mut drafts = Drafts::default();
+    let key = session();
+    written(&mut drafts, key.clone(), "Again");
+    let prompt = drafts.begin_submission(key.clone());
+    drafts.admission_failed(key.clone(), &prompt);
+
+    assert!(drafts.late_admission_reconciled(key.clone(), key.clone(), &prompt));
+    assert!(drafts.is_empty(&key));
+}
+
+#[test]
+fn an_attachment_takes_the_next_label_and_its_upload_describes_it() {
+    let mut drafts = Drafts::default();
+    let id = AttachmentId::new("image");
+    let draft = drafts.draft_mut(DraftKey::Landing);
+
+    let end = draft
+        .insert_attachment(0..0, id.clone())
+        .expect("an empty span");
+
+    assert_eq!(draft.text(), "[Image 1] ");
+    assert_eq!(end, draft.text().len());
+    assert_eq!(
+        drafts.bound_attachments(&DraftKey::Landing),
+        vec![id.clone()]
+    );
+    let binding = drafts.begin_submission(DraftKey::Landing).attachments;
+    assert_eq!(binding[0].attachment_id, id);
+    assert!(
+        drafts.uploaded(&binding).is_empty(),
+        "nothing was uploaded by this client"
+    );
+}
+
+#[test]
+fn an_edit_outside_the_text_leaves_the_draft_as_it_was() {
+    let mut drafts = Drafts::default();
+    let draft = drafts.draft_mut(DraftKey::Landing);
+    assert_eq!(draft.replace(3..4, "x"), None);
+    assert_eq!(draft.text(), "");
+}
