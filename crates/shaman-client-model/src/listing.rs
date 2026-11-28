@@ -493,7 +493,7 @@ impl SessionListing {
 
     /// Asks one named Origin for its Sessions, leaving every other Origin's
     /// request conversation and rows alone.
-    pub fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.sessions.clear();

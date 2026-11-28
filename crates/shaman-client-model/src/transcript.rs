@@ -19,7 +19,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::{
-    cell::{Ref, RefCell},
+    cell::RefCell,
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::atomic::{AtomicU64, Ordering},
@@ -164,15 +164,6 @@ pub enum FoldStep {
     Peek,
     /// Everything stored.
     Expanded,
-}
-
-/// The disclosure grammar and rendered state a projected unit reports to
-/// pointer handling. Binary units need to distinguish a genuinely open
-/// header from a folded row that happens to have nothing to hide.
-#[derive(Clone, Copy, Debug)]
-pub enum FoldDisclosure {
-    Binary { folded: bool },
-    Staged(FoldStep),
 }
 
 /// One client's Fold state for one Session's Transcript: the posture the view
@@ -734,8 +725,11 @@ struct TurnEntry {
 /// the Turn Folds, once to plan the units, and the two must agree on which
 /// entries are there to be read.
 struct TranscriptContent<'a> {
-    messages: HashMap<MessageId, &'a Message>,
-    activities: HashMap<ActivityId, &'a Activity>,
+    snapshot: &'a SessionSnapshot,
+    /// Where each Message and Activity stands in the snapshot's lists, which
+    /// is how a kept plan names what each unit holds.
+    messages: HashMap<MessageId, usize>,
+    activities: HashMap<ActivityId, usize>,
     /// Which kinds of Activity this reader is shown, which the lookup answers
     /// alongside every other reason an entry draws nothing.
     visibility: ActivityVisibility,
@@ -744,16 +738,19 @@ struct TranscriptContent<'a> {
 impl<'a> TranscriptContent<'a> {
     fn of(snapshot: &'a SessionSnapshot, visibility: ActivityVisibility) -> Self {
         Self {
+            snapshot,
             visibility,
             messages: snapshot
                 .messages
                 .iter()
-                .map(|message| (message.id, message))
+                .enumerate()
+                .map(|(index, message)| (message.id, index))
                 .collect(),
             activities: snapshot
                 .activities
                 .iter()
-                .map(|activity| (activity.id(), activity))
+                .enumerate()
+                .map(|(index, activity)| (activity.id(), index))
                 .collect(),
         }
     }
@@ -765,17 +762,19 @@ impl<'a> TranscriptContent<'a> {
     /// one of the entries a reader sees, so both are answered here.
     fn entry(&self, item: &TranscriptItem) -> Option<TranscriptEntry<'a>> {
         match item {
-            TranscriptItem::Message { message_id } => self
-                .messages
-                .get(message_id)
-                .copied()
-                .map(TranscriptEntry::Message),
-            TranscriptItem::Activity { activity_id } => self
-                .activities
-                .get(activity_id)
-                .copied()
-                .filter(|activity| !transcript_shows_nothing(activity, self.visibility))
-                .map(TranscriptEntry::Activity),
+            TranscriptItem::Message { message_id } => {
+                let index = *self.messages.get(message_id)?;
+                Some(TranscriptEntry::Message(
+                    index,
+                    &self.snapshot.messages[index],
+                ))
+            }
+            TranscriptItem::Activity { activity_id } => {
+                let index = *self.activities.get(activity_id)?;
+                let activity = &self.snapshot.activities[index];
+                (!transcript_shows_nothing(activity, self.visibility))
+                    .then_some(TranscriptEntry::Activity(index, activity))
+            }
             TranscriptItem::Unknown => None,
         }
     }
@@ -850,11 +849,12 @@ pub fn reasoning_heading(title: Option<&str>) -> Option<&str> {
     title.filter(|title| !title.trim().is_empty())
 }
 
-/// One Transcript entry resolved to the content it names.
+/// One Transcript entry resolved to the content it names, with where that
+/// stands in the snapshot's list of its kind.
 #[derive(Clone, Copy, Debug)]
 enum TranscriptEntry<'a> {
-    Message(&'a Message),
-    Activity(&'a Activity),
+    Message(usize, &'a Message),
+    Activity(usize, &'a Activity),
 }
 
 impl TranscriptEntry<'_> {
@@ -863,7 +863,7 @@ impl TranscriptEntry<'_> {
     /// belongs to no Turn, so no fold covers it.
     fn in_turn(self) -> Option<TurnEntry> {
         Some(match self {
-            Self::Message(message) => TurnEntry {
+            Self::Message(_, message) => TurnEntry {
                 turn_id: message.turn_id,
                 role: match message.role {
                     MessageRole::User => TurnEntryRole::UserMessage,
@@ -876,7 +876,7 @@ impl TranscriptEntry<'_> {
                     MessageRole::Unknown => TurnEntryRole::Work,
                 },
             },
-            Self::Activity(activity) => TurnEntry {
+            Self::Activity(_, activity) => TurnEntry {
                 turn_id: activity.turn_id()?,
                 role: match activity {
                     Activity::Error { .. } => TurnEntryRole::Error,
@@ -1065,13 +1065,14 @@ impl GroupableKind {
     /// onto its members in the order they happened, each as its own unit, so
     /// a member's Fold, its cached lines, and its click target need no
     /// Group-specific machinery. A sort whose expansion is the header's own
-    /// content plans nothing here and renders it in [`render_group`] instead.
-    fn expansion_units<'a>(self, members: &[&'a Activity]) -> Vec<TranscriptUnit<'a>> {
+    /// content plans nothing here and a Client draws it with the Group's
+    /// header instead.
+    fn expansion_units(self, members: &[usize]) -> Vec<PlannedUnit> {
         match self {
             Self::Work => members
                 .iter()
                 .copied()
-                .map(TranscriptUnit::GroupMember)
+                .map(PlannedUnit::GroupMember)
                 .collect(),
             // A Reasoning Group opens straight onto its members' prose with no
             // per-member fold stage to keep state for, so the whole expansion
@@ -1084,13 +1085,73 @@ impl GroupableKind {
 /// The run of adjacent Activities a walk is gathering: the sort of Group they
 /// form and the members so far. A run only ever holds one sort, because an
 /// Activity of another ends it before starting its own.
-struct GroupRun<'a> {
+struct GroupRun {
     kind: GroupableKind,
     /// Whether an expanded Turn Fold disclosed the run's members, which the
     /// whole run shares: a run never spans a fold boundary, so its Group and
     /// every unit it opens onto sit in one gutter.
     disclosed: bool,
-    members: Vec<&'a Activity>,
+    /// The first member, which names the Group the reader opens and closes.
+    leader: ActivityId,
+    members: Vec<usize>,
+}
+
+/// One unit of a plan as it is kept: each entry it holds by where that stands
+/// in the snapshot's list of its kind, since what it holds belongs to the
+/// snapshot rather than to the plan. [`PlannedUnit::resolve`] reads it back
+/// as the [`TranscriptUnit`] it stands for.
+#[derive(Clone, Debug)]
+enum PlannedUnit {
+    Message(usize),
+    Activity(usize),
+    Group {
+        kind: GroupableKind,
+        members: Vec<usize>,
+        expanded: bool,
+    },
+    GroupMember(usize),
+    TurnMember(Box<PlannedUnit>),
+    TurnFold(TurnMarker),
+}
+
+impl PlannedUnit {
+    /// The unit this stands for in `snapshot`, the one it was planned over.
+    /// A unit naming what the snapshot does not hold resolves to nothing,
+    /// which only a plan kept past its snapshot could ask for.
+    fn resolve<'a>(&self, snapshot: &'a SessionSnapshot) -> Option<TranscriptUnit<'a>> {
+        let activity = |index: &usize| snapshot.activities.get(*index);
+        Some(match self {
+            Self::Message(index) => {
+                TranscriptUnit::Message(snapshot.messages.get(*index)?, snapshot.session.parent)
+            }
+            Self::Activity(index) => TranscriptUnit::Activity(activity(index)?),
+            Self::Group {
+                kind,
+                members,
+                expanded,
+            } => TranscriptUnit::Group {
+                kind: *kind,
+                members: members.iter().map(activity).collect::<Option<Vec<_>>>()?,
+                expanded: *expanded,
+            },
+            Self::GroupMember(index) => TranscriptUnit::GroupMember(activity(index)?),
+            Self::TurnMember(unit) => TranscriptUnit::TurnMember(Box::new(unit.resolve(snapshot)?)),
+            Self::TurnFold(marker) => TranscriptUnit::TurnFold(*marker),
+        })
+    }
+
+    /// The Active command or Tool Call this unit draws as a row of its own,
+    /// which is one a reader can see stream.
+    fn streams_where_seen(&self, snapshot: &SessionSnapshot) -> Option<ActivityId> {
+        match self {
+            Self::Activity(index) | Self::GroupMember(index) => {
+                let activity = snapshot.activities.get(*index)?;
+                streams_live_output(activity).then(|| activity.id())
+            }
+            Self::TurnMember(unit) => unit.streams_where_seen(snapshot),
+            _ => None,
+        }
+    }
 }
 
 /// Walks a Session's transcript into the units a view draws. Which entries
@@ -1098,15 +1159,15 @@ struct GroupRun<'a> {
 /// into one stays a change to this walk rather than to drawing or layout.
 /// The Prompts not yet delivered follow every unit it plans, so they are not
 /// its to walk: [`TranscriptPlanner::units`] sets them after the plan.
-fn plan_units<'a>(
-    snapshot: &'a SessionSnapshot,
+fn plan_units(
+    snapshot: &SessionSnapshot,
     disclosure: TranscriptDisclosure<'_>,
-) -> Vec<TranscriptUnit<'a>> {
+) -> Vec<PlannedUnit> {
     let groups = disclosure.groups;
     let content = TranscriptContent::of(snapshot, disclosure.visibility);
     let folding = TurnFolding::plan(snapshot, &content, disclosure.turns);
     let mut units = Vec::with_capacity(snapshot.transcript.len());
-    let mut run: Option<GroupRun<'a>> = None;
+    let mut run: Option<GroupRun> = None;
     // A transcript entry the Transcript shows nothing for projects nothing
     // rather than a gap, so it does not end a run either: the entries around
     // it are still adjacent as presented. An entry a Turn Fold hides projects
@@ -1114,7 +1175,7 @@ fn plan_units<'a>(
     for (position, item) in snapshot.transcript_in_reading_order() {
         if let Some(marker) = folding.marker_at(position) {
             close_run(&mut units, &mut run, groups);
-            units.push(TranscriptUnit::TurnFold(marker));
+            units.push(PlannedUnit::TurnFold(marker));
         }
         if folding.hides(position) {
             continue;
@@ -1130,14 +1191,11 @@ fn plan_units<'a>(
             close_run(&mut units, &mut run, groups);
         }
         match entry {
-            TranscriptEntry::Message(message) => {
+            TranscriptEntry::Message(index, _) => {
                 close_run(&mut units, &mut run, groups);
-                units.push(in_turn_gutter(
-                    TranscriptUnit::Message(message, snapshot.session.parent),
-                    disclosed,
-                ));
+                units.push(in_turn_gutter(PlannedUnit::Message(index), disclosed));
             }
-            TranscriptEntry::Activity(activity) => match GroupableKind::joined_by(activity)
+            TranscriptEntry::Activity(index, activity) => match GroupableKind::joined_by(activity)
                 .filter(|_| disclosure.grouping == Grouping::Formed)
             {
                 Some(kind) => {
@@ -1147,17 +1205,15 @@ fn plan_units<'a>(
                     run.get_or_insert(GroupRun {
                         kind,
                         disclosed,
+                        leader: activity.id(),
                         members: Vec::new(),
                     })
                     .members
-                    .push(activity);
+                    .push(index);
                 }
                 None => {
                     close_run(&mut units, &mut run, groups);
-                    units.push(in_turn_gutter(
-                        TranscriptUnit::Activity(activity),
-                        disclosed,
-                    ));
+                    units.push(in_turn_gutter(PlannedUnit::Activity(index), disclosed));
                 }
             },
         }
@@ -1169,30 +1225,28 @@ fn plan_units<'a>(
 /// Ends the run in progress, which becomes one Group however few members it
 /// holds: collapsed it is its header alone — every member, running or not,
 /// hidden behind it — and expanded it is its header followed by whatever its
-/// kind opens onto.
-fn close_run<'a>(
-    units: &mut Vec<TranscriptUnit<'a>>,
-    run: &mut Option<GroupRun<'a>>,
-    groups: &TranscriptGroups,
-) {
+/// kind opens onto. A run is begun with its first member, so no Group is ever
+/// empty.
+fn close_run(units: &mut Vec<PlannedUnit>, run: &mut Option<GroupRun>, groups: &TranscriptGroups) {
     let Some(GroupRun {
         kind,
         disclosed,
+        leader,
         members,
     }) = run.take()
     else {
         return;
     };
     let mut closed = Vec::new();
-    if groups.is_collapsed(members[0].id()) {
-        closed.push(TranscriptUnit::Group {
+    if groups.is_collapsed(leader) {
+        closed.push(PlannedUnit::Group {
             kind,
             members,
             expanded: false,
         });
     } else {
         let expansion = kind.expansion_units(&members);
-        closed.push(TranscriptUnit::Group {
+        closed.push(PlannedUnit::Group {
             kind,
             members,
             expanded: true,
@@ -1208,9 +1262,9 @@ fn close_run<'a>(
 
 /// Seats a unit in the member gutter when an expanded Turn Fold disclosed it,
 /// and leaves it standalone otherwise, so every planning path speaks one rule.
-fn in_turn_gutter(unit: TranscriptUnit<'_>, disclosed: bool) -> TranscriptUnit<'_> {
+fn in_turn_gutter(unit: PlannedUnit, disclosed: bool) -> PlannedUnit {
     if disclosed {
-        TranscriptUnit::TurnMember(Box::new(unit))
+        PlannedUnit::TurnMember(Box::new(unit))
     } else {
         unit
     }
@@ -1227,6 +1281,9 @@ fn in_turn_gutter(unit: TranscriptUnit<'_>, disclosed: bool) -> TranscriptUnit<'
 /// waits to grow into its live tail. Both readings come from one plan. What a
 /// Client counts in wrapped rows, and the cache of its drawing, are its own
 /// and are kept beside this rather than in it.
+///
+/// No reading lends out what the planner keeps, so a Client may hold one
+/// reading while it asks for another.
 #[derive(Clone, Debug, Default)]
 pub struct TranscriptPlanner {
     planned: RefCell<Option<TranscriptPlan>>,
@@ -1275,118 +1332,13 @@ impl PlanKey {
     }
 }
 
-/// One plan as it is kept: each unit by the ids of what it holds, since what
-/// it holds belongs to the snapshot rather than to the plan, and the readings
-/// that would otherwise walk it again.
+/// One plan as it is kept, with the reading that would otherwise walk it
+/// again on every tick.
 #[derive(Clone, Debug)]
 struct TranscriptPlan {
     key: PlanKey,
     units: Vec<PlannedUnit>,
     live_outputs: HashSet<ActivityId>,
-}
-
-/// A [`TranscriptUnit`] held by the ids of the entries it names.
-#[derive(Clone, Debug)]
-enum PlannedUnit {
-    Message(MessageId),
-    Activity(ActivityId),
-    Group {
-        kind: GroupableKind,
-        members: Vec<ActivityId>,
-        expanded: bool,
-    },
-    GroupMember(ActivityId),
-    TurnMember(Box<PlannedUnit>),
-    TurnFold(TurnMarker),
-}
-
-impl PlannedUnit {
-    fn of(unit: &TranscriptUnit<'_>) -> Self {
-        match unit {
-            TranscriptUnit::Message(message, _) => Self::Message(message.id),
-            TranscriptUnit::Activity(activity) => Self::Activity(activity.id()),
-            TranscriptUnit::Group {
-                kind,
-                members,
-                expanded,
-            } => Self::Group {
-                kind: *kind,
-                members: members.iter().map(|member| member.id()).collect(),
-                expanded: *expanded,
-            },
-            TranscriptUnit::GroupMember(activity) => Self::GroupMember(activity.id()),
-            TranscriptUnit::TurnMember(unit) => Self::TurnMember(Box::new(Self::of(unit))),
-            TranscriptUnit::TurnFold(marker) => Self::TurnFold(*marker),
-            TranscriptUnit::Provisional(_) => {
-                unreachable!("the walk plans no Prompt that is not yet delivered")
-            }
-        }
-    }
-
-    /// The unit this stands for in `snapshot`, the one it was planned over.
-    /// A unit naming what the snapshot does not hold resolves to nothing,
-    /// which only a plan kept past its snapshot could ask for.
-    fn resolve<'a>(
-        &self,
-        snapshot: &'a SessionSnapshot,
-        entries: &Entries<'a>,
-    ) -> Option<TranscriptUnit<'a>> {
-        Some(match self {
-            Self::Message(id) => {
-                TranscriptUnit::Message(entries.message(id)?, snapshot.session.parent)
-            }
-            Self::Activity(id) => TranscriptUnit::Activity(entries.activity(id)?),
-            Self::Group {
-                kind,
-                members,
-                expanded,
-            } => TranscriptUnit::Group {
-                kind: *kind,
-                members: members
-                    .iter()
-                    .map(|member| entries.activity(member))
-                    .collect::<Option<Vec<_>>>()?,
-                expanded: *expanded,
-            },
-            Self::GroupMember(id) => TranscriptUnit::GroupMember(entries.activity(id)?),
-            Self::TurnMember(unit) => {
-                TranscriptUnit::TurnMember(Box::new(unit.resolve(snapshot, entries)?))
-            }
-            Self::TurnFold(marker) => TranscriptUnit::TurnFold(*marker),
-        })
-    }
-}
-
-/// A snapshot's Messages and Activities by id, which a kept plan's units are
-/// resolved through.
-struct Entries<'a> {
-    messages: HashMap<MessageId, &'a Message>,
-    activities: HashMap<ActivityId, &'a Activity>,
-}
-
-impl<'a> Entries<'a> {
-    fn of(snapshot: &'a SessionSnapshot) -> Self {
-        Self {
-            messages: snapshot
-                .messages
-                .iter()
-                .map(|message| (message.id, message))
-                .collect(),
-            activities: snapshot
-                .activities
-                .iter()
-                .map(|activity| (activity.id(), activity))
-                .collect(),
-        }
-    }
-
-    fn message(&self, id: &MessageId) -> Option<&'a Message> {
-        self.messages.get(id).copied()
-    }
-
-    fn activity(&self, id: &ActivityId) -> Option<&'a Activity> {
-        self.activities.get(id).copied()
-    }
 }
 
 impl TranscriptPlanner {
@@ -1401,20 +1353,16 @@ impl TranscriptPlanner {
         provisional: &[&'a PendingPrompt],
         disclosure: TranscriptDisclosure<'_>,
     ) -> Vec<TranscriptUnit<'a>> {
-        let plan = self.planned(generation, snapshot, disclosure);
-        let entries = Entries::of(snapshot);
-        let mut units = Vec::with_capacity(plan.units.len() + provisional.len());
-        units.extend(
-            plan.units
-                .iter()
-                .filter_map(|unit| unit.resolve(snapshot, &entries)),
-        );
-        units.extend(
-            provisional
-                .iter()
-                .map(|pending| TranscriptUnit::Provisional(pending)),
-        );
-        units
+        self.with_plan(generation, snapshot, disclosure, |plan| {
+            let mut units = Vec::with_capacity(plan.units.len() + provisional.len());
+            units.extend(plan.units.iter().filter_map(|unit| unit.resolve(snapshot)));
+            units.extend(
+                provisional
+                    .iter()
+                    .map(|pending| TranscriptUnit::Provisional(pending)),
+            );
+            units
+        })
     }
 
     /// The Active commands and Tool Calls a reader can see stream in
@@ -1429,9 +1377,9 @@ impl TranscriptPlanner {
         generation: u64,
         snapshot: &SessionSnapshot,
         disclosure: TranscriptDisclosure<'_>,
-    ) -> Ref<'_, HashSet<ActivityId>> {
-        Ref::map(self.planned(generation, snapshot, disclosure), |plan| {
-            &plan.live_outputs
+    ) -> HashSet<ActivityId> {
+        self.with_plan(generation, snapshot, disclosure, |plan| {
+            plan.live_outputs.clone()
         })
     }
 
@@ -1442,44 +1390,33 @@ impl TranscriptPlanner {
         self.plans.get()
     }
 
-    fn planned(
+    /// Reads the plan for `snapshot` under `disclosure`, planning it first
+    /// where the plan kept was made from anything else. The plan is lent to
+    /// `read` alone, so nothing borrowed from it outlives the call.
+    fn with_plan<T>(
         &self,
         generation: u64,
         snapshot: &SessionSnapshot,
         disclosure: TranscriptDisclosure<'_>,
-    ) -> Ref<'_, TranscriptPlan> {
+        read: impl FnOnce(&TranscriptPlan) -> T,
+    ) -> T {
         let key = PlanKey::of(generation, snapshot, disclosure);
-        let kept = self
-            .planned
-            .borrow()
-            .as_ref()
-            .is_some_and(|plan| plan.key == key);
-        if !kept {
+        let mut planned = self.planned.borrow_mut();
+        if planned.as_ref().is_none_or(|plan| plan.key != key) {
             #[cfg(any(test, feature = "test-support"))]
             self.plans.set(self.plans.get() + 1);
             let units = plan_units(snapshot, disclosure);
-            let live_outputs = units.iter().filter_map(streams_where_seen).collect();
-            *self.planned.borrow_mut() = Some(TranscriptPlan {
+            let live_outputs = units
+                .iter()
+                .filter_map(|unit| unit.streams_where_seen(snapshot))
+                .collect();
+            *planned = Some(TranscriptPlan {
                 key,
-                units: units.iter().map(PlannedUnit::of).collect(),
+                units,
                 live_outputs,
             });
         }
-        Ref::map(self.planned.borrow(), |plan| {
-            plan.as_ref().expect("the transcript was just planned")
-        })
-    }
-}
-
-/// The Active command or Tool Call a unit draws as a row of its own, which is
-/// one a reader can see stream.
-fn streams_where_seen(unit: &TranscriptUnit<'_>) -> Option<ActivityId> {
-    match unit {
-        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
-            streams_live_output(activity).then(|| activity.id())
-        }
-        TranscriptUnit::TurnMember(unit) => streams_where_seen(unit),
-        _ => None,
+        read(planned.as_ref().expect("the transcript was just planned"))
     }
 }
 

@@ -5,10 +5,11 @@
 use std::path::Path;
 
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, FoldPosture, GroupPosture, InitialPrompt, Message,
-    MessageId, MessageRole, MessageStatus, PromptId, ReasoningVisibility, Session, SessionRevision,
-    SessionSnapshot, SessionTimestamp, TranscriptItem, TranscriptSettings, Turn, TurnId,
-    TurnStatus, Workspace,
+    Activity, ActivityId, ActivityStatus, Author, FoldPosture, GroupPosture, InitialPrompt,
+    Message, MessageId, MessageRole, MessageStatus, PromptId, QuestionnaireId, ReasoningVisibility,
+    Session, SessionId, SessionRevision, SessionSnapshot, SessionTimestamp, TranscriptItem,
+    TranscriptSettings, Turn, TurnId, TurnStatus, Workspace,
+    questionnaire::{Questionnaire, QuestionnaireOutcome},
 };
 
 use super::{
@@ -114,8 +115,17 @@ fn session(status: TurnStatus, entries: Vec<Entry>) -> SessionSnapshot {
 enum Entry {
     User(&'static str),
     Agent(&'static str),
+    /// A Message a Sidekick sent on the user's behalf from its Session.
+    SidekickMessage(SessionId),
     Command(&'static str, ActivityStatus),
     Reasoning(&'static str),
+    Error(&'static str),
+    /// A Subagent's row, leading into its child Session.
+    Subagent(SessionId),
+    /// The row recording a Sidekick began a Subsession.
+    Subsession(SessionId),
+    /// A Questionnaire the Sidekick of that Session answered for the user.
+    SidekickAnswer(SessionId),
 }
 
 enum Built {
@@ -125,7 +135,7 @@ enum Built {
 
 impl Entry {
     fn build(self, turn_id: TurnId) -> Built {
-        let message = |role, content: &str| {
+        let message = |role, content: &str, author| {
             Built::Message(Message {
                 id: MessageId::new(),
                 turn_id,
@@ -136,12 +146,56 @@ impl Entry {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 truncated: false,
-                author: None,
+                author,
             })
         };
         match self {
-            Self::User(content) => message(MessageRole::User, content),
-            Self::Agent(content) => message(MessageRole::Agent, content),
+            Self::User(content) => message(MessageRole::User, content, None),
+            Self::Agent(content) => message(MessageRole::Agent, content, None),
+            Self::SidekickMessage(sidekick) => message(
+                MessageRole::User,
+                "Carry on",
+                Some(sidekick_author(sidekick)),
+            ),
+            Self::Error(text) => Built::Activity(Activity::Error {
+                id: ActivityId::new(),
+                turn_id,
+                text: text.to_owned(),
+            }),
+            Self::Subagent(session_id) => Built::Activity(Activity::Subagent {
+                id: ActivityId::new(),
+                turn_id,
+                status: ActivityStatus::Completed,
+                name: "explorer".to_owned(),
+                description: "Look around".to_owned(),
+                model: None,
+                session_id,
+                brokered: false,
+                duration_ms: None,
+                delegated_at: None,
+            }),
+            Self::Subsession(session_id) => Built::Activity(Activity::Subsession {
+                id: ActivityId::new(),
+                turn_id,
+                session_id,
+                origin: None,
+                origin_fingerprint: None,
+                title: "A side quest".to_owned(),
+                prompt: "Go and look".to_owned(),
+            }),
+            Self::SidekickAnswer(sidekick) => Built::Activity(Activity::Questionnaire {
+                id: ActivityId::new(),
+                turn_id,
+                questionnaire: Questionnaire {
+                    id: QuestionnaireId::new(),
+                    questions: Vec::new(),
+                },
+                outcome: QuestionnaireOutcome::Answered,
+                answer: None,
+                author: Some(sidekick_author(sidekick)),
+                asked_at: None,
+                settled_at: None,
+            }),
             Self::Command(command, status) => Built::Activity(Activity::Command {
                 id: ActivityId::new(),
                 turn_id,
@@ -162,6 +216,13 @@ impl Entry {
                 duration_ms: Some(200),
             }),
         }
+    }
+}
+
+fn sidekick_author(session_id: SessionId) -> Author {
+    Author::Sidekick {
+        session_id,
+        title: "Sidekick".to_owned(),
     }
 }
 
@@ -489,6 +550,127 @@ fn the_plan_is_kept_until_the_transcript_or_what_it_is_laid_out_by_moves() {
         4,
         "a replaced snapshot plans afresh whatever its revision"
     );
+
+    view.settings.groups = GroupPosture::Off;
+    assert_eq!(
+        planner.units(1, &snapshot, &[], view.disclosure()).len(),
+        2,
+        "turning grouping off lays each command out alone"
+    );
+    assert_eq!(planner.plans(), 5, "a change of grouping plans afresh");
+
+    let mut elsewhere = snapshot.clone();
+    elsewhere.session.id = SessionId::new();
+    planner.units(1, &elsewhere, &[], view.disclosure());
+    assert_eq!(
+        planner.plans(),
+        6,
+        "another Session at the same generation and revision plans afresh"
+    );
+}
+
+#[test]
+fn a_reading_held_does_not_stop_the_plan_moving() {
+    let snapshot = session(
+        TurnStatus::Active,
+        vec![
+            Entry::Command("cargo build", ActivityStatus::Completed),
+            Entry::Command("cargo test", ActivityStatus::Active),
+        ],
+    );
+    let mut view = View::opening_at(GroupPosture::Collapsed);
+    let planner = TranscriptPlanner::default();
+    let held = planner.live_outputs(0, &snapshot, view.disclosure());
+
+    view.groups.expand(snapshot.activities[0].id());
+    let units = planner.units(0, &snapshot, &[], view.disclosure());
+
+    assert!(held.is_empty());
+    assert_eq!(units.len(), 3, "the Group opened onto its members");
+}
+
+#[test]
+fn a_unit_that_leads_into_a_session_carries_it_in_its_key() {
+    let (child, subsession, sidekick) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let snapshot = session(
+        TurnStatus::Active,
+        vec![
+            Entry::SidekickMessage(sidekick),
+            Entry::Subagent(child),
+            Entry::Subsession(subsession),
+            Entry::SidekickAnswer(sidekick),
+        ],
+    );
+    let view = View::opening_at(GroupPosture::Collapsed);
+    let pending = PendingPrompt {
+        prompt: InitialPrompt {
+            id: PromptId::new(),
+            text: "And then".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        author: Some(sidekick_author(sidekick)),
+    };
+    let units = TranscriptPlanner::default().units(0, &snapshot, &[&pending], view.disclosure());
+
+    let rows = activity_ids(&snapshot);
+    assert_eq!(
+        keys(&units),
+        vec![
+            UnitKey::SidekickMessage {
+                message: message_ids(&snapshot)[0],
+                sidekick,
+            },
+            UnitKey::Subagent {
+                row: rows[0],
+                session_id: child,
+            },
+            UnitKey::Subsession {
+                row: rows[1],
+                session_id: subsession,
+            },
+            UnitKey::SidekickAnswer {
+                row: rows[2],
+                sidekick,
+            },
+            UnitKey::SidekickPrompt {
+                prompt: pending.prompt.id,
+                sidekick,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_failed_turn_keeps_the_error_it_ended_on_outside_its_fold() {
+    let snapshot = session(
+        TurnStatus::Failed,
+        vec![
+            Entry::User("Build it"),
+            Entry::Error("first attempt failed"),
+            Entry::Command("cargo build", ActivityStatus::Failed),
+            Entry::Error("the build failed"),
+            Entry::Agent("I could not build it."),
+        ],
+    );
+    let view = View::opening_at(GroupPosture::Collapsed);
+    let units = TranscriptPlanner::default().units(0, &snapshot, &[], view.disclosure());
+
+    let (messages, activities) = (message_ids(&snapshot), activity_ids(&snapshot));
+    assert_eq!(
+        keys(&units),
+        vec![
+            UnitKey::Message(messages[0]),
+            UnitKey::TurnFold(snapshot.turns[0].id),
+            UnitKey::Activity(activities[2]),
+            UnitKey::Message(messages[1]),
+        ],
+        "the Errors it worked past fold away with its work, and the last stays in sight"
+    );
+    let TranscriptUnit::TurnFold(marker) = units[1] else {
+        unreachable!("the plan's second unit is the Turn's marker")
+    };
+    assert_eq!(marker.outcome, SettledTurn::Failed);
 }
 
 #[test]
