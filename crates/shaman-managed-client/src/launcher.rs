@@ -432,6 +432,15 @@ impl StartupError {
     pub fn failure(&self) -> StartupFailure {
         self.failure
     }
+
+    /// A connect's failure for `failure`, saying `message`, as a test of a client stands one in.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn standing_in(failure: StartupFailure, message: impl Into<String>) -> Self {
+        Self {
+            failure,
+            message: message.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for StartupError {
