@@ -47,10 +47,10 @@ fn open_on(session: &SessionSnapshot) -> ClientModel {
 /// Lands `session` on the open Session as its stream would, and settles what
 /// this Client asked of it.
 fn land(model: &mut ClientModel, session: SessionSnapshot) {
-    model
+    let taken = model
         .take_session_event(SessionEvent::snapshot(session))
         .expect("a snapshot lands");
-    model.reconcile_submissions();
+    model.reconcile_submissions(&taken);
 }
 
 /// `session` again, a revision on, holding `prompt` as `status`.

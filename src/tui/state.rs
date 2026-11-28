@@ -21,6 +21,7 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
+    agent_selection::SelectionAsk,
     client::ClientModel,
     connection::Lifecycle,
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
@@ -708,16 +709,6 @@ pub struct TuiState {
     /// so another ready event cannot silently cancel the redraw it is owed.
     opening_loading: OpeningLoadingState,
     workspace_paths: HashMap<Outlook, crate::protocol::WorkspacePaths>,
-    outlook_landing_selections: HashMap<Outlook, Option<AgentSelection>>,
-    landing_agent_selection: Option<AgentSelection>,
-    confirmed_landing_agent_selection: Option<AgentSelection>,
-    pending_landing_agent_selection: Option<AgentSelection>,
-    queued_landing_agent_selection: Option<AgentSelection>,
-    pending_agent_selection: Option<PendingAgentSelection>,
-    /// Newest complete Agent Selection awaiting the in-flight request; rapid
-    /// cycles coalesce here so transport stays serialized per Session.
-    queued_agent_selection: Option<(SessionReference, AgentSelection)>,
-    confirmed_agent_selection: Option<(SessionReference, AgentSelection)>,
     pub(super) command_mode: CommandMode,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
@@ -818,13 +809,6 @@ enum OutlookTurn {
         fallback_workspace: Workspace,
         fallback_execution_directory: Option<PathBuf>,
     },
-}
-
-#[derive(Clone, Debug)]
-struct PendingAgentSelection {
-    session: SessionReference,
-    operation_id: AgentSelectionOperationId,
-    selection: AgentSelection,
 }
 
 pub(super) use shaman_client_model::submission::{
@@ -940,14 +924,6 @@ impl TuiState {
             dismissed_interventions: HashMap::new(),
             opening_loading: OpeningLoadingState::Inactive,
             workspace_paths: HashMap::new(),
-            outlook_landing_selections: HashMap::from([(Outlook::Local, None)]),
-            landing_agent_selection: None,
-            confirmed_landing_agent_selection: None,
-            pending_landing_agent_selection: None,
-            queued_landing_agent_selection: None,
-            pending_agent_selection: None,
-            queued_agent_selection: None,
-            confirmed_agent_selection: None,
             command_mode: CommandMode::Composer,
             composer_completion: ComposerCompletion::default(),
             composer_menu: ComposerMenu::default(),
@@ -1261,10 +1237,7 @@ impl TuiState {
                 Sidebar::adopt_outlook_from_row,
             ),
         };
-        self.outlook_landing_selections.insert(
-            self.model.outlook().clone(),
-            self.landing_agent_selection.clone(),
-        );
+        self.model.remember_landing_selection();
         self.model.turn_to(outlook.clone());
         // The Usage Metrics view stays open over the turn, reading anew what
         // it showed of the Server turned from.
@@ -1294,17 +1267,7 @@ impl TuiState {
         self.leave_landing_attachments_behind();
         self.model.block_session_events();
         self.model.forget_submissions_in_flight();
-        self.pending_agent_selection = None;
-        self.queued_agent_selection = None;
-        self.confirmed_agent_selection = None;
-        self.landing_agent_selection = self
-            .outlook_landing_selections
-            .get(&outlook)
-            .cloned()
-            .flatten();
-        self.confirmed_landing_agent_selection = self.landing_agent_selection.clone();
-        self.pending_landing_agent_selection = None;
-        self.queued_landing_agent_selection = None;
+        self.model.resume_landing_selection();
         self.skill_catalog = None;
         self.model_picker.adopt_outlook(outlook.clone());
         self.model_options = ModelOptions::default();
@@ -2116,7 +2079,7 @@ impl TuiState {
         self.outlook_workspaces.remove(outlook);
         self.outlook_execution_directories.remove(outlook);
         self.outlook_execution_checkouts.remove(outlook);
-        self.outlook_landing_selections.remove(outlook);
+        self.model.forget_landing_selection(outlook);
         self.workspace_paths.remove(outlook);
         self.remembered_execution_directories
             .retain(|(origin, _), _| origin != outlook);
@@ -2456,8 +2419,6 @@ impl TuiState {
                 }
                 self.workspace_paths
                     .insert(Outlook::Local, health.workspace_paths.clone());
-                self.outlook_landing_selections
-                    .insert(Outlook::Local, health.landing_agent_selection.clone());
                 if lifecycle == (Lifecycle::Connected { replaced: true }) {
                     self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();
@@ -2475,9 +2436,7 @@ impl TuiState {
                         self.model.forget_steers_to(&reference);
                     }
                     self.leave_session_route();
-                    self.pending_agent_selection = None;
-                    self.queued_agent_selection = None;
-                    self.confirmed_agent_selection = None;
+                    self.model.forget_session_selections();
                     self.model.block_session_events();
                     self.model.say(if self.new_worktree.is_some() {
                         "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".to_owned()
@@ -2486,15 +2445,13 @@ impl TuiState {
                     });
                     self.sync_composer_completion();
                 }
-                if self.model.open().projection().is_none()
-                    && *self.model.outlook() == Outlook::Local
-                {
-                    self.landing_agent_selection = health.landing_agent_selection.clone();
-                    self.confirmed_landing_agent_selection = health.landing_agent_selection.clone();
-                    self.pending_landing_agent_selection = None;
-                    self.queued_landing_agent_selection = None;
+                let landing_in_view = self.model.open().projection().is_none()
+                    && *self.model.outlook() == Outlook::Local;
+                self.model
+                    .take_server_landing_selection(health.landing_agent_selection.clone());
+                if landing_in_view {
                     self.model_picker
-                        .refocus(self.landing_agent_selection.as_ref());
+                        .refocus(self.model.landing_agent_selection());
                 }
                 let onboarded = health.onboarded;
                 // A re-check asked before the reconnect was asked of a
@@ -2810,34 +2767,14 @@ impl TuiState {
         self.composers_mut().discard_session(reference.clone());
         self.forget_view(&reference);
         self.model.forget_submissions_to(&reference);
-        if self
-            .pending_agent_selection
-            .as_ref()
-            .is_some_and(|pending| pending.session == reference)
-        {
-            self.pending_agent_selection = None;
-        }
-        if self
-            .queued_agent_selection
-            .as_ref()
-            .is_some_and(|(session, _)| session == &reference)
-        {
-            self.queued_agent_selection = None;
-        }
-        if self
-            .confirmed_agent_selection
-            .as_ref()
-            .is_some_and(|(session, _)| session == &reference)
-        {
-            self.confirmed_agent_selection = None;
-        }
+        self.model.forget_selections_of(&reference);
         self.leave_session_route();
         self.model.block_session_events();
         self.command_mode = CommandMode::Composer;
         self.model
             .say("Session ended because it was deleted".to_owned());
         self.model_picker
-            .refocus(self.landing_agent_selection.as_ref());
+            .refocus(self.model.landing_agent_selection());
         self.sync_composer_completion();
     }
 
@@ -2906,12 +2843,11 @@ impl TuiState {
             }
         }
         self.reconcile_live_output_starts();
+        self.model.reconcile_submissions(&taken);
         if taken.agent_selection_changed {
-            self.confirmed_agent_selection = None;
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
         }
-        self.model.reconcile_submissions();
         self.reconcile_command_mode();
         self.reconcile_subagent_picker();
         Ok(taken)
@@ -3327,39 +3263,7 @@ impl TuiState {
     }
 
     pub(super) fn agent_selection(&self) -> Option<&AgentSelection> {
-        let Some(projection) = self.model.open().projection() else {
-            return self.landing_agent_selection.as_ref();
-        };
-        if projection.snapshot().session.is_subagent() {
-            return projection
-                .snapshot()
-                .turns
-                .last()
-                .and_then(|turn| turn.agent.as_ref())
-                .map(|agent| &agent.selection);
-        }
-        let session = self
-            .model
-            .open()
-            .reference()
-            .expect("a session projection carries its reference");
-        self.queued_agent_selection
-            .as_ref()
-            .filter(|(queued_session, _)| queued_session == session)
-            .map(|(_, selection)| selection)
-            .or_else(|| {
-                self.pending_agent_selection
-                    .as_ref()
-                    .filter(|pending| &pending.session == session)
-                    .map(|pending| &pending.selection)
-            })
-            .or_else(|| {
-                self.confirmed_agent_selection
-                    .as_ref()
-                    .filter(|(confirmed_session, _)| confirmed_session == session)
-                    .map(|(_, selection)| selection)
-            })
-            .or(projection.snapshot().session.agent_selection.as_ref())
+        self.model.agent_selection()
     }
 
     /// Captures presentation before and after every Application event. The
@@ -3369,10 +3273,6 @@ impl TuiState {
     fn remember_agent_selection_presentation(&mut self) {
         let selection = self.agent_selection().cloned();
         self.model_picker.remember_selection(selection.as_ref());
-    }
-
-    fn selection_update_pending(&self) -> bool {
-        self.pending_agent_selection.is_some() || self.queued_agent_selection.is_some()
     }
 
     pub(super) fn session_interaction(
@@ -4169,7 +4069,7 @@ impl TuiState {
             resolving: self
                 .resolving_workspace()
                 .map(|workspace| self.workspace_name(self.model.outlook(), &workspace.path)),
-            agent_selection: self.landing_agent_selection.clone(),
+            agent_selection: self.model.landing_agent_selection().cloned(),
         }
     }
 
@@ -4212,7 +4112,7 @@ impl TuiState {
         self.model.provisional_snapshot(
             &self.workspace,
             self.execution_directory.as_deref(),
-            self.landing_agent_selection.as_ref(),
+            self.model.landing_agent_selection(),
         )
     }
 
@@ -6927,7 +6827,7 @@ impl Application {
                         ready: result.preparation.ready,
                     },
                     result.error,
-                    self.state.landing_agent_selection.clone(),
+                    self.state.model.landing_agent_selection().cloned(),
                 ) {
                     PreparationTaken::Create(request) => {
                         Ok(ApplicationTransition::CreateSession(request))
@@ -7419,7 +7319,7 @@ impl Application {
     /// browser, so it does not wait, and nor does a directory chosen for the
     /// list editor, which lands nowhere.
     fn defers_for_agent_selection(&self, command: &CommandId) -> bool {
-        if !self.state.selection_update_pending() {
+        if !self.state.model.selection_update_pending() {
             return false;
         }
         match command {
@@ -8498,7 +8398,7 @@ impl Application {
         }
         match choice {
             WorktreeChoice::New => {
-                let Some(selection) = &self.state.landing_agent_selection else {
+                let Some(selection) = self.state.model.landing_agent_selection() else {
                     self.state
                         .worktree_picker
                         .fail("Choose an agent first".to_owned());
@@ -8783,7 +8683,7 @@ impl Application {
         };
         match confirmation {
             CompletionConfirmation::InvokeSemantic(command) => {
-                if self.state.selection_update_pending()
+                if self.state.model.selection_update_pending()
                     && matches!(
                         command,
                         SemanticCommandId::SessionList
@@ -10421,55 +10321,11 @@ impl Application {
         &mut self,
         selection: AgentSelection,
     ) -> ApplicationTransition {
-        if self.state.pending_landing_agent_selection.take().is_none() {
-            return ApplicationTransition::Continue;
-        }
-        self.state.confirmed_landing_agent_selection = Some(selection.clone());
-        self.state.model.clear_composer_line();
-        if let Some(queued) = self.state.queued_landing_agent_selection.take()
-            && queued != selection
-        {
-            return self.begin_landing_agent_selection_confirmation(queued);
-        }
-        self.state.landing_agent_selection = Some(selection);
-        self.state.outlook_landing_selections.insert(
-            self.state.model.outlook().clone(),
-            self.state.landing_agent_selection.clone(),
-        );
-        ApplicationTransition::Continue
+        selection_transition(self.state.model.take_landing_confirmation(selection))
     }
 
     fn fail_landing_agent_selection(&mut self, error: String) -> ApplicationTransition {
-        if self.state.pending_landing_agent_selection.take().is_none() {
-            return ApplicationTransition::Continue;
-        }
-        if let Some(queued) = self.state.queued_landing_agent_selection.take() {
-            return self.begin_landing_agent_selection_confirmation(queued);
-        }
-        self.state.landing_agent_selection = self.state.confirmed_landing_agent_selection.clone();
-        self.state.model.say(error);
-        ApplicationTransition::Continue
-    }
-
-    /// Retires the in-flight Agent Selection update named by `operation_id`,
-    /// reporting the Session it targeted. `None` means a newer operation has
-    /// already replaced it, so the result is stale.
-    fn take_pending_agent_selection(
-        &mut self,
-        operation_id: AgentSelectionOperationId,
-    ) -> Option<SessionReference> {
-        let settles = self
-            .state
-            .pending_agent_selection
-            .as_ref()
-            .is_some_and(|pending| pending.operation_id == operation_id);
-        settles.then(|| {
-            self.state
-                .pending_agent_selection
-                .take()
-                .expect("matching pending agent selection exists")
-                .session
-        })
+        selection_transition(self.state.model.take_landing_confirmation_failure(error))
     }
 
     fn accept_agent_selection_update(
@@ -10477,19 +10333,11 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        let Some(session) = self.take_pending_agent_selection(operation_id) else {
-            return Ok(ApplicationTransition::Continue);
-        };
-        self.state.model.clear_composer_line();
-        if let Some((queued_session, queued)) = self.state.queued_agent_selection.take()
-            && queued_session == session
-            && queued != selection
-        {
-            self.state.confirmed_agent_selection = Some((session.clone(), selection));
-            return self.begin_agent_selection_update(queued_session, queued);
-        }
-        self.state.confirmed_agent_selection = Some((session, selection));
-        Ok(ApplicationTransition::Continue)
+        Ok(selection_transition(
+            self.state
+                .model
+                .take_selection_update(operation_id, selection),
+        ))
     }
 
     fn fail_agent_selection_update(
@@ -10497,19 +10345,11 @@ impl Application {
         operation_id: AgentSelectionOperationId,
         error: String,
     ) -> Result<ApplicationTransition> {
-        let Some(session) = self.take_pending_agent_selection(operation_id) else {
-            return Ok(ApplicationTransition::Continue);
-        };
-        if let Some((queued_session, queued)) = self.state.queued_agent_selection.take()
-            && queued_session == session
-        {
-            // A newer queued selection supersedes this failure.
-            return self.begin_agent_selection_update(queued_session, queued);
-        }
-        // Keep any prior confirmed acceptance: it is newer authoritative state
-        // than the snapshot base.
-        self.state.model.say(error);
-        Ok(ApplicationTransition::Continue)
+        Ok(selection_transition(
+            self.state
+                .model
+                .take_selection_update_failure(operation_id, error),
+        ))
     }
 
     /// Input may arrive after a Session update and before the next draw. Resolve
@@ -10892,7 +10732,7 @@ impl Application {
         {
             return Ok(ApplicationTransition::Continue);
         }
-        if self.state.selection_update_pending()
+        if self.state.model.selection_update_pending()
             && match command {
                 SemanticCommandId::SessionList
                 | SemanticCommandId::SessionNew
@@ -12453,11 +12293,9 @@ impl Application {
         self.state.command_mode = CommandMode::Composer;
         let detached = self.state.leave_session_route();
         if detached {
-            self.state.landing_agent_selection = inherited_selection.clone();
-            self.state.confirmed_landing_agent_selection = inherited_selection;
-            self.state.pending_landing_agent_selection = None;
-            self.state.queued_landing_agent_selection = None;
-            self.state.confirmed_agent_selection = None;
+            self.state
+                .model
+                .land_with_agent_selection(inherited_selection);
         }
         if detached {
             self.state.model.block_session_events();
@@ -12897,55 +12735,9 @@ impl Application {
         &mut self,
         selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
-        // A Session still loading has no Selection to change, and the Landing
-        // it has already left is not the one to change instead.
-        if self.state.open_session_is_loading() {
-            return Ok(ApplicationTransition::Continue);
-        }
-        let Some(session) = self.session_reference() else {
-            self.state.landing_agent_selection = Some(selection.clone());
-            if self.state.pending_landing_agent_selection.is_some() {
-                self.state.queued_landing_agent_selection = Some(selection);
-                return Ok(ApplicationTransition::Continue);
-            }
-            return Ok(self.begin_landing_agent_selection_confirmation(selection));
-        };
-        self.state.model.clear_composer_line();
-        if self.state.pending_agent_selection.is_some() {
-            // Transport stays serialized: coalesce to the newest complete
-            // Agent Selection instead of sending every intermediate state.
-            self.state.queued_agent_selection = Some((session, selection));
-            return Ok(ApplicationTransition::Continue);
-        }
-        self.begin_agent_selection_update(session, selection)
-    }
-
-    fn begin_landing_agent_selection_confirmation(
-        &mut self,
-        selection: AgentSelection,
-    ) -> ApplicationTransition {
-        self.state.pending_landing_agent_selection = Some(selection.clone());
-        ApplicationTransition::ConfirmLandingAgentSelection(selection)
-    }
-
-    fn begin_agent_selection_update(
-        &mut self,
-        session: SessionReference,
-        selection: AgentSelection,
-    ) -> Result<ApplicationTransition> {
-        let operation_id = AgentSelectionOperationId::new();
-        self.state.pending_agent_selection = Some(PendingAgentSelection {
-            session: session.clone(),
-            operation_id,
-            selection: selection.clone(),
-        });
-        Ok(ApplicationTransition::UpdateAgentSelection {
-            session,
-            request: UpdateAgentSelectionRequest {
-                operation_id,
-                selection,
-            },
-        })
+        Ok(selection_transition(
+            self.state.model.choose_agent_selection(selection),
+        ))
     }
 
     fn reconcile_model_options(&mut self, listing: CatalogListing) {
@@ -13924,6 +13716,19 @@ impl Application {
 /// spellings of the same directory. A Workspace Shaman cannot read that way is
 /// not a reason to refuse to work in it, so the path stands as given where
 /// canonicalizing fails.
+/// What the TUI asks of a Server for an Agent Selection the model asked for.
+fn selection_transition(ask: Option<SelectionAsk>) -> ApplicationTransition {
+    match ask {
+        None => ApplicationTransition::Continue,
+        Some(SelectionAsk::ConfirmLanding(selection)) => {
+            ApplicationTransition::ConfirmLandingAgentSelection(selection)
+        }
+        Some(SelectionAsk::Update { session, request }) => {
+            ApplicationTransition::UpdateAgentSelection { session, request }
+        }
+    }
+}
+
 /// The model's token for the preparation a Worktree task carries as `attempt`.
 fn preparation_attempt(attempt: uuid::Uuid) -> PreparationAttempt {
     PreparationAttempt::from_u128(attempt.as_u128())

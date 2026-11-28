@@ -12,6 +12,7 @@ use shaman_protocol::{
 };
 
 use crate::{
+    agent_selection::AgentSelections,
     connection::{Connection, Lifecycle},
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
@@ -73,6 +74,9 @@ pub struct ClientModel {
     /// What the reader asked of Sessions and has not yet heard the end of,
     /// with the Provisional Session and the composer line.
     pub(crate) submissions: Submissions,
+    /// The Agent Selections the reader chose, the Landing's and the open
+    /// Session's, until their Servers confirm them.
+    pub(crate) selections: AgentSelections,
 }
 
 impl ClientModel {
@@ -92,6 +96,7 @@ impl ClientModel {
             sidebar: SidebarListing::new(current_workspace),
             drafts: Drafts::default(),
             submissions: Submissions::default(),
+            selections: AgentSelections::default(),
         }
     }
 

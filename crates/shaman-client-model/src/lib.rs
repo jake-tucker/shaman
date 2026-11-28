@@ -25,6 +25,7 @@
 //! that says what became of it; and completion filtering with the matching
 //! it ranks by.
 
+pub mod agent_selection;
 pub mod chord;
 pub mod client;
 pub mod commands;

@@ -1179,12 +1179,20 @@ impl ClientModel {
     }
 
     /// Settles what this Client asked of the open Session against what has
-    /// just landed of it: the Prompt on its way and those refused are found
-    /// admitted, the steers it follows delivered or given back, the Prompts it
-    /// asked withdrawn handed back, and the drafts kept of Prompts delivered
-    /// let go of. A Client with work of its own on a Session landing does it
-    /// between taking the event and this.
-    pub fn reconcile_submissions(&mut self) {
+    /// just landed of it, as `taken` says: an Agent Selection it confirmed
+    /// gives way to the Session's own where that may have changed, the Prompt
+    /// on its way and those refused are found admitted, the steers it follows
+    /// delivered or given back, the Prompts it asked withdrawn handed back,
+    /// and the drafts kept of Prompts delivered let go of. A Client with work
+    /// of its own on a Session landing does it between taking the event and
+    /// this.
+    pub fn reconcile_submissions(&mut self, taken: &crate::session::SessionEventTaken) {
+        if !taken.landed {
+            return;
+        }
+        if taken.agent_selection_changed {
+            self.agent_selection_landed();
+        }
         self.reconcile_pending_submission();
         self.reconcile_failed_submissions();
         self.reconcile_pending_steers();
