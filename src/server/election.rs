@@ -67,11 +67,12 @@
 //! A stop may also be asked for with no Server there to answer it: one that has
 //! just crashed, or that is crashing each time it is launched, while a Keeper
 //! (ADR 0063) or a recovering client stands ready to launch another. Whoever
-//! asks then does what a stopping Server does ([`shaman_managed_client::channel::stop_with_no_server`]): takes
-//! the election, so it writes only what its holder may, clears the descriptor
-//! the crash left, records the stop, and lets the election go. The record names
-//! an id of its own, there being no instance to name, and every launch that read
-//! an earlier stop is held to it as to any other. A Server launched before it
+//! asks then does what a stopping Server does
+//! ([`stop_with_no_server`](shaman_managed_client::channel::stop_with_no_server)):
+//! takes the election, so it writes only what its holder may, clears the
+//! descriptor the crash left, records the stop, and lets the election go. The
+//! record names an id of its own, there being no instance to name, and every
+//! launch that read an earlier stop is held to it as to any other. A Server launched before it
 //! and still waiting is ended once elected; one already holding the election is
 //! a Server to be stopped, and is. So there is no window in which a launch and
 //! such a stop both go through: the election puts them in an order.
@@ -99,7 +100,7 @@ use uuid::Uuid;
 use super::{ServerConfig, ShutdownController};
 use crate::protocol::{LifecycleState, RuntimeDescriptor, ServerShutdown, ShutdownReason};
 use crate::provider::wait_for_shutdown;
-use shaman_managed_client::channel::open_election_lock;
+use crate::runtime::open_election_lock;
 
 /// The Channel's election lock, as one Server holds it open.
 pub(super) struct ElectionLock {

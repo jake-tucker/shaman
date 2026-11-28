@@ -8,5 +8,8 @@ pub(crate) use shaman_private_files::{
     protect_current_user_directory, protect_current_user_file, replace_private_file,
 };
 
-pub use shaman_managed_client::channel::{LastStop, RuntimeConfig};
-pub(crate) use shaman_managed_client::{channel::publish_runtime_file, loopback_http_client};
+pub use shaman_managed_client::channel::{IdentityStoreChoice, LastStop, RuntimeConfig};
+pub(crate) use shaman_managed_client::{
+    channel::{open_election_lock, publish_runtime_file, record_stop},
+    loopback_http_client,
+};

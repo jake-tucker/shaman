@@ -30,13 +30,12 @@ use zeroize::Zeroizing;
 use super::{
     fingerprint,
     identity_store::{
-        BoundedStore, IdentityStore, IdentityStoreChoice, ItemId, PLATFORM_STORE, Selection,
-        StoreUnavailable, Stored,
+        BoundedStore, IdentityStore, ItemId, PLATFORM_STORE, Selection, StoreUnavailable, Stored,
     },
 };
 use crate::{
     pairing::IdentityMaterial,
-    runtime::{protect_current_user_file, replace_private_file},
+    runtime::{IdentityStoreChoice, protect_current_user_file, replace_private_file},
     signer::{IdentitySigner, SoftwareSigner},
 };
 

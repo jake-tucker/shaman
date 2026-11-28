@@ -1,12 +1,12 @@
 //! The commands a Peer may ask of a Server's work, and the readers of its
-//! Sessions, catalog and Subagent trees, all sent over a transport: the root
-//! crate's loopback one, or the Pairing transport to a Remote reached over
+//! Sessions, catalog and Subagent trees, all sent over a transport:
+//! `shaman-managed-client`'s loopback one, or the Pairing transport to a Remote reached over
 //! its Pairing alone. Nothing here learns which.
 //!
 //! These are exactly the commands whose routes the Serving side lets a Peer
 //! ask. What only a Client's own Server answers — its Settings, its
-//! Onboarding, its Pairings and Relays — is its administration, which stays
-//! in the root crate and is sent to that Server alone.
+//! Onboarding, its Pairings and Relays — is its administration, which is
+//! `shaman-managed-client`'s and is sent to that Server alone.
 
 use std::{fmt::Display, future::Future, path::Path, sync::Arc, time::Duration};
 

@@ -103,7 +103,6 @@ pub(crate) use identity::{
 };
 #[cfg(test)]
 pub(crate) use identity_store::FakeIdentityStore;
-pub use identity_store::IdentityStoreChoice;
 pub(crate) use identity_store::{Selection, platform_identity_store};
 
 const PEERS_FILE: &str = "peers.json";

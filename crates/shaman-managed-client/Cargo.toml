@@ -35,7 +35,7 @@ reqwest = { version = "0.12.23", default-features = false, features = ["json", "
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
 tempfile = "3.21.0"
-tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.47.1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
 
@@ -45,6 +45,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 [dev-dependencies]
 # What a test stands a Server of its own up with over loopback.
 axum = "0.8.4"
+# The reader fixtures, such as `testing::session_snapshot`, which the loopback transport's tests answer with.
 shaman-client = { path = "../shaman-client", features = ["test-support"] }
-shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
-tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
+# What a test's Server of its own listens on.
+tokio = { version = "1.47.1", features = ["macros", "net", "rt", "sync", "time"] }

@@ -1286,7 +1286,7 @@ impl ShutdownController {
                     return;
                 };
                 let recorded = match write_while_elected(elected, "shaman-stop-record", move || {
-                    shaman_managed_client::channel::record_stop(&path, instance_id)
+                    crate::runtime::record_stop(&path, instance_id)
                 }) {
                     Ok(answer) => match answer.await {
                         Ok(Ok(())) => Ok(()),

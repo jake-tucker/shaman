@@ -119,10 +119,11 @@ impl RuntimeConfig {
     /// a directory nobody expects it in, and that its launcher may already
     /// have finished with. Nothing else a Server writes makes either
     /// directory, launched or not: what it makes within them it makes only
-    /// beneath a root that is still there (`paths::create_dir_beneath`), and
-    /// a Server elected in a directory that is removed while it waits for the
-    /// channel's lock finds that out once it holds the lock, and ends then
-    /// (see `server::election`).
+    /// beneath a root that is still there (the `shaman` package's
+    /// `paths::create_dir_beneath`), and a Server elected in a directory that
+    /// is removed while it waits for the channel's lock finds that out once
+    /// it holds the lock, and ends then (see that package's
+    /// `server::election`).
     pub fn launched_into_existing_dirs(mut self) -> Self {
         self.makes_dirs = false;
         self
@@ -141,7 +142,7 @@ impl RuntimeConfig {
     /// waited in it — ends this Server once it is elected, rather than
     /// letting it serve the Channel its user just stopped. Without this, a
     /// Server takes the last stop recorded as its launch is asked for, when
-    /// `server::spawn` or any of its kin is called.
+    /// the `shaman` package's `server::spawn` or any of its kin is called.
     pub fn launched_after(mut self, last_stop: LastStop) -> Self {
         self.launched_after = Some(last_stop);
         self
@@ -278,8 +279,8 @@ impl RuntimeConfig {
 /// that no longer stands for its Channel speaks for no Channel at all.
 ///
 /// A stop asked for with no Server there to answer it, one having just crashed
-/// say, names an id of its own instead (`server::election`). So the id is what
-/// tells one stop from another, and need not name a Server that ever ran.
+/// say, names an id of its own instead ([`stop_with_no_server`]). So the id is
+/// what tells one stop from another, and need not name a Server that ever ran.
 ///
 /// On a launch's command line it is written `none`, or as the id the stop names.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -288,8 +289,8 @@ pub struct LastStop(Option<Uuid>);
 /// The record of a Manual stop, as it is written to a Channel's state
 /// directory.
 #[derive(Deserialize, Serialize)]
-pub(crate) struct StopRecord {
-    pub(crate) instance_id: Uuid,
+struct StopRecord {
+    instance_id: Uuid,
 }
 
 impl LastStop {

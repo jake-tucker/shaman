@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::runtime::IdentityStoreChoice;
+
 #[cfg(any(windows, test))]
 mod credential_manager_store;
 #[cfg(target_os = "macos")]
@@ -262,8 +264,6 @@ impl IdentityStore for BoundedStore {
         self.call(move |store| store.delete(&item))
     }
 }
-
-pub use shaman_managed_client::channel::IdentityStoreChoice;
 
 /// Which store a Server keeps its identity key in, by what chose it: the
 /// store a new key is made into, and whether a key kept in the file is moved

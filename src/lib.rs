@@ -31,8 +31,7 @@ mod terminal;
 mod theme;
 pub mod tui;
 
-pub use runtime::{LastStop, RuntimeConfig};
-pub use serving::IdentityStoreChoice;
+pub use runtime::{IdentityStoreChoice, LastStop, RuntimeConfig};
 pub use shaman_managed_client::{self as managed_client, build_identity};
 use shaman_pairing::{self as pairing, signer};
 pub use shaman_protocol as protocol;

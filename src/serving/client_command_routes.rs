@@ -5,13 +5,15 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, extract::Request, routing::any};
-use shaman_managed_client::Administration;
 use tokio::sync::watch;
 
-use crate::protocol::{
-    AnswerOfferRequest, FetchShortInviteRequest, InviteRelays, InviteText, IssueInviteRequest,
-    OfferInviteRequest, PROTOCOL_VERSION, RedeemInviteRequest, RuntimeDescriptor, ServerIdentity,
-    SettingMutation, ShortCode,
+use crate::{
+    managed_client::Administration,
+    protocol::{
+        AnswerOfferRequest, FetchShortInviteRequest, InviteRelays, InviteText, IssueInviteRequest,
+        OfferInviteRequest, PROTOCOL_VERSION, RedeemInviteRequest, RuntimeDescriptor,
+        ServerIdentity, SettingMutation, ShortCode,
+    },
 };
 
 /// The shared commands are those a Peer may ask: each one's route is
@@ -64,8 +66,7 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             build_identity: "administration-fixture".to_owned(),
         },
     ));
-    let administration =
-        Administration::new(shaman_managed_client::loopback_http_client(), descriptor);
+    let administration = Administration::new(crate::runtime::loopback_http_client(), descriptor);
     let id = uuid::Uuid::new_v4();
     let relay = "https://relay.example";
     let invite = || InviteText("invite".to_owned());

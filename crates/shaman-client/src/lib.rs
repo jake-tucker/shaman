@@ -2,9 +2,9 @@
 //! carries its requests there.
 //!
 //! A [`Transport`] carries a request to one Server's work and its answer
-//! back: the root crate's loopback transport reaches the machine's own Server
-//! turned toward an Outlook, and the [`PairingTransport`] a Remote over its
-//! Pairing alone, with no Server of the reader's own. Over one, the readers follow a Session
+//! back: `shaman-managed-client`'s loopback transport reaches the machine's
+//! own Server turned toward an Outlook, and the [`PairingTransport`] a Remote
+//! over its Pairing alone, with no Server of the reader's own. Over one, the readers follow a Session
 //! ([`SessionSubscription`]), the Session catalog
 //! ([`SessionCatalogSubscription`]) and a Subagent tree
 //! ([`SubagentTreeSubscription`]), each reconnecting on the
@@ -13,9 +13,9 @@
 //! a Peer may ask of a Serving Server.
 //!
 //! Nothing here learns which Server it reaches or how: finding and keeping
-//! the local Server, its own event stream and its administration stay in the
-//! root crate's `managed_client`, over the same transport and the same
-//! decoding of what a Server answers.
+//! the local Server, its own event stream and its administration are
+//! `shaman-managed-client`'s, over the same transport and the same decoding
+//! of what a Server answers.
 
 mod backoff;
 mod pairing_transport;
