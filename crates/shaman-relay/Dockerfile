@@ -20,7 +20,7 @@
 ARG BINARY=source
 
 # The toolchain is the one rust-toolchain.toml pins, which rustup takes up whatever this image carries.
-FROM rust:1.98.1-slim-trixie AS source
+FROM rust:1.99.1-slim-trixie AS source
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

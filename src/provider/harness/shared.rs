@@ -456,7 +456,7 @@ STUBBORN_TAIL
             let failures_left = &self.fail_initializations;
             Box::pin(async move {
                 if failures_left
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::SeqCst,
                         std::sync::atomic::Ordering::SeqCst,
                         |left| left.checked_sub(1),

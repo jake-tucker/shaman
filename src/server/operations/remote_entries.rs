@@ -199,7 +199,7 @@ impl TreeSlot {
     /// `followed`, where one is free.
     fn take(followed: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
         followed
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < limit).then_some(taken + 1)
             })
             .ok()

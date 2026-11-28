@@ -197,11 +197,11 @@ impl BoundedStore {
         &self,
         call: impl FnOnce(&dyn IdentityStore) -> Result<T, StoreUnavailable> + Send + 'static,
     ) -> Result<T, StoreUnavailable> {
-        let started =
-            self.under_way
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |under_way| {
-                    (under_way < CALLS_AT_ONCE).then_some(under_way + 1)
-                });
+        let started = self
+            .under_way
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |under_way| {
+                (under_way < CALLS_AT_ONCE).then_some(under_way + 1)
+            });
         if started.is_err() {
             return Err(anyhow!("it has yet to answer {CALLS_AT_ONCE} calls made before").into());
         }

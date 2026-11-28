@@ -159,7 +159,7 @@ impl Drop for DecisionSettlement {
         let _ = self
             .0
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 active.checked_sub(1)
             });
         self.0.changed.notify_waiters();
