@@ -321,5 +321,9 @@ async fn main() -> Result<ExitCode> {
 }
 
 fn default_client_config() -> Result<ManagedClientConfig> {
+    // The Channel's choice is handed over unchecked, with no `?`: a bad `SHAMAN_CHANNEL` fails
+    // the configuration only once its other variables are read, so a bad `SHAMAN_IDENTITY_STORE`
+    // is told first, as `a_channel_no_channel_may_be_named_fails_the_command_in_its_own_words`
+    // in `tests/cli_integration.rs` holds.
     ManagedClientConfig::for_this_user(Channel::from_environment())
 }
