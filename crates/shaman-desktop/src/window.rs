@@ -40,6 +40,8 @@ impl Window {
 
 /// The Rune app for a window opening as `window`, as the executable runs it and a test drives it headless.
 pub(crate) fn app(window: Window) -> App<Window> {
+    // The window comes from `App::init` below, so the spec's own `init`, which Rune requires as a plain function, is
+    // never called.
     let spec = AppSpec {
         scenes: scenes(),
         ..AppSpec::new("Shaman", SIZE, || Window::opening(String::new()), view)
