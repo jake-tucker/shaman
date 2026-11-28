@@ -316,10 +316,17 @@ async fn launcher_replaces_a_build_and_protocol_mismatch_before_connecting() {
     let config = servers.client_config(channel);
 
     let previous = mismatched.descriptor();
-    let mut client = ManagedClient::connect(config)
-        .await
-        .expect("replace the stale build and connect the launching client");
+    let (mut client, stages) = connect_reporting_stages(config).await;
     let replacement = receive_initial_state(&mut client).await;
+    // Replacing a Server of another build is reported as starting one, and named no otherwise.
+    assert_eq!(
+        stages,
+        [
+            ConnectStage::Finding,
+            ConnectStage::Starting,
+            ConnectStage::Attaching
+        ]
+    );
 
     assert_ne!(replacement.instance_id, previous.instance_id);
     assert_ne!(replacement.pid, previous.pid);
@@ -356,9 +363,7 @@ async fn launcher_rejects_a_protocol_incompatible_matching_build_without_replaci
         error
             .downcast_ref::<StartupError>()
             .map(StartupError::failure),
-        Some(StartupFailure::WireDiffers {
-            server_protocol_version: PROTOCOL_VERSION - 1
-        }),
+        Some(StartupFailure::WireDiffers),
         "{error:#}"
     );
     let error = error.to_string();

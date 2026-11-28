@@ -455,9 +455,7 @@ mod tests {
     }
 
     fn wire_differs() -> Cause {
-        Cause::Startup(StartupFailure::WireDiffers {
-            server_protocol_version: 0,
-        })
+        Cause::Startup(StartupFailure::WireDiffers)
     }
 
     fn starting(rt: &Runtime<Window>) -> &Starting {

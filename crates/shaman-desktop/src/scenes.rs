@@ -37,10 +37,7 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // A development build whose `shaman` was built from other source than the app.
     ("start-failed-wire", |w| {
-        let cause = Cause::Startup(StartupFailure::WireDiffers {
-            server_protocol_version: 0,
-        });
-        failed(w, cause, false);
+        failed(w, Cause::Startup(StartupFailure::WireDiffers), false);
     }),
 ];
 

@@ -2657,8 +2657,6 @@ impl From<AgentSelectionDocument> for AgentSelection {
     }
 }
 
-pub use crate::managed_client::channel::resolve_config_root;
-
 /// The Config Document stack the server reads and — as the file's only writer
 /// — edits. Cloneable so every request handler shares the one root and the one
 /// writer, which makes each read–edit–write of the document the atomic unit

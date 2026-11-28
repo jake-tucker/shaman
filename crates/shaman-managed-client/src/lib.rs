@@ -102,10 +102,11 @@ impl ManagedClientConfig {
         })
     }
 
-    /// The configuration every Client of this user's on `channel` reaches its Server with, the TUI's and the desktop
-    /// app's alike, so each finds the Server the other started: the state, data and Config Document directories as
-    /// `SHAMAN_STATE_DIR`, `SHAMAN_DATA_DIR` and `SHAMAN_CONFIG_DIR` name them, else this user's own, and the store
-    /// `SHAMAN_IDENTITY_STORE` names for a new identity key. The Server it launches is this process's executable until
+    /// The configuration every Client of this user's on `channel` reaches its Server with, the
+    /// TUI's and the desktop app's alike, so each finds the Server the other started: the state,
+    /// data and Config Document directories as `SHAMAN_STATE_DIR`, `SHAMAN_DATA_DIR` and
+    /// `SHAMAN_CONFIG_DIR` name them, else this user's own, and the store `SHAMAN_IDENTITY_STORE`
+    /// names for a new identity key. The Server it launches is this process's executable until
     /// [`Self::with_server_executable`] names another.
     pub fn for_this_user(channel: Channel) -> Result<Self> {
         let state_base_dir = match std::env::var_os("SHAMAN_STATE_DIR") {
@@ -255,12 +256,14 @@ impl ManagedClientConfig {
         self.runtime.channel()
     }
 
-    /// The log a Server this client launches writes its output to, in the Channel's state directory.
+    /// The log a Server this client launches writes its output to, in the Channel's state
+    /// directory.
     pub fn server_log_path(&self) -> PathBuf {
         launcher::log_path(self)
     }
 
-    /// The last of [`Self::server_log_path`], trimmed; none where the log cannot be read or holds nothing.
+    /// The last of [`Self::server_log_path`], trimmed; none where the log cannot be read or holds
+    /// nothing.
     pub fn server_log_tail(&self) -> Option<String> {
         launcher::read_log_tail(&self.server_log_path())
             .ok()
@@ -575,9 +578,9 @@ impl ManagedClient {
         recovery::connect(config, &|_| {}).await
     }
 
-    /// [`Self::connect`], reporting each [`ConnectStage`] to `stages` as the connect reaches it, for a client that
-    /// shows its reader how the start is going. A connect that finds no Server to attach to for a reason a
-    /// [`StartupFailure`] names fails with a [`StartupError`].
+    /// [`Self::connect`], reporting each [`ConnectStage`] to `stages` as the connect reaches it,
+    /// for a client that shows its reader how the start is going. A connect that finds no Server to
+    /// attach to for a reason a [`StartupFailure`] names fails with a [`StartupError`].
     pub async fn connect_reporting(
         config: ManagedClientConfig,
         stages: impl Fn(ConnectStage) + Send + Sync,

@@ -89,7 +89,8 @@ pub(super) async fn ensure_server(
                 &format!("could not identify the Shaman server executable: {error:#}"),
             )
         })?;
-    // Launching a Server and replacing one of another build are one stage: a Server is being started.
+    // Launching a Server and replacing one of another build are one stage: a Server is being
+    // started.
     let mut starting = false;
     let mut report_starting = || {
         if !std::mem::replace(&mut starting, true) {
@@ -156,9 +157,7 @@ pub(super) async fn ensure_server(
                 {
                     return Err(startup_error(
                         config,
-                        StartupFailure::WireDiffers {
-                            server_protocol_version: registration.health.protocol_version,
-                        },
+                        StartupFailure::WireDiffers,
                         &format!(
                             "registered Shaman server protocol version {} is incompatible with client protocol version {PROTOCOL_VERSION}",
                             registration.health.protocol_version
@@ -382,14 +381,14 @@ fn describe_exit(status: ExitStatus) -> String {
     )
 }
 
-/// How far a connect has come, as [`crate::ManagedClient::connect_reporting`] reports it to a client that shows its
-/// reader the start.
+/// How far a connect has come, as [`crate::ManagedClient::connect_reporting`] reports it to a
+/// client that shows its reader the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectStage {
     /// Looking for the Channel's Server.
     Finding,
-    /// None was ready to attach to, or one of another build is being replaced: the configured executable is being
-    /// launched and waited on.
+    /// None was ready to attach to, or one of another build is being replaced: the configured
+    /// executable is being launched and waited on.
     Starting,
     /// A Server is ready, and the streams a client attaches by are being opened.
     Attaching,
@@ -398,8 +397,8 @@ pub enum ConnectStage {
 /// Where a connect reports its stages.
 pub(super) type Stages<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
 
-/// Why a connect found no Server to attach to, for a client that says so in its own words. Every connect that fails
-/// for one of these fails with a [`StartupError`].
+/// Why a connect found no Server to attach to, for a client that says so in its own words. Every
+/// connect that fails for one of these fails with a [`StartupError`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupFailure {
     /// The Server's executable could not be read to tell its build: it is missing, say.
@@ -412,15 +411,17 @@ pub enum StartupFailure {
     TimedOut,
     /// The Channel's Server reported that its start failed.
     ReportedFailed,
-    /// The Channel's Server is of the build the client launches, so it is not replaced, and speaks a wire other than
-    /// the client's: the client was built from other source than the Server's executable.
-    WireDiffers { server_protocol_version: u32 },
+    /// The Channel's Server is of the build the client launches, so it is not replaced, and speaks
+    /// a wire other than the client's: the client was built from other source than the Server's
+    /// executable.
+    WireDiffers,
     /// The Channel's Server was ready and did not open the streams a client attaches by.
     StreamsDidNotOpen,
 }
 
-/// A connect that found no Server to attach to, for a [`StartupFailure`]. It says what happened and, where the
-/// Channel's log holds anything, the log's tail, as every connect's failure always has.
+/// A connect that found no Server to attach to, for a [`StartupFailure`]. It says what happened
+/// and, where the Channel's log holds anything, the log's tail, as every connect's failure always
+/// has.
 #[derive(Debug)]
 pub struct StartupError {
     failure: StartupFailure,
