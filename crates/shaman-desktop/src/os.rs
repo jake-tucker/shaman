@@ -5,7 +5,8 @@
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, the OS's light or dark appearance,
 //! quitting, and what the OS says of the path the app runs from are here; posting and withdrawing a Notification, a
-//! file dropped in and opening a link follow them as the app reaches them.
+//! file dropped in and opening a link follow them as the app reaches them. What the OS says of a path is only read,
+//! never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and records nothing.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
 //! scene whose handlers reach a service can be handed one as a test is.
@@ -258,7 +259,10 @@ pub(crate) struct OsPaths;
 
 impl Paths for OsPaths {
     fn temporary(&self) -> Vec<PathBuf> {
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(
+            not(windows),
+            allow(unused_mut, reason = "only Windows adds a directory of its own")
+        )]
         let mut temporary = vec![std::env::temp_dir()];
         // Windows' own temporary directory, where a user's may not be.
         #[cfg(windows)]
@@ -291,6 +295,69 @@ impl Paths for OsPaths {
             let _ = path;
             Some(false)
         }
+    }
+}
+
+/// Paths as a test poses them, the stand-in for [`OsPaths`]: the user's temporary directories and home as the OS
+/// names them, the spellings that resolve to another (`from`, `to`), the disk images mounted, and whether macOS
+/// answers about volumes. It records nothing, since nothing is asked of the OS that a test would read back.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the paths; only tests hand them in"
+    )
+)]
+pub(crate) struct PosedPaths {
+    pub(crate) temporary: Vec<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) resolves: Vec<(PathBuf, PathBuf)>,
+    pub(crate) images: Vec<PathBuf>,
+    pub(crate) answers: bool,
+}
+
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the paths; only tests hand them in"
+    )
+)]
+impl PosedPaths {
+    /// The OS naming `temporary` as its user's temporary directories, and nothing more.
+    pub(crate) fn temporary(temporary: impl IntoIterator<Item = PathBuf>) -> PosedPaths {
+        PosedPaths {
+            temporary: temporary.into_iter().collect(),
+            home: None,
+            resolves: Vec::new(),
+            images: Vec::new(),
+            answers: true,
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Paths for PosedPaths {
+    fn temporary(&self) -> Vec<PathBuf> {
+        self.temporary.clone()
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.home.clone()
+    }
+
+    fn resolved(&self, path: &Path) -> PathBuf {
+        self.resolves
+            .iter()
+            .find_map(|(from, to)| Some(to.join(path.strip_prefix(from).ok()?)))
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    fn on_disk_image(&self, path: &Path) -> Option<bool> {
+        self.answers
+            .then(|| self.images.iter().any(|image| path.starts_with(image)))
     }
 }
 

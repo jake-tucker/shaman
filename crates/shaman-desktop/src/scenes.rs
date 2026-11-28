@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::AppearanceMode;
 
-use crate::lasting::Unlasting;
+use crate::lasting::DoesNotLast;
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
@@ -59,17 +59,23 @@ pub(crate) const SCENES: &[Scene] = &[
     // Opened from a path that does not last, in each platform's words.
     ("does-not-last-mac", |w| {
         w.platform = Platform::Mac;
-        stands(w, WholeWindow::DoesNotLast(Unlasting::DiskImage));
+        stands(w, WholeWindow::DoesNotLast(DoesNotLast::DiskImage));
     }),
     ("does-not-last-windows", |w| {
         w.platform = Platform::Windows;
         let temporary = PathBuf::from(r"C:\Users\someone\AppData\Local\Temp");
-        stands(w, WholeWindow::DoesNotLast(Unlasting::Temporary(temporary)));
+        stands(
+            w,
+            WholeWindow::DoesNotLast(DoesNotLast::Temporary(temporary)),
+        );
     }),
     ("does-not-last-linux", |w| {
         w.platform = Platform::Linux;
         let temporary = PathBuf::from("/tmp");
-        stands(w, WholeWindow::DoesNotLast(Unlasting::Temporary(temporary)));
+        stands(
+            w,
+            WholeWindow::DoesNotLast(DoesNotLast::Temporary(temporary)),
+        );
     }),
 ];
 

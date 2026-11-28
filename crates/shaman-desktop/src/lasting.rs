@@ -10,14 +10,14 @@
 
 use std::path::{Path, PathBuf};
 
-use shaman_managed_client::temporary::{TEMPORARY_DIRECTORIES, within};
+use shaman_managed_client::temporary::{TEMPORARY_DIRECTORIES, within_temporary};
 
 use crate::os::Paths;
 use crate::platform::Platform;
 
 /// Why the path the app runs from does not last.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Unlasting {
+pub(crate) enum DoesNotLast {
     /// It is on a mounted disk image, on macOS.
     DiskImage,
     /// It is in this temporary folder, as it resolves: a Mac's translocated download among them, which macOS puts
@@ -33,18 +33,18 @@ pub(crate) enum Unlasting {
 /// directory that holds the user's home is one the OS fell back to for want of one (Windows with neither `TMP` nor
 /// `TEMP` set), not a temporary one, and holds nothing here. Where macOS cannot say whether a path lies on a disk
 /// image, it is taken to last: the safe answer for an installed app, which a question that failed must not refuse.
-pub(crate) fn unlasting(
+pub(crate) fn does_not_last(
     executable: &Path,
     platform: Platform,
     paths: &dyn Paths,
-) -> Option<Unlasting> {
+) -> Option<DoesNotLast> {
     // A Mac's disk and Windows' compare names whatever their case.
     let ignore_case = platform != Platform::Linux;
     let executable = paths.resolved(executable);
     let home = paths.home().map(|home| paths.resolved(&home));
     let holds_home = |folder: &Path| {
         home.as_deref()
-            .is_some_and(|home| within(home, folder, ignore_case))
+            .is_some_and(|home| within_temporary(home, folder, ignore_case))
     };
     let own = paths
         .temporary()
@@ -53,74 +53,33 @@ pub(crate) fn unlasting(
     let fixed = TEMPORARY_DIRECTORIES.iter().map(PathBuf::from);
     for named in own.chain(fixed) {
         let resolved = paths.resolved(&named);
-        if within(&executable, &resolved, ignore_case) || within(&executable, &named, ignore_case) {
+        if within_temporary(&executable, &resolved, ignore_case)
+            || within_temporary(&executable, &named, ignore_case)
+        {
             // Named as it resolves, and without the separator Windows' temporary directory ends in.
-            return Some(Unlasting::Temporary(resolved.components().collect()));
+            return Some(DoesNotLast::Temporary(resolved.components().collect()));
         }
     }
     (platform == Platform::Mac && paths.on_disk_image(&executable) == Some(true))
-        .then_some(Unlasting::DiskImage)
+        .then_some(DoesNotLast::DiskImage)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::PosedPaths;
     use crate::testing::absolute_root;
-
-    /// Paths as a test poses them: the user's temporary directories and home as the OS names them, the spellings
-    /// that resolve to another (`from`, `to`), the disk images mounted, and whether macOS answers about volumes.
-    struct Posed {
-        temporary: Vec<PathBuf>,
-        home: Option<PathBuf>,
-        resolves: Vec<(PathBuf, PathBuf)>,
-        images: Vec<PathBuf>,
-        answers: bool,
-    }
-
-    impl Posed {
-        fn temporary(temporary: impl IntoIterator<Item = PathBuf>) -> Posed {
-            Posed {
-                temporary: temporary.into_iter().collect(),
-                home: None,
-                resolves: Vec::new(),
-                images: Vec::new(),
-                answers: true,
-            }
-        }
-    }
-
-    impl Paths for Posed {
-        fn temporary(&self) -> Vec<PathBuf> {
-            self.temporary.clone()
-        }
-
-        fn home(&self) -> Option<PathBuf> {
-            self.home.clone()
-        }
-
-        fn resolved(&self, path: &Path) -> PathBuf {
-            self.resolves
-                .iter()
-                .find_map(|(from, to)| Some(to.join(path.strip_prefix(from).ok()?)))
-                .unwrap_or_else(|| path.to_owned())
-        }
-
-        fn on_disk_image(&self, path: &Path) -> Option<bool> {
-            self.answers
-                .then(|| self.images.iter().any(|image| path.starts_with(image)))
-        }
-    }
 
     /// A Mac whose `$TMPDIR` is where macOS puts one, under `/var/folders`, a link into `/private`, with Shaman's
     /// disk image mounted.
-    fn mac() -> Posed {
-        Posed {
+    fn mac() -> PosedPaths {
+        PosedPaths {
             home: Some(PathBuf::from("/Users/jo")),
             resolves: ["/var", "/tmp"]
                 .map(|link| (PathBuf::from(link), Path::new("/private").join(&link[1..])))
                 .into(),
             images: vec![PathBuf::from("/Volumes/Shaman")],
-            ..Posed::temporary([PathBuf::from(
+            ..PosedPaths::temporary([PathBuf::from(
                 "/var/folders/h8/0f01fyr1509bx1f4qm08px7r0000gn/T/",
             )])
         }
@@ -142,7 +101,7 @@ mod tests {
             "/Volumes/Work/Applications/Shaman.app",
         ] {
             assert_eq!(
-                unlasting(&in_bundle(bundle), Platform::Mac, &mac()),
+                does_not_last(&in_bundle(bundle), Platform::Mac, &mac()),
                 None,
                 "{bundle}"
             );
@@ -153,11 +112,11 @@ mod tests {
     fn a_mounted_disk_image_is_told_from_a_lasting_path() {
         let image = in_bundle("/Volumes/Shaman/Shaman.app");
         assert_eq!(
-            unlasting(&image, Platform::Mac, &mac()),
-            Some(Unlasting::DiskImage)
+            does_not_last(&image, Platform::Mac, &mac()),
+            Some(DoesNotLast::DiskImage)
         );
         assert_eq!(
-            unlasting(
+            does_not_last(
                 &in_bundle("/Applications/Shaman.app"),
                 Platform::Mac,
                 &mac()
@@ -165,17 +124,17 @@ mod tests {
             None
         );
         // Only a Mac mounts one an app is opened from.
-        assert_eq!(unlasting(&image, Platform::Linux, &mac()), None);
+        assert_eq!(does_not_last(&image, Platform::Linux, &mac()), None);
     }
 
     #[test]
     fn where_macos_cannot_say_whether_a_path_is_on_a_disk_image_it_lasts() {
-        let unanswered = Posed {
+        let unanswered = PosedPaths {
             answers: false,
             ..mac()
         };
         assert_eq!(
-            unlasting(
+            does_not_last(
                 &in_bundle("/Volumes/Shaman/Shaman.app"),
                 Platform::Mac,
                 &unanswered
@@ -191,19 +150,21 @@ mod tests {
              3A1B7C2E-9F4D-4E7A-8B21-0C6D5E4F3A2B/d/Shaman.app",
         );
         assert_eq!(
-            unlasting(&translocated, Platform::Mac, &mac()),
-            Some(Unlasting::Temporary(PathBuf::from(
+            does_not_last(&translocated, Platform::Mac, &mac()),
+            Some(DoesNotLast::Temporary(PathBuf::from(
                 "/private/var/folders/h8/0f01fyr1509bx1f4qm08px7r0000gn/T"
             )))
         );
         // However the OS names its user's temporary directory, or names none.
-        let none = Posed {
+        let none = PosedPaths {
             temporary: Vec::new(),
             ..mac()
         };
         assert_eq!(
-            unlasting(&translocated, Platform::Mac, &none),
-            Some(Unlasting::Temporary(PathBuf::from("/private/var/folders")))
+            does_not_last(&translocated, Platform::Mac, &none),
+            Some(DoesNotLast::Temporary(PathBuf::from(
+                "/private/var/folders"
+            )))
         );
     }
 
@@ -211,29 +172,31 @@ mod tests {
     fn a_mac_app_unpacked_to_tmp_is_temporary_and_tmpfiles_is_not() {
         for bundle in ["/tmp/Shaman.app", "/private/tmp/x/Shaman.app"] {
             assert_eq!(
-                unlasting(&in_bundle(bundle), Platform::Mac, &mac()),
-                Some(Unlasting::Temporary(PathBuf::from("/private/tmp"))),
+                does_not_last(&in_bundle(bundle), Platform::Mac, &mac()),
+                Some(DoesNotLast::Temporary(PathBuf::from("/private/tmp"))),
                 "{bundle}"
             );
         }
         assert_eq!(
-            unlasting(&in_bundle("/tmpfiles/Shaman.app"), Platform::Mac, &mac()),
+            does_not_last(&in_bundle("/tmpfiles/Shaman.app"), Platform::Mac, &mac()),
             None
         );
     }
 
     #[test]
     fn a_macs_names_are_compared_whatever_their_case() {
-        assert!(unlasting(&in_bundle("/Private/Tmp/Shaman.app"), Platform::Mac, &mac()).is_some());
+        assert!(
+            does_not_last(&in_bundle("/Private/Tmp/Shaman.app"), Platform::Mac, &mac()).is_some()
+        );
     }
 
     /// A Windows machine's temporary directory, rooted as the platform the test runs on roots a path, and the user's
     /// home, which holds it.
-    fn windows() -> (Posed, PathBuf) {
+    fn windows() -> (PosedPaths, PathBuf) {
         let temp = absolute_root().join("AppData").join("Local").join("Temp");
-        let posed = Posed {
+        let posed = PosedPaths {
             home: Some(absolute_root()),
-            ..Posed::temporary([temp.clone()])
+            ..PosedPaths::temporary([temp.clone()])
         };
         (posed, temp)
     }
@@ -250,7 +213,7 @@ mod tests {
         ] {
             let executable = folder.join("shaman-desktop.exe");
             assert_eq!(
-                unlasting(&executable, Platform::Windows, &paths),
+                does_not_last(&executable, Platform::Windows, &paths),
                 None,
                 "{executable:?}"
             );
@@ -265,15 +228,15 @@ mod tests {
             .join("Temp1_shaman-v0.4.2-x86_64-pc-windows-msvc.zip")
             .join("shaman-desktop.exe");
         assert_eq!(
-            unlasting(&executable, Platform::Windows, &paths),
-            Some(Unlasting::Temporary(temp.clone()))
+            does_not_last(&executable, Platform::Windows, &paths),
+            Some(DoesNotLast::Temporary(temp.clone()))
         );
         // Windows names a folder whatever its case.
         let shouted =
             PathBuf::from(temp.to_string_lossy().to_uppercase()).join("shaman-desktop.exe");
         assert_eq!(
-            unlasting(&shouted, Platform::Windows, &paths),
-            Some(Unlasting::Temporary(temp))
+            does_not_last(&shouted, Platform::Windows, &paths),
+            Some(DoesNotLast::Temporary(temp))
         );
     }
 
@@ -287,15 +250,15 @@ mod tests {
             .join("AppData")
             .join("Local")
             .join("Temp");
-        let paths = Posed {
+        let paths = PosedPaths {
             home: Some(absolute_root()),
             resolves: vec![(short.clone(), long.clone())],
-            ..Posed::temporary([short])
+            ..PosedPaths::temporary([short])
         };
         let executable = long.join("sd").join("shaman-desktop.exe");
         assert_eq!(
-            unlasting(&executable, Platform::Windows, &paths),
-            Some(Unlasting::Temporary(long))
+            does_not_last(&executable, Platform::Windows, &paths),
+            Some(DoesNotLast::Temporary(long))
         );
     }
 
@@ -304,9 +267,10 @@ mod tests {
         let (_, temp) = windows();
         let mut named = temp.clone().into_os_string();
         named.push(std::path::MAIN_SEPARATOR_STR);
-        let paths = Posed::temporary([PathBuf::from(named)]);
+        let paths = PosedPaths::temporary([PathBuf::from(named)]);
         let executable = temp.join("shaman-desktop.exe");
-        let Some(Unlasting::Temporary(folder)) = unlasting(&executable, Platform::Windows, &paths)
+        let Some(DoesNotLast::Temporary(folder)) =
+            does_not_last(&executable, Platform::Windows, &paths)
         else {
             panic!("temporary");
         };
@@ -320,18 +284,18 @@ mod tests {
 
     #[test]
     fn a_windows_app_is_never_on_a_disk_image() {
-        let paths = Posed {
+        let paths = PosedPaths {
             images: vec![absolute_root()],
-            ..Posed::temporary([])
+            ..PosedPaths::temporary([])
         };
         let executable = absolute_root().join("shaman-desktop.exe");
-        assert_eq!(unlasting(&executable, Platform::Windows, &paths), None);
+        assert_eq!(does_not_last(&executable, Platform::Windows, &paths), None);
     }
 
-    fn linux() -> Posed {
-        Posed {
+    fn linux() -> PosedPaths {
+        PosedPaths {
             home: Some(PathBuf::from("/home/jo")),
-            ..Posed::temporary([PathBuf::from("/tmp")])
+            ..PosedPaths::temporary([PathBuf::from("/tmp")])
         }
     }
 
@@ -346,7 +310,7 @@ mod tests {
             "/run/user/1000/gvfs/smb-share:server=nas,share=apps/shaman/shaman-desktop",
         ] {
             assert_eq!(
-                unlasting(Path::new(executable), Platform::Linux, &linux()),
+                does_not_last(Path::new(executable), Platform::Linux, &linux()),
                 None,
                 "{executable}"
             );
@@ -361,23 +325,23 @@ mod tests {
             ("/dev/shm/shaman/shaman-desktop", "/dev/shm"),
         ] {
             assert_eq!(
-                unlasting(Path::new(executable), Platform::Linux, &linux()),
-                Some(Unlasting::Temporary(PathBuf::from(folder))),
+                does_not_last(Path::new(executable), Platform::Linux, &linux()),
+                Some(DoesNotLast::Temporary(PathBuf::from(folder))),
                 "{executable}"
             );
         }
-        let elsewhere = Posed::temporary([PathBuf::from("/scratch/jo")]);
+        let elsewhere = PosedPaths::temporary([PathBuf::from("/scratch/jo")]);
         assert_eq!(
-            unlasting(
+            does_not_last(
                 Path::new("/scratch/jo/x/shaman-desktop"),
                 Platform::Linux,
                 &elsewhere
             ),
-            Some(Unlasting::Temporary(PathBuf::from("/scratch/jo")))
+            Some(DoesNotLast::Temporary(PathBuf::from("/scratch/jo")))
         );
         // Linux tells names apart by their case.
         assert_eq!(
-            unlasting(Path::new("/TMP/shaman-desktop"), Platform::Linux, &linux()),
+            does_not_last(Path::new("/TMP/shaman-desktop"), Platform::Linux, &linux()),
             None
         );
     }
@@ -391,13 +355,13 @@ mod tests {
             .join("shaman-desktop.exe");
         let root = absolute_root().ancestors().last().unwrap().to_owned();
         for fallen_back in [absolute_root(), root, PathBuf::new()] {
-            let paths = Posed {
+            let paths = PosedPaths {
                 home: Some(absolute_root()),
-                ..Posed::temporary([fallen_back.clone()])
+                ..PosedPaths::temporary([fallen_back.clone()])
             };
             for platform in Platform::ALL {
                 assert_eq!(
-                    unlasting(&installed, platform, &paths),
+                    does_not_last(&installed, platform, &paths),
                     None,
                     "{} with {fallen_back:?}",
                     platform.name()
@@ -473,7 +437,7 @@ mod tests {
         std::fs::create_dir_all(&temporary).unwrap();
         let executable = temporary.join("shaman-desktop");
         assert!(
-            unlasting(&executable, Platform::current(), &OsPaths).is_some(),
+            does_not_last(&executable, Platform::current(), &OsPaths).is_some(),
             "{executable:?}"
         );
     }

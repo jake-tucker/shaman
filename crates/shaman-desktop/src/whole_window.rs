@@ -12,7 +12,7 @@ use rune::{El, Span, Tx, col, rich, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, Kit};
 use shaman_managed_client::{AnotherRelease, ConnectStage, ManagedEvent, StartupFailure};
 
-use crate::lasting::Unlasting;
+use crate::lasting::DoesNotLast;
 use crate::platform::Platform;
 use crate::start::{Cause, StartEvent, StartFailure, StartRequest};
 use crate::window::Window;
@@ -32,7 +32,7 @@ pub(crate) const MOVE_TO_APPLICATIONS: &str = "Move Shaman to your Applications 
 pub(crate) const MOVE_TO_APPLICATIONS_SAYS: &str = "Shaman is running from a disk image or a temporary place. \
                                                      Move it to Applications and open it from there.";
 
-/// What Windows and Linux say where the app runs from a temporary folder, which [`does_not_last`] names.
+/// What Windows and Linux say where the app runs from a temporary folder, which [`does_not_last_words`] names.
 pub(crate) const MOVE_OUT_OF_TEMPORARY: &str = "Move Shaman out of the temporary folder";
 
 /// The script that builds the app and the `shaman` beside it, which a development build's failures name.
@@ -85,7 +85,7 @@ pub(crate) enum WholeWindow {
     /// replaces: "Quit" alone, and which side to update.
     AnotherRelease(AnotherRelease),
     /// The app runs from a path that does not last, and does nothing at all there: "Quit" alone.
-    DoesNotLast(Unlasting),
+    DoesNotLast(DoesNotLast),
 }
 
 impl WholeWindow {
@@ -306,8 +306,8 @@ pub(crate) fn view(window: &Window, state: &WholeWindow, kit: &Kit) -> El {
             let buttons = [("quit", quit(kit))];
             whole = whole.child(said.child(actions(state.main_button(), buttons)));
         }
-        WholeWindow::DoesNotLast(unlasting) => {
-            let (title, says) = does_not_last(window.platform, unlasting);
+        WholeWindow::DoesNotLast(why) => {
+            let (title, says) = does_not_last_words(window.platform, why);
             let said = stated("does-not-last", &title, Some(&says), kit);
             let buttons = [("quit", quit(kit))];
             whole = whole.child(said.child(actions(state.main_button(), buttons)));
@@ -389,15 +389,12 @@ fn quit(kit: &Kit) -> El {
     Button::new("Quit").on_press_tx(Window::quit).build(kit)
 }
 
-/// What a window laid out for `platform` says where the app runs from a path that does not last: a Mac's words name
-/// the disk image or temporary place, Windows' and Linux's the temporary folder it runs from.
-pub(crate) fn does_not_last(platform: Platform, unlasting: &Unlasting) -> (String, String) {
-    match (platform, unlasting) {
-        (Platform::Mac, _) => (
-            MOVE_TO_APPLICATIONS.to_owned(),
-            MOVE_TO_APPLICATIONS_SAYS.to_owned(),
-        ),
-        (_, Unlasting::Temporary(folder)) => (
+/// What a window laid out for `platform` says where the app runs from a path that does not last, `why`. A disk image
+/// is met only on a Mac, so it is said in a Mac's words wherever it is posed; a temporary folder in a Mac's too, which
+/// name the disk image or temporary place, and in Windows' and Linux's by the folder it is.
+pub(crate) fn does_not_last_words(platform: Platform, why: &DoesNotLast) -> (String, String) {
+    match why {
+        DoesNotLast::Temporary(folder) if platform != Platform::Mac => (
             MOVE_OUT_OF_TEMPORARY.to_owned(),
             format!(
                 "Shaman is running from a temporary folder, {}. Move it to a folder of your own and open it from \
@@ -405,10 +402,9 @@ pub(crate) fn does_not_last(platform: Platform, unlasting: &Unlasting) -> (Strin
                 folder.display()
             ),
         ),
-        (_, Unlasting::DiskImage) => (
-            MOVE_OUT_OF_TEMPORARY.to_owned(),
-            "Shaman is running from a temporary folder. Move it to a folder of your own and open it from there."
-                .to_owned(),
+        DoesNotLast::Temporary(_) | DoesNotLast::DiskImage => (
+            MOVE_TO_APPLICATIONS.to_owned(),
+            MOVE_TO_APPLICATIONS_SAYS.to_owned(),
         ),
     }
 }
@@ -609,7 +605,8 @@ mod tests {
     use super::*;
     use crate::scenes::start_failure;
     use crate::testing::{
-        Opened, Opening, answered, element, find, land, opened, pose, press, server, text_of,
+        Opened, Opening, RELEASES, answered, element, find, land, opened, pose, press, server,
+        text_of,
     };
 
     fn opened_on(channel: &'static str) -> Opened {
@@ -1062,13 +1059,6 @@ mod tests {
         "does-not-last-linux",
     ];
 
-    /// Every side a Server of another release may be on.
-    const RELEASES: [AnotherRelease; 3] = [
-        AnotherRelease::Updated,
-        AnotherRelease::ServerNewer,
-        AnotherRelease::ServerOlder,
-    ];
-
     /// What a sentence holding a code span reads as, its backticks taken out.
     fn reads(said: &str) -> String {
         said.replace('`', "")
@@ -1282,10 +1272,10 @@ mod tests {
         assert_eq!(buttons(&rt), ["quit"]);
         assert_eq!(text_of(&rt, "channel"), "debug");
         // A Mac says the same of a temporary place.
-        let temporary = Unlasting::Temporary("/private/var/folders".into());
+        let temporary = DoesNotLast::Temporary("/private/var/folders".into());
         assert_eq!(
-            does_not_last(Platform::Mac, &temporary),
-            does_not_last(Platform::Mac, &Unlasting::DiskImage)
+            does_not_last_words(Platform::Mac, &temporary),
+            does_not_last_words(Platform::Mac, &DoesNotLast::DiskImage)
         );
         for (scene, folder) in [
             (
@@ -1397,9 +1387,10 @@ mod tests {
             MOVE_TO_APPLICATIONS_SAYS.to_owned(),
         ];
         for platform in Platform::ALL {
-            let (title, says) = does_not_last(platform, &Unlasting::Temporary("/tmp".into()));
+            let (title, says) =
+                does_not_last_words(platform, &DoesNotLast::Temporary("/tmp".into()));
             said.extend([title, says]);
-            let (title, says) = does_not_last(platform, &Unlasting::DiskImage);
+            let (title, says) = does_not_last_words(platform, &DoesNotLast::DiskImage);
             said.extend([title, says]);
         }
         for release in RELEASES {

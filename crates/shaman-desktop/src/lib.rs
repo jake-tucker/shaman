@@ -27,7 +27,7 @@ mod theme;
 mod whole_window;
 mod window;
 
-use lasting::Unlasting;
+use lasting::DoesNotLast;
 use launch::Launch;
 use shaman_managed_client::ManagedClientConfig;
 use shaman_managed_client::channel::Channel;
@@ -50,11 +50,11 @@ pub fn main() -> ExitCode {
         // An executable that cannot be found is no path to judge: its start fails, saying so.
         || {
             let executable = executable.as_deref().ok()?;
-            lasting::unlasting(executable, platform::Platform::current(), &os::OsPaths)
+            lasting::does_not_last(executable, platform::Platform::current(), &os::OsPaths)
         },
         &mut os::RuneInstance,
     );
-    let (channel, serves, unlasting) = match launched {
+    let (channel, serves, why) = match launched {
         Launch::Refuse(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
@@ -73,8 +73,8 @@ pub fn main() -> ExitCode {
     let (mut window, start) = opening(channel, serves, os::Services::rune(), |channel| {
         start_config(channel, executable)
     });
-    if let Some(why) = unlasting {
-        stranded(&mut window, why);
+    if let Some(why) = why {
+        stand_where_it_does_not_last(&mut window, why);
     }
     let app = window::app(window);
     let _start = match start {
@@ -116,7 +116,7 @@ fn opening(
 }
 
 /// Stands `window` in the state that says the app runs from a path that does not last, for good: it has no start.
-fn stranded(window: &mut window::Window, why: Unlasting) {
+fn stand_where_it_does_not_last(window: &mut window::Window, why: DoesNotLast) {
     window.server = ServerStanding::WholeWindow(WholeWindow::DoesNotLast(why));
 }
 
@@ -171,10 +171,10 @@ mod tests {
             panic!("a path that does not last works out nothing to start")
         });
         assert!(start.is_none());
-        stranded(&mut window, Unlasting::DiskImage);
+        stand_where_it_does_not_last(&mut window, DoesNotLast::DiskImage);
         assert!(matches!(
             window.server,
-            ServerStanding::WholeWindow(WholeWindow::DoesNotLast(Unlasting::DiskImage))
+            ServerStanding::WholeWindow(WholeWindow::DoesNotLast(DoesNotLast::DiskImage))
         ));
     }
 

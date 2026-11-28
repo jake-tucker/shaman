@@ -1,7 +1,9 @@
 //! Finding, starting and keeping a machine's own Server, and the managed
 //! Client that reads and commands it over loopback: what the TUI, a Keeper
 //! and the desktop app all reach a local Server through. It names no
-//! terminal and no window.
+//! terminal and no window. Its [`temporary`] module says which folders hold
+//! what does not last, for the paths `shaman server install` registers and
+//! the desktop app runs from.
 
 use std::{
     ffi::OsString,

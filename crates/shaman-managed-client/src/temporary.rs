@@ -1,7 +1,8 @@
 //! Which folders hold what does not last on a machine: those a reboot empties, and those the system cleans of what
-//! has sat there. Weighed in two places, which keep one rule here: `shaman server install`, which warns where the
-//! path it would register for a Keeper may be gone after an upgrade or a reboot, and the desktop app, which starts no
-//! Server from a path that does not last (ADR-0083).
+//! has sat there. Weighed in two places, which share the list of such folders and how a path is told to be in one:
+//! `shaman server install`, which warns where the path it would register for a Keeper may be gone after an upgrade or
+//! a reboot, and the desktop app, which starts no Server from a path that does not last (ADR-0083). Each adds its
+//! own: the user's temporary directory as the OS names it, and what else that caller weighs a path by.
 
 use std::path::{Component, Path};
 
@@ -21,11 +22,11 @@ pub const TEMPORARY_DIRECTORIES: [&str; 7] = [
     "/dev/shm",
 ];
 
-/// Whether `path` is `folder` or inside it, a component at a time, so `/tmpfiles` is not in `/tmp`. Names are compared
-/// whatever their case where `ignore_case`, as a Mac's and Windows' disks compare them. A folder that is a root, `/`
-/// or `C:\`, or no path at all, holds nothing: it stands for a temporary directory the OS could not name, and would
-/// otherwise take every path for temporary.
-pub fn within(path: &Path, folder: &Path, ignore_case: bool) -> bool {
+/// Whether `path` is in the temporary `folder`, or is it: a component at a time, so `/tmpfiles` is not in `/tmp`, and
+/// never where `folder` is a root, `/` or `C:\`, or no path at all, which stands for a temporary directory the OS
+/// could not name and would otherwise take every path for temporary. Names are compared whatever their case where
+/// `ignore_case`, as [`names_ignore_case`] says this machine's disks compare them.
+pub fn within_temporary(path: &Path, folder: &Path, ignore_case: bool) -> bool {
     if !folder
         .components()
         .any(|component| matches!(component, Component::Normal(_)))
@@ -45,26 +46,47 @@ pub fn within(path: &Path, folder: &Path, ignore_case: bool) -> bool {
         .all(|part| components.next().map(name) == Some(name(part)))
 }
 
+/// Whether this machine's disks compare names whatever their case, as a Mac's and Windows' do by default.
+pub const fn names_ignore_case() -> bool {
+    cfg!(any(target_os = "macos", windows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_path_is_within_a_folder_a_component_at_a_time() {
-        assert!(within(Path::new("/tmp/x"), Path::new("/tmp"), false));
-        assert!(within(Path::new("/tmp"), Path::new("/tmp"), false));
-        assert!(!within(Path::new("/tmpfiles/x"), Path::new("/tmp"), false));
-        assert!(!within(Path::new("/var"), Path::new("/var/tmp"), false));
+        assert!(within_temporary(
+            Path::new("/tmp/x"),
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(within_temporary(
+            Path::new("/tmp"),
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(!within_temporary(
+            Path::new("/tmpfiles/x"),
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(!within_temporary(
+            Path::new("/var"),
+            Path::new("/var/tmp"),
+            false
+        ));
     }
 
     #[test]
     fn case_is_ignored_only_where_asked() {
-        assert!(within(
+        assert!(within_temporary(
             Path::new("/Private/Tmp/x"),
             Path::new("/private/tmp"),
             true
         ));
-        assert!(!within(
+        assert!(!within_temporary(
             Path::new("/Private/Tmp/x"),
             Path::new("/private/tmp"),
             false
@@ -79,7 +101,7 @@ mod tests {
             "/home/someone/x"
         };
         let root = if cfg!(windows) { r"C:\" } else { "/" };
-        assert!(!within(Path::new(path), Path::new(root), true));
-        assert!(!within(Path::new(path), Path::new(""), true));
+        assert!(!within_temporary(Path::new(path), Path::new(root), true));
+        assert!(!within_temporary(Path::new(path), Path::new(""), true));
     }
 }

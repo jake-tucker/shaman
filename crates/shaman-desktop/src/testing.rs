@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use rune::{ElementInfo, Env, Runtime};
-use shaman_managed_client::ManagedEvent;
 use shaman_managed_client::channel::Channel;
+use shaman_managed_client::{AnotherRelease, ManagedEvent};
 use shaman_protocol::{AppearanceMode, Health, LifecycleState, ServerIdentity, SettingsSnapshot};
 
 use crate::os::{Recorded, Services};
@@ -13,6 +13,13 @@ use crate::scenes;
 use crate::start::{ReceivedRequests, StartEvent, StartRequests};
 use crate::theme::{Form, Theme};
 use crate::window::{Window, app};
+
+/// Every side a Server of another release may be on.
+pub(crate) const RELEASES: [AnotherRelease; 3] = [
+    AnotherRelease::Updated,
+    AnotherRelease::ServerNewer,
+    AnotherRelease::ServerOlder,
+];
 
 /// A window opened headless, with what it asks of the start and of the OS.
 pub(crate) struct Opened {

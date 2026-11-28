@@ -20,7 +20,8 @@ use std::time::Duration;
 use shaman::{
     IdentityStoreChoice, LastStop,
     managed_client::{
-        ConnectStage, ManagedClientConfig, ManagedEvent, ServerStop, StartupFailure, stop_server,
+        ConnectStage, ManagedClientConfig, ManagedEvent, ServerStatus, ServerStop, StartupFailure,
+        server_status, stop_server,
     },
     protocol::{AgentSelection, Health, ProviderId},
     provider::{
@@ -489,9 +490,23 @@ fn a_manual_stop_stands_stopped_until_start_server_launches_another() {
             other => panic!("the start did not end as stopped: {other:?}"),
         }
     }
-    // "Start server" is a launch made after the stop, which the stop does not hold back. That it starts a Server of
-    // its own, the Channel having none, holds that nothing started one by itself in between, as `start`'s own tests
-    // hold that the client is let go of.
+    // Read once, with no wait: nothing has followed the stop, and the Channel has no Server serving. That nothing
+    // starts one later by itself is held by `start`'s own tests, which see the client let go of.
+    let after = started.events.try_recv();
+    assert!(
+        after.is_err(),
+        "the start went on after the stop: {after:?}"
+    );
+    let status = runtime().block_on(server_status(&channel.client_config()));
+    assert!(
+        !matches!(
+            status,
+            Ok(ServerStatus::Ready(_) | ServerStatus::Starting(_))
+        ),
+        "a Server serves the Channel after its stop: {status:?}"
+    );
+
+    // "Start server" is a launch made after the stop, which the stop does not hold back.
     started.requests.ask(StartRequest::Start);
     let (stages, second) = started.until_attached();
     assert_eq!(

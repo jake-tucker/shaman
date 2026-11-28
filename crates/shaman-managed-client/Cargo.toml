@@ -7,8 +7,8 @@ publish = false
 
 # Finding, starting and keeping a machine's own Server, and the managed Client that reads and commands it over
 # loopback: the Channel's directories and files, the build identity a Server is matched by, the launcher, recovery,
-# the Keeper and the administration commands. The TUI and a Keeper reach a local Server through it, and the desktop
-# app will, so it names no terminal and no window (ADR-0083).
+# the Keeper and the administration commands, and which folders hold what does not last. The TUI, a Keeper and the
+# desktop app reach a local Server through it, so it names no terminal and no window (ADR-0083).
 
 [features]
 # Fixtures, such as `ManagedClient::offline`, that Shaman's own tests stand a client of no Server in with.

@@ -4,7 +4,7 @@
 
 use shaman_managed_client::channel::Channel;
 
-use crate::lasting::Unlasting;
+use crate::lasting::DoesNotLast;
 use crate::os::{Claim, InstanceClaim};
 
 /// The app's id on the release Channel. Every other Channel's id is this with the Channel after it.
@@ -23,7 +23,7 @@ pub(crate) enum Launch {
     /// Open the window on this Channel saying the app runs from a path that does not last, and nothing more: it
     /// claims nothing, so the app opened again from a path that lasts is not handed to this window, and it neither
     /// starts a Server nor attaches to one already running.
-    DoesNotLast { channel: Channel, why: Unlasting },
+    DoesNotLast { channel: Channel, why: DoesNotLast },
 }
 
 /// Decides a launch from what it was given and the Channel it serves.
@@ -34,12 +34,12 @@ pub(crate) enum Launch {
 /// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A run that `poses` a
 /// scene, headless (Rune's `--snap`, `--tree`, `--list-scenes`) or in a window (`--scene` alone), claims nothing, so
 /// it never hands itself to a window already open, and starts no Server. Any other is asked whether the path the app
-/// runs from lasts, `unlasting`, before anything is claimed.
+/// runs from lasts, `does_not_last`, before anything is claimed.
 pub(crate) fn launch(
     arguments: &[String],
     channel: Result<Channel, String>,
     poses: bool,
-    unlasting: impl FnOnce() -> Option<Unlasting>,
+    does_not_last: impl FnOnce() -> Option<DoesNotLast>,
     instance: &mut dyn InstanceClaim,
 ) -> Launch {
     if let Some(argument) = arguments.first() {
@@ -62,7 +62,7 @@ pub(crate) fn launch(
             serves: false,
         };
     }
-    if let Some(why) = unlasting() {
+    if let Some(why) = does_not_last() {
         return Launch::DoesNotLast { channel, why };
     }
     if instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
@@ -104,11 +104,11 @@ mod tests {
         launch(&[], chosen(named), false, lasts, instance)
     }
 
-    fn lasts() -> Option<Unlasting> {
+    fn lasts() -> Option<DoesNotLast> {
         None
     }
 
-    fn unread() -> Option<Unlasting> {
+    fn unread() -> Option<DoesNotLast> {
         panic!("where the app runs from is not asked")
     }
 
@@ -201,14 +201,14 @@ mod tests {
             &[],
             chosen(Some("debug")),
             false,
-            || Some(Unlasting::DiskImage),
+            || Some(DoesNotLast::DiskImage),
             &mut instance,
         );
         assert_eq!(
             launched,
             Launch::DoesNotLast {
                 channel: Channel::new("debug").unwrap(),
-                why: Unlasting::DiskImage,
+                why: DoesNotLast::DiskImage,
             }
         );
         assert!(instance.claimed.is_empty(), "{:?}", instance.claimed);

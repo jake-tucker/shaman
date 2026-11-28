@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use shaman_managed_client::temporary::{TEMPORARY_DIRECTORIES, within};
+use shaman_managed_client::temporary::{
+    TEMPORARY_DIRECTORIES, names_ignore_case, within_temporary,
+};
 
 /// Why a path a registration would name may not outlast an upgrade.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,19 +69,20 @@ pub(super) fn short_lived(path: &Path, temporary: &Path) -> Option<ShortLived> {
 }
 
 /// Whether `path` is in a directory whose contents do not last: one of
-/// [`TEMPORARY_DIRECTORIES`], the rule the desktop app holds a path to as well,
-/// or the platform's own `temporary` directory, as named or resolved.
+/// [`TEMPORARY_DIRECTORIES`], the list the desktop app holds a path to as well,
+/// or the platform's own `temporary` directory, as named or resolved, names
+/// compared as this machine's disks compare them.
 fn is_temporary(path: &Path, temporary: &Path) -> bool {
     TEMPORARY_DIRECTORIES
         .iter()
-        .any(|directory| within(path, Path::new(directory), false))
+        .any(|directory| within_temporary(path, Path::new(directory), names_ignore_case()))
         || [
             Some(temporary.to_path_buf()),
             crate::paths::canonical(temporary).ok(),
         ]
         .iter()
         .flatten()
-        .any(|temporary| within(path, temporary, false))
+        .any(|temporary| within_temporary(path, temporary, names_ignore_case()))
 }
 
 /// Whether a path's `component` names a version anywhere in it: digits and a dot
@@ -310,6 +313,9 @@ mod tests {
     fn a_link_on_path_is_named_rather_than_the_version_it_leads_to() {
         // Made beside the test executable, in Cargo's target directory, since
         // the machine's temporary directory is itself a path that does not last.
+        // Real files, since the link is followed on disk: so this fails where
+        // the target directory itself does not last, under one of
+        // `TEMPORARY_DIRECTORIES` or in a directory named for a version.
         let beside = std::env::current_exe().unwrap();
         let root = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
         let root = crate::paths::canonical(root.path()).unwrap();

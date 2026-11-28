@@ -5,10 +5,11 @@
 //! windows are open, and nothing a window shows: one [`ServerStart`] runs a tokio runtime on a thread of its own, and
 //! a window asks it for a start through the [`StartRequests`] it holds. Each [`StartEvent`] crosses back to the window
 //! through the one function that lands it there, which the executable calls from `AppHandle::update` and a test calls
-//! directly. Nothing here retries by itself: a start that fails stays failed until it is asked for again. A start
-//! lasts until the Server's Settings have arrived, within the attach limit: a Server lost before then is followed
-//! through the client's own recovery, which neither replaces a Server of another release nor passes a Manual stop,
-//! and what that recovery comes to decides the start. A Manual stop and a Server of another release are not failures:
+//! directly. The start itself retries nothing: one that fails stays failed until it is asked for again. It lasts until
+//! the Server's Settings have arrived, within the attach limit, and a Server lost between answering and its first
+//! Settings is followed through the client's own recovery, which may launch the carried `shaman` again on its backoff
+//! for a Server that crashed, within that limit, but neither replaces a Server of another release nor passes a Manual
+//! stop. What that recovery comes to decides the start. A Manual stop and a Server of another release are not failures:
 //! whenever either lands, starting or attached, the start says so and lets go of its client, which then neither
 //! starts the Server again nor replaces it.
 //!
@@ -324,6 +325,8 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
     };
     let deadline = tokio::time::Instant::now() + config.attach_limit;
     loop {
+        // A Server of another release whose successor is not ready by the limit fails here as lost too, and "Try
+        // again" then replaces that successor as any launch replaces a Server of another build.
         let Ok(event) = tokio::time::timeout_at(deadline, events.next()).await else {
             return failed(Cause::Lost);
         };
@@ -371,6 +374,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::testing::RELEASES;
 
     /// A stand-in for the attached Server's client: it says `said`, then ends where `ends` and otherwise says nothing
     /// more for ever, and tells whether it was let go of.
@@ -467,13 +471,6 @@ mod tests {
             reason: ShutdownReason::Manual,
         })
     }
-
-    /// Every side a Server of another release may be on.
-    const RELEASES: [AnotherRelease; 3] = [
-        AnotherRelease::Updated,
-        AnotherRelease::ServerNewer,
-        AnotherRelease::ServerOlder,
-    ];
 
     fn recovering() -> ManagedEvent {
         ManagedEvent::Recovering(RecoveryStatus {

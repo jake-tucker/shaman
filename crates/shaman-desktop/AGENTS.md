@@ -136,9 +136,10 @@ function every event reaches the window through. A test calls `land` itself, thr
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
 `StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
 its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`), each a case of `WholeWindow`.
-Until then the start is still a start, bounded by `StartConfig::with_attach_limit`: a Server lost before its Settings
-is followed through the client's own recovery, and what that comes to decides the start, and one that is still not
-attached at the limit fails it, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a
+Until then the start is still a start, bounded by `StartConfig::with_attach_limit`. The start itself retries nothing,
+but a Server lost between answering and its first Settings is followed through the client's own recovery, which may
+launch the carried `shaman` again for one that crashed, within that limit; what recovery comes to decides the start,
+and one still not attached at the limit fails it, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a
 Server of another release (`StartEvent::AnotherRelease`) are not failures: either ends the start whenever it lands,
 starting or attached, lets go of the client, and stands the window in its own state. A path that does not last
 (`src/lasting.rs`, through `os::Paths`) is decided before any start, and starts none.
@@ -166,7 +167,8 @@ it does not take, so a run it cannot honour fails rather than passing by running
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
   revealing a file, the clipboard, the OS's light or dark appearance (read for "system", and forced on the native
   frame for a pinned form), quitting, and what the OS says of the path the app runs from are there (`Services` holds
-  the ones a window reaches); Notifications, files dropped in and opening a link join them.
+  the ones a window reaches); Notifications, files dropped in and opening a link join them. What the OS says of a
+  path is only read, so its stand-in, `PosedPaths`, answers as a test poses it and records nothing.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.
 - **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour**, and no code but a test's reads the OS's accent
