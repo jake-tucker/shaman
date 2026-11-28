@@ -39,6 +39,7 @@ use crate::{
 };
 
 use super::{
+    SessionListRequest, SessionListSurface,
     agent_selection_list::AgentSelectionAction,
     approval_posture_picker::ApprovalPosturePicker,
     aside::{Aside, AsidePresentation, AsidePress},
@@ -107,10 +108,10 @@ use super::{
     text_binding::{BoundAttachment, attachment_name},
     theme_picker::ThemePicker,
     transcript::{
-        ActivityVisibility, FoldDisclosure, FoldStep, Grouping, LiveOutputVisibility, MessageStart,
-        PendingPrompt, TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
-        streams_live_output,
+        ActivityVisibility, FoldDisclosure, FoldStep, Grouping, MessageStart, PendingPrompt,
+        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
+        TranscriptModelNames, TranscriptPlanner, TranscriptTurnFolds, TranscriptView, UnitKey,
+        UnitStart, streams_live_output,
     },
     workspace_picker::{WorkspacePicker, WorkspacePickerChoice},
     worktree_picker::{WorktreeChoice, WorktreePickerRow},
@@ -363,52 +364,6 @@ enum OpeningLoadingState {
     Visible,
 }
 
-#[derive(Clone, Debug, Eq)]
-pub enum SessionListScope {
-    CurrentWorkspace(Workspace),
-    AllWorkspaces,
-}
-
-impl PartialEq for SessionListScope {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::CurrentWorkspace(left), Self::CurrentWorkspace(right)) => left.id == right.id,
-            (Self::AllWorkspaces, Self::AllWorkspaces) => true,
-            _ => false,
-        }
-    }
-}
-
-impl SessionListScope {
-    pub(super) fn workspace_filter(&self) -> Option<&crate::protocol::WorkspaceId> {
-        match self {
-            Self::CurrentWorkspace(workspace) => Some(&workspace.id),
-            Self::AllWorkspaces => None,
-        }
-    }
-
-    /// Widens this scope to every Workspace, or narrows it back to the one
-    /// the client runs in — the flip a reader makes when a listing scoped to
-    /// where they stand is too narrow, or too wide, for what they are after.
-    #[cfg(test)]
-    pub(super) fn toggled(&self, current_workspace: &Workspace) -> Self {
-        match self {
-            Self::CurrentWorkspace(_) => Self::AllWorkspaces,
-            Self::AllWorkspaces => Self::CurrentWorkspace(current_workspace.to_owned()),
-        }
-    }
-}
-
-/// Which surface a Session listing answers. Both list Sessions at once — the
-/// Session picker over the main view and the Sidebar beside it — so every
-/// request names its own, and neither can take the other's reply for one of
-/// its own.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SessionListSurface {
-    SessionPicker,
-    Sidebar,
-}
-
 /// The Workspace Picker's request for the Workspaces its Outlook's Server
 /// lists from its Workspace Registry. Each opening of the picker numbers a
 /// new one, so only the reply to the latest lands.
@@ -478,14 +433,6 @@ pub enum WorkspaceResolutionSurface {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionListRequest {
-    surface: SessionListSurface,
-    id: u64,
-    outlook: Outlook,
-    pub(super) scope: SessionListScope,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListRequest {
     sequence: u64,
     outlook: Outlook,
@@ -494,34 +441,6 @@ pub struct ModelListRequest {
 impl ModelListRequest {
     pub(super) const fn new(sequence: u64, outlook: Outlook) -> Self {
         Self { sequence, outlook }
-    }
-
-    pub fn outlook(&self) -> &Outlook {
-        &self.outlook
-    }
-}
-
-impl SessionListRequest {
-    pub(super) fn new(
-        surface: SessionListSurface,
-        id: u64,
-        outlook: Outlook,
-        scope: SessionListScope,
-    ) -> Self {
-        Self {
-            surface,
-            id,
-            outlook,
-            scope,
-        }
-    }
-
-    pub fn scope(&self) -> &SessionListScope {
-        &self.scope
-    }
-
-    pub fn surface(&self) -> SessionListSurface {
-        self.surface
     }
 
     pub fn outlook(&self) -> &Outlook {
@@ -792,6 +711,10 @@ pub struct TuiState {
     /// The redemption a login at a Relay was awaited for, now that it is
     /// done, to be asked afresh at once.
     resumed_redemption: Option<(ConnectRequest, crate::protocol::RedeemInviteRequest)>,
+    /// The plan of the open Session's Transcript, kept by the model until
+    /// the Transcript or the reader's disclosure moves. Drawing and the
+    /// presentation tick read the same plan.
+    pub(super) transcript_plan: TranscriptPlanner,
     pub(super) transcript_cache: TranscriptCache,
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
@@ -827,10 +750,6 @@ pub struct TuiState {
     /// client. Time stays out of transcript projection; the spinner tick reads
     /// these ages and writes Fold overrides only when a threshold is crossed.
     live_outputs_started_at: HashMap<ActivityId, Instant>,
-    /// Which of those the reader can see, kept until the Transcript it was
-    /// read from moves, so a promotion still owed to a hidden one does not
-    /// plan the Transcript on every tick.
-    live_output_visibility: LiveOutputVisibility,
     presentation_clock: PresentationClock,
     session_clock: SessionClock,
     local_zone: LocalZone,
@@ -1233,6 +1152,7 @@ impl TuiState {
             relay_notices_claiming: HashSet::new(),
             relay_retries: Vec::new(),
             resumed_redemption: None,
+            transcript_plan: TranscriptPlanner::default(),
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
             transcript_generation: 0,
@@ -1244,7 +1164,6 @@ impl TuiState {
             caret: super::caret::Caret::new(Instant::now()),
             watch_stop: None,
             live_outputs_started_at: HashMap::new(),
-            live_output_visibility: LiveOutputVisibility::default(),
             presentation_clock: PresentationClock::default(),
             session_clock: SessionClock::default(),
             local_zone: LocalZone::default(),
@@ -3788,7 +3707,7 @@ impl TuiState {
         // Group it is in. Until then its promotion stays owed, and the reading
         // that keeps it waiting is kept with it rather than planned again
         // each tick.
-        let visible = self.live_output_visibility.visible(
+        let visible = self.transcript_plan.live_outputs(
             self.transcript_generation,
             session.snapshot(),
             TranscriptDisclosure {
@@ -4094,6 +4013,7 @@ impl TuiState {
         let interaction = self.session_interaction(reference)?;
         let provisional = self.provisional_prompts(snapshot.session.id);
         Some(self.transcript_cache.view_with_model_names(
+            &self.transcript_plan,
             self.transcript_generation,
             snapshot,
             &provisional.iter().collect::<Vec<_>>(),
@@ -5203,6 +5123,7 @@ impl TuiState {
         // The reader's own first Prompt, which no one sent on their behalf.
         let pending = PendingPrompt::users(provisional.prompt.clone());
         Some(self.transcript_cache.view_with_model_names(
+            &self.transcript_plan,
             self.transcript_generation,
             snapshot,
             &[&pending],

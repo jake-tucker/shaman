@@ -45,7 +45,6 @@ mod render;
 mod selection;
 mod serve_overlay;
 mod session_attach;
-mod session_listing;
 mod session_picker;
 mod setting_details;
 mod settings_panel;
@@ -85,8 +84,9 @@ pub use metrics::{
 };
 pub use relay_overlay::{RelayLoginFollow, RelayRequest};
 pub use serve_overlay::ServeRequest;
+pub use shaman_client_model::listing::{SessionListRequest, SessionListScope, SessionListSurface};
 pub use state::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, EverywhereListRequest,
-    ModelListRequest, ScrollDirection, SessionListRequest, SessionListScope, SessionListSurface,
-    SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest, WorkspaceResolutionSurface,
+    ModelListRequest, ScrollDirection, SettingRequest, TerminalEventTaken, TuiState,
+    WorkspaceListRequest, WorkspaceResolutionSurface,
 };

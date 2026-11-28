@@ -232,7 +232,7 @@ fn step(application: &Application, activity_id: ActivityId) -> FoldStep {
 }
 
 fn plans(application: &Application) -> usize {
-    application.state.live_output_visibility.plans()
+    application.state.transcript_plan.plans()
 }
 
 #[test]

@@ -7,14 +7,14 @@ use crate::protocol::{
     SessionStatus, SessionTimestamp,
 };
 
+use shaman_client_model::listing::{
+    ListedSession, PresentedSession, SessionListing, everywhere_origins, listed_context, present,
+    rooted_at,
+};
+
 use super::{
     EverywhereListRequest, SessionListRequest, SessionListScope, SessionListSurface,
-    fuzzy::fuzzy_matches,
-    list_window::ListWindow,
-    pointer_targets::PointerTargets,
-    session_listing::{
-        ListedSession, PresentedSession, SessionListing, everywhere_origins, present, rooted_at,
-    },
+    fuzzy::fuzzy_matches, list_window::ListWindow, pointer_targets::PointerTargets,
 };
 
 const CURRENT_WORKSPACE: &str = "Current workspace";
@@ -547,7 +547,7 @@ impl SessionPicker {
             .into_iter()
             .find(|row| row.reference() == reference)
             .and_then(|row| row.session().readable())
-            .map(super::session_listing::listed_context)
+            .map(listed_context)
     }
 
     pub(super) fn is_attaching(&self) -> bool {

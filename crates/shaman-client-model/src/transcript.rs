@@ -1,0 +1,1613 @@
+//! The plan of a Session's Transcript: which entries a reader sees, which of
+//! them share a unit, and how far each unit's disclosure is open.
+//!
+//! The plan walks units. A unit owns the Transcript entries that a Client
+//! draws as one block, and is what keying, memoization and a press address,
+//! so which entries share a unit is answered in one walk rather than in each
+//! of those places. Most units hold exactly one entry; a Group holds a run of
+//! adjacent Activities that form one sort of Group; a Turn Fold's marker
+//! holds none, standing instead where the entries its Turn hides would have
+//! been. Which entries a folded Turn hides is decided before the walk, in
+//! `TurnFolding`, because a Turn Fold keys on the Turn's Settle rather than
+//! on the entry adjacency the walk reads.
+//!
+//! Disclosure is a Client's own: the Fold, Group and Turn Fold axes are held
+//! per Session view, never reach the Session and die with the process. How a
+//! unit is drawn, and what is counted in wrapped rows, is each Client's; the
+//! plan names no cell, no row and no colour.
+
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
+use std::{
+    cell::{Ref, RefCell},
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use shaman_protocol::{
+    Activity, ActivityId, Author, FoldPosture, GroupPosture, InitialPrompt, Message, MessageId,
+    MessageRole, PromptId, ReasoningVisibility, SessionId, SessionRevision, SessionSnapshot,
+    ToolCallVisibility, TranscriptItem, TranscriptSettings, Turn, TurnId, TurnStatus,
+};
+
+/// Which way a disclosure axis leans before any per-entry override.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DisclosurePosture {
+    /// Entries keep their compact presentation unless the reader opened that
+    /// one.
+    #[default]
+    Closed,
+    /// Entries show everything unless the reader closed that one.
+    Open,
+}
+
+/// The Fold axis is the one a Setting speaks for, so the posture a Session
+/// view opens at is stated in the protocol's terms and lowered here.
+impl From<FoldPosture> for DisclosurePosture {
+    fn from(posture: FoldPosture) -> Self {
+        match posture {
+            FoldPosture::Folded => Self::Closed,
+            FoldPosture::Expanded => Self::Open,
+        }
+    }
+}
+
+/// A fresh stamp for a disclosure axis whose state just moved, so a reading
+/// kept against that state can tell it from a changed one without hashing
+/// every override the axis holds. Stamps come from one count across the
+/// process, so no two states share one — not even those of two axes built
+/// afresh — save the stamp `0` every empty default carries, and those are
+/// the same state.
+fn next_disclosure_stamp() -> u64 {
+    static STAMPS: AtomicU64 = AtomicU64::new(1);
+    STAMPS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One client's state for one disclosure axis of one Session's Transcript:
+/// the posture the view leans to, plus the entries the reader flipped away
+/// from it. Disclosure is presentation only, so this never reaches the
+/// Session, never syncs between clients, and dies with the process. The axis
+/// is generic over what it keys on because the Transcript's axes disclose
+/// different things: Groups and Folds key on an Activity, a Turn Fold on the
+/// Turn it stands for.
+#[derive(Clone, Debug)]
+struct DisclosureAxis<Id> {
+    posture: DisclosurePosture,
+    overrides: HashSet<Id>,
+    /// Moves with every change to the two fields above; see
+    /// [`next_disclosure_stamp`].
+    stamp: u64,
+}
+
+/// Written out rather than derived because a derived `Default` would demand
+/// one of the key type, which an empty axis has no use for.
+impl<Id> Default for DisclosureAxis<Id> {
+    fn default() -> Self {
+        Self {
+            posture: DisclosurePosture::default(),
+            overrides: HashSet::new(),
+            stamp: 0,
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash> DisclosureAxis<Id> {
+    fn is_closed(&self, id: Id) -> bool {
+        (self.posture == DisclosurePosture::Closed) != self.overrides.contains(&id)
+    }
+
+    /// Flips the whole axis between closed-by-default and open-by-default.
+    /// Per-entry overrides are dropped so one invocation always reaches a
+    /// posture the reader can predict.
+    fn toggle_posture(&mut self) {
+        self.posture = match self.posture {
+            DisclosurePosture::Closed => DisclosurePosture::Open,
+            DisclosurePosture::Open => DisclosurePosture::Closed,
+        };
+        self.overrides.clear();
+        self.stamp = next_disclosure_stamp();
+    }
+
+    /// Drops the overrides holding entries open, leaving the ones holding
+    /// entries closed. Under the closed posture every override is an opening,
+    /// so all of them go; under the open posture none is, so none does — which
+    /// is what makes this a one-way close rather than a reset to the posture.
+    fn close_opened_entries(&mut self) {
+        if self.posture == DisclosurePosture::Closed && !self.overrides.is_empty() {
+            self.overrides.clear();
+            self.stamp = next_disclosure_stamp();
+        }
+    }
+
+    /// Flips one entry between the axis's two steps, whichever way the reader
+    /// left it.
+    fn toggle(&mut self, id: Id) {
+        self.set_closed(id, !self.is_closed(id));
+    }
+
+    fn set_closed(&mut self, id: Id, closed: bool) {
+        let moved = if (self.posture == DisclosurePosture::Closed) == closed {
+            self.overrides.remove(&id)
+        } else {
+            self.overrides.insert(id)
+        };
+        if moved {
+            self.stamp = next_disclosure_stamp();
+        }
+    }
+
+    /// Digest of the axis state, so the view cache rebuilds when it changes.
+    fn fingerprint(&self) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        (self.posture as u8).hash(&mut hasher);
+        self.overrides.len().hash(&mut hasher);
+        id_set_digest(&self.overrides).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn stamp(&self) -> u64 {
+        self.stamp
+    }
+}
+
+/// How far one entry's Fold is open. A Fold may open in stages: every
+/// foldable entry has `Folded` and `Expanded`, and a settled command Activity
+/// or Tool Call adds `Peek` between them — the tail of its output behind a
+/// fold marker.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FoldStep {
+    /// The entry's most compact presentation.
+    Folded,
+    /// The intermediate step of a staged Fold: part of what the Fold hides,
+    /// behind a marker counting the rest.
+    Peek,
+    /// Everything stored.
+    Expanded,
+}
+
+/// The disclosure grammar and rendered state a projected unit reports to
+/// pointer handling. Binary units need to distinguish a genuinely open
+/// header from a folded row that happens to have nothing to hide.
+#[derive(Clone, Copy, Debug)]
+pub enum FoldDisclosure {
+    Binary { folded: bool },
+    Staged(FoldStep),
+}
+
+/// One client's Fold state for one Session's Transcript: the posture the view
+/// leans to, plus the step the reader put each entry at. Like every disclosure
+/// axis this is presentation only, so it never reaches the Session, never
+/// syncs between clients, and dies with the process.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptFolds {
+    posture: DisclosurePosture,
+    overrides: HashMap<ActivityId, FoldOverride>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FoldOverride {
+    step: FoldStep,
+    source: FoldOverrideSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FoldOverrideSource {
+    Persistent,
+    Automatic,
+}
+
+impl TranscriptFolds {
+    /// A fresh Session view's Fold state: nothing the reader has touched yet,
+    /// leaning the way the `transcript.defaultFoldPosture` Setting says a view
+    /// opens.
+    pub fn opening_at(posture: FoldPosture) -> Self {
+        Self {
+            posture: posture.into(),
+            overrides: HashMap::new(),
+        }
+    }
+
+    /// The step an entry presents at: the reader's override if they set one,
+    /// otherwise `default` under the closed posture and everything under the
+    /// open one. The default is the entry's own because it depends on what the
+    /// entry is — a failed command or Tool Call opens to its Peek where a
+    /// successful one folds away.
+    pub fn resolve(&self, activity_id: ActivityId, default: FoldStep) -> FoldStep {
+        if let Some(fold_override) = self.overrides.get(&activity_id) {
+            return fold_override.step;
+        }
+        match self.posture {
+            DisclosurePosture::Closed => default,
+            DisclosurePosture::Open => FoldStep::Expanded,
+        }
+    }
+
+    /// An Active Command or Tool Call always enters on its one-line shape. The
+    /// posture is for stored entries opening with a Session view; only a
+    /// per-Activity override can disclose work that is still running.
+    fn resolve_active_output(&self, activity_id: ActivityId) -> FoldStep {
+        self.overrides
+            .get(&activity_id)
+            .map(|fold_override| fold_override.step)
+            .unwrap_or(FoldStep::Folded)
+    }
+
+    /// The binary reading entries without a Peek use: anything short of
+    /// `Expanded` is folded.
+    pub fn is_folded(&self, activity_id: ActivityId) -> bool {
+        self.resolve(activity_id, FoldStep::Folded) != FoldStep::Expanded
+    }
+
+    /// Flips the whole axis between closed-by-default and open-by-default.
+    /// Per-entry steps are dropped so one invocation always reaches a posture
+    /// the reader can predict.
+    pub fn toggle_posture(&mut self) {
+        self.posture = match self.posture {
+            DisclosurePosture::Closed => DisclosurePosture::Open,
+            DisclosurePosture::Open => DisclosurePosture::Closed,
+        };
+        self.overrides.clear();
+    }
+
+    pub fn set_step(&mut self, activity_id: ActivityId, step: FoldStep) {
+        self.overrides.insert(
+            activity_id,
+            FoldOverride {
+                step,
+                source: FoldOverrideSource::Persistent,
+            },
+        );
+    }
+
+    /// Whether an automatic live-tail promotion may claim this Activity. Any
+    /// persistent per-Activity override wins; the general opening posture does
+    /// not, because every Active Command or Tool Call begins Folded
+    /// independently of it.
+    pub fn can_auto_promote(&self, activity_id: ActivityId) -> bool {
+        !self.overrides.contains_key(&activity_id)
+    }
+
+    pub fn auto_promote(&mut self, activity_id: ActivityId) {
+        if self.can_auto_promote(activity_id) {
+            self.overrides.insert(
+                activity_id,
+                FoldOverride {
+                    step: FoldStep::Peek,
+                    source: FoldOverrideSource::Automatic,
+                },
+            );
+        }
+    }
+
+    /// Drops presentation overrides whose Active Command or Tool Call has
+    /// settled. A persistent Fold step carries its provenance beside the step,
+    /// so it survives the same status transition.
+    pub fn retain_automatic_promotions(&mut self, active: &HashSet<ActivityId>) {
+        self.overrides.retain(|activity_id, fold_override| {
+            fold_override.source != FoldOverrideSource::Automatic || active.contains(activity_id)
+        });
+    }
+
+    pub fn clear_automatic_promotions(&mut self) {
+        self.retain_automatic_promotions(&HashSet::new());
+    }
+
+    pub fn expand(&mut self, activity_id: ActivityId) {
+        self.set_step(activity_id, FoldStep::Expanded);
+    }
+
+    pub fn fold(&mut self, activity_id: ActivityId) {
+        self.set_step(activity_id, FoldStep::Folded);
+    }
+
+    /// Digest of the axis state, so a Client's cache of what it drew rebuilds
+    /// when it changes.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        (self.posture as u8).hash(&mut hasher);
+        self.overrides.len().hash(&mut hasher);
+        let mut digest = 0u64;
+        for (id, fold_override) in &self.overrides {
+            let mut entry = std::hash::DefaultHasher::new();
+            id.hash(&mut entry);
+            (fold_override.step as u8).hash(&mut entry);
+            digest ^= entry.finish();
+        }
+        digest.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Order-independent digest of a set of ids, so a view-state fingerprint over
+/// one never depends on hash iteration order.
+fn id_set_digest<Id: Hash>(ids: &HashSet<Id>) -> u64 {
+    let mut digest = 0u64;
+    for id in ids {
+        let mut hasher = std::hash::DefaultHasher::new();
+        id.hash(&mut hasher);
+        digest ^= hasher.finish();
+    }
+    digest
+}
+
+/// One client's Group state for one Session's Transcript: a Group, named by
+/// its first member, collapses to its single header row while its axis is
+/// closed. See `DisclosureAxis` for the posture and locality semantics.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptGroups(DisclosureAxis<ActivityId>);
+
+impl TranscriptGroups {
+    /// A fresh Session view's Group state, leaning the way the
+    /// `transcript.groups` Setting says a view opens. Under `off` no Group
+    /// forms, so the posture it leans to is one nothing reads.
+    pub fn opening_at(posture: GroupPosture) -> Self {
+        Self(DisclosureAxis {
+            posture: match posture {
+                GroupPosture::Expanded => DisclosurePosture::Open,
+                GroupPosture::Collapsed | GroupPosture::Off => DisclosurePosture::Closed,
+            },
+            overrides: HashSet::new(),
+            stamp: next_disclosure_stamp(),
+        })
+    }
+
+    pub fn is_collapsed(&self, group_id: ActivityId) -> bool {
+        self.0.is_closed(group_id)
+    }
+
+    pub fn toggle_posture(&mut self) {
+        self.0.toggle_posture();
+    }
+
+    pub fn expand(&mut self, group_id: ActivityId) {
+        self.0.set_closed(group_id, false);
+    }
+
+    pub fn collapse(&mut self, group_id: ActivityId) {
+        self.0.set_closed(group_id, true);
+    }
+
+    /// Digest of the axis state; see [`TranscriptFolds::fingerprint`].
+    pub fn fingerprint(&self) -> u64 {
+        self.0.fingerprint()
+    }
+
+    fn stamp(&self) -> u64 {
+        self.0.stamp()
+    }
+}
+
+/// One client's Turn Fold state for one Session's Transcript: a settled Turn
+/// stands as its single marker row while its axis is closed. The axis is
+/// binary — a Turn Fold has no Peek — and, like the other two, it is view
+/// state of the client that holds it. See `DisclosureAxis` for the posture and
+/// locality semantics.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptTurnFolds(DisclosureAxis<TurnId>);
+
+impl TranscriptTurnFolds {
+    pub fn is_folded(&self, turn_id: TurnId) -> bool {
+        self.0.is_closed(turn_id)
+    }
+
+    /// Flips the whole axis between folded-by-default and expanded-by-default.
+    /// Per-Turn flips are dropped so one invocation always reaches a posture
+    /// the reader can predict.
+    pub fn toggle_posture(&mut self) {
+        self.0.toggle_posture();
+    }
+
+    /// Flips one Turn between its marker and the work behind it, which is what
+    /// a reader asks for by clicking that marker.
+    pub fn toggle(&mut self, turn_id: TurnId) {
+        self.0.toggle(turn_id);
+    }
+
+    /// Opens one Turn against the axis, which is what interrupting a Turn
+    /// asks for: the reader was watching that work, so the fold it settles
+    /// into must not close over the place they had reached.
+    pub fn expand(&mut self, turn_id: TurnId) {
+        self.0.set_closed(turn_id, false);
+    }
+
+    /// Folds back every Turn the reader had opened, which is what a newer Turn
+    /// beginning does to the ones before it. This is deliberately unlike a
+    /// per-entry Fold, whose override is sticky: a Turn Fold exists to compress
+    /// past work, so an expansion taken against a Turn lasts only until the
+    /// reader moves on to the next one. It only ever closes: a Turn the reader
+    /// folded by hand under the expanded posture stays folded, because
+    /// compressing past work is no reason to open anything.
+    pub fn refold_expanded_turns(&mut self) {
+        self.0.close_opened_entries();
+    }
+
+    /// Digest of the axis state; see [`TranscriptFolds::fingerprint`].
+    pub fn fingerprint(&self) -> u64 {
+        self.0.fingerprint()
+    }
+
+    fn stamp(&self) -> u64 {
+        self.0.stamp()
+    }
+}
+
+/// The disclosure axes a client renders a Transcript through: which kinds of
+/// Activity are visible and Turn Folds decide which entries reach the
+/// projection at all, grouping and Groups which of the survivors share a row,
+/// and Folds how much of a row shows. Rendering reads all five, so they travel
+/// as one input. Three are the reader's own clicks, held per Session; the
+/// other two are decided by Settings, which is why they arrive by value from
+/// the effective settings rather than as view state a Session keeps.
+#[derive(Clone, Copy)]
+pub struct TranscriptDisclosure<'a> {
+    pub folds: &'a TranscriptFolds,
+    pub groups: &'a TranscriptGroups,
+    pub turns: &'a TranscriptTurnFolds,
+    pub visibility: ActivityVisibility,
+    pub grouping: Grouping,
+}
+
+/// Whether a Transcript gathers runs of Activities into Groups at all, read
+/// off the `transcript.groups` Setting. Where the posture a view's Groups open
+/// at only decides where a fresh view starts, this acts on arrival: turning
+/// grouping off lays every Activity out as its own row in the Transcript
+/// already on screen, and turning it back on gathers them again at whatever
+/// posture that view holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Grouping {
+    Formed,
+    Off,
+}
+
+impl Grouping {
+    pub const fn of(settings: &TranscriptSettings) -> Self {
+        match settings.groups {
+            GroupPosture::Off => Self::Off,
+            GroupPosture::Collapsed | GroupPosture::Expanded => Self::Formed,
+        }
+    }
+}
+
+/// Which kinds of Activity a reader has a Transcript draw at all — the kinds a
+/// Setting may hide wholesale — read off the effective settings as one value,
+/// so the walk deciding which entries are there to be read and the cache key
+/// deciding when to read them again cannot disagree about any kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivityVisibility {
+    pub reasoning: ReasoningVisibility,
+    pub tool_calls: ToolCallVisibility,
+}
+
+impl ActivityVisibility {
+    pub const fn of(settings: &TranscriptSettings) -> Self {
+        Self {
+            reasoning: settings.reasoning_visibility,
+            tool_calls: settings.tool_call_visibility,
+        }
+    }
+}
+
+/// A Prompt not yet delivered, drawn in the Transcript's position as the user
+/// Message it will become: what it asks, and who sent it on the user's behalf
+/// where the user did not, so it is drawn apart from the user's own words
+/// before it is delivered as after.
+#[derive(Clone, Debug)]
+pub struct PendingPrompt {
+    pub prompt: InitialPrompt,
+    pub author: Option<Author>,
+}
+
+impl PendingPrompt {
+    /// A Prompt the user sent themselves.
+    pub fn users(prompt: InitialPrompt) -> Self {
+        Self {
+            prompt,
+            author: None,
+        }
+    }
+}
+
+/// One block of the Transcript a Client draws as a whole: the entries that
+/// share a key, a cached drawing, and a press. A unit answers for its key
+/// itself, so drawing, memoization, and hit-testing address the unit rather
+/// than what it holds.
+#[derive(Clone, Debug)]
+pub enum TranscriptUnit<'a> {
+    /// A Message, with the parent of the Session whose Transcript holds it —
+    /// a Delegation names its sender to the reader against that parent.
+    Message(&'a Message, Option<SessionId>),
+    Activity(&'a Activity),
+    /// A Group: a run of one or more adjacent Activities that form one sort
+    /// of Group. Collapsed it is the run's single row; expanded it is the header
+    /// the run re-collapses from, followed by whatever its sort opens onto.
+    /// Never empty: the walk closes a run only once it holds a member.
+    Group {
+        kind: GroupableKind,
+        members: Vec<&'a Activity>,
+        expanded: bool,
+    },
+    /// One member of an expanded Group: an ordinary Activity drawn in the
+    /// member gutter. A member is its own unit so its Fold, its cached lines,
+    /// and its click target all work exactly as they do standalone. Only the
+    /// kinds whose expansion opens onto their members plan these.
+    GroupMember(&'a Activity),
+    /// A unit an expanded Turn Fold disclosed: the unit it would be
+    /// standalone, drawn in the member gutter so the disclosed work reads as
+    /// subordinate to the marker it folds back into, exactly as an expanded
+    /// Group's members read under their header. Wrapping rather than flagging
+    /// keeps member-ness one seam: the inner unit's key, Fold, and click
+    /// target all work exactly as they do standalone.
+    TurnMember(Box<TranscriptUnit<'a>>),
+    /// A settled Turn's fold: the single marker row standing where the work
+    /// the fold hides happened. The entries behind it are absent from the
+    /// plan rather than held by this unit, because a Turn Fold hides entries
+    /// that are not adjacent — a steer Message and the final agent Message
+    /// stay outside a fold whose hidden work surrounds them.
+    TurnFold(TurnMarker),
+    /// A Prompt not yet delivered — one this client sent that the Session has
+    /// not echoed back, or one admitted to begin a Turn its Provider has yet
+    /// to start — presenting its Attachments, and whoever sent it on the
+    /// user's behalf, as its Message will.
+    Provisional(&'a PendingPrompt),
+}
+
+impl TranscriptUnit<'_> {
+    /// The unit's identity across rebuilds and what a press on it resolves
+    /// to; see [`UnitKey`].
+    pub fn key(&self) -> UnitKey {
+        match self {
+            Self::Message(message, ..) => match &message.author {
+                Some(Author::Sidekick { session_id, .. }) => UnitKey::SidekickMessage {
+                    message: message.id,
+                    sidekick: *session_id,
+                },
+                // A Sidekick on a Peer is named, and leads nowhere: its
+                // Session is on that Peer, and nothing here reaches it.
+                Some(Author::PeerSidekick { .. }) | None => UnitKey::Message(message.id),
+                Some(Author::Unknown) => UnitKey::Message(message.id),
+            },
+            Self::Activity(activity) | Self::GroupMember(activity) => {
+                Self::activity_unit_key(activity)
+            }
+            Self::Group { members, .. } => UnitKey::Group(members[0].id()),
+            Self::TurnMember(unit) => unit.key(),
+            Self::TurnFold(marker) => UnitKey::TurnFold(marker.turn_id),
+            Self::Provisional(pending) => match &pending.author {
+                Some(Author::Sidekick { session_id, .. }) => UnitKey::SidekickPrompt {
+                    prompt: pending.prompt.id,
+                    sidekick: *session_id,
+                },
+                Some(Author::PeerSidekick { .. }) | None => UnitKey::Provisional(pending.prompt.id),
+                Some(Author::Unknown) => UnitKey::Provisional(pending.prompt.id),
+            },
+        }
+    }
+
+    fn activity_unit_key(activity: &Activity) -> UnitKey {
+        match activity {
+            Activity::Subagent { id, session_id, .. } => UnitKey::Subagent {
+                row: *id,
+                session_id: *session_id,
+            },
+            Activity::Subsession { id, session_id, .. } => UnitKey::Subsession {
+                row: *id,
+                session_id: *session_id,
+            },
+            Activity::Questionnaire {
+                id,
+                author: Some(Author::Sidekick { session_id, .. }),
+                ..
+            } => UnitKey::SidekickAnswer {
+                row: *id,
+                sidekick: *session_id,
+            },
+            _ => UnitKey::Activity(activity.id()),
+        }
+    }
+
+    /// The Message a scroll anchor holds onto when it lands on this unit.
+    /// Anchoring tracks conversation, so only a unit holding one answers.
+    pub fn message_id(&self) -> Option<MessageId> {
+        match self {
+            Self::Message(message, ..) => Some(message.id),
+            Self::TurnMember(unit) => unit.message_id(),
+            Self::Activity(_)
+            | Self::Group { .. }
+            | Self::GroupMember(_)
+            | Self::TurnFold(_)
+            | Self::Provisional(..) => None,
+        }
+    }
+}
+
+/// How a Turn settled, which is all a Turn Fold's marker says about it. Turn
+/// Folds only ever stand for settled Turns, so the Active status has no
+/// spelling here: an Active Turn cannot reach a marker because it cannot
+/// become one of these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettledTurn {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+impl SettledTurn {
+    /// How a Turn settled, or `None` while it is still Active.
+    const fn of(status: TurnStatus) -> Option<Self> {
+        match status {
+            TurnStatus::Active => None,
+            TurnStatus::Completed => Some(Self::Completed),
+            TurnStatus::Interrupted => Some(Self::Interrupted),
+            TurnStatus::Failed => Some(Self::Failed),
+            TurnStatus::Unknown => None,
+        }
+    }
+}
+
+/// The marker one settled Turn's fold stands as: which Turn it speaks for, how
+/// that Turn settled, how long it took to get there, and whether its fold is
+/// closed as drawn. The marker outlives the fold closing, because it is the row
+/// the reader clicks in both directions — folded it stands for the work, and
+/// expanded it heads the work it opened onto.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TurnMarker {
+    pub turn_id: TurnId,
+    pub outcome: SettledTurn,
+    /// How long the Turn ran, or `None` when it is missing either of its
+    /// timestamps — which is every Turn stored before Shaman recorded them.
+    pub duration_ms: Option<u64>,
+    pub folded: bool,
+}
+
+impl TurnMarker {
+    /// The marker a Turn would stand as, or `None` while it is still Active:
+    /// a marker only ever speaks for a Turn that has settled.
+    fn of(turn: &Turn, folded: bool) -> Option<Self> {
+        SettledTurn::of(turn.status).map(|outcome| Self {
+            turn_id: turn.id,
+            outcome,
+            duration_ms: turn_duration_ms(turn),
+            folded,
+        })
+    }
+}
+
+/// How long a Turn ran: the span between the commit that delivered its opening
+/// Prompt and the commit that settled it. A Turn missing either timestamp has
+/// no span to report rather than a zero-length one, and neither does one whose
+/// settle somehow stamped before its start — a marker saying nothing about how
+/// long a Turn took is honest, where one saying `0ms` is not.
+fn turn_duration_ms(turn: &Turn) -> Option<u64> {
+    let started_at = turn.started_at?;
+    let settled_at = turn.settled_at?;
+    settled_at.0.checked_sub(started_at.0)
+}
+
+/// Which of the roles a Turn Fold keeps outside it a Transcript entry plays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnEntryRole {
+    /// A Message the user authored: the Turn's opening Prompt or a steer.
+    /// Every one of them stays outside the fold, because a fold that hid what
+    /// the reader asked for would hide the question its marker answers.
+    UserMessage,
+    /// A Delegation: what the delegating Agent asked of a Subagent, which
+    /// opens the Turn its spawn or resume began. It stays outside the fold on
+    /// the same terms as a user Message, because it is the question that
+    /// Turn's marker answers.
+    Delegation,
+    /// A Message the agent authored that can answer its Turn. Only the Turn's
+    /// last one survives its fold: that is the answer the Turn arrived at, and
+    /// the ones before it are work. A Superseded Message is work wherever it
+    /// stands, and one with nothing in it is no entry of a fold's at all.
+    AgentMessage,
+    /// An Error Activity. The last one a failed Turn recorded is its
+    /// outcome and stays outside the fold; the ones it worked past are work.
+    Error,
+    /// A Compaction: where the Agent's memory of the Session changed. Every
+    /// one stays outside the fold, because a memory boundary hidden with the
+    /// work would leave the reader no way to see why the Agent later forgot.
+    Compaction,
+    /// A Subsession's row: a Session the Turn's Sidekick began, which is the
+    /// user's own work from then on rather than the Turn's, so it stays
+    /// outside the fold as the way into that Session from where it began.
+    Subsession,
+    /// A Route's decision, or a Reroute. Every one stays outside the fold,
+    /// because it says which Model answered and why it changed, which the
+    /// work beneath it does not.
+    Route,
+    /// Everything else, which is the work a Turn Fold hides.
+    Work,
+}
+
+/// What a Turn Fold needs to know about one Transcript entry.
+#[derive(Clone, Copy, Debug)]
+struct TurnEntry {
+    turn_id: TurnId,
+    role: TurnEntryRole,
+}
+
+/// A Session's Messages and Activities by id, so the walks over its Transcript
+/// resolve what each entry names in one lookup — and, in the same lookup,
+/// whether the Transcript shows anything for it at all. Gathered once and
+/// shared, because the projection walks the Transcript twice: once to decide
+/// the Turn Folds, once to plan the units, and the two must agree on which
+/// entries are there to be read.
+struct TranscriptContent<'a> {
+    messages: HashMap<MessageId, &'a Message>,
+    activities: HashMap<ActivityId, &'a Activity>,
+    /// Which kinds of Activity this reader is shown, which the lookup answers
+    /// alongside every other reason an entry draws nothing.
+    visibility: ActivityVisibility,
+}
+
+impl<'a> TranscriptContent<'a> {
+    fn of(snapshot: &'a SessionSnapshot, visibility: ActivityVisibility) -> Self {
+        Self {
+            visibility,
+            messages: snapshot
+                .messages
+                .iter()
+                .map(|message| (message.id, message))
+                .collect(),
+            activities: snapshot
+                .activities
+                .iter()
+                .map(|activity| (activity.id(), activity))
+                .collect(),
+        }
+    }
+
+    /// What a Transcript entry names, or `None` when the Transcript shows
+    /// nothing for it — because the snapshot does not carry what it names, or
+    /// because what it names projects no rows at all. Both walks over the
+    /// Transcript ask the same question of an entry, which is whether it is
+    /// one of the entries a reader sees, so both are answered here.
+    fn entry(&self, item: &TranscriptItem) -> Option<TranscriptEntry<'a>> {
+        match item {
+            TranscriptItem::Message { message_id } => self
+                .messages
+                .get(message_id)
+                .copied()
+                .map(TranscriptEntry::Message),
+            TranscriptItem::Activity { activity_id } => self
+                .activities
+                .get(activity_id)
+                .copied()
+                .filter(|activity| !transcript_shows_nothing(activity, self.visibility))
+                .map(TranscriptEntry::Activity),
+            TranscriptItem::Unknown => None,
+        }
+    }
+}
+
+/// Whether the Transcript shows nothing at all for an Activity. A reader who
+/// has not asked for Reasoning — which is every reader until one does, since
+/// Shaman hides it by default — is shown none of it, however fully the Provider
+/// described it: the Setting decides the whole kind at once, where the rules
+/// below decide one block at a time. Either way the Activity stays stored and
+/// is simply absent from the projection, so asking for Reasoning brings back
+/// every block that arrived while it was hidden — and a settled Turn whose only
+/// work was Reasoning has no Turn Fold marker while it is, because a fold with
+/// nothing left to disclose stands for nothing. A Turn that did anything else
+/// keeps its marker, and the duration that marker reports.
+///
+/// A reader who hid Tool Calls — which Shaman shows by default — is shown none of
+/// them on exactly those terms: every one stays stored and keeps arriving, none
+/// joins or ends the run around it or leaves a gap, and a settled Turn whose
+/// only work was hidden Tool Calls has no marker while they are.
+///
+/// A Reasoning block that settles without the Provider ever describing it — no
+/// heading and no content — has nothing a row could carry, so the Transcript
+/// draws none: not a folded row, not an expanded one, and not the duration it
+/// spent arriving at nothing. The Activity stays stored exactly as it arrived;
+/// it is simply absent from the projection rather than empty within it, which
+/// is what makes it neither join nor end the run around it and leave no gap in
+/// the Transcript's spacing.
+///
+/// The rule reads Settle rather than success, so a block the Provider failed
+/// or a Turn interrupted before either arrived is as invisible as one that
+/// completed empty: how the thinking ended is the Turn's story to tell, and
+/// its marker tells it. A block still running is never this, even before its
+/// first delta — that an agent is thinking is itself progress worth a row —
+/// and neither is one whose content the cap cut away, because content the
+/// reader cannot see still happened and its truncation marker says so.
+///
+/// A File Change with no paths is absent on the same terms: there is no file
+/// row to draw while it streams and no work for a settled Turn Fold to stand
+/// for if it never receives one.
+///
+/// Model Calls remain recorded but are not shown in the Transcript.
+fn transcript_shows_nothing(activity: &Activity, visibility: ActivityVisibility) -> bool {
+    match activity {
+        Activity::FileChange { changes, .. } => changes.is_empty(),
+        Activity::ModelCalls { .. } => true,
+        Activity::ToolCall { .. } => visibility.tool_calls == ToolCallVisibility::Hidden,
+        Activity::Reasoning { .. } if visibility.reasoning == ReasoningVisibility::Hidden => true,
+        Activity::Reasoning {
+            status,
+            title,
+            content,
+            content_truncated,
+            ..
+        } => {
+            *status != shaman_protocol::ActivityStatus::Active
+                && reasoning_heading(title.as_deref()).is_none()
+                && content.trim().is_empty()
+                && !content_truncated
+        }
+        _ => false,
+    }
+}
+
+/// The heading a Reasoning block leads with, which is a title that says
+/// something: a Provider that sent only blank space named the block no better
+/// than one that sent no title at all. Both readings of a title pass through
+/// here — the header that would otherwise print an empty heading, and the rule
+/// deciding whether the block is shown at all — so the two cannot disagree
+/// about which blocks the Provider described.
+pub fn reasoning_heading(title: Option<&str>) -> Option<&str> {
+    title.filter(|title| !title.trim().is_empty())
+}
+
+/// One Transcript entry resolved to the content it names.
+#[derive(Clone, Copy, Debug)]
+enum TranscriptEntry<'a> {
+    Message(&'a Message),
+    Activity(&'a Activity),
+}
+
+impl TranscriptEntry<'_> {
+    /// What a Turn Fold reads off the entry: whose Turn it belongs to, and
+    /// which of the roles a fold keeps outside it the entry plays. A Move
+    /// belongs to no Turn, so no fold covers it.
+    fn in_turn(self) -> Option<TurnEntry> {
+        Some(match self {
+            Self::Message(message) => TurnEntry {
+                turn_id: message.turn_id,
+                role: match message.role {
+                    MessageRole::User => TurnEntryRole::UserMessage,
+                    MessageRole::Delegation(_) => TurnEntryRole::Delegation,
+                    MessageRole::Agent if message.may_answer_its_turn() => {
+                        TurnEntryRole::AgentMessage
+                    }
+                    MessageRole::Agent if message.content.is_empty() => return None,
+                    MessageRole::Agent => TurnEntryRole::Work,
+                    MessageRole::Unknown => TurnEntryRole::Work,
+                },
+            },
+            Self::Activity(activity) => TurnEntry {
+                turn_id: activity.turn_id()?,
+                role: match activity {
+                    Activity::Error { .. } => TurnEntryRole::Error,
+                    Activity::Compaction { .. } => TurnEntryRole::Compaction,
+                    Activity::Subsession { .. } => TurnEntryRole::Subsession,
+                    Activity::Route { .. } | Activity::Reroute { .. } => TurnEntryRole::Route,
+                    _ => TurnEntryRole::Work,
+                },
+            },
+        })
+    }
+}
+
+/// What each settled Turn's fold covers, decided in one pass over the
+/// Transcript so the unit walk only has to ask by position. A Turn Fold keys on
+/// the Turn's Settle rather than on entry adjacency, so it is answered here
+/// rather than inside the walk that gathers adjacent entries into Groups.
+#[derive(Debug, Default)]
+struct TurnFolding {
+    /// Whether the entry at each Transcript position is hidden by its Turn's
+    /// fold, which only a closed fold does.
+    hidden: Vec<bool>,
+    /// Whether the entry at each Transcript position is covered by a fold the
+    /// reader expanded: work the marker stands for, shown because they asked.
+    /// A disclosed entry renders in the member gutter, so the disclosure
+    /// reads as subordinate to the marker it folds back into.
+    disclosed: Vec<bool>,
+    /// The Turn whose marker stands at a Transcript position, which is the
+    /// position of the first entry that Turn's fold covers, or of its final
+    /// agent Message when every covered entry trails that — so the marker
+    /// stands where the hidden work happened without ever falling past the
+    /// answer. A marker stands in the same place open or closed, so expanding
+    /// a Turn never moves the row the reader clicked. A Turn whose fold covers
+    /// nothing has no entry here, which is how a marker that would disclose
+    /// nothing is suppressed.
+    markers: HashMap<usize, TurnMarker>,
+}
+
+impl TurnFolding {
+    /// Decides every settled Turn's fold from the Transcript and the client's
+    /// axis. Every settled Turn takes part, because a Turn the reader expanded
+    /// still shows the marker it folds back from; only an Active Turn has no
+    /// fold at all. Which of them hide their work is the axis's answer alone.
+    fn plan(
+        snapshot: &SessionSnapshot,
+        content: &TranscriptContent<'_>,
+        axis: &TranscriptTurnFolds,
+    ) -> Self {
+        let settled: HashMap<TurnId, TurnMarker> = snapshot
+            .turns
+            .iter()
+            .filter_map(|turn| {
+                TurnMarker::of(turn, axis.is_folded(turn.id)).map(|marker| (turn.id, marker))
+            })
+            .collect();
+        if settled.is_empty() {
+            return Self::default();
+        }
+        let mut entries: Vec<Option<TurnEntry>> = Vec::with_capacity(snapshot.transcript.len());
+        let mut positions: HashMap<TurnId, Vec<usize>> = HashMap::new();
+        for (position, item) in snapshot.transcript.iter().enumerate() {
+            // An entry the Transcript shows nothing for is not one of the
+            // entries a fold decides about: a fold covering only those would
+            // disclose nothing, so no marker stands for it.
+            let entry = content.entry(item).and_then(TranscriptEntry::in_turn);
+            if let Some(entry) = entry
+                && settled.contains_key(&entry.turn_id)
+            {
+                positions.entry(entry.turn_id).or_default().push(position);
+            }
+            entries.push(entry);
+        }
+        let mut hidden = vec![false; snapshot.transcript.len()];
+        let mut disclosed = vec![false; snapshot.transcript.len()];
+        let mut markers = HashMap::new();
+        for (turn_id, positions) in positions {
+            let turn_marker = settled[&turn_id];
+            let role_at = |position: usize| entries[position].map(|entry| entry.role);
+            let final_agent_message = positions
+                .iter()
+                .copied()
+                .rev()
+                .find(|position| role_at(*position) == Some(TurnEntryRole::AgentMessage));
+            // A failed Turn's outcome is the last Error it recorded: the ones
+            // it worked past are work, but the one it ended on stays outside
+            // the fold even when a closing Message trails it, because a
+            // failure is the one thing a reader must never have to hunt for.
+            let terminal_error = (turn_marker.outcome == SettledTurn::Failed)
+                .then(|| {
+                    positions
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|position| role_at(*position) == Some(TurnEntryRole::Error))
+                })
+                .flatten();
+            let mut marker = None;
+            for position in positions {
+                if matches!(
+                    role_at(position),
+                    Some(
+                        TurnEntryRole::UserMessage
+                            | TurnEntryRole::Delegation
+                            | TurnEntryRole::Compaction
+                            | TurnEntryRole::Subsession
+                            | TurnEntryRole::Route
+                    )
+                ) || Some(position) == final_agent_message
+                    || Some(position) == terminal_error
+                {
+                    continue;
+                }
+                // What the fold covers is the same whichever way the reader
+                // left it; only a closed one hides what it covers, and only
+                // an open one discloses it.
+                hidden[position] = turn_marker.folded;
+                disclosed[position] = !turn_marker.folded;
+                marker.get_or_insert(position);
+            }
+            if let Some(position) = marker {
+                // The marker stands where the hidden work happened, but never
+                // past the answer that work led to: a Turn whose only hidden
+                // entries trailed its final agent Message still marks them
+                // above it, so the Transcript always reads question, marker,
+                // answer.
+                let position = final_agent_message.map_or(position, |answer| position.min(answer));
+                markers.insert(position, turn_marker);
+            }
+        }
+        Self {
+            hidden,
+            disclosed,
+            markers,
+        }
+    }
+
+    fn hides(&self, position: usize) -> bool {
+        self.hidden.get(position).copied().unwrap_or(false)
+    }
+
+    fn discloses(&self, position: usize) -> bool {
+        self.disclosed.get(position).copied().unwrap_or(false)
+    }
+
+    fn marker_at(&self, position: usize) -> Option<TurnMarker> {
+        self.markers.get(&position).copied()
+    }
+}
+
+/// A sort of Group a Transcript gathers runs of Activities into. Everything a
+/// Group's presentation depends on hangs off its sort — which Activities join
+/// a run, what the marker reads, and what expanding it opens onto — so adding
+/// one is a matter of answering those three questions rather than of finding
+/// every place that quietly assumed another.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GroupableKind {
+    /// A work Group: commands, Tool Calls and File Changes, whatever their
+    /// mix, every one of which belongs to its run's Group from the moment it
+    /// starts, however it settles.
+    Work,
+    /// Reasoning blocks, which join a run from the moment they start too but
+    /// never a work Group; a Group of one reads exactly as a lone block does.
+    Reasoning,
+}
+
+impl GroupableKind {
+    /// The kind of run an Activity extends, or `None` when it groups with
+    /// nothing and so ends whatever run it follows. Membership reads the kind
+    /// alone, never the status: an Activity joins its run as it starts and
+    /// stays there however it settles — failed and interrupted included — so
+    /// a Group stands in one place for its whole run and the Transcript's
+    /// shape holds still while a Turn works. Commands, Tool Calls and File
+    /// Changes extend one another's run, so a stretch of work is one Group
+    /// however many kinds of Tool it took; Reasoning extends only its own. An
+    /// entry the reader sees nothing for never reaches here at all, because
+    /// the walk resolves it to no entry.
+    const fn joined_by(activity: &Activity) -> Option<Self> {
+        match activity {
+            Activity::Reasoning { .. } => Some(Self::Reasoning),
+            _ if WorkKind::of(activity).is_some() => Some(Self::Work),
+            _ => None,
+        }
+    }
+
+    /// The units an expanded Group plans after its header. A work Group opens
+    /// onto its members in the order they happened, each as its own unit, so
+    /// a member's Fold, its cached lines, and its click target need no
+    /// Group-specific machinery. A sort whose expansion is the header's own
+    /// content plans nothing here and renders it in [`render_group`] instead.
+    fn expansion_units<'a>(self, members: &[&'a Activity]) -> Vec<TranscriptUnit<'a>> {
+        match self {
+            Self::Work => members
+                .iter()
+                .copied()
+                .map(TranscriptUnit::GroupMember)
+                .collect(),
+            // A Reasoning Group opens straight onto its members' prose with no
+            // per-member fold stage to keep state for, so the whole expansion
+            // is the Group unit's own content.
+            Self::Reasoning => Vec::new(),
+        }
+    }
+}
+
+/// The run of adjacent Activities a walk is gathering: the sort of Group they
+/// form and the members so far. A run only ever holds one sort, because an
+/// Activity of another ends it before starting its own.
+struct GroupRun<'a> {
+    kind: GroupableKind,
+    /// Whether an expanded Turn Fold disclosed the run's members, which the
+    /// whole run shares: a run never spans a fold boundary, so its Group and
+    /// every unit it opens onto sit in one gutter.
+    disclosed: bool,
+    members: Vec<&'a Activity>,
+}
+
+/// Walks a Session's transcript into the units a view draws. Which entries
+/// share a unit is decided here and nowhere else, so gathering a run of them
+/// into one stays a change to this walk rather than to drawing or layout.
+/// The Prompts not yet delivered follow every unit it plans, so they are not
+/// its to walk: [`TranscriptPlanner::units`] sets them after the plan.
+fn plan_units<'a>(
+    snapshot: &'a SessionSnapshot,
+    disclosure: TranscriptDisclosure<'_>,
+) -> Vec<TranscriptUnit<'a>> {
+    let groups = disclosure.groups;
+    let content = TranscriptContent::of(snapshot, disclosure.visibility);
+    let folding = TurnFolding::plan(snapshot, &content, disclosure.turns);
+    let mut units = Vec::with_capacity(snapshot.transcript.len());
+    let mut run: Option<GroupRun<'a>> = None;
+    // A transcript entry the Transcript shows nothing for projects nothing
+    // rather than a gap, so it does not end a run either: the entries around
+    // it are still adjacent as presented. An entry a Turn Fold hides projects
+    // nothing for the same reason and is read the same way.
+    for (position, item) in snapshot.transcript_in_reading_order() {
+        if let Some(marker) = folding.marker_at(position) {
+            close_run(&mut units, &mut run, groups);
+            units.push(TranscriptUnit::TurnFold(marker));
+        }
+        if folding.hides(position) {
+            continue;
+        }
+        let Some(entry) = content.entry(item) else {
+            continue;
+        };
+        let disclosed = folding.discloses(position);
+        // A run never crosses a fold boundary: an Activity inside the
+        // disclosure and one outside it sit in different gutters, so they
+        // never share a Group row.
+        if run.as_ref().is_some_and(|open| open.disclosed != disclosed) {
+            close_run(&mut units, &mut run, groups);
+        }
+        match entry {
+            TranscriptEntry::Message(message) => {
+                close_run(&mut units, &mut run, groups);
+                units.push(in_turn_gutter(
+                    TranscriptUnit::Message(message, snapshot.session.parent),
+                    disclosed,
+                ));
+            }
+            TranscriptEntry::Activity(activity) => match GroupableKind::joined_by(activity)
+                .filter(|_| disclosure.grouping == Grouping::Formed)
+            {
+                Some(kind) => {
+                    if run.as_ref().is_some_and(|open| open.kind != kind) {
+                        close_run(&mut units, &mut run, groups);
+                    }
+                    run.get_or_insert(GroupRun {
+                        kind,
+                        disclosed,
+                        members: Vec::new(),
+                    })
+                    .members
+                    .push(activity);
+                }
+                None => {
+                    close_run(&mut units, &mut run, groups);
+                    units.push(in_turn_gutter(
+                        TranscriptUnit::Activity(activity),
+                        disclosed,
+                    ));
+                }
+            },
+        }
+    }
+    close_run(&mut units, &mut run, groups);
+    units
+}
+
+/// Ends the run in progress, which becomes one Group however few members it
+/// holds: collapsed it is its header alone — every member, running or not,
+/// hidden behind it — and expanded it is its header followed by whatever its
+/// kind opens onto.
+fn close_run<'a>(
+    units: &mut Vec<TranscriptUnit<'a>>,
+    run: &mut Option<GroupRun<'a>>,
+    groups: &TranscriptGroups,
+) {
+    let Some(GroupRun {
+        kind,
+        disclosed,
+        members,
+    }) = run.take()
+    else {
+        return;
+    };
+    let mut closed = Vec::new();
+    if groups.is_collapsed(members[0].id()) {
+        closed.push(TranscriptUnit::Group {
+            kind,
+            members,
+            expanded: false,
+        });
+    } else {
+        let expansion = kind.expansion_units(&members);
+        closed.push(TranscriptUnit::Group {
+            kind,
+            members,
+            expanded: true,
+        });
+        closed.extend(expansion);
+    }
+    units.extend(
+        closed
+            .into_iter()
+            .map(|unit| in_turn_gutter(unit, disclosed)),
+    );
+}
+
+/// Seats a unit in the member gutter when an expanded Turn Fold disclosed it,
+/// and leaves it standalone otherwise, so every planning path speaks one rule.
+fn in_turn_gutter(unit: TranscriptUnit<'_>, disclosed: bool) -> TranscriptUnit<'_> {
+    if disclosed {
+        TranscriptUnit::TurnMember(Box::new(unit))
+    } else {
+        unit
+    }
+}
+
+/// The plan of the Transcript a Client has open, kept with everything it was
+/// planned from and planned again only once one of those moves: the snapshot
+/// it was planned over, or the reader's disclosure — a Group or Turn they
+/// open is what changes which entries share a unit and which are seen.
+///
+/// Planning walks the whole Transcript, and it is asked for far more often
+/// than the Transcript moves: whenever a Client draws what it has not drawn
+/// before, and on every tick of a presentation clock while an Active command
+/// waits to grow into its live tail. Both readings come from one plan. What a
+/// Client counts in wrapped rows, and the cache of its drawing, are its own
+/// and are kept beside this rather than in it.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptPlanner {
+    planned: RefCell<Option<TranscriptPlan>>,
+    /// How many times the Transcript was planned, so a test can tell a plan
+    /// kept from one made again.
+    #[cfg(any(test, feature = "test-support"))]
+    plans: Cell<usize>,
+}
+
+/// Everything [`plan_units`] reads, so a kept plan is never one made from a
+/// Transcript that has since moved. The snapshot is named the way a Client's
+/// cache of its drawing names it (ADR 0007): a revision only orders the
+/// updates of one snapshot, so the generation a Client moves whenever a
+/// snapshot is replaced — a fresh one after a reconnect, or the same Session
+/// id on another Origin — stands beside it. Disclosure is named by each
+/// axis's stamp rather than a digest of its overrides, since a waiting
+/// promotion asks on every tick and a stamp costs nothing to read. The Fold
+/// axis is not named: Folds say how much of a unit shows, never which units
+/// there are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlanKey {
+    generation: u64,
+    session_id: SessionId,
+    revision: SessionRevision,
+    visibility: ActivityVisibility,
+    grouping: Grouping,
+    groups_stamp: u64,
+    turns_stamp: u64,
+}
+
+impl PlanKey {
+    fn of(
+        generation: u64,
+        snapshot: &SessionSnapshot,
+        disclosure: TranscriptDisclosure<'_>,
+    ) -> Self {
+        Self {
+            generation,
+            session_id: snapshot.session.id,
+            revision: snapshot.revision,
+            visibility: disclosure.visibility,
+            grouping: disclosure.grouping,
+            groups_stamp: disclosure.groups.stamp(),
+            turns_stamp: disclosure.turns.stamp(),
+        }
+    }
+}
+
+/// One plan as it is kept: each unit by the ids of what it holds, since what
+/// it holds belongs to the snapshot rather than to the plan, and the readings
+/// that would otherwise walk it again.
+#[derive(Clone, Debug)]
+struct TranscriptPlan {
+    key: PlanKey,
+    units: Vec<PlannedUnit>,
+    live_outputs: HashSet<ActivityId>,
+}
+
+/// A [`TranscriptUnit`] held by the ids of the entries it names.
+#[derive(Clone, Debug)]
+enum PlannedUnit {
+    Message(MessageId),
+    Activity(ActivityId),
+    Group {
+        kind: GroupableKind,
+        members: Vec<ActivityId>,
+        expanded: bool,
+    },
+    GroupMember(ActivityId),
+    TurnMember(Box<PlannedUnit>),
+    TurnFold(TurnMarker),
+}
+
+impl PlannedUnit {
+    fn of(unit: &TranscriptUnit<'_>) -> Self {
+        match unit {
+            TranscriptUnit::Message(message, _) => Self::Message(message.id),
+            TranscriptUnit::Activity(activity) => Self::Activity(activity.id()),
+            TranscriptUnit::Group {
+                kind,
+                members,
+                expanded,
+            } => Self::Group {
+                kind: *kind,
+                members: members.iter().map(|member| member.id()).collect(),
+                expanded: *expanded,
+            },
+            TranscriptUnit::GroupMember(activity) => Self::GroupMember(activity.id()),
+            TranscriptUnit::TurnMember(unit) => Self::TurnMember(Box::new(Self::of(unit))),
+            TranscriptUnit::TurnFold(marker) => Self::TurnFold(*marker),
+            TranscriptUnit::Provisional(_) => {
+                unreachable!("the walk plans no Prompt that is not yet delivered")
+            }
+        }
+    }
+
+    /// The unit this stands for in `snapshot`, the one it was planned over.
+    /// A unit naming what the snapshot does not hold resolves to nothing,
+    /// which only a plan kept past its snapshot could ask for.
+    fn resolve<'a>(
+        &self,
+        snapshot: &'a SessionSnapshot,
+        entries: &Entries<'a>,
+    ) -> Option<TranscriptUnit<'a>> {
+        Some(match self {
+            Self::Message(id) => {
+                TranscriptUnit::Message(entries.message(id)?, snapshot.session.parent)
+            }
+            Self::Activity(id) => TranscriptUnit::Activity(entries.activity(id)?),
+            Self::Group {
+                kind,
+                members,
+                expanded,
+            } => TranscriptUnit::Group {
+                kind: *kind,
+                members: members
+                    .iter()
+                    .map(|member| entries.activity(member))
+                    .collect::<Option<Vec<_>>>()?,
+                expanded: *expanded,
+            },
+            Self::GroupMember(id) => TranscriptUnit::GroupMember(entries.activity(id)?),
+            Self::TurnMember(unit) => {
+                TranscriptUnit::TurnMember(Box::new(unit.resolve(snapshot, entries)?))
+            }
+            Self::TurnFold(marker) => TranscriptUnit::TurnFold(*marker),
+        })
+    }
+}
+
+/// A snapshot's Messages and Activities by id, which a kept plan's units are
+/// resolved through.
+struct Entries<'a> {
+    messages: HashMap<MessageId, &'a Message>,
+    activities: HashMap<ActivityId, &'a Activity>,
+}
+
+impl<'a> Entries<'a> {
+    fn of(snapshot: &'a SessionSnapshot) -> Self {
+        Self {
+            messages: snapshot
+                .messages
+                .iter()
+                .map(|message| (message.id, message))
+                .collect(),
+            activities: snapshot
+                .activities
+                .iter()
+                .map(|activity| (activity.id(), activity))
+                .collect(),
+        }
+    }
+
+    fn message(&self, id: &MessageId) -> Option<&'a Message> {
+        self.messages.get(id).copied()
+    }
+
+    fn activity(&self, id: &ActivityId) -> Option<&'a Activity> {
+        self.activities.get(id).copied()
+    }
+}
+
+impl TranscriptPlanner {
+    /// The units `snapshot` lays out under `disclosure`, in reading order,
+    /// with `provisional` — the Prompts not yet delivered — after them.
+    /// `generation` is the one a Client moves whenever it replaces the
+    /// snapshot.
+    pub fn units<'a>(
+        &self,
+        generation: u64,
+        snapshot: &'a SessionSnapshot,
+        provisional: &[&'a PendingPrompt],
+        disclosure: TranscriptDisclosure<'_>,
+    ) -> Vec<TranscriptUnit<'a>> {
+        let plan = self.planned(generation, snapshot, disclosure);
+        let entries = Entries::of(snapshot);
+        let mut units = Vec::with_capacity(plan.units.len() + provisional.len());
+        units.extend(
+            plan.units
+                .iter()
+                .filter_map(|unit| unit.resolve(snapshot, &entries)),
+        );
+        units.extend(
+            provisional
+                .iter()
+                .map(|pending| TranscriptUnit::Provisional(pending)),
+        );
+        units
+    }
+
+    /// The Active commands and Tool Calls a reader can see stream in
+    /// `snapshot` laid out under `disclosure`: every one drawn as a unit of
+    /// its own, standalone or as a member of an expanded Group, rather than
+    /// hidden behind a collapsed Group's header or a folded Turn. Only these
+    /// may grow into their live tail on their own, because growing a row
+    /// nobody can see changes nothing but what the reader finds when they open
+    /// it.
+    pub fn live_outputs(
+        &self,
+        generation: u64,
+        snapshot: &SessionSnapshot,
+        disclosure: TranscriptDisclosure<'_>,
+    ) -> Ref<'_, HashSet<ActivityId>> {
+        Ref::map(self.planned(generation, snapshot, disclosure), |plan| {
+            &plan.live_outputs
+        })
+    }
+
+    /// How many times this planner has walked a Transcript, which only a test
+    /// asks: a plan kept is a reading that did not walk.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plans(&self) -> usize {
+        self.plans.get()
+    }
+
+    fn planned(
+        &self,
+        generation: u64,
+        snapshot: &SessionSnapshot,
+        disclosure: TranscriptDisclosure<'_>,
+    ) -> Ref<'_, TranscriptPlan> {
+        let key = PlanKey::of(generation, snapshot, disclosure);
+        let kept = self
+            .planned
+            .borrow()
+            .as_ref()
+            .is_some_and(|plan| plan.key == key);
+        if !kept {
+            #[cfg(any(test, feature = "test-support"))]
+            self.plans.set(self.plans.get() + 1);
+            let units = plan_units(snapshot, disclosure);
+            let live_outputs = units.iter().filter_map(streams_where_seen).collect();
+            *self.planned.borrow_mut() = Some(TranscriptPlan {
+                key,
+                units: units.iter().map(PlannedUnit::of).collect(),
+                live_outputs,
+            });
+        }
+        Ref::map(self.planned.borrow(), |plan| {
+            plan.as_ref().expect("the transcript was just planned")
+        })
+    }
+}
+
+/// The Active command or Tool Call a unit draws as a row of its own, which is
+/// one a reader can see stream.
+fn streams_where_seen(unit: &TranscriptUnit<'_>) -> Option<ActivityId> {
+    match unit {
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
+            streams_live_output(activity).then(|| activity.id())
+        }
+        TranscriptUnit::TurnMember(unit) => streams_where_seen(unit),
+        _ => None,
+    }
+}
+
+/// A unit's identity across rebuilds, taken from the entries it holds so the
+/// cache recognizes the same unit in the next frame, and what a click resolves
+/// to, so the interaction layer learns what it landed on without re-deriving
+/// the projection. A unit that grows must keep the key it had, or the cache
+/// reads it as a new unit and re-renders what only gained a line.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum UnitKey {
+    Message(MessageId),
+    Activity(ActivityId),
+    /// A Subagent's row, carrying the child Session it stands for: a press on
+    /// it opens that Session rather than toggling a Fold, so the key carries
+    /// what the invocation needs. The row itself identifies the unit, since
+    /// every row of a resumed Subagent leads into the one Session.
+    Subagent {
+        row: ActivityId,
+        session_id: SessionId,
+    },
+    /// The row recording that a Sidekick began a Subsession, carrying the
+    /// Subsession: a press on it opens that Session, as a Subagent's row
+    /// opens its child's.
+    Subsession {
+        row: ActivityId,
+        session_id: SessionId,
+    },
+    /// A Message a Sidekick sent on the user's behalf, carrying the
+    /// Sidekick's Session: a press on its heading opens that Session, so the
+    /// key carries what the invocation needs, as a Subagent's row's does.
+    SidekickMessage {
+        message: MessageId,
+        sidekick: SessionId,
+    },
+    /// A Prompt a Sidekick sent that is not yet delivered, carrying the
+    /// Sidekick's Session as a delivered one's Message does.
+    SidekickPrompt {
+        prompt: PromptId,
+        sidekick: SessionId,
+    },
+    /// A Questionnaire a Sidekick answered on the user's behalf, carrying the
+    /// Sidekick's Session as a Message it sent does: its own row folds it as
+    /// any Questionnaire's does, and the row beneath, naming the Sidekick,
+    /// opens the Sidekick's Session.
+    SidekickAnswer {
+        row: ActivityId,
+        sidekick: SessionId,
+    },
+    /// A Group, identified by its first member: the anchor a run keeps as it
+    /// absorbs the next Activity to join it, where a key over the member set
+    /// would read the grown Group as a new unit and re-render it every time.
+    Group(ActivityId),
+    /// A Turn Fold, identified by the Turn it stands for: the marker keeps its
+    /// key as the Turn's hidden work grows behind it.
+    TurnFold(TurnId),
+    Provisional(PromptId),
+}
+
+/// The step an Activity's Fold rests at before the reader touches it. A
+/// failed command or Tool Call opens to its Peek — the tail is where the error
+/// lives — so the one output worth reading is on screen, while everything else
+/// folds away. Whether a command exited says nothing of how it settled: one
+/// that failed before it ran opens all the same. Work an interrupt cut off
+/// settles Interrupted and folds like a success; the reader who was watching
+/// it still gets a Peek, but through the interrupt-time override rather than
+/// this default.
+fn default_fold_step(activity: &Activity) -> FoldStep {
+    match activity {
+        Activity::Command {
+            status: shaman_protocol::ActivityStatus::Failed,
+            ..
+        }
+        | Activity::ToolCall {
+            status: shaman_protocol::ActivityStatus::Failed,
+            ..
+        } => FoldStep::Peek,
+        _ => FoldStep::Folded,
+    }
+}
+
+/// Whether an Activity is still producing the output its Fold tails: an
+/// Active command or Tool Call, which enters on its one-line shape and grows
+/// into its live tail only by an override.
+pub fn streams_live_output(activity: &Activity) -> bool {
+    matches!(
+        activity,
+        Activity::Command {
+            status: shaman_protocol::ActivityStatus::Active,
+            ..
+        } | Activity::ToolCall {
+            status: shaman_protocol::ActivityStatus::Active,
+            ..
+        }
+    )
+}
+
+/// The step an Activity presents at under the client's Fold state.
+pub fn resolved_fold_step(folds: &TranscriptFolds, activity: &Activity) -> FoldStep {
+    if streams_live_output(activity) {
+        folds.resolve_active_output(activity.id())
+    } else {
+        folds.resolve(activity.id(), default_fold_step(activity))
+    }
+}
+
+/// A kind of Activity a work Group counts, in the order its header names
+/// them. The order is fixed rather than the order the kinds first appeared
+/// in, so a header reads the same way in every Group and never reshuffles
+/// while a Turn works.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WorkKind {
+    ToolCall,
+    Command,
+    FileChange,
+}
+
+impl WorkKind {
+    pub const ALL: [Self; 3] = [Self::ToolCall, Self::Command, Self::FileChange];
+
+    pub const fn of(member: &Activity) -> Option<Self> {
+        match member {
+            Activity::ToolCall { .. } => Some(Self::ToolCall),
+            Activity::Command { .. } => Some(Self::Command),
+            Activity::FileChange { .. } => Some(Self::FileChange),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

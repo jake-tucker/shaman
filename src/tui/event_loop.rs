@@ -51,9 +51,9 @@ use super::session_attach::{AttachOperationId, AttachOutcome, SessionAttach};
 use super::shimmer;
 use super::state::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, EverywhereListRequest,
-    ModelListRequest, SessionListRequest, SessionListSurface, SettingRequest, WorkspaceListRequest,
-    WorkspaceResolutionSurface,
+    ModelListRequest, SettingRequest, WorkspaceListRequest, WorkspaceResolutionSurface,
 };
+use super::{SessionListRequest, SessionListSurface};
 use crate::terminal::{
     CellSize, GraphicsReply, TerminalEvents, TerminalFacts, TerminalInput, request_terminal_colors,
 };
@@ -4402,7 +4402,7 @@ fn spawn_session_listing(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let result = match commands
-            .list_workspace_sessions(request.scope.workspace_filter())
+            .list_workspace_sessions(request.scope().workspace_filter())
             .await
         {
             Ok(sessions) => SessionPickerResult::Listed { request, sessions },

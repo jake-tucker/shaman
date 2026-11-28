@@ -10,14 +10,16 @@ use crate::protocol::{
     SidebarScope as InitialSidebarScope, SidebarVisibility, StandingReading, WorkspaceId,
 };
 
+use shaman_client_model::listing::{
+    ListedSession, PresentedSession, SessionListing, everywhere_origins, listed_context, present,
+    rooted_at,
+};
+
 use super::{
     EverywhereListRequest, ScrollDirection, SessionListRequest, SessionListScope,
     SessionListSurface,
     commands::{SemanticCommandId, SemanticInvocation},
     list_window::{ListWindow, OpenEntry, WindowEntry, furthest_opening},
-    session_listing::{
-        ListedSession, PresentedSession, SessionListing, everywhere_origins, present, rooted_at,
-    },
     side_column::{Side, SideColumn, ToggleStep},
 };
 
@@ -1996,7 +1998,7 @@ impl Sidebar {
             self.hand_back_keys();
             return SidebarActivation::Answered;
         }
-        let context = super::session_listing::listed_context(
+        let context = listed_context(
             self.listed_session(&wanted)
                 .and_then(|session| session.readable())
                 .expect("a readable sidebar session carries its context"),

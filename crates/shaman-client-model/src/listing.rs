@@ -8,12 +8,92 @@ use std::{
     ops::Deref,
 };
 
-use crate::protocol::{
+use shaman_protocol::{
     Outlook, Remote, RemoteStatus, SessionId, SessionListItem, SessionReference,
-    SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading,
+    SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading, Workspace,
 };
 
-use super::{SessionListRequest, SessionListScope, SessionListSurface};
+#[derive(Clone, Debug, Eq)]
+pub enum SessionListScope {
+    CurrentWorkspace(Workspace),
+    AllWorkspaces,
+}
+
+impl PartialEq for SessionListScope {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::CurrentWorkspace(left), Self::CurrentWorkspace(right)) => left.id == right.id,
+            (Self::AllWorkspaces, Self::AllWorkspaces) => true,
+            _ => false,
+        }
+    }
+}
+
+impl SessionListScope {
+    pub fn workspace_filter(&self) -> Option<&shaman_protocol::WorkspaceId> {
+        match self {
+            Self::CurrentWorkspace(workspace) => Some(&workspace.id),
+            Self::AllWorkspaces => None,
+        }
+    }
+
+    /// Widens this scope to every Workspace, or narrows it back to the one
+    /// the client runs in — the flip a reader makes when a listing scoped to
+    /// where they stand is too narrow, or too wide, for what they are after.
+    #[cfg(test)]
+    fn toggled(&self, current_workspace: &Workspace) -> Self {
+        match self {
+            Self::CurrentWorkspace(_) => Self::AllWorkspaces,
+            Self::AllWorkspaces => Self::CurrentWorkspace(current_workspace.to_owned()),
+        }
+    }
+}
+
+/// Which surface a Session listing answers. Both list Sessions at once — the
+/// Session picker over the main view and the Sidebar beside it — so every
+/// request names its own, and neither can take the other's reply for one of
+/// its own.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SessionListSurface {
+    SessionPicker,
+    Sidebar,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionListRequest {
+    surface: SessionListSurface,
+    id: u64,
+    outlook: Outlook,
+    scope: SessionListScope,
+}
+
+impl SessionListRequest {
+    fn new(
+        surface: SessionListSurface,
+        id: u64,
+        outlook: Outlook,
+        scope: SessionListScope,
+    ) -> Self {
+        Self {
+            surface,
+            id,
+            outlook,
+            scope,
+        }
+    }
+
+    pub fn scope(&self) -> &SessionListScope {
+        &self.scope
+    }
+
+    pub fn surface(&self) -> SessionListSurface {
+        self.surface
+    }
+
+    pub fn outlook(&self) -> &Outlook {
+        &self.outlook
+    }
+}
 
 /// One surface's view of the Sessions its Origin servers hold.
 ///
@@ -26,14 +106,14 @@ use super::{SessionListRequest, SessionListScope, SessionListSurface};
 /// keeps them most recently updated first, and a surface that wants another
 /// order sections and sorts what it derives from them.
 #[derive(Clone, Debug)]
-pub(super) struct SessionListing {
+pub struct SessionListing {
     /// The surface this listing belongs to, stamped on every request it makes
     /// so a reply lands on the listing that asked and on no other.
     surface: SessionListSurface,
     outlook: Outlook,
     /// The Workspace `CurrentWorkspace` scope means, kept so narrowing back to
     /// it needs nothing from the caller.
-    current_workspace: crate::protocol::Workspace,
+    current_workspace: Workspace,
     scope: SessionListScope,
     origins: HashMap<Outlook, OriginListing>,
 }
@@ -42,7 +122,7 @@ pub(super) struct SessionListing {
 /// that gives its Session identity meaning. The server has no merged-listing
 /// concept, so the Client stamps this reference when it accepts a reply.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ListedSession {
+pub struct ListedSession {
     reference: SessionReference,
     item: SessionListItem,
 }
@@ -60,7 +140,7 @@ impl ListedSession {
             .collect()
     }
 
-    pub(super) fn reference(&self) -> &SessionReference {
+    pub fn reference(&self) -> &SessionReference {
         &self.reference
     }
 }
@@ -83,7 +163,7 @@ impl Deref for ListedSession {
 /// Which Sessions a row speaks for is read here once, so every surface that
 /// lists Sessions reads a row the same way.
 #[derive(Clone, Debug)]
-pub(super) struct PresentedSession<'a> {
+pub struct PresentedSession<'a> {
     session: &'a ListedSession,
     /// Whether the row speaks for its own Session where it is drawn. Only a
     /// row kept for the Subsessions it hides there does not, its own Session
@@ -96,26 +176,26 @@ pub(super) struct PresentedSession<'a> {
 impl<'a> PresentedSession<'a> {
     /// The Session this row stands for in its own right, which is the one
     /// opening the row opens.
-    pub(super) const fn session(&self) -> &'a ListedSession {
+    pub const fn session(&self) -> &'a ListedSession {
         self.session
     }
 
     /// The Subsessions this row hides and carries where it is drawn, which
     /// only a Sidekick's Session ever has and only while the reader hides
     /// them.
-    pub(super) fn subsessions(&self) -> &[&'a ListedSession] {
+    pub fn subsessions(&self) -> &[&'a ListedSession] {
         &self.subsessions
     }
 
     /// Whether the row speaks for its own Session where it is drawn, rather
     /// than standing there only for the Subsessions it hides.
-    pub(super) const fn speaks_for_itself(&self) -> bool {
+    pub const fn speaks_for_itself(&self) -> bool {
         self.speaks_for_itself
     }
 
     /// Whether this row answers for `reference`: its own Session, or a
     /// Subsession it hides where it is drawn.
-    pub(super) fn stands_for(&self, reference: &SessionReference) -> bool {
+    pub fn stands_for(&self, reference: &SessionReference) -> bool {
         self.session.reference() == reference
             || self
                 .subsessions
@@ -127,7 +207,7 @@ impl<'a> PresentedSession<'a> {
     /// for itself, and every Subsession it carries, settled or not — hidden, a
     /// Subsession has no row of its own to say anything on, and what it owes
     /// must never be out of sight.
-    pub(super) fn speaking(&self) -> impl Iterator<Item = &'a ListedSession> + '_ {
+    pub fn speaking(&self) -> impl Iterator<Item = &'a ListedSession> + '_ {
         self.speaks_for_itself
             .then_some(self.session)
             .into_iter()
@@ -139,7 +219,7 @@ impl<'a> PresentedSession<'a> {
     /// Session reads as Viewed, as opening it reports it Viewed — and only
     /// that one: opening a Sidekick's Session views none of the Subsessions
     /// its row carries, while opening one of them clears its outcome here.
-    pub(super) fn reading(&self, open: Option<&SessionReference>) -> StandingReading {
+    pub fn reading(&self, open: Option<&SessionReference>) -> StandingReading {
         self.speaking()
             .map(|session| {
                 let reading = StandingReading::of(session);
@@ -155,7 +235,7 @@ impl<'a> PresentedSession<'a> {
     /// Whether a Subsession this row carries has something to say — work, a
     /// Watch, an owed Intervention, or an outcome no Client has Viewed — which
     /// holds the row among the active however its own Session settled.
-    pub(super) fn carries_standing(&self) -> bool {
+    pub fn carries_standing(&self) -> bool {
         self.subsessions
             .iter()
             .any(|subsession| subsession.standing().is_some())
@@ -168,7 +248,7 @@ impl<'a> PresentedSession<'a> {
     /// Workspace, so narrowing anywhere else keeps its row for the
     /// Subsessions it hides there — their one way in and the one place their
     /// Standing shows.
-    pub(super) fn narrowed(mut self, holds: impl Fn(&SessionListItem) -> bool) -> Option<Self> {
+    pub fn narrowed(mut self, holds: impl Fn(&SessionListItem) -> bool) -> Option<Self> {
         self.speaks_for_itself &= holds(self.session);
         self.subsessions.retain(|subsession| holds(subsession));
         (self.speaks_for_itself || !self.subsessions.is_empty()).then_some(self)
@@ -234,7 +314,7 @@ impl Deref for PresentedSession<'_> {
 /// not current, so a Subsession of it is never carried by a row of another
 /// Server, which would give that Standing as current: it stands as its
 /// Remote's other rows do, marked as that Remote's.
-pub(super) fn present<'a>(
+pub fn present<'a>(
     sessions: impl IntoIterator<Item = &'a ListedSession>,
     owners: impl IntoIterator<Item = &'a ListedSession>,
     hide_subsessions: bool,
@@ -288,7 +368,7 @@ pub(super) fn present<'a>(
             None => {
                 matches!(
                     summary.session.begun_by,
-                    Some(crate::protocol::Author::PeerSidekick { .. })
+                    Some(shaman_protocol::Author::PeerSidekick { .. })
                 )
                 .then_some(())?;
                 (*began_on_remotes.get(session.reference())?).clone()
@@ -330,7 +410,7 @@ pub(super) fn present<'a>(
 /// read stands however narrow the listing, because that is the reading the
 /// server gives a listing it narrows, and a Client narrowing for itself must
 /// agree with it.
-pub(super) fn rooted_at(session: &SessionListItem, workspace: &crate::protocol::Workspace) -> bool {
+pub fn rooted_at(session: &SessionListItem, workspace: &Workspace) -> bool {
     session
         .workspace()
         .is_none_or(|rooted| rooted.id == workspace.id)
@@ -341,9 +421,9 @@ pub(super) fn rooted_at(session: &SessionListItem, workspace: &crate::protocol::
 /// Worktree it stands in with the reading the listing carried for it. A row is
 /// all a Client has of an Origin it is turning toward to open one, so the
 /// Landing there is furnished from it until that Origin says otherwise.
-pub(super) fn listed_context(summary: &SessionSummary) -> crate::protocol::ResolvedWorkspace {
-    crate::protocol::ResolvedWorkspace {
-        execution_status: crate::protocol::ExecutionDirectoryStatus::Available,
+pub fn listed_context(summary: &SessionSummary) -> shaman_protocol::ResolvedWorkspace {
+    shaman_protocol::ResolvedWorkspace {
+        execution_status: shaman_protocol::ExecutionDirectoryStatus::Available,
         workspace: summary.session.workspace.clone(),
         execution_directory: Some(summary.session.execution_directory.clone()),
         checkout: summary.session.checkout.clone(),
@@ -371,7 +451,7 @@ struct OriginListing {
 /// so does one too far apart from this Server to speak with when last asked,
 /// whose Pairing stands for an update to heal: asking it is what finds it
 /// healed.
-pub(super) fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Outlook> {
+pub fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Outlook> {
     let mut origins = vec![Outlook::Local];
     origins.extend(remotes.into_iter().filter_map(|remote| {
         (remote.status != RemoteStatus::Revoked).then_some(Outlook::Remote(remote.name))
@@ -381,10 +461,7 @@ pub(super) fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Outlook> {
 
 impl SessionListing {
     /// A listing scoped, as it opens, to the Workspace this client runs in.
-    pub(super) fn new(
-        surface: SessionListSurface,
-        current_workspace: impl Into<crate::protocol::Workspace>,
-    ) -> Self {
+    pub fn new(surface: SessionListSurface, current_workspace: impl Into<Workspace>) -> Self {
         let current_workspace = current_workspace.into();
         let scope = SessionListScope::CurrentWorkspace(current_workspace.clone());
         Self::scoped(surface, current_workspace, scope)
@@ -392,9 +469,9 @@ impl SessionListing {
 
     /// A listing that opens on a scope of the caller's choosing, for a surface
     /// whose opening scope is not the Workspace the client runs in.
-    pub(super) fn scoped(
+    pub fn scoped(
         surface: SessionListSurface,
-        current_workspace: impl Into<crate::protocol::Workspace>,
+        current_workspace: impl Into<Workspace>,
         scope: SessionListScope,
     ) -> Self {
         Self {
@@ -410,13 +487,13 @@ impl SessionListing {
     /// holds: what it held answered a question the reader has moved past. The
     /// caller hands the returned request to the runtime and back to `load` or
     /// `fail` when the answer arrives.
-    pub(super) fn refresh(&mut self) -> SessionListRequest {
+    pub fn refresh(&mut self) -> SessionListRequest {
         self.refresh_origin(self.outlook.clone())
     }
 
     /// Asks one named Origin for its Sessions, leaving every other Origin's
     /// request conversation and rows alone.
-    pub(super) fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.sessions.clear();
@@ -431,7 +508,7 @@ impl SessionListing {
     /// supersedes whatever this listing was waiting for before.
     /// Asks one named Origin again without disturbing rows held for any
     /// Origin, including the one being refreshed.
-    pub(super) fn catch_up_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn catch_up_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         let surface = self.surface;
         let scope = self.scope.clone();
         let origin = self.origin_mut(outlook.clone());
@@ -446,7 +523,7 @@ impl SessionListing {
     /// they stand until the reply replaces them whole rather than blanking a
     /// column that was already true. An Origin holding nothing says it is
     /// loading, as a first visit should.
-    pub(super) fn revisit_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn revisit_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.loading = origin.sessions.is_empty();
@@ -456,7 +533,7 @@ impl SessionListing {
     /// Starts one fresh listing conversation per Origin. The caller dispatches
     /// the returned requests independently, so a slow Server cannot hold up or
     /// invalidate any other Server's answer.
-    pub(super) fn refresh_origins(&mut self, origins: &[Outlook]) -> Vec<SessionListRequest> {
+    pub fn refresh_origins(&mut self, origins: &[Outlook]) -> Vec<SessionListRequest> {
         origins
             .iter()
             .cloned()
@@ -468,7 +545,7 @@ impl SessionListing {
     /// client's own, and asks again. A failure the previous scope reported
     /// goes with it, because the reader is no longer looking at that listing.
     #[cfg(test)]
-    pub(super) fn toggle_scope(&mut self) -> SessionListRequest {
+    fn toggle_scope(&mut self) -> SessionListRequest {
         self.scope = self.scope.toggled(&self.current_workspace);
         self.clear_error();
         self.refresh()
@@ -477,7 +554,7 @@ impl SessionListing {
     /// Moves to an explicitly chosen server listing scope and asks the
     /// Outlook again. Surfaces with more than two presentation scopes use
     /// this instead of the listing's two-state convenience toggle.
-    pub(super) fn refresh_in(&mut self, scope: SessionListScope) -> SessionListRequest {
+    pub fn refresh_in(&mut self, scope: SessionListScope) -> SessionListRequest {
         self.scope = scope;
         self.refresh()
     }
@@ -485,7 +562,7 @@ impl SessionListing {
     /// Changes the server scope without beginning a listing conversation.
     /// Everywhere surfaces use this while paired-Remote discovery is the
     /// first request still in flight.
-    pub(super) fn adopt_scope(&mut self, scope: SessionListScope) {
+    pub fn adopt_scope(&mut self, scope: SessionListScope) {
         self.scope = scope;
     }
 
@@ -494,7 +571,7 @@ impl SessionListing {
     /// Reports whether the accepted reply belongs to the Origin on show — a
     /// caller with selection of its own reads that to know whether the rows
     /// beneath it moved.
-    pub(super) fn load(
+    pub fn load(
         &mut self,
         request: &SessionListRequest,
         mut sessions: Vec<SessionListItem>,
@@ -515,11 +592,7 @@ impl SessionListing {
     /// A catch-up after a change the client had already taken in place is
     /// answered with the listing already drawn, and an idle TUI must not pay a
     /// frame for that (ADR 0007) — nor for a straggler, which lands nowhere.
-    pub(super) fn would_move(
-        &self,
-        request: &SessionListRequest,
-        sessions: &[SessionListItem],
-    ) -> bool {
+    pub fn would_move(&self, request: &SessionListRequest, sessions: &[SessionListItem]) -> bool {
         if !self.awaits(request) {
             return false;
         }
@@ -531,7 +604,7 @@ impl SessionListing {
 
     /// The same movement reading for a surface currently drawing more than
     /// one Origin at once.
-    pub(super) fn would_move_across(
+    pub fn would_move_across(
         &self,
         request: &SessionListRequest,
         sessions: &[SessionListItem],
@@ -569,7 +642,7 @@ impl SessionListing {
 
     /// Takes the server's refusal of a listing, reporting whether it answered
     /// the request for the Origin on show.
-    pub(super) fn fail(&mut self, request: &SessionListRequest, error: String) -> bool {
+    pub fn fail(&mut self, request: &SessionListRequest, error: String) -> bool {
         let is_current = request.outlook() == &self.outlook;
         let Some(origin) = self.awaited_origin_mut(request) else {
             return false;
@@ -584,7 +657,7 @@ impl SessionListing {
     /// closing over it leaves no reply to land behind its back. Request
     /// sequences survive: reopening must never make a pre-close request valid
     /// again.
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         for origin in self.origins.values_mut() {
             origin.sessions.clear();
             origin.loading = false;
@@ -596,11 +669,11 @@ impl SessionListing {
     /// Takes a Session's newly derived Title and Icon into a listing already
     /// drawn, so a Title landing while a surface shows it moves the row it is
     /// on rather than waiting for the reader to ask for the listing again.
-    pub(super) fn retitle(&mut self, session_id: SessionId, title: String, icon: Option<String>) {
+    pub fn retitle(&mut self, session_id: SessionId, title: String, icon: Option<String>) {
         self.retitle_origin(self.outlook.clone(), session_id, title, icon);
     }
 
-    pub(super) fn retitle_origin(
+    pub fn retitle_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -620,10 +693,10 @@ impl SessionListing {
     /// this names no Session id: a Workspace's Icon is one fact shared by
     /// every row rooted under it, so one change moves as many rows as are
     /// listed for it.
-    pub(super) fn set_workspace_icon_origin(
+    pub fn set_workspace_icon_origin(
         &mut self,
         outlook: Outlook,
-        workspace_id: &crate::protocol::WorkspaceId,
+        workspace_id: &shaman_protocol::WorkspaceId,
         icon: Option<String>,
     ) {
         if outlook == self.outlook && &self.current_workspace.id == workspace_id {
@@ -641,11 +714,11 @@ impl SessionListing {
     /// Records a Session the server reports set aside as done for now, or
     /// brought back. The order this listing keeps is by when a Session was last
     /// updated, which settling does not touch, so nothing moves.
-    pub(super) fn settle(&mut self, session_id: SessionId, settled_at: Option<SessionTimestamp>) {
+    pub fn settle(&mut self, session_id: SessionId, settled_at: Option<SessionTimestamp>) {
         self.settle_origin(self.outlook.clone(), session_id, settled_at);
     }
 
-    pub(super) fn settle_origin(
+    pub fn settle_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -659,11 +732,11 @@ impl SessionListing {
     /// Records the Sessions a Sidekick's Session the server names began on
     /// its Remotes, which a reader hiding Subsessions reads to carry each in
     /// that Session's row.
-    pub(super) fn set_remote_subsessions_origin(
+    pub fn set_remote_subsessions_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
-        remote_subsessions: Vec<crate::protocol::RemoteSession>,
+        remote_subsessions: Vec<shaman_protocol::RemoteSession>,
     ) {
         if let Some(summary) = self.readable_mut(&outlook, session_id) {
             summary.remote_subsessions = remote_subsessions;
@@ -676,7 +749,7 @@ impl SessionListing {
     /// Turn. The order this listing keeps is by when a Session was last
     /// updated, which this change does not carry, so nothing moves until the
     /// next listing lands.
-    pub(super) fn set_working_origin(
+    pub fn set_working_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -690,7 +763,7 @@ impl SessionListing {
     /// Takes a Session beginning or ending Monitoring into the listing in
     /// hand. Like a Working change it moves nothing in the order this listing
     /// keeps, and unlike one it never moves when the Session was last active.
-    pub(super) fn set_monitoring_origin(
+    pub fn set_monitoring_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -704,7 +777,7 @@ impl SessionListing {
     /// Replaces the server facts from which this Session's Standing is read.
     /// The catalog carries them whole so a row already drawn can change its
     /// Rail and right slot before the catch-up listing arrives.
-    pub(super) fn set_standing_inputs_origin(
+    pub fn set_standing_inputs_origin(
         &mut self,
         outlook: Outlook,
         session_id: SessionId,
@@ -773,7 +846,7 @@ impl SessionListing {
     }
 
     /// The summary a readable Session is listed by, wherever it is listed.
-    pub(super) fn readable(&self, session: &SessionReference) -> Option<&SessionSummary> {
+    pub fn readable(&self, session: &SessionReference) -> Option<&SessionSummary> {
         self.origins
             .get(&session.origin)?
             .sessions
@@ -806,11 +879,11 @@ impl SessionListing {
     }
 
     /// Drops a Session the server reports deleted.
-    pub(super) fn remove(&mut self, session_id: SessionId) {
+    pub fn remove(&mut self, session_id: SessionId) {
         self.remove_origin(self.outlook.clone(), session_id);
     }
 
-    pub(super) fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
+    pub fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
         self.origin_mut(outlook)
             .sessions
             .retain(|summary| summary.id() != session_id);
@@ -818,24 +891,24 @@ impl SessionListing {
 
     /// Keeps only the Sessions a catalog reconciliation names, which is how a
     /// listing catches up on deletions it missed while disconnected.
-    pub(super) fn retain(&mut self, session_ids: &[SessionId]) {
+    pub fn retain(&mut self, session_ids: &[SessionId]) {
         self.retain_origin(self.outlook.clone(), session_ids);
     }
 
-    pub(super) fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
+    pub fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
         self.origin_mut(outlook)
             .sessions
             .retain(|summary| session_ids.contains(&summary.id()));
     }
 
-    pub(super) fn sessions(&self) -> &[ListedSession] {
+    pub fn sessions(&self) -> &[ListedSession] {
         self.current_origin()
             .map_or(&[], |origin| origin.sessions.as_slice())
     }
 
     /// Rows held for the named Origins, in Origin order. Surfaces merging
     /// these rows impose their own shelf order afterwards.
-    pub(super) fn sessions_across(&self, origins: &[Outlook]) -> Vec<&ListedSession> {
+    pub fn sessions_across(&self, origins: &[Outlook]) -> Vec<&ListedSession> {
         origins
             .iter()
             .filter_map(|origin| self.origins.get(origin))
@@ -848,7 +921,7 @@ impl SessionListing {
     /// sequence. A Remote can leave and later rejoin discovery; its next ask
     /// must not reuse an id that a delayed reply from its previous membership
     /// still carries.
-    pub(super) fn retain_origins(&mut self, origins: &[Outlook]) {
+    pub fn retain_origins(&mut self, origins: &[Outlook]) {
         for (outlook, origin) in &mut self.origins {
             if origins.contains(outlook) {
                 continue;
@@ -861,7 +934,7 @@ impl SessionListing {
     }
 
     /// Forgets one Origin's rows and any request still in flight for it.
-    pub(super) fn remove_origin_catalog(&mut self, outlook: &Outlook) {
+    pub fn remove_origin_catalog(&mut self, outlook: &Outlook) {
         self.origins.remove(outlook);
     }
 
@@ -880,7 +953,7 @@ impl SessionListing {
     /// recency has that order already. One wanting another sorts what it
     /// derives. The Workspace this client works in, having no Session of its
     /// own to date it, comes last where the listing does not already name it.
-    pub(super) fn workspaces(&self) -> Vec<crate::protocol::Workspace> {
+    pub fn workspaces(&self) -> Vec<Workspace> {
         let mut workspaces = self.listed_workspaces();
         if !workspaces
             .iter()
@@ -894,15 +967,15 @@ impl SessionListing {
     /// The Workspaces the Sessions this listing holds for the Origin in view
     /// are rooted in, each once, newest work first: what the Server's answers
     /// have said, short of the one this client works in.
-    pub(super) fn listed_workspaces(&self) -> Vec<crate::protocol::Workspace> {
-        crate::protocol::distinct_workspaces(
+    pub fn listed_workspaces(&self) -> Vec<Workspace> {
+        shaman_protocol::distinct_workspaces(
             self.sessions()
                 .iter()
                 .filter_map(|session| session.workspace()),
         )
     }
 
-    pub(super) fn contains(&self, reference: &SessionReference) -> bool {
+    pub fn contains(&self, reference: &SessionReference) -> bool {
         self.origins.get(&reference.origin).is_some_and(|origin| {
             origin
                 .sessions
@@ -912,17 +985,17 @@ impl SessionListing {
     }
 
     #[cfg(test)]
-    pub(super) fn scope(&self) -> &SessionListScope {
+    fn scope(&self) -> &SessionListScope {
         &self.scope
     }
 
-    pub(super) fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Outlook {
         &self.outlook
     }
 
     /// The Workspace this client runs in, which is what `CurrentWorkspace`
     /// scope means and what a surface narrowing to "where I am" narrows to.
-    pub(super) fn current_workspace(&self) -> &crate::protocol::Workspace {
+    pub fn current_workspace(&self) -> &Workspace {
         &self.current_workspace
     }
 
@@ -932,10 +1005,7 @@ impl SessionListing {
     /// for the new one and is left alone. Nothing is asked of the server here:
     /// a surface that wants its listing to answer for the new Workspace asks
     /// for it.
-    pub(super) fn adopt_current_workspace(
-        &mut self,
-        workspace: impl Into<crate::protocol::Workspace>,
-    ) {
+    pub fn adopt_current_workspace(&mut self, workspace: impl Into<Workspace>) {
         let workspace = workspace.into();
         if matches!(self.scope, SessionListScope::CurrentWorkspace(_)) {
             self.scope = SessionListScope::CurrentWorkspace(workspace.clone());
@@ -946,15 +1016,15 @@ impl SessionListing {
     /// Turns this listing toward another Origin. Its rows and request state
     /// become the ones the surface reads; every other Origin's state remains
     /// held separately and no reply can cross between them.
-    pub(super) fn adopt_outlook(&mut self, outlook: Outlook) {
+    pub fn adopt_outlook(&mut self, outlook: Outlook) {
         self.outlook = outlook;
     }
 
-    pub(super) fn is_loading(&self) -> bool {
+    pub fn is_loading(&self) -> bool {
         self.current_origin().is_some_and(|origin| origin.loading)
     }
 
-    pub(super) fn is_loading_across(&self, origins: &[Outlook]) -> bool {
+    pub fn is_loading_across(&self, origins: &[Outlook]) -> bool {
         origins.iter().any(|origin| {
             self.origins
                 .get(origin)
@@ -962,12 +1032,12 @@ impl SessionListing {
         })
     }
 
-    pub(super) fn error(&self) -> Option<&str> {
+    pub fn error(&self) -> Option<&str> {
         self.current_origin()
             .and_then(|origin| origin.error.as_deref())
     }
 
-    pub(super) fn error_across(&self, origins: &[Outlook]) -> Option<&str> {
+    pub fn error_across(&self, origins: &[Outlook]) -> Option<&str> {
         origins.iter().find_map(|origin| {
             self.origins
                 .get(origin)
@@ -977,17 +1047,17 @@ impl SessionListing {
 
     /// Reports a failure that did not come from a listing request — an
     /// attach the server refused, say — beside the Sessions on show.
-    pub(super) fn report_error(&mut self, error: String) {
+    pub fn report_error(&mut self, error: String) {
         self.current_origin_mut().error = Some(error);
     }
 
-    pub(super) fn clear_error(&mut self) {
+    pub fn clear_error(&mut self) {
         self.current_origin_mut().error = None;
     }
 
     /// Whether this listing is still waiting for the reply to `request`. Any
     /// other reply is a straggler from a listing the reader has moved past.
-    pub(super) fn awaits(&self, request: &SessionListRequest) -> bool {
+    pub fn awaits(&self, request: &SessionListRequest) -> bool {
         self.origins
             .get(request.outlook())
             .and_then(|origin| origin.pending_request.as_ref())
@@ -1017,21 +1087,17 @@ impl SessionListing {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use crate::{
-        protocol::{
-            ModelAvailability, Outlook, Session, SessionId, SessionListItem, SessionReference,
-            SessionStatus, SessionSummary, SessionTimestamp, UnreadableSessionSummary, Workspace,
-        },
-        tui::{SessionListScope, SessionListSurface, session_listing::SessionListing},
+    use shaman_protocol::{
+        ModelAvailability, Outlook, Session, SessionId, SessionListItem, SessionReference,
+        SessionStatus, SessionSummary, SessionTimestamp, UnreadableSessionSummary, Workspace,
     };
+
+    use super::{SessionListScope, SessionListSurface, SessionListing};
 
     #[test]
     fn a_reply_to_a_superseded_request_is_dropped_and_the_current_one_lands() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let superseded = listing.refresh();
         let current = listing.refresh();
 
@@ -1047,13 +1113,10 @@ mod tests {
 
     #[test]
     fn each_origin_keeps_its_own_rows_and_reply_sequence() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let local = listing.refresh();
-        let studio = crate::protocol::Outlook::Remote("studio".to_owned());
+        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
         listing.adopt_outlook(studio.clone());
         let remote = listing.refresh();
 
@@ -1067,21 +1130,18 @@ mod tests {
         );
         assert_eq!(titles(&listing), vec!["Remote"]);
 
-        listing.adopt_outlook(crate::protocol::Outlook::Local);
+        listing.adopt_outlook(shaman_protocol::Outlook::Local);
         assert_eq!(titles(&listing), vec!["Local"]);
         assert_eq!(
             listing.sessions()[0].reference().origin,
-            crate::protocol::Outlook::Local
+            shaman_protocol::Outlook::Local
         );
     }
 
     #[test]
     fn a_listing_orders_its_sessions_most_recently_updated_first() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
 
         listing.load(
@@ -1098,11 +1158,8 @@ mod tests {
 
     #[test]
     fn toggling_scope_widens_to_every_workspace_and_asks_again() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.fail(&request, "unreachable".to_owned());
 
@@ -1120,18 +1177,15 @@ mod tests {
 
         assert_eq!(
             narrowed.scope(),
-            &SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into()),
+            &SessionListScope::CurrentWorkspace(workspace.clone().into()),
             "narrowing returns to the workspace the listing was made for"
         );
     }
 
     #[test]
     fn a_failure_reports_against_the_request_it_answers() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let superseded = listing.refresh();
         let current = listing.refresh();
 
@@ -1144,11 +1198,8 @@ mod tests {
 
     #[test]
     fn a_derived_title_and_icon_land_on_the_session_they_name() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Ask about tests", 1)]);
         let session_id = listing.sessions()[0].id();
@@ -1161,11 +1212,8 @@ mod tests {
 
     #[test]
     fn a_settle_lands_on_the_session_it_names_without_moving_the_order() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Newer", 2), summary("Set aside", 1)]);
         let session_id = listing.sessions()[1].id();
@@ -1186,11 +1234,8 @@ mod tests {
 
     #[test]
     fn a_working_change_lands_on_the_session_it_names_without_moving_the_order() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Newer", 2), summary("Working", 1)]);
         let session_id = listing.sessions()[1].id();
@@ -1216,11 +1261,8 @@ mod tests {
 
     #[test]
     fn a_deleted_session_leaves_the_listing() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Kept", 2), summary("Deleted", 1)]);
         let deleted = listing.sessions()[1].id();
@@ -1233,11 +1275,8 @@ mod tests {
 
     #[test]
     fn a_catalog_reconciliation_keeps_only_the_sessions_it_names() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Kept", 2), summary("Gone", 1)]);
         let kept = listing.sessions()[0].id();
@@ -1249,11 +1288,8 @@ mod tests {
 
     #[test]
     fn clearing_a_listing_drops_what_it_held_and_what_it_awaited() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Listed", 1)]);
         listing.fail(&request, "unreachable".to_owned());
@@ -1275,11 +1311,8 @@ mod tests {
 
     #[test]
     fn reopening_does_not_reuse_the_request_sequence_from_before_clear() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let before_close = listing.refresh();
 
         listing.clear();
@@ -1294,11 +1327,8 @@ mod tests {
 
     #[test]
     fn an_origin_returning_to_everywhere_does_not_reuse_its_old_request_sequence() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let remote = Outlook::Remote("studio".to_owned());
         let stale = listing.refresh_origin(remote.clone());
 
@@ -1320,11 +1350,8 @@ mod tests {
 
     #[test]
     fn a_failure_of_its_own_stands_beside_the_sessions_already_listed() {
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let mut listing = SessionListing::new(
-            SessionListSurface::SessionPicker,
-            workspace.path().to_owned(),
-        );
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let request = listing.refresh();
         listing.load(&request, vec![summary("Listed", 1)]);
 
@@ -1458,7 +1485,7 @@ mod tests {
                 context_fill: None,
                 prompt_cache: None,
                 id: SessionId::new(),
-                execution_directory: crate::protocol::ExecutionDirectory {
+                execution_directory: shaman_protocol::ExecutionDirectory {
                     path: root().join("workspace"),
                 },
                 workspace: Workspace::directory(root().join("workspace")),

@@ -1,0 +1,21 @@
+[package]
+name = "shaman-client-model"
+# Never published; it is built into each Client that draws from it.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The model both Clients draw from: it takes events and commands and returns transitions and readings, which each
+# Client draws in its own way (ADR-0084). It names no ratatui, crossterm or Rune, no async runtime, and nothing that
+# finds or starts a Server, so it builds wherever the thin Client's core does.
+
+[features]
+# What Shaman's own tests read of the model's workings, such as `TranscriptPlanner::plans`.
+test-support = []
+
+[dependencies]
+shaman-protocol = { path = "../shaman-protocol" }
+
+[dev-dependencies]
+# The protocol's fixtures, such as `Session::for_tests`, which the model's tests build Sessions from.
+shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
