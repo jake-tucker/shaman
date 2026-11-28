@@ -5,8 +5,8 @@
 
 use shaman_protocol::{
     CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt,
-    PreparationId, PreparationPrompt, PrepareCheckoutRequest, PromptDelivery, PromptId,
-    PromptStatus, PromptWithdrawal, ProviderId, SessionErrorCode, SessionId, TurnId, Workspace,
+    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionErrorCode, SessionId, TurnId,
+    Workspace,
 };
 
 use super::*;
@@ -16,7 +16,7 @@ use crate::{
     entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
     fixtures::{
         act, apply, holding, land, landing, model, moment, open_on, root, settling, snapshot,
-        submit, write,
+        submit, submit_preparing, write,
     },
 };
 
@@ -45,35 +45,6 @@ fn refuse_creation(
             prompt_id: prompt.id,
             code,
             error: "no room".to_owned(),
-        },
-    )
-}
-
-fn intent() -> PrepareCheckoutRequest {
-    PrepareCheckoutRequest {
-        id: PreparationId::default(),
-        source: ExecutionDirectory {
-            path: root().to_path_buf(),
-        },
-        prompt: PreparationPrompt {
-            text: String::new(),
-            skill_invocations: Vec::new(),
-            attachments: Vec::new(),
-        },
-        provider: ProviderId::new("codex"),
-        intended_session: None,
-    }
-}
-
-fn submit_preparing(model: &mut ClientModel) -> Applied {
-    act(
-        model,
-        ReaderAct::Submit {
-            delivery: PromptDelivery::Steer,
-            landing: LandingPlace {
-                new_worktree: Some(intent()),
-                ..landing()
-            },
         },
     )
 }

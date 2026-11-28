@@ -17,7 +17,7 @@
 //!
 //! The Semantic Commands that act on a Session come in as themselves
 //! ([`ReaderAct::Command`]), and the model turns each into its act;
-//! [`SessionCommand::acts_on_session`] says which they are. A command a
+//! [`SemanticSessionCommand::acts_on_session`] says which they are. A command a
 //! terminal alone has, or one of a surface that has not moved to the model,
 //! stays its Client's. The reader's other acts here — submitting, the queued
 //! Prompts, the interrupt's two presses, the Leader — are the composer's,
@@ -209,9 +209,9 @@ pub enum ReaderAct {
     /// The interrupt's second press.
     ConfirmInterrupt(Moment),
     /// A Semantic Command that acts on a Session, with what the Client
-    /// supplies beside it; [`SessionCommand::acts_on_session`] says which
+    /// supplies beside it; [`SemanticSessionCommand::acts_on_session`] says which
     /// commands those are.
-    Command(SessionCommand),
+    Command(SemanticSessionCommand),
     /// Open or fold the unit of the open Session's Transcript a press fell
     /// on, which the Client that drew it resolved.
     Press(PressedUnit),
@@ -233,7 +233,7 @@ pub enum ReaderAct {
 /// Command Palette or a menu asked for it, with what it names and what the
 /// Client supplies beside it.
 #[derive(Clone, Debug)]
-pub struct SessionCommand {
+pub struct SemanticSessionCommand {
     pub id: SemanticCommandId,
     pub subject: CommandSubject,
     pub context: CommandContext,
@@ -267,7 +267,7 @@ pub struct CommandContext {
     pub in_sidekick_workspace: bool,
 }
 
-impl SessionCommand {
+impl SemanticSessionCommand {
     /// The command `id` on the open Session as a whole, with nothing
     /// supplied beside it.
     pub fn on_view(id: SemanticCommandId) -> Self {
@@ -284,18 +284,57 @@ impl SessionCommand {
     /// Semantic Command is still its Client's: those a terminal alone has,
     /// and those of a surface that has not moved to the model — the pickers,
     /// the overlays, the Sidebar, the Aside, the settings panel, Usage
-    /// Metrics, pairing and Serving — each move with its surface.
+    /// Metrics, pairing and Serving — each move with its surface. A Client
+    /// dispatches by this, handing what it accepts to the entrance.
     pub const fn acts_on_session(id: SemanticCommandId) -> bool {
-        matches!(
-            id,
-            SemanticCommandId::TranscriptFoldsToggle
-                | SemanticCommandId::TranscriptGroupsToggle
-                | SemanticCommandId::TranscriptTurnsToggle
-                | SemanticCommandId::TranscriptTurnToggle
-                | SemanticCommandId::SessionCompact
-                | SemanticCommandId::SessionMove
-                | SemanticCommandId::SessionNew
-        )
+        SessionCommandKind::of(id).is_some()
+    }
+}
+
+/// The Semantic Commands the model carries out, one each, so that a command
+/// [`SemanticSessionCommand::acts_on_session`] accepts is one the model
+/// handles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionCommandKind {
+    FoldsToggle,
+    GroupsToggle,
+    TurnsToggle,
+    TurnToggle,
+    Compact,
+    Move,
+    New,
+}
+
+impl SessionCommandKind {
+    const fn of(id: SemanticCommandId) -> Option<Self> {
+        Some(match id {
+            SemanticCommandId::TranscriptFoldsToggle => Self::FoldsToggle,
+            SemanticCommandId::TranscriptGroupsToggle => Self::GroupsToggle,
+            SemanticCommandId::TranscriptTurnsToggle => Self::TurnsToggle,
+            SemanticCommandId::TranscriptTurnToggle => Self::TurnToggle,
+            SemanticCommandId::SessionCompact => Self::Compact,
+            SemanticCommandId::SessionMove => Self::Move,
+            SemanticCommandId::SessionNew => Self::New,
+            _ => return None,
+        })
+    }
+}
+
+impl CommandSubject {
+    /// The text the command carries, where it carries any.
+    fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::View | Self::Turn(_) => None,
+        }
+    }
+
+    /// The Turn the command names, where it names one.
+    fn turn(&self) -> Option<TurnId> {
+        match self {
+            Self::Turn(turn_id) => Some(*turn_id),
+            Self::View | Self::Text(_) => None,
+        }
     }
 }
 
@@ -680,47 +719,45 @@ impl ClientModel {
     /// nothing for any other, which is its Client's. A command that changes
     /// how the Transcript is opened, compacts or Moves gives the keys back to
     /// the draft, in the order each always has.
-    fn take_command(&mut self, command: SessionCommand) -> Applied {
-        let SessionCommand {
+    fn take_command(&mut self, command: SemanticSessionCommand) -> Applied {
+        let SemanticSessionCommand {
             id,
             subject,
             context,
         } = command;
-        let (text, turn) = match subject {
-            CommandSubject::Text(text) => (Some(text), None),
-            CommandSubject::Turn(turn_id) => (None, Some(turn_id)),
-            CommandSubject::View => (None, None),
+        let Some(kind) = SessionCommandKind::of(id) else {
+            return Applied::default();
         };
-        match id {
-            SemanticCommandId::TranscriptFoldsToggle => {
+        match kind {
+            SessionCommandKind::FoldsToggle => {
                 self.disclose(Unfolding::ToggleFoldPosture);
                 self.close_composer_mode();
                 Applied::default()
             }
-            SemanticCommandId::TranscriptGroupsToggle => {
+            SessionCommandKind::GroupsToggle => {
                 self.disclose(Unfolding::ToggleGroupPosture);
                 self.close_composer_mode();
                 Applied::default()
             }
-            SemanticCommandId::TranscriptTurnsToggle => {
+            SessionCommandKind::TurnsToggle => {
                 self.disclose(Unfolding::ToggleTurnPosture);
                 self.close_composer_mode();
                 Applied::default()
             }
             // The Turn is the command's subject, so an invocation that names
             // none has no Turn to flip and leaves the view where it is.
-            SemanticCommandId::TranscriptTurnToggle => {
-                if let Some(turn_id) = turn {
+            SessionCommandKind::TurnToggle => {
+                if let Some(turn_id) = subject.turn() {
                     self.disclose(Unfolding::ToggleTurn(turn_id));
                 }
                 Applied::default()
             }
             // What was typed after `/compact` is the instructions for the
             // summary; a bare `/compact` names none.
-            SemanticCommandId::SessionCompact => {
+            SessionCommandKind::Compact => {
                 self.close_composer_mode();
                 Applied::asking(self.compact(
-                    text,
+                    subject.into_text(),
                     context.compaction_refusal,
                     context.provider_name.as_deref(),
                 ))
@@ -728,17 +765,19 @@ impl ClientModel {
             // What was typed after `/move` is the destination, read by the
             // Session's Server; a bare `/move` names none, and opens the Move
             // picker.
-            SemanticCommandId::SessionMove => {
+            SessionCommandKind::Move => {
                 self.close_composer_mode();
-                let (transition, opens_move_picker) =
-                    self.move_open_session(text.map(PathBuf::from), context.in_sidekick_workspace);
+                let (transition, opens_move_picker) = self.move_open_session(
+                    subject.into_text().map(PathBuf::from),
+                    context.in_sidekick_workspace,
+                );
                 Applied {
                     transition,
                     opens_move_picker,
                     ..Applied::default()
                 }
             }
-            SemanticCommandId::SessionNew => {
+            SessionCommandKind::New => {
                 let (left, released) = self.open_landing();
                 Applied {
                     left,
@@ -746,7 +785,6 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
-            _ => Applied::default(),
         }
     }
 }

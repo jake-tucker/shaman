@@ -12,13 +12,9 @@ use shaman_protocol::{
 use super::{ListingLanded, SidebarListing, SidebarListingScope};
 use crate::{
     events::ManagedEvent,
-    fixtures::root,
+    fixtures::{root, studio},
     listing::{ListingChange, SessionListRequest},
 };
-
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
-}
 
 fn workspace(name: &str) -> Workspace {
     Workspace::directory(root().join(name))

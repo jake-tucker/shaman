@@ -8,9 +8,8 @@ use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AgentSelection, ExecutionDirectory, ModelId,
-    MoveDestination, MoveLocation, MoveOutcome, Outlook, PreparationId, PreparationPrompt,
-    PrepareCheckoutRequest, PromptDelivery, PromptStatus, ProviderId, SessionChange, SessionId,
-    TranscriptItem, TurnStatus,
+    MoveDestination, MoveLocation, MoveOutcome, Outlook, PrepareCheckoutRequest, PromptDelivery,
+    PromptStatus, ProviderId, SessionChange, SessionId, TranscriptItem, TurnStatus,
 };
 
 use super::*;
@@ -19,8 +18,9 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, command, health, holding, kept_going_by_a_subagent, land, landing, model,
-        moment, moment_at, open_on, recovering, root, snapshot, start, submit, turn, update, write,
+        act, apply, catalog, command, health, holding, kept_going_by_a_subagent, land, model,
+        moment, moment_at, open_on, recovering, root, snapshot, start, studio, submit,
+        submit_preparing, turn, update, write,
     },
     keys::{ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT},
     moves::MOVE_PENDING_SAID,
@@ -35,35 +35,6 @@ fn selection(provider: &str) -> AgentSelection {
         model: ModelId::new("deep"),
         options: Vec::new(),
     }
-}
-
-fn intent() -> PrepareCheckoutRequest {
-    PrepareCheckoutRequest {
-        id: PreparationId::default(),
-        source: ExecutionDirectory {
-            path: root().to_path_buf(),
-        },
-        prompt: PreparationPrompt {
-            text: String::new(),
-            skill_invocations: Vec::new(),
-            attachments: Vec::new(),
-        },
-        provider: ProviderId::new("codex"),
-        intended_session: None,
-    }
-}
-
-fn submit_preparing(model: &mut ClientModel) -> Applied {
-    act(
-        model,
-        ReaderAct::Submit {
-            delivery: PromptDelivery::Steer,
-            landing: LandingPlace {
-                new_worktree: Some(intent()),
-                ..landing()
-            },
-        },
-    )
 }
 
 fn preparing(applied: Applied) -> (PreparationAttempt, PromptId, PrepareCheckoutRequest) {
@@ -86,21 +57,6 @@ fn lifecycle_at(model: &mut ClientModel, event: ManagedEvent, moment: Moment) ->
             moment,
         },
     )
-}
-
-fn catalog(model: &mut ClientModel, origin: &Outlook, event: ManagedEvent) -> Applied {
-    apply(
-        model,
-        ClientEvent::Catalog {
-            origin: origin.clone(),
-            event: Box::new(event),
-            moment: moment(),
-        },
-    )
-}
-
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
 }
 
 #[test]
@@ -738,7 +694,7 @@ fn a_command_that_is_not_the_models_moves_nothing() {
         CommandContext::default(),
     );
 
-    assert!(!SessionCommand::acts_on_session(
+    assert!(!SemanticSessionCommand::acts_on_session(
         SemanticCommandId::SessionContext
     ));
     assert_eq!(applied.transition, ClientTransition::Continue);

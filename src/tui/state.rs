@@ -27,7 +27,7 @@ use shaman_client_model::{
     draft::LeftBehind,
     entrance::{
         Applied, ClientEvent, ClientTransition, CommandContext, CommandSubject, ReaderAct,
-        SessionCommand, SubmissionOutcome,
+        SemanticSessionCommand, SubmissionOutcome,
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, Moment, QueuedPromptStep},
@@ -3325,6 +3325,14 @@ impl TuiState {
     fn press(&mut self, unit: PressedUnit) {
         if self.current_view().is_some() {
             self.apply_reader(ReaderAct::Press(unit));
+        }
+    }
+
+    /// Holds the TUI's half of the open Session's view beside the model's,
+    /// ahead of an act on how far its Transcript is opened.
+    fn hold_open_view(&mut self) {
+        if let Some(session) = self.model.open().reference().cloned() {
+            self.ensure_interaction(session);
         }
     }
 
@@ -8885,18 +8893,16 @@ impl Application {
         application_transition(applied.transition)
     }
 
-    /// Hands a Semantic Command that acts on a Session to the model, which
-    /// carries it out, with what the TUI alone knows supplied beside it: what
-    /// the open Session's Provider declares against a Compaction, read off
-    /// the Provider registry, and whether the Session is a Sidekick's.
     fn take_session_command(&mut self, invocation: SemanticInvocation) -> ApplicationTransition {
+        let id = invocation.id;
         let subject = match invocation.subject {
             SemanticSubject::Text(text) => CommandSubject::Text(text),
             SemanticSubject::Turn(turn_id) => CommandSubject::Turn(turn_id),
             _ => CommandSubject::View,
         };
         let mut context = CommandContext::default();
-        match invocation.id {
+        let leaves_route = id == SemanticCommandId::SessionNew;
+        match id {
             SemanticCommandId::SessionCompact => {
                 let provider = self
                     .state
@@ -8918,19 +8924,34 @@ impl Application {
             SemanticCommandId::SessionMove => {
                 context.in_sidekick_workspace = self.state.open_session_is_sidekicks();
             }
-            // How far the Transcript is opened is the view's, whose TUI half
-            // is held with it.
-            _ => {
-                self.state.current_view();
+            // Beginning anew from the Landing leaves the route, and lets go of
+            // any claim standing, whose TUI half goes first, while the Landing
+            // is still the one in view.
+            SemanticCommandId::SessionNew => {
+                self.state.forget_route_resolutions();
+                self.state.opening_led = None;
+                self.state.let_go_of_any_claim();
             }
+            _ => self.state.hold_open_view(),
         }
-        let applied = self
-            .state
-            .apply_letting_go(ClientEvent::Reader(ReaderAct::Command(SessionCommand {
-                id: invocation.id,
-                subject,
-                context,
-            })));
+        let command = ClientEvent::Reader(ReaderAct::Command(SemanticSessionCommand {
+            id,
+            subject,
+            context,
+        }));
+        if leaves_route {
+            self.state.apply_event(command);
+            self.state.leave_route_surfaces();
+            self.state.abandon_pending_attach();
+            self.state.sync_composer_completion();
+            // Detaching whether or not a Session was on screen: a Session
+            // being opened is one the reader is on their way to, and the
+            // Landing is them saying they are not going. The client has to
+            // let go of it here or its answer arrives as an answer to a
+            // question they stopped asking.
+            return ApplicationTransition::DetachSession;
+        }
+        let applied = self.state.apply_letting_go(command);
         if let Some(session) = applied.opens_move_picker {
             return self.open_move_picker(session);
         }
@@ -10109,6 +10130,10 @@ impl Application {
         ) {
             return Ok(ApplicationTransition::Continue);
         }
+        // What the model says acts on a Session is the model's to carry out.
+        if SemanticSessionCommand::acts_on_session(command) {
+            return Ok(self.take_session_command(invocation));
+        }
         match command {
             // Reserved for opening an Attachment at full size, which is a later
             // change: a thumbnail's click target reaches it, and it does
@@ -10970,14 +10995,6 @@ impl Application {
             | SemanticCommandId::DirectoryBrowserHiddenToggle) => {
                 Ok(self.handle_directory_browser_command(command, invocation.subject))
             }
-            // The commands that act on a Session, or on how far its Transcript
-            // is opened, are the model's to carry out.
-            SemanticCommandId::TranscriptFoldsToggle
-            | SemanticCommandId::TranscriptGroupsToggle
-            | SemanticCommandId::TranscriptTurnsToggle
-            | SemanticCommandId::TranscriptTurnToggle
-            | SemanticCommandId::SessionCompact
-            | SemanticCommandId::SessionMove => Ok(self.take_session_command(invocation)),
             SemanticCommandId::SubagentBrowse => {
                 self.state.open_subagent_picker();
                 Ok(ApplicationTransition::Continue)
@@ -11540,7 +11557,15 @@ impl Application {
                     ApplicationTransition::DeleteSession,
                 ))
             }
-            SemanticCommandId::SessionNew => Ok(self.open_landing()),
+            // The model takes these, handed to it above, as it says it does;
+            // an exhaustive match names them once more.
+            SemanticCommandId::TranscriptFoldsToggle
+            | SemanticCommandId::TranscriptGroupsToggle
+            | SemanticCommandId::TranscriptTurnsToggle
+            | SemanticCommandId::TranscriptTurnToggle
+            | SemanticCommandId::SessionCompact
+            | SemanticCommandId::SessionMove
+            | SemanticCommandId::SessionNew => Ok(self.take_session_command(invocation)),
             SemanticCommandId::SessionSidekick => Ok(self.resolve_sidekick_workspace()),
         }
     }
@@ -11580,22 +11605,7 @@ impl Application {
     /// and still working if it is mid-Turn. Only this client stops watching
     /// it, which is why nothing is asked before it happens.
     fn open_landing(&mut self) -> ApplicationTransition {
-        self.state.forget_route_resolutions();
-        self.state.opening_led = None;
-        self.state.let_go_of_any_claim();
-        self.state
-            .apply_reader(ReaderAct::Command(SessionCommand::on_view(
-                SemanticCommandId::SessionNew,
-            )));
-        self.state.leave_route_surfaces();
-        self.state.abandon_pending_attach();
-        self.state.sync_composer_completion();
-        // Detaching whether or not a Session was on screen: a Session being
-        // opened is one the reader is on their way to, and the Landing is
-        // them saying they are not going. The client has to let go of it here
-        // or its answer arrives as an answer to a question they stopped
-        // asking.
-        ApplicationTransition::DetachSession
+        self.take_session_command(SemanticCommandId::SessionNew.into())
     }
 
     /// Handles the settings panel commands routed here; any other semantic

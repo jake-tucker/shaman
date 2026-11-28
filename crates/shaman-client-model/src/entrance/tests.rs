@@ -46,17 +46,6 @@ fn lifecycle(model: &mut ClientModel, event: ManagedEvent, worktree_intended: bo
     )
 }
 
-fn catalog(model: &mut ClientModel, origin: Outlook, event: ManagedEvent) -> Applied {
-    apply(
-        model,
-        ClientEvent::Catalog {
-            origin,
-            event: Box::new(event),
-            moment: moment(),
-        },
-    )
-}
-
 #[test]
 fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
     let mut model = model();
@@ -806,7 +795,7 @@ fn an_origins_change_passed_over_says_it_is_newer() {
     let mut model = model();
     let studio = Outlook::Remote("studio".to_owned());
 
-    let applied = catalog(&mut model, studio.clone(), ManagedEvent::ChangeSkipped);
+    let applied = crate::fixtures::catalog(&mut model, &studio, ManagedEvent::ChangeSkipped);
 
     assert_eq!(applied.newer, Some(studio));
 }
@@ -925,4 +914,38 @@ fn opening_the_landing_passes_over_what_the_left_sessions_stream_still_sends() {
         .expect("a stream event is taken");
     assert!(!taken.landed, "the left Session's stream is passed over");
     assert!(model.open().route().is_none());
+}
+
+#[test]
+fn the_sessions_a_client_lists_beneath_the_open_one_keep_an_interrupt_standing_while_it_stays_open()
+{
+    let beneath = |working| Moment {
+        now: crate::fixtures::start(),
+        sessions_beneath_working: working,
+    };
+    let session = snapshot();
+    let mut model = open_on(&session);
+
+    act(&mut model, ReaderAct::RequestInterrupt(beneath(false)));
+    assert_eq!(
+        model.composer_mode(),
+        ComposerMode::Draft,
+        "an idle Session with nothing working beneath it has nothing to stop"
+    );
+
+    act(&mut model, ReaderAct::RequestInterrupt(beneath(true)));
+    let armed = ComposerMode::InterruptConfirmation {
+        turn_id: None,
+        armed_at: crate::fixtures::start(),
+    };
+    assert_eq!(model.composer_mode(), armed);
+    apply(&mut model, ClientEvent::Tick(beneath(true)));
+    assert_eq!(
+        model.composer_mode(),
+        armed,
+        "the confirmation stands while the Sessions beneath work"
+    );
+
+    apply(&mut model, ClientEvent::Tick(beneath(false)));
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }

@@ -232,7 +232,7 @@ pub(crate) fn command(
 ) -> crate::entrance::Applied {
     act(
         model,
-        crate::entrance::ReaderAct::Command(crate::entrance::SessionCommand {
+        crate::entrance::ReaderAct::Command(crate::entrance::SemanticSessionCommand {
             id,
             subject,
             context,
@@ -290,4 +290,57 @@ pub(crate) fn kept_going_by_a_subagent() -> SessionSnapshot {
         });
     session.turns = vec![settled];
     session
+}
+
+/// The Remote the tests pair with.
+pub(crate) fn studio() -> shaman_protocol::Outlook {
+    shaman_protocol::Outlook::Remote("studio".to_owned())
+}
+
+/// Hands `event` of `origin`'s catalog stream to the model's entrance.
+pub(crate) fn catalog(
+    model: &mut crate::client::ClientModel,
+    origin: &shaman_protocol::Outlook,
+    event: crate::events::ManagedEvent,
+) -> crate::entrance::Applied {
+    apply(
+        model,
+        crate::entrance::ClientEvent::Catalog {
+            origin: origin.clone(),
+            event: Box::new(event),
+            moment: moment(),
+        },
+    )
+}
+
+/// The Landing's intent to begin a Session in a new Worktree of the root.
+pub(crate) fn intent() -> shaman_protocol::PrepareCheckoutRequest {
+    shaman_protocol::PrepareCheckoutRequest {
+        id: shaman_protocol::PreparationId::default(),
+        source: shaman_protocol::ExecutionDirectory {
+            path: root().to_path_buf(),
+        },
+        prompt: shaman_protocol::PreparationPrompt {
+            text: String::new(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        provider: shaman_protocol::ProviderId::new("codex"),
+        intended_session: None,
+    }
+}
+
+/// The reader submits the Landing's draft from a Landing intending a new
+/// Worktree.
+pub(crate) fn submit_preparing(model: &mut crate::client::ClientModel) -> crate::entrance::Applied {
+    act(
+        model,
+        crate::entrance::ReaderAct::Submit {
+            delivery: shaman_protocol::PromptDelivery::Steer,
+            landing: crate::submission::LandingPlace {
+                new_worktree: Some(intent()),
+                ..landing()
+            },
+        },
+    )
 }
