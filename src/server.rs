@@ -86,7 +86,7 @@ mod signals;
 
 use operations::{
     AgentSelectionRefusal, AnswerRefusal, CloneRefusal, DescriptionRefusal, InterruptRefusal,
-    MoveRefusal, PromptRefusal, SessionOperations, SettingChanged, SettleRefusal,
+    MoveRefusal, PromotionRefusal, PromptRefusal, SessionOperations, SettingChanged, SettleRefusal,
 };
 
 pub use crate::clock::{ManualClock, ServerClock};
@@ -3953,7 +3953,13 @@ async fn promote_prompt(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    prompt_mutation_response(state.sessions.promote(session_id, prompt_id))
+    // Carried out as the admission of a steer, so a promotion that fails a
+    // check an admission makes is answered as that admission would be.
+    match state.operations.promote_prompt(session_id, prompt_id).await {
+        Ok(prompt) => Json(prompt).into_response(),
+        Err(PromotionRefusal::Mutation(error)) => prompt_mutation_response(Err(error)),
+        Err(PromotionRefusal::Admission(refusal)) => prompt_refusal_response(refusal),
+    }
 }
 
 async fn cancel_prompt(
@@ -3992,6 +3998,7 @@ fn prompt_mutation_response(
             SessionErrorCode::CompactionInProgress,
             "A Compaction is running, and its Turn takes no steer; the Prompt stays queued",
         ),
+        Err(PromptMutationError::Unrecorded) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

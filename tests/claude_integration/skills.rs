@@ -705,6 +705,127 @@ async fn claude_rejects_skill_steers_atomically_with_queue_guidance() {
     server.shutdown().await.expect("shut down server");
 }
 
+/// A Skill-bearing Prompt Claude takes queued is refused promotion to steer under the answer its
+/// admission as a steer would have given (#810), and stays queued, Claude sent nothing of it.
+#[tokio::test]
+async fn claude_refuses_promoting_a_queued_skill_prompt_to_steer_and_keeps_it_queued() {
+    let claude = ScriptedClaude::new(&format!(
+        "{}{}",
+        skill_catalog_arms(),
+        user_turn_arm(
+            r#"      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Working"}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+"#,
+        )
+    ));
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (server, mut client) = hosting(&claude, "claude-skill-promotion", state_dir.path()).await;
+    let catalog = fresh_catalog(&mut client, workspace.path()).await;
+    let review = catalog
+        .skills
+        .iter()
+        .find(|skill| skill.name == "review")
+        .expect("review Skill is offered");
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Keep working".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+        })
+        .await
+        .expect("create active Claude Session");
+    let mut feed = client
+        .subscribe_session(created.session.id)
+        .await
+        .expect("subscribe to active Claude Session");
+    session_where(
+        &client,
+        &mut feed,
+        created.session.id,
+        "Claude receives the plain Prompt and starts replying",
+        |snapshot| {
+            snapshot
+                .turns
+                .first()
+                .is_some_and(|turn| turn.status == TurnStatus::Active)
+                && agent_messages(snapshot)
+                    .iter()
+                    .any(|message| message.content == "Working")
+        },
+    )
+    .await;
+
+    let queued = client
+        .admit_prompt(
+            created.session.id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "$review improve this".to_owned(),
+                    skill_invocations: vec![invocation(review, 0, 7)],
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .expect("Claude takes a Skill-bearing Prompt queued");
+    let refused = client
+        .promote_prompt(created.session.id, queued.id)
+        .await
+        .expect_err("Claude refuses a Skill-bearing Prompt promoted to steer");
+    let refusal = refused
+        .downcast_ref::<shaman::protocol::SessionError>()
+        .expect("the refusal is the Server's");
+    assert_eq!(
+        refusal.code,
+        shaman::protocol::SessionErrorCode::InvalidSkillInvocation,
+        "refused under the answer its admission as a steer would give"
+    );
+    assert!(
+        refusal.message.contains("queue this Prompt instead"),
+        "the refusal explains the supported alternative: {refusal:?}"
+    );
+
+    let unchanged = client
+        .read_session(created.session.id)
+        .await
+        .expect("read unchanged Claude Session");
+    let kept = unchanged
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == queued.id)
+        .expect("the Session holds the queued Prompt");
+    assert_eq!(
+        (kept.delivery, kept.status),
+        (PromptDelivery::Queue, PromptStatus::Pending),
+        "the refused Prompt stays queued"
+    );
+    assert_eq!(
+        claude
+            .requests()
+            .iter()
+            .filter(|request| request.get("type").and_then(Value::as_str) == Some("user"))
+            .count(),
+        1,
+        "the refused promotion sends Claude nothing"
+    );
+
+    drop(feed);
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+}
+
 #[tokio::test]
 async fn claude_skill_discovery_survives_a_cli_that_lingers_after_its_stdin_closes() {
     // A CLI started in a directory it has never seen can keep working past the closed pipe.

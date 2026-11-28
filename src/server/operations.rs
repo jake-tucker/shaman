@@ -68,8 +68,8 @@ use crate::provider::ProviderOrchestrator;
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
-    PromptAdmissionDisposition, ProposalRefusal, SessionStore, SetTitleError, SettleSessionError,
-    StoreOutcome,
+    PromotionCandidate, PromotionDisposition, PromptAdmissionDisposition, PromptMutationError,
+    ProposalRefusal, SessionStore, SetTitleError, SettleSessionError, StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -1021,57 +1021,9 @@ impl SessionOperations {
         let mut execution = None;
         if !self.sessions.knows_prompt(request.prompt.id)
             && let Some(snapshot) = self.sessions.snapshot(session_id)
-            && snapshot.session.checkout.is_some()
             && !snapshot.session.is_subagent()
         {
-            let lease = self
-                .source_control
-                .prepare_execution(&snapshot.session, None)
-                .await
-                .map_err(|e| {
-                    invalid_workspace(format!(
-                        "Worktree unavailable; retry after resolving recovery: {e}"
-                    ))
-                })?;
-            if let Some(reading) = lease.reading.clone()
-                && let Err(error) = self.sessions.record_execution_checkout(reading)
-            {
-                return Err(invalid_workspace(format!(
-                    "Cannot persist current checkout recovery facts: {error}"
-                )));
-            }
-            if snapshot
-                .session
-                .checkout
-                .as_ref()
-                .is_some_and(|c| c.kind == crate::protocol::CheckoutKind::Linked)
-            {
-                let provider =
-                    self.skill_catalog_provider(snapshot.session.agent_selection.as_ref());
-                if let Some(provider) = provider {
-                    match tokio::time::timeout(
-                        self.checkout_skill_timeout,
-                        self.skill_catalog.refresh_current(SkillCatalogRequest {
-                            provider,
-                            execution_directory: snapshot.session.execution_directory.clone(),
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(Ok(catalog))
-                            if matches!(
-                                catalog.status,
-                                crate::protocol::SkillCatalogStatus::Fresh { .. }
-                            ) => {}
-                        _ => {
-                            return Err(invalid_workspace(
-                                "Destination Skills are unavailable; Worktree retained, retry after restoring the catalog",
-                            ));
-                        }
-                    }
-                }
-            }
-            execution = Some(lease);
+            execution = self.prepare_prompt_checkout(&snapshot).await?;
         }
 
         if !request.prompt.skill_invocations.is_empty()
@@ -1080,20 +1032,14 @@ impl SessionOperations {
             let Some(snapshot) = self.sessions.snapshot(session_id) else {
                 return Err(PromptRefusal::SessionNotFound);
             };
-            let provider = self.skill_catalog_provider(snapshot.session.agent_selection.as_ref());
             // The client's Enter always asks to steer, but an idle Session starts
             // the Prompt as a Turn of its own; judge the delivery it will get.
-            let delivery = match crate::sessions::effective_delivery(&snapshot, request.delivery) {
-                crate::protocol::PromptDelivery::Queue => SkillPromptDelivery::Queue,
-                crate::protocol::PromptDelivery::Steer => SkillPromptDelivery::Steer,
-                // Refused as the Prompt is admitted; steered were it ever not.
-                crate::protocol::PromptDelivery::Unknown => SkillPromptDelivery::Steer,
-            };
+            let delivery = crate::sessions::effective_delivery(&snapshot, request.delivery);
             self.validate_new_prompt_skills(
-                provider,
+                self.skill_catalog_provider(snapshot.session.agent_selection.as_ref()),
                 &snapshot.session.execution_directory.path,
                 &request.prompt,
-                delivery,
+                skill_delivery(delivery),
             )
             .await?;
         }
@@ -1104,21 +1050,8 @@ impl SessionOperations {
         // deletion from reclaiming it before the flush joins it (ADR 0037).
         let described = self.reference_prompt_attachments(&request.prompt).await?;
 
-        // Recovery and catalog refresh await external work. Admission must use the
-        // current Turn state, and the actor repeats this check at native steering.
-        if let Some(lease) = &execution
-            && let Some(current) = self.sessions.snapshot(session_id)
-            && crate::sessions::effective_delivery(&current, request.delivery)
-                == crate::protocol::PromptDelivery::Steer
-            && current.session.working_since.is_some()
-            && self
-                .providers
-                .connected_incarnation(session_id)
-                .is_some_and(|incarnation| incarnation != lease.incarnation)
-        {
-            return Err(invalid_workspace(
-                "The Worktree was recreated while this Agent is still Working; wait for it to settle before retrying",
-            ));
+        if let Some(lease) = &execution {
+            self.refuse_steer_into_recreated_worktree(session_id, request.delivery, lease)?;
         }
 
         match self.sessions.admit(session_id, request, described, author) {
@@ -1166,6 +1099,169 @@ impl SessionOperations {
                 Err(PromptRefusal::Storage)
             }
         }
+    }
+
+    /// Promotes the queued Prompt `prompt_id` of `session_id` to steer ("Steer
+    /// now"), carried out as the admission of a steer made at this moment,
+    /// with the checks an admission makes of one. Under a working Turn that
+    /// takes a steer the Prompt is bound to that Turn and its Provider asked
+    /// to steer with it at once; under a Continuation, or with no Turn at
+    /// all, it begins a Turn of its own; under the Turn a requested
+    /// Compaction began it is refused (ADR 0041). One that fails a check is
+    /// refused under the answer its admission as a steer would have given,
+    /// and stays queued. One already a steer is answered as it stands, and
+    /// its Provider is asked nothing more.
+    pub(crate) async fn promote_prompt(
+        &self,
+        session_id: SessionId,
+        prompt_id: PromptId,
+    ) -> Result<Prompt, PromotionRefusal> {
+        self.hydrate(session_id)
+            .await
+            .map_err(|_| PromptRefusal::Storage)?;
+        let (prompt, delivery, snapshot) =
+            match self.sessions.promotion_candidate(session_id, prompt_id)? {
+                PromotionCandidate::AlreadySteering(prompt) => return Ok(prompt),
+                PromotionCandidate::Queued {
+                    prompt,
+                    delivery,
+                    snapshot,
+                } => (prompt, delivery, snapshot),
+            };
+
+        // A Subagent's Session holds no Prompt to promote, so its checkout
+        // is never brought back here.
+        let mut execution = self.prepare_prompt_checkout(&snapshot).await?;
+        if !prompt.skill_invocations.is_empty() {
+            let provider = self.skill_catalog_provider(snapshot.session.agent_selection.as_ref());
+            validate_prompt_skills(
+                &self.skill_catalog,
+                provider,
+                &snapshot.session.execution_directory.path,
+                &InitialPrompt {
+                    id: prompt.id,
+                    text: prompt.text.clone(),
+                    skill_invocations: prompt.skill_invocations.clone(),
+                    attachments: prompt.attachments.clone(),
+                },
+                skill_delivery(delivery),
+            )
+            .await?;
+        }
+        if let Some(lease) = &execution {
+            self.refuse_steer_into_recreated_worktree(
+                session_id,
+                crate::protocol::PromptDelivery::Steer,
+                lease,
+            )?;
+        }
+
+        let promotion = self.sessions.promote(session_id, prompt_id)?;
+        match promotion.disposition {
+            Some(PromotionDisposition::SteerActive(_)) => self
+                .providers
+                .schedule_steer(session_id)
+                .expect("stored Sessions retain their Provider actor"),
+            Some(PromotionDisposition::StartImmediately) => {
+                if let Some(guard) = execution.as_mut().and_then(|lease| lease.guard.take()) {
+                    self.providers
+                        .hold_checkout_guard(session_id, prompt_id, guard);
+                }
+                self.providers
+                    .schedule_prompt(session_id, prompt_id)
+                    .expect("stored Sessions retain their Provider actor");
+            }
+            None => {}
+        }
+        Ok(promotion.prompt)
+    }
+
+    /// Takes the checkout lease of `snapshot`'s Worktree for a Prompt it is
+    /// to be given, recovering the Worktree where it has gone, and refuses
+    /// the Prompt where the Worktree cannot be had, or where a Linked one's
+    /// Skills cannot be read afresh. Answers no lease for a Session working
+    /// outside source control.
+    async fn prepare_prompt_checkout(
+        &self,
+        snapshot: &SessionSnapshot,
+    ) -> Result<Option<crate::source_control::ExecutionLease>, PromptRefusal> {
+        if snapshot.session.checkout.is_none() {
+            return Ok(None);
+        }
+        let lease = self
+            .source_control
+            .prepare_execution(&snapshot.session, None)
+            .await
+            .map_err(|e| {
+                invalid_workspace(format!(
+                    "Worktree unavailable; retry after resolving recovery: {e}"
+                ))
+            })?;
+        if let Some(reading) = lease.reading.clone()
+            && let Err(error) = self.sessions.record_execution_checkout(reading)
+        {
+            return Err(invalid_workspace(format!(
+                "Cannot persist current checkout recovery facts: {error}"
+            )));
+        }
+        if snapshot
+            .session
+            .checkout
+            .as_ref()
+            .is_some_and(|c| c.kind == crate::protocol::CheckoutKind::Linked)
+            && let Some(provider) =
+                self.skill_catalog_provider(snapshot.session.agent_selection.as_ref())
+        {
+            match tokio::time::timeout(
+                self.checkout_skill_timeout,
+                self.skill_catalog.refresh_current(SkillCatalogRequest {
+                    provider,
+                    execution_directory: snapshot.session.execution_directory.clone(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(catalog))
+                    if matches!(
+                        catalog.status,
+                        crate::protocol::SkillCatalogStatus::Fresh { .. }
+                    ) => {}
+                _ => {
+                    return Err(invalid_workspace(
+                        "Destination Skills are unavailable; Worktree retained, retry after restoring the catalog",
+                    ));
+                }
+            }
+        }
+        Ok(Some(lease))
+    }
+
+    /// Refuses a Prompt asked to be delivered as `requested` that would
+    /// steer the working Agent of `session_id` in a Worktree recreated under
+    /// it since its Provider connected, which `lease` says.
+    ///
+    /// Recovery and catalog refresh await external work, so this reads the
+    /// current Turn state, and the actor repeats the check at native steering.
+    fn refuse_steer_into_recreated_worktree(
+        &self,
+        session_id: SessionId,
+        requested: crate::protocol::PromptDelivery,
+        lease: &crate::source_control::ExecutionLease,
+    ) -> Result<(), PromptRefusal> {
+        if let Some(current) = self.sessions.snapshot(session_id)
+            && crate::sessions::effective_delivery(&current, requested)
+                == crate::protocol::PromptDelivery::Steer
+            && current.session.working_since.is_some()
+            && self
+                .providers
+                .connected_incarnation(session_id)
+                .is_some_and(|incarnation| incarnation != lease.incarnation)
+        {
+            return Err(invalid_workspace(
+                "The Worktree was recreated while this Agent is still Working; wait for it to settle before retrying",
+            ));
+        }
+        Ok(())
     }
 
     /// Interrupts a Session for `author`, answering whether it stopped work or
@@ -1611,15 +1707,65 @@ impl SessionOperations {
         if prompt.skill_invocations.is_empty() || self.sessions.knows_prompt(prompt.id) {
             return Ok(());
         }
-        let provider = provider.ok_or_else(|| {
-            PromptRefusal::Skill(SkillCatalogError::InvalidInvocation(
-                "No Provider is selected for this Skill Invocation".to_owned(),
-            ))
-        })?;
-        self.skill_catalog
-            .validate_prompt(provider, execution_directory, prompt, delivery)
-            .await
-            .map_err(PromptRefusal::Skill)
+        validate_prompt_skills(
+            &self.skill_catalog,
+            provider,
+            execution_directory,
+            prompt,
+            delivery,
+        )
+        .await
+    }
+}
+
+/// Refuses `prompt` where a Skill it invokes cannot be invoked by `provider`
+/// in `execution_directory` when delivered as `delivery`.
+async fn validate_prompt_skills(
+    skill_catalog: &SkillCatalogService,
+    provider: Option<ProviderId>,
+    execution_directory: &Path,
+    prompt: &InitialPrompt,
+    delivery: SkillPromptDelivery,
+) -> Result<(), PromptRefusal> {
+    let provider = provider.ok_or_else(|| {
+        PromptRefusal::Skill(SkillCatalogError::InvalidInvocation(
+            "No Provider is selected for this Skill Invocation".to_owned(),
+        ))
+    })?;
+    skill_catalog
+        .validate_prompt(provider, execution_directory, prompt, delivery)
+        .await
+        .map_err(PromptRefusal::Skill)
+}
+
+/// How a Skill is judged for a Prompt delivered as `delivery`, which beginning
+/// a Turn of its own reads as queued.
+fn skill_delivery(delivery: crate::protocol::PromptDelivery) -> SkillPromptDelivery {
+    match delivery {
+        crate::protocol::PromptDelivery::Queue => SkillPromptDelivery::Queue,
+        crate::protocol::PromptDelivery::Steer => SkillPromptDelivery::Steer,
+        // Refused as the Prompt is admitted; steered were it ever not.
+        crate::protocol::PromptDelivery::Unknown => SkillPromptDelivery::Steer,
+    }
+}
+
+/// Why a queued Prompt was not promoted to steer: refused as the Prompt
+/// stands, or under the answer its admission as a steer would have given.
+#[derive(Debug)]
+pub(crate) enum PromotionRefusal {
+    Mutation(PromptMutationError),
+    Admission(PromptRefusal),
+}
+
+impl From<PromptMutationError> for PromotionRefusal {
+    fn from(error: PromptMutationError) -> Self {
+        Self::Mutation(error)
+    }
+}
+
+impl From<PromptRefusal> for PromotionRefusal {
+    fn from(refusal: PromptRefusal) -> Self {
+        Self::Admission(refusal)
     }
 }
 

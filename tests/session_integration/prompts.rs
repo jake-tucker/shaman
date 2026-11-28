@@ -895,6 +895,14 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
         second.cancel_prompt(session_id, promoted.id).await.is_err(),
         "a competing cancellation must not cancel a promoted steer"
     );
+    // A promotion is the admission of a steer, so the Provider is asked to
+    // steer with the Prompt at once, and it is delivered as the Provider
+    // takes it (#810).
+    let promoted_steer = timeout(PROGRESS_DEADLINE, provider_session.next_steer())
+        .await
+        .expect("the promoted Prompt steers the working Turn at once");
+    assert_eq!(promoted_steer.prompt(), "Promote this Prompt");
+    promoted_steer.succeed();
     let cancelled = first
         .cancel_prompt(session_id, cancelled.id)
         .await

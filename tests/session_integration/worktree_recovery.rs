@@ -752,3 +752,112 @@ async fn already_admitted_queued_prompt_recovers_at_native_start_and_revalidates
 
 #[path = "worktree_removal.rs"]
 mod removal;
+
+/// A queued Prompt promoted to steer while its Worktree has been recreated
+/// under a working Agent is refused under the answer its admission as a
+/// steer gives, and stays queued, its Provider asked nothing (#810).
+#[tokio::test]
+async fn promoting_a_queued_prompt_into_a_worktree_recreated_under_a_working_agent_is_refused() {
+    let layout = Layout::new();
+    let (runtime, mut provider) = ControlledProvider::new();
+    let server = server::spawn_with_provider(layout.config("promotion-recreated"), runtime)
+        .await
+        .unwrap();
+    let descriptor = server.descriptor().clone();
+    let snapshot = support::create_session(
+        &descriptor,
+        &CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: layout.linked.clone(),
+            },
+            prompt: prompt("Keep working"),
+        },
+    )
+    .await;
+    let session_id = snapshot.session.id;
+    let mut connected = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .unwrap()
+        .succeed_with_resume(identity(), Some(resume()));
+    timeout(PROGRESS_DEADLINE, connected.next_turn())
+        .await
+        .unwrap()
+        .succeed();
+    let http = crate::support::loopback_client();
+    let queued = prompt("Promote me into the recreated Worktree");
+    let admitted = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&AdmitPromptRequest {
+            prompt: queued.clone(),
+            delivery: PromptDelivery::Queue,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_success(admitted).await;
+
+    std::fs::remove_dir_all(&layout.linked).unwrap();
+    let promoted = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts/{}/promote",
+            descriptor.base_url, queued.id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .unwrap();
+    let promoted = (
+        promoted.status(),
+        promoted.json::<SessionError>().await.unwrap(),
+    );
+    assert_eq!(promoted.0, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(promoted.1.code, SessionErrorCode::InvalidWorkspace);
+    assert!(
+        promoted
+            .1
+            .message
+            .contains("recreated while this Agent is still Working"),
+        "{}",
+        promoted.1.message
+    );
+    let steered = admit(
+        &descriptor,
+        session_id,
+        prompt("Steer the recreated Worktree"),
+    )
+    .await;
+    let steered = (
+        steered.status(),
+        steered.json::<SessionError>().await.unwrap(),
+    );
+    assert_eq!(
+        (promoted.0, promoted.1.code, &promoted.1.message),
+        (steered.0, steered.1.code, &steered.1.message),
+        "the promotion is answered as the admission of a steer is"
+    );
+
+    let unchanged = support::read_session(&descriptor, session_id).await;
+    let kept = unchanged
+        .prompts
+        .iter()
+        .find(|read| read.id == queued.id)
+        .expect("the Session holds the queued Prompt");
+    assert_eq!(
+        (kept.delivery, kept.status),
+        (PromptDelivery::Queue, PromptStatus::Pending),
+        "the refused Prompt stays queued"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        connected.try_next_steer().is_none(),
+        "the Provider is asked nothing"
+    );
+    server.shutdown().await.unwrap();
+}

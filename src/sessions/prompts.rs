@@ -63,6 +63,40 @@ pub(crate) enum PromptMutationError {
     /// takes no steer (ADR 0041), so a queued Prompt has nothing to be
     /// promoted into and stays queued.
     CompactionInProgress,
+    /// The promotion could not be recorded in the Session, so the Prompt
+    /// stays queued; the Log says why.
+    Unrecorded,
+}
+
+/// What a promotion of a pending Prompt would be judged as now.
+pub(crate) enum PromotionCandidate {
+    /// It steers already, and a promotion changes nothing.
+    AlreadySteering(Prompt),
+    /// It is queued, and a steer admitted now would be delivered as
+    /// `delivery`: steering the working Turn, or beginning a Turn of its own
+    /// (`Queue`). `snapshot` is the Session it was read from.
+    Queued {
+        prompt: Prompt,
+        delivery: PromptDelivery,
+        snapshot: Box<SessionSnapshot>,
+    },
+}
+
+/// A Prompt promoted to steer, and what its Provider is owed for it: nothing,
+/// where it steered already, as `None`.
+pub(crate) struct Promotion {
+    pub(crate) prompt: Prompt,
+    pub(crate) disposition: Option<PromotionDisposition>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PromotionDisposition {
+    /// It is bound to the working Turn, whose Provider is to be asked to
+    /// steer with it.
+    SteerActive(TurnId),
+    /// It begins a Turn of its own, as a steer admitted with no Turn to take
+    /// it does.
+    StartImmediately,
 }
 
 pub(crate) struct PromptAdmission {
@@ -1186,50 +1220,105 @@ impl SessionStore {
             .collect())
     }
 
+    /// How a promotion ("Steer now") of `prompt_id` would be judged were it
+    /// carried out now, read without changing anything, so the checks an
+    /// admission makes of a steer can be made before [`Self::promote`] is.
+    pub(crate) fn promotion_candidate(
+        &self,
+        session_id: SessionId,
+        prompt_id: PromptId,
+    ) -> Result<PromotionCandidate, PromptMutationError> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let record = state
+            .sessions
+            .get(&session_id)
+            .ok_or(PromptMutationError::SessionNotFound)?;
+        let prompt = promotable(&record.snapshot, prompt_id)?;
+        if prompt.delivery == PromptDelivery::Steer {
+            return Ok(PromotionCandidate::AlreadySteering(prompt.clone()));
+        }
+        if holding_turn(&record.snapshot).is_some() {
+            return Err(PromptMutationError::CompactionInProgress);
+        }
+        Ok(PromotionCandidate::Queued {
+            prompt: prompt.clone(),
+            delivery: effective_delivery(&record.snapshot, PromptDelivery::Steer),
+            snapshot: Box::new(record.snapshot.clone()),
+        })
+    }
+
+    /// Promotes the queued `prompt_id` to steer, as the admission of a steer
+    /// made at this moment would take it: bound to the working Turn where
+    /// one takes a steer, and otherwise — under a Continuation, or with no
+    /// Turn at all — owed a Turn of its own from this commit, as a steer
+    /// admitted then is. Under the Turn a requested Compaction began it is
+    /// refused and stays queued (ADR 0041). One already a steer is answered
+    /// as it stands, and nothing more is owed for it.
+    ///
+    /// Judged afresh under the store's lock: what the checks read before it
+    /// may have moved on, and the Provider actor repeats them as it steers.
     pub(crate) fn promote(
         &self,
         session_id: SessionId,
         prompt_id: PromptId,
-    ) -> Result<Prompt, PromptMutationError> {
+    ) -> Result<Promotion, PromptMutationError> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let mut prompt = {
+        let (mut prompt, disposition) = {
             let record = state
                 .sessions
                 .get(&session_id)
                 .ok_or(PromptMutationError::SessionNotFound)?;
-            let prompt = record
-                .snapshot
-                .prompts
-                .iter()
-                .find(|prompt| prompt.id == prompt_id)
-                .ok_or(PromptMutationError::PromptNotFound)?
-                .clone();
-            if prompt.status != PromptStatus::Pending {
-                return Err(PromptMutationError::PromptNotPending);
-            }
+            let prompt = promotable(&record.snapshot, prompt_id)?.clone();
             if prompt.delivery == PromptDelivery::Steer {
-                return Ok(prompt);
+                return Ok(Promotion {
+                    prompt,
+                    disposition: None,
+                });
             }
             if holding_turn(&record.snapshot).is_some() {
                 return Err(PromptMutationError::CompactionInProgress);
             }
-            prompt
+            let disposition = match steerable_turn(&record.snapshot) {
+                Some(turn_id) => PromotionDisposition::SteerActive(turn_id),
+                None => PromotionDisposition::StartImmediately,
+            };
+            (prompt, disposition)
         };
-        prompt.delivery = PromptDelivery::Steer;
+        let turn_start =
+            matches!(disposition, PromotionDisposition::StartImmediately).then_some(prompt_id);
         state
-            .commit(
+            .commit_admission(
                 &self.storage,
                 session_id,
                 vec![SessionChange::PromptDeliveryChanged {
                     prompt_id,
                     delivery: PromptDelivery::Steer,
                 }],
+                turn_start,
             )
-            .expect("Prompt promotion preserves Session invariants");
-        Ok(prompt)
+            .map_err(|error| {
+                tracing::warn!(%session_id, "a promotion was not recorded: {error:#}");
+                PromptMutationError::Unrecorded
+            })?;
+        if let PromotionDisposition::SteerActive(turn_id) = disposition {
+            state
+                .sessions
+                .get_mut(&session_id)
+                .expect("Session existence was checked while holding the store lock")
+                .steer_targets
+                .insert(prompt_id, turn_id);
+        }
+        prompt.delivery = PromptDelivery::Steer;
+        Ok(Promotion {
+            prompt,
+            disposition: Some(disposition),
+        })
     }
 
     pub(crate) fn cancel(
@@ -1277,6 +1366,23 @@ impl SessionStore {
         prompt.status = PromptStatus::Cancelled;
         Ok(prompt)
     }
+}
+
+/// The Prompt `prompt_id` of `snapshot`, where a promotion may take it:
+/// still pending, whether queued or steering already.
+fn promotable(
+    snapshot: &SessionSnapshot,
+    prompt_id: PromptId,
+) -> Result<&Prompt, PromptMutationError> {
+    let prompt = snapshot
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == prompt_id)
+        .ok_or(PromptMutationError::PromptNotFound)?;
+    if prompt.status != PromptStatus::Pending {
+        return Err(PromptMutationError::PromptNotPending);
+    }
+    Ok(prompt)
 }
 
 fn withheld_preparation_prompt(snapshot: &SessionSnapshot) -> Option<&Prompt> {

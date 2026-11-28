@@ -817,6 +817,12 @@ async fn a_queued_sidekick_prompt_promoted_or_delivered_becomes_a_message_naming
         Some(sidekick_author(sidekick_id)),
         "promoting a Prompt leaves whose it is alone"
     );
+    // A promotion steers the working Turn with the Prompt at once (#810).
+    let steer = timeout(PROGRESS_DEADLINE, target_provider.next_steer())
+        .await
+        .expect("the promoted Prompt steers the working Turn");
+    assert_eq!(steer.prompt(), PROMOTED);
+    steer.succeed();
 
     target_provider.emit(ProviderEvent::TurnCompleted);
     let next = timeout(PROGRESS_DEADLINE, target_provider.next_turn())

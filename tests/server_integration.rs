@@ -46,6 +46,8 @@ mod file_change_diffs;
 mod onboarding;
 #[path = "server_integration/preparation_recovery.rs"]
 mod preparation_recovery;
+#[path = "server_integration/promotions.rs"]
+mod promotions;
 #[path = "server_integration/relays.rs"]
 mod relays;
 #[path = "server_integration/state_loss.rs"]
