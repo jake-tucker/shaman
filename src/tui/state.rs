@@ -655,16 +655,6 @@ pub struct TuiState {
     pub(super) approvals: super::approval::ApprovalPanel,
     pub(super) questionnaires: super::questionnaire::QuestionnairePanels,
     session_interactions: HashMap<SessionReference, SessionInteraction>,
-    /// The effective value of every Setting, as the server last pushed it.
-    /// Client Settings govern presentation from here. The snapshot leads the
-    /// lifecycle stream, so it is in hand before any Session view opens.
-    settings: EffectiveSettings,
-    /// The first frame waits for the server's authoritative Settings rather
-    /// than briefly painting built-in defaults before the leading snapshot.
-    settings_received: bool,
-    /// The dotted keys a Config Document pins, from the same snapshot, so the
-    /// settings panel can tell the reader's own choice from a built-in default.
-    pinned_settings: Vec<String>,
     /// What the Landing has to say about the configuration problems startup
     /// found. It is a Notice, not state the run depends on: the reader's next
     /// interaction takes it away for good.
@@ -1088,9 +1078,6 @@ impl TuiState {
             approvals: super::approval::ApprovalPanel::default(),
             questionnaires: super::questionnaire::QuestionnairePanels::default(),
             session_interactions: HashMap::new(),
-            settings: EffectiveSettings::default(),
-            settings_received: false,
-            pinned_settings: Vec::new(),
             application_notice: ApplicationNotice::default(),
             relay_notices_heard: HashSet::new(),
             relay_notice_claims: Vec::new(),
@@ -1191,7 +1178,7 @@ impl TuiState {
     /// Whether the Landing goes on standing in a Worktree created for the
     /// Session begun from it, rather than returning to where it stood.
     fn landing_stays_in_new_worktrees(&self) -> bool {
-        self.settings.worktree.after_creation == AfterWorktreeCreation::Stay
+        self.model.settings().worktree.after_creation == AfterWorktreeCreation::Stay
     }
 
     fn landing_location(&self) -> LandingLocation {
@@ -1822,7 +1809,7 @@ impl TuiState {
     /// Pastes `text` into the composer with the keys, as a Collapsed Paste
     /// where it is large and the reader has those on.
     fn paste_into_composer(&mut self, text: &str) {
-        let collapse = self.settings.composer.collapse_pastes;
+        let collapse = self.model.settings().composer.collapse_pastes;
         self.edit_composer_without_completion(|composers, key| {
             composers.paste(key, text, collapse);
         });
@@ -1830,7 +1817,7 @@ impl TuiState {
 
     /// Pastes `text` into `draft` as a bracketed paste into it would.
     fn paste_into_draft(&mut self, draft: ComposerKey, text: &str) {
-        let collapse = self.settings.composer.collapse_pastes;
+        let collapse = self.model.settings().composer.collapse_pastes;
         self.edit_draft_without_completion(draft, |composers, key| {
             composers.paste(key, text, collapse);
         });
@@ -2444,7 +2431,7 @@ impl TuiState {
     pub(super) fn pair_back_option(&self) -> PairBackOption {
         PairBackOption::of(
             self.connect_overlay.reaches_here(),
-            self.settings.serving.enabled,
+            self.model.settings().serving.enabled,
             self.serve_ways(),
         )
     }
@@ -2827,11 +2814,10 @@ impl TuiState {
         // Session views already open keep the posture they opened at: a
         // default is what a view starts from, not something that reaches back
         // and moves what the reader is looking at.
-        self.settings = snapshot.settings;
-        self.settings_received = true;
-        self.pinned_settings = snapshot.pinned.into_keys().collect();
+        let diagnostics = self.model.take_settings(snapshot);
         if self
-            .settings
+            .model
+            .settings()
             .transcript
             .command_auto_expand
             .after_millis()
@@ -2844,19 +2830,19 @@ impl TuiState {
         // The Settings the Sidebar draws under are the ones that act on
         // arrival rather than on the next view opened, because the frames it
         // governs may be on screen already — and so do the picker's.
-        self.sidebar.adopt_settings(&self.settings);
-        self.session_picker.adopt_settings(&self.settings);
-        self.aside.adopt_settings(&self.settings);
-        self.application_notice.receive(&snapshot.diagnostics);
+        self.sidebar.adopt_settings(self.model.settings());
+        self.session_picker.adopt_settings(self.model.settings());
+        self.aside.adopt_settings(self.model.settings());
+        self.application_notice.receive(&diagnostics);
         self.refresh_onboarding(Heard::Settings);
     }
 
     pub(super) fn settings(&self) -> &EffectiveSettings {
-        &self.settings
+        self.model.settings()
     }
 
     pub(super) fn pinned_settings(&self) -> &[String] {
-        &self.pinned_settings
+        self.model.pinned_settings()
     }
 
     pub(super) fn settings_diagnostics(&self) -> &[SettingsDiagnostic] {
@@ -2888,7 +2874,7 @@ impl TuiState {
     fn offer_onboarding(&mut self) {
         if self.local_onboarded == Some(false)
             && !self.onboarding_taken
-            && self.settings_received
+            && self.model.settings_received()
             && *self.model.outlook() == Outlook::Local
             && !self.onboarding.is_open()
         {
@@ -2900,8 +2886,10 @@ impl TuiState {
     /// Onboarding settles the Client's own Server whichever Outlook is on
     /// screen, so the Models it offers are that Server's too.
     fn open_onboarding(&mut self, opening: Opening) {
-        self.onboarding
-            .open(opening, OwnServer::of(&self.settings, &self.model_picker));
+        self.onboarding.open(
+            opening,
+            OwnServer::of(self.model.settings(), &self.model_picker),
+        );
     }
 
     /// Lets an open Onboarding follow what the Client has `heard` of its own
@@ -2910,8 +2898,10 @@ impl TuiState {
     /// Provider turned off or found unavailable — refuses to apply until it
     /// is offered again.
     fn refresh_onboarding(&mut self, heard: Heard) {
-        self.onboarding
-            .adopt(OwnServer::of(&self.settings, &self.model_picker), heard);
+        self.onboarding.adopt(
+            OwnServer::of(self.model.settings(), &self.model_picker),
+            heard,
+        );
         if self.model_options.owner() != ModelOptionsOwner::OnboardingDerivation {
             return;
         }
@@ -3303,7 +3293,13 @@ impl TuiState {
     }
 
     fn promote_aged_live_outputs(&mut self) {
-        let Some(threshold_ms) = self.settings.transcript.command_auto_expand.after_millis() else {
+        let Some(threshold_ms) = self
+            .model
+            .settings()
+            .transcript
+            .command_auto_expand
+            .after_millis()
+        else {
             return;
         };
         let Some(session) = self.model.open().projection() else {
@@ -3350,8 +3346,8 @@ impl TuiState {
                 folds: &interaction.folds.borrow(),
                 groups: &interaction.groups.borrow(),
                 turns: &interaction.turns.borrow(),
-                visibility: ActivityVisibility::of(&self.settings.transcript),
-                grouping: Grouping::of(&self.settings.transcript),
+                visibility: ActivityVisibility::of(&self.model.settings().transcript),
+                grouping: Grouping::of(&self.model.settings().transcript),
             },
         );
         let mut folds = interaction.folds.borrow_mut();
@@ -3769,7 +3765,7 @@ impl TuiState {
     /// expecting it to be there, so hydrating a Session view calls this before
     /// the first frame.
     fn ensure_interaction(&mut self, session: SessionReference) -> &mut SessionInteraction {
-        let transcript = self.settings.transcript;
+        let transcript = self.model.settings().transcript;
         self.session_interactions
             .entry(session)
             .or_insert_with(|| SessionInteraction::opening_at(&transcript))
@@ -3948,7 +3944,7 @@ impl TuiState {
     /// flip, and a posture flipped unseen would only surprise the reader when
     /// grouping came back, so the command does nothing.
     fn toggle_group_posture(&mut self) {
-        if Grouping::of(&self.settings.transcript) == Grouping::Off {
+        if Grouping::of(&self.model.settings().transcript) == Grouping::Off {
             return;
         }
         if let Some(interaction) = self.current_interaction() {
@@ -6379,7 +6375,7 @@ impl Application {
             .state
             .theme_picker
             .preview()
-            .unwrap_or(&self.state.settings.appearance.theme)
+            .unwrap_or(&self.state.model.settings().appearance.theme)
             .to_owned();
         self.resolve_theme_name(&name);
     }
@@ -6387,7 +6383,7 @@ impl Application {
     fn resolve_theme_name(&mut self, name: &str) {
         match self.theme_catalog.resolve(
             name,
-            self.state.settings.appearance.mode,
+            self.state.model.settings().appearance.mode,
             &self.terminal_facts,
         ) {
             Ok(theme) => self.theme = theme,
@@ -6399,7 +6395,7 @@ impl Application {
     }
 
     pub(super) fn first_frame_ready(&self) -> bool {
-        self.state.settings_received
+        self.state.model.settings_received()
     }
 
     pub(super) fn pending_workspace_resolution(
@@ -6518,7 +6514,7 @@ impl Application {
                 }
         );
         let mutation_failed = matches!(&event, ApplicationEvent::SettingMutationFailed { .. });
-        let theme_name = self.state.settings.appearance.theme.clone();
+        let theme_name = self.state.model.settings().appearance.theme.clone();
         self.state.remember_agent_selection_presentation();
         let transition = self.handle_event_inner(event)?;
         self.state.hand_on_relay_outcome();
@@ -6533,7 +6529,9 @@ impl Application {
         if carries_settings || mutation_failed {
             self.state.theme_picker.settle_preview();
         }
-        if carries_settings || mutation_failed || self.state.settings.appearance.theme != theme_name
+        if carries_settings
+            || mutation_failed
+            || self.state.model.settings().appearance.theme != theme_name
         {
             self.resolve_theme();
         }
@@ -7042,7 +7040,7 @@ impl Application {
                 let finished = self
                     .state
                     .onboarding
-                    .edit_landed(request, &self.state.settings);
+                    .edit_landed(request, self.state.model.settings());
                 Ok(if finished {
                     self.state.take_onboarding()
                 } else {
@@ -7406,7 +7404,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RelayServeThroughSet { request, relay } => {
-                let serving = self.state.settings.serving.enabled;
+                let serving = self.state.model.settings().serving.enabled;
                 Ok(ApplicationTransition::ListRelays(
                     self.state
                         .relay_overlay
@@ -8124,7 +8122,8 @@ impl Application {
                     self.refresh_text_selection();
                     self.update_text_selection_drag(position, 0);
                     self.state.left_press = None;
-                    return if self.state.settings.text_selection.copy == TextSelectionCopy::Release
+                    return if self.state.model.settings().text_selection.copy
+                        == TextSelectionCopy::Release
                     {
                         self.invoke_semantic(SemanticCommandId::TextSelectionCopy)
                     } else {
@@ -8142,7 +8141,7 @@ impl Application {
                 // A press that marked a word or Line made a selection the way a drag
                 // does, so its release copies the way a drag's does; the copy
                 // is what the release reports when both happen.
-                if self.state.settings.text_selection.copy == TextSelectionCopy::Release
+                if self.state.model.settings().text_selection.copy == TextSelectionCopy::Release
                     && self.state.text_selection.get().is_some_and(|selection| {
                         selection.granularity != SelectionGranularity::Cell
                     })
@@ -8213,10 +8212,11 @@ impl Application {
             | CommandId::StopSelectedSubagent
             | CommandId::CloseSubagentPicker) => self.handle_subagent_picker_command(command),
             CommandId::FocusSettingsPanelAt { column, screen_row } => {
-                let read =
-                    self.state
-                        .settings_panel
-                        .focus_at(column, screen_row, &self.state.settings);
+                let read = self.state.settings_panel.focus_at(
+                    column,
+                    screen_row,
+                    self.state.model.settings(),
+                );
                 Ok(self.answer_availability_read(read))
             }
             command @ (CommandId::BeginLeader
@@ -9780,7 +9780,7 @@ impl Application {
                 self.state.sidebar.column_mut().set_width(columns);
             }
             SemanticCommandId::SidebarWidthReset => {
-                let initial_width = self.state.settings.sidebar.initial_width;
+                let initial_width = self.state.model.settings().sidebar.initial_width;
                 self.state.sidebar.column_mut().set_width(initial_width);
             }
             _ => {}
@@ -11992,7 +11992,7 @@ impl Application {
                     .and_then(|selection| match selection.surface {
                         SelectionSurface::Transcript => self.state.transcript_cache.copy_selection(
                             selection,
-                            self.state.settings.text_selection.plain_text,
+                            self.state.model.settings().text_selection.plain_text,
                         ),
                         _ => self
                             .state
@@ -12290,7 +12290,7 @@ impl Application {
             SemanticCommandId::OnboardingProvidersToggle => Ok(self
                 .state
                 .onboarding
-                .toggle_provider(&self.state.settings)
+                .toggle_provider(self.state.model.settings())
                 .map_or(ApplicationTransition::Continue, |(mutation, request)| {
                     ApplicationTransition::MutateSetting { mutation, request }
                 })),
@@ -12321,7 +12321,7 @@ impl Application {
                 if !self.state.onboarding.is_open() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let server = OwnServer::of(&self.state.settings, &self.state.model_picker);
+                let server = OwnServer::of(self.state.model.settings(), &self.state.model_picker);
                 let advance = self.state.onboarding.next(server);
                 Ok(self.follow_onboarding(advance))
             }
@@ -12496,7 +12496,7 @@ impl Application {
             }
             SemanticCommandId::ThemeList => {
                 self.refresh_user_themes();
-                let current = self.state.settings.appearance.theme.clone();
+                let current = self.state.model.settings().appearance.theme.clone();
                 self.state.theme_picker.open(
                     &current,
                     |theme| SettingMutation::AppearanceTheme { value: Some(theme) },
@@ -13220,7 +13220,7 @@ impl Application {
                     SemanticCommandId::AsideNarrow => column.narrow(),
                     SemanticCommandId::AsideWidthSet { columns } => column.set_width(columns),
                     _ => {
-                        let initial_width = self.state.settings.aside.initial_width;
+                        let initial_width = self.state.model.settings().aside.initial_width;
                         self.state.aside.column_mut().set_width(initial_width);
                     }
                 }
@@ -13420,14 +13420,14 @@ impl Application {
                 let read = self
                     .state
                     .settings_panel
-                    .select_previous_tab(&self.state.settings);
+                    .select_previous_tab(self.state.model.settings());
                 return self.answer_availability_read(read);
             }
             SemanticCommandId::SettingsTabNext => {
                 let read = self
                     .state
                     .settings_panel
-                    .select_next_tab(&self.state.settings);
+                    .select_next_tab(self.state.model.settings());
                 return self.answer_availability_read(read);
             }
             SemanticCommandId::SettingsRowOpen => {
@@ -13437,7 +13437,7 @@ impl Application {
                 if let Some(surface) = self.state.settings_panel.open_row() {
                     match surface {
                         SettingChoiceSurface::AgentSelection { current, pin } => {
-                            let pinned = current(&self.state.settings);
+                            let pinned = current(self.state.model.settings());
                             let request = self.state.model_picker.open(
                                 pinned.as_ref(),
                                 None,
@@ -13448,11 +13448,11 @@ impl Application {
                         SettingChoiceSurface::Numeric(choice) => {
                             self.state
                                 .settings_panel
-                                .open_numeric_editor(choice, &self.state.settings);
+                                .open_numeric_editor(choice, self.state.model.settings());
                         }
                         SettingChoiceSurface::Theme { current, pin } => {
                             self.refresh_user_themes();
-                            let current = current(&self.state.settings);
+                            let current = current(self.state.model.settings());
                             self.state
                                 .theme_picker
                                 .open(&current, pin, &self.theme_catalog);
@@ -13461,7 +13461,7 @@ impl Application {
                         SettingChoiceSurface::TextList(choice) => {
                             self.state
                                 .settings_panel
-                                .open_list_editor(choice, &self.state.settings);
+                                .open_list_editor(choice, self.state.model.settings());
                         }
                     }
                 }
@@ -13472,7 +13472,7 @@ impl Application {
                 None
             }
             SemanticCommandId::SettingsValueCycle => {
-                self.state.settings_panel.cycle(&self.state.settings)
+                self.state.settings_panel.cycle(self.state.model.settings())
             }
             SemanticCommandId::SettingsReset => self.state.settings_panel.reset(),
             SemanticCommandId::SettingsClose => {
@@ -14790,7 +14790,7 @@ impl Application {
     pub fn wants_spinner(&self) -> bool {
         // A Provider's Availability being read is live work like any other, and
         // the row showing it animates only while the tick is armed.
-        self.state.settings_panel.is_reading(&self.state.settings)
+        self.state.settings_panel.is_reading(self.state.model.settings())
             // So is another Session's Turn, drawn in a Sidebar row whose
             // Working duration has to be seen rising.
             || self

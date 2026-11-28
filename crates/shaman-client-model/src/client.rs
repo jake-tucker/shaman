@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 
-use shaman_protocol::{Outlook, SessionId, SessionReference};
+use shaman_protocol::{
+    EffectiveSettings, Outlook, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
+};
 
 use crate::{
     connection::{Connection, Lifecycle},
@@ -30,6 +32,17 @@ pub struct ClientModel {
     /// Title it sent under, but nothing offers the way into a Session that is
     /// gone.
     departed: HashSet<SessionReference>,
+    /// The effective value of every Setting, as the Client's own Server last
+    /// pushed it. Client Settings govern presentation from here. The snapshot
+    /// leads the lifecycle stream, so it is in hand before any Session view
+    /// opens.
+    settings: EffectiveSettings,
+    /// Whether the Server has pushed its Settings yet: a first frame waits
+    /// for them rather than briefly painting built-in defaults.
+    settings_received: bool,
+    /// The dotted keys a Config Document pins, from the same snapshot, so a
+    /// reader's own choice can be told from a built-in default.
+    pinned_settings: Vec<String>,
 }
 
 impl ClientModel {
@@ -53,6 +66,33 @@ impl ClientModel {
     /// leaving that Session gives up.
     pub fn turn_to(&mut self, outlook: Outlook) {
         self.outlook = outlook;
+    }
+
+    /// The effective value of every Setting, as the Server last pushed it.
+    pub fn settings(&self) -> &EffectiveSettings {
+        &self.settings
+    }
+
+    /// Whether the Server has pushed its Settings yet.
+    pub fn settings_received(&self) -> bool {
+        self.settings_received
+    }
+
+    /// The dotted keys a Config Document pins.
+    pub fn pinned_settings(&self) -> &[String] {
+        &self.pinned_settings
+    }
+
+    /// Takes a freshly pushed effective-settings snapshot as the whole truth
+    /// about what every Setting is worth, which is what makes an edit's round
+    /// trip — and not the keystroke that started it — move what a Setting
+    /// governs. Answers the problems the Server found in its configuration,
+    /// which are the reader's to be told of.
+    pub fn take_settings(&mut self, snapshot: SettingsSnapshot) -> Vec<SettingsDiagnostic> {
+        self.settings = snapshot.settings;
+        self.settings_received = true;
+        self.pinned_settings = snapshot.pinned.into_keys().collect();
+        snapshot.diagnostics
     }
 
     /// Takes one event of the Client's own Server's lifecycle.

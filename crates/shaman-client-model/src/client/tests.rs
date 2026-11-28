@@ -376,3 +376,37 @@ fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     assert!(model.unreachable_remote().is_none());
     assert!(model.connection().local_loss_presented());
 }
+
+#[test]
+fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
+    use shaman_protocol::{
+        GroupPosture, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
+    };
+
+    let mut model = ClientModel::default();
+    assert!(!model.settings_received());
+
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.transcript.groups = GroupPosture::Off;
+    snapshot
+        .pinned
+        .insert("transcript.groups".to_owned(), root().join("settings.toml"));
+    snapshot.diagnostics.push(SettingsDiagnostic {
+        severity: SettingsDiagnosticSeverity::Warning,
+        file: root().join("settings.toml"),
+        key: None,
+        message: "unknown key".to_owned(),
+    });
+
+    let diagnostics = model.take_settings(snapshot);
+
+    assert!(model.settings_received());
+    assert_eq!(model.settings().transcript.groups, GroupPosture::Off);
+    assert_eq!(model.pinned_settings(), ["transcript.groups"]);
+    assert_eq!(diagnostics.len(), 1);
+
+    // The next snapshot replaces the last whole, pins and all.
+    model.take_settings(SettingsSnapshot::default());
+    assert_ne!(model.settings().transcript.groups, GroupPosture::Off);
+    assert!(model.pinned_settings().is_empty());
+}
