@@ -449,7 +449,7 @@ struct Processes {
 impl Processes {
     fn new() -> Self {
         Self {
-            system: System::new().expect("read the processes"),
+            system: System::new().expect("sysinfo supports this platform"),
         }
     }
 

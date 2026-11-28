@@ -220,7 +220,7 @@ impl Machine {
     /// as a crash would leave things.
     async fn crash(&self, descriptor: &RuntimeDescriptor) {
         let pid = sysinfo::Pid::from_u32(descriptor.pid);
-        let mut system = sysinfo::System::new().expect("read the processes");
+        let mut system = sysinfo::System::new().expect("sysinfo supports this platform");
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         assert!(
             system.process(pid).expect("find the server").kill(),
