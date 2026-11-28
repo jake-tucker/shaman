@@ -22,6 +22,7 @@ on:
       - crates/shaman-build-id/**
       - crates/shaman-client/**
       - crates/shaman-client-model/**
+      - crates/shaman-client-runtime/**
       - crates/shaman-icons/**
       - crates/shaman-managed-client/**
       - crates/shaman-pairing/**
