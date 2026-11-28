@@ -82,12 +82,6 @@ pub(crate) fn start_failure(cause: Cause) -> StartFailure {
     }
 }
 
-/// The scene that lays the window out for `platform`.
-#[cfg(test)]
-pub(crate) fn lay_out_for(platform: Platform) -> fn(&mut Window) {
-    scene(platform.name())
-}
-
 /// The scene named `name`.
 #[cfg(test)]
 pub(crate) fn scene(name: &str) -> fn(&mut Window) {

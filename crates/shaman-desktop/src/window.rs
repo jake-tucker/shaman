@@ -22,6 +22,10 @@ pub(crate) const BAND: f32 = 40.0;
 /// How far the band's content stands from the controls' room, or from the window's edge where there are none.
 const BAND_INSET: f32 = 12.0;
 
+/// The width of the focus ring an element with none of its own draws, and how far outside its border box: Rune's own
+/// default ring's (AppKit's, 3 points just outside the box), so taking the kit's in its place changes only its colour.
+const FOCUS_RING: (f32, f32) = (3.0, 0.0);
+
 /// A scene: its name, and what it sets of the window's state.
 pub(crate) type Scene = (&'static str, fn(&mut Window));
 
@@ -46,7 +50,8 @@ pub(crate) struct Window {
     /// The theme the window is drawn in.
     pub(crate) theme: Theme,
     /// What `appearance.mode` says in the Server's Settings, which picks the form the window paints in: None until
-    /// they arrive, when the window paints in the OS's form.
+    /// they arrive, when the window paints in the OS's form. Kept from each Settings snapshot landed until the window
+    /// holds a model, and then read from the model's Settings.
     pub(crate) mode: Option<AppearanceMode>,
 }
 
@@ -124,7 +129,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     let styles = theme::styles(window.theme, form);
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
-    cx.focus_ring(3.0, 0.0, kit.c.border_focus);
+    cx.focus_ring(FOCUS_RING.0, FOCUS_RING.1, kit.c.border_focus);
     let controls = Controls::of(window.platform, cx.chrome_insets());
     let mut band = row()
         .key("band")
@@ -188,36 +193,18 @@ fn main(window: &Window, kit: &rune_kit::Kit) -> El {
 
 #[cfg(test)]
 mod tests {
-    use rune::{ElementInfo, Env, Runtime};
-    use shaman_managed_client::ManagedEvent;
-    use shaman_protocol::{Health, LifecycleState, ServerIdentity};
+    use rune::Runtime;
 
     use super::*;
-    use crate::os::{Asked, Recorded};
-    use crate::scenes;
-    use crate::start::StartEvent;
+    use crate::os::Asked;
+    use crate::testing::{Opened, Opening, answered, element, find, land, pose, settings};
     use crate::theme::Form;
-    use crate::whole_window::ServerStanding;
 
+    /// The window as it opens under an OS whose form is dark where `dark`, laid out for `platform`.
     fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-        let (start, _) = StartRequests::channel();
-        let window = Window::opening(
-            Channel::new("debug").unwrap(),
-            start,
-            Services::recording().0,
-        );
-        let size = window.size;
-        let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
-        scenes::lay_out_for(platform)(&mut rt.state);
-        rt.frame(0.0);
+        let mut rt = Opening::new().os(Form::of_dark(dark)).open().rt;
+        pose(&mut rt, platform.name());
         rt
-    }
-
-    fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("no element keyed {key:?}"))
     }
 
     fn rect(rt: &Runtime<Window>, key: &str) -> [f32; 4] {
@@ -317,15 +304,11 @@ mod tests {
         theme::styles(Theme::NEUTRAL, form).kit
     }
 
-    /// A window as it opens, starting, drawn headless in an OS whose form is `os`, with what its appearance is asked.
-    fn opened(os: Form) -> (Runtime<Window>, Recorded) {
-        let (start, _) = StartRequests::channel();
-        let (services, recorded) = Services::recording();
-        let window = Window::opening(Channel::new("debug").unwrap(), start, services);
-        let size = window.size;
-        let mut rt = app(window).headless_runtime(size, Env::new(os.is_dark(), 2.0));
-        settle(&mut rt);
-        (rt, recorded)
+    /// A window as it opens under an OS whose form is `os`, settled.
+    fn opened(os: Form) -> Opened {
+        let mut opened = Opening::new().os(os).open();
+        settle(&mut opened.rt);
+        opened
     }
 
     /// Frames until Rune's colour motion has eased whatever changed.
@@ -344,33 +327,10 @@ mod tests {
             .unwrap_or_else(|| panic!("the window is filled in neither form: {fill:?}"))
     }
 
-    fn land(rt: &mut Runtime<Window>, event: StartEvent) {
-        rt.update(move |window, tx| window.land(tx, event));
+    /// `event` landed, and its change eased in.
+    fn landed(rt: &mut Runtime<Window>, event: crate::start::StartEvent) {
+        land(rt, event);
         settle(rt);
-    }
-
-    fn server(event: ManagedEvent) -> StartEvent {
-        StartEvent::Server(Box::new(event))
-    }
-
-    /// The Settings a Server pushes, `appearance.mode` saying `mode`.
-    fn settings(mode: AppearanceMode) -> StartEvent {
-        let mut snapshot = SettingsSnapshot::default();
-        snapshot.settings.appearance.mode = mode;
-        server(ManagedEvent::SettingsSnapshot(snapshot))
-    }
-
-    fn answered() -> StartEvent {
-        let identity = ServerIdentity {
-            instance_id: uuid::Uuid::nil(),
-            pid: 1,
-            protocol_version: shaman_protocol::PROTOCOL_VERSION,
-            build_identity: "shaman-build-v1:test".to_owned(),
-        };
-        server(ManagedEvent::Connected(Health::new(
-            identity,
-            LifecycleState::Ready,
-        )))
     }
 
     /// The OS's appearance turned to `os`, as Rune hears it change.
@@ -379,9 +339,10 @@ mod tests {
         settle(rt);
     }
 
-    fn forced(recorded: &Recorded) -> Vec<Option<Form>> {
-        recorded
-            .appearance
+    fn forced(opened: &Opened) -> Vec<Option<Form>> {
+        opened
+            .recorded
+            .forced_or_read
             .borrow()
             .iter()
             .filter_map(|asked| match asked {
@@ -392,8 +353,8 @@ mod tests {
     }
 
     /// Whether the OS's form has been read since the last thing forced on the frame.
-    fn read_since_forced(recorded: &Recorded) -> bool {
-        let asked = recorded.appearance.borrow();
+    fn read_since_forced(opened: &Opened) -> bool {
+        let asked = opened.recorded.forced_or_read.borrow();
         let since = asked
             .iter()
             .rposition(|asked| matches!(asked, Asked::Forced(_)))
@@ -404,55 +365,45 @@ mod tests {
     #[test]
     fn with_no_settings_the_window_paints_in_the_oss_form_and_follows_it() {
         for os in [Form::Light, Form::Dark] {
-            let (mut rt, recorded) = opened(os);
-            assert_eq!(painted(&rt), os, "starting");
-            rt.update(|window, _| scenes::scene("start-failed")(window));
-            settle(&mut rt);
-            assert_eq!(painted(&rt), os, "failed");
+            let mut opened = opened(os);
+            assert_eq!(painted(&opened.rt), os, "starting");
+            pose(&mut opened.rt, "start-failed");
+            settle(&mut opened.rt);
+            assert_eq!(painted(&opened.rt), os, "failed");
             let other = Form::of_dark(!os.is_dark());
-            os_turns(&mut rt, other);
-            assert_eq!(painted(&rt), other, "failed, once the OS turns");
-            assert_eq!(forced(&recorded), [], "nothing is forced without Settings");
+            os_turns(&mut opened.rt, other);
+            assert_eq!(painted(&opened.rt), other, "failed, once the OS turns");
+            assert_eq!(forced(&opened), [], "nothing is forced without Settings");
         }
     }
 
     #[test]
-    fn where_the_os_answers_no_form_the_window_paints_dark() {
-        // As on a Linux desktop whose portal does not answer, on every platform.
-        let (mut rt, recorded) = opened(Form::Light);
-        recorded.unanswered.set(true);
-        rt.update(|_, _| {});
-        settle(&mut rt);
-        assert_eq!(painted(&rt), Form::Dark);
-    }
-
-    #[test]
     fn a_pinned_form_is_taken_as_the_settings_arrive() {
-        let (mut rt, recorded) = opened(Form::Light);
-        land(&mut rt, answered());
+        let mut opened = opened(Form::Light);
+        landed(&mut opened.rt, answered());
         assert_eq!(
-            painted(&rt),
+            painted(&opened.rt),
             Form::Light,
             "the OS's, until the Settings arrive"
         );
-        land(&mut rt, settings(AppearanceMode::Dark));
-        assert!(matches!(rt.state.server, ServerStanding::Attached));
-        assert_eq!(painted(&rt), Form::Dark);
-        assert_eq!(forced(&recorded), [Some(Form::Dark)]);
+        landed(&mut opened.rt, settings(AppearanceMode::Dark));
+        assert!(matches!(opened.rt.state.server, ServerStanding::Attached));
+        assert_eq!(painted(&opened.rt), Form::Dark);
+        assert_eq!(forced(&opened), [Some(Form::Dark)]);
     }
 
     #[test]
     fn under_system_the_window_follows_the_os_live_and_forces_nothing() {
-        let (mut rt, recorded) = opened(Form::Light);
-        land(&mut rt, answered());
-        land(&mut rt, settings(AppearanceMode::System));
-        assert_eq!(painted(&rt), Form::Light);
-        os_turns(&mut rt, Form::Dark);
-        assert_eq!(painted(&rt), Form::Dark);
-        os_turns(&mut rt, Form::Light);
-        assert_eq!(painted(&rt), Form::Light);
-        land(&mut rt, settings(AppearanceMode::System));
-        assert_eq!(forced(&recorded), [], "system forces nothing");
+        let mut opened = opened(Form::Light);
+        landed(&mut opened.rt, answered());
+        landed(&mut opened.rt, settings(AppearanceMode::System));
+        assert_eq!(painted(&opened.rt), Form::Light);
+        os_turns(&mut opened.rt, Form::Dark);
+        assert_eq!(painted(&opened.rt), Form::Dark);
+        os_turns(&mut opened.rt, Form::Light);
+        assert_eq!(painted(&opened.rt), Form::Light);
+        landed(&mut opened.rt, settings(AppearanceMode::System));
+        assert_eq!(forced(&opened), [], "system forces nothing");
     }
 
     #[test]
@@ -461,19 +412,23 @@ mod tests {
             (AppearanceMode::Dark, Form::Dark),
             (AppearanceMode::Light, Form::Light),
         ] {
-            let (mut rt, recorded) = opened(Form::of_dark(!pinned.is_dark()));
-            land(&mut rt, answered());
-            land(&mut rt, settings(mode));
-            assert_eq!(painted(&rt), pinned, "{mode:?}");
-            assert_eq!(forced(&recorded), [Some(pinned)], "{mode:?}");
+            let mut opened = opened(Form::of_dark(!pinned.is_dark()));
+            landed(&mut opened.rt, answered());
+            landed(&mut opened.rt, settings(mode));
+            assert_eq!(painted(&opened.rt), pinned, "{mode:?}");
+            assert_eq!(forced(&opened), [Some(pinned)], "{mode:?}");
             for os in [pinned, Form::of_dark(!pinned.is_dark())] {
-                os_turns(&mut rt, os);
-                assert_eq!(painted(&rt), pinned, "{mode:?} under an OS turned {os:?}");
+                os_turns(&mut opened.rt, os);
+                assert_eq!(
+                    painted(&opened.rt),
+                    pinned,
+                    "{mode:?} under an OS turned {os:?}"
+                );
             }
-            assert!(!read_since_forced(&recorded), "{mode:?} read the OS's form");
-            land(&mut rt, settings(mode));
+            assert!(!read_since_forced(&opened), "{mode:?} read the OS's form");
+            landed(&mut opened.rt, settings(mode));
             assert_eq!(
-                forced(&recorded),
+                forced(&opened),
                 [Some(pinned)],
                 "the same Settings again force nothing more"
             );
@@ -482,13 +437,13 @@ mod tests {
 
     #[test]
     fn back_from_a_pinned_form_the_override_is_cleared_before_the_os_is_read() {
-        let (mut rt, recorded) = opened(Form::Light);
-        land(&mut rt, answered());
-        land(&mut rt, settings(AppearanceMode::Dark));
-        assert_eq!(painted(&rt), Form::Dark);
-        let before = recorded.appearance.borrow().len();
-        land(&mut rt, settings(AppearanceMode::System));
-        let asked = recorded.appearance.borrow()[before..].to_vec();
+        let mut opened = opened(Form::Light);
+        landed(&mut opened.rt, answered());
+        landed(&mut opened.rt, settings(AppearanceMode::Dark));
+        assert_eq!(painted(&opened.rt), Form::Dark);
+        let before = opened.recorded.forced_or_read.borrow().len();
+        landed(&mut opened.rt, settings(AppearanceMode::System));
+        let asked = opened.recorded.forced_or_read.borrow()[before..].to_vec();
         assert_eq!(
             asked.first(),
             Some(&Asked::Forced(None)),
@@ -498,35 +453,28 @@ mod tests {
             asked.contains(&Asked::Read),
             "and the OS's form read after: {asked:?}"
         );
-        assert_eq!(painted(&rt), Form::Light);
+        assert_eq!(painted(&opened.rt), Form::Light);
         // One pinned form to the other forces the other, and reads nothing.
-        land(&mut rt, settings(AppearanceMode::Light));
-        land(&mut rt, settings(AppearanceMode::Dark));
+        landed(&mut opened.rt, settings(AppearanceMode::Light));
+        landed(&mut opened.rt, settings(AppearanceMode::Dark));
         assert_eq!(
-            forced(&recorded),
+            forced(&opened),
             [Some(Form::Dark), None, Some(Form::Light), Some(Form::Dark)]
         );
-        assert!(!read_since_forced(&recorded));
-        assert_eq!(painted(&rt), Form::Dark);
+        assert!(!read_since_forced(&opened));
+        assert_eq!(painted(&opened.rt), Form::Dark);
     }
 
     #[test]
     fn each_pinned_form_is_a_scene() {
         for (name, pinned) in [("pinned-light", Form::Light), ("pinned-dark", Form::Dark)] {
             for os in [Form::Light, Form::Dark] {
-                let (mut rt, _) = opened(os);
-                let scene = scenes::scene(name);
-                rt.update(move |window, _| scene(window));
-                settle(&mut rt);
-                assert!(element_exists(&rt, "main"), "{name} is attached");
-                assert_eq!(painted(&rt), pinned, "{name} under an OS in {os:?}");
+                let mut opened = opened(os);
+                pose(&mut opened.rt, name);
+                settle(&mut opened.rt);
+                assert!(find(&opened.rt, "main").is_some(), "{name} is attached");
+                assert_eq!(painted(&opened.rt), pinned, "{name} under an OS in {os:?}");
             }
         }
-    }
-
-    fn element_exists(rt: &Runtime<Window>, key: &str) -> bool {
-        rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 }

@@ -19,6 +19,8 @@ mod platform;
 mod scenes;
 #[doc(hidden)]
 pub mod start;
+#[cfg(test)]
+mod testing;
 mod theme;
 mod whole_window;
 mod window;

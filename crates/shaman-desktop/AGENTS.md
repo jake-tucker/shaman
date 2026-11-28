@@ -74,8 +74,8 @@ Server on any Channel is attached to, started or replaced.
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
-is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another by setting it, as
-`theme::tests` draws one in `ODD`.
+is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
+`Opening::theme`, as `theme::tests` draws one in its second theme, `ODD`, which exists only in tests.
 
 Rune's tooling is built into every debug build. Build, then find the executable under Cargo's target directory (which
 may not be `./target`; `cargo metadata --format-version 1 --no-deps` names it as `target_directory`):
@@ -101,22 +101,13 @@ anywhere: text renders differently on each OS, so pictures are for looking at, a
 A test drives Rune's headless `Runtime`, which needs no GPU and no display, and asserts what a reader would see: an
 element found by its key, its text, where it stands against another, and what an input did to the state. Keys are part
 of the view's contract; a control is also checked for its role and label, which is what a screen reader is told. No
-tree is stored and compared. `window::tests` has the shape: `drawn(platform, dark)` builds the runtime from the window
-as it opens, lays it out for a platform with that platform's scene and frames it once, and `element(&rt, key)` finds
-what was drawn:
+tree is stored and compared. What the tests share is in [`src/testing.rs`](src/testing.rs): `Opening` builds the
+runtime from the window as it opens (on a Channel, in a theme, under an OS in a form) and frames it once, `pose` sets
+a scene, `land` feeds the window what its start would say, and `element(&rt, key)` finds what was drawn:
 
 ```rust
-fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-    let (start, _) = StartRequests::channel();
-    let window = Window::opening(Channel::new("debug").unwrap(), start, Services::recording().0);
-    let size = window.size;
-    let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
-    scenes::lay_out_for(platform)(&mut rt.state);
-    rt.frame(0.0); // builds and lays out the view
-    rt
-}
-
-let rt = drawn(Platform::Windows, false);
+let mut rt = Opening::new().os(Form::Dark).open().rt; // also its start's requests, and what the OS was asked
+pose(&mut rt, Platform::Windows.name());
 let title = element(&rt, "band-title"); // its rect, text, role, label, colours
 ```
 
@@ -124,8 +115,8 @@ To act on what is drawn, `rt.find(key)` gives an element's centre to press with 
 `rt.pointer_up(x, y)`, and `rt.frame(1.0 / 60.0)` moves time on: time in a test is the `dt` it passes, so nothing
 sleeps.
 
-A scene applied once the runtime has framed goes through `rt.update(|window, _| scene(window))`, as does any change a
-test makes to state the view reads: Rune draws again only for a change it is told of. An element that has left the view
+`pose` sets a scene through `rt.update(|window, _| scene(window))`, as any change a test makes to state the view reads
+must go: Rune draws again only for a change it is told of. An element that has left the view
 is still reported while it animates out, with `exiting` set; a test asking what is drawn passes it over.
 
 `App::headless_runtime` builds the runtime as the executable's window is built, from `window::app`, so a test runs the
@@ -136,7 +127,7 @@ app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/
 
 The Server's start belongs to the process (`src/start.rs`): a tokio runtime on a thread of its own connects through
 `shaman-managed-client` and hands each `StartEvent` to the window by `AppHandle::update`, into `Window::land`, the one
-function every event reaches the window through. A test calls `land` itself, through `rt.update`, feeding the window
+function every event reaches the window through. A test calls `land` itself, through `testing::land`, feeding the window
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
 `StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
 its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`); a later state joins as a case
@@ -169,13 +160,9 @@ it does not take, so a run it cannot honour fails rather than passing by running
   link join them.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.
-- **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour.** The view builds what it draws in, `Styles` (Rune's
-  kit whole, the syntax theme, the Markdown style and the 16 ANSI colours), with `theme::styles` from the window's
-  theme and form each time it runs, and views read Rune's role names off it (`kit.c.text_muted`). Taking a theme's
-  colour at an alpha (`.alpha(0.5)`) is not building one. A test in `theme::tests` reads every file of `src` and
-  `tests` and fails on any but the theme's that builds a kit or a colour, and on any that reads the OS's accent colour,
-  which the app does not follow; its doc names the ways of building one it knows. A second theme, `theme::tests::ODD`,
-  exists only in tests, so the seam carries two.
+- **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour**, and no code but a test's reads the OS's accent
+  colour: its module doc says what a view draws in instead, and [`tests/source.rs`](tests/source.rs) holds every Rust
+  file of the crate to it.
 - **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
   argument, and holds no scenes and no fake state. A debug build is a console executable on Windows so `--snap` and
   `--tree` print; a release build is a windows-subsystem one.

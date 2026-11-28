@@ -392,86 +392,19 @@ fn details(failure: &StartFailure, development: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rune::{ElementInfo, Env, Runtime};
-    use shaman_managed_client::channel::Channel;
-    use shaman_protocol::{Health, LifecycleState, ServerIdentity, SettingsSnapshot};
-
+    use rune::Runtime;
     use shaman_managed_client::ManagedClientConfig;
+    use shaman_managed_client::channel::Channel;
+    use shaman_protocol::SettingsSnapshot;
 
     use super::*;
-    use crate::os::{Recorded, Services};
-    use crate::scenes::{self, start_failure};
-    use crate::start::{ReceivedRequests, StartRequests};
-    use crate::window::app;
+    use crate::scenes::start_failure;
+    use crate::testing::{
+        Opened, Opening, answered, find, land, opened, pose, press, server, text_of,
+    };
 
-    /// A window as it opens, drawn headless, with what it asks of the start and of the OS.
-    struct Opened {
-        rt: Runtime<Window>,
-        requests: ReceivedRequests,
-        recorded: Recorded,
-    }
-
-    fn opened_on(channel: &str) -> Opened {
-        let (start, requests) = StartRequests::channel();
-        let (services, recorded) = Services::recording();
-        let window = Window::opening(Channel::new(channel).unwrap(), start, services);
-        let size = window.size;
-        let mut rt = app(window).headless_runtime(size, Env::new(false, 2.0));
-        rt.frame(0.0);
-        Opened {
-            rt,
-            requests,
-            recorded,
-        }
-    }
-
-    fn opened() -> Opened {
-        opened_on("debug")
-    }
-
-    /// The element keyed `key` that the window draws, and not one leaving it.
-    fn find(rt: &Runtime<Window>, key: &str) -> Option<ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-    }
-
-    fn text_of(rt: &Runtime<Window>, key: &str) -> String {
-        find(rt, key)
-            .unwrap_or_else(|| panic!("no element keyed {key:?}"))
-            .text
-            .unwrap_or_else(|| panic!("{key:?} holds no text"))
-    }
-
-    fn press(rt: &mut Runtime<Window>, key: &str) {
-        let (x, y) = rt
-            .find(key)
-            .unwrap_or_else(|| panic!("nothing to press keyed {key:?}"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-    }
-
-    fn land(rt: &mut Runtime<Window>, event: StartEvent) {
-        rt.update(move |window, tx| window.land(tx, event));
-        rt.frame(0.0);
-    }
-
-    fn server(event: ManagedEvent) -> StartEvent {
-        StartEvent::Server(Box::new(event))
-    }
-
-    fn answered() -> StartEvent {
-        let identity = ServerIdentity {
-            instance_id: uuid::Uuid::nil(),
-            pid: 1,
-            protocol_version: shaman_protocol::PROTOCOL_VERSION,
-            build_identity: "shaman-build-v1:test".to_owned(),
-        };
-        server(ManagedEvent::Connected(Health::new(
-            identity,
-            LifecycleState::Ready,
-        )))
+    fn opened_on(channel: &'static str) -> Opened {
+        Opening::new().on(channel).open()
     }
 
     fn failed(cause: Cause) -> StartEvent {
@@ -853,9 +786,7 @@ mod tests {
     fn each_state_and_its_words_is_a_scene() {
         let drawn = |name: &str| {
             let Opened { mut rt, .. } = opened();
-            let scene = scenes::scene(name);
-            rt.update(move |window, _| scene(window));
-            rt.frame(0.0);
+            pose(&mut rt, name);
             rt
         };
         let rt = drawn("opening");
