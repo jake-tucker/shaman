@@ -15,14 +15,22 @@
 # What it writes, and where each goes:
 #   Assets.car, AppIcon.icns   the `.icon` compiled by `actool`, and its fallback: both in a bundle's
 #                              `Contents/Resources`, with `CFBundleIconName` and `CFBundleIconFile` both `AppIcon`.
-#   app-icon.ico               16, 24, 32, 48 and 256 px, each scaled by `sips` from the whole picture: linked into the
-#                              Windows executable as resource 1 by `crates/shaman-desktop/build.rs`. The four small
-#                              sizes are 32-bit bitmaps and the 256 a PNG, as an icon resource holds them.
+#   app-icon.ico               16, 24, 32, 48, 64, 128 and 256 px, each scaled by `sips` from the whole picture: linked
+#                              into the Windows executable as resource 1 by `crates/shaman-desktop/build.rs`. Every size
+#                              to 128 is a 32-bit bitmap and the 256 a PNG, as an icon resource holds them. The spec
+#                              asks for five sizes; 64 and 128 join them because Rune loads the resource at 32 px for
+#                              the title bar and 128 px for the taskbar and Alt+Tab, and asks for bitmaps up to 128
+#                              (`set_app_icon_resource`): without a 128 Windows would stretch the 48 or decode the
+#                              256's PNG.
 #   app-icon-48.png            for Linux's `48x48/apps`.
 #   app-icon-256.png           Linux's `256x256/apps`, the Windows toast's icon, and the image a running app with
 #                              nothing installed hands Rune.
 #
-# The `.icon` is compiled for the app's lowest macOS, named once in `crates/shaman-desktop/macos/minimum-version`.
+# Every file but `Assets.car` comes out byte for byte the same from the same sources. `actool` stamps `Assets.car` with
+# the time and gives some of its images new ids on every run, so a run always rewrites it, and a diff in that file
+# alone, with no change to the sources, is not a change and need not be committed.
+#
+# The `.icon` is compiled for the app's lowest macOS, which `crates/shaman-desktop/macos/minimum-version.sh` names.
 #
 # Uses only what Xcode brings: `actool` (from Xcode 26, the first that compiles an Icon Composer file), `sips` for the
 # PNGs and a few lines of `swift` for the `.ico`. Kept to what macOS's bash 3.2 runs.
@@ -31,6 +39,7 @@
 # a usage error.
 
 set -euo pipefail
+trap 'echo "error: stopped at line $LINENO of scripts/app-icon.sh, on a command that failed" >&2; exit 1' ERR
 
 if [ "$#" -ne 0 ]; then
     echo "usage: scripts/app-icon.sh" >&2
@@ -50,19 +59,27 @@ for source in "$icon/AppIcon.icon/icon.json" "$icon/app-icon.svg"; do
     fi
 done
 
-minimum=$(sed -n '/^[^#]/{p;q;}' "$root/crates/shaman-desktop/macos/minimum-version")
-case "$minimum" in
-    [0-9]*.[0-9]*) ;;
-    *)
-        echo "error: crates/shaman-desktop/macos/minimum-version names no version: '$minimum'" >&2
-        exit 1
-        ;;
-esac
+minimum=$("$root/crates/shaman-desktop/macos/minimum-version.sh")
 
+# The three tools, each found before any is run. The Command Line Tools alone bring `swift` but no `actool`.
+if ! xcrun --find actool > /dev/null 2>&1; then
+    echo "error: no actool: an Icon Composer file needs Xcode 26 or newer, and the developer directory" >&2
+    echo "  ($(xcode-select -p 2> /dev/null || echo 'none chosen')) has none; choose Xcode's with xcode-select -s" >&2
+    exit 1
+fi
 actool_version=$(xcrun actool --version 2> /dev/null |
-    sed -n '/short-bundle-version/{n;s/.*<string>\([0-9]*\).*/\1/p;}')
+    sed -n '/short-bundle-version/{n;s/.*<string>\([0-9]*\).*/\1/p;}' || true)
 if [ -z "$actool_version" ] || [ "$actool_version" -lt 26 ]; then
-    echo "error: Xcode's actool ${actool_version:-is missing}; an Icon Composer file needs Xcode 26 or newer" >&2
+    echo "error: Xcode's actool is ${actool_version:-of no version it will say}; an Icon Composer file needs" >&2
+    echo "  Xcode 26 or newer" >&2
+    exit 1
+fi
+if ! command -v sips > /dev/null 2>&1; then
+    echo "error: no sips, which macOS brings, on PATH" >&2
+    exit 1
+fi
+if ! xcrun --find swift > /dev/null 2>&1; then
+    echo "error: no swift: install Xcode, or the Command Line Tools beside it" >&2
     exit 1
 fi
 
@@ -94,22 +111,26 @@ for form in Assets.car AppIcon.icns; do
     fi
 done
 
+# The `.ico`'s sizes, the two PNGs' among them.
+ico_sizes="16 24 32 48 64 128 256"
+
 # The PNGs, each scaled by `sips` from the whole picture; nothing is drawn for a size of its own.
-for size in 16 24 32 48 256; do
+for size in $ico_sizes; do
     sips -s format png -z "$size" "$size" "$icon/app-icon.svg" --out "$scratch/$size.png" > /dev/null
 done
 
-# The `.ico`: a directory of five images, the small ones as 32-bit bitmaps (BGRA rows from the bottom, twice the
-# height for the AND mask that follows, which is all zero since alpha says it), the 256 as the PNG itself. It is read
-# back through ImageIO, which must find the five sizes.
+# The `.ico`: a directory of the images `$scratch/<size>.png`, those to 128 px as 32-bit bitmaps (BGRA rows from the
+# bottom, twice the height for the AND mask that follows, which is all zero since alpha says it), the 256 as the PNG
+# itself. It is read back through ImageIO, which must find every size.
 cat > "$scratch/ico.swift" << 'SWIFT'
 import CoreGraphics
 import Foundation
 import ImageIO
 
+// Arguments: the .ico to write, the directory holding <size>.png, and the sizes, ascending.
 let arguments = CommandLine.arguments
 let output = URL(fileURLWithPath: arguments[1])
-let sizes = [16, 24, 32, 48, 256]
+let sizes = arguments.dropFirst(3).map { Int($0)! }
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(("error: " + message + "\n").data(using: .utf8)!)
     exit(1)
@@ -118,8 +139,8 @@ func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xff), UInt8(value >> 8 & 0x
 func le32(_ value: Int) -> [UInt8] { le16(value & 0xffff) + le16(value >> 16) }
 
 var images: [[UInt8]] = []
-for (index, size) in sizes.enumerated() {
-    let url = URL(fileURLWithPath: arguments[2 + index])
+for size in sizes {
+    let url = URL(fileURLWithPath: arguments[2]).appendingPathComponent("\(size).png")
     let png = [UInt8](try! Data(contentsOf: url))
     guard let source = CGImageSourceCreateWithData(Data(png) as CFData, nil),
         let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
@@ -165,14 +186,15 @@ try! Data(ico).write(to: output)
 
 guard let back = CGImageSourceCreateWithURL(output as CFURL, nil) else { fail("ImageIO cannot read the .ico back") }
 let found = (0..<CGImageSourceGetCount(back)).compactMap { CGImageSourceCreateImageAtIndex(back, $0, nil)?.width }
-if found.sorted() != sizes { fail("the .ico reads back as \(found), not \(sizes)") }
+if found.sorted() != sizes.sorted() { fail("the .ico reads back as \(found), not \(sizes)") }
 print("app-icon.ico holds \(found.map { "\($0) px" }.joined(separator: ", "))")
 SWIFT
-xcrun swift "$scratch/ico.swift" "$scratch/app-icon.ico" \
-    "$scratch/16.png" "$scratch/24.png" "$scratch/32.png" "$scratch/48.png" "$scratch/256.png"
+# shellcheck disable=SC2086 # the sizes are words
+xcrun swift "$scratch/ico.swift" "$scratch/app-icon.ico" "$scratch" $ico_sizes
 
 cp "$scratch/mac/Assets.car" "$scratch/mac/AppIcon.icns" "$scratch/app-icon.ico" "$icon/"
 cp "$scratch/48.png" "$icon/app-icon-48.png"
 cp "$scratch/256.png" "$icon/app-icon-256.png"
 echo "Wrote Assets.car, AppIcon.icns, app-icon.ico, app-icon-48.png and app-icon-256.png in $icon,"
-echo "the macOS form for macOS $minimum and later."
+echo "the macOS form for macOS $minimum and later. Assets.car differs from the last run's on every run; with no"
+echo "change to the sources, that diff alone is not a change."

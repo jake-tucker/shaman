@@ -1,16 +1,16 @@
 //! The App icon a running app hands Rune, before any window opens.
 //!
-//! Shaman's mark and every form of it are in `assets/icon/` in the repo's root, written from two sources by
-//! `scripts/app-icon.sh` and committed. What reaches the running app is one of two of them:
+//! The App icon, Shaman's mark on a fill, and every form of it are in `assets/icon/` in the repo's root, written from
+//! two sources by `scripts/app-icon.sh` and committed. What reaches the running app is one of two of those forms:
 //!
 //! - **Windows:** the `.ico`, which `build.rs` links into the executable as icon resource 1, so the window takes it
 //!   from there at each size it shows.
 //! - **Linux, and macOS outside a bundle:** the 256 px PNG, held in the executable. On Linux it serves a copy no
 //!   desktop entry matches, and on a Mac a `cargo run`, whose Dock icon is otherwise a generic executable's.
-//! - **macOS inside a bundle:** nothing, so the system keeps the bundle's own compiled icon (`Contents/Resources`) with
-//!   its dark, tinted and clear forms.
+//! - **macOS inside a bundle:** nothing, so the system keeps the bundle's own compiled App icon (`Contents/Resources`)
+//!   with its dark, tinted and clear forms.
 //!
-//! One icon serves every Channel: nothing here reads one.
+//! One App icon serves every Channel: nothing here reads one.
 
 use std::path::Path;
 
@@ -56,28 +56,7 @@ mod tests {
 
     use super::*;
     use crate::os::RecordingAppIcon;
-
-    /// A directory that is absolute on the platform these tests run on, whichever platform's app they place in it.
-    fn root() -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(r"C:\Users\someone")
-        } else {
-            PathBuf::from("/Users/someone")
-        }
-    }
-
-    fn bundled() -> PathBuf {
-        root()
-            .join("Applications")
-            .join("Shaman.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("shaman-desktop")
-    }
-
-    fn loose() -> PathBuf {
-        root().join("target").join("debug").join("shaman-desktop")
-    }
+    use crate::testing::{built_executable as loose, bundled_executable as bundled};
 
     /// What the stand-in was handed by an app on `platform` whose executable is `executable`.
     fn handed(platform: Platform, executable: Option<PathBuf>) -> Vec<AppIcon> {
@@ -130,22 +109,42 @@ mod tests {
         assert_eq!(info.color_type, png::ColorType::Rgba);
     }
 
-    /// The `.ico` `build.rs` links on Windows, read by its directory: 16, 24, 32, 48 and 256 px. Only a Windows build
-    /// puts it through the resource compiler, so every platform reads it here.
+    /// The `.ico` `build.rs` links on Windows, read by its directory: the spec's 16, 24, 32, 48 and 256 px, and 64 and
+    /// 128 px beside them, every size to 128 a bitmap, since Rune loads the resource at 128 px for the taskbar and
+    /// asks for bitmaps up to there, and the 256 a PNG. Only a Windows build puts it through the resource compiler, so
+    /// every platform reads it here.
     #[test]
-    fn the_ico_holds_its_five_sizes() {
+    fn the_ico_holds_a_bitmap_at_each_size_rune_loads() {
         let ico = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/app-icon.ico"),
         )
         .unwrap();
         let u16_at = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]);
+        let u32_at =
+            |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]);
         assert_eq!((u16_at(0), u16_at(2)), (0, 1), "an icon directory");
-        let sizes: Vec<u32> = (0..usize::from(u16_at(4)))
-            .map(|entry| match ico[6 + 16 * entry] {
-                0 => 256,
-                side => u32::from(side),
+        let entries: Vec<(u32, bool)> = (0..usize::from(u16_at(4)))
+            .map(|entry| {
+                let at = 6 + 16 * entry;
+                let side = match ico[at] {
+                    0 => 256,
+                    side => u32::from(side),
+                };
+                let image = u32_at(at + 12) as usize;
+                (side, ico[image..image + 4] == *b"\x89PNG")
             })
             .collect();
-        assert_eq!(sizes, [16, 24, 32, 48, 256]);
+        assert_eq!(
+            entries,
+            [
+                (16, false),
+                (24, false),
+                (32, false),
+                (48, false),
+                (64, false),
+                (128, false),
+                (256, true)
+            ]
+        );
     }
 }

@@ -31,7 +31,8 @@ fn main() {
     resources
         .set_icon_with_id(&path(&icon), "1")
         .set_manifest_file(&path(&manifest))
-        // What Windows shows as the app's name, in Task Manager among other places.
+        // What Windows shows as the app's name, in Task Manager among other places. The record's version is the
+        // crate's until #896 has it read the workspace's.
         .set("ProductName", "Shaman")
         .set("FileDescription", "Shaman");
     if let Err(error) = resources.compile_for("shaman-desktop") {

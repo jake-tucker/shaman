@@ -169,24 +169,17 @@ it does not take, so a run it cannot honour fails rather than passing by running
 
 ## The App icon
 
-Shaman's mark and every form of it are in `assets/icon/` in the repo's root: two sources, the Icon Composer file
-`AppIcon.icon/` for macOS and the whole picture `app-icon.svg` for Windows and Linux, and beside them what
-`scripts/app-icon.sh` derives from them, committed. Whoever changes the artwork runs the script on a Mac with Xcode 26
-or newer and commits what it wrote; its header says what each file is and where it goes. A build only copies them, and
-nothing in CI checks them against the sources.
+The App icon, Shaman's mark on a fill, and every form of it are in `assets/icon/` in the repo's root, whose
+`README.md` says which files are sources and which are derived. Whoever changes the artwork edits only the sources,
+runs `scripts/app-icon.sh` on a Mac with Xcode 26 or newer and commits what it wrote; a build only copies them. A run
+always rewrites `Assets.car`, and a diff in it alone is not a change. The `.ico` holds seven sizes where the spec lists
+five: 64 and 128 px join them so that Rune finds a bitmap at the 128 px it loads for the taskbar and Alt+Tab, as the
+script's header says.
 
-- **Windows**: `build.rs` links `app-icon.ico` into the executable as icon resource 1, with the app's manifest,
-  `windows/app.manifest`, through `winresource` and the Windows SDK's `rc.exe`; on any other target it does nothing.
-- **The running app** hands Rune its icon before `run` ([`src/app_icon.rs`](src/app_icon.rs)): the resource on Windows,
-  the 256 px PNG it holds on Linux and on a Mac outside a bundle, and nothing inside a bundle, where the system shows
-  the bundle's compiled icon with its dark, tinted and clear forms. Whether it runs from a bundle is the rule the
-  carried `shaman` is found by.
-- **A bundle** carries `Assets.car` and `AppIcon.icns` in `Contents/Resources`, its `Info.plist` naming both
-  (`CFBundleIconName` and `CFBundleIconFile`, each `AppIcon`), as `scripts/desktop-dev.sh` makes the development one.
-- **The app's lowest macOS** is named once, in `macos/minimum-version`: a bundle's `LSMinimumSystemVersion` and the
-  script's compile of the `.icon` both read it.
-
-One icon serves every Channel.
+How the app takes them is in the head docs of [`build.rs`](build.rs) (Windows: the `.ico` and
+[`windows/app.manifest`](windows/app.manifest) linked in) and [`src/app_icon.rs`](src/app_icon.rs) (what the running
+app hands Rune on each platform), and in `scripts/desktop-dev.sh` (a bundle's `Contents/Resources`). The app's lowest
+macOS is named once, by [`macos/minimum-version.sh`](macos/minimum-version.sh).
 
 ## Rune's pin
 

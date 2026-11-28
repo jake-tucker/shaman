@@ -52,15 +52,17 @@ pub fn main() -> ExitCode {
         }
         Launch::Leave => ExitCode::SUCCESS,
         Launch::Open { channel, serves } => {
-            let executable = own_executable().ok();
+            let executable = own_executable();
             if let Err(error) = app_icon::hand(
                 platform::Platform::current(),
-                executable.as_deref(),
+                executable.as_deref().ok(),
                 &mut os::RuneAppIcon,
             ) {
                 eprintln!("shaman-desktop could not set its icon: {error}");
             }
-            let (window, start) = opening(channel, serves, os::Services::rune(), start_config);
+            let (window, start) = opening(channel, serves, os::Services::rune(), |channel| {
+                start_config(channel, executable)
+            });
             let app = window::app(window);
             let _start = match start {
                 None => None,
@@ -104,9 +106,12 @@ fn opening(
 }
 
 /// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
-/// and the `shaman` the app carries, found from its own executable.
-fn start_config(channel: &Channel) -> anyhow::Result<StartConfig> {
-    let executable = own_executable()?;
+/// and the `shaman` the app carries, found from its own `executable` as [`own_executable`] found it.
+fn start_config(
+    channel: &Channel,
+    executable: anyhow::Result<PathBuf>,
+) -> anyhow::Result<StartConfig> {
+    let executable = executable?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
     Ok(StartConfig::new(client, carried))

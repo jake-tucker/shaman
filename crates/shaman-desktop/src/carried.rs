@@ -47,33 +47,22 @@ fn bundle_contents(directory: &Path) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A directory that is absolute on the platform these tests run on, whichever platform's app they place in it:
-    /// `Path::is_absolute` is the running platform's.
-    fn root() -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(r"C:\Users\someone")
-        } else {
-            PathBuf::from("/Users/someone")
-        }
-    }
+    use crate::testing::{absolute_root as root, built_executable, bundle, bundled_executable};
 
     #[test]
     fn a_mac_bundle_carries_shaman_among_its_helpers() {
-        let bundle = root().join("Applications").join("Shaman.app");
-        let executable = bundle.join("Contents").join("MacOS").join("shaman-desktop");
         assert_eq!(
-            carried_shaman(&executable, Platform::Mac),
-            bundle.join("Contents").join("Helpers").join("shaman")
+            carried_shaman(&bundled_executable(), Platform::Mac),
+            bundle().join("Contents").join("Helpers").join("shaman")
         );
     }
 
     #[test]
     fn a_mac_executable_outside_a_bundle_carries_the_shaman_beside_it() {
-        let built = root().join("target").join("debug");
+        let built = built_executable();
         assert_eq!(
-            carried_shaman(&built.join("shaman-desktop"), Platform::Mac),
-            built.join("shaman")
+            carried_shaman(&built, Platform::Mac),
+            built.with_file_name("shaman")
         );
         // A directory named for a bundle's executables in no bundle is not one.
         let loose = root().join("MacOS");
@@ -85,12 +74,10 @@ mod tests {
 
     #[test]
     fn only_a_mac_executable_in_a_bundles_contents_runs_from_it() {
-        let bundle = root().join("Applications").join("Shaman.app");
-        let in_bundle = bundle.join("Contents").join("MacOS").join("shaman-desktop");
-        let built = root().join("target").join("debug").join("shaman-desktop");
+        let in_bundle = bundled_executable();
         let loose = root().join("MacOS").join("shaman-desktop");
         assert!(runs_from_bundle(&in_bundle, Platform::Mac));
-        assert!(!runs_from_bundle(&built, Platform::Mac));
+        assert!(!runs_from_bundle(&built_executable(), Platform::Mac));
         assert!(!runs_from_bundle(&loose, Platform::Mac));
         for platform in [Platform::Windows, Platform::Linux] {
             assert!(

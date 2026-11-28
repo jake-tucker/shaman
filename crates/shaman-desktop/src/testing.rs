@@ -1,6 +1,8 @@
 //! What the crate's tests share: a window opened headless as the executable opens it, what it is fed, and what a test
 //! asks of what it draws.
 
+use std::path::PathBuf;
+
 use rune::{ElementInfo, Env, Runtime};
 use shaman_managed_client::ManagedEvent;
 use shaman_managed_client::channel::Channel;
@@ -135,4 +137,35 @@ pub(crate) fn settings(mode: AppearanceMode) -> StartEvent {
     let mut snapshot = SettingsSnapshot::default();
     snapshot.settings.appearance.mode = mode;
     server(ManagedEvent::SettingsSnapshot(snapshot))
+}
+
+/// A directory that is absolute on the platform the tests run on, whichever platform's app a test places in it:
+/// `Path::is_absolute` is the running platform's.
+pub(crate) fn absolute_root() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Users\someone")
+    } else {
+        PathBuf::from("/Users/someone")
+    }
+}
+
+/// An app's bundle on a Mac, `Shaman.app` among the Applications.
+pub(crate) fn bundle() -> PathBuf {
+    absolute_root().join("Applications").join("Shaman.app")
+}
+
+/// The app's executable in [`bundle`]'s `Contents/MacOS`.
+pub(crate) fn bundled_executable() -> PathBuf {
+    bundle()
+        .join("Contents")
+        .join("MacOS")
+        .join("shaman-desktop")
+}
+
+/// The app's executable where Cargo builds it, in no bundle.
+pub(crate) fn built_executable() -> PathBuf {
+    absolute_root()
+        .join("target")
+        .join("debug")
+        .join("shaman-desktop")
 }

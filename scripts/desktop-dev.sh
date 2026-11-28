@@ -3,8 +3,8 @@
 # it then puts them in a development bundle, "Shaman Dev" with the id `ai.shaman.desktop.dev`, signed ad hoc, which
 # needs no signing identity. The bundle carries the App icon `scripts/app-icon.sh` compiled, as a release's does, so
 # the app running from it hands Rune none of its own and the Dock shows the bundle's with its dark, tinted and clear
-# forms. On Windows and Linux the app carries the `shaman` beside it, which is where Cargo builds
-# both, so the build is all there is.
+# forms. On Windows and Linux the app carries the `shaman` beside it, which is where Cargo builds both, so the build
+# is all there is.
 #
 # Usage: scripts/desktop-dev.sh
 #
@@ -58,8 +58,8 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 0
 fi
 
-# The app's lowest macOS, named once in its crate: the one line of the file that is not a comment.
-minimum=$(sed -n '/^[^#]/{p;q;}' "$root/crates/shaman-desktop/macos/minimum-version")
+# The app's lowest macOS, named once in its crate.
+minimum=$("$root/crates/shaman-desktop/macos/minimum-version.sh")
 
 bundle="$built/Shaman Dev.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
