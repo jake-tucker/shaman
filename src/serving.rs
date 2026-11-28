@@ -87,6 +87,8 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+mod client_command_routes;
 mod identity;
 mod identity_store;
 mod pair_back;

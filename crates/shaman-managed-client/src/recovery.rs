@@ -33,7 +33,7 @@ struct ManagedStreamResponses {
 pub(super) async fn connect(config: ManagedClientConfig) -> Result<ManagedClient> {
     let baseline = launcher::StopBaseline::read(&config);
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
-    let http = crate::runtime::loopback_http_client();
+    let http = crate::loopback_http_client();
     let connection = establish_connection(&config, &http, deadline, baseline).await?;
     let (events_tx, events) = mpsc::channel(32);
     let (descriptor_tx, descriptor) = watch::channel(connection.descriptor.clone());
@@ -70,7 +70,7 @@ pub(super) async fn for_one_command(
     let (descriptor_tx, descriptor) = watch::channel(descriptor);
     let client = client_of(
         &config,
-        crate::runtime::loopback_http_client(),
+        crate::loopback_http_client(),
         events,
         descriptor,
         Upkeep::Found {
@@ -564,7 +564,7 @@ async fn probe_protocol_compatible_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managed_client::{INITIAL_RECOVERY_BACKOFF, MAX_RECOVERY_BACKOFF};
+    use crate::{INITIAL_RECOVERY_BACKOFF, MAX_RECOVERY_BACKOFF};
 
     #[test]
     fn default_recovery_backoff_doubles_from_fifty_millis_and_caps_at_five_seconds() {

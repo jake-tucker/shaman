@@ -3721,7 +3721,6 @@ dependencies = [
  "jsonc-parser",
  "libc",
  "libsqlite3-sys",
- "object",
  "portable-pty",
  "pulldown-cmark",
  "qrcode",
@@ -3741,6 +3740,7 @@ dependencies = [
  "shaman-build-id",
  "shaman-client",
  "shaman-icons",
+ "shaman-managed-client",
  "shaman-pairing",
  "shaman-pairing-wire",
  "shaman-private-files",
@@ -3812,6 +3812,35 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "ttf-parser",
+]
+
+[[package]]
+name = "shaman-managed-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "blake3",
+ "bytes",
+ "dirs",
+ "eventsource-stream",
+ "fs2",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "object",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "shaman-client",
+ "shaman-private-files",
+ "shaman-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

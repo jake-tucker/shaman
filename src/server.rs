@@ -1,6 +1,5 @@
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -59,7 +58,7 @@ use crate::provider::{
     built_in_runtimes, wait_for_shutdown,
 };
 use crate::route_table::Routes;
-use crate::runtime::protect_current_user_file;
+use crate::runtime::{protect_current_user_file, publish_runtime_file};
 use crate::serving::{ForgedAuthor, ServingController};
 use crate::sessions::{
     AgentSelectionMutationError, ApprovalPostureMutationError, CompactSessionError,
@@ -93,7 +92,6 @@ use operations::{
 pub use crate::clock::{ManualClock, ServerClock};
 pub use crate::pairing::{DirectProxies, PairingProtocol};
 pub use cutoff::{CUT_OFF_EXIT_STATUS, CUTOFF_MARGIN, ProcessCutoff};
-pub(crate) use election::{StopWithNoServer, stop_with_no_server};
 pub use signals::ShutdownSignals;
 
 pub type ServerConfig = RuntimeConfig;
@@ -1288,7 +1286,7 @@ impl ShutdownController {
                     return;
                 };
                 let recorded = match write_while_elected(elected, "shaman-stop-record", move || {
-                    election::record_stop(&path, instance_id)
+                    shaman_managed_client::channel::record_stop(&path, instance_id)
                 }) {
                     Ok(answer) => match answer.await {
                         Ok(Ok(())) => Ok(()),
@@ -5475,96 +5473,6 @@ fn write_descriptor(path: &Path, descriptor: &RuntimeDescriptor) -> Result<()> {
     let mut contents = serde_json::to_vec(descriptor).context("encode runtime descriptor")?;
     contents.push(b'\n');
     publish_runtime_file(path, "runtime descriptor", &contents)
-}
-
-/// Publishes `contents` at `path`, in the Channel's state directory, as the
-/// `what` it is: written beside it first, readable by the current user
-/// alone, then put in place whole, so a reader finds either what was there
-/// before or all of `contents` and never part of it, and flushed, with the
-/// directory naming it, before this answers. The directory is never made.
-fn publish_runtime_file(path: &Path, what: &str, contents: &[u8]) -> Result<()> {
-    let runtime_dir = path
-        .parent()
-        .with_context(|| format!("{what} has no directory"))?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".runtime-")
-        .suffix(".tmp")
-        .tempfile_in(runtime_dir)
-        .with_context(|| format!("create temporary {what} in {runtime_dir:?}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("protect temporary {what}"))?;
-    }
-    temporary
-        .as_file_mut()
-        .write_all(contents)
-        .with_context(|| format!("write {what}"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("flush {what}"))?;
-    let published = persist_runtime_file(temporary, path, what)?;
-    protect_current_user_file(path)?;
-    published
-        .sync_all()
-        .with_context(|| format!("flush published {what}"))?;
-    sync_runtime_directory(runtime_dir)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn persist_runtime_file(
-    temporary: tempfile::NamedTempFile,
-    path: &Path,
-    what: &str,
-) -> Result<File> {
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("publish {what} atomically"))
-}
-
-#[cfg(windows)]
-fn persist_runtime_file(
-    temporary: tempfile::NamedTempFile,
-    path: &Path,
-    what: &str,
-) -> Result<File> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SetFileAttributesW};
-
-    let temporary_path = temporary.path();
-    let temporary_path_utf16 = temporary_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    // NamedTempFile marks the file temporary; a persistent file must be flushed normally.
-    // SAFETY: temporary_path_utf16 is NUL-terminated and remains alive for the call.
-    if unsafe { SetFileAttributesW(temporary_path_utf16.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("finalize temporary {what}"));
-    }
-    fs::rename(temporary_path, path).with_context(|| format!("publish {what} atomically"))?;
-    Ok(temporary.into_file())
-}
-
-#[cfg(unix)]
-fn sync_runtime_directory(path: &Path) -> Result<()> {
-    File::open(path)
-        .with_context(|| format!("open runtime directory {path:?}"))?
-        .sync_all()
-        .with_context(|| format!("flush runtime directory {path:?}"))
-}
-
-#[cfg(not(unix))]
-fn sync_runtime_directory(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 /// Runs `work` on a thread of its own that nothing waits on, answering what

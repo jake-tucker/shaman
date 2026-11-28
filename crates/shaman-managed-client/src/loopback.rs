@@ -204,9 +204,9 @@ mod tests {
             .expect("a Session API path is a valid request URI")
     }
 
-    fn timings() -> crate::managed_client::SessionCommandTimings {
+    fn timings() -> crate::SessionCommandTimings {
         let backoff = std::time::Duration::from_millis(1);
-        crate::managed_client::SessionCommandTimings {
+        crate::SessionCommandTimings {
             initial_recovery_backoff: backoff,
             max_recovery_backoff: backoff,
             attachment_fetch_timeout: std::time::Duration::from_secs(5),
@@ -228,12 +228,12 @@ mod tests {
         let (base_url, server) = echo_server().await;
         let (_source, watched) = watch::channel(descriptor(base_url));
         let local = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
+            crate::loopback_http_client(),
             watched.clone(),
             Outlook::Local,
         );
         let remote = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
+            crate::loopback_http_client(),
             watched,
             Outlook::Remote("lab/east?#".into()),
         );
@@ -261,11 +261,8 @@ mod tests {
     #[tokio::test]
     async fn a_local_server_not_answering_is_a_failure_to_reach_in_the_wires_terms() {
         let (_source, watched) = watch::channel(descriptor("http://127.0.0.1:9".to_owned()));
-        let transport = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
-            watched,
-            Outlook::Local,
-        );
+        let transport =
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
 
         let Err(error) = transport.send(get("/v1/session-events")).await else {
             panic!("nothing answers on the discard port");
@@ -288,11 +285,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_local_server_found_says_to_try_now() {
         let (source, watched) = watch::channel(descriptor("http://127.0.0.1:9".to_owned()));
-        let transport = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
-            watched,
-            Outlook::Local,
-        );
+        let transport =
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
         let mut try_now = transport.try_now();
 
         source.send_replace(descriptor("http://127.0.0.1:10".to_owned()));
@@ -308,11 +302,8 @@ mod tests {
         let (base_url, server) = echo_server().await;
         let found = descriptor(base_url.clone());
         let (source, watched) = watch::channel(found.clone());
-        let transport = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
-            watched,
-            Outlook::Local,
-        );
+        let transport =
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
         let pinned = transport.pinned();
         let request = || get("/v1/sessions/one/events");
 
@@ -381,17 +372,14 @@ mod tests {
         let session_id = crate::protocol::SessionId::new();
         let (base_url, server) = ending_server(session_id).await;
         let (found, watched) = tokio::sync::watch::channel(descriptor(base_url.clone()));
-        let transport = LoopbackTransport::new(
-            crate::runtime::loopback_http_client(),
-            watched,
-            Outlook::Local,
-        );
+        let transport =
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
         let hour = std::time::Duration::from_secs(3600);
         // Attached as a Client attaches, through the commands over a loopback
         // transport, which pins the attached stream itself.
-        let commands = crate::managed_client::SessionCommands::new(
+        let commands = crate::SessionCommands::new(
             std::sync::Arc::new(transport),
-            crate::managed_client::SessionCommandTimings {
+            crate::SessionCommandTimings {
                 initial_recovery_backoff: hour,
                 max_recovery_backoff: hour,
                 attachment_fetch_timeout: hour,
@@ -409,7 +397,7 @@ mod tests {
         };
         assert!(matches!(
             next().await,
-            Some(Ok(crate::managed_client::SessionEvent::Snapshot(_)))
+            Some(Ok(crate::SessionEvent::Snapshot(_)))
         ));
 
         // Another local Server is found where this one stood: the same
@@ -447,9 +435,9 @@ mod tests {
                 .expect("serve the proxy fixture");
         });
         let (_descriptor, descriptor) = watch::channel(descriptor(format!("http://{address}")));
-        let commands = crate::managed_client::SessionCommands::new(
+        let commands = crate::SessionCommands::new(
             std::sync::Arc::new(LoopbackTransport::new(
-                crate::runtime::loopback_http_client(),
+                crate::loopback_http_client(),
                 descriptor,
                 Outlook::Remote("workstation".into()),
             )),

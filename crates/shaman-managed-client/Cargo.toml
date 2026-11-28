@@ -1,0 +1,50 @@
+[package]
+name = "shaman-managed-client"
+# Never published; a Server is matched to the build of the `shaman` that launched it, not to a version.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Finding, starting and keeping a machine's own Server, and the managed Client that reads and commands it over
+# loopback: the Channel's directories and files, the build identity a Server is matched by, the launcher, recovery,
+# the Keeper and the administration commands. The TUI and a Keeper reach a local Server through it, and the desktop
+# app will, so it names no terminal and no window (ADR-0083).
+
+[features]
+# Fixtures, such as `ManagedClient::offline`, that Shaman's own tests stand a client of no Server in with.
+test-support = []
+
+[dependencies]
+shaman-client = { path = "../shaman-client" }
+shaman-private-files = { path = "../shaman-private-files" }
+shaman-protocol = { path = "../shaman-protocol" }
+anyhow = "1.0.99"
+async-trait = "0.1"
+blake3 = "1.8.2"
+bytes = "1.12.1"
+dirs = "6.0.0"
+eventsource-stream = "0.2.3"
+fs2 = "0.4.3"
+futures-util = "0.3.31"
+http = "1.5.0"
+http-body-util = "0.1.5"
+# Reads the build identity a Shaman executable carries in a section of its own, by each format's headers alone.
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }
+# Loopback alone, so neither TLS nor the system's proxy is compiled for it here.
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "stream"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
+tempfile = "3.21.0"
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1.18.1", features = ["serde", "v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+
+[dev-dependencies]
+# What a test stands a Server of its own up with over loopback.
+axum = "0.8.4"
+shaman-client = { path = "../shaman-client", features = ["test-support"] }
+shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }

@@ -263,37 +263,7 @@ impl IdentityStore for BoundedStore {
     }
 }
 
-/// A store a Server may keep its identity key in, as `SHAMAN_IDENTITY_STORE`
-/// names it: `system`, the platform credential store, or `file`, an
-/// owner-only file in the Server's data directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdentityStoreChoice {
-    System,
-    File,
-}
-
-impl std::str::FromStr for IdentityStoreChoice {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "system" => Ok(Self::System),
-            "file" => Ok(Self::File),
-            _ => Err(anyhow!(
-                "the identity store is `system` or `file`, not {value:?}"
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for IdentityStoreChoice {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::System => "system",
-            Self::File => "file",
-        })
-    }
-}
+pub use shaman_managed_client::channel::IdentityStoreChoice;
 
 /// Which store a Server keeps its identity key in, by what chose it: the
 /// store a new key is made into, and whether a key kept in the file is moved

@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use uuid::Uuid;
 
-use crate::runtime::LastStop;
+use crate::channel::LastStop;
 
 use super::{ManagedClientConfig, RecoveryBackoff, launcher, lifecycle};
 

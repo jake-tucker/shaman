@@ -1,4 +1,7 @@
-//! Client-side ownership of server discovery and event streaming.
+//! Finding, starting and keeping a machine's own Server, and the managed
+//! Client that reads and commands it over loopback: what the TUI, a Keeper
+//! and the desktop app all reach a local Server through. It names no
+//! terminal and no window.
 
 use std::{
     ffi::OsString,
@@ -12,8 +15,10 @@ use tokio::{
     task::JoinHandle,
 };
 
+use shaman_protocol as protocol;
+
 use crate::{
-    RuntimeConfig,
+    channel::RuntimeConfig,
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CheckoutStateChanged, CreateSessionRequest, Health, InterruptOutcome, InvitePreview,
@@ -32,6 +37,8 @@ use crate::{
 };
 
 mod administration;
+pub mod build_identity;
+pub mod channel;
 mod event_stream;
 mod keeper;
 mod launcher;
@@ -40,17 +47,15 @@ mod loopback;
 mod recovery;
 mod session_projection;
 
-pub(crate) use administration::Administration;
+pub use administration::Administration;
 pub use keeper::{KeeperTimings, keep_server};
 pub use launcher::StoppedDuringLaunch;
 #[doc(hidden)]
 pub use launcher::launch_detached;
-pub(crate) use session_projection::SessionProjection;
-pub(crate) use shaman_client::{
-    RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCommandTimings, SessionCommands,
-};
+pub use session_projection::SessionProjection;
 pub use shaman_client::{
-    RecoveryStatus, SessionCatalogEvent, SessionEvent, SessionStreamError, SessionSubscription,
+    RecoveryBackoff, RecoveryStatus, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
+    SessionCommandTimings, SessionCommands, SessionEvent, SessionStreamError, SessionSubscription,
     SubagentTreeEvent, SubagentTreeSubscription,
 };
 
@@ -186,7 +191,7 @@ impl ManagedClientConfig {
     /// Has a server this client launches keep a new identity key in
     /// `store` whatever its build, as `SHAMAN_IDENTITY_STORE` asks of a real
     /// run.
-    pub fn with_identity_store(mut self, store: crate::IdentityStoreChoice) -> Self {
+    pub fn with_identity_store(mut self, store: crate::channel::IdentityStoreChoice) -> Self {
         self.runtime = self.runtime.with_identity_store(store);
         self
     }
@@ -531,16 +536,16 @@ impl ManagedClient {
     /// A client of no Server at all, for a test of what a client does with
     /// events it is handed rather than with requests it sends: it reports no
     /// events, and every request it sends fails.
-    #[cfg(test)]
-    pub(crate) fn offline() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn offline() -> Self {
         Self::reaching("http://127.0.0.1:9")
     }
 
     /// A client of whatever answers at `base_url`, for a test standing in a
     /// Server of its own: it reports no events and its requests go there,
     /// retrying at millisecond scale for as long as the client is held.
-    #[cfg(test)]
-    pub(crate) fn reaching(base_url: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reaching(base_url: &str) -> Self {
         let (_, events) = mpsc::channel(1);
         let (descriptor_tx, descriptor) = watch::channel(RuntimeDescriptor::new(
             base_url.to_owned(),
@@ -554,7 +559,7 @@ impl ManagedClient {
         ));
         Self {
             events,
-            http: crate::runtime::loopback_http_client(),
+            http: crate::loopback_http_client(),
             descriptor,
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
@@ -566,7 +571,7 @@ impl ManagedClient {
         }
     }
 
-    pub(crate) fn config_dir(&self) -> Option<&Path> {
+    pub fn config_dir(&self) -> Option<&Path> {
         self.config_dir.as_deref()
     }
 
@@ -1093,7 +1098,7 @@ impl ManagedClient {
     }
 
     /// The commands a Peer may ask, sent to this Client's own Server.
-    pub(crate) fn session_commands(&self) -> SessionCommands {
+    pub fn session_commands(&self) -> SessionCommands {
         self.session_commands_for(Outlook::Local)
     }
 
@@ -1116,7 +1121,7 @@ impl ManagedClient {
     }
 
     /// The administration of this Client's own Server.
-    pub(crate) fn administration(&self) -> Administration {
+    pub fn administration(&self) -> Administration {
         Administration::new(self.http.clone(), self.descriptor.clone())
     }
 }
@@ -1503,13 +1508,13 @@ pub async fn stop_server(config: &ManagedClientConfig) -> Result<ServerStop> {
             }
         };
         let now = tokio::time::Instant::now();
-        match crate::server::stop_with_no_server(&config.runtime)? {
-            crate::server::StopWithNoServer::Recorded => return Ok(ServerStop::NoneRunning),
-            crate::server::StopWithNoServer::NoChannel => bail!(not_stoppable),
-            crate::server::StopWithNoServer::ServerHolds if now >= held_until => {
+        match crate::channel::stop_with_no_server(&config.runtime)? {
+            crate::channel::StopWithNoServer::Recorded => return Ok(ServerStop::NoneRunning),
+            crate::channel::StopWithNoServer::NoChannel => bail!(not_stoppable),
+            crate::channel::StopWithNoServer::ServerHolds if now >= held_until => {
                 bail!(not_stoppable)
             }
-            crate::server::StopWithNoServer::ServerHolds => {
+            crate::channel::StopWithNoServer::ServerHolds => {
                 tokio::time::sleep_until((now + Duration::from_millis(25)).min(held_until)).await;
             }
         }
@@ -1524,22 +1529,12 @@ impl Drop for ManagedClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    /// The shared commands are those a Peer may ask: each one's route is
-    /// classed as the API by the Serving side's own route check, so none of
-    /// them is refused when it runs over a Pairing.
-    #[tokio::test]
-    async fn every_shared_command_asks_what_a_peer_may_ask() {
-        shaman_client::testing::walk_every_command(|name, asked| {
-            assert!(!asked.is_empty(), "{name} asks nothing");
-            for (method, uri) in asked {
-                assert!(
-                    crate::serving::a_peer_may_ask(&method, &uri),
-                    "{name} asks {method} {uri}, which a Peer may not"
-                );
-            }
-        })
-        .await;
-    }
+/// An HTTP client for this machine's own loopback listeners — a Server's API,
+/// its Broker. It never goes through a proxy: the system's HTTP proxy, which
+/// a Server honours on its way to a Relay, has no business with loopback.
+pub fn loopback_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a loopback HTTP client needs nothing that can fail")
 }

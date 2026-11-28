@@ -1,6 +1,5 @@
 mod attachments;
 mod broker;
-pub mod build_identity;
 mod change_count;
 pub mod cli;
 mod clock;
@@ -8,7 +7,6 @@ mod errands;
 mod invite_qr;
 pub mod logging;
 pub mod login_start;
-pub mod managed_client;
 mod memories;
 mod model_catalog;
 pub mod open_files;
@@ -35,6 +33,7 @@ pub mod tui;
 
 pub use runtime::{LastStop, RuntimeConfig};
 pub use serving::IdentityStoreChoice;
+pub use shaman_managed_client::{self as managed_client, build_identity};
 use shaman_pairing::{self as pairing, signer};
 pub use shaman_protocol as protocol;
 pub use shaman_protocol::{approval, questionnaire};

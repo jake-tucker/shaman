@@ -9,10 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 
+use shaman_private_files::protect_current_user_file;
+
 use crate::{
     build_identity,
+    channel::LastStop,
     protocol::{LifecycleState, PROTOCOL_VERSION, ShutdownReason},
-    runtime::{LastStop, protect_current_user_file},
 };
 
 use super::{

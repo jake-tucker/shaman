@@ -18,6 +18,7 @@ path = "tests/relay_system.rs"
 members = [
     "crates/shaman-client",
     "crates/shaman-icons",
+    "crates/shaman-managed-client",
     "crates/shaman-pairing",
     "crates/shaman-pairing-wire",
     "crates/shaman-private-files",
@@ -28,13 +29,14 @@ members = [
     "crates/shaman-thin-client",
 ]
 # The Relay, the protocol it shares with the Server, the protocol every Client shares with the Server, the readers and
-# commands every Client reads a Server with, the redeeming side of a Pairing and the schema of its wire, the text and
-# private-file helpers they share, the Icon Catalog every Client draws Icons from, and the thin Client's core are linted
-# and tested beside Shaman itself.
+# commands every Client reads a Server with, what finds, starts and keeps a machine's own Server, the redeeming side of
+# a Pairing and the schema of its wire, the text and private-file helpers they share, the Icon Catalog every Client
+# draws Icons from, and the thin Client's core are linted and tested beside Shaman itself.
 default-members = [
     ".",
     "crates/shaman-client",
     "crates/shaman-icons",
+    "crates/shaman-managed-client",
     "crates/shaman-pairing",
     "crates/shaman-pairing-wire",
     "crates/shaman-private-files",
@@ -54,6 +56,7 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 shaman-build-id = { path = "crates/shaman-build-id" }
 shaman-client = { path = "crates/shaman-client" }
 shaman-icons = { path = "crates/shaman-icons" }
+shaman-managed-client = { path = "crates/shaman-managed-client" }
 shaman-pairing = { path = "crates/shaman-pairing" }
 shaman-protocol = { path = "crates/shaman-protocol" }
 shaman-private-files = { path = "crates/shaman-private-files" }
@@ -138,7 +141,6 @@ jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
 copilot-sdk = { version = "2.0.1", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
-object = { version = "0.37", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }
 # The reader's local time zone, which the Usage Metrics calendar cuts days at: `tz-system` reads the system zone on
 # every platform, `tzdb-zoneinfo` the system tzdb on Unix, and `tzdb-bundle-platform` bundles the tzdb on Windows, which
 # keeps none. The `time` crate's local offset is unreliable in a multithreaded process.
@@ -152,6 +154,8 @@ hostname = "0.4.1"
 shaman-protocol = { path = "crates/shaman-protocol", features = ["test-support"] }
 # The reader fixtures, such as `testing::ScriptedTransport`, which the readers' tests over loopback stand a Server in with.
 shaman-client = { path = "crates/shaman-client", features = ["test-support"] }
+# The managed Client's fixtures, such as `ManagedClient::offline`, which the TUI's tests stand a client of no Server in with.
+shaman-managed-client = { path = "crates/shaman-managed-client", features = ["test-support"] }
 # The pairing fixtures, such as `IdentityMaterial::fresh`, which the Serving side's tests build a redeemer from.
 shaman-pairing = { path = "crates/shaman-pairing", features = ["test-support"] }
 # The Pairing wire's schema, whose routes the Serving side's tests hold to what a Peer may ask.
