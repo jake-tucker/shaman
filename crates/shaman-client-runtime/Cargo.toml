@@ -24,6 +24,8 @@ tracing = "0.1"
 uuid = { version = "1.18.1", features = ["v4"] }
 
 [dev-dependencies]
+# What a test's scripted Provider streams its events as.
+futures-util = "0.3.31"
 # A real Server in process, with a scripted Provider, which the runtime's tests run a Client against over loopback.
 shaman = { path = "../.." }
 # Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its

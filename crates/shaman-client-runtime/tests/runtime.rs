@@ -1,0 +1,245 @@
+//! The runtime against a real Server in process over loopback, driven for a
+//! Client that is neither the TUI nor a window: its model lives on a thread
+//! of its own, and each event crosses to it and each reply back, as a
+//! window's would. What it does is what the first window needs: list
+//! Sessions, open one, read it live as a Turn runs, send a Prompt, and come
+//! back when its Server is replaced.
+
+mod support;
+
+use shaman::provider::ProviderEvent;
+use support::{TestClient, TestServer, say};
+
+/// A directory named for the Session working in it, which the scripted
+/// Provider takes as any other.
+fn workspace(holder: &tempfile::TempDir) -> std::path::PathBuf {
+    let workspace = holder.path().join("scripted");
+    std::fs::create_dir_all(&workspace).expect("make the Workspace");
+    workspace
+}
+
+/// A Client lists the Sessions its Server holds, opens one and reads it live
+/// as its Turn streams, then sends it a Prompt the Provider is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
+    let server = TestServer::start("runtime-live").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let session = server.begin(&workspace, "Draw the invite").await;
+    let script = server.script_after(0).await;
+    let client = TestClient::start(server.connect().await, &workspace);
+
+    client.act(|held| held.list()).await;
+    client
+        .until("the Session is listed", move |held| {
+            held.listing
+                .sessions()
+                .iter()
+                .any(|listed| listed.reference().session_id == session)
+                .then_some(())
+        })
+        .await;
+
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the Session opens", move |held| {
+            (held.model.open().snapshot().map(|open| open.session.id) == Some(session))
+                .then_some(())
+        })
+        .await;
+
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Looking at the overlay".to_owned(),
+            },
+        ],
+    );
+    client
+        .until("the streaming Message is read", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message.contains("Looking at the overlay"))
+                .then_some(())
+        })
+        .await;
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageDelta {
+                content: " first.".to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+    );
+    client
+        .until("the Message grows as it streams", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message.contains("Looking at the overlay first."))
+                .then_some(())
+        })
+        .await;
+
+    let landing = workspace.clone();
+    client
+        .act(move |held| held.submit("Now the short code", &landing))
+        .await;
+    assert_eq!(
+        server.prompts_until(2).await,
+        vec![
+            "Draw the invite".to_owned(),
+            "Now the short code".to_owned()
+        ],
+        "the Prompt the Client sent reached the Provider"
+    );
+    client
+        .until("the Prompt is admitted and read back", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message == "Now the short code")
+                .then_some(())
+        })
+        .await;
+
+    let handed = client.read(|held| held.handed.clone()).await;
+    for kind in ["lifecycle", "listed", "attached", "session", "admitted"] {
+        assert!(handed.contains(&kind), "{kind} was handed over: {handed:?}");
+    }
+    client.stop().await;
+}
+
+/// A Session begun from the Landing is the one the Client opens on, and its
+/// stream is read from the Session the Server made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_begun_from_the_landing_is_read_live() {
+    let server = TestServer::start("runtime-landing").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let client = TestClient::start(server.connect().await, &workspace);
+    client
+        .until("the Client is connected", |held| {
+            held.model.settings_received().then_some(())
+        })
+        .await;
+
+    let landing = workspace.clone();
+    client
+        .act(move |held| held.submit("Begin with the overlay", &landing))
+        .await;
+    let script = server.script_after(0).await;
+    client
+        .until("the created Session is open", |held| {
+            held.model.open().snapshot().map(|_| ())
+        })
+        .await;
+
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "On it.".to_owned(),
+            },
+        ],
+    );
+    client
+        .until("the new Session's stream is read", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message.contains("On it."))
+                .then_some(())
+        })
+        .await;
+    assert_eq!(
+        server.prompts_until(1).await,
+        vec!["Begin with the overlay".to_owned()]
+    );
+    client.stop().await;
+}
+
+/// A Client whose Server is replaced follows it to the new one: the Session
+/// it had open ends, as the TUI's does, and it lists, opens and reads it
+/// again from the Server now serving, and sends it a Prompt there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_comes_back_when_its_server_is_replaced() {
+    let mut server = TestServer::start("runtime-replaced").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let session = server.begin(&workspace, "Draw the invite").await;
+    let script = server.script_after(0).await;
+    say(&script, [ProviderEvent::TurnCompleted]);
+    let client = TestClient::start(server.connect().await, &workspace);
+    client.act(|held| held.list()).await;
+    client
+        .until("the Session is listed", move |held| {
+            (!held.listing.sessions().is_empty()).then_some(())
+        })
+        .await;
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the Session opens", |held| {
+            held.model.open().snapshot().map(|_| ())
+        })
+        .await;
+
+    server.replace().await;
+    client
+        .until("the Session ends with its Server", |held| {
+            (held.model.open().reference().is_none()
+                && held.model.composer_line()
+                    == Some("Session ended because the shared server was replaced"))
+            .then_some(())
+        })
+        .await;
+
+    client.act(|held| held.list()).await;
+    client
+        .until("the new Server lists the Session", move |held| {
+            held.listing
+                .sessions()
+                .iter()
+                .any(|listed| listed.reference().session_id == session)
+                .then_some(())
+        })
+        .await;
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the Session opens from the new Server", move |held| {
+            (held.model.open().snapshot().map(|open| open.session.id) == Some(session))
+                .then_some(())
+        })
+        .await;
+
+    let landing = workspace.clone();
+    client
+        .act(move |held| held.submit("Again, on the new server", &landing))
+        .await;
+    assert_eq!(
+        server.prompts_until(2).await.last().map(String::as_str),
+        Some("Again, on the new server"),
+        "the Prompt reached the Server now serving"
+    );
+    let script = server.script_after(1).await;
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Back again.".to_owned(),
+            },
+        ],
+    );
+    client
+        .until("the Session is read live from the new Server", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message.contains("Back again."))
+                .then_some(())
+        })
+        .await;
+    client.stop().await;
+}

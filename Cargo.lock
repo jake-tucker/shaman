@@ -5668,6 +5668,7 @@ name = "shaman-client-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "shaman",
  "shaman-build-id",
  "shaman-client-model",
