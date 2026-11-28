@@ -10,11 +10,13 @@ use super::{
 use crate::{
     errands::{ErrandLedger, ErrandOutcome, ErrandRecord},
     protocol::{
-        Activity, ActivityId, ActivityStatus, Cost, CostBasis, CostCoverage, CostDetails,
-        CostTotal, ModelAvailability, ModelCatalog, Session, SessionId, SessionRevision,
+        Activity, ActivityId, ActivityStatus, AttachmentBinding, AttachmentId, Cost, CostBasis,
+        CostCoverage, CostDetails, CostTotal, ModelAvailability, ModelCatalog, Prompt,
+        PromptDelivery, PromptId, PromptOrder, PromptStatus, Session, SessionId, SessionRevision,
         SessionSnapshot, SessionStandingInputs, SessionStatus, SessionSummary, SessionTimestamp,
-        TranscriptItem, Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate,
-        UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery, UsageTotal, Workspace,
+        SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId, TurnStatus, Usage,
+        UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery,
+        UsageTotal, Workspace,
     },
     provider::ErrandCost,
     storage::{
@@ -461,6 +463,104 @@ async fn a_root_turn_left_open_by_a_stop_settles_as_failed_at_the_next_start() {
         .unwrap()
         .expect("the root was written");
     assert_eq!(reloaded.snapshot, restored);
+}
+
+/// A Prompt a stop left waiting with no Turn is withdrawn as the Session is
+/// restored, whichever delivery it waited under: one queued behind the Turn
+/// the stop left open as well as one steering it. The Turn it waited behind
+/// settles as failed in the same pass, so nothing would ever deliver it but a
+/// later Turn of the reader's, long after it was written (#804). Each is
+/// withdrawn `cancelled` with no reason named, what binds it kept, in the
+/// order admitted.
+#[tokio::test]
+async fn every_prompt_a_stop_left_waiting_is_withdrawn_queued_or_steering() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = StorageRepository::open(directory.path()).await.unwrap();
+    let mut root = persisted(directory.path(), None);
+    let working = prompt(1, "A: the Prompt whose Turn works", PromptDelivery::Steer);
+    let mut open = turn(40, None, Some(1));
+    open.prompt_id = Some(working.id);
+    let mut first = prompt(2, "B: queued $review behind it", PromptDelivery::Queue);
+    first.skill_invocations = vec![SkillInvocation {
+        skill_id: SkillId::new("review"),
+        name: "review".to_owned(),
+        scope: None,
+        span: TextSpan { start: 10, end: 17 },
+    }];
+    let mut second = prompt(3, "C: queued with [Image 1]", PromptDelivery::Queue);
+    second.attachments = vec![AttachmentBinding {
+        attachment_id: AttachmentId::new("fixture-image"),
+        label: "[Image 1]".to_owned(),
+        span: TextSpan { start: 15, end: 24 },
+    }];
+    let steering = prompt(4, "D: steering the Turn", PromptDelivery::Steer);
+    let mut delivered = working.clone();
+    delivered.status = PromptStatus::Delivered;
+    root.snapshot.prompts = vec![delivered, first.clone(), second.clone(), steering.clone()];
+    root.snapshot.turns = vec![open];
+    root.snapshot.session.status = SessionStatus::Active;
+    let root_id = root.snapshot.session.id;
+    let (writer, sink) = StorageWriter::spawn(repository.clone());
+    let store = SessionStore::new(
+        RestoredSessions {
+            readable: vec![root],
+            ..Default::default()
+        },
+        sink,
+        Vec::new(),
+        Default::default(),
+    );
+
+    let restored = store.subscribe(root_id).unwrap().snapshot;
+    for waiting in [&first, &second, &steering] {
+        let read = restored
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == waiting.id)
+            .unwrap();
+        assert_eq!(read.status, PromptStatus::Cancelled, "{}", read.text);
+        assert_eq!(read.withdrawal, None, "{}", read.text);
+        assert_eq!(read.skill_invocations, waiting.skill_invocations);
+        assert_eq!(read.attachments, waiting.attachments);
+    }
+    assert_eq!(
+        restored.prompts[0].status,
+        PromptStatus::Delivered,
+        "the Prompt its Turn took is left as it was"
+    );
+    assert!(
+        !restored
+            .prompts
+            .iter()
+            .any(|prompt| prompt.status == PromptStatus::Pending),
+        "nothing waits on an idle Session"
+    );
+    assert_eq!(restored.turns[0].status, TurnStatus::Failed);
+    assert_eq!(restored.session.status, SessionStatus::Idle);
+    assert_eq!(restored.working_since(), None);
+
+    writer.shutdown().await.unwrap();
+    let reloaded = repository
+        .session(root_id)
+        .await
+        .unwrap()
+        .expect("the root was written");
+    assert_eq!(reloaded.snapshot, restored, "the withdrawal is durable");
+}
+
+fn prompt(order: u64, text: &str, delivery: PromptDelivery) -> Prompt {
+    Prompt {
+        id: PromptId::new(),
+        text: text.to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery,
+        admission_order: PromptOrder(order),
+        status: PromptStatus::Pending,
+        withdrawal: None,
+        author: None,
+        taken: None,
+    }
 }
 
 /// A Subagent whose Turn already settled — completed, failed, or stopped —

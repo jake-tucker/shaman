@@ -164,20 +164,24 @@ fn steerable_turn(snapshot: &SessionSnapshot) -> Option<TurnId> {
 }
 
 impl SessionStoreState {
-    /// Withdraws every Prompt that was admitted to begin a Turn and persisted
-    /// still waiting for it. A Prompt is owed its Turn by the process that
-    /// admitted it — nothing durable carries that debt across a restart, and
-    /// no reader can be asked to wait on an Agent that will never be asked to
-    /// answer — so restoring one is withdrawing it, exactly as interrupting it
-    /// would have (ADR 0024). One held behind a requested Compaction, manual
-    /// or scheduled, is withdrawn saying behind which, as Shaman stopping
-    /// gracefully mid-Compaction withdraws it: the restart leaves the
-    /// Compaction unfinished and nothing to deliver the Prompt (ADR 0041,
-    /// 0073). Withdrawing it only marks it so; its text is recovered only by
-    /// a client still holding it, since nothing that survives the stop
-    /// carries it back to a composer. A Prompt waiting behind a Turn in the
-    /// queue is not one of these: its delivery is the Session's own to make
-    /// when that Turn settles.
+    /// Withdraws every Prompt persisted still pending with no Turn, whether it
+    /// was admitted to begin a Turn, to steer one, or to wait in the queue. A
+    /// Prompt is owed its delivery by the process that admitted it — nothing
+    /// durable carries that debt across a stop, and no reader can be asked to
+    /// wait on an Agent that will never be asked to answer — so restoring one
+    /// is withdrawing it, exactly as interrupting it would have (ADR 0024). A
+    /// queued Prompt is no exception: the Turn it waited behind is settled as
+    /// failed at this same restoration, where no Provider runs to deliver
+    /// anything after it, and delivering it here would have a Server begin
+    /// Turns by itself as it starts or as a Session is first read, for work
+    /// that did not finish. Its writer chooses again. Each is withdrawn
+    /// `cancelled` with no reason named, but for one held behind a requested
+    /// Compaction, manual or scheduled, which is withdrawn saying behind
+    /// which, as Shaman stopping gracefully mid-Compaction withdraws it: the
+    /// restart leaves the Compaction unfinished and nothing to deliver the
+    /// Prompt (ADR 0041, 0073). Withdrawing it only marks it so; its text is
+    /// recovered only by a client still holding it, since nothing that
+    /// survives the stop carries it back to a composer.
     ///
     /// The exception is a Session a stored Worktree preparation can still
     /// bring to its first Turn: that intention is the durable record of a
@@ -206,7 +210,6 @@ impl SessionStoreState {
                 .iter()
                 .filter(|prompt| {
                     prompt.status == PromptStatus::Pending
-                        && prompt.delivery == PromptDelivery::Steer
                         && !record
                             .snapshot
                             .turns
@@ -214,8 +217,10 @@ impl SessionStoreState {
                             .any(|turn| turn.prompt_id == Some(prompt.id))
                 })
                 .map(|prompt| match holding {
-                    Some(turn_id) => held_prompt_withdrawal(prompt.id, turn_id),
-                    None => SessionChange::PromptStatusChanged {
+                    Some(turn_id) if prompt.delivery == PromptDelivery::Steer => {
+                        held_prompt_withdrawal(prompt.id, turn_id)
+                    }
+                    _ => SessionChange::PromptStatusChanged {
                         prompt_id: prompt.id,
                         status: PromptStatus::Cancelled,
                     },
