@@ -496,11 +496,11 @@ impl SessionCommands {
     /// The patches the Session's File Change `activity_id` keeps (ADR-0085).
     /// A Server from before it kept any knows no such route, and is read as
     /// keeping none, as a File Change recorded before then is.
-    pub async fn file_change_patches(
+    pub async fn file_change_diffs(
         &self,
         session_id: SessionId,
         activity_id: crate::protocol::ActivityId,
-    ) -> Result<crate::protocol::FileChangePatches> {
+    ) -> Result<crate::protocol::FileChangeDiffs> {
         let path = session_path(
             session_id,
             &format!("/activities/{}/diffs", segment(activity_id)),
@@ -511,7 +511,7 @@ impl SessionCommands {
                     .downcast_ref::<SessionError>()
                     .is_some_and(|refusal| refusal.code == SessionErrorCode::ServerTooOld) =>
             {
-                Ok(crate::protocol::FileChangePatches::default())
+                Ok(crate::protocol::FileChangeDiffs::default())
             }
             answered => answered,
         }
@@ -1225,14 +1225,14 @@ mod tests {
         };
         let ask = |commands: SessionCommands| async move {
             commands
-                .file_change_patches(SessionId::new(), crate::protocol::ActivityId::new())
+                .file_change_diffs(SessionId::new(), crate::protocol::ActivityId::new())
                 .await
         };
 
         let older = ask(answering(http::StatusCode::NOT_FOUND, "")).await;
         assert_eq!(
             older.expect("an older Server's not-found is an answer"),
-            crate::protocol::FileChangePatches::default()
+            crate::protocol::FileChangeDiffs::default()
         );
 
         let kept = ask(answering(

@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::protocol::{
-    Activity, ActivityId, FileChangePatches, SessionChange, SessionId, SessionSnapshot,
+    Activity, ActivityId, FileChangeDiffs, SessionChange, SessionId, SessionSnapshot,
     SessionSummary,
 };
 
@@ -47,7 +47,7 @@ pub(crate) struct SessionRows<'a> {
     /// Move (ADR 0059).
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
     /// The patches its File Changes keep, by their Activities (ADR-0085).
-    pub(crate) file_diffs: &'a HashMap<ActivityId, FileChangePatches>,
+    pub(crate) file_diffs: &'a HashMap<ActivityId, FileChangeDiffs>,
 }
 
 /// What one Session owes storage: whether it owes a save at all, which of its
@@ -412,7 +412,9 @@ impl UnsavedRows {
         debug_assert_eq!(changes.len(), landed.len());
         self.file_diffs
             .extend(changes.iter().filter_map(|change| match change {
-                SessionChange::FileChangeDiffsChanged { activity_id, .. } => Some(*activity_id),
+                SessionChange::FileChangeDiffSummaryChanged { activity_id, .. } => {
+                    Some(*activity_id)
+                }
                 _ => None,
             }));
         for (change, &position) in changes.iter().zip(landed) {
@@ -475,7 +477,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::CommandStatusChanged { .. }
         | SessionChange::FileChangeUpdated { .. }
         | SessionChange::FileChangeStatusChanged { .. }
-        | SessionChange::FileChangeDiffsChanged { .. }
+        | SessionChange::FileChangeDiffSummaryChanged { .. }
         | SessionChange::ToolCallInputChanged { .. }
         | SessionChange::ToolCallOutputAppended { .. }
         | SessionChange::ToolCallOutputTruncated { .. }

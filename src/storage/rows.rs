@@ -15,7 +15,7 @@ use crate::{
     model_catalog::RememberedProviderCatalog,
     protocol::{
         Activity, ActivityId, ActivityStatus, AgentId, AgentIdentity, AgentSelection,
-        AttachmentBinding, Author, Cost, CostBasis, FileChange, FileChangePatches, Message,
+        AttachmentBinding, Author, Cost, CostBasis, FileChange, FileChangeDiffs, Message,
         MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId, ModelOptionChoiceId,
         ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook, Prompt, PromptCache,
         PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, ProviderId, Session,
@@ -387,7 +387,7 @@ impl FileDiffRow {
     fn of(
         session_id: SessionId,
         activity_id: ActivityId,
-        patches: &FileChangePatches,
+        patches: &FileChangeDiffs,
     ) -> Result<Self, StorageError> {
         Ok(Self {
             activity_id: activity_id.to_string(),
@@ -400,7 +400,7 @@ impl FileDiffRow {
         &self.payload
     }
 
-    pub(super) fn into_patches(self) -> Result<(ActivityId, FileChangePatches), StorageError> {
+    pub(super) fn into_diffs(self) -> Result<(ActivityId, FileChangeDiffs), StorageError> {
         let activity_id = Uuid::parse_str(&self.activity_id)
             .map(ActivityId::from_uuid)
             .map_err(|error| invalid_session(&self.session_id, "File Change diffs", error))?;
@@ -1650,7 +1650,7 @@ enum StoredActivityPayload<'a> {
         status: ActivityStatus,
         changes: Vec<StoredFileChange>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        diffs: Option<Cow<'a, crate::protocol::FileChangeDiffs>>,
+        diff_summary: Option<Cow<'a, crate::protocol::FileChangeDiffSummary>>,
     },
     ToolCall {
         status: ActivityStatus,
@@ -1812,13 +1812,13 @@ impl StoredActivityPayload<'_> {
             Self::FileChange {
                 status,
                 changes,
-                diffs,
+                diff_summary,
             } => Activity::FileChange {
                 id,
                 turn_id: turn_id?,
                 status,
                 changes: changes.into_iter().map(Into::into).collect(),
-                diffs: diffs.map(Cow::into_owned),
+                diff_summary: diff_summary.map(Cow::into_owned),
             },
             Self::ToolCall {
                 status,
@@ -2022,7 +2022,7 @@ impl<'a> StoredActivityPayload<'a> {
             Activity::FileChange {
                 status,
                 changes,
-                diffs,
+                diff_summary,
                 ..
             } => Self::FileChange {
                 status: *status,
@@ -2031,7 +2031,7 @@ impl<'a> StoredActivityPayload<'a> {
                     .cloned()
                     .filter_map(StoredFileChange::of)
                     .collect(),
-                diffs: diffs.as_ref().map(Cow::Borrowed),
+                diff_summary: diff_summary.as_ref().map(Cow::Borrowed),
             },
             Activity::ToolCall {
                 status,

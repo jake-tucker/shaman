@@ -685,7 +685,7 @@ fn file_change(turn_id: TurnId, status: ActivityStatus) -> Activity {
         turn_id,
         status,
         changes: Vec::new(),
-        diffs: None,
+        diff_summary: None,
     }
 }
 

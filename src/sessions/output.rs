@@ -288,7 +288,7 @@ fn agent_output_turn_id(
         | SessionChange::CommandStatusChanged { activity_id, .. }
         | SessionChange::FileChangeUpdated { activity_id, .. }
         | SessionChange::FileChangeStatusChanged { activity_id, .. }
-        | SessionChange::FileChangeDiffsChanged { activity_id, .. }
+        | SessionChange::FileChangeDiffSummaryChanged { activity_id, .. }
         | SessionChange::ToolCallInputChanged { activity_id, .. }
         | SessionChange::ToolCallOutputAppended { activity_id, .. }
         | SessionChange::ToolCallOutputTruncated { activity_id }

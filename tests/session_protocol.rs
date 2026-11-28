@@ -2999,7 +2999,7 @@ fn file_change_activity_lifecycle_uses_typed_incremental_updates() {
                         path: PathBuf::from("src/protocol.rs"),
                         moved_to: Some(PathBuf::from("src/protocol_v2.rs")),
                     }],
-                    diffs: None,
+                    diff_summary: None,
                 },
             }],
         },

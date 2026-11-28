@@ -5,9 +5,8 @@ use super::*;
 use shaman::{
     managed_client::OutlookClient,
     protocol::{
-        Activity, ActivityId, AgentIdentity, AgentSelection, CreateSessionRequest,
-        FileChangePatches, InitialPrompt, ModelId, PromptId, ProviderId, SessionId,
-        file_change_diffs_path,
+        Activity, ActivityId, AgentIdentity, AgentSelection, CreateSessionRequest, FileChangeDiffs,
+        InitialPrompt, ModelId, PromptId, ProviderId, SessionId, file_change_diffs_path,
     },
     provider::{ProviderActivityId, ProviderEvent, ReportedDiffBody, ReportedFileDiff},
 };
@@ -75,9 +74,9 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
         })
         .await;
     let activity_id = file_change_with_diffs(&local, session_id).await;
-    let expected = FileChangePatches {
+    let expected = FileChangeDiffs {
         revision: 1,
-        files: vec![shaman::protocol::FilePatch {
+        files: vec![shaman::protocol::FileDiff {
             path: "README.md".into(),
             patch: "--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+new line\n".to_owned(),
         }],
@@ -90,7 +89,7 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
             "{way}: the Activity says it keeps diffs"
         );
         let patches = client
-            .file_change_patches(session_id, activity_id)
+            .file_change_diffs(session_id, activity_id)
             .await
             .unwrap_or_else(|error| panic!("{way}: {error:#}"));
         assert_eq!(patches, expected, "{way}");
@@ -131,7 +130,9 @@ async fn file_change_with_diffs(client: &OutlookClient, session_id: SessionId) -
                 .iter()
                 .find_map(|activity| match activity {
                     Activity::FileChange {
-                        id, diffs: Some(_), ..
+                        id,
+                        diff_summary: Some(_),
+                        ..
                     } => Some(*id),
                     _ => None,
                 })

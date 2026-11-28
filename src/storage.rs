@@ -269,8 +269,6 @@ pub(crate) struct PersistedSession {
     /// Where the Session's Agent last worked, while the Session has Moved
     /// since and its Agent has yet to be told (ADR 0059).
     pub(crate) moved_from: Option<crate::protocol::ExecutionDirectory>,
-    /// The patches its File Changes keep, by their Activities (ADR-0085).
-    pub(crate) file_diffs: HashMap<crate::protocol::ActivityId, crate::protocol::FileChangePatches>,
 }
 
 impl PersistedSession {
@@ -286,7 +284,6 @@ impl PersistedSession {
             subagent_identity: None,
             brokered: false,
             moved_from: None,
-            file_diffs: HashMap::new(),
         }
     }
 }
@@ -571,6 +568,29 @@ impl fmt::Display for StorageError {
 impl std::error::Error for StorageError {}
 
 impl StorageRepository {
+    /// The diffs storage holds for the File Change `activity_id` of the
+    /// Session `session_id`, where it holds any (ADR-0085).
+    pub(crate) async fn file_change_diffs(
+        &self,
+        session_id: SessionId,
+        activity_id: crate::protocol::ActivityId,
+    ) -> Result<Option<crate::protocol::FileChangeDiffs>, StorageError> {
+        let path = self.database_path.clone();
+        on_blocking_task("read File Change diffs", move || {
+            let mut connection = connect(&path)?;
+            let row = file_change_diffs::table
+                .filter(file_change_diffs::activity_id.eq(activity_id.to_string()))
+                .filter(file_change_diffs::session_id.eq(session_id.to_string()))
+                .select(FileDiffRow::as_select())
+                .first::<FileDiffRow>(&mut connection)
+                .optional()
+                .map_err(|error| StorageError::Read(error.to_string()))?;
+            row.map(|row| row.into_diffs().map(|(_, diffs)| diffs))
+                .transpose()
+        })
+        .await
+    }
+
     pub(crate) async fn open(data_root: &Path) -> Result<Self, StorageError> {
         let repository = Self {
             database_path: Arc::new(data_root.join(DATABASE_FILE)),
@@ -1249,7 +1269,6 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 subagent_identity: None,
                 brokered,
                 moved_from,
-                file_diffs: HashMap::new(),
             })
         })();
         match result {
@@ -1317,11 +1336,6 @@ fn load_session(
         .first::<ProviderSubagentIdentityRow>(connection)
         .optional()
         .map_err(|error| StorageError::Read(error.to_string()))?;
-    let file_diff_rows = file_change_diffs::table
-        .filter(file_change_diffs::session_id.eq(&stored_session_id))
-        .select(FileDiffRow::as_select())
-        .load::<FileDiffRow>(connection)
-        .map_err(|error| StorageError::Read(error.to_string()))?;
 
     let decode_started = std::time::Instant::now();
     let prompts = prompt_rows
@@ -1343,10 +1357,6 @@ fn load_session(
     let resume_states = resume_state_rows
         .into_iter()
         .map(ProviderResumeStateRow::into_resume_state)
-        .collect::<Result<HashMap<_, _>, StorageError>>()?;
-    let file_diffs = file_diff_rows
-        .into_iter()
-        .map(FileDiffRow::into_patches)
         .collect::<Result<HashMap<_, _>, StorageError>>()?;
     let mut transcript = decoded_messages
         .iter()
@@ -1433,7 +1443,6 @@ fn load_session(
         subagent_identity: subagent_identity_row.map(ProviderSubagentIdentityRow::into_identity),
         brokered,
         moved_from,
-        file_diffs,
     })
 }
 
@@ -1517,10 +1526,6 @@ fn save_rows(
                 .execute(connection)?;
             diesel::delete(activities::table.filter(activities::session_id.eq(session)))
                 .execute(connection)?;
-            diesel::delete(
-                file_change_diffs::table.filter(file_change_diffs::session_id.eq(session)),
-            )
-            .execute(connection)?;
         }
         // A row storage already holds is one it was never meant to.
         let mut inserted = |result: QueryResult<usize>, kind: &str| {
@@ -1612,8 +1617,10 @@ fn save_rows(
                 moved,
             )?;
         }
-        // A File Change's patches are written whole each time they are
-        // replaced, so a row storage holds is written again in place.
+        // A File Change's diffs are written whole each time they are
+        // replaced, so a row storage holds is written again in place. A save
+        // of the Session whole writes only those its process recorded, and
+        // leaves those recorded before, which nothing of it holds.
         for diffs in &rows.file_diffs {
             diesel::insert_into(file_change_diffs::table)
                 .values(diffs)

@@ -210,7 +210,7 @@
     "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs": {
       "answer": {
         "json": {
-          "$ref": "#/$defs/FileChangePatches"
+          "$ref": "#/$defs/FileChangeDiffs"
         }
       }
     },
@@ -940,10 +940,10 @@
                 "$ref": "#/$defs/FileChange"
               }
             },
-            "diffs": {
+            "diff_summary": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/FileChangeDiffs"
+                  "$ref": "#/$defs/FileChangeDiffSummary"
                 },
                 {
                   "type": "null"
@@ -3344,6 +3344,19 @@
         }
       ]
     },
+    "DiffNotKept": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "too_large"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DirectoryListing": {
       "type": "object",
       "properties": {
@@ -3707,7 +3720,7 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
-    "FileChangeDiffs": {
+    "FileChangeDiffSummary": {
       "type": "object",
       "properties": {
         "revision": {
@@ -3727,7 +3740,7 @@
         "files"
       ]
     },
-    "FileChangePatches": {
+    "FileChangeDiffs": {
       "type": "object",
       "properties": {
         "revision": {
@@ -3739,7 +3752,7 @@
         "files": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/FilePatch"
+            "$ref": "#/$defs/FileDiff"
           },
           "default": []
         }
@@ -3747,6 +3760,21 @@
       "x-always-written": [
         "revision",
         "files"
+      ]
+    },
+    "FileDiff": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "patch"
       ]
     },
     "FileDiffSummary": {
@@ -3767,6 +3795,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "not_kept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffNotKept"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3774,21 +3812,6 @@
         "kept",
         "added",
         "removed"
-      ]
-    },
-    "FilePatch": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "patch": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "path",
-        "patch"
       ]
     },
     "FreedShare": {
@@ -8617,18 +8640,18 @@
               "type": "string",
               "format": "uuid"
             },
-            "diffs": {
-              "$ref": "#/$defs/FileChangeDiffs"
+            "diff_summary": {
+              "$ref": "#/$defs/FileChangeDiffSummary"
             },
             "type": {
               "type": "string",
-              "const": "file_change_diffs_changed"
+              "const": "file_change_diff_summary_changed"
             }
           },
           "required": [
             "type",
             "activity_id",
-            "diffs"
+            "diff_summary"
           ]
         },
         {

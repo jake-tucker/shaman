@@ -17,7 +17,7 @@ use shaman_protocol::{
     ACT_HEADER, ATTACHMENT_CONTENT_TYPES, AUTHOR_HEADER, ActId, AdmitPromptRequest, AgentSelection,
     AttachmentDescriptor, Author, CheckoutRemovalPreview, CheckoutRemovalTarget,
     CloneWorkspaceRequest, ClonedWorkspace, CompactSessionRequest, ContextBreakdown,
-    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FileChangePatches,
+    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FileChangeDiffs,
     Health, InsightsQuery, InsightsReport, InterruptOutcome, ListDirectoryRequest,
     ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog, MoveOutcome, MoveSessionRequest,
     PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION, PrepareCheckoutRequest,
@@ -226,5 +226,5 @@ fn session(wire: &mut WireSchema) {
         .body::<CompactSessionRequest>();
     wire.api(&at("GET /context")).answer::<ContextBreakdown>();
     wire.api(&format!("GET {FILE_CHANGE_DIFFS_PATH}"))
-        .answer::<FileChangePatches>();
+        .answer::<FileChangeDiffs>();
 }

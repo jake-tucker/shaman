@@ -481,7 +481,8 @@ pub(super) fn restored_record(
         unstaged_declarations: Vec::new(),
         lapse_rates: None,
         snapshot: persisted.snapshot,
-        file_diffs: persisted.file_diffs,
+        // A File Change recorded before reads its diffs from storage.
+        file_diffs: Default::default(),
         summary: persisted.summary,
         resume_states: persisted.resume_states,
         subagent_identity: persisted.subagent_identity,

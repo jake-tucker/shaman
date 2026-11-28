@@ -1,0 +1,2 @@
+{"method": "item/started", "params": {"threadId": "019a-thread", "turnId": "019a-turn", "item": {"type": "commandExecution", "id": "call_sed", "command": "sed -i 's/a/b/' src/lib.rs", "cwd": "/work", "status": "inProgress", "aggregatedOutput": "", "exitCode": 0}}}
+{"method": "item/completed", "params": {"threadId": "019a-thread", "turnId": "019a-turn", "item": {"type": "commandExecution", "id": "call_sed", "command": "sed -i 's/a/b/' src/lib.rs", "cwd": "/work", "status": "completed", "aggregatedOutput": "", "exitCode": 0}}}

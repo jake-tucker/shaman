@@ -939,3 +939,88 @@ async fn a_tree_whose_subagents_intervention_has_closed_is_evicted_once_idle() {
     );
     writer.shutdown().await.unwrap();
 }
+
+/// The diffs a Session's File Changes recorded are held only until its tree
+/// is evicted, and a File Change read in again reads its diffs from storage.
+#[tokio::test]
+async fn an_evicted_session_holds_none_of_its_diffs_and_reads_them_from_storage() {
+    use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
+    use crate::protocol::{Activity, ActivityId, ActivityStatus, FileChange};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    let activity_id = ActivityId::new();
+    let change = FileChange::Update {
+        path: "src/lib.rs".into(),
+        moved_to: None,
+    };
+    store
+        .publish(
+            session_id,
+            vec![SessionChange::ActivityAdded {
+                activity: Activity::FileChange {
+                    id: activity_id,
+                    turn_id,
+                    status: ActivityStatus::Active,
+                    changes: vec![change.clone()],
+                    diff_summary: None,
+                },
+            }],
+        )
+        .unwrap();
+    store
+        .publish_file_change_diffs(
+            session_id,
+            activity_id,
+            &[ReportedFileDiff {
+                change,
+                body: ReportedDiffBody::Hunks("@@ -1 +1 @@\n-a\n+b\n".to_owned()),
+            }],
+            vec![SessionChange::FileChangeStatusChanged {
+                activity_id,
+                status: ActivityStatus::Completed,
+            }],
+        )
+        .unwrap();
+    let super::HeldFileChangeDiffs::Here(recorded) =
+        store.file_change_diffs(session_id, activity_id)
+    else {
+        panic!("diffs recorded in this process are held");
+    };
+    assert_eq!(recorded.revision, 1);
+    settle(&store, session_id, turn_id);
+
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![session_id]
+    );
+    let held = |store: &SessionStore| {
+        let state = store.state.lock().unwrap();
+        state.sessions[&session_id].file_diffs.len()
+    };
+    assert_eq!(held(&store), 0, "an evicted Session holds no diffs");
+
+    store.hydrate(session_id).await.unwrap();
+    assert_eq!(held(&store), 0, "reading the history in reads no diffs");
+    assert!(matches!(
+        store.file_change_diffs(session_id, activity_id),
+        super::HeldFileChangeDiffs::InStorage
+    ));
+    assert_eq!(
+        repository
+            .file_change_diffs(session_id, activity_id)
+            .await
+            .unwrap(),
+        Some(recorded)
+    );
+    assert!(
+        matches!(
+            store.file_change_diffs(session_id, ActivityId::new()),
+            super::HeldFileChangeDiffs::Here(none) if none.files.is_empty()
+        ),
+        "what keeps no diff is answered without asking storage"
+    );
+    writer.shutdown().await.unwrap();
+}

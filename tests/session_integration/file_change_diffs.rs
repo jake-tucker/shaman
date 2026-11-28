@@ -7,9 +7,9 @@ use crate::support::PROGRESS_DEADLINE;
 use diesel::{Connection, RunQueryDsl, sql_types::BigInt};
 use shaman::{
     protocol::{
-        Activity, ActivityId, ActivityStatus, FileChange, FileChangeDiffs, FileChangePatches,
-        FileDiffSummary, FilePatch, SessionError, SessionErrorCode, SessionId, SessionSnapshot,
-        file_change_diffs_path,
+        Activity, ActivityId, ActivityStatus, DiffNotKept, FileChange, FileChangeDiffSummary,
+        FileChangeDiffs, FileDiff, FileDiffSummary, SessionError, SessionErrorCode, SessionId,
+        SessionSnapshot, file_change_diffs_path,
     },
     provider::{
         ProviderActivityId, ProviderEvent, ProviderFileChangeStatus, ReportedDiffBody,
@@ -70,14 +70,17 @@ fn completed(
 /// its diffs.
 fn the_file_change(
     snapshot: &SessionSnapshot,
-) -> (ActivityId, ActivityStatus, Option<FileChangeDiffs>) {
+) -> (ActivityId, ActivityStatus, Option<FileChangeDiffSummary>) {
     snapshot
         .activities
         .iter()
         .find_map(|activity| match activity {
             Activity::FileChange {
-                id, status, diffs, ..
-            } => Some((*id, *status, diffs.clone())),
+                id,
+                status,
+                diff_summary,
+                ..
+            } => Some((*id, *status, diff_summary.clone())),
             _ => None,
         })
         .expect("the Transcript holds a File Change")
@@ -88,8 +91,8 @@ async fn file_change_until(
     fixture: &WorkingTurn,
     session_id: SessionId,
     what: &str,
-    until: impl Fn(ActivityStatus, Option<&FileChangeDiffs>) -> bool,
-) -> (ActivityId, ActivityStatus, Option<FileChangeDiffs>) {
+    until: impl Fn(ActivityStatus, Option<&FileChangeDiffSummary>) -> bool,
+) -> (ActivityId, ActivityStatus, Option<FileChangeDiffSummary>) {
     let snapshot = read_session_until(
         &fixture.client,
         fixture.server.descriptor(),
@@ -97,8 +100,8 @@ async fn file_change_until(
         what,
         |snapshot| {
             snapshot.activities.iter().any(|activity| {
-                matches!(activity, Activity::FileChange { status, diffs, .. }
-                    if until(*status, diffs.as_ref()))
+                matches!(activity, Activity::FileChange { status, diff_summary, .. }
+                    if until(*status, diff_summary.as_ref()))
             })
         },
     )
@@ -124,7 +127,7 @@ async fn ask(
         .expect("ask for the File Change's diffs")
 }
 
-async fn patches_of(fixture: &WorkingTurn, activity_id: ActivityId) -> FileChangePatches {
+async fn diffs_of(fixture: &WorkingTurn, activity_id: ActivityId) -> FileChangeDiffs {
     let response = ask(
         &fixture.client,
         fixture.server.descriptor(),
@@ -133,7 +136,7 @@ async fn patches_of(fixture: &WorkingTurn, activity_id: ActivityId) -> FileChang
     )
     .await;
     assert!(response.status().is_success(), "{}", response.status());
-    response.json().await.expect("the File Change's patches")
+    response.json().await.expect("the File Change's diffs")
 }
 
 fn summary(path: &str, kept: bool, added: u32, removed: u32) -> FileDiffSummary {
@@ -142,6 +145,7 @@ fn summary(path: &str, kept: bool, added: u32, removed: u32) -> FileDiffSummary 
         kept,
         added,
         removed,
+        not_kept: None,
     }
 }
 
@@ -171,7 +175,7 @@ async fn the_diff_proposed_is_replaced_by_the_one_made_and_answered_by_its_route
     assert_eq!(status, ActivityStatus::Active);
     assert_eq!(
         diffs,
-        Some(FileChangeDiffs {
+        Some(FileChangeDiffSummary {
             revision: 1,
             files: vec![
                 summary("src/lib.rs", true, 1, 1),
@@ -180,16 +184,16 @@ async fn the_diff_proposed_is_replaced_by_the_one_made_and_answered_by_its_route
         })
     );
     assert_eq!(
-        patches_of(&fixture, activity_id).await,
-        FileChangePatches {
+        diffs_of(&fixture, activity_id).await,
+        FileChangeDiffs {
             revision: 1,
             files: vec![
-                FilePatch {
+                FileDiff {
                     path: "src/lib.rs".into(),
                     patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
                         .to_owned(),
                 },
-                FilePatch {
+                FileDiff {
                     path: "README.md".into(),
                     patch: "--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+new line\n".to_owned(),
                 },
@@ -215,7 +219,7 @@ async fn the_diff_proposed_is_replaced_by_the_one_made_and_answered_by_its_route
     let diffs = diffs.expect("the made File Change keeps its diffs");
     assert_eq!(diffs.revision, 2, "the diffs say they changed");
     assert_eq!(diffs.files[0], summary("src/lib.rs", true, 2, 1));
-    let made = patches_of(&fixture, activity_id).await;
+    let made = diffs_of(&fixture, activity_id).await;
     assert_eq!(made.revision, 2);
     assert_eq!(
         made.files[0].patch,
@@ -247,13 +251,47 @@ async fn a_declined_change_keeps_what_it_proposed_and_says_it_was_not_made() {
     assert_eq!(status, ActivityStatus::Failed, "the change was not made");
     assert_eq!(
         diffs,
-        Some(FileChangeDiffs {
+        Some(FileChangeDiffSummary {
             revision: 1,
             files: vec![summary("src/lib.rs", true, 1, 1)],
         })
     );
     assert_eq!(
-        patches_of(&fixture, activity_id).await.files[0].patch,
+        diffs_of(&fixture, activity_id).await.files[0].patch,
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        "what it proposed"
+    );
+    fixture.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_change_keeps_what_it_proposed_and_says_it_was_not_made() {
+    let state = tempfile::tempdir().unwrap();
+    let fixture = working_turn(state.path(), "file-change-diffs-stopped").await;
+    let session = &fixture.provider_session;
+    session.emit(started(vec![update("src/lib.rs")]));
+    session.emit(proposed(vec![hunks("src/lib.rs", "@@ -1 +1 @@\n-a\n+b\n")]));
+    session.emit(completed(
+        ProviderFileChangeStatus::Interrupted,
+        Some(vec![hunks("src/lib.rs", "@@ -1 +1,2 @@\n-a\n+b\n+c\n")]),
+    ));
+
+    let (activity_id, status, diffs) = file_change_until(
+        &fixture,
+        fixture.session_id,
+        "the File Change settles",
+        |status, _| status != ActivityStatus::Active,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        ActivityStatus::Interrupted,
+        "the change was stopped"
+    );
+    assert_eq!(diffs.map(|diffs| diffs.revision), Some(1));
+    assert_eq!(
+        diffs_of(&fixture, activity_id).await.files[0].patch,
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
         "what it proposed"
     );
@@ -290,11 +328,14 @@ async fn a_patch_past_its_limit_is_not_kept_and_its_file_keeps_its_counts() {
     assert_eq!(
         diffs.expect("the File Change says what it kept").files,
         [
-            summary("large.txt", false, 4_096, 0),
+            FileDiffSummary {
+                not_kept: Some(DiffNotKept::TooLarge),
+                ..summary("large.txt", false, 4_096, 0)
+            },
             summary("small.txt", true, 1, 0),
         ]
     );
-    let patches = patches_of(&fixture, activity_id).await;
+    let patches = diffs_of(&fixture, activity_id).await;
     assert_eq!(
         patches
             .files
@@ -328,12 +369,12 @@ async fn what_keeps_no_diff_is_answered_with_none_and_a_session_not_held_is_refu
 
     assert_eq!(diffs, None, "a report giving no diff keeps none");
     assert_eq!(
-        patches_of(&fixture, activity_id).await,
-        FileChangePatches::default()
+        diffs_of(&fixture, activity_id).await,
+        FileChangeDiffs::default()
     );
     assert_eq!(
-        patches_of(&fixture, ActivityId::new()).await,
-        FileChangePatches::default(),
+        diffs_of(&fixture, ActivityId::new()).await,
+        FileChangeDiffs::default(),
         "no such File Change keeps none"
     );
     let refused = ask(
@@ -379,14 +420,14 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
     let session = &fixture.provider_session;
     session.emit(started(vec![update("src/lib.rs")]));
     session.emit(proposed(vec![hunks("src/lib.rs", "@@ -1 +1 @@\n-a\n+b\n")]));
-    let (activity_id, _, _) = file_change_until(
+    let (activity_id, _, summary) = file_change_until(
         &fixture,
         session_id,
         "the File Change proposes its diffs",
         |_, diffs| diffs.is_some(),
     )
     .await;
-    let kept = patches_of(&fixture, activity_id).await;
+    let kept = diffs_of(&fixture, activity_id).await;
     fixture.server.shutdown().await.unwrap();
     assert_eq!(stored_diffs(state.path(), channel, session_id), 1);
 
@@ -399,6 +440,16 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
     .expect("restart the server");
     let client = crate::support::loopback_client();
     let descriptor = restarted.descriptor().clone();
+    let (_, status, restored) = the_file_change(
+        &crate::session_integration::support::read_session(&descriptor, session_id).await,
+    );
+    assert_eq!(
+        status,
+        ActivityStatus::Failed,
+        "the change its stopped Server left open was not made: its Turn settled as \
+         failed, and with it what it left running (ADR 0039)"
+    );
+    assert_eq!(restored, summary, "it keeps what it proposed");
     let read = tokio::time::timeout(
         PROGRESS_DEADLINE,
         ask(&client, &descriptor, session_id, activity_id),
@@ -407,9 +458,9 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
     .expect("the route answers");
     assert!(read.status().is_success(), "{}", read.status());
     assert_eq!(
-        read.json::<FileChangePatches>().await.unwrap(),
+        read.json::<FileChangeDiffs>().await.unwrap(),
         kept,
-        "the patches are read back with the Session"
+        "the diffs are read from storage once the Session is read in again"
     );
 
     let deleted = client
@@ -423,6 +474,6 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
     assert_eq!(
         stored_diffs(state.path(), channel, session_id),
         0,
-        "the patches go with their Session"
+        "the diffs go with their Session"
     );
 }

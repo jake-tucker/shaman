@@ -809,7 +809,7 @@ impl StorageSink {
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
-                file_diffs: &persisted.file_diffs,
+                file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
         self.save(save.into_iter().collect())
@@ -1136,7 +1136,7 @@ mod tests {
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
-                file_diffs: &persisted.file_diffs,
+                file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()
     }
@@ -1846,7 +1846,7 @@ mod tests {
                 changes: vec![crate::protocol::FileChange::Add {
                     path: "src/lib.rs".into(),
                 }],
-                diffs: None,
+                diff_summary: None,
             },
             Activity::ToolCall {
                 id: ActivityId::new(),

@@ -6,23 +6,31 @@
 //! Every Provider reports the change in its own form, and each adapter turns
 //! that into a [`ReportedFileDiff`]: the hunks it gave, or a created or
 //! deleted file's whole text. Everything after that is the same for all of
-//! them, here, so a patch reads alike whoever made it and a Client is never
+//! them, here, so a diff reads alike whoever made it and a Client is never
 //! left to know a Provider's dialect.
 
-use crate::protocol::{FileChange, FileDiffSummary, FilePatch};
+use std::path::{Path, PathBuf};
+
+use crate::protocol::{DiffNotKept, FileChange, FileDiff, FileDiffSummary};
 
 /// The most patch text kept for one file. A file whose patch is longer is
 /// not kept, and keeps its counts.
 pub(crate) const MAX_FILE_PATCH_BYTES: usize = 256 * 1024;
 
 /// The most patch text kept for one File Change, its files taken in the
-/// order they were reported: a file whose patch would carry the File Change
-/// past it is not kept, and keeps its counts, while a later, shorter one may
-/// still be.
+/// order they were reported: each is kept where it fits what the files kept
+/// before it left, so one that would carry the File Change past it is not
+/// kept, and keeps its counts, while a later, shorter one may still be. A
+/// file too large on its own counts toward nothing.
 pub(crate) const MAX_FILE_CHANGE_PATCH_BYTES: usize = 1024 * 1024;
 
 /// What a Provider reported of one file of a File Change: which change it
 /// was, and what it gave of the change's content.
+///
+/// Each file names its change whole, though the File Change's Activity
+/// already lists its files, because a Provider says what a file's change was
+/// with what it gives of it, and the paths the Activity lists may be streamed
+/// anew while a report stands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportedFileDiff {
     /// The file and what became of it, as the File Change's Activity names
@@ -34,9 +42,11 @@ pub struct ReportedFileDiff {
 /// What a Provider gave of one file's change.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReportedDiffBody {
-    /// Unified diff text: the hunks, each led by its `@@` line, and whatever
-    /// the Provider wrote around them, which is dropped. A hunk runs for as
-    /// many lines as its `@@` line counts.
+    /// Unified diff text of this one file: its hunks, each led by its `@@`
+    /// line, and whatever the Provider wrote around them, which is dropped.
+    /// A hunk runs for as many lines as its `@@` line counts, so a Provider
+    /// that reports several files in one text has its adapter split it by
+    /// file before reporting each.
     Hunks(String),
     /// The whole text of a file the change created, or of one it deleted.
     /// An updated file's whole text says nothing of what changed in it, and
@@ -45,60 +55,79 @@ pub enum ReportedDiffBody {
 }
 
 /// What the Server keeps of one report of a File Change's diffs: what its
-/// Activity says of each file, and the patches it keeps beside it.
+/// Activity's summary says of each file, and the diffs it keeps beside it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeptDiffs {
-    pub(crate) files: Vec<FileDiffSummary>,
-    pub(crate) patches: Vec<FilePatch>,
+    pub(crate) summaries: Vec<FileDiffSummary>,
+    pub(crate) diffs: Vec<FileDiff>,
 }
 
 impl KeptDiffs {
     /// Whether the report gave a diff of no file at all, which keeps
     /// nothing in place of what was kept before.
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.summaries.is_empty()
     }
 }
 
 /// What the Server keeps of `reported`, a Provider's report of a File
-/// Change's files in the order it gave them. A file whose report gives no
-/// diff, such as an update reported as whole text or hunks that will not
-/// read, is left out; one whose patch is too large keeps its counts alone.
+/// Change's files in the order it gave them.
+///
+/// A report replaces whatever the File Change kept before, whole: it does
+/// not add to it. A Provider that reports one file at a time, as one asking
+/// once a file before it writes does, has its adapter gather the files and
+/// report all of them each time.
+///
+/// A file whose report gives no diff — an update given as whole text, hunks
+/// that will not read, or no hunk at all, as of an empty file created — is
+/// left out. One whose patch is too large keeps its counts and says so. One
+/// whose path a patch's header cannot name, being no Unicode or holding a
+/// control character such as a tab or a newline, keeps its counts alone.
 pub(crate) fn keep(reported: &[ReportedFileDiff]) -> KeptDiffs {
     let mut kept = KeptDiffs::default();
     let mut total = 0;
     for diff in reported {
-        let Some(patch) = Patch::of(diff) else {
+        let Some(built) = Built::of(diff) else {
             continue;
         };
-        let length = patch.text.len();
-        let keep = length <= MAX_FILE_PATCH_BYTES && total + length <= MAX_FILE_CHANGE_PATCH_BYTES;
-        kept.files.push(FileDiffSummary {
-            path: patch.path.clone(),
-            kept: keep,
-            added: patch.added,
-            removed: patch.removed,
+        let (text, not_kept) = match built.text {
+            Some(text)
+                if text.len() <= MAX_FILE_PATCH_BYTES
+                    && total + text.len() <= MAX_FILE_CHANGE_PATCH_BYTES =>
+            {
+                (Some(text), None)
+            }
+            Some(_) => (None, Some(DiffNotKept::TooLarge)),
+            None => (None, None),
+        };
+        kept.summaries.push(FileDiffSummary {
+            path: built.path.clone(),
+            kept: text.is_some(),
+            added: built.added,
+            removed: built.removed,
+            not_kept,
         });
-        if keep {
-            total += length;
-            kept.patches.push(FilePatch {
-                path: patch.path,
-                patch: patch.text,
+        if let Some(text) = text {
+            total += text.len();
+            kept.diffs.push(FileDiff {
+                path: built.path,
+                patch: text,
             });
         }
     }
     kept
 }
 
-/// One file's patch, built, with the lines it added and removed.
-struct Patch {
-    path: std::path::PathBuf,
-    text: String,
+/// One file's diff, built: its patch, where its header can name its paths,
+/// and the lines it added and removed.
+struct Built {
+    path: PathBuf,
+    text: Option<String>,
     added: u32,
     removed: u32,
 }
 
-impl Patch {
+impl Built {
     fn of(diff: &ReportedFileDiff) -> Option<Self> {
         let (path, old, new) = match &diff.change {
             FileChange::Add { path } => (path, None, Some(path)),
@@ -110,18 +139,19 @@ impl Patch {
         };
         let hunks = match (&diff.body, &diff.change) {
             (ReportedDiffBody::Hunks(text), _) => Hunks::read(text)?,
-            (ReportedDiffBody::WholeText(text), FileChange::Add { .. }) => Hunks::whole(text, '+'),
+            (ReportedDiffBody::WholeText(text), FileChange::Add { .. }) => Hunks::whole(text, '+')?,
             (ReportedDiffBody::WholeText(text), FileChange::Delete { .. }) => {
-                Hunks::whole(text, '-')
+                Hunks::whole(text, '-')?
             }
             (ReportedDiffBody::WholeText(_), _) => return None,
         };
-        let side = |prefix: &str, path: Option<&std::path::PathBuf>| match path {
-            Some(path) => format!("{prefix}{}", path.to_string_lossy()),
-            None => "/dev/null".to_owned(),
+        let side = |prefix: &str, path: Option<&PathBuf>| match path {
+            Some(path) => header_path(path).map(|path| format!("{prefix}{path}")),
+            None => Some("/dev/null".to_owned()),
         };
-        let mut text = format!("--- {}\n+++ {}\n", side("a/", old), side("b/", new));
-        text.push_str(&hunks.text);
+        let text = side("a/", old)
+            .zip(side("b/", new))
+            .map(|(old, new)| format!("--- {old}\n+++ {new}\n{}", hunks.text));
         Some(Self {
             path: path.clone(),
             text,
@@ -129,6 +159,23 @@ impl Patch {
             removed: hunks.removed,
         })
     }
+}
+
+/// `path` as a patch's header names it, with `/` between its parts as every
+/// reader of unified diffs takes them: unquoted, as git writes a path with
+/// nothing in it that needs quoting, so a space stays as it is. `None` for a
+/// path that is no Unicode, or that holds a control character, which an
+/// unquoted header line cannot carry.
+fn header_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = text.to_owned();
+    Some(text)
 }
 
 /// A patch's hunks, as they are kept beneath its header.
@@ -189,19 +236,19 @@ impl Hunks {
     }
 
     /// `text`, a whole file, as one hunk of nothing but lines `sign` marks:
-    /// `+` for a file created, `-` for one deleted. An empty file is no hunk
-    /// at all.
-    fn whole(text: &str, sign: char) -> Self {
+    /// `+` for a file created, `-` for one deleted. `None` for an empty
+    /// file, which is no hunk at all.
+    fn whole(text: &str, sign: char) -> Option<Self> {
         let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        if lines.is_empty() {
+            return None;
+        }
         let count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
         let mut hunks = Self {
             text: String::new(),
             added: 0,
             removed: 0,
         };
-        if lines.is_empty() {
-            return hunks;
-        }
         let range = if count == 1 {
             "1".to_owned()
         } else {
@@ -221,7 +268,7 @@ impl Hunks {
         if !text.ends_with('\n') {
             hunks.push("\\ No newline at end of file\n");
         }
-        hunks
+        Some(hunks)
     }
 
     /// Adds `line` to the hunks, ended with a newline where it had none.
@@ -268,7 +315,7 @@ mod tests {
         }
     }
 
-    fn created(path: &str, text: &str) -> ReportedFileDiff {
+    fn created(path: impl Into<PathBuf>, text: &str) -> ReportedFileDiff {
         ReportedFileDiff {
             change: FileChange::Add { path: path.into() },
             body: ReportedDiffBody::WholeText(text.to_owned()),
@@ -288,11 +335,19 @@ mod tests {
             kept,
             added,
             removed,
+            not_kept: None,
         }
     }
 
-    fn patch(path: &str, patch: &str) -> FilePatch {
-        FilePatch {
+    fn too_large(path: &str, added: u32) -> FileDiffSummary {
+        FileDiffSummary {
+            not_kept: Some(DiffNotKept::TooLarge),
+            ..summary(path, false, added, 0)
+        }
+    }
+
+    fn diff(path: &str, patch: &str) -> FileDiff {
+        FileDiff {
             path: path.into(),
             patch: patch.to_owned(),
         }
@@ -305,10 +360,10 @@ mod tests {
             "diff --git a/x b/x\nindex 1..2\n--- x\n+++ x\n@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn c() {}\n fn d() {}\n@@ -9 +9,2 @@\n-x\n+y\n+z\n",
         )]);
 
-        assert_eq!(kept.files, [summary("src/lib.rs", true, 3, 2)]);
+        assert_eq!(kept.summaries, [summary("src/lib.rs", true, 3, 2)]);
         assert_eq!(
-            kept.patches,
-            [patch(
+            kept.diffs,
+            [diff(
                 "src/lib.rs",
                 "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn c() {}\n fn d() {}\n@@ -9 +9,2 @@\n-x\n+y\n+z\n",
             )]
@@ -327,9 +382,9 @@ mod tests {
             ),
         }]);
 
-        assert_eq!(kept.files, [summary("old.rs", true, 1, 1)]);
+        assert_eq!(kept.summaries, [summary("old.rs", true, 1, 1)]);
         assert_eq!(
-            kept.patches[0].patch,
+            kept.diffs[0].patch,
             "--- a/old.rs\n+++ b/new.rs\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
         );
     }
@@ -339,31 +394,35 @@ mod tests {
         let kept = keep(&[
             created("README.md", "new line\nsecond\n"),
             deleted("obsolete.txt", "gone"),
-            created("empty.txt", ""),
         ]);
 
         assert_eq!(
-            kept.files,
+            kept.summaries,
             [
                 summary("README.md", true, 2, 0),
                 summary("obsolete.txt", true, 0, 1),
-                summary("empty.txt", true, 0, 0),
             ]
         );
         assert_eq!(
-            kept.patches,
+            kept.diffs,
             [
-                patch(
+                diff(
                     "README.md",
                     "--- /dev/null\n+++ b/README.md\n@@ -0,0 +1,2 @@\n+new line\n+second\n"
                 ),
-                patch(
+                diff(
                     "obsolete.txt",
                     "--- a/obsolete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n\\ No newline at end of file\n"
                 ),
-                patch("empty.txt", "--- /dev/null\n+++ b/empty.txt\n"),
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_file_created_or_deleted_has_no_hunk_and_so_no_diff() {
+        let kept = keep(&[created("empty.txt", ""), deleted("blank.txt", "")]);
+
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]
@@ -379,7 +438,7 @@ mod tests {
         }]);
 
         assert_eq!(
-            kept.patches[0].patch,
+            kept.diffs[0].patch,
             "--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+fn main() {}\n"
         );
     }
@@ -403,90 +462,163 @@ mod tests {
             update("kept.rs", "@@ -1 +1 @@\n-a\n+b\n"),
         ]);
 
-        assert_eq!(kept.files, [summary("kept.rs", true, 1, 1)]);
-        assert_eq!(kept.patches.len(), 1);
+        assert_eq!(kept.summaries, [summary("kept.rs", true, 1, 1)]);
+        assert_eq!(kept.diffs.len(), 1);
         assert!(keep(&[update("prose.rs", "private patch")]).is_empty());
     }
 
-    /// A file's patch is `lines` lines of `width` characters, each added.
-    fn created_of(path: &str, lines: usize, width: usize) -> ReportedFileDiff {
-        let line = format!("{}\n", "x".repeat(width - 1));
-        created(path, &line.repeat(lines))
-    }
-
     #[test]
-    fn a_patch_past_the_limit_for_one_file_is_not_kept_and_keeps_its_counts() {
-        // 4,096 lines of 64 characters, each with its sign, is past 256 KiB
-        // once the header and hunk line are written.
+    fn a_path_a_header_line_cannot_carry_keeps_its_counts_alone_and_a_space_is_written_as_is() {
         let kept = keep(&[
-            created_of("large.txt", 4_096, 64),
-            created("small.txt", "a\n"),
+            created("tab\there.txt", "a\n"),
+            created("line\nbreak.txt", "a\nb\n"),
+            created("with space.txt", "a\n"),
         ]);
 
         assert_eq!(
-            kept.files,
+            kept.summaries,
             [
-                summary("large.txt", false, 4_096, 0),
-                summary("small.txt", true, 1, 0)
-            ]
+                summary("tab\there.txt", false, 1, 0),
+                summary("line\nbreak.txt", false, 2, 0),
+                summary("with space.txt", true, 1, 0),
+            ],
+            "no reason is given for a file that keeps its counts alone"
         );
         assert_eq!(
-            kept.patches
-                .iter()
-                .map(|patch| &patch.path)
-                .collect::<Vec<_>>(),
-            [&PathBuf::from("small.txt")]
+            kept.diffs,
+            [diff(
+                "with space.txt",
+                "--- /dev/null\n+++ b/with space.txt\n@@ -0,0 +1 @@\n+a\n"
+            )]
         );
-        // One a little shorter is kept.
-        let kept = keep(&[created_of("large.txt", 4_000, 64)]);
-        assert!(kept.files[0].kept);
-        assert!(kept.patches[0].patch.len() <= MAX_FILE_PATCH_BYTES);
+    }
+
+    /// A path rooted as this platform roots one, and how a header writes it.
+    #[cfg(windows)]
+    const ROOTED: (&str, &str) = (r"C:\work\src\lib.rs", "C:/work/src/lib.rs");
+    #[cfg(not(windows))]
+    const ROOTED: (&str, &str) = ("/work/src/lib.rs", "/work/src/lib.rs");
+
+    #[test]
+    fn a_header_writes_a_rooted_path_with_slashes_between_its_parts() {
+        let (path, written) = ROOTED;
+        let kept = keep(&[ReportedFileDiff {
+            change: FileChange::Update {
+                path: path.into(),
+                moved_to: None,
+            },
+            body: ReportedDiffBody::Hunks("@@ -1 +1 @@\n-a\n+b\n".to_owned()),
+        }]);
+
+        assert_eq!(kept.diffs[0].path, PathBuf::from(path), "named as reported");
+        assert_eq!(
+            kept.diffs[0].patch,
+            format!("--- a/{written}\n+++ b/{written}\n@@ -1 +1 @@\n-a\n+b\n")
+        );
+    }
+
+    /// The length of the patch `reported` builds, kept or not.
+    fn patch_length(reported: &ReportedFileDiff) -> usize {
+        Built::of(reported)
+            .and_then(|built| built.text)
+            .expect("the report builds a patch")
+            .len()
+    }
+
+    /// A created file named `path` whose patch is exactly `length` bytes:
+    /// one line, as long as its header and hunk line leave room for.
+    fn created_of_length(path: &str, length: usize) -> ReportedFileDiff {
+        // The patch of a one-character line is everything around it, and
+        // the character and its newline.
+        let around = patch_length(&created(path, "x\n")) - 2;
+        let reported = created(path, &format!("{}\n", "x".repeat(length - around - 1)));
+        assert_eq!(patch_length(&reported), length);
+        reported
     }
 
     #[test]
-    fn files_past_the_limit_for_one_file_change_in_their_order_are_not_kept() {
-        // Each about 250 KiB: four fit within 1 MiB, the fifth does not, and
-        // a short one after it still does.
-        let reported = (1..=5)
-            .map(|file| created_of(&format!("{file}.txt"), 4_000, 64))
-            .chain([created("short.txt", "a\n")])
-            .collect::<Vec<_>>();
-
-        let kept = keep(&reported);
+    fn a_patch_of_exactly_the_limit_for_one_file_is_kept_and_one_byte_longer_is_not() {
+        let kept = keep(&[
+            created_of_length("exact.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("longer.txt", MAX_FILE_PATCH_BYTES + 1),
+        ]);
 
         assert_eq!(
-            kept.files
+            kept.summaries,
+            [summary("exact.txt", true, 1, 0), too_large("longer.txt", 1)]
+        );
+        assert_eq!(kept.diffs.len(), 1);
+    }
+
+    #[test]
+    fn files_reaching_exactly_the_limit_for_one_file_change_are_kept_and_one_byte_more_is_not() {
+        // Three files at the limit for one file, and a fourth 100 bytes
+        // short of it, leave 100 bytes of the File Change's limit.
+        let filled = [
+            created_of_length("1.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("2.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("3.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("4.txt", MAX_FILE_PATCH_BYTES - 100),
+        ];
+        assert_eq!(MAX_FILE_PATCH_BYTES * 4, MAX_FILE_CHANGE_PATCH_BYTES);
+
+        let fits = keep(&[filled.to_vec(), vec![created_of_length("5.txt", 100)]].concat());
+        assert!(
+            fits.summaries.iter().all(|file| file.kept),
+            "{:?}",
+            fits.summaries
+        );
+        assert_eq!(
+            fits.diffs
                 .iter()
-                .map(|file| (file.path.to_string_lossy().into_owned(), file.kept))
-                .collect::<Vec<_>>(),
-            [
-                ("1.txt".to_owned(), true),
-                ("2.txt".to_owned(), true),
-                ("3.txt".to_owned(), true),
-                ("4.txt".to_owned(), true),
-                ("5.txt".to_owned(), false),
-                ("short.txt".to_owned(), true),
+                .map(|diff| diff.patch.len())
+                .sum::<usize>(),
+            MAX_FILE_CHANGE_PATCH_BYTES
+        );
+
+        let over = keep(
+            &[
+                filled.to_vec(),
+                vec![
+                    created_of_length("5.txt", 101),
+                    // A later one that fits what is left is still kept.
+                    created_of_length("6.txt", 100),
+                ],
             ]
+            .concat(),
         );
+        assert_eq!(over.summaries[4], too_large("5.txt", 1));
+        assert!(over.summaries[5].kept);
         assert_eq!(
-            kept.files[4].added, 4_000,
-            "a file not kept keeps its counts"
+            over.diffs
+                .iter()
+                .map(|diff| diff.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["1.txt", "2.txt", "3.txt", "4.txt", "6.txt"]
         );
-        let total = kept
-            .patches
-            .iter()
-            .map(|patch| patch.patch.len())
-            .sum::<usize>();
-        assert!(total <= MAX_FILE_CHANGE_PATCH_BYTES, "{total}");
+    }
+
+    #[test]
+    fn a_file_too_large_on_its_own_counts_toward_nothing() {
+        let kept = keep(&[
+            created_of_length("large.txt", MAX_FILE_PATCH_BYTES + 1),
+            created_of_length("1.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("2.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("3.txt", MAX_FILE_PATCH_BYTES),
+            created_of_length("4.txt", MAX_FILE_PATCH_BYTES),
+        ]);
+
+        assert_eq!(kept.summaries[0], too_large("large.txt", 1));
+        assert!(kept.summaries[1..].iter().all(|file| file.kept));
     }
 
     #[test]
     fn a_hunk_the_text_ends_inside_of_is_kept_as_far_as_it_goes() {
         let kept = keep(&[update("short.rs", "@@ -1,3 +1,3 @@\n a\n-b\n+c")]);
 
-        assert_eq!(kept.files, [summary("short.rs", true, 1, 1)]);
+        assert_eq!(kept.summaries, [summary("short.rs", true, 1, 1)]);
         assert_eq!(
-            kept.patches[0].patch,
+            kept.diffs[0].patch,
             "--- a/short.rs\n+++ b/short.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n"
         );
     }

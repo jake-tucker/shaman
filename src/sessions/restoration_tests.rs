@@ -913,7 +913,6 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         subagent_identity: None,
         brokered: false,
         moved_from: None,
-        file_diffs: HashMap::new(),
     }
 }
 

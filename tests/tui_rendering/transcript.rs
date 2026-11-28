@@ -1109,7 +1109,7 @@ fn file_change_activities_render_active_successful_failed_and_stopped_states_at_
                     moved_to: None,
                 },
             ],
-            diffs: None,
+            diff_summary: None,
         };
         let mut application = connected_application(workspace.path());
         ungroup(&mut application);
@@ -1161,7 +1161,7 @@ fn a_long_file_change_row_end_truncates_instead_of_wrapping() {
             path: "src/this/is/a/very/long/path/to/a/file/whose/name/does/not/fit.rs".into(),
             moved_to: None,
         }],
-        diffs: None,
+        diff_summary: None,
     };
     let mut application = connected_application(workspace.path());
     ungroup(&mut application);
@@ -3479,7 +3479,7 @@ fn file_change_activities_fold_past_the_path_budget_and_expand_on_click() {
                 path: format!("src/file{change}.rs").into(),
             })
             .collect(),
-        diffs: None,
+        diff_summary: None,
     };
     let mut application = connected_application(workspace.path());
     ungroup(&mut application);
@@ -6401,7 +6401,7 @@ fn command_run_snapshot(
                 changes: vec![FileChange::Add {
                     path: "src/new.rs".into(),
                 }],
-                diffs: None,
+                diff_summary: None,
             },
             RunEntry::Status(text) => Activity::Status {
                 id: ActivityId::new(),

@@ -824,7 +824,7 @@ mod tests {
             turn_id,
             status: ActivityStatus::Active,
             changes: Vec::new(),
-            diffs: None,
+            diff_summary: None,
         };
         let streaming = Message {
             id: MessageId::new(),
@@ -880,7 +880,7 @@ mod tests {
             turn_id,
             status: ActivityStatus::Active,
             changes: Vec::new(),
-            diffs: None,
+            diff_summary: None,
         };
         let tool_call = Activity::ToolCall {
             id: ActivityId::new(),

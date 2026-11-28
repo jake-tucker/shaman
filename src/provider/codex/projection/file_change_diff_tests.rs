@@ -1,30 +1,33 @@
-//! Codex's reports of a File Change, as its app-server writes them, through
-//! the adapter to the patches the Server keeps (ADR-0085).
+//! Codex's reports of File Changes, as its app-server writes them, through
+//! the adapter to the diffs the Server keeps (ADR-0085).
 //!
-//! The reports are in the shape of Codex's `FileUpdateChange` at the pinned
-//! reference: an update's `diff` is the hunks `similar` writes with one line
-//! of context and no header, `Moved to:` and its path after them where the
-//! file moved, and a created or deleted file's `diff` is its whole text
-//! (`convert_patch_changes` in `app-server-protocol/src/protocol/item_builders.rs`).
+//! The reports are the fixtures in `tests/fixtures/codex_file_changes`, one
+//! Turn's stdout a file beside the diffs it is expected to give. None is a
+//! capture of a live Codex: each was written from Codex's source at the
+//! pinned reference, as that directory's README says, and a capture can be
+//! dropped in beside them without changing this test.
+
+use std::{collections::BTreeMap, path::Path};
 
 use serde_json::{Value, json};
 
-use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff, keep};
-use crate::protocol::{
-    AgentSelection, FileChange, FileDiffSummary, FilePatch, ModelId, ProviderId,
-};
-use crate::provider::{ProviderEvent, ProviderFileChangeStatus};
+use crate::file_diffs::{KeptDiffs, ReportedFileDiff, keep};
+use crate::protocol::{AgentSelection, ModelId, ProviderId};
+use crate::provider::{ProviderActivityId, ProviderEvent, ProviderFileChangeStatus};
 
 use super::super::transport::decode_notification;
 use super::{NativeCorrelation, project_native_notification};
 
-const THREAD: &str = "019a-thread";
-const TURN: &str = "019a-turn";
-const ITEM: &str = "call_patch";
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/codex_file_changes"
+);
 
-fn turn() -> NativeCorrelation {
+/// A correlation holding the native Turn `turn` of the thread `thread` at
+/// work, as it stands once `turn/start` is answered.
+fn turn(thread: &str, turn: &str) -> NativeCorrelation {
     let mut correlation = NativeCorrelation::new(
-        THREAD.to_owned(),
+        thread.to_owned(),
         ModelId::new("gpt-fixture"),
         Default::default(),
         Default::default(),
@@ -32,7 +35,7 @@ fn turn() -> NativeCorrelation {
     correlation.begin_turn_start().expect("claim the Turn slot");
     correlation
         .finish_turn_start(
-            Ok(TURN.to_owned()),
+            Ok(turn.to_owned()),
             AgentSelection {
                 provider: ProviderId::new("codex"),
                 model: ModelId::new("gpt-fixture"),
@@ -43,232 +46,120 @@ fn turn() -> NativeCorrelation {
     correlation
 }
 
-/// What the adapter makes of one notification Codex wrote as `method` with
-/// `params`.
-fn reported(
-    correlation: &mut NativeCorrelation,
-    method: &str,
-    params: Value,
-) -> Vec<ProviderEvent> {
-    let Some(notification) = decode_notification(method, Some(&params)).expect("decode") else {
-        return Vec::new();
-    };
-    project_native_notification(correlation, notification)
-        .expect("project the notification")
-        .into_iter()
-        .map(|attributed| attributed.event)
-        .collect()
+/// What one File Change's reports came to, as its expected file spells it.
+#[derive(Default)]
+struct Reported {
+    proposed: Option<Value>,
+    settled: Option<&'static str>,
+    reported: Option<Value>,
 }
 
-fn file_change_item(status: &str, changes: Value) -> Value {
-    json!({
-        "threadId": THREAD,
-        "turnId": TURN,
-        "item": { "type": "fileChange", "id": ITEM, "changes": changes, "status": status },
-    })
+fn kept(diffs: &[ReportedFileDiff]) -> Value {
+    let KeptDiffs { summaries, diffs } = keep(diffs);
+    json!({ "summaries": summaries, "diffs": diffs })
 }
 
-/// The changes of one `apply_patch` call as Codex reports them before it
-/// writes them: an update that moves the file, a created file and a
-/// deleted one, sorted by path as Codex sorts them.
-fn proposed_changes() -> Value {
-    json!([
-        {
-            "path": "/work/README.md",
-            "kind": { "type": "add" },
-            "diff": "# Notes\nnew line\n",
-        },
-        {
-            "path": "/work/obsolete.txt",
-            "kind": { "type": "delete" },
-            "diff": "stale\n",
-        },
-        {
-            "path": "/work/src/lib.rs",
-            "kind": { "type": "update", "move_path": "/work/src/core.rs" },
-            "diff": "@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn b() -> u8 { 1 }\n fn c() {}\n@@ -9 +9,2 @@\n-}\n+    tail();\n+}\n\n\nMoved to: /work/src/core.rs",
-        },
-    ])
-}
-
-fn expected_patches() -> Vec<FilePatch> {
-    vec![
-        FilePatch {
-            path: "/work/README.md".into(),
-            patch: "--- /dev/null\n+++ b//work/README.md\n@@ -0,0 +1,2 @@\n+# Notes\n+new line\n"
-                .to_owned(),
-        },
-        FilePatch {
-            path: "/work/obsolete.txt".into(),
-            patch: "--- a//work/obsolete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-stale\n".to_owned(),
-        },
-        FilePatch {
-            path: "/work/src/lib.rs".into(),
-            patch: "--- a//work/src/lib.rs\n+++ b//work/src/core.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn b() -> u8 { 1 }\n fn c() {}\n@@ -9 +9,2 @@\n-}\n+    tail();\n+}\n"
-                .to_owned(),
-        },
-    ]
-}
-
-fn proposed(events: &[ProviderEvent]) -> Option<&[ReportedFileDiff]> {
-    events.iter().find_map(|event| match event {
-        ProviderEvent::FileChangeProposed { diffs, .. } => Some(diffs.as_slice()),
-        _ => None,
-    })
-}
-
-#[test]
-fn a_started_file_change_proposes_its_diffs_and_the_completed_one_reports_them_made() {
-    let mut correlation = turn();
-
-    let started = reported(
-        &mut correlation,
-        "item/started",
-        file_change_item("inProgress", proposed_changes()),
-    );
-    assert!(matches!(
-        started.first(),
-        Some(ProviderEvent::FileChangeStarted { changes, .. }) if changes.len() == 3
-    ));
-    let diffs = proposed(&started).expect("the started item proposes its diffs");
-    assert_eq!(
-        diffs[2],
-        ReportedFileDiff {
-            change: FileChange::Update {
-                path: "/work/src/lib.rs".into(),
-                moved_to: Some("/work/src/core.rs".into()),
-            },
-            body: ReportedDiffBody::Hunks(
-                proposed_changes()[2]["diff"].as_str().unwrap().to_owned()
-            ),
-        }
-    );
-    let kept = keep(diffs);
-    assert_eq!(kept.patches, expected_patches());
-    assert_eq!(
-        kept.files,
-        [
-            FileDiffSummary {
-                path: "/work/README.md".into(),
-                kept: true,
-                added: 2,
-                removed: 0,
-            },
-            FileDiffSummary {
-                path: "/work/obsolete.txt".into(),
-                kept: true,
-                added: 0,
-                removed: 1,
-            },
-            FileDiffSummary {
-                path: "/work/src/lib.rs".into(),
-                kept: true,
-                added: 3,
-                removed: 2,
-            },
-        ]
-    );
-
-    // What Codex streams while the model is still writing the patch carries
-    // its paths, and no diff.
-    let streamed = reported(
-        &mut correlation,
-        "item/fileChange/patchUpdated",
-        json!({
-            "threadId": THREAD, "turnId": TURN, "itemId": ITEM,
-            "changes": proposed_changes(),
-        }),
-    );
-    assert!(proposed(&streamed).is_none(), "{streamed:?}");
-
-    // Codex's diff of the whole Turn is dropped.
-    assert!(
-        decode_notification(
-            "turn/diff/updated",
-            Some(&json!({ "threadId": THREAD, "turnId": TURN, "diff": "diff --git a/x b/x\n" })),
-        )
-        .expect("decode")
-        .is_none()
-    );
-
-    let mut made = proposed_changes();
-    made[0]["diff"] = json!("# Notes\nnew line\nmore\n");
-    let completed = reported(
-        &mut correlation,
-        "item/completed",
-        file_change_item("completed", made),
-    );
-    let Some(ProviderEvent::FileChangeCompleted {
-        status: ProviderFileChangeStatus::Completed,
-        diffs: Some(diffs),
-        ..
-    }) = completed.last()
-    else {
-        panic!("the completed item reports its diffs made: {completed:?}");
-    };
-    let kept = keep(diffs);
-    assert_eq!(
-        kept.patches[0].patch,
-        "--- /dev/null\n+++ b//work/README.md\n@@ -0,0 +1,3 @@\n+# Notes\n+new line\n+more\n"
-    );
-    assert_eq!(kept.patches[1..], expected_patches()[1..]);
-}
-
-#[test]
-fn a_declined_file_change_settles_as_not_made() {
-    let mut correlation = turn();
-    reported(
-        &mut correlation,
-        "item/started",
-        file_change_item("inProgress", proposed_changes()),
-    );
-
-    let declined = reported(
-        &mut correlation,
-        "item/completed",
-        file_change_item("declined", proposed_changes()),
-    );
-
-    assert!(
-        matches!(
-            declined.last(),
-            Some(ProviderEvent::FileChangeCompleted {
-                status: ProviderFileChangeStatus::Failed,
-                ..
-            })
-        ),
-        "{declined:?}"
-    );
-}
-
-#[test]
-fn a_commands_edits_get_no_diff() {
-    let mut correlation = turn();
-    let command = |status: &str| {
-        json!({
-            "threadId": THREAD, "turnId": TURN,
-            "item": {
-                "type": "commandExecution", "id": "call_sed",
-                "command": "sed -i 's/a/b/' src/lib.rs", "cwd": "/work",
-                "status": status, "aggregatedOutput": "", "exitCode": 0,
-            },
+/// Every notification of the Turn `path` holds, through the adapter: what
+/// each File Change, by its item's id, proposed, how it settled and what it
+/// reported then.
+fn run(path: &Path) -> Value {
+    let notifications = std::fs::read_to_string(path)
+        .expect("read the fixture")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("each line is JSON"))
+        // A response or a request carries an id; a notification does not.
+        .filter(|message| message.get("id").is_none())
+        .filter_map(|message| {
+            Some((
+                message["method"].as_str()?.to_owned(),
+                message["params"].clone(),
+            ))
         })
-    };
+        .collect::<Vec<_>>();
+    let (thread, turn_id) = notifications
+        .iter()
+        .find_map(|(_, params)| Some((params["threadId"].as_str()?, params["turnId"].as_str()?)))
+        .expect("the Turn names its thread and Turn");
+    let mut correlation = turn(thread, turn_id);
+    let mut by_item = Vec::<(ProviderActivityId, String, Reported)>::new();
+    for (method, params) in &notifications {
+        let item = params["item"]["id"]
+            .as_str()
+            .or(params["itemId"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let Some(notification) = decode_notification(method, Some(params)).expect("decode") else {
+            continue;
+        };
+        for event in project_native_notification(&mut correlation, notification)
+            .expect("project the notification")
+        {
+            let activity_id = match &event.event {
+                ProviderEvent::FileChangeStarted { activity_id, .. }
+                | ProviderEvent::FileChangeProposed { activity_id, .. }
+                | ProviderEvent::FileChangeCompleted { activity_id, .. } => activity_id.clone(),
+                _ => continue,
+            };
+            let position = by_item
+                .iter()
+                .position(|(id, _, _)| *id == activity_id)
+                .unwrap_or_else(|| {
+                    by_item.push((activity_id, item.clone(), Reported::default()));
+                    by_item.len() - 1
+                });
+            let reported = &mut by_item[position].2;
+            match event.event {
+                ProviderEvent::FileChangeProposed { diffs, .. } => {
+                    reported.proposed = Some(kept(&diffs));
+                }
+                ProviderEvent::FileChangeCompleted { status, diffs, .. } => {
+                    reported.settled = Some(match status {
+                        ProviderFileChangeStatus::Completed => "completed",
+                        ProviderFileChangeStatus::Failed => "failed",
+                        ProviderFileChangeStatus::Interrupted => "interrupted",
+                    });
+                    reported.reported = diffs.as_deref().map(kept);
+                }
+                _ => {}
+            }
+        }
+    }
+    let outcome = by_item
+        .into_iter()
+        .map(|(_, item, reported)| {
+            (
+                item,
+                json!({
+                    "proposed": reported.proposed,
+                    "settled": reported.settled,
+                    "reported": reported.reported,
+                }),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    json!(outcome)
+}
 
-    let events = [
-        reported(&mut correlation, "item/started", command("inProgress")),
-        reported(&mut correlation, "item/completed", command("completed")),
-    ]
-    .concat();
-
-    assert!(!events.is_empty());
-    assert!(
-        events.iter().all(|event| !matches!(
-            event,
-            ProviderEvent::FileChangeStarted { .. }
-                | ProviderEvent::FileChangeProposed { .. }
-                | ProviderEvent::FileChangeCompleted { .. }
-        )),
-        "{events:?}"
-    );
+#[test]
+fn codexs_reports_of_file_changes_reach_the_diffs_expected() {
+    let mut fixtures = std::fs::read_dir(FIXTURES)
+        .expect("read the fixtures")
+        .map(|entry| entry.expect("a fixture").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
+        .collect::<Vec<_>>();
+    fixtures.sort();
+    assert!(fixtures.len() >= 3, "{fixtures:?}");
+    for fixture in fixtures {
+        let expected_path = fixture.with_extension("expected.json");
+        let expected: Value = serde_json::from_str(
+            &std::fs::read_to_string(&expected_path)
+                .unwrap_or_else(|error| panic!("{}: {error}", expected_path.display())),
+        )
+        .expect("the expected diffs are JSON");
+        assert_eq!(run(&fixture), expected, "{}", fixture.display());
+    }
 }

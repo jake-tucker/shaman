@@ -423,15 +423,15 @@ impl ValidatedChanges {
                     };
                     *current_status = *status;
                 }
-                SessionChange::FileChangeDiffsChanged { diffs, .. } => {
+                SessionChange::FileChangeDiffSummaryChanged { diff_summary, .. } => {
                     let Activity::FileChange {
-                        diffs: current_diffs,
+                        diff_summary: current,
                         ..
                     } = &mut next.activities[resolved()]
                     else {
                         unreachable!("{RESOLVED}");
                     };
-                    *current_diffs = Some(diffs.clone());
+                    *current = Some(diff_summary.clone());
                 }
                 SessionChange::ToolCallInputChanged {
                     input,
@@ -1253,7 +1253,7 @@ impl<'a> Validation<'a> {
                 }
                 Some(index)
             }
-            SessionChange::FileChangeDiffsChanged { activity_id, .. } => {
+            SessionChange::FileChangeDiffSummaryChanged { activity_id, .. } => {
                 let (index, standing) = self.activity(activity_id)?;
                 let ActivityStanding::FileChange { status } = standing else {
                     bail!("Session update changed diffs on a different Activity kind");

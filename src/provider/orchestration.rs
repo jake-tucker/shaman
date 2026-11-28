@@ -6793,7 +6793,7 @@ fn project_provider_event(
                                     turn_id: active.turn_id,
                                     status: ActivityStatus::Active,
                                     changes,
-                                    diffs: None,
+                                    diff_summary: None,
                                 },
                             },
                         )

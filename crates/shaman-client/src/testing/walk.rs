@@ -278,8 +278,8 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         },
         "read_session" => commands.read_session(session).await,
         "context_breakdown" => commands.context_breakdown(session).await,
-        "file_change_patches" => {
-            commands.file_change_patches(session, crate::protocol::ActivityId::new()).await
+        "file_change_diffs" => {
+            commands.file_change_diffs(session, crate::protocol::ActivityId::new()).await
         },
         "delete_session" => commands.delete_session(session).await,
         "settle_session" => commands.settle_session(session, true).await,

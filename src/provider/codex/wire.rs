@@ -1275,7 +1275,7 @@ enum NativeFileChangeKind {
     Update {
         // Codex's `PatchChangeKind` renames its variants and not their
         // fields, so it writes `move_path`.
-        #[serde(default, alias = "movePath")]
+        #[serde(default)]
         move_path: Option<PathBuf>,
     },
 }

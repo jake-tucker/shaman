@@ -400,6 +400,8 @@ impl SessionStoreState {
             snapshot.activities = Vec::new();
             snapshot.transcript = Vec::new();
             snapshot.attachments = Vec::new();
+            // Saved by now, and read from storage once asked for.
+            record.file_diffs = Default::default();
             record.unsaved = Unsaved::unheld();
             // A deferred Session publishes nothing pending; it is judged
             // again once read back in.

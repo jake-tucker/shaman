@@ -937,13 +937,13 @@ impl ManagedClient {
 
     /// The patches the Session's File Change `activity_id` keeps: none from
     /// a Server from before it kept any (ADR-0085).
-    pub async fn file_change_patches(
+    pub async fn file_change_diffs(
         &self,
         session_id: SessionId,
         activity_id: crate::protocol::ActivityId,
-    ) -> Result<crate::protocol::FileChangePatches> {
+    ) -> Result<crate::protocol::FileChangeDiffs> {
         self.session_commands()
-            .file_change_patches(session_id, activity_id)
+            .file_change_diffs(session_id, activity_id)
             .await
     }
 
@@ -1323,13 +1323,13 @@ impl OutlookClient {
     /// The patches the Session's File Change `activity_id` keeps, on the
     /// Server this Outlook names: none from a Server from before it kept any
     /// (ADR-0085).
-    pub async fn file_change_patches(
+    pub async fn file_change_diffs(
         &self,
         session_id: SessionId,
         activity_id: crate::protocol::ActivityId,
-    ) -> Result<crate::protocol::FileChangePatches> {
+    ) -> Result<crate::protocol::FileChangeDiffs> {
         self.commands
-            .file_change_patches(session_id, activity_id)
+            .file_change_diffs(session_id, activity_id)
             .await
     }
 

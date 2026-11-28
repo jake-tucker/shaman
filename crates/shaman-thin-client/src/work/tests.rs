@@ -510,7 +510,7 @@ fn a_file_change_shows_the_paths_it_touched_and_no_diff() {
                 path: elsewhere.clone(),
             },
         ],
-        diffs: None,
+        diff_summary: None,
     });
     let work = built.work(turn);
     let listed = row_of(&work, 0);
@@ -554,7 +554,7 @@ fn a_file_change_shows_the_paths_it_touched_and_no_diff() {
                 path,
                 moved_to: None,
             }],
-            diffs: None,
+            diff_summary: None,
         };
         assert_eq!(
             row(&change, &workspace(), REMOTE).title,
@@ -1405,7 +1405,7 @@ fn a_windows_servers_paths_are_shown_from_where_the_session_works_on_every_platf
                 path: PathBuf::from(r"D:\elsewhere\notes.md"),
             },
         ],
-        diffs: None,
+        diff_summary: None,
     });
     let work = built.work(turn);
     assert_eq!(row_of(&work, 0).line.as_deref(), Some(r"in crates\relay"));

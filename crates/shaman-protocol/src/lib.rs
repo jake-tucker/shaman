@@ -3958,7 +3958,7 @@ pub enum Activity {
         /// and asked for by its id (ADR-0085); absent where it keeps none,
         /// as for one recorded before it kept any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        diffs: Option<FileChangeDiffs>,
+        diff_summary: Option<FileChangeDiffSummary>,
     },
     /// One use of a Tool that no more specific Activity records. A failure
     /// is a Failed row whose `output` carries the Provider's error text.
@@ -4916,7 +4916,7 @@ mod newer_kind_tests {
                 turn_id,
                 status: ActivityStatus::Active,
                 changes: Vec::new(),
-                diffs: None,
+                diff_summary: None,
             },
             Activity::ToolCall {
                 id: id(),
@@ -7553,9 +7553,9 @@ pub enum SessionChange {
     /// What a File Change's Activity says of its diffs, in place of what it
     /// said before: the patches the Server keeps for it have changed, and a
     /// Client holding them asks again.
-    FileChangeDiffsChanged {
+    FileChangeDiffSummaryChanged {
         activity_id: ActivityId,
-        diffs: FileChangeDiffs,
+        diff_summary: FileChangeDiffSummary,
     },
     /// A Tool Call's input, rendered once the Provider sent it, in place of
     /// whatever the row held before.
