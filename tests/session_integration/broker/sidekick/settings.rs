@@ -172,6 +172,9 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             .iter()
             .find(|row| row["key"] == json!(setting.key))
             .expect("listed")["governs"];
+        // Spelled again here rather than read off `SettingScope::governs`,
+        // so the words a Sidekick is told are held by this test, not by
+        // the code under it.
         let declared = match setting.scope {
             SettingScope::Client { only: None } => "every_client",
             SettingScope::Client {

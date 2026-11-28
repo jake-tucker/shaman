@@ -4628,9 +4628,11 @@ mod tests {
     }
 
     /// Which Client each Client Setting governs is declared, never read off
-    /// its key: the TUI's are those measuring in columns or working around
-    /// something a terminal lacks, the desktop app's are its row density and
-    /// its Notifications, and every other governs every Client.
+    /// its key. The TUI's are the eight the spec names (B5 of #824): most
+    /// measure in columns or work around something a terminal lacks, and
+    /// the theme and the landing page are the TUI's because the desktop app
+    /// paints its own and draws no banner. The desktop app's are its row
+    /// density and its Notifications, and every other governs every Client.
     #[test]
     fn a_client_setting_governs_every_client_unless_it_declares_the_tui_or_the_desktop_app() {
         let governing = |scope: SettingScope| {

@@ -47,7 +47,7 @@ use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
 use crate::{
-    protocol::{ClientKind, SettingMutation, SettingScope, SettingsSnapshot},
+    protocol::{SettingMutation, SettingsSnapshot},
     server::operations::SettingChanged,
     settings::{
         self, SCHEMA, SettingDescriptor, SettingGroup, SettingsMutationError, SidekickAccess,
@@ -102,11 +102,11 @@ pub(super) const DESCRIBE_SETTING_DESCRIPTION: &str = concat!(
      \"label\", what \
      Shaman's settings panel calls it; \"description\", what choosing between its \
      values means; \"group\", the panel's tab it is on; \"scope\", \"client\" for \
-     a Setting governing how a Client presents Shaman, which is the same for every \
-     Client attached to this server, or \"server\" for one governing this server \
-     or its Providers; \"governs\", as list_settings gives it; \"value\", the \
-     value in force, and \"default\", Shaman's \
-     built-in one, each as a Config Document spells it and set_setting takes it; \
+     a Setting governing how a Client presents Shaman, whose one value every \
+     Client attached to this server shares, though only those \"governs\" names \
+     follow it, or \"server\" for one governing this server or its Providers; \
+     \"governs\", as list_settings gives it; \"value\", the value in force, and \
+     \"default\", Shaman's built-in one, each as a Config Document spells it and set_setting takes it; \
      \"pinned\", true where the user's Config Document pins the value rather than \
      leaving the default in force; \"accepts\", what it takes, each string quoted \
      and true, false and numbers bare, as set_setting's \"value\" is typed — an \
@@ -284,7 +284,7 @@ fn listing(snapshot: &SettingsSnapshot, group: Option<SettingGroup>) -> SettingL
             .map(|descriptor| ListedSetting {
                 key: descriptor.key,
                 value: descriptor.value(&snapshot.settings),
-                governs: governs(descriptor.scope),
+                governs: descriptor.scope.governs(),
             })
             .collect(),
     }
@@ -301,31 +301,13 @@ fn described(
         label: descriptor.label,
         description: descriptor.description,
         group: descriptor.group.name(),
-        scope: match descriptor.scope {
-            SettingScope::Client { .. } => "client",
-            SettingScope::Server => "server",
-        },
-        governs: governs(descriptor.scope),
+        scope: descriptor.scope.name(),
+        governs: descriptor.scope.governs(),
         value: descriptor.value(&snapshot.settings),
         default: descriptor.value(&Default::default()),
         pinned: is_pinned(descriptor, snapshot),
         accepts: descriptor.expected(),
         settable: descriptor.sidekick == SidekickAccess::ReadAndChange,
-    }
-}
-
-/// What a Setting of `scope` governs, as a Sidekick is told it: which kind of
-/// Client for a Client Setting, or the server.
-fn governs(scope: SettingScope) -> &'static str {
-    match scope {
-        SettingScope::Client { only: None } => "every_client",
-        SettingScope::Client {
-            only: Some(ClientKind::Tui),
-        } => "tui",
-        SettingScope::Client {
-            only: Some(ClientKind::Desktop),
-        } => "desktop",
-        SettingScope::Server => "server",
     }
 }
 
@@ -672,7 +654,12 @@ mod tests {
                 .position(|key| *key == descriptor.key)
                 .expect("listed")];
             assert_eq!(row.value, descriptor.value(&in_force.settings));
-            assert_eq!(row.governs, governs(descriptor.scope), "{}", descriptor.key);
+            assert_eq!(
+                row.governs,
+                descriptor.scope.governs(),
+                "{}",
+                descriptor.key
+            );
             let described = described(description.expect("described"), &in_force);
             assert_eq!(
                 (
@@ -691,11 +678,8 @@ mod tests {
                     descriptor.label,
                     descriptor.description,
                     descriptor.group.name(),
-                    match descriptor.scope {
-                        SettingScope::Client { .. } => "client",
-                        SettingScope::Server => "server",
-                    },
-                    governs(descriptor.scope),
+                    descriptor.scope.name(),
+                    descriptor.scope.governs(),
                     &descriptor.value(&EffectiveSettings::default()),
                     &descriptor.value(&EffectiveSettings::default()),
                     false,

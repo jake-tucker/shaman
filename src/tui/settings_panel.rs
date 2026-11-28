@@ -9,9 +9,9 @@
 //! Five tabs split the listing. Appearance, General, Source Control and Experimental are the
 //! schema filtered to their own group, so a Setting added to any appears with
 //! no work, save one governing the desktop app alone: a TUI lists and offers
-//! only the Settings that govern it. Providers is hand-built from the built-in Provider list rather than
-//! from the schema: one row per Provider, always and in the built-in order,
-//! each row standing for that Provider's Enablement. Which tab a Setting lands
+//! only the Settings that govern it. Providers is hand-built from the built-in
+//! Provider list rather than from the schema: one row per Provider, always and
+//! in the built-in order, each row standing for that Provider's Enablement. Which tab a Setting lands
 //! on is the Setting's own declaration in the schema, so the panel maps groups
 //! to tabs and invents no grouping of its own.
 //!

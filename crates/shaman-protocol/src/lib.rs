@@ -1533,6 +1533,30 @@ impl SettingScope {
         only: Some(ClientKind::Desktop),
     };
 
+    /// The scope's name where a Setting is described in words rather than
+    /// drawn, which is what a Sidekick is told of it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Client { .. } => "client",
+            Self::Server => "server",
+        }
+    }
+
+    /// What a Setting of this scope governs, named as a Sidekick is told it:
+    /// which kind of Client for a Client Setting, or the server.
+    pub fn governs(self) -> &'static str {
+        match self {
+            Self::Client { only: None } => "every_client",
+            Self::Client {
+                only: Some(ClientKind::Tui),
+            } => "tui",
+            Self::Client {
+                only: Some(ClientKind::Desktop),
+            } => "desktop",
+            Self::Server => "server",
+        }
+    }
+
     /// Whether a Client of kind `client` lists and offers a Setting of this
     /// scope: every Server Setting, since each Client changes the Server it
     /// attaches to, and a Client Setting that governs it. A reader never meets
@@ -2164,8 +2188,9 @@ pub struct NotificationSettings {
     pub events: NotificationEvents,
 }
 
-/// How a Client's Aside begins, its width in the TUI alone. Both are launch Settings: the Aside adopts them
-/// once, and the reader's own showing, hiding, and dragging rule after that.
+/// How a Client's Aside begins, its width in the TUI alone. Both are launch
+/// Settings: the Aside adopts them once, and the reader's own showing,
+/// hiding, and dragging rule after that.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AsideSettings {
