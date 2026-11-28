@@ -22,8 +22,8 @@
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        AppearanceMode, ClaudePermissionMode, FoldPosture, SettingMutation,
-        SettingsDiagnosticSeverity, SettingsSnapshot,
+        AppearanceMode, ClaudePermissionMode, ClientKind, FoldPosture, SettingMutation,
+        SettingScope, SettingsDiagnosticSeverity, SettingsSnapshot,
     },
     settings::{SCHEMA, SettingDescriptor, SidekickAccess},
 };
@@ -161,9 +161,43 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     );
     assert!(
         rows.iter()
-            .all(|row| row.as_object().map(|row| row.len()) == Some(2)),
-        "each row is a key and a value, no more: {rows:?}"
+            .all(|row| row.as_object().map(|row| row.len()) == Some(3)),
+        "each row is a key, a value and what it governs, no more: {rows:?}"
     );
+    for setting in SCHEMA
+        .iter()
+        .filter(|setting| setting.sidekick != SidekickAccess::Hidden)
+    {
+        let governs = &rows
+            .iter()
+            .find(|row| row["key"] == json!(setting.key))
+            .expect("listed")["governs"];
+        let declared = match setting.scope {
+            SettingScope::Client { only: None } => "every_client",
+            SettingScope::Client {
+                only: Some(ClientKind::Tui),
+            } => "tui",
+            SettingScope::Client {
+                only: Some(ClientKind::Desktop),
+            } => "desktop",
+            SettingScope::Server => "server",
+        };
+        assert_eq!(governs, &json!(declared), "{}", setting.key);
+    }
+    for (key, value, governs) in [
+        ("sidebar.rowDensity", json!("detailed"), "desktop"),
+        ("notifications.events", json!("all"), "desktop"),
+        ("appearance.showIcons", json!(false), "tui"),
+        ("appearance.mode", json!("dark"), "every_client"),
+        ("broker.maxDepth", json!(3), "server"),
+    ] {
+        assert_eq!(
+            rows.iter().find(|row| row["key"] == json!(key)),
+            Some(&json!({ "key": key, "value": value, "governs": governs })),
+            "a Sidekick is told of every Setting and which Client it governs, the desktop \
+             app's among them"
+        );
+    }
     assert_eq!(listed_value(&rows, "appearance.mode"), &json!("dark"));
     assert_eq!(
         listed_value(&rows, "appearance.theme"),
@@ -181,10 +215,10 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     assert_eq!(
         list_settings(&mut sidekick, json!({ "group": "appearance" })).await,
         vec![
-            json!({ "key": "appearance.theme", "value": "panda" }),
-            json!({ "key": "appearance.mode", "value": "dark" }),
-            json!({ "key": "appearance.landingPage", "value": "Minimal" }),
-            json!({ "key": "appearance.showIcons", "value": false }),
+            json!({ "key": "appearance.theme", "value": "panda", "governs": "tui" }),
+            json!({ "key": "appearance.mode", "value": "dark", "governs": "every_client" }),
+            json!({ "key": "appearance.landingPage", "value": "Minimal", "governs": "tui" }),
+            json!({ "key": "appearance.showIcons", "value": false, "governs": "tui" }),
         ],
         "a group lists its own Settings alone"
     );
@@ -200,6 +234,15 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             "compaction.scheduled.sessions"
         ],
         "and the Serving Settings in the same group are left out of it"
+    );
+    assert_eq!(
+        set(
+            &mut sidekick,
+            json!({ "key": "sidebar.rowDensity", "value": "compact" })
+        )
+        .await,
+        json!({ "key": "sidebar.rowDensity", "value": "compact", "pinned": true }),
+        "a Sidekick changes a desktop Setting, which no TUI lists"
     );
     let refusal = refused(
         &mut sidekick,
@@ -247,6 +290,7 @@ async fn describe_setting_says_what_each_kind_of_setting_holds_and_accepts() {
             "description": "Show Nerd Font icons. Requires a Nerd Font in your terminal.",
             "group": "appearance",
             "scope": "client",
+            "governs": "tui",
             "value": false,
             "default": false,
             "pinned": false,
@@ -260,9 +304,11 @@ async fn describe_setting_says_what_each_kind_of_setting_holds_and_accepts() {
         json!({
             "key": "appearance.mode",
             "label": "Mode",
-            "description": "Whether themes follow the terminal or use a dark or light variant",
+            "description": "Whether themes follow the terminal in the TUI and the system in the \
+                desktop app, or use a dark or light variant",
             "group": "appearance",
             "scope": "client",
+            "governs": "every_client",
             "value": "dark",
             "default": "system",
             "pinned": true,
@@ -592,6 +638,11 @@ async fn a_rejected_value_is_answered_with_what_to_type_instead_and_changes_noth
             "session.contentWidth",
             json!({ "columns": 120 }),
             "one of \"fill\" or an integer of at least 50",
+        ),
+        (
+            "notifications.events",
+            json!("loud"),
+            "one of \"all\", \"attention\", or \"none\"",
         ),
     ] {
         let refusal = refused(
@@ -1145,9 +1196,9 @@ async fn a_sidekick_reads_the_workspace_roots_but_is_refused_changing_them() {
     assert_eq!(
         list_settings(&mut sidekick, json!({ "group": "source_control" })).await,
         vec![
-            json!({ "key": "worktree.autoReclaim", "value": 14 }),
-            json!({ "key": "worktree.afterCreation", "value": "return" }),
-            json!({ "key": "workspace.roots", "value": ["~/src", UNPLUGGED_ROOT] }),
+            json!({ "key": "worktree.autoReclaim", "value": 14, "governs": "server" }),
+            json!({ "key": "worktree.afterCreation", "value": "return", "governs": "every_client" }),
+            json!({ "key": "workspace.roots", "value": ["~/src", UNPLUGGED_ROOT], "governs": "server" }),
         ],
         "the Roots are listed as the user named them, whether or not anything is there"
     );
@@ -1160,6 +1211,7 @@ async fn a_sidekick_reads_the_workspace_roots_but_is_refused_changing_them() {
                 beginning with ~",
             "group": "source_control",
             "scope": "server",
+            "governs": "server",
             "value": ["~/src", UNPLUGGED_ROOT],
             "default": [],
             "pinned": true,

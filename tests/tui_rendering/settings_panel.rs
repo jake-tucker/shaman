@@ -534,6 +534,60 @@ fn the_tab_bar_names_every_tab_and_left_and_right_switch_between_them_with_wrap(
     );
 }
 
+/// A TUI lists and offers only the Settings that govern it: the desktop app's
+/// two stand on no tab, though both are in a group the panel has a tab for,
+/// and each of the eight that govern the TUI alone stands on its own.
+#[test]
+fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_panel(&mut application);
+
+    let mut listed = std::collections::BTreeSet::new();
+    let mut drawn = String::new();
+    for tab in [
+        "General",
+        "Appearance",
+        "Transcript",
+        "Source Control",
+        "Experimental",
+    ] {
+        click_tab(&mut application, tab);
+        for _ in 0..shaman::settings::SCHEMA.len() {
+            drawn.push_str(&rendered_application_rows(&application).join("\n"));
+            listed.insert(focused_key(&application));
+            press(&mut application, KeyCode::Down, KeyModifiers::NONE);
+        }
+    }
+
+    for key in [
+        "appearance.theme",
+        "appearance.showIcons",
+        "appearance.landingPage",
+        "textSelection.copy",
+        "session.contentWidth",
+        "sidebar.initialWidth",
+        "aside.initialWidth",
+        "transcript.imagePreviews",
+    ] {
+        assert!(listed.contains(key), "the panel lists {key}: {listed:?}");
+    }
+    for (key, label) in [
+        ("sidebar.rowDensity", "Sidebar row density"),
+        ("notifications.events", "Notifications"),
+    ] {
+        let descriptor = shaman::settings::SCHEMA
+            .iter()
+            .find(|descriptor| descriptor.key == key)
+            .expect("the desktop setting is in the schema");
+        assert_eq!(descriptor.group, SettingGroup::General, "{key}");
+        assert!(
+            !listed.contains(key) && !drawn.contains(key) && !drawn.contains(label),
+            "the panel offers no desktop setting: {key}"
+        );
+    }
+}
+
 /// Everything that governs how a Transcript is drawn keeps company on one tab,
 /// image previews among it: on by default, since whether the terminal can
 /// draw one is probed rather than guessed, and nowhere else in the panel.
@@ -588,7 +642,10 @@ fn the_transcript_tab_presents_image_previews_on_by_default_beside_the_other_tra
             .find(|descriptor| descriptor.key == key)
             .expect("the transcript setting is in the schema");
         assert_eq!(descriptor.group, SettingGroup::Transcript, "{key}");
-        assert_eq!(descriptor.scope, SettingScope::Client, "{key}");
+        assert!(
+            matches!(descriptor.scope, SettingScope::Client { .. }),
+            "{key}"
+        );
     }
 
     click_tab(&mut application, "General");
@@ -719,7 +776,7 @@ fn source_control_tab_offers_whether_the_landing_returns_from_a_worktree_it_crea
         .find(|descriptor| descriptor.key == "worktree.afterCreation")
         .expect("the schema declares it");
     assert_eq!(descriptor.group, SettingGroup::SourceControl);
-    assert_eq!(descriptor.scope, SettingScope::Client);
+    assert_eq!(descriptor.scope, SettingScope::EVERY_CLIENT);
 
     focus_setting(&mut application, "worktree.afterCreation");
     assert_eq!(
@@ -3955,7 +4012,7 @@ fn the_general_tab_presents_hiding_subsessions_on_by_default_beside_the_sidebars
         .find(|descriptor| descriptor.key == "sidekick.hideSubsessions")
         .expect("the setting is in the schema");
     assert_eq!(descriptor.group, SettingGroup::General);
-    assert_eq!(descriptor.scope, SettingScope::Client);
+    assert_eq!(descriptor.scope, SettingScope::EVERY_CLIENT);
 
     deliver_snapshot(
         &mut application,
@@ -5156,6 +5213,23 @@ fn the_pane_lists_a_list_settings_entries_one_to_a_row() {
         pane_text(&application).contains("or a list of absolute paths or paths beginning with ~"),
         "{details:#?}"
     );
+}
+
+/// A Setting the TUI alone follows says so, where one every client follows
+/// says that.
+#[test]
+fn the_pane_says_a_setting_governing_the_tui_alone_applies_in_the_tui_alone() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_panel(&mut application);
+    click_tab(&mut application, "Appearance");
+    focus_setting(&mut application, "appearance.mode");
+    let text = pane_text(&application);
+    assert!(text.contains("Applies in every client"), "{text}");
+
+    focus_setting(&mut application, "appearance.showIcons");
+    let text = pane_text(&application);
+    assert!(text.contains("Applies in the TUI alone"), "{text}");
 }
 
 #[test]

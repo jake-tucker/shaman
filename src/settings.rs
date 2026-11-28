@@ -1,7 +1,8 @@
 //! Settings and the Config Documents that pin them.
 //!
 //! The schema is compile-time: every Setting declares its dotted camelCase
-//! key, its scope, and how a pinned JSON value becomes a typed field of
+//! key, its scope (and so, for a Client Setting, which kind of Client it
+//! governs), and how a pinned JSON value becomes a typed field of
 //! [`EffectiveSettings`]. The loader collapses an ordered stack of Config
 //! Documents (depth one today; project-level documents later are additive)
 //! into one [`SettingsSnapshot`] and never lets a configuration problem stop
@@ -48,10 +49,11 @@ use crate::protocol::{
     AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
     CopilotPermissions, DerivationErrand, EffectiveSettings, FoldPosture, GroupPosture,
     LandingPage, ModelId, ModelOptionChoiceId, ModelOptionId, ModelOptionSelection,
-    ModelOptionValue, PenaltyThreshold, ProviderId, ReasoningSummaryDetail, ReasoningVisibility,
-    ScheduledCompactionSessions, SessionContentWidth, SettingMutation, SettingScope,
-    SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot, SidebarScope,
-    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility,
+    ModelOptionValue, NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail,
+    ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
+    SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
+    SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy, TextSelectionPlainText,
+    ToolCallVisibility,
 };
 
 /// The Config Document Shaman prefers when both accepted names exist.
@@ -83,9 +85,11 @@ const SIDEBAR_INITIAL_VISIBILITY: &str = "sidebar.initialVisibility";
 const SIDEBAR_INITIAL_WIDTH: &str = "sidebar.initialWidth";
 const SIDEBAR_INITIAL_SCOPE: &str = "sidebar.initialScope";
 const SIDEBAR_AUTO_SETTLE: &str = "sidebar.autoSettle";
+const SIDEBAR_ROW_DENSITY: &str = "sidebar.rowDensity";
 const ASIDE_INITIAL_VISIBILITY: &str = "aside.initialVisibility";
 const ASIDE_INITIAL_WIDTH: &str = "aside.initialWidth";
 const SIDEKICK_HIDE_SUBSESSIONS: &str = "sidekick.hideSubsessions";
+const NOTIFICATIONS_EVENTS: &str = "notifications.events";
 const WORKTREE_AUTO_RECLAIM: &str = "worktree.autoReclaim";
 const WORKTREE_AFTER_CREATION: &str = "worktree.afterCreation";
 const WORKSPACE_ROOTS: &str = "workspace.roots";
@@ -247,6 +251,9 @@ pub struct SettingDescriptor {
     pub description: &'static str,
     /// Which tab of the settings panel presents this Setting.
     pub group: SettingGroup,
+    /// Whether it governs a Client or the Server, and for a Client Setting
+    /// which kind of Client: a Client lists and offers only the Settings
+    /// [`SettingScope::offered_to`] it.
     pub scope: SettingScope,
     /// What a Sidekick may do with this Setting.
     pub sidekick: SidekickAccess,
@@ -1052,6 +1059,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::SidebarAutoSettle { .. } => SettingMutation::SidebarAutoSettle {
             value: Some(settings.sidebar.auto_settle),
         },
+        SettingMutation::SidebarRowDensity { .. } => SettingMutation::SidebarRowDensity {
+            value: Some(settings.sidebar.row_density),
+        },
         SettingMutation::AsideInitialVisibility { .. } => SettingMutation::AsideInitialVisibility {
             value: Some(settings.aside.initial_visibility),
         },
@@ -1063,6 +1073,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
                 value: Some(settings.sidekick.hide_subsessions),
             }
         }
+        SettingMutation::NotificationsEvents { .. } => SettingMutation::NotificationsEvents {
+            value: Some(settings.notifications.events),
+        },
         SettingMutation::WorktreeAutoReclaim { .. } => SettingMutation::WorktreeAutoReclaim {
             value: Some(settings.worktree.auto_reclaim),
         },
@@ -1166,7 +1179,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Theme",
         description: "The theme every open view is painted in",
         group: SettingGroup::Appearance,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Open {
@@ -1193,9 +1206,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: APPEARANCE_MODE,
         label: "Mode",
-        description: "Whether themes follow the terminal or use a dark or light variant",
+        description: "Whether themes follow the terminal in the TUI and the system in the desktop app, or use a dark or light variant",
         group: SettingGroup::Appearance,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1230,7 +1243,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Landing page",
         description: "Minimal shows the composer alone; Fancy adds the Japanese Shaman banner",
         group: SettingGroup::Appearance,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1259,7 +1272,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Show icons",
         description: "Show Nerd Font icons. Requires a Nerd Font in your terminal.",
         group: SettingGroup::Appearance,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1284,7 +1297,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Default fold posture",
         description: "How a session view opens: folded to its markers, or expanded in full",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1313,7 +1326,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Groups",
         description: "How a session view opens its groups of work (commands, tool calls, and edits) and of reasoning: collapsed, expanded, or not grouped at all",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1348,7 +1361,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Reasoning visibility",
         description: "Whether a transcript hides reasoning or draws it",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1377,7 +1390,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Tool call visibility",
         description: "Whether a transcript draws tool calls or hides them",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1406,7 +1419,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Command auto-expansion",
         description: "When an Active command or tool call grows into its live output tail, if it is not hidden in a collapsed group",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Open {
@@ -1438,9 +1451,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: TRANSCRIPT_IMAGE_PREVIEWS,
         label: "Image previews",
-        description: "Whether an image attachment is drawn as a picture where the terminal can draw one",
+        description: "Whether the TUI draws an image attachment as a picture where its terminal can draw one",
         group: SettingGroup::Transcript,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1465,7 +1478,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Session content width",
         description: "Whether the session content column fills the terminal or has a maximum",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Open {
@@ -1555,9 +1568,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: SIDEBAR_INITIAL_VISIBILITY,
         label: "Sidebar at launch",
-        description: "Whether a TUI opens with the sidebar beside its main view",
+        description: "Whether a client opens with the sidebar beside its main view",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1586,7 +1599,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Sidebar width at launch",
         description: "How many columns wide a TUI's sidebar opens",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Open {
@@ -1607,9 +1620,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: SIDEBAR_INITIAL_SCOPE,
         label: "Sidebar scope at launch",
-        description: "Which workspaces a TUI's sidebar lists when it opens",
+        description: "Which workspaces a client's sidebar lists when it opens",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1640,11 +1653,46 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         },
     },
     SettingDescriptor {
+        key: SIDEBAR_ROW_DENSITY,
+        label: "Sidebar row density",
+        description: "How many lines an active session's row takes: three, two or one",
+        group: SettingGroup::General,
+        scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
+        outside_edit: OutsideEdit::AtNextStart,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "detailed",
+                build_mutation: || SettingMutation::SidebarRowDensity {
+                    value: Some(SidebarRowDensity::Detailed),
+                },
+            },
+            SettingChoice {
+                value: "balanced",
+                build_mutation: || SettingMutation::SidebarRowDensity {
+                    value: Some(SidebarRowDensity::Balanced),
+                },
+            },
+            SettingChoice {
+                value: "compact",
+                build_mutation: || SettingMutation::SidebarRowDensity {
+                    value: Some(SidebarRowDensity::Compact),
+                },
+            },
+        ]),
+        reset: SettingMutation::SidebarRowDensity { value: None },
+        apply: |settings, value| {
+            apply_value(value, |density| {
+                settings.sidebar.row_density = density;
+            })
+        },
+    },
+    SettingDescriptor {
         key: SIDEBAR_AUTO_SETTLE,
         label: "Settle idle sessions",
         description: "Whether a session settles itself once it has been left alone long enough",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         // One Setting rather than an enablement beside a threshold, per ADR
@@ -1676,7 +1724,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Hide subsessions",
         description: "Whether subsessions are left out of the sidebar and the session picker, reached through their sidekick's session instead",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1699,9 +1747,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: ASIDE_INITIAL_VISIBILITY,
         label: "Aside at launch",
-        description: "Whether a TUI opens a session with the aside beside its main view",
+        description: "Whether a client opens a session with the aside beside its main view",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1730,7 +1778,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Aside width at launch",
         description: "How many columns wide a TUI's aside opens",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Open {
@@ -1757,7 +1805,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Copy text selection",
         description: "Copy when a drag ends, or manually with Ctrl+C or right-click",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::TUI,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1782,7 +1830,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Copy as plain text",
         description: "What a text-only paste of several blocks holds: the words shown, or Markdown",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1811,7 +1859,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Collapse large pastes",
         description: "Whether a large paste stands in the composer as a label such as [Paste 1: 12 lines] until the prompt is sent",
         group: SettingGroup::General,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -1828,6 +1876,41 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         apply: |settings, value| {
             apply_value(value, |collapse_pastes| {
                 settings.composer.collapse_pastes = collapse_pastes;
+            })
+        },
+    },
+    SettingDescriptor {
+        key: NOTIFICATIONS_EVENTS,
+        label: "Notifications",
+        description: "What raises a notification: a session needing you, failing or finishing; the first two alone; or none",
+        group: SettingGroup::General,
+        scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
+        outside_edit: OutsideEdit::AtNextStart,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "all",
+                build_mutation: || SettingMutation::NotificationsEvents {
+                    value: Some(NotificationEvents::All),
+                },
+            },
+            SettingChoice {
+                value: "attention",
+                build_mutation: || SettingMutation::NotificationsEvents {
+                    value: Some(NotificationEvents::Attention),
+                },
+            },
+            SettingChoice {
+                value: "none",
+                build_mutation: || SettingMutation::NotificationsEvents {
+                    value: Some(NotificationEvents::None),
+                },
+            },
+        ]),
+        reset: SettingMutation::NotificationsEvents { value: None },
+        apply: |settings, value| {
+            apply_value(value, |events| {
+                settings.notifications.events = events;
             })
         },
     },
@@ -1868,7 +1951,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "After creating a worktree",
         description: "Return the landing to where it stood, or stay in the worktree created on submit",
         group: SettingGroup::SourceControl,
-        scope: SettingScope::Client,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         outside_edit: OutsideEdit::AtNextStart,
         values: SettingValues::Fixed(&[
@@ -2923,6 +3006,7 @@ fn pin_for(mutation: &SettingMutation) -> (&'static str, Option<Value>) {
         SettingMutation::SidebarInitialWidth { value } => (SIDEBAR_INITIAL_WIDTH, pinned(value)),
         SettingMutation::SidebarInitialScope { value } => (SIDEBAR_INITIAL_SCOPE, pinned(value)),
         SettingMutation::SidebarAutoSettle { value } => (SIDEBAR_AUTO_SETTLE, pinned(value)),
+        SettingMutation::SidebarRowDensity { value } => (SIDEBAR_ROW_DENSITY, pinned(value)),
         SettingMutation::AsideInitialVisibility { value } => {
             (ASIDE_INITIAL_VISIBILITY, pinned(value))
         }
@@ -2930,6 +3014,7 @@ fn pin_for(mutation: &SettingMutation) -> (&'static str, Option<Value>) {
         SettingMutation::SidekickHideSubsessions { value } => {
             (SIDEKICK_HIDE_SUBSESSIONS, pinned(value))
         }
+        SettingMutation::NotificationsEvents { value } => (NOTIFICATIONS_EVENTS, pinned(value)),
         SettingMutation::WorktreeAutoReclaim { value } => (WORKTREE_AUTO_RECLAIM, pinned(value)),
         SettingMutation::WorktreeAfterCreation { value } => {
             (WORKTREE_AFTER_CREATION, pinned(value))
@@ -3406,7 +3491,8 @@ fn apply_key(
 mod tests {
     use super::*;
 
-    use crate::protocol::TranscriptSettings;
+    use crate::protocol::{ClientKind, TranscriptSettings};
+    use serde_json::json;
 
     /// A Config Document is written by hand, so a key it holds that a
     /// Setting does not take is a mistake to tell of, never a field from a
@@ -3565,7 +3651,7 @@ mod tests {
             label: "Default fold posture",
             description: "How a session view opens",
             group: SettingGroup::General,
-            scope: SettingScope::Client,
+            scope: SettingScope::EVERY_CLIENT,
             sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             values,
@@ -3737,6 +3823,7 @@ mod tests {
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "an integer of at least 24".to_owned(),
                 "one of \"all_workspaces\", \"current_workspace\", or \"everywhere\"".to_owned(),
+                "one of \"detailed\", \"balanced\", or \"compact\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
                 "one of false or true".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),
@@ -3746,6 +3833,7 @@ mod tests {
                 "one of \"release\" or \"manual\"".to_owned(),
                 "one of \"visible\" or \"markdown\"".to_owned(),
                 "one of true or false".to_owned(),
+                "one of \"all\", \"attention\", or \"none\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
                 "one of \"return\" or \"stay\"".to_owned(),
                 // A list names what each of its entries must be.
@@ -4537,6 +4625,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Which Client each Client Setting governs is declared, never read off
+    /// its key: the TUI's are those measuring in columns or working around
+    /// something a terminal lacks, the desktop app's are its row density and
+    /// its Notifications, and every other governs every Client.
+    #[test]
+    fn a_client_setting_governs_every_client_unless_it_declares_the_tui_or_the_desktop_app() {
+        let governing = |scope: SettingScope| {
+            SCHEMA
+                .iter()
+                .filter(|descriptor| descriptor.scope == scope)
+                .map(|descriptor| descriptor.key)
+                .collect::<Vec<_>>()
+        };
+        let mut tui = governing(SettingScope::TUI);
+        tui.sort_unstable();
+        assert_eq!(
+            tui,
+            [
+                "appearance.landingPage",
+                "appearance.showIcons",
+                "appearance.theme",
+                "aside.initialWidth",
+                "session.contentWidth",
+                "sidebar.initialWidth",
+                "textSelection.copy",
+                "transcript.imagePreviews",
+            ]
+        );
+        assert_eq!(
+            governing(SettingScope::DESKTOP),
+            ["sidebar.rowDensity", "notifications.events"]
+        );
+        for key in [
+            "appearance.mode",
+            "composer.collapsePastes",
+            "sidebar.initialScope",
+        ] {
+            assert_eq!(setting(key).scope, SettingScope::EVERY_CLIENT, "{key}");
+        }
+        for descriptor in SCHEMA {
+            let (tui, desktop) = (
+                descriptor.scope.offered_to(ClientKind::Tui),
+                descriptor.scope.offered_to(ClientKind::Desktop),
+            );
+            match descriptor.scope {
+                SettingScope::Client {
+                    only: Some(ClientKind::Tui),
+                } => assert!(tui && !desktop, "{}", descriptor.key),
+                SettingScope::Client {
+                    only: Some(ClientKind::Desktop),
+                } => assert!(!tui && desktop, "{}", descriptor.key),
+                SettingScope::Client { only: None } | SettingScope::Server => {
+                    assert!(tui && desktop, "{}", descriptor.key)
+                }
+            }
+        }
+    }
+
+    /// Each desktop Setting is open to a Sidekick and takes its own values,
+    /// beginning on the first, and nothing else.
+    #[test]
+    fn each_desktop_setting_takes_its_values_and_refuses_others() {
+        for (key, values, group) in [
+            (
+                SIDEBAR_ROW_DENSITY,
+                ["detailed", "balanced", "compact"],
+                SettingGroup::General,
+            ),
+            (
+                NOTIFICATIONS_EVENTS,
+                ["all", "attention", "none"],
+                SettingGroup::General,
+            ),
+        ] {
+            let descriptor = setting(key);
+            assert_eq!(descriptor.group, group, "{key}");
+            assert_eq!(descriptor.sidekick, SidekickAccess::ReadAndChange, "{key}");
+            assert_eq!(
+                descriptor
+                    .values
+                    .named()
+                    .iter()
+                    .map(|choice| choice.value)
+                    .collect::<Vec<_>>(),
+                values,
+                "{key}"
+            );
+            assert_eq!(
+                descriptor.value(&EffectiveSettings::default()),
+                Value::from(values[0]),
+                "{key} begins on its first value"
+            );
+            for value in values {
+                assert!(
+                    descriptor.pin(&Value::from(value)).is_some(),
+                    "{key} takes {value}"
+                );
+            }
+            for refused in [json!("loud"), json!(true), json!(2), Value::Null] {
+                assert_eq!(descriptor.pin(&refused), None, "{key} refuses {refused}");
+            }
+        }
+        assert_eq!(setting(SIDEBAR_ROW_DENSITY).label, "Sidebar row density");
+        assert_eq!(
+            setting(SIDEBAR_ROW_DENSITY).description,
+            "How many lines an active session's row takes: three, two or one"
+        );
     }
 
     /// The Workspace Roots' list editor, read off the Setting itself.

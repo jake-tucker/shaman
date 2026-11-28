@@ -18,7 +18,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    protocol::{EffectiveSettings, SettingScope, SettingsDiagnostic, WorkspacePaths},
+    protocol::{ClientKind, EffectiveSettings, SettingScope, SettingsDiagnostic, WorkspacePaths},
     settings::{SettingChoiceSurface, SettingDescriptor, SettingValues, SidekickAccess},
     theme::Theme,
 };
@@ -533,7 +533,13 @@ impl SettingAccount {
     /// Where the Setting applies, and what a Sidekick may do with it.
     fn draw_reach<'a>(&'a self, drawn: &mut DrawnPane<'a>, width: u16, theme: &Theme) {
         let applies = match self.descriptor.scope {
-            SettingScope::Client => "in every client",
+            SettingScope::Client { only: None } => "in every client",
+            SettingScope::Client {
+                only: Some(ClientKind::Tui),
+            } => "in the TUI alone",
+            SettingScope::Client {
+                only: Some(ClientKind::Desktop),
+            } => "in the desktop app alone",
             SettingScope::Server => "on the server",
         };
         draw_fact(drawn, APPLIES, applies, width, theme);

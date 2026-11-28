@@ -8,7 +8,8 @@
 //!
 //! Five tabs split the listing. Appearance, General, Source Control and Experimental are the
 //! schema filtered to their own group, so a Setting added to any appears with
-//! no work. Providers is hand-built from the built-in Provider list rather than
+//! no work, save one governing the desktop app alone: a TUI lists and offers
+//! only the Settings that govern it. Providers is hand-built from the built-in Provider list rather than
 //! from the schema: one row per Provider, always and in the built-in order,
 //! each row standing for that Provider's Enablement. Which tab a Setting lands
 //! on is the Setting's own declaration in the schema, so the panel maps groups
@@ -42,8 +43,8 @@ use std::{borrow::Cow, cell::RefCell, ops::Range};
 
 use crate::{
     protocol::{
-        EffectiveSettings, ModelCatalog, ProviderCatalogStatus, ProviderId, ProviderUnavailability,
-        SettingMutation,
+        ClientKind, EffectiveSettings, ModelCatalog, ProviderCatalogStatus, ProviderId,
+        ProviderUnavailability, SettingMutation,
     },
     provider::built_in_providers,
     settings::{
@@ -1108,9 +1109,9 @@ impl SettingsPanel {
     }
 
     /// The rows of the tab being shown. A tab presenting Settings alone is the
-    /// schema filtered to its group; Providers is built from the built-in
-    /// Provider list so that every Provider holds its place whatever the
-    /// reader has done to it.
+    /// schema filtered to its group and to the Settings offered a TUI;
+    /// Providers is built from the built-in Provider list so that every
+    /// Provider holds its place whatever the reader has done to it.
     fn entries(&self) -> Vec<PanelEntry> {
         let tab = self.tab;
         match tab {
@@ -1120,7 +1121,9 @@ impl SettingsPanel {
             | SettingsTab::SourceControl
             | SettingsTab::Experimental => SCHEMA
                 .iter()
-                .filter(|descriptor| descriptor.group == tab.group())
+                .filter(|descriptor| {
+                    descriptor.group == tab.group() && descriptor.scope.offered_to(ClientKind::Tui)
+                })
                 .map(|descriptor| PanelEntry {
                     label: descriptor.label,
                     descriptor,

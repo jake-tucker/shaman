@@ -9,10 +9,11 @@ use shaman::{
     protocol::{
         AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim, AutoSettle,
         ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
-        CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture, ModelId, PenaltyThreshold,
-        ProviderId, ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions,
-        SessionContentWidth, SettingMutation, SettingsDiagnosticSeverity, SettingsSnapshot,
-        SidebarScope, SidebarVisibility, ToolCallVisibility,
+        CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture, ModelId,
+        NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail,
+        ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
+        SettingsDiagnosticSeverity, SettingsSnapshot, SidebarRowDensity, SidebarScope,
+        SidebarVisibility, ToolCallVisibility,
     },
     server::{self, ServerConfig},
 };
@@ -1386,6 +1387,88 @@ async fn an_everywhere_sidebar_at_launch_pins_from_a_document_and_resets_to_ever
         answered.settings.sidebar.initial_scope,
         SidebarScope::AllWorkspaces,
         "unpinning it lets the whole body of work resume"
+    );
+    assert_eq!(answered.pinned_keys(), [] as [String; 0]);
+
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+}
+
+/// The two desktop Settings are Settings like any other: a Config Document
+/// pins each, a value neither takes is ignored alone saying what it does take,
+/// and a change lands in the document and comes out again, though no TUI
+/// lists either.
+#[tokio::test]
+async fn the_desktop_settings_pin_from_a_document_refuse_what_they_do_not_take_and_reset() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    std::fs::write(
+        config_dir.path().join("shaman.jsonc"),
+        r#"{
+            // One line a row.
+            "sidebar": { "rowDensity": "compact" },
+            "notifications": { "events": "loud" },
+        }"#,
+    )
+    .expect("write config document");
+    let server = server::spawn(
+        ServerConfig::new(state_dir.path(), "settings-desktop")
+            .expect("configure server")
+            .with_config_dir(config_dir.path()),
+    )
+    .await
+    .expect("spawn server");
+
+    let (client, opening) = attach(state_dir.path(), "settings-desktop").await;
+    assert_eq!(
+        opening.settings.sidebar.row_density,
+        SidebarRowDensity::Compact
+    );
+    assert_eq!(
+        opening.settings.notifications.events,
+        NotificationEvents::All,
+        "a value the Setting does not take leaves its default, all, in force"
+    );
+    assert_eq!(opening.pinned_keys(), ["sidebar.rowDensity"]);
+    let [diagnostic] = opening.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {:?}", opening.diagnostics);
+    };
+    assert_eq!(diagnostic.key.as_deref(), Some("notifications.events"));
+    assert_eq!(
+        diagnostic.message,
+        "ignored because its value is not one of \"all\", \"attention\", or \"none\""
+    );
+
+    let attention = client
+        .mutate_setting(SettingMutation::NotificationsEvents {
+            value: Some(NotificationEvents::Attention),
+        })
+        .await
+        .expect("raise only what asks for the reader");
+    assert_eq!(
+        attention.settings.notifications.events,
+        NotificationEvents::Attention
+    );
+    assert!(
+        config_document(config_dir.path()).contains(r#""events": "attention""#),
+        "the setting keeps the schema's spelling in the document"
+    );
+
+    client
+        .mutate_setting(SettingMutation::NotificationsEvents { value: None })
+        .await
+        .expect("reset the notifications");
+    let answered = client
+        .mutate_setting(SettingMutation::SidebarRowDensity { value: None })
+        .await
+        .expect("reset the row density");
+    assert_eq!(
+        (
+            answered.settings.sidebar.row_density,
+            answered.settings.notifications.events
+        ),
+        (SidebarRowDensity::Detailed, NotificationEvents::All),
+        "unpinning each lets its default resume"
     );
     assert_eq!(answered.pinned_keys(), [] as [String; 0]);
 

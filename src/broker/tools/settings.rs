@@ -30,7 +30,9 @@
 //! A Client Setting is the same for every Client of this Server: there is one
 //! Config Document, which every Client attached to this Server follows, so a
 //! Sidekick changing one changes it for each of them, as the user's panel
-//! does.
+//! does. A Client lists only the Settings governing it, but a Sidekick serves
+//! a reader in any of them and cannot tell which, so it is told of every one
+//! and which kind of Client each governs.
 //!
 //! Turning `broker.enabled` off is allowed, as the user asked it of their
 //! Sidekick: it narrows what every Agent is offered rather than widening it,
@@ -45,7 +47,7 @@ use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
 use crate::{
-    protocol::{SettingMutation, SettingScope, SettingsSnapshot},
+    protocol::{ClientKind, SettingMutation, SettingScope, SettingsSnapshot},
     server::operations::SettingChanged,
     settings::{
         self, SCHEMA, SettingDescriptor, SettingGroup, SettingsMutationError, SidekickAccess,
@@ -69,16 +71,21 @@ pub(in crate::broker) const SIDEKICK_SETTINGS_RULE: &str = sidekick_settings_rul
 
 pub(super) const LIST_SETTINGS_DESCRIPTION: &str = concat!(
     "List Shaman's Settings on this server — what governs how Shaman and its \
-     Providers behave and how its Clients present it — each as its key and the \
-     value in force, so you can find the one to describe or set. Takes one \
-     optional argument, \"group\": one of \"appearance\", \"general\", \
+     Providers behave and how its Clients present it — each as its key, the \
+     value in force and what it governs, so you can find the one to describe or \
+     set. Takes one optional argument, \"group\": one of \"appearance\", \"general\", \
      \"transcript\", \"providers\", \"source_control\" or \"experimental\", the \
      tab of Shaman's settings panel by that name, to list only its Settings. \
      Answers with JSON of the shape {\"settings\": [{\"key\": \"...\", \"value\": \
-     ...}, ...]}, each value as a Config Document spells it — a string, true or \
-     false, a number, a list, or an object — whether the user pinned it or it is \
-     Shaman's built-in default; describe_setting says which, and what else a Setting \
-     accepts. ",
+     ..., \"governs\": \"...\"}, ...]}, each value as a Config Document spells it — \
+     a string, true or false, a number, a list, or an object — whether the user \
+     pinned it or it is Shaman's built-in default; describe_setting says which, and \
+     what else a Setting accepts. \"governs\" is \"every_client\" for a Client \
+     Setting every Client attached to this server follows, \"tui\" for one \
+     Shaman's TUI alone follows, \"desktop\" for one Shaman's desktop app alone \
+     follows, or \"server\" for a Setting governing this server or its Providers; \
+     you cannot tell which Client the user is in, so say which a Setting you \
+     change governs. ",
     sidekick_settings_rule!(),
     " So the Settings governing Serving and Pairing are never listed. A \
      \"group\" naming none of those groups is refused saying which there are, \
@@ -90,13 +97,15 @@ pub(super) const DESCRIBE_SETTING_DESCRIPTION: &str = concat!(
      accepts, so you set it correctly. Takes \"key\", the Setting's key as \
      list_settings gives it, such as \"appearance.mode\". Answers with JSON of the \
      shape {\"key\": \"...\", \"label\": \"...\", \"description\": \"...\", \
-     \"group\": \"...\", \"scope\": \"...\", \"value\": ..., \"default\": ..., \
-     \"pinned\": ..., \"accepts\": \"...\", \"settable\": ...}: \"label\", what \
+     \"group\": \"...\", \"scope\": \"...\", \"governs\": \"...\", \"value\": ..., \
+     \"default\": ..., \"pinned\": ..., \"accepts\": \"...\", \"settable\": ...}: \
+     \"label\", what \
      Shaman's settings panel calls it; \"description\", what choosing between its \
      values means; \"group\", the panel's tab it is on; \"scope\", \"client\" for \
      a Setting governing how a Client presents Shaman, which is the same for every \
      Client attached to this server, or \"server\" for one governing this server \
-     or its Providers; \"value\", the value in force, and \"default\", Shaman's \
+     or its Providers; \"governs\", as list_settings gives it; \"value\", the \
+     value in force, and \"default\", Shaman's \
      built-in one, each as a Config Document spells it and set_setting takes it; \
      \"pinned\", true where the user's Config Document pins the value rather than \
      leaving the default in force; \"accepts\", what it takes, each string quoted \
@@ -221,11 +230,13 @@ struct SettingListing {
     settings: Vec<ListedSetting>,
 }
 
-/// One row of a listing: a Setting's key and the value in force.
+/// One row of a listing: a Setting's key, the value in force, and what it
+/// governs.
 #[derive(Debug, Serialize)]
 struct ListedSetting {
     key: &'static str,
     value: Value,
+    governs: &'static str,
 }
 
 /// What `describe_setting` answers.
@@ -235,7 +246,8 @@ struct DescribedSetting {
     label: &'static str,
     description: &'static str,
     group: &'static str,
-    scope: SettingScope,
+    scope: &'static str,
+    governs: &'static str,
     value: Value,
     default: Value,
     pinned: bool,
@@ -272,6 +284,7 @@ fn listing(snapshot: &SettingsSnapshot, group: Option<SettingGroup>) -> SettingL
             .map(|descriptor| ListedSetting {
                 key: descriptor.key,
                 value: descriptor.value(&snapshot.settings),
+                governs: governs(descriptor.scope),
             })
             .collect(),
     }
@@ -288,12 +301,31 @@ fn described(
         label: descriptor.label,
         description: descriptor.description,
         group: descriptor.group.name(),
-        scope: descriptor.scope,
+        scope: match descriptor.scope {
+            SettingScope::Client { .. } => "client",
+            SettingScope::Server => "server",
+        },
+        governs: governs(descriptor.scope),
         value: descriptor.value(&snapshot.settings),
         default: descriptor.value(&Default::default()),
         pinned: is_pinned(descriptor, snapshot),
         accepts: descriptor.expected(),
         settable: descriptor.sidekick == SidekickAccess::ReadAndChange,
+    }
+}
+
+/// What a Setting of `scope` governs, as a Sidekick is told it: which kind of
+/// Client for a Client Setting, or the server.
+fn governs(scope: SettingScope) -> &'static str {
+    match scope {
+        SettingScope::Client { only: None } => "every_client",
+        SettingScope::Client {
+            only: Some(ClientKind::Tui),
+        } => "tui",
+        SettingScope::Client {
+            only: Some(ClientKind::Desktop),
+        } => "desktop",
+        SettingScope::Server => "server",
     }
 }
 
@@ -640,6 +672,7 @@ mod tests {
                 .position(|key| *key == descriptor.key)
                 .expect("listed")];
             assert_eq!(row.value, descriptor.value(&in_force.settings));
+            assert_eq!(row.governs, governs(descriptor.scope), "{}", descriptor.key);
             let described = described(description.expect("described"), &in_force);
             assert_eq!(
                 (
@@ -647,6 +680,7 @@ mod tests {
                     described.description,
                     described.group,
                     described.scope,
+                    described.governs,
                     &described.value,
                     &described.default,
                     described.pinned,
@@ -657,7 +691,11 @@ mod tests {
                     descriptor.label,
                     descriptor.description,
                     descriptor.group.name(),
-                    descriptor.scope,
+                    match descriptor.scope {
+                        SettingScope::Client { .. } => "client",
+                        SettingScope::Server => "server",
+                    },
+                    governs(descriptor.scope),
                     &descriptor.value(&EffectiveSettings::default()),
                     &descriptor.value(&EffectiveSettings::default()),
                     false,
@@ -973,10 +1011,10 @@ mod tests {
             serde_json::to_value(&appearance).expect("serializes"),
             json!({
                 "settings": [
-                    { "key": "appearance.theme", "value": "panda" },
-                    { "key": "appearance.mode", "value": "dark" },
-                    { "key": "appearance.landingPage", "value": "Minimal" },
-                    { "key": "appearance.showIcons", "value": false },
+                    { "key": "appearance.theme", "value": "panda", "governs": "tui" },
+                    { "key": "appearance.mode", "value": "dark", "governs": "every_client" },
+                    { "key": "appearance.landingPage", "value": "Minimal", "governs": "tui" },
+                    { "key": "appearance.showIcons", "value": false, "governs": "tui" },
                 ],
             })
         );

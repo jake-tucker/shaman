@@ -1494,16 +1494,55 @@ pub struct AgentIdentity {
     pub selection: AgentSelection,
 }
 
+/// Which kind of Client a Client is, which is what a Client Setting governing
+/// one kind of Client alone declares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientKind {
+    /// The TUI, drawn in a terminal.
+    Tui,
+    /// The desktop app, drawn in a window.
+    Desktop,
+}
+
 /// Where a Setting applies: a Client Setting governs a client's presentation,
-/// a Server Setting governs server or Provider behavior. Dormant data until a
-/// machine-local overlay distinguishes the two, but declared from day one so
-/// that overlay never reshapes the schema.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
+/// a Server Setting governs server or Provider behavior. A machine-local
+/// overlay may one day tell the two apart, and is why the scope was declared
+/// from day one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingScope {
-    Client,
+    /// A Client Setting. It governs every Client that attaches to the Server
+    /// unless `only` names one kind of them: a TUI Setting governs the TUI
+    /// alone and a desktop Setting the desktop app alone. Which kind governs it
+    /// is the declaration alone, never its key, so a Setting that comes to
+    /// govern every Client needs no rename.
+    Client {
+        only: Option<ClientKind>,
+    },
     Server,
+}
+
+impl SettingScope {
+    /// A Client Setting governing every Client.
+    pub const EVERY_CLIENT: Self = Self::Client { only: None };
+    /// A TUI Setting.
+    pub const TUI: Self = Self::Client {
+        only: Some(ClientKind::Tui),
+    };
+    /// A desktop Setting.
+    pub const DESKTOP: Self = Self::Client {
+        only: Some(ClientKind::Desktop),
+    };
+
+    /// Whether a Client of kind `client` lists and offers a Setting of this
+    /// scope: every Server Setting, since each Client changes the Server it
+    /// attaches to, and a Client Setting that governs it. A reader never meets
+    /// a Setting that does nothing where they sit.
+    pub fn offered_to(self, client: ClientKind) -> bool {
+        match self {
+            Self::Client { only } => only.is_none_or(|only| only == client),
+            Self::Server => true,
+        }
+    }
 }
 
 /// Which lightness variant a Theme paints with. `System` follows the attached
@@ -1851,7 +1890,7 @@ pub struct SessionSettings {
     pub content_width: SessionContentWidth,
 }
 
-/// Whether a TUI's Sidebar is on screen.
+/// Whether a Client's Sidebar is on screen.
 ///
 /// The Setting this spells governs only the first frame: a reader who toggles
 /// the Sidebar afterwards is changing their view, not their configuration, so
@@ -1879,7 +1918,7 @@ pub enum AsideVisibility {
     Hidden,
 }
 
-/// Which Workspaces a TUI's Sidebar lists.
+/// Which Workspaces a Client's Sidebar lists.
 ///
 /// The Setting this spells governs only the scope a Sidebar launches with: the
 /// selector above the list is the reader's to move afterwards, and — as with
@@ -2062,6 +2101,23 @@ impl<'de> Deserialize<'de> for AutoSettle {
 
 travels_as!(AutoSettle, AutoSettleDocument);
 
+/// How many lines an active row of the desktop app's Sidebar takes. Every
+/// one carries its Session's Standing: three lines keep the Workspace and the
+/// Checkout State beside it, two the Rail and the Standing's word, and one a
+/// mark for the Standing alone.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarRowDensity {
+    /// Three lines, as the TUI draws every active row.
+    #[default]
+    Detailed,
+    /// Two lines.
+    Balanced,
+    /// One line, the rest shown beside the row while the pointer rests on it.
+    Compact,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SidebarSettings {
@@ -2069,6 +2125,7 @@ pub struct SidebarSettings {
     pub initial_width: u64,
     pub initial_scope: SidebarScope,
     pub auto_settle: AutoSettle,
+    pub row_density: SidebarRowDensity,
 }
 
 impl Default for SidebarSettings {
@@ -2078,11 +2135,36 @@ impl Default for SidebarSettings {
             initial_width: 40,
             initial_scope: SidebarScope::default(),
             auto_settle: AutoSettle::default(),
+            row_density: SidebarRowDensity::default(),
         }
     }
 }
 
-/// How a TUI's Aside begins. Both are launch Settings: the Aside adopts them
+/// Which of a Session's events raise a Notification: that its tree has come to
+/// owe the reader an Intervention, that its latest Turn failed, and that it
+/// finished.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationEvents {
+    /// All three.
+    #[default]
+    All,
+    /// A Session needing the reader, and one whose Turn failed: what asks
+    /// something of the reader, and not what has only finished.
+    Attention,
+    /// None of them.
+    None,
+}
+
+/// What raises the Notifications a Client asks its operating system to show.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NotificationSettings {
+    pub events: NotificationEvents,
+}
+
+/// How a Client's Aside begins, its width in the TUI alone. Both are launch Settings: the Aside adopts them
 /// once, and the reader's own showing, hiding, and dragging rule after that.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -3080,6 +3162,7 @@ pub struct EffectiveSettings {
     pub sidebar: SidebarSettings,
     pub aside: AsideSettings,
     pub sidekick: SidekickSettings,
+    pub notifications: NotificationSettings,
     pub worktree: WorktreeSettings,
     pub workspace: WorkspaceSettings,
     pub provider: ProviderSettings,
@@ -3343,6 +3426,9 @@ pub enum SettingMutation {
     SidebarAutoSettle {
         value: Option<AutoSettle>,
     },
+    SidebarRowDensity {
+        value: Option<SidebarRowDensity>,
+    },
     AsideInitialVisibility {
         value: Option<AsideVisibility>,
     },
@@ -3351,6 +3437,9 @@ pub enum SettingMutation {
     },
     SidekickHideSubsessions {
         value: Option<bool>,
+    },
+    NotificationsEvents {
+        value: Option<NotificationEvents>,
     },
     WorktreeAutoReclaim {
         value: Option<AutoReclaim>,
