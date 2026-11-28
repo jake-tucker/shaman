@@ -19,8 +19,11 @@
 //! and each one's disclosure; the command catalog, with the keys that reach
 //! each command in the model's own chord; each composer's draft, with the
 //! things bound to spans of its text and its Prompt history, which a Client
-//! edits key by key with a caret of its own; and completion filtering with
-//! the matching it ranks by.
+//! edits key by key with a caret of its own; what the reader asks of a
+//! Session from its composer — the Prompt on its way, the steers it follows,
+//! the Prompts given back, the Provisional Session — with the composer line
+//! that says what became of it; and completion filtering with the matching
+//! it ranks by.
 
 pub mod chord;
 pub mod client;
@@ -37,6 +40,7 @@ pub mod matching;
 pub mod metrics;
 pub mod session;
 pub mod sidebar;
+pub mod submission;
 pub mod text_binding;
 pub mod transcript;
 pub mod view;

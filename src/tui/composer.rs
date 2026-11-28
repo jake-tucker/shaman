@@ -16,10 +16,7 @@ use super::{
     text_layout::{CursorTarget, RowDirection, TextLayout},
 };
 
-use crate::protocol::{
-    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, PromptId,
-    SessionReference, SkillDescriptor,
-};
+use crate::protocol::{AttachmentDescriptor, AttachmentId, SessionReference, SkillDescriptor};
 
 pub(super) use shaman_client_model::draft::{DraftGeneration, DraftKey as ComposerKey};
 
@@ -57,6 +54,10 @@ struct Caret {
     // Vertical movement preserves the painted terminal column even when an
     // intervening Row is too short to reach it.
     preferred_display_column: Option<u16>,
+    /// How many times the model had handed the draft something back when the
+    /// caret last stood in it: once that moves, the caret's preferences of
+    /// where to stand are given up, as an edit gives them up.
+    handed_back: u64,
 }
 
 impl Caret {
@@ -67,6 +68,7 @@ impl Caret {
             selection_anchor: None,
             prefer_previous_row: false,
             preferred_display_column: None,
+            handed_back: draft.handed_back(),
         }
     }
 
@@ -196,10 +198,15 @@ impl ComposerCarets {
     }
 
     fn caret(&self, draft: &Draft) -> Caret {
-        self.carets
-            .get(&draft.generation())
-            .copied()
-            .unwrap_or_else(|| Caret::at_end_of(draft))
+        let Some(mut caret) = self.carets.get(&draft.generation()).copied() else {
+            return Caret::at_end_of(draft);
+        };
+        if caret.handed_back != draft.handed_back() {
+            caret.prefer_previous_row = false;
+            caret.preferred_display_column = None;
+            caret.handed_back = draft.handed_back();
+        }
+        caret
     }
 
     fn layout_width(&self, key: &ComposerKey) -> u16 {
@@ -406,12 +413,6 @@ impl<'a> Composers<'a> {
             return AttachmentRows::Lines(Vec::new());
         };
         previews.rows(draft.bindings(), |id| self.drafts.uploaded_attachment(id))
-    }
-
-    /// What each Attachment `bindings` name was stored as, where this client
-    /// uploaded it.
-    pub(super) fn uploaded(&self, bindings: &[AttachmentBinding]) -> Vec<AttachmentDescriptor> {
-        self.drafts.uploaded(bindings)
     }
 
     /// Whether the draft binds a Skill carried over a Move and not yet found
@@ -821,65 +822,8 @@ impl ComposersMut<'_> {
         self.edit(key, |draft, _| draft.clear());
     }
 
-    /// Lets go of what the draft under `key` keeps of each Prompt `delivered`
-    /// picks.
-    pub(super) fn forget_delivered(
-        &mut self,
-        key: &ComposerKey,
-        delivered: impl Fn(&PromptId) -> bool,
-    ) {
-        self.drafts.forget_delivered(key, delivered);
-    }
-
     pub(super) fn discard_session(&mut self, session: SessionReference) {
         self.drafts.discard_session(session);
-    }
-
-    /// Hands a Prompt back to the composer it was written in, cursor at its
-    /// end, ready to be sent again as the very Prompt it was.
-    pub(super) fn return_prompt(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        self.edit(key, |draft, _| draft.return_prompt(prompt));
-    }
-
-    /// Hands a Prompt its Session withdrew back to the composer it was written
-    /// in, as [`Self::return_prompt`] does, but to be sent again as a new
-    /// Prompt.
-    pub(super) fn return_withdrawn_prompt(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        self.edit(key, |draft, _| draft.return_withdrawn_prompt(prompt));
-    }
-
-    pub(super) fn begin_submission(&mut self, key: ComposerKey) -> InitialPrompt {
-        self.edit(key, |draft, _| draft.begin_submission())
-    }
-
-    pub(super) fn admission_failed(&mut self, key: ComposerKey, prompt: &InitialPrompt) {
-        self.edit(key, |draft, _| draft.admission_failed(prompt));
-    }
-
-    pub(super) fn admission_reconciled(
-        &mut self,
-        source: ComposerKey,
-        destination: ComposerKey,
-        prompt: &InitialPrompt,
-    ) {
-        if source == destination {
-            self.edit(destination.clone(), |_, _| ());
-        }
-        self.drafts
-            .admission_reconciled(source, destination, prompt);
-    }
-
-    pub(super) fn late_admission_reconciled(
-        &mut self,
-        source: ComposerKey,
-        destination: ComposerKey,
-        prompt: &InitialPrompt,
-    ) -> bool {
-        if source == destination {
-            self.edit(destination.clone(), |_, _| ());
-        }
-        self.drafts
-            .late_admission_reconciled(source, destination, prompt)
     }
 
     pub(super) fn recover_session_to_landing(&mut self, session: SessionReference) {

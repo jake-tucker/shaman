@@ -81,6 +81,11 @@ pub struct Draft {
     /// as the image labels' is.
     highest_paste_number: u32,
     generation: DraftGeneration,
+    /// How many times the model has handed the draft something back without
+    /// replacing it, as a Prompt set in its history is: a Client's caret
+    /// gives up its preferences of where to stand when this moves, as it
+    /// does at any edit, and keeps its place.
+    handed_back: u64,
     /// The Execution Directory of the Session this draft belongs to, as last
     /// consulted: a draft is kept across Sessions being opened and left, so a
     /// Move is known by the Session no longer standing here, however the
@@ -112,6 +117,7 @@ impl Default for Draft {
             highest_image_number: 0,
             highest_paste_number: 0,
             generation: DraftGeneration::fresh(),
+            handed_back: 0,
             session_directory: None,
             sent_from: HashMap::new(),
             sent_folded: HashMap::new(),
@@ -133,6 +139,12 @@ impl Draft {
     /// Which content the draft holds.
     pub fn generation(&self) -> DraftGeneration {
         self.generation
+    }
+
+    /// How many times the model has handed the draft something back without
+    /// replacing it.
+    pub fn handed_back(&self) -> u64 {
+        self.handed_back
     }
 
     /// Every span a Skill issue stands against, in text order.
@@ -373,7 +385,7 @@ impl Draft {
     /// Spends the draft as the Prompt it becomes: under the identity of the
     /// Prompt it is a retry of while it still reads as that one, and a new
     /// one otherwise.
-    pub fn begin_submission(&mut self) -> InitialPrompt {
+    pub(crate) fn begin_submission(&mut self) -> InitialPrompt {
         self.generation = DraftGeneration::fresh();
         let text = std::mem::take(&mut self.text);
         let bindings = std::mem::take(&mut self.bindings);
@@ -405,7 +417,7 @@ impl Draft {
     /// Restores `prompt` as a draft the reader may send again under the same
     /// identity, which a Server reads as a retry of the admission it may
     /// already have made rather than a second Prompt.
-    pub fn admission_failed(&mut self, prompt: &InitialPrompt) {
+    pub(crate) fn admission_failed(&mut self, prompt: &InitialPrompt) {
         self.restore_prompt(prompt);
         self.retry = Some(prompt.clone());
     }
@@ -415,7 +427,8 @@ impl Draft {
     /// A draft the reader has since written in keeps what they wrote: work
     /// coming back to them is never worth a draft they are in the middle of, so
     /// the returned text waits in the composer's history instead.
-    pub fn return_prompt(&mut self, prompt: &InitialPrompt) {
+    pub(crate) fn return_prompt(&mut self, prompt: &InitialPrompt) {
+        self.handed_back += 1;
         if self.text.is_empty() {
             self.admission_failed(prompt);
         } else {
@@ -427,7 +440,8 @@ impl Draft {
     /// does, but to be sent again as a new Prompt. The one it was is withdrawn
     /// for good, and a Session answers its identity with that withdrawal, so
     /// sending it under that identity again would ask for nothing (ADR 0024).
-    pub fn return_withdrawn_prompt(&mut self, prompt: &InitialPrompt) {
+    pub(crate) fn return_withdrawn_prompt(&mut self, prompt: &InitialPrompt) {
+        self.handed_back += 1;
         if self.text.is_empty() {
             self.restore_prompt(prompt);
         } else {
@@ -674,30 +688,30 @@ impl Drafts {
     }
 
     /// Spends the draft under `key` as the Prompt it becomes.
-    pub fn begin_submission(&mut self, key: DraftKey) -> InitialPrompt {
+    pub(crate) fn begin_submission(&mut self, key: DraftKey) -> InitialPrompt {
         self.draft_mut(key).begin_submission()
     }
 
     /// Restores a refused Prompt as the draft under `key`, to be sent again
     /// under its identity.
-    pub fn admission_failed(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+    pub(crate) fn admission_failed(&mut self, key: DraftKey, prompt: &InitialPrompt) {
         self.draft_mut(key).admission_failed(prompt);
     }
 
     /// Hands a Prompt back to the draft under `key`.
-    pub fn return_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+    pub(crate) fn return_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
         self.draft_mut(key).return_prompt(prompt);
     }
 
     /// Hands a Prompt its Session withdrew back to the draft under `key`.
-    pub fn return_withdrawn_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+    pub(crate) fn return_withdrawn_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
         self.draft_mut(key).return_withdrawn_prompt(prompt);
     }
 
     /// A Prompt sent from the draft under `source` was found admitted, and the
     /// draft goes on under `destination`, the Session it was admitted to,
     /// with the Prompt in its history.
-    pub fn admission_reconciled(
+    pub(crate) fn admission_reconciled(
         &mut self,
         source: DraftKey,
         destination: DraftKey,
@@ -712,7 +726,7 @@ impl Drafts {
     /// admitted after all. The draft goes on under `destination` with the
     /// Prompt in its history, emptied where it still read as that Prompt;
     /// answers whether it did.
-    pub fn late_admission_reconciled(
+    pub(crate) fn late_admission_reconciled(
         &mut self,
         source: DraftKey,
         destination: DraftKey,
@@ -754,7 +768,9 @@ impl Drafts {
         operation: impl FnOnce(&mut Draft) -> T,
     ) -> T {
         if source == destination {
-            return operation(self.draft_mut(destination));
+            let draft = self.draft_mut(destination);
+            draft.handed_back += 1;
+            return operation(draft);
         }
         let mut draft = self.drafts.remove(&source).unwrap_or_default();
         let result = operation(&mut draft);

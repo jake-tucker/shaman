@@ -17,6 +17,7 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
+    submission::Submissions,
     transcript::TranscriptPlanner,
     view::SessionView,
 };
@@ -39,36 +40,39 @@ pub struct UnreachableRemote<'a> {
 pub struct ClientModel {
     /// The Server the Client is turned toward: its own, or a Remote it is
     /// paired with.
-    outlook: Outlook,
-    connection: Connection,
-    open: OpenSession,
+    pub(crate) outlook: Outlook,
+    pub(crate) connection: Connection,
+    pub(crate) open: OpenSession,
     /// The Sessions this Client has heard were deleted. A Sidekick whose
     /// Session is among them is still named where it sent a Prompt, by the
     /// Title it sent under, but nothing offers the way into a Session that is
     /// gone.
-    departed: HashSet<SessionReference>,
+    pub(crate) departed: HashSet<SessionReference>,
     /// The effective value of every Setting, as the Client's own Server last
     /// pushed it. Client Settings govern presentation from here. The snapshot
     /// leads the lifecycle stream, so it is in hand before any Session view
     /// opens.
-    settings: EffectiveSettings,
+    pub(crate) settings: EffectiveSettings,
     /// Whether the Server has pushed its Settings yet: a first frame waits
     /// for them rather than briefly painting built-in defaults.
-    settings_received: bool,
+    pub(crate) settings_received: bool,
     /// The dotted keys a Config Document pins, from the same snapshot, so a
     /// reader's own choice can be told from a built-in default.
-    pinned_settings: Vec<String>,
+    pub(crate) pinned_settings: Vec<String>,
     /// Each Session view this Client holds, the open Session's and any it has
     /// held on to since, with the reader's disclosure of its Transcript.
-    views: HashMap<SessionReference, SessionView>,
+    pub(crate) views: HashMap<SessionReference, SessionView>,
     /// The plan of the open Session's Transcript, kept until the Transcript
     /// or the reader's disclosure moves, so every reading of it is planned
     /// once.
-    transcript_plan: TranscriptPlanner,
+    pub(crate) transcript_plan: TranscriptPlanner,
     /// The listing the Sidebar draws, with the asks that keep it true.
-    sidebar: SidebarListing,
+    pub(crate) sidebar: SidebarListing,
     /// What the reader has written in each composer and not yet submitted.
-    drafts: Drafts,
+    pub(crate) drafts: Drafts,
+    /// What the reader asked of Sessions and has not yet heard the end of,
+    /// with the Provisional Session and the composer line.
+    pub(crate) submissions: Submissions,
 }
 
 impl ClientModel {
@@ -87,6 +91,7 @@ impl ClientModel {
             transcript_plan: TranscriptPlanner::default(),
             sidebar: SidebarListing::new(current_workspace),
             drafts: Drafts::default(),
+            submissions: Submissions::default(),
         }
     }
 
@@ -294,11 +299,20 @@ impl ClientModel {
     }
 
     /// Takes an event from the open Session's stream, on the Server the
-    /// Outlook names, and says what it came to.
+    /// Outlook names, and says what it came to. What this Client asked of
+    /// the Session is settled against it by [`Self::reconcile_submissions`],
+    /// which a Client asks for once its own work on the landing is done.
     pub fn take_session_event(
         &mut self,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
+        // Any claim this client was drawing is answered by a Session arriving,
+        // whether or not it is the one the claim was for; and it is let go of
+        // before that Session is taken, so the Landing it gives back is taken
+        // while the Landing's own composer is the one in view.
+        if self.session_event_releases_claim(&event) {
+            self.release_claim();
+        }
         let taken = self.open.take_event(&self.outlook, event)?;
         // A Session landing as the main view's is held as a view from then on.
         if let Some(hydrated) = &taken.hydrated {

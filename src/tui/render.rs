@@ -293,7 +293,7 @@ pub(super) fn render_with_slots(
         render_session(frame, state, main, slots, theme, truecolor)
     } else if state.model.open().route().is_some() {
         render_opening_session(frame, state, main, theme, truecolor)
-    } else if state.provisional.is_some() {
+    } else if state.model.provisional().is_some() {
         render_provisional_session(frame, state, main, slots, theme, truecolor)
     } else {
         render_landing(frame, state, main, slots, theme)
@@ -7061,8 +7061,8 @@ fn render_landing(
     // At minimum height, the composer and Workspace need all four rows above
     // the footer. Carry submission errors in the footer to keep input usable.
     let footer_error = state
-        .submission_error
-        .as_deref()
+        .model
+        .composer_line()
         .filter(|_| area.height == MINIMUM_TERMINAL_HEIGHT);
     let context = match footer_error {
         Some(error) => vec![SlotText::new(
@@ -7097,8 +7097,8 @@ fn render_landing(
         attachments.row_count(),
     );
     let error = state
-        .submission_error
-        .as_deref()
+        .model
+        .composer_line()
         .filter(|_| footer_error.is_none());
     let error_height = u16::from(error.is_some());
     let workspace_height = 1;
@@ -7398,8 +7398,8 @@ fn render_provisional_session(
     truecolor: bool,
 ) -> RenderedComposer {
     let claim = state
-        .provisional
-        .as_ref()
+        .model
+        .provisional()
         .expect("the provisional session renderer requires the claim it draws");
     let snapshot = state
         .provisional_snapshot()
@@ -7411,12 +7411,12 @@ fn render_provisional_session(
     let transcript = state
         .provisional_transcript_view(&snapshot, theme, content_width)
         .expect("a provisional session projects the prompt it stands for");
-    let tail = match &claim.standing {
+    let tail = match claim.standing() {
         ClaimStanding::Refused { error } => SessionTail::Refused(format!(
             "Could not create session: {error} · Enter to retry, or type a new prompt"
         )),
         ClaimStanding::Claimed { interrupt_intent } => SessionTail::Working {
-            state: match claim.phase {
+            state: match claim.phase() {
                 super::state::ProvisionalSessionPhase::PreparingWorktree => {
                     WorkingIndicatorState::CreatingWorktree
                 }
@@ -7671,7 +7671,7 @@ fn render_session_surface(
     }
     let usage = session_footer_metrics_text(snapshot, content_width)
         .map(|text| SlotText::new(text, theme.text.subdued));
-    let agent = if let Some(error) = state.submission_error.as_ref() {
+    let agent = if let Some(error) = state.model.composer_line() {
         vec![SlotText::new(
             session_footer_error(
                 error,

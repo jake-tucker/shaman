@@ -26,20 +26,23 @@ use shaman_client_model::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
+    submission::{
+        Creation, CreationTaken, LandingStand, PreparationAttempt, PreparationTaken, Prepared,
+        Submitted,
+    },
     view::SessionView,
 };
 
 use crate::{
     protocol::{
         Activity, ActivityId, ActivityStatus, AdmitPromptRequest, AfterWorktreeCreation,
-        AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId, Author,
-        CreateSessionRequest, EffectiveSettings, InitialPrompt, ListenerState, MAX_TITLE_CHARS,
-        MessageId, ModelCatalog, Outlook, Prompt, PromptDelivery, PromptId, PromptStatus,
-        PromptWithdrawal, QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode,
-        SessionId, SessionListItem, SessionReference, SessionSnapshot, SettingMutation,
-        SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy,
-        TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
-        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId, CreateSessionRequest,
+        EffectiveSettings, ListenerState, MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook,
+        PromptDelivery, PromptId, QuestionnaireId, RelayState, ResolveWorkspaceRequest,
+        SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
+        SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest,
+        TextSelectionCopy, TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest,
+        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
         settings::SettingChoiceSurface,
     },
     provider::built_in_providers,
@@ -700,21 +703,10 @@ pub struct TuiState {
     /// the Client's own reading, kept only while it runs: a later arrival is
     /// an id this never saw, so it presents itself.
     dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
-    pub(super) submission_error: Option<String>,
     /// The optimistic shell's fixed quiet period and visible feedback. A
     /// reached deadline remains `WaitingUntil` until its wakeup wins selection,
     /// so another ready event cannot silently cancel the redraw it is owed.
     opening_loading: OpeningLoadingState,
-    /// This client's own claim on a Session it has asked for and not been
-    /// answered about, present exactly while the Provisional Session is the
-    /// main view. It stands in place of a route rather than beside one: the
-    /// route is what a Server has confirmed, and nothing here has been.
-    pub(super) provisional: Option<ProvisionalSession>,
-    /// A refusal owed to the Landing rather than to whatever the reader has
-    /// since opened. A creation the reader walked away from still answers, and
-    /// its answer belongs where the draft it hands back is: both wait here
-    /// until the Landing is next drawn.
-    deferred_refusal: Option<DeferredRefusal>,
     workspace_paths: HashMap<Outlook, crate::protocol::WorkspacePaths>,
     outlook_landing_selections: HashMap<Outlook, Option<AgentSelection>>,
     landing_agent_selection: Option<AgentSelection>,
@@ -726,13 +718,6 @@ pub struct TuiState {
     /// cycles coalesce here so transport stays serialized per Session.
     queued_agent_selection: Option<(SessionReference, AgentSelection)>,
     confirmed_agent_selection: Option<(SessionReference, AgentSelection)>,
-    pending_submission: Option<PendingSubmission>,
-    failed_submissions: HashMap<PromptId, FailedSubmission>,
-    pending_steers: Vec<HeldPrompt>,
-    /// The undelivered Prompts this client asked a Session to withdraw. Their
-    /// text is this reader's to get back, which is why it is remembered here
-    /// rather than derived from a Session every viewer reads the same.
-    withdrawing: Vec<HeldPrompt>,
     pub(super) command_mode: CommandMode,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
@@ -836,135 +821,15 @@ enum OutlookTurn {
 }
 
 #[derive(Clone, Debug)]
-struct PendingSubmission {
-    source: ComposerKey,
-    target: SubmissionTarget,
-    prompt: InitialPrompt,
-    /// One spawned preparation request, distinct from stable Prompt and
-    /// Preparation identities so an interrupted task cannot answer a retry.
-    preparation_attempt: Option<uuid::Uuid>,
-}
-
-/// The Session view a client draws from the moment the Landing's first Prompt
-/// is submitted until the Server answers with the Session it made.
-///
-/// Everything in it is this client's own knowledge: the Prompt as the user
-/// Message it will become, the Title that Prompt gives, and a Working Indicator
-/// with no elapsed time, because only the Server knows when Working began. It
-/// is never listed in the Sidebar and leaves no highlight there, and the real
-/// Session replaces it in place when it arrives.
-#[derive(Clone, Debug)]
-pub(super) struct ProvisionalSession {
-    /// A local identity, held only so the Transcript projection and the render
-    /// slots have the Session id they are shaped around. It never leaves this
-    /// client and is never the created Session's own.
-    pub(super) session_id: SessionId,
-    pub(super) prompt: InitialPrompt,
-    /// The Worktree prepared for this Session, once one has been. A retry uses
-    /// it rather than preparing again: a claim never makes two.
-    prepared: Option<PreparedFor>,
-    pub(super) standing: ClaimStanding,
-    pub(super) phase: ProvisionalSessionPhase,
-}
-
-/// Where a Provisional Session stands, which is one reading rather than two:
-/// a claim cannot be both waiting on an answer and refused, and an interrupt
-/// can only be owed by a claim that is still waiting.
-#[derive(Clone, Debug)]
-pub(super) enum ClaimStanding {
-    /// Asked for and not answered — Working, as far as this client can say.
-    /// `interrupt_intent` is a confirmed interrupt with nowhere to go yet: it
-    /// waits here and travels with the Session's arrival.
-    Claimed { interrupt_intent: bool },
-    /// Refused by the Server, the reason standing where the Working Indicator
-    /// was until the reader retries.
-    Refused { error: String },
-}
-
-impl ProvisionalSession {
-    fn refused(&self) -> bool {
-        matches!(self.standing, ClaimStanding::Refused { .. })
-    }
-
-    /// Records a confirmed interrupt, and answers whether this claim had not
-    /// already taken one — a second confirmation asks for nothing new.
-    fn hold_interrupt(&mut self) -> bool {
-        match &mut self.standing {
-            ClaimStanding::Claimed { interrupt_intent } if !*interrupt_intent => {
-                *interrupt_intent = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    const fn interrupt_intent(&self) -> bool {
-        matches!(
-            self.standing,
-            ClaimStanding::Claimed {
-                interrupt_intent: true
-            }
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ProvisionalSessionPhase {
-    PreparingWorktree,
-    CreatingSession,
-}
-
-/// A Worktree already made for a Session that has not been created yet.
-#[derive(Clone, Debug)]
-struct PreparedFor {
-    id: crate::protocol::PreparationId,
-    destination: crate::protocol::ExecutionDirectory,
-    ready: bool,
-}
-
-#[derive(Clone, Debug)]
 struct PendingAgentSelection {
     session: SessionReference,
     operation_id: AgentSelectionOperationId,
     selection: AgentSelection,
 }
 
-#[derive(Clone, Debug)]
-struct FailedSubmission {
-    source: ComposerKey,
-    target: SubmissionTarget,
-    prompt: InitialPrompt,
-}
-
-/// A refused creation the reader had already walked away from, kept until the
-/// Landing they wrote it in is drawn again.
-///
-/// Distinct from [`FailedSubmission`], which is a refusal waiting to be
-/// reconciled against a Session that may yet report the Prompt: this one names
-/// no Session, is answered by the Landing alone, and carries the words the
-/// reader is owed.
-#[derive(Clone, Debug)]
-struct DeferredRefusal {
-    error: String,
-    prompt: InitialPrompt,
-}
-
-/// A Prompt one client is holding on a Session's behalf: a steer it has
-/// admitted and drawn before the Session reports it, or one it has asked the
-/// Session to withdraw and owes the reader back. Both are the same shape
-/// because both are the same fact — this client, that Session, that Prompt —
-/// read at different moments.
-#[derive(Clone, Debug)]
-struct HeldPrompt {
-    session: SessionReference,
-    prompt: InitialPrompt,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SubmissionTarget {
-    CreateSession,
-    AdmitPrompt(SessionReference, PromptDelivery),
-}
+pub(super) use shaman_client_model::submission::{
+    ClaimStanding, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum CommandMode {
@@ -1073,10 +938,7 @@ impl TuiState {
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
             dismissed_interventions: HashMap::new(),
-            submission_error: None,
             opening_loading: OpeningLoadingState::Inactive,
-            provisional: None,
-            deferred_refusal: None,
             workspace_paths: HashMap::new(),
             outlook_landing_selections: HashMap::from([(Outlook::Local, None)]),
             landing_agent_selection: None,
@@ -1086,10 +948,6 @@ impl TuiState {
             pending_agent_selection: None,
             queued_agent_selection: None,
             confirmed_agent_selection: None,
-            pending_submission: None,
-            failed_submissions: HashMap::new(),
-            pending_steers: Vec::new(),
-            withdrawing: Vec::new(),
             command_mode: CommandMode::Composer,
             composer_completion: ComposerCompletion::default(),
             composer_menu: ComposerMenu::default(),
@@ -1134,7 +992,7 @@ impl TuiState {
 
     fn cancel_worktree_intent(&mut self) {
         if self.new_worktree.take().is_some()
-            && let Some(id) = self.pending_submission.as_ref().map(|p| p.prompt.id)
+            && let Some(id) = self.model.pending_prompt_id()
         {
             self.fail_pending_submission(
                 id,
@@ -1281,7 +1139,7 @@ impl TuiState {
         self.forget_route_resolutions();
         self.opening_led = None;
         self.abandon_provisional_session();
-        self.forget_awaited_withdrawals();
+        self.model.forget_awaited_withdrawals();
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
@@ -1299,7 +1157,7 @@ impl TuiState {
         self.subagent_picker.close();
         self.context_overlay.close();
         self.command_mode = CommandMode::Composer;
-        self.submission_error = None;
+        self.model.clear_composer_line();
         self.sync_composer_completion();
     }
 
@@ -1313,29 +1171,17 @@ impl TuiState {
         self.forget_route_resolutions();
         self.opening_led = None;
         self.abandon_provisional_session();
-        self.forget_awaited_withdrawals();
+        self.model.forget_awaited_withdrawals();
         // A refusal owed to the Landing is said the first time the Landing is
         // drawn after it, rather than in whatever the reader was looking at,
         // and the draft it hands back is put there with it.
-        if let Some(refusal) = self.deferred_refusal.take() {
-            self.composers_mut()
-                .admission_failed(ComposerKey::Landing, &refusal.prompt);
-            self.submission_error = Some(refusal.error);
-        }
+        self.model.deliver_deferred_refusal();
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
         self.context_overlay.close();
         self.stop_opening_loading();
         self.model.leave_route()
-    }
-
-    /// Gives up the withdrawals this client was owed. A Prompt comes back to
-    /// the composer of the Session it was written in while the reader is
-    /// standing in it; once they have left, the answer is stale and the draft
-    /// they write next is theirs alone.
-    fn forget_awaited_withdrawals(&mut self) {
-        self.withdrawing.clear();
     }
 
     fn stop_opening_loading(&mut self) {
@@ -1447,8 +1293,7 @@ impl TuiState {
         // written for the Server just turned away from.
         self.leave_landing_attachments_behind();
         self.model.block_session_events();
-        self.pending_submission = None;
-        self.pending_steers.clear();
+        self.model.forget_submissions_in_flight();
         self.pending_agent_selection = None;
         self.queued_agent_selection = None;
         self.confirmed_agent_selection = None;
@@ -1480,7 +1325,7 @@ impl TuiState {
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
         self.command_mode = CommandMode::Composer;
-        self.submission_error = None;
+        self.model.clear_composer_line();
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn on turning to a Remote and offered again on turning back.
@@ -1682,8 +1527,9 @@ impl TuiState {
         self.composers_mut()
             .resolve_skills(key.clone(), catalog.as_ref());
         // A refusal to submit said of an issue goes as that issue does.
-        if issue_said.is_some() && self.submission_error == issue_said {
-            self.submission_error = self.composers().skill_issue(key.clone()).map(str::to_owned);
+        if issue_said.is_some() && self.model.composer_line() == issue_said.as_deref() {
+            self.model
+                .set_composer_line(self.composers().skill_issue(key.clone()).map(str::to_owned));
         }
         let bound_skills = self.composers().valid_skill_ids(key.clone());
         let composers = Composers {
@@ -1794,7 +1640,7 @@ impl TuiState {
     fn edit_composer(&mut self, edit: impl FnOnce(&mut ComposersMut<'_>, ComposerKey)) {
         let key = self.composer_key();
         edit(&mut self.composers_mut(), key);
-        self.submission_error = None;
+        self.model.clear_composer_line();
         self.sync_composer_completion();
     }
 
@@ -1935,7 +1781,7 @@ impl TuiState {
     ) {
         let key = self.composer_key();
         edit(&mut self.composers_mut(), key);
-        self.submission_error = None;
+        self.model.clear_composer_line();
         self.sync_composer_completion();
         self.composer_completion.dismiss_active();
     }
@@ -2279,7 +2125,7 @@ impl TuiState {
     fn settle_remote_failure(&mut self, message: String) {
         let outlook = self.model.outlook().clone();
         self.end_recovery(&outlook);
-        self.submission_error = Some(message);
+        self.model.say(message);
     }
 
     /// An Origin answers again.
@@ -2617,10 +2463,7 @@ impl TuiState {
                     self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
                     if self.new_worktree.is_some()
-                        && let Some(prompt_id) = self
-                            .pending_submission
-                            .as_ref()
-                            .map(|pending| pending.prompt.id)
+                        && let Some(prompt_id) = self.model.pending_prompt_id()
                     {
                         self.fail_pending_submission(prompt_id, "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".into());
                     }
@@ -2629,15 +2472,14 @@ impl TuiState {
                         self.composers_mut()
                             .recover_session_to_landing(reference.clone());
                         self.forget_view(&reference);
-                        self.pending_steers
-                            .retain(|steer| steer.session != reference);
+                        self.model.forget_steers_to(&reference);
                     }
                     self.leave_session_route();
                     self.pending_agent_selection = None;
                     self.queued_agent_selection = None;
                     self.confirmed_agent_selection = None;
                     self.model.block_session_events();
-                    self.submission_error = Some(if self.new_worktree.is_some() {
+                    self.model.say(if self.new_worktree.is_some() {
                         "Worktree preparation interrupted by server replacement; submit again to resume the same preparation".to_owned()
                     } else {
                         "Session ended because the shared server was replaced".to_owned()
@@ -2967,24 +2809,7 @@ impl TuiState {
         };
         self.composers_mut().discard_session(reference.clone());
         self.forget_view(&reference);
-        self.pending_steers
-            .retain(|steer| steer.session != reference);
-        if self.pending_submission.as_ref().is_some_and(|submission| {
-            matches!(
-                &submission.target,
-                SubmissionTarget::AdmitPrompt(session, _)
-                    if session == &reference
-            )
-        }) {
-            self.pending_submission = None;
-        }
-        self.failed_submissions.retain(|_, submission| {
-            !matches!(
-                &submission.target,
-                SubmissionTarget::AdmitPrompt(session, _)
-                    if session == &reference
-            )
-        });
+        self.model.forget_submissions_to(&reference);
         if self
             .pending_agent_selection
             .as_ref()
@@ -3009,7 +2834,8 @@ impl TuiState {
         self.leave_session_route();
         self.model.block_session_events();
         self.command_mode = CommandMode::Composer;
-        self.submission_error = Some("Session ended because it was deleted".to_owned());
+        self.model
+            .say("Session ended because it was deleted".to_owned());
         self.model_picker
             .refocus(self.landing_agent_selection.as_ref());
         self.sync_composer_completion();
@@ -3034,8 +2860,9 @@ impl TuiState {
         // whether or not it is the one the claim was for; and it is let go of
         // before the model holds that Session, so the Landing it gives back is
         // taken while the Landing's own composer is the one in view.
-        if matches!(event, SessionEvent::Snapshot(_)) && !self.model.open().events_blocked() {
-            self.release_claim();
+        if self.model.session_event_releases_claim(&event) {
+            let claim = self.model.provisional_reference();
+            self.let_go_of_claim(claim);
         }
         let taken = self.model.take_session_event(event)?;
         // The open Session is on the Server the Outlook names, and an update
@@ -3062,13 +2889,13 @@ impl TuiState {
             // waiting no longer holds; and one that could not apply is told
             // to whoever is viewing the Session, beside the row recording it.
             if taken.moves_settled_to.iter().any(|destination| {
-                self.submission_error.as_deref()
+                self.model.composer_line()
                     == Some(move_pending_acknowledgement(destination).as_str())
             }) {
-                self.submission_error = None;
+                self.model.clear_composer_line();
             }
             if let Some(failure) = &taken.move_failed {
-                self.submission_error = Some(format!(
+                self.model.say(format!(
                     "The move to {} failed: {}",
                     super::sidebar::workspace_name(&failure.destination),
                     failure
@@ -3084,11 +2911,7 @@ impl TuiState {
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
         }
-        self.reconcile_pending_submission();
-        self.reconcile_failed_submissions();
-        self.reconcile_pending_steers();
-        self.reconcile_withdrawn_prompts();
-        self.forget_delivered_drafts();
+        self.model.reconcile_submissions();
         self.reconcile_command_mode();
         self.reconcile_subagent_picker();
         Ok(taken)
@@ -3180,7 +3003,7 @@ impl TuiState {
     /// Says why a command asked of the open Session was refused, asking
     /// nothing of its Server.
     fn refuse(&mut self, reason: &str) -> ApplicationTransition {
-        self.submission_error = Some(reason.to_owned());
+        self.model.say(reason.to_owned());
         ApplicationTransition::Continue
     }
 
@@ -3190,41 +3013,13 @@ impl TuiState {
     fn open_session_for(&mut self, not_started: &str, none_open: &str) -> Option<SessionReference> {
         let session = self.model.open().reference().cloned();
         if session.is_none() {
-            self.refuse(if self.provisional.is_some() {
+            self.refuse(if self.model.provisional().is_some() {
                 not_started
             } else {
                 none_open
             });
         }
         session
-    }
-
-    /// Lets go of a creation the reader walked away from before it was
-    /// answered: the Session is theirs and reaches the Sidebar through the
-    /// catalog, but the submission that made it settles where its draft stands
-    /// rather than under a Session they are not in.
-    fn detach_creation(&mut self, snapshot: &SessionSnapshot) -> bool {
-        let settles = self.pending_submission.as_ref().is_some_and(|pending| {
-            pending.target == SubmissionTarget::CreateSession
-                && snapshot
-                    .prompts
-                    .iter()
-                    .any(|prompt| prompt.id == pending.prompt.id)
-        });
-        if !settles {
-            return false;
-        }
-        self.new_worktree = None;
-        let pending = self
-            .pending_submission
-            .take()
-            .expect("the settling submission was just observed");
-        self.composers_mut().admission_reconciled(
-            pending.source.clone(),
-            pending.source,
-            &pending.prompt,
-        );
-        true
     }
 
     fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<()> {
@@ -3260,7 +3055,7 @@ impl TuiState {
             self.context_overlay.close();
         }
         self.ensure_interaction(reference.clone());
-        self.submission_error = None;
+        self.model.clear_composer_line();
         // The snapshot is the route as much as the projection: a Session
         // reached without an optimistic opening — one just created, or one
         // picked from an overlay — arrives as both at once.
@@ -3578,76 +3373,6 @@ impl TuiState {
 
     fn selection_update_pending(&self) -> bool {
         self.pending_agent_selection.is_some() || self.queued_agent_selection.is_some()
-    }
-
-    fn reconcile_pending_submission(&mut self) {
-        let Some(pending) = self.pending_submission.as_ref() else {
-            return;
-        };
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(SessionProjection::snapshot)
-        else {
-            return;
-        };
-        if !snapshot
-            .prompts
-            .iter()
-            .any(|prompt| prompt.id == pending.prompt.id)
-        {
-            return;
-        }
-        let destination = ComposerKey::Session(
-            self.model
-                .open()
-                .reference()
-                .cloned()
-                .expect("a session snapshot carries its reference"),
-        );
-        let pending = self
-            .pending_submission
-            .take()
-            .expect("pending submission was just observed");
-        // The steer is this client's to follow to the end, whatever the
-        // Session first shows of it: one already withdrawn may be owed back.
-        if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
-            self.track_pending_steer(session.clone(), pending.prompt.clone());
-        }
-        self.composers_mut()
-            .admission_reconciled(pending.source, destination, &pending.prompt);
-        self.submission_error = None;
-    }
-
-    fn acknowledge_pending_submission(&mut self, prompt_id: PromptId) {
-        let detached = self.pending_submission.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id
-                && matches!(
-                    &pending.target,
-                    SubmissionTarget::AdmitPrompt(session, _)
-                        if self.model.open().reference() != Some(session)
-                )
-        });
-        if !detached {
-            self.reconcile_pending_submission();
-            return;
-        }
-        let pending = self
-            .pending_submission
-            .take()
-            .expect("detached pending submission was just observed");
-        // The reader has walked away from the Session, but the steer is still
-        // this client's: it is followed there for when they come back.
-        if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &pending.target {
-            self.track_pending_steer(session.clone(), pending.prompt.clone());
-        }
-        self.composers_mut().admission_reconciled(
-            pending.source.clone(),
-            pending.source,
-            &pending.prompt,
-        );
-        self.submission_error = None;
     }
 
     pub(super) fn session_interaction(
@@ -4313,253 +4038,81 @@ impl TuiState {
         }
     }
 
+    /// Gives back the Prompt on its way, as the model does, letting go of the
+    /// claim it stood for where it did.
     fn fail_pending_submission(&mut self, prompt_id: PromptId, error: String) {
-        let matches = self
-            .pending_submission
-            .as_ref()
-            .is_some_and(|pending| pending.prompt.id == prompt_id);
-        if !matches {
-            return;
-        }
-        let pending = self
-            .pending_submission
-            .take()
-            .expect("matching pending submission exists");
-        let created_session = pending.target == SubmissionTarget::CreateSession;
-        // A Provisional Session stands for a Server's answer about a Session.
-        // Anything else that stops a submission on its way — a Worktree that
-        // could not be prepared, Skills to reselect in a destination — is about
-        // the draft, so the reader goes back to the Landing holding it rather
-        // than standing in a view whose composer means retry.
+        let claim = self.model.provisional_reference();
         if self
-            .provisional
-            .as_ref()
-            .is_some_and(|claim| claim.prompt.id == prompt_id)
+            .model
+            .fail_pending_submission(prompt_id, error)
+            .is_some()
         {
-            self.abandon_provisional_session();
+            self.let_go_of_claim(claim);
         }
-        self.composers_mut()
-            .admission_failed(pending.source.clone(), &pending.prompt);
-        self.failed_submissions.insert(
-            pending.prompt.id,
-            FailedSubmission {
-                source: pending.source,
-                target: pending.target,
-                prompt: pending.prompt.clone(),
-            },
-        );
-        // A creation the reader walked away from answers to the Landing, where
-        // the draft it just restored stands, rather than to whatever they
-        // opened in the meantime.
-        if created_session && self.model.open().route().is_some() {
-            self.deferred_refusal = Some(DeferredRefusal {
-                error,
-                prompt: pending.prompt,
-            });
-            return;
-        }
-        self.submission_error = Some(error);
     }
 
-    /// Takes the Server's refusal of a Session this client asked for.
-    ///
-    /// A claim still standing for it keeps the view: the user Message stays, the
-    /// Working Indicator gives way to the refusal. Ordinary failures leave an
-    /// empty composer whose Enter retries the Prompt; a destination Skill
-    /// mismatch restores that Prompt for editing unless the reader has already
-    /// typed a newer replacement. A reader who has left is answered at the
-    /// Landing instead, with the draft the refusal hands back.
-    fn refuse_creation(&mut self, prompt_id: PromptId, error: String, restore_for_editing: bool) {
-        let refuses_claim = self
-            .provisional
-            .as_ref()
-            .is_some_and(|claim| claim.prompt.id == prompt_id && !claim.refused())
-            && self
-                .pending_submission
-                .as_ref()
-                .is_some_and(|pending| pending.prompt.id == prompt_id);
-        if !refuses_claim {
-            self.fail_pending_submission(prompt_id, error);
+    /// What the TUI does as the model takes a refusal of a Session this
+    /// Client asked for: the claim `claim` named is let go of where the
+    /// refusal gave the reader back to the Landing, and otherwise said
+    /// refused.
+    fn take_refusal(
+        &mut self,
+        claim: Option<SessionReference>,
+        released: Option<ProvisionalSession>,
+    ) {
+        if released.is_some() {
+            self.let_go_of_claim(claim);
+        }
+        self.note_claim_refused();
+    }
+
+    /// What the TUI does as the model takes the Server's refusal of a Session
+    /// it claimed: the claim is no longer Working as far as this client can
+    /// say, so its Aside entry gives up the Working Marker.
+    fn note_claim_refused(&mut self) {
+        let Some(claim) = self.model.provisional().filter(|claim| claim.refused()) else {
             return;
-        }
-        let prompt = self
-            .pending_submission
-            .as_ref()
-            .expect("the refused claim has its pending submission")
-            .prompt
-            .clone();
-        self.pending_submission = None;
-        if restore_for_editing && self.composers().is_empty(ComposerKey::Landing) {
-            self.composers_mut()
-                .admission_failed(ComposerKey::Landing, &prompt);
-        }
-        self.provisional
-            .as_mut()
-            .expect("the refused claim was just observed")
-            .standing = ClaimStanding::Refused { error };
-        // Refused, the claim is no longer Working as far as this client can
-        // say, so its Aside entry gives up the Working Marker.
-        if let Some(reference) = self.provisional_reference() {
-            self.aside
-                .stand_in_for(reference, prompt.text.trim().to_owned(), false);
+        };
+        let title = claim.prompt().text.trim().to_owned();
+        if let Some(reference) = self.model.provisional_reference() {
+            self.aside.stand_in_for(reference, title, false);
         }
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
     }
 
-    fn reconcile_failed_submissions(&mut self) {
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(SessionProjection::snapshot)
-        else {
-            return;
-        };
-        let destination = ComposerKey::Session(
-            self.model
-                .open()
-                .reference()
-                .cloned()
-                .expect("a session snapshot carries its reference"),
-        );
-        let reconciled = self
-            .failed_submissions
-            .keys()
-            .copied()
-            .filter_map(|prompt_id| {
-                snapshot
-                    .prompts
-                    .iter()
-                    .find(|prompt| prompt.id == prompt_id)
-                    .cloned()
-            })
-            .collect::<Vec<_>>();
-        for authoritative in reconciled {
-            let failed = self
-                .failed_submissions
-                .remove(&authoritative.id)
-                .expect("failed submission identity was just observed");
-            if let SubmissionTarget::AdmitPrompt(session, PromptDelivery::Steer) = &failed.target {
-                self.track_pending_steer(session.clone(), failed.prompt.clone());
-            }
-            if self.composers_mut().late_admission_reconciled(
-                failed.source,
-                destination.clone(),
-                &failed.prompt,
-            ) {
-                self.submission_error = None;
-            }
-        }
-    }
-
     /// The Prompts this Session draws in the Transcript's position as the user
-    /// Messages they will become.
-    ///
-    /// A Prompt admitted to begin a Turn and not yet delivered is one of them
-    /// for every client, read off the Session itself, so no reader waits on the
-    /// Agent to see what was asked. The client that submitted one draws it from
-    /// its own hand first, before the Server has confirmed anything; the two
-    /// readings are the same Prompt, so the identity decides and never the
-    /// source.
-    /// A Prompt a Sidekick sent is read off the Session like any other, and
-    /// carries its author, so it is drawn as the Sidekick's from the moment it
-    /// is admitted.
+    /// Messages they will become, as the model reads them.
     pub(super) fn provisional_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
-        let session = self.model.in_outlook(session_id);
-        let mut prompts = self
-            .pending_steers
-            .iter()
-            .filter(|steer| steer.session == session)
-            .map(|steer| PendingPrompt::users(steer.prompt.clone()))
-            .collect::<Vec<_>>();
-        if let Some(pending) = self.pending_submission.as_ref().filter(|pending| {
-            pending.target == SubmissionTarget::AdmitPrompt(session.clone(), PromptDelivery::Steer)
-        }) {
-            prompts.push(PendingPrompt::users(pending.prompt.clone()));
-        }
-        let admitted = self
-            .model
-            .open()
-            .projection()
-            .filter(|projection| projection.session_id() == session_id)
-            .into_iter()
-            .flat_map(|projection| &projection.snapshot().prompts)
-            .filter(|prompt| {
-                prompt.status == PromptStatus::Pending && prompt.delivery == PromptDelivery::Steer
-            })
-            .filter(|prompt| !prompts.iter().any(|drawn| drawn.prompt.id == prompt.id))
-            .filter(|prompt| {
-                self.model.open().projection().is_none_or(|projection| {
-                    !projection
-                        .snapshot()
-                        .turns
-                        .iter()
-                        .any(|turn| turn.prompt_id == Some(prompt.id))
-                })
-            })
-            .map(|prompt| PendingPrompt {
-                prompt: InitialPrompt {
-                    id: prompt.id,
-                    text: prompt.text.clone(),
-                    skill_invocations: prompt.skill_invocations.clone(),
-                    attachments: prompt.attachments.clone(),
-                },
-                author: prompt.author.clone(),
-            })
-            .collect::<Vec<_>>();
-        prompts.extend(admitted);
-        prompts
+        self.model.provisional_prompts(session_id)
     }
 
-    /// Carries the reader into their own claim on the Session they have just
-    /// asked for, before the Server has answered anything about it.
-    ///
-    /// The claim stands in the route's place rather than beside it, so nothing
-    /// that reads the route — the Sidebar's highlight, the composer the keys
-    /// write into, what a Prompt would be delivered to — takes the Provisional
-    /// Session for a Session that exists. The draft stays under the Landing's
-    /// own composer, which is where the migration onto the created Session's
-    /// key reads it from.
-    fn begin_provisional_session(&mut self, prompt: InitialPrompt) -> ApplicationTransition {
+    /// What the TUI does as the reader is carried into their own claim on the
+    /// Session they have just asked for: the view state the Session view's
+    /// own body reads gets an interaction under the claim's local identity,
+    /// given up with the claim so nothing outlives what it was for, and the
+    /// Aside answers for the claim at once, from what it says.
+    fn provisional_session_begun(&mut self) {
         self.forget_route_resolutions();
         self.text_selection.set(None);
         self.command_mode = CommandMode::Composer;
-        self.submission_error = None;
-        let session_id = SessionId::new();
-        let phase = if self.new_worktree.is_some() {
-            ProvisionalSessionPhase::PreparingWorktree
-        } else {
-            ProvisionalSessionPhase::CreatingSession
+        let (Some(reference), Some(claim)) =
+            (self.model.provisional_reference(), self.model.provisional())
+        else {
+            return;
         };
-        self.provisional = Some(ProvisionalSession {
-            session_id,
-            prompt: prompt.clone(),
-            prepared: None,
-            phase,
-            standing: ClaimStanding::Claimed {
-                interrupt_intent: false,
-            },
-        });
-        // The claim is drawn by the Session view's own body, which reads view
-        // state — where the Transcript is scrolled, what is folded — from an
-        // interaction. It gets one of its own under its local identity, given
-        // up with the claim so nothing outlives what it was for.
-        let reference = self.model.in_outlook(session_id);
+        let title = claim.prompt().text.trim().to_owned();
         self.ensure_interaction(reference.clone());
-        // The Aside answers for the claim at once, from what it says.
-        self.aside
-            .stand_in_for(reference.clone(), prompt.text.trim().to_owned(), true);
+        self.aside.stand_in_for(reference.clone(), title, true);
         // The draft's thumbnails are the claim's own Prompt's.
         self.attachment_previews
             .carry_to(PreviewScope::Session(reference));
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
-        self.creation_transition(prompt)
     }
 
     /// The origin-qualified reference a standing claim is keyed by. It names
     /// nothing on any Server: the identity is this client's own.
     fn provisional_reference(&self) -> Option<SessionReference> {
-        Some(self.model.in_outlook(self.provisional.as_ref()?.session_id))
+        self.model.provisional_reference()
     }
 
     /// Every Attachment bound where a strip of thumbnails may show it: by the
@@ -4590,10 +4143,10 @@ impl TuiState {
                     .map(|binding| binding.attachment_id),
             );
         }
-        if let Some(provisional) = &self.provisional {
+        if let Some(provisional) = self.model.provisional() {
             bound.extend(
                 provisional
-                    .prompt
+                    .prompt()
                     .attachments
                     .iter()
                     .map(|binding| binding.attachment_id.clone()),
@@ -4606,107 +4159,48 @@ impl TuiState {
     /// Whether the Worktree the Landing intends has already been made for the
     /// Session being created. The reader is standing in it, so the intent has
     /// nothing left to say about what a submit would do.
+    /// Where the Landing stands, as the model is handed it for a Prompt
+    /// submitted from it.
+    fn landing_stand(&self) -> LandingStand {
+        LandingStand {
+            execution_directory: self.execution_directory.clone(),
+            execution_status: self.execution_status.clone(),
+            new_worktree: self.new_worktree.clone(),
+            resolving: self
+                .resolving_workspace()
+                .map(|workspace| self.workspace_name(self.model.outlook(), &workspace.path)),
+            agent_selection: self.landing_agent_selection.clone(),
+        }
+    }
+
     pub(super) fn intent_already_prepared(&self) -> bool {
-        self.provisional
-            .as_ref()
-            .and_then(|claim| claim.prepared.as_ref())
-            .is_some_and(|prepared| {
-                self.execution_directory.as_ref() == Some(&prepared.destination.path)
-            })
+        self.model
+            .intent_already_prepared(self.execution_directory.as_deref())
     }
 
     pub(super) fn provisional_interaction(&self) -> Option<&SessionInteraction> {
         self.session_interaction(&self.provisional_reference()?)
     }
 
-    /// Asks for the Session this Prompt is written for: the Worktree already
-    /// prepared for it, a new one where that intent stands, or the Execution
-    /// Directory the reader is working in.
-    ///
-    /// Both the first submission and every retry come through here, so a retry
-    /// is asked under the context the reader is in rather than one they have
-    /// left, and a Worktree already made for this Prompt is never made twice.
-    fn creation_transition(&mut self, prompt: InitialPrompt) -> ApplicationTransition {
-        // The Worktree this claim's Prompt was prepared for is where it is
-        // asked for again, wherever the reader has moved since: a retry is the
-        // same request, and a claim that prepared a Worktree never prepares a
-        // second one to strand the first.
-        let prepared = self
-            .provisional
-            .as_ref()
-            .and_then(|claim| claim.prepared.clone())
-            .filter(|prepared| prepared.ready);
-        if let Some(prepared) = prepared {
-            return ApplicationTransition::CreateSession(CreateSessionRequest {
-                session_id: None,
-                preparation_id: Some(prepared.id),
-                agent_selection: self.landing_agent_selection.clone(),
-                execution_directory: prepared.destination,
-                prompt,
-            });
-        }
-        if let Some(request) = &mut self.new_worktree {
-            // The owning Server names the Worktree from the Prompt as bound,
-            // leaving out its Skill markers and Attachment labels itself.
-            request.prompt = crate::protocol::PreparationPrompt {
-                text: prompt.text.clone(),
-                skill_invocations: prompt.skill_invocations.clone(),
-                attachments: prompt.attachments.clone(),
-            };
-            if let Some(selection) = &self.landing_agent_selection {
-                request.provider = selection.provider.clone();
-            }
-            let attempt_id = uuid::Uuid::new_v4();
-            if let Some(pending) = self.pending_submission.as_mut() {
-                pending.preparation_attempt = Some(attempt_id);
-            }
-            return ApplicationTransition::PrepareCheckout {
-                attempt_id,
-                prompt_id: prompt.id,
-                request: request.clone(),
-            };
-        }
-        let Some(path) = self.execution_directory.clone() else {
-            self.submission_error =
-                Some("Choose a working copy before starting a session".to_owned());
-            return ApplicationTransition::Continue;
-        };
-        ApplicationTransition::CreateSession(CreateSessionRequest {
-            session_id: None,
-            preparation_id: None,
-            agent_selection: self.landing_agent_selection.clone(),
-            execution_directory: crate::protocol::ExecutionDirectory { path },
-            prompt,
-        })
-    }
-
-    /// Gives up a Provisional Session, which a newer route does without pulling
-    /// the client back: the creation goes on, and its answer no longer decides
-    /// where the reader is.
+    /// Gives up a Provisional Session, as the model does, and what the TUI
+    /// kept for it.
     fn abandon_provisional_session(&mut self) -> Option<ProvisionalSession> {
-        let abandoned = self.release_claim()?;
-        // A refused Prompt is the reader's again: its text goes back to the
-        // Landing as a draft, to be resubmitted as the very Prompt it was.
-        if abandoned.refused() {
-            self.composers_mut()
-                .admission_failed(ComposerKey::Landing, &abandoned.prompt);
-        }
+        let claim = self.model.provisional_reference();
+        let abandoned = self.model.abandon_provisional_session()?;
+        self.let_go_of_claim(claim);
         Some(abandoned)
     }
 
-    /// Lets go of a claim and the view state it kept, however it ended: given
-    /// up by the reader, or answered by the Session it was a claim on. Nothing
-    /// keyed by its local identity outlives it.
-    fn release_claim(&mut self) -> Option<ProvisionalSession> {
-        let reference = self.provisional_reference();
-        let released = self.provisional.take()?;
-        if let Some(reference) = reference {
-            self.forget_view(&reference);
+    /// Lets go of what the TUI kept for the claim `claim` names, however it
+    /// ended: given up by the reader, or answered by the Session it was a
+    /// claim on. Nothing keyed by its local identity outlives it.
+    fn let_go_of_claim(&mut self, claim: Option<SessionReference>) {
+        if let Some(reference) = claim {
+            self.session_interactions.remove(&reference);
         }
         self.return_landing();
         self.aside.drop_stand_in();
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
-        Some(released)
     }
 
     /// The Session the Provisional Session draws as, built from what this
@@ -4715,50 +4209,11 @@ impl TuiState {
     /// binds by what this client uploaded, as the Session will once it
     /// arrives.
     pub(super) fn provisional_snapshot(&self) -> Option<SessionSnapshot> {
-        let provisional = self.provisional.as_ref()?;
-        Some(SessionSnapshot {
-            title: provisional.prompt.text.trim().to_owned(),
-            icon: None,
-            session: crate::protocol::Session {
-                pending_move: None,
-                context_fill: None,
-                prompt_cache: None,
-                id: provisional.session_id,
-                workspace: self.workspace.clone(),
-                execution_directory: crate::protocol::ExecutionDirectory {
-                    path: self
-                        .execution_directory
-                        .clone()
-                        .unwrap_or_else(|| self.workspace.path.clone()),
-                },
-                checkout: None,
-                agent_selection: self.landing_agent_selection.clone(),
-                agent_selection_availability: crate::protocol::ModelAvailability::Available,
-                approval_posture: None,
-                status: crate::protocol::SessionStatus::Active,
-                working_since: None,
-                monitoring_since: None,
-                parent: None,
-                begun_by: None,
-            },
-            revision: crate::protocol::SessionRevision::INITIAL,
-            prompts: Vec::new(),
-            turns: Vec::new(),
-            messages: Vec::new(),
-            activities: Vec::new(),
-            transcript: Vec::new(),
-            subagent_usage: None,
-            total_cost: None,
-            own_cost: None,
-            subagent_interventions: Vec::new(),
-            pending_approvals: Vec::new(),
-            submitting_approvals: Vec::new(),
-            pending_approvals_revision: crate::protocol::SessionRevision(0),
-            watches: Vec::new(),
-            attachments: self.composers().uploaded(&provisional.prompt.attachments),
-            waiting_on_subagents: None,
-            current_model: None,
-        })
+        self.model.provisional_snapshot(
+            &self.workspace,
+            self.execution_directory.as_deref(),
+            self.landing_agent_selection.as_ref(),
+        )
     }
 
     /// The Provisional Session's one row, projected exactly as the Transcript
@@ -4770,14 +4225,14 @@ impl TuiState {
         theme: &Theme,
         width: u16,
     ) -> Option<std::cell::Ref<'_, TranscriptView>> {
-        let provisional = self.provisional.as_ref()?;
+        let provisional = self.model.provisional()?;
         // A claim has no disclosure of its own: nothing in it folds, groups,
         // or hides, so the axes open at their default and die with the frame.
         let folds = TranscriptFolds::default();
         let groups = TranscriptGroups::default();
         let turns = TranscriptTurnFolds::default();
         // The reader's own first Prompt, which no one sent on their behalf.
-        let pending = PendingPrompt::users(provisional.prompt.clone());
+        let pending = PendingPrompt::users(provisional.prompt().clone());
         Some(self.transcript_cache.view_with_model_names(
             self.model.transcript_plan(),
             self.transcript_generation,
@@ -4802,238 +4257,8 @@ impl TuiState {
         ))
     }
 
-    /// Remembers the one undelivered Prompt an interrupt just asked to withdraw,
-    /// so this client — the one that interrupted — is the one its text comes
-    /// back to when the Session says it was cancelled.
-    ///
-    /// An interrupt withdraws the Prompt the Session is Working for, which is
-    /// the one admitted to begin a Turn and named by no Turn yet: a queued
-    /// Prompt is left where it is, and one a Turn has already taken is being
-    /// delivered rather than waiting. Where more than one could answer that
-    /// description, this client's own is the one it is owed, and the earliest
-    /// admitted otherwise — never more than one, and never in place of a
-    /// withdrawal already awaited.
-    fn await_withdrawal(&mut self, session: &SessionReference, own: Option<PromptId>) {
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(SessionProjection::snapshot)
-        else {
-            return;
-        };
-        let mut candidates = snapshot
-            .prompts
-            .iter()
-            .filter(|prompt| {
-                prompt.status == PromptStatus::Pending && prompt.delivery == PromptDelivery::Steer
-            })
-            .filter(|prompt| {
-                !snapshot
-                    .turns
-                    .iter()
-                    .any(|turn| turn.prompt_id == Some(prompt.id))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_unstable_by_key(|prompt| prompt.admission_order);
-        let owned = |id: PromptId| {
-            own == Some(id)
-                || self
-                    .pending_steers
-                    .iter()
-                    .any(|held| &held.session == session && held.prompt.id == id)
-        };
-        let Some(awaited) = candidates
-            .iter()
-            .find(|prompt| owned(prompt.id))
-            .or(candidates.first())
-            .map(|prompt| InitialPrompt {
-                id: prompt.id,
-                text: prompt.text.clone(),
-                skill_invocations: prompt.skill_invocations.clone(),
-                attachments: prompt.attachments.clone(),
-            })
-        else {
-            return;
-        };
-        if self
-            .withdrawing
-            .iter()
-            .any(|held| held.prompt.id == awaited.id)
-        {
-            return;
-        }
-        self.withdrawing.push(HeldPrompt {
-            session: session.clone(),
-            prompt: awaited,
-        });
-    }
-
-    /// Returns a withdrawn Prompt's text to the composer of the Session it was
-    /// written in, cursor at its end, as a refused admission does.
-    /// Lets the open Session's composer go of the folded draft it keeps for
-    /// each Prompt the Session has delivered. Asked after the Prompts the
-    /// Session gave back have been returned, which read those drafts.
-    fn forget_delivered_drafts(&mut self) {
-        let (Some(snapshot), Some(session)) = (
-            self.model
-                .open()
-                .projection()
-                .map(SessionProjection::snapshot),
-            self.model.open().reference().cloned(),
-        ) else {
-            return;
-        };
-        let delivered = snapshot
-            .prompts
-            .iter()
-            .filter(|prompt| prompt.status == PromptStatus::Delivered)
-            .map(|prompt| prompt.id)
-            .collect::<HashSet<_>>();
-        self.composers_mut()
-            .forget_delivered(&ComposerKey::Session(session), |id| delivered.contains(id));
-    }
-
-    fn reconcile_withdrawn_prompts(&mut self) {
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(SessionProjection::snapshot)
-        else {
-            return;
-        };
-        let session = self
-            .model
-            .open()
-            .reference()
-            .expect("a session snapshot carries its reference")
-            .clone();
-        let mut returned = Vec::new();
-        self.withdrawing.retain(|awaited| {
-            if awaited.session != session {
-                return true;
-            }
-            match snapshot
-                .prompts
-                .iter()
-                .find(|prompt| prompt.id == awaited.prompt.id)
-            {
-                Some(prompt) if prompt.status == PromptStatus::Pending => true,
-                Some(prompt) if prompt.status == PromptStatus::Cancelled => {
-                    returned.push(awaited.prompt.clone());
-                    false
-                }
-                // Delivered after all, or gone from the Session: nothing to
-                // hand back.
-                _ => false,
-            }
-        });
-        for prompt in returned {
-            self.composers_mut()
-                .return_withdrawn_prompt(ComposerKey::Session(session.clone()), &prompt);
-        }
-    }
-
-    fn track_pending_steer(&mut self, session: SessionReference, prompt: InitialPrompt) {
-        if self
-            .pending_steers
-            .iter()
-            .any(|pending| pending.prompt.id == prompt.id)
-        {
-            return;
-        }
-        self.pending_steers.push(HeldPrompt { session, prompt });
-    }
-
-    /// Lets go of each steer this client admitted once the Session has
-    /// delivered or withdrawn it. One the Session withdrew because the
-    /// requested Compaction it was held behind never completed comes back to
-    /// the composer it was written in (ADR 0041): no one asked for that Prompt
-    /// back, so it goes to the client that wrote it. The Prompt says so
-    /// itself, so this client need not have seen it held.
-    fn reconcile_pending_steers(&mut self) {
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(SessionProjection::snapshot)
-        else {
-            return;
-        };
-        let session = self
-            .model
-            .open()
-            .reference()
-            .cloned()
-            .expect("a session snapshot carries its reference");
-        let mut returned = Vec::new();
-        self.pending_steers.retain(|pending| {
-            if pending.session != session {
-                return true;
-            }
-            match snapshot
-                .prompts
-                .iter()
-                .find(|prompt| prompt.id == pending.prompt.id)
-            {
-                Some(prompt) if prompt.status == PromptStatus::Pending => true,
-                Some(Prompt {
-                    withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
-                    ..
-                }) => {
-                    returned.push(pending.prompt.clone());
-                    false
-                }
-                _ => false,
-            }
-        });
-        for prompt in returned {
-            self.composers_mut()
-                .return_withdrawn_prompt(ComposerKey::Session(session.clone()), &prompt);
-        }
-    }
-
     pub(super) fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
-        let session_reference = self.model.in_outlook(session_id);
-        let mut queued = self
-            .model
-            .open()
-            .projection()
-            .filter(|session| session.session_id() == session_id)
-            .map(|session| {
-                let mut prompts = session
-                    .snapshot()
-                    .prompts
-                    .iter()
-                    .filter(|prompt| {
-                        prompt.status == PromptStatus::Pending
-                            && prompt.delivery == PromptDelivery::Queue
-                    })
-                    .collect::<Vec<_>>();
-                prompts.sort_unstable_by_key(|prompt| prompt.admission_order);
-                prompts
-                    .into_iter()
-                    .map(|prompt| QueuedPrompt {
-                        id: prompt.id,
-                        text: &prompt.text,
-                        author: prompt.author.as_ref(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if let Some(pending) = self.pending_submission.as_ref().filter(|pending| {
-            pending.target
-                == SubmissionTarget::AdmitPrompt(session_reference.clone(), PromptDelivery::Queue)
-                && !queued.iter().any(|entry| entry.id == pending.prompt.id)
-        }) {
-            queued.push(QueuedPrompt {
-                id: pending.prompt.id,
-                text: &pending.prompt.text,
-                author: None,
-            });
-        }
-        queued
+        self.model.queued_prompts(session_id)
     }
 
     /// What an interrupt would reach here, and `None` where the gesture has
@@ -5051,8 +4276,8 @@ impl TuiState {
             return Some(InterruptTarget::Subagents);
         }
         if self
-            .provisional
-            .as_ref()
+            .model
+            .provisional()
             .is_some_and(|claim| !claim.refused())
         {
             return Some(InterruptTarget::Prompt);
@@ -5194,14 +4419,6 @@ enum CatalogListing {
 pub enum ScrollDirection {
     Up,
     Down,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct QueuedPrompt<'a> {
-    pub(super) id: PromptId,
-    pub(super) text: &'a str,
-    /// Who sent it on the user's behalf; `None` for the user's own.
-    pub(super) author: Option<&'a Author>,
 }
 
 /// The last left press, kept beside the press history so that nothing that
@@ -6830,8 +6047,9 @@ impl Application {
                     .opening_led
                     .take_if(|opening| opening.session == reference)
                 {
-                    self.state.submission_error =
-                        Some(format!("Could not open {}: {error}", opening.named));
+                    self.state
+                        .model
+                        .say(format!("Could not open {}: {error}", opening.named));
                     return Ok(ApplicationTransition::Continue);
                 }
                 if reference.origin != *self.state.model.outlook() {
@@ -6888,7 +6106,9 @@ impl Application {
                 if self.state.model.open().reference() == Some(&session) {
                     let confirmed = self.state.model.open().projection().is_some_and(|current| current.snapshot().activities.iter().any(|activity| matches!(activity,
                         Activity::Questionnaire { questionnaire, outcome: crate::protocol::QuestionnaireOutcome::Answered | crate::protocol::QuestionnaireOutcome::Declined, .. } if questionnaire.id == id)));
-                    self.state.submission_error = if confirmed { None } else { error };
+                    self.state
+                        .model
+                        .set_composer_line(if confirmed { None } else { error });
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6919,7 +6139,7 @@ impl Application {
                     }
                 }
                 if self.state.model.open().reference() == Some(&session) {
-                    self.state.submission_error = error;
+                    self.state.model.set_composer_line(error);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6930,7 +6150,7 @@ impl Application {
                 // A Watch stop that failed stopped nothing, so the gesture is
                 // offered again.
                 self.state.watch_stop = None;
-                self.state.submission_error = Some(error);
+                self.state.model.say(error);
                 Ok(ApplicationTransition::Continue)
             }
             // A Move that stands reaches this Client on the Session's own
@@ -6964,7 +6184,7 @@ impl Application {
                     }
                 };
                 if acknowledged.is_some() {
-                    self.state.submission_error = acknowledged;
+                    self.state.model.set_composer_line(acknowledged);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6973,7 +6193,7 @@ impl Application {
             ApplicationEvent::SessionMoveFailed { session, error } => {
                 self.state.move_answered(&session);
                 if self.state.model.open().reference() == Some(&session) {
-                    self.state.submission_error = Some(error);
+                    self.state.model.say(error);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6997,7 +6217,7 @@ impl Application {
                     .rename_dialog
                     .save_failed(&session, error.clone())
                 {
-                    self.state.submission_error = Some(error);
+                    self.state.model.say(error);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -7019,7 +6239,7 @@ impl Application {
             } => {
                 let picker = &mut self.state.workspace_picker;
                 if !picker.description_save_failed(&origin, &workspace_id, error.clone()) {
-                    self.state.submission_error = Some(error);
+                    self.state.model.say(error);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -7487,7 +6707,7 @@ impl Application {
                                 self.state.chosen_workspace = None;
                                 // Nor is the Landing still waiting, whatever
                                 // it told a reader who pressed Enter meanwhile.
-                                self.state.submission_error = None;
+                                self.state.model.clear_composer_line();
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::Sidekick => {
@@ -7500,7 +6720,7 @@ impl Application {
                     Err(error) => {
                         match surface {
                             WorkspaceResolutionSurface::Outlook => {
-                                self.state.submission_error = Some(error);
+                                self.state.model.say(error);
                             }
                             // The Session Moved whatever the answer, so the
                             // Client goes on working where it stood; the
@@ -7518,8 +6738,9 @@ impl Application {
                             // The reader stays where they were, told why the
                             // Sidekick could not be reached.
                             WorkspaceResolutionSurface::Sidekick => {
-                                self.state.submission_error =
-                                    Some(format!("Could not open the sidekick workspace: {error}"));
+                                self.state
+                                    .model
+                                    .say(format!("Could not open the sidekick workspace: {error}"));
                             }
                             WorkspaceResolutionSurface::WorktreeList
                             | WorkspaceResolutionSurface::WorktreeSelection => {
@@ -7538,8 +6759,9 @@ impl Application {
                                 let name = self
                                     .state
                                     .workspace_name(self.state.model.outlook(), &chosen.path);
-                                self.state.submission_error =
-                                    Some(format!("Could not open the {name} workspace: {error}"));
+                                self.state
+                                    .model
+                                    .say(format!("Could not open the {name} workspace: {error}"));
                             }
                         }
                         Ok(ApplicationTransition::Continue)
@@ -7557,20 +6779,7 @@ impl Application {
                     self.list_directory(ask)
                 })),
             ApplicationEvent::PromptAdmissionSucceeded { session, prompt_id } => {
-                if self
-                    .state
-                    .pending_submission
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        pending.prompt.id == prompt_id
-                            && matches!(
-                                &pending.target,
-                                SubmissionTarget::AdmitPrompt(target, _) if target == &session
-                            )
-                    })
-                {
-                    self.state.acknowledge_pending_submission(prompt_id);
-                }
+                self.state.model.take_admission(&session, prompt_id);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::PromptAdmissionFailed {
@@ -7578,19 +6787,14 @@ impl Application {
                 prompt_id,
                 error,
             } => {
+                let claim = self.state.model.provisional_reference();
                 if self
                     .state
-                    .pending_submission
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        pending.prompt.id == prompt_id
-                            && matches!(
-                                &pending.target,
-                                SubmissionTarget::AdmitPrompt(target, _) if target == &session
-                            )
-                    })
+                    .model
+                    .take_admission_failure(&session, prompt_id, error)
+                    .is_some()
                 {
-                    self.state.fail_pending_submission(prompt_id, error);
+                    self.state.let_go_of_claim(claim);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -7682,16 +6886,10 @@ impl Application {
                 prompt_id,
                 result,
             } => {
-                if self
+                if !self
                     .state
-                    .pending_submission
-                    .as_ref()
-                    .is_none_or(|p| p.prompt.id != prompt_id)
-                    || self
-                        .state
-                        .pending_submission
-                        .as_ref()
-                        .is_none_or(|pending| pending.preparation_attempt != Some(attempt_id))
+                    .model
+                    .awaits_preparation(preparation_attempt(attempt_id), prompt_id)
                     || self
                         .state
                         .new_worktree
@@ -7706,7 +6904,7 @@ impl Application {
                     // Landing moves into the Worktree for as long as the claim
                     // stands. A reader who has already left it is on a
                     // Landing the new Worktree moves only if they keep to it.
-                    let claimed = self.state.provisional.is_some();
+                    let claimed = self.state.model.provisional().is_some();
                     if claimed && self.state.landing_return.is_none() {
                         self.state.landing_return = Some(self.state.landing_location());
                     }
@@ -7720,58 +6918,39 @@ impl Application {
                 {
                     intent.source = result.preparation.destination.clone();
                 }
-                if let Some(claim) = self.state.provisional.as_mut() {
-                    claim.prepared = Some(PreparedFor {
+                let claim = self.state.model.provisional_reference();
+                match self.state.model.take_preparation(
+                    prompt_id,
+                    Prepared {
                         id: result.preparation.id,
-                        destination: result.preparation.destination.clone(),
+                        destination: result.preparation.destination,
                         ready: result.preparation.ready,
-                    });
-                }
-                if let Some(error) = result.error {
-                    // Preparation refusals have the same retry affordance as
-                    // creation refusals, but keep the retained Worktree proof
-                    // above so the next attempt resumes this exact checkout.
-                    self.state.refuse_creation(prompt_id, error, false);
-                    self.state.sync_composer_completion();
-                    return Ok(ApplicationTransition::Continue);
-                }
-                let prompt = self
-                    .state
-                    .pending_submission
-                    .as_ref()
-                    .unwrap()
-                    .prompt
-                    .clone();
-                if let Some(claim) = self.state.provisional.as_mut() {
-                    claim.phase = ProvisionalSessionPhase::CreatingSession;
-                    if let Some(prepared) = &mut claim.prepared {
-                        prepared.ready = true;
+                    },
+                    result.error,
+                    self.state.landing_agent_selection.clone(),
+                ) {
+                    PreparationTaken::Create(request) => {
+                        Ok(ApplicationTransition::CreateSession(request))
+                    }
+                    PreparationTaken::Refused { released } => {
+                        self.state.take_refusal(claim, released);
+                        self.state.sync_composer_completion();
+                        Ok(ApplicationTransition::Continue)
                     }
                 }
-                Ok(ApplicationTransition::CreateSession(CreateSessionRequest {
-                    session_id: None,
-                    preparation_id: Some(result.preparation.id),
-                    agent_selection: self.state.landing_agent_selection.clone(),
-                    execution_directory: result.preparation.destination,
-                    prompt,
-                }))
             }
             ApplicationEvent::CheckoutPreparationFailed {
                 attempt_id,
                 prompt_id,
                 error,
             } => {
-                let current_attempt =
-                    self.state
-                        .pending_submission
-                        .as_ref()
-                        .is_some_and(|pending| {
-                            pending.prompt.id == prompt_id
-                                && pending.target == SubmissionTarget::CreateSession
-                                && pending.preparation_attempt == Some(attempt_id)
-                        });
-                if current_attempt {
-                    self.state.refuse_creation(prompt_id, error, false);
+                let claim = self.state.model.provisional_reference();
+                if let Some(refusal) = self.state.model.take_preparation_failure(
+                    preparation_attempt(attempt_id),
+                    prompt_id,
+                    error,
+                ) {
+                    self.state.take_refusal(claim, refusal.released);
                     self.state.sync_composer_completion();
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7781,20 +6960,13 @@ impl Application {
                 code,
                 error,
             } => {
-                if self
+                let claim = self.state.model.provisional_reference();
+                if let Some(refusal) = self
                     .state
-                    .pending_submission
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        pending.prompt.id == prompt_id
-                            && pending.target == SubmissionTarget::CreateSession
-                    })
+                    .model
+                    .take_creation_failure(prompt_id, code, error)
                 {
-                    self.state.refuse_creation(
-                        prompt_id,
-                        error,
-                        code == Some(SessionErrorCode::InvalidSkillInvocation),
-                    );
+                    self.state.take_refusal(claim, refusal.released);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8423,7 +7595,7 @@ impl Application {
                 .refuse_showing(origin.clone(), MetricsReadRefusal::Failed(refusal));
             return true;
         }
-        self.state.submission_error = Some(refusal);
+        self.state.model.say(refusal);
         true
     }
 
@@ -8928,8 +8100,9 @@ impl Application {
             }
             SemanticCommandId::WorktreeList => {
                 if self.state.model.open().reference().is_some() {
-                    self.state.submission_error =
-                        Some("Start a new session before choosing a worktree".to_owned());
+                    self.state
+                        .model
+                        .say("Start a new session before choosing a worktree".to_owned());
                     return ApplicationTransition::Continue;
                 }
                 // The Worktrees on offer are a Repository's, and the Landing
@@ -9250,7 +8423,7 @@ impl Application {
         destination: crate::protocol::MoveDestination,
     ) -> ApplicationTransition {
         self.state.close_move_pickers();
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         self.state.moves_in_flight.push(session.clone());
         ApplicationTransition::MoveSession {
             session,
@@ -10247,50 +9420,30 @@ impl Application {
         // this phase cancels only this client attempt: Git may safely finish in
         // its spawned task, but its late result no longer has a matching
         // submission and therefore cannot dispatch Session creation.
-        if self.state.provisional.as_ref().is_some_and(|claim| {
-            claim.phase == ProvisionalSessionPhase::PreparingWorktree
-                && matches!(
-                    self.state.command_mode,
-                    CommandMode::InterruptConfirmation { .. }
-                )
-        }) {
-            self.state.command_mode = CommandMode::Composer;
-            let claim = self
-                .state
-                .release_claim()
-                .expect("the preparing provisional session was just observed");
-            if self
-                .state
-                .pending_submission
-                .as_ref()
-                .is_some_and(|pending| {
-                    pending.prompt.id == claim.prompt.id
-                        && pending.target == SubmissionTarget::CreateSession
-                })
-            {
-                self.state.pending_submission = None;
+        if matches!(
+            self.state.command_mode,
+            CommandMode::InterruptConfirmation { .. }
+        ) {
+            let claim = self.state.model.provisional_reference();
+            if self.state.model.withdraw_preparing_claim().is_some() {
+                self.state.command_mode = CommandMode::Composer;
+                self.state.let_go_of_claim(claim);
+                self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
+                self.state.sync_composer_completion();
+                return ApplicationTransition::Continue;
             }
-            self.state
-                .composers_mut()
-                .return_prompt(ComposerKey::Landing, &claim.prompt);
-            self.state.submission_error = None;
-            self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
-            self.state.sync_composer_completion();
-            return ApplicationTransition::Continue;
         }
         // A claim has no Session to interrupt yet. The intent is recorded and
         // travels with the Session's arrival, so the reader's second Escape
         // means what it said even though nothing could be sent when they made
         // it.
-        if self.state.provisional.is_some() {
+        if self.state.model.provisional().is_some() {
             if matches!(
                 self.state.command_mode,
                 CommandMode::InterruptConfirmation { .. }
             ) {
                 self.state.command_mode = CommandMode::Composer;
-                if let Some(claim) = self.state.provisional.as_mut() {
-                    claim.hold_interrupt();
-                }
+                self.state.model.hold_claim_interrupt();
             } else {
                 self.request_interrupt();
             }
@@ -10317,7 +9470,7 @@ impl Application {
         } else if target == Some(InterruptTarget::Watches) {
             self.state.request_watch_stop(&session);
         } else if target != Some(InterruptTarget::PendingMove) {
-            self.state.await_withdrawal(&session, None);
+            self.state.model.await_withdrawal(&session, None);
         }
         ApplicationTransition::InterruptSession { session }
     }
@@ -10333,8 +9486,8 @@ impl Application {
         // has nothing left to say.
         if self
             .state
-            .provisional
-            .as_ref()
+            .model
+            .provisional()
             .is_some_and(ProvisionalSession::interrupt_intent)
         {
             return;
@@ -10354,59 +9507,6 @@ impl Application {
         };
     }
 
-    /// Asks for the refused Session again.
-    ///
-    /// An empty composer means the very Prompt that was refused — the one place
-    /// an empty submit is not an error — and anything typed replaces it: a new
-    /// Prompt, drawn in the old one's place. Either way the request context the
-    /// reader submitted under is reused, so a retry cannot quietly land
-    /// somewhere else, and the refusal gives way to the Working Indicator.
-    fn retry_provisional_session(&mut self) -> ApplicationTransition {
-        let key = ComposerKey::Landing;
-        self.state.sync_composer_completion();
-        let typed = !self.state.composers().text(key.clone()).trim().is_empty();
-        if typed && let Some(error) = self.state.composers().skill_issue(key.clone()) {
-            self.state.submission_error = Some(error.to_owned());
-            self.state.composer_completion.dismiss_active();
-            return ApplicationTransition::Continue;
-        }
-        let prompt = if typed {
-            let prompt = self.state.composers_mut().begin_submission(key.clone());
-            self.state.sync_composer_completion();
-            prompt
-        } else {
-            self.state
-                .provisional
-                .as_ref()
-                .expect("a retry answers the claim that was refused")
-                .prompt
-                .clone()
-        };
-        let claim = self
-            .state
-            .provisional
-            .as_mut()
-            .expect("a retry answers the claim that was refused");
-        claim.prompt = prompt.clone();
-        claim.standing = ClaimStanding::Claimed {
-            interrupt_intent: false,
-        };
-        let claimed = self.state.model.in_outlook(claim.session_id);
-        self.state
-            .aside
-            .stand_in_for(claimed, prompt.text.trim().to_owned(), true);
-        self.state.transcript_generation = self.state.transcript_generation.wrapping_add(1);
-        self.state.failed_submissions.remove(&prompt.id);
-        self.state.submission_error = None;
-        self.state.pending_submission = Some(PendingSubmission {
-            source: key,
-            target: SubmissionTarget::CreateSession,
-            prompt: prompt.clone(),
-            preparation_attempt: None,
-        });
-        self.state.creation_transition(prompt)
-    }
-
     /// Takes the Session the Server made in place of the claim the client drew
     /// for it, and answers with the interrupt the reader confirmed while there
     /// was nothing yet to send it to.
@@ -10414,26 +9514,17 @@ impl Application {
     /// A claim the reader has since left is not replaced: a newer route stands,
     /// and no late answer pulls them back to a Session they stopped waiting on.
     fn take_created_session(&mut self, snapshot: SessionSnapshot) -> Result<ApplicationTransition> {
-        // A claim is answered by the Session carrying its Prompt and by no
-        // other: a creation that names a different one is not this claim's
-        // answer, so the claim stands and the interrupt it holds waits for the
-        // Session it was meant for.
-        let answers_claim = self.state.provisional.as_ref().is_some_and(|claim| {
-            snapshot
-                .prompts
-                .iter()
-                .any(|prompt| prompt.id == claim.prompt.id)
-        });
-        if self.state.provisional.is_some() && !answers_claim {
-            return Ok(ApplicationTransition::Continue);
-        }
-        let claim = self.state.release_claim();
-        // Without a claim, the only creation this client could have walked away
-        // from is the submission still waiting on an answer. A Session arriving
-        // for anything else — a client that never drew a claim for it — is
-        // opened as it always was.
-        if claim.is_none() && self.state.detach_creation(&snapshot) {
-            return Ok(ApplicationTransition::Continue);
+        let claimed = self.state.model.provisional_reference();
+        let claim = match self.state.model.take_created_session(&snapshot) {
+            CreationTaken::NotTheClaims => return Ok(ApplicationTransition::Continue),
+            CreationTaken::Detached => {
+                self.state.new_worktree = None;
+                return Ok(ApplicationTransition::Continue);
+            }
+            CreationTaken::Open { released } => released,
+        };
+        if claim.is_some() {
+            self.state.let_go_of_claim(claimed);
         }
         self.state.new_worktree = None;
         self.state.model.unblock_session_events();
@@ -10453,7 +9544,9 @@ impl Application {
         if let Some(claim) = claim.filter(ProvisionalSession::interrupt_intent)
             && let Some(session) = self.state.model.open().reference().cloned()
         {
-            self.state.await_withdrawal(&session, Some(claim.prompt.id));
+            self.state
+                .model
+                .await_withdrawal(&session, Some(claim.prompt().id));
             return Ok(ApplicationTransition::InterruptSession { session });
         }
         Ok(ApplicationTransition::Continue)
@@ -10492,108 +9585,62 @@ impl Application {
         if let Some(name) =
             super::commands::unknown_slash_command(self.state.composers().text(key.clone()))
         {
-            self.state.submission_error = Some(format!("Unknown command /{name}"));
+            self.state.model.say(format!("Unknown command /{name}"));
             return ApplicationTransition::Continue;
         }
-        // A Subagent's Session refuses Prompts, and its view offers no way to
-        // write one; this guard keeps that true whatever surface asks.
-        if self.state.open_subagent_parent().is_some() {
-            return ApplicationTransition::Continue;
-        }
-        if self.state.pending_submission.is_some() {
-            return ApplicationTransition::Continue;
-        }
-        if self
-            .state
-            .provisional
-            .as_ref()
-            .is_some_and(ProvisionalSession::refused)
-        {
-            return self.retry_provisional_session();
-        }
-        // A Prompt is delivered to a Session, and a Session still loading is
-        // not one yet. The draft stands where the reader wrote it and the
-        // delivery waits, rather than racing a snapshot that may not come.
-        if self.state.open_session_is_loading() {
-            return ApplicationTransition::Continue;
-        }
-        // Nor is a Session begun from a Landing still waiting on its
-        // Workspace: it would begin in the Workspace the reader has left, or
-        // somewhere the Server has yet to say. The draft stands and waits for
-        // the answer, which leaves sending it to the reader, and the Landing
-        // says so as work waiting on an Unreachable Remote does.
-        if let Some(workspace) = self.state.resolving_workspace() {
-            let name = self
-                .state
-                .workspace_name(self.state.model.outlook(), &workspace.path);
-            self.state.submission_error = Some(format!(
-                "{name} is still resolving; this waits until its server answers"
-            ));
-            return ApplicationTransition::Continue;
-        }
-        let key = self.state.composer_key();
-        if self.state.composers().text(key.clone()).trim().is_empty() {
-            self.state.submission_error =
-                Some("Prompt must contain non-whitespace text".to_owned());
-            return ApplicationTransition::Continue;
-        }
+        // The draft's Skills are resolved against what this Client knows of
+        // its Catalog before the model reads whether they bar it.
         self.state.sync_composer_completion();
-        // New-Worktree preparation has the Server rebind what the Landing's
-        // draft binds. A Session's draft takes no preparation.
-        if let Some(error) = self.state.composers().skill_issue(key.clone())
-            && (matches!(key, ComposerKey::Session(_))
-                || self.state.new_worktree.as_ref().is_none_or(|intent| {
-                    self.state.execution_directory.as_ref() == Some(&intent.source.path)
-                }))
-        {
-            self.state.submission_error = Some(error.to_owned());
-            self.state.composer_completion.dismiss_active();
-            return self
-                .state
-                .carried_skills_retry_request()
-                .map_or(ApplicationTransition::Continue, |request| {
-                    ApplicationTransition::RefreshSkills(request)
-                });
+        let landing = self.state.landing_stand();
+        match self.state.model.submit(delivery, &landing) {
+            Submitted::Nothing => ApplicationTransition::Continue,
+            Submitted::SkillRefused { asks_again } => {
+                self.state.composer_completion.dismiss_active();
+                if !asks_again {
+                    return ApplicationTransition::Continue;
+                }
+                self.state
+                    .carried_skills_retry_request()
+                    .map_or(ApplicationTransition::Continue, |request| {
+                        ApplicationTransition::RefreshSkills(request)
+                    })
+            }
+            Submitted::Admit { session, request } => {
+                self.state.sync_composer_completion();
+                ApplicationTransition::AdmitPrompt { session, request }
+            }
+            Submitted::Claimed { retried, creation } => {
+                self.state.sync_composer_completion();
+                if retried {
+                    if let (Some(claimed), Some(claim)) = (
+                        self.state.model.provisional_reference(),
+                        self.state.model.provisional(),
+                    ) {
+                        let title = claim.prompt().text.trim().to_owned();
+                        self.state.aside.stand_in_for(claimed, title, true);
+                    }
+                    self.state.transcript_generation =
+                        self.state.transcript_generation.wrapping_add(1);
+                } else {
+                    self.state.provisional_session_begun();
+                }
+                match creation {
+                    Creation::PrepareCheckout {
+                        attempt,
+                        prompt_id,
+                        request,
+                    } => ApplicationTransition::PrepareCheckout {
+                        attempt_id: uuid::Uuid::from_u128(attempt.as_u128()),
+                        prompt_id,
+                        request,
+                    },
+                    Creation::CreateSession(request) => {
+                        ApplicationTransition::CreateSession(request)
+                    }
+                    Creation::Nowhere => ApplicationTransition::Continue,
+                }
+            }
         }
-        if !matches!(key, ComposerKey::Session(_))
-            && self.state.new_worktree.is_none()
-            && self.state.execution_directory.is_none()
-        {
-            self.state.submission_error =
-                Some("Choose a working copy before starting a session".to_owned());
-            return ApplicationTransition::Continue;
-        }
-        if !matches!(key, ComposerKey::Session(_))
-            && let crate::protocol::ExecutionDirectoryStatus::Unavailable { reason } =
-                &self.state.execution_status
-        {
-            self.state.submission_error =
-                Some(format!("Execution directory unavailable: {reason}"));
-            return ApplicationTransition::Continue;
-        }
-        let prompt = self.state.composers_mut().begin_submission(key.clone());
-        self.state.sync_composer_completion();
-        self.state.failed_submissions.remove(&prompt.id);
-        self.state.submission_error = None;
-        if let ComposerKey::Session(session) = &key {
-            self.state.pending_submission = Some(PendingSubmission {
-                source: key.clone(),
-                target: SubmissionTarget::AdmitPrompt(session.clone(), delivery),
-                prompt: prompt.clone(),
-                preparation_attempt: None,
-            });
-            return ApplicationTransition::AdmitPrompt {
-                session: session.clone(),
-                request: AdmitPromptRequest { prompt, delivery },
-            };
-        }
-        self.state.pending_submission = Some(PendingSubmission {
-            source: key,
-            target: SubmissionTarget::CreateSession,
-            prompt: prompt.clone(),
-            preparation_attempt: None,
-        });
-        self.state.begin_provisional_session(prompt)
     }
 
     /// Asks the open Session's Provider to compact its context now, with
@@ -10635,7 +9682,7 @@ impl Application {
                 Some(&provider.display_name),
             ));
         }
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         ApplicationTransition::CompactSession {
             session,
             request: crate::protocol::CompactSessionRequest { instructions },
@@ -10667,7 +9714,7 @@ impl Application {
 
     /// Opens the Move picker on `session`, and reads it.
     fn open_move_picker(&mut self, session: SessionReference) -> ApplicationTransition {
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         let outlook = session.origin.clone();
         self.state
             .worktree_picker
@@ -10714,7 +9761,7 @@ impl Application {
         ) else {
             return ApplicationTransition::Continue;
         };
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         let snapshot = self
             .state
             .model
@@ -11212,16 +10259,7 @@ impl Application {
     /// be submitted there fails with `message`, and an open Session's composer
     /// and interaction state come home rather than stranding.
     fn leave_current_remote(&mut self, outlook: &Outlook, message: &str) {
-        let pending_prompt = self
-            .state
-            .pending_submission
-            .as_ref()
-            .filter(|pending| match &pending.target {
-                SubmissionTarget::CreateSession => true,
-                SubmissionTarget::AdmitPrompt(session, _) => session.origin == *outlook,
-            })
-            .map(|pending| pending.prompt.id);
-        if let Some(prompt_id) = pending_prompt {
+        if let Some(prompt_id) = self.state.model.submission_pending_to(outlook) {
             self.state
                 .fail_pending_submission(prompt_id, message.to_owned());
         }
@@ -11387,7 +10425,7 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         self.state.confirmed_landing_agent_selection = Some(selection.clone());
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         if let Some(queued) = self.state.queued_landing_agent_selection.take()
             && queued != selection
         {
@@ -11409,7 +10447,7 @@ impl Application {
             return self.begin_landing_agent_selection_confirmation(queued);
         }
         self.state.landing_agent_selection = self.state.confirmed_landing_agent_selection.clone();
-        self.state.submission_error = Some(error);
+        self.state.model.say(error);
         ApplicationTransition::Continue
     }
 
@@ -11442,7 +10480,7 @@ impl Application {
         let Some(session) = self.take_pending_agent_selection(operation_id) else {
             return Ok(ApplicationTransition::Continue);
         };
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         if let Some((queued_session, queued)) = self.state.queued_agent_selection.take()
             && queued_session == session
             && queued != selection
@@ -11470,7 +10508,7 @@ impl Application {
         }
         // Keep any prior confirmed acceptance: it is newer authoritative state
         // than the snapshot base.
-        self.state.submission_error = Some(error);
+        self.state.model.say(error);
         Ok(ApplicationTransition::Continue)
     }
 
@@ -12909,7 +11947,7 @@ impl Application {
             }
             SemanticCommandId::MetricsShow => {
                 self.state.command_mode = CommandMode::Composer;
-                self.state.submission_error = None;
+                self.state.model.clear_composer_line();
                 // A selection left beneath would take the first Esc or Ctrl+C
                 // ahead of the view, which nothing on screen could explain.
                 self.invoke_semantic(SemanticCommandId::TextSelectionClear)?;
@@ -13411,7 +12449,7 @@ impl Application {
         let source = self.state.composer_key();
         self.state.composers_mut().clear(source);
         self.state.composers_mut().clear(ComposerKey::Landing);
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         self.state.command_mode = CommandMode::Composer;
         let detached = self.state.leave_session_route();
         if detached {
@@ -13758,7 +12796,7 @@ impl Application {
     /// first so the choices on screen are the ones the Provider still offers.
     fn open_model_options(&mut self) -> ApplicationTransition {
         self.state.pending_model_options = true;
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         let request = self.state.model_picker.begin_refresh();
         self.reconcile_model_options(CatalogListing::InFlight);
         self.state.command_mode = CommandMode::Composer;
@@ -13840,15 +12878,16 @@ impl Application {
             .model_picker
             .cached_model_for_options(current.as_ref())
         else {
-            self.state.submission_error =
-                Some("No concrete model is loaded yet; use /models to choose one".to_owned());
+            self.state
+                .model
+                .say("No concrete model is loaded yet; use /models to choose one".to_owned());
             let request = self.state.model_picker.begin_refresh();
             return Ok(ApplicationTransition::ListModels(request));
         };
         match cycle_reasoning_effort(&model, current.as_ref()) {
             ReasoningCycle::Advanced(selection) => self.apply_agent_selection(selection),
             ReasoningCycle::Unavailable(message) => {
-                self.state.submission_error = Some(message);
+                self.state.model.say(message);
                 Ok(ApplicationTransition::Continue)
             }
         }
@@ -13871,7 +12910,7 @@ impl Application {
             }
             return Ok(self.begin_landing_agent_selection_confirmation(selection));
         };
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         if self.state.pending_agent_selection.is_some() {
             // Transport stays serialized: coalesce to the newest complete
             // Agent Selection instead of sending every intermediate state.
@@ -13946,8 +12985,9 @@ impl Application {
         else {
             if listing == CatalogListing::Complete {
                 self.state.pending_model_options = false;
-                self.state.submission_error =
-                    Some("No concrete model is available; use /models to choose one".to_owned());
+                self.state
+                    .model
+                    .say("No concrete model is available; use /models to choose one".to_owned());
             }
             return;
         };
@@ -13955,14 +12995,14 @@ impl Application {
             if listing == CatalogListing::Complete {
                 self.state.pending_model_options = false;
             }
-            self.state.submission_error = Some(format!(
+            self.state.model.say(format!(
                 "{} has no configurable options; use /models to choose another model",
                 model.display_name
             ));
             return;
         }
         self.state.pending_model_options = false;
-        self.state.submission_error = None;
+        self.state.model.clear_composer_line();
         self.state.model_options.open(model, current.as_ref());
     }
 
@@ -14884,6 +13924,11 @@ impl Application {
 /// spellings of the same directory. A Workspace Shaman cannot read that way is
 /// not a reason to refuse to work in it, so the path stands as given where
 /// canonicalizing fails.
+/// The model's token for the preparation a Worktree task carries as `attempt`.
+fn preparation_attempt(attempt: uuid::Uuid) -> PreparationAttempt {
+    PreparationAttempt::from_u128(attempt.as_u128())
+}
+
 fn workspace_reading(workspace: &Path) -> PathBuf {
     crate::paths::canonical(workspace).unwrap_or_else(|_| workspace.to_owned())
 }

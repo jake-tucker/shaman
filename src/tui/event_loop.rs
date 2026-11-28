@@ -8565,7 +8565,7 @@ mod ready_event_tests {
             "the session ended"
         );
         assert_eq!(
-            run.application.state.submission_error.as_deref(),
+            run.application.state.model.composer_line(),
             Some("Session ended because it was deleted"),
             "and the reader is told why"
         );
@@ -8579,7 +8579,7 @@ mod ready_event_tests {
             .expect("the catalog's word of the deletion lands");
         assert_eq!(step, ControlFlow::Continue(()));
         assert_eq!(
-            run.application.state.submission_error.as_deref(),
+            run.application.state.model.composer_line(),
             Some("Session ended because it was deleted"),
         );
     }
@@ -8626,7 +8626,7 @@ mod ready_event_tests {
             Some(on_screen_id),
             "the session on screen stays"
         );
-        assert_eq!(run.application.state.submission_error, None);
+        assert_eq!(run.application.state.model.composer_line(), None);
     }
 
     /// A Remote says a Session is gone in the same words, through its proxy.
