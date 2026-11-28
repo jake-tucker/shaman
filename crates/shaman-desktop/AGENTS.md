@@ -36,17 +36,28 @@ crates/shaman-desktop/ci/check-rune-pins.sh
 
 When this crate comes to depend on another crate of the workspace, directly or through another, add that crate to
 `desktop.yml`'s `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships depends on the root
-package; a test may take `shaman` as a dev-dependency, and then what the root package is built from joins the paths.
+package. The Server-backed tests take `shaman` as a dev-dependency, so what the root package is built from is among the
+paths.
 
 ## Running the window
 
 ```sh
-cargo run -p shaman-desktop
+scripts/desktop-dev.sh            # both executables; on a Mac, target/debug/Shaman Dev.app, signed ad hoc
+SHAMAN_CHANNEL=my-channel "$target/debug/Shaman Dev.app/Contents/MacOS/shaman-desktop"   # a Mac
+SHAMAN_CHANNEL=my-channel "$target/debug/shaman-desktop"                                 # Windows and Linux
+SHAMAN_CHANNEL=my-channel "$target/debug/shaman" server stop                             # when done
 ```
 
+`$target` is Cargo's target directory, as below. The window starts only the `shaman` it carries (`src/carried.rs`):
+`Contents/Helpers/shaman` in its bundle on a Mac, and beside its own executable elsewhere, as on a Mac where it runs
+outside a bundle. It is never looked for on `PATH`. So the script builds both together, and an app built alone fails to
+start, saying what to build.
+
 The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-managed-client`): `SHAMAN_CHANNEL`, else
-`debug` in a debug build. The executable takes no argument of its own: anything Rune does not take is refused with exit
-code 2 before any window opens. A second launch on the same Channel hands itself to the window already open
+`debug` in a debug build. The app reaches the Channel's Server as the TUI does (`ManagedClientConfig::for_this_user`),
+so the two share one Server, and a development build on the `debug` Channel replaces a Server of another build there,
+the one its user works in: name a Channel of your own for any run, and stop its Server when done. The executable takes
+no argument of its own: anything Rune does not take is refused with exit code 2 before any window opens. A second launch on the same Channel hands itself to the window already open
 (`rune::single_instance`) and exits.
 
 ## Scenes and pictures
@@ -89,7 +100,8 @@ what was drawn:
 
 ```rust
 fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-    let window = Window::opening(Channel::new("debug").unwrap());
+    let (start, _) = StartRequests::channel();
+    let window = Window::opening(Channel::new("debug").unwrap(), start, Services::recording().0);
     let size = window.size;
     let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
     scenes::lay_out_for(platform)(&mut rt.state);
@@ -105,8 +117,28 @@ To act on what is drawn, `rt.find(key)` gives an element's centre to press with 
 `rt.pointer_up(x, y)`, and `rt.frame(1.0 / 60.0)` moves time on: time in a test is the `dt` it passes, so nothing
 sleeps.
 
+A scene applied once the runtime has framed goes through `rt.update(|window, _| scene(window))`, as does any change a
+test makes to state the view reads: Rune draws again only for a change it is told of. An element that has left the view
+is still reported while it animates out, with `exiting` set; a test asking what is drawn passes it over.
+
 `App::headless_runtime` builds the runtime as the executable's window is built, from `window::app`, so a test runs the
-app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
+app's real spec.
+
+### Where the window's Server comes from
+
+The Server's start belongs to the process (`src/start.rs`): a tokio runtime on a thread of its own connects through
+`shaman-managed-client` and hands each `StartEvent` to the window by `AppHandle::update`, into `Window::land`, the one
+function every event reaches the window through. A test calls `land` itself, through `rt.update`, feeding the window
+what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
+`StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
+its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`); a later state joins as a case
+of `WholeWindow`. Every timing the window waits on is in its `Timings`, and a test passes time as the `dt` of its
+frames.
+
+`tests/server.rs` runs the start against real Servers, each on a Channel of the test's own and never `debug` or the
+release Channel. Its executable is also the `shaman` the start launches: given `__server` it serves the Channel it is
+named, as `shaman __server` does, which is why it has a harness of its own (`harness = false`) answering what nextest
+and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
 (Cargo keeps one under `~/.cargo/git/checkouts/rune-*/<rev>/`).
 
 ## What the crate holds to
@@ -121,9 +153,11 @@ app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/
 - **Each OS service the app calls goes through an interface of its own** in [`src/os.rs`](src/os.rs), with the one
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
-  scene whose handlers reach a service can be handed one too. The single-instance claim is the first; Notifications,
-  files dropped in, the App icon, revealing a file and opening a link join it.
-- **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window.
+  scene whose handlers reach a service can be handed one too. The single-instance claim, revealing a file and the
+  clipboard are there (`Services` holds the ones a window's handlers reach); Notifications, files dropped in, the App
+  icon and opening a link join them.
+- **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
+  process holds only what there is one of however many windows are open, such as the Server's start.
 - **Colours and type come from [`src/theme.rs`](src/theme.rs)**; views build none of their own.
 - **A released executable** has Rune's `tooling` feature off, so it takes none of Rune's flags and refuses every
   argument, and holds no scenes and no fake state. A debug build is a console executable on Windows so `--snap` and
