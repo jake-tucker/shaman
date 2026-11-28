@@ -60,7 +60,6 @@ impl Channel {
     /// [`Self::chosen`] from this process's environment.
     pub fn from_environment() -> Result<Self> {
         Self::chosen(std::env::var(Self::ENVIRONMENT_VARIABLE).ok())
-            .with_context(|| format!("read {}", Self::ENVIRONMENT_VARIABLE))
     }
 
     pub fn as_str(&self) -> &str {
@@ -77,6 +76,36 @@ impl Channel {
         } else {
             base_dir.join(&self.0)
         }
+    }
+}
+
+/// What names a Channel to a configuration: a [`Channel`] already checked, or a name it checks as [`Channel::new`]
+/// does.
+pub trait ChannelName {
+    fn into_channel(self) -> Result<Channel>;
+}
+
+impl ChannelName for Channel {
+    fn into_channel(self) -> Result<Channel> {
+        Ok(self)
+    }
+}
+
+impl ChannelName for &str {
+    fn into_channel(self) -> Result<Channel> {
+        Channel::new(self)
+    }
+}
+
+impl ChannelName for String {
+    fn into_channel(self) -> Result<Channel> {
+        Channel::new(self)
+    }
+}
+
+impl ChannelName for &String {
+    fn into_channel(self) -> Result<Channel> {
+        Channel::new(self.as_str())
     }
 }
 
@@ -106,8 +135,8 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    pub fn new(state_base_dir: impl AsRef<Path>, channel: impl Into<String>) -> Result<Self> {
-        let channel = Channel::new(channel)?;
+    pub fn new(state_base_dir: impl AsRef<Path>, channel: impl ChannelName) -> Result<Self> {
+        let channel = channel.into_channel()?;
         let state_base_dir = state_base_dir.as_ref().to_path_buf();
         let state_dir = channel.resolve_root(&state_base_dir);
         Ok(Self {

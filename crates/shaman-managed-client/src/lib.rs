@@ -18,7 +18,7 @@ use tokio::{
 use shaman_protocol as protocol;
 
 use crate::{
-    channel::RuntimeConfig,
+    channel::{ChannelName, RuntimeConfig},
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CheckoutStateChanged, CreateSessionRequest, Health, InterruptOutcome, InvitePreview,
@@ -85,7 +85,7 @@ pub struct ManagedClientConfig {
 }
 
 impl ManagedClientConfig {
-    pub fn new(state_base_dir: impl AsRef<Path>, channel: impl Into<String>) -> Result<Self> {
+    pub fn new(state_base_dir: impl AsRef<Path>, channel: impl ChannelName) -> Result<Self> {
         Ok(Self {
             runtime: RuntimeConfig::new(state_base_dir, channel)?,
             server_executable: std::env::current_exe().context("find current Shaman executable")?,

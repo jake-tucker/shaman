@@ -896,6 +896,34 @@ fn mutate_instance_id(descriptor: &mut RuntimeDescriptor) {
     descriptor.instance_id = Uuid::new_v4();
 }
 
+/// A `SHAMAN_CHANNEL` that no Channel may be named fails the command in the
+/// words a Channel's name is checked in and nothing before them, and a
+/// `SHAMAN_IDENTITY_STORE` naming no store is reported ahead of it.
+#[tokio::test]
+async fn a_channel_no_channel_may_be_named_fails_the_command_in_its_own_words() {
+    let servers = DetachedServers::new();
+    let refused = server_cli(&servers, "a channel", "status")
+        .output()
+        .await
+        .expect("run shaman server status");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        stderr.trim_end(),
+        "Error: channel must contain only letters, numbers, '.', '-', or '_'"
+    );
+
+    let refused = server_cli(&servers, "a channel", "status")
+        .env("SHAMAN_IDENTITY_STORE", "keychain")
+        .output()
+        .await
+        .expect("run shaman server status");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("SHAMAN_IDENTITY_STORE"), "{stderr}");
+    assert!(!stderr.contains("channel must contain"), "{stderr}");
+}
+
 /// `SHAMAN_IDENTITY_STORE`, as the client launching a Server reads it, is
 /// where that Server keeps a new identity key: one Serving from its start
 /// makes its key then, and its Log says the variable chose where it is
