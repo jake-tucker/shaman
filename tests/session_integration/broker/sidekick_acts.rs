@@ -860,9 +860,11 @@ async fn a_queued_sidekick_prompt_promoted_or_delivered_becomes_a_message_naming
     hosted.server.shutdown().await.expect("shut down server");
 }
 
-/// A Prompt a Sidekick sent that is still waiting keeps its author through a
-/// restart, and an interrupt that withdraws one — a Session Working only to
-/// deliver it — says so, the withdrawn Prompt still naming the Sidekick.
+/// A Prompt a Sidekick sent that is still waiting when its Server stops is
+/// withdrawn as the next one restores it, as every waiting Prompt is (ADR
+/// 0029), and keeps its author through it; and an interrupt that withdraws
+/// one — a Session Working only to deliver it — says so, the withdrawn Prompt
+/// still naming the Sidekick.
 #[tokio::test]
 async fn a_waiting_sidekick_prompt_keeps_its_author_across_a_restart_and_is_withdrawn_by_an_interrupt()
  {
@@ -899,8 +901,8 @@ async fn a_waiting_sidekick_prompt_keeps_its_author_across_a_restart_and_is_with
     let waiting = prompt_saying(&restored, QUEUED);
     assert_eq!(
         (waiting.status, waiting.author.clone()),
-        (PromptStatus::Pending, Some(sidekick_author(sidekick_id))),
-        "a Prompt still waiting is restored naming the Sidekick that sent it"
+        (PromptStatus::Cancelled, Some(sidekick_author(sidekick_id))),
+        "a Prompt still waiting is restored withdrawn, naming the Sidekick that sent it"
     );
 
     // The Sidekick's Agent starts again for the next thing asked of it, and
