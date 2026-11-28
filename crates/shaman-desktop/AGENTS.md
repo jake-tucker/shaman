@@ -140,12 +140,25 @@ its own beside Rune's, and nobody edits `Cargo.lock` by hand: a resolve that wou
 `cargo update --precise`.
 
 Rune's manifests understate what it needs, and its own `Cargo.lock` is the truth. So every crate both locks hold is
-raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version. Two exceptions stand:
+raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version.
 
-- `unicode-width` stays at 0.2.0 below Rune's 0.2.2. `ratatui` 0.29, the TUI's, requires exactly 0.2.0, as Shaman's
-  own manifest does for the widths the TUI measures with; it moves when `ratatui` does.
-- `wasm-bindgen` and the crates that pin it exactly (`js-sys`, `web-sys`, `wasm-bindgen-futures` and its macros) can
-  only move together, so they stand one patch above Rune's 0.2.129. Nothing native builds them.
+A `cargo update --precise` moves more than the crate it names. Where a crate's requirement spans several lines
+(`windows-sys = ">=0.52, <0.62"`, `getrandom = ">=0.3, <0.5"`) and the lock holds more than one of them, Cargo picks
+the edge again on every resolve, so an update of one crate can move another crate's edge from one line to the other
+with no version changing. Compare the lock's edges, not only its versions: every crate this lock and Rune's both hold
+should depend on the same lines as in Rune's lock, and every crate the lock held before should keep its edges unless
+Rune's lock asks otherwise. Where one has moved, `cargo update -p <crate>@<version> --precise <version>` on the crate
+or on the dependency it moved to makes Cargo pick it again. These stand apart from Rune's lock, each for its reason:
+
+- `unicode-width` stays at 0.2.0 below Rune's 0.2.2, and `codespan-reporting` depends on it there. `ratatui` 0.29, the
+  TUI's, requires exactly 0.2.0, as Shaman's own manifest does for the widths the TUI measures with; it moves when
+  `ratatui` does.
+- `wasm-bindgen` and the crates that pin it exactly (`js-sys`, `web-sys`, `wasm-bindgen-futures` and its macros) stand
+  one patch above Rune's 0.2.129, since Cargo can only move them together. Nothing native builds them.
+- `rustix` 0.38 depends on `windows-sys` 0.52 where Rune's lock has 0.59: no crate this workspace builds asks for
+  0.59, so the lock does not hold it, and `rustix`'s range lands on the 0.52 it already holds.
+- `iana-time-zone` depends on `windows-core` 0.62, where Shaman's lock had 0.61 before Rune: 0.61 left the lock with the
+  crates raised to Rune's versions, and 0.62 is the one Rune's lock holds.
 
 The pin moves to the newest commit on Rune's `dev` whose own CI passed (`gh run list -R anomalyco/rune --branch dev
 --event push`). Where Rune breaks or lacks something, work around it here if that is cheap, with a comment naming what
