@@ -57,6 +57,9 @@ pub enum SemanticCommandId {
     QuestionnaireDecline,
 
     ApplicationExit,
+    /// Puts the composer's caret at the place on screen its subject names.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     ComposerPlaceCursor,
     /// Gives the composer back the keys a side column holds, which a press
     /// anywhere in the main view asks for.
@@ -74,11 +77,17 @@ pub enum SemanticCommandId {
     ComposerMenuSelect,
     /// Dismisses the composer's menu, leaving the draft alone.
     ComposerMenuClose,
-    /// A click on the screen cell its subject names, with `modifiers` held,
-    /// which the surface resolving it may read it differently by.
+    /// A click at the place on screen its subject names, with `modifiers`
+    /// held, which the surface resolving it may read it differently by. The
+    /// Client resolves the place against what it drew.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     PointerClick {
         modifiers: Modifiers,
     },
+    /// A drag to the place on screen its subject names.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     PointerDrag,
     HyperlinkOpen,
     /// Opens an Attachment at full size from its thumbnail. Reserved, and
@@ -86,7 +95,13 @@ pub enum SemanticCommandId {
     AttachmentOpen,
     TextSelectionCopy,
     TextSelectionClear,
+    /// Selects the word at the place on screen its subject names.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     TextSelectionWord,
+    /// Selects the line at the place on screen its subject names.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     TextSelectionLine,
     ThemeList,
     ModelList,
@@ -460,6 +475,10 @@ pub enum SemanticCommandId {
     SidebarToggle,
     SidebarWiden,
     SidebarNarrow,
+    /// Sets the Sidebar's width, in a terminal's columns, as a drag of its
+    /// edge asks for.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     SidebarWidthSet {
         columns: u64,
     },
@@ -478,6 +497,10 @@ pub enum SemanticCommandId {
     AsideToggle,
     AsideWiden,
     AsideNarrow,
+    /// Sets the Aside's width, in a terminal's columns, as a drag of its
+    /// edge asks for.
+    /// A terminal's command, which a window asks for by what the press falls
+    /// on instead; it stands in this catalog since both Clients answer to one.
     AsideWidthSet {
         columns: u64,
     },
@@ -965,8 +988,11 @@ pub struct SemanticCommandDescriptor {
     pub slash: Option<SlashCommand>,
     /// The keys that reach the command in a terminal, where it has any.
     pub terminal: Option<TerminalBinding>,
-    /// The chord that reaches the command in a window, declared beside its
-    /// terminal binding, where it has one.
+    /// The chord that reaches the command in a window, where it has one. This
+    /// is where a command's window chord is declared, beside its terminal
+    /// binding, so a palette, a menu, a tooltip and a button all say one key;
+    /// a window turns it into its toolkit's type and keeps no table of its
+    /// own.
     pub window: Option<WindowChord>,
 }
 
@@ -1028,7 +1054,7 @@ impl TerminalBinding {
 }
 
 /// The chord a terminal begins a Leader sequence with: `Ctrl+X`, after which
-/// one more key reaches a command.
+/// one more key reaches a command. A window has no Leader.
 pub const LEADER: Chord = Chord::ctrl('x');
 
 /// Every command the catalog holds, each once: those a slash command, a key
@@ -1037,17 +1063,6 @@ pub fn descriptors() -> impl Iterator<Item = &'static SemanticCommandDescriptor>
     SEMANTIC_COMMANDS
         .iter()
         .chain(NUMERIC_INSERT_COMMANDS.iter())
-}
-
-/// The command a terminal's `chord` reaches, pressed after the Leader where
-/// `after_leader` says so, or alone otherwise.
-pub fn command_for_terminal_chord(chord: Chord, after_leader: bool) -> Option<SemanticCommandId> {
-    descriptors().find_map(|command| {
-        command
-            .terminal
-            .filter(|binding| binding.after_leader == after_leader && binding.chord == chord)
-            .map(|_| command.id)
-    })
 }
 
 pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {

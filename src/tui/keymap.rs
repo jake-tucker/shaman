@@ -10,7 +10,7 @@ use ratatui::layout::Position;
 use super::{
     commands::{
         NumericDigit, SemanticCommandId, command_for_direct_semantic_key, command_for_leader_key,
-        descriptor,
+        descriptor, is_leader,
     },
     connect_overlay::ConnectInputMode,
     metrics::{
@@ -113,7 +113,7 @@ pub(super) fn command_for_subagent_view_event(event: InputEvent) -> Option<Comma
                     Some(CommandId::InvokeSemantic(SemanticCommandId::SidebarToggle))
                 }
                 // The Leader reaches the Aside, the way around this tree.
-                (KeyCode::Char('x'), KeyModifiers::CONTROL) => Some(CommandId::BeginLeader),
+                _ if is_leader(key) => Some(CommandId::BeginLeader),
                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(CommandId::ClearOrExit),
                 _ => None,
             }
@@ -1237,7 +1237,7 @@ pub(super) fn command_for_sidebar_event(event: InputEvent) -> Option<CommandId> 
         }
         // The Leader stays reachable, so Ctrl+X A can hand the keys to the
         // Aside from here.
-        (KeyCode::Char('x'), KeyModifiers::CONTROL) => Some(CommandId::BeginLeader),
+        _ if is_leader(key) => Some(CommandId::BeginLeader),
         _ => command_for_search_key(
             key,
             &CommandId::DeleteSidebarTextBackward,
@@ -1273,7 +1273,7 @@ pub(super) fn command_for_aside_event(event: InputEvent) -> Option<CommandId> {
         (KeyCode::Esc, KeyModifiers::NONE) => {
             Some(CommandId::InvokeSemantic(SemanticCommandId::AsideLeave))
         }
-        (KeyCode::Char('x'), KeyModifiers::CONTROL) => Some(CommandId::BeginLeader),
+        _ if is_leader(key) => Some(CommandId::BeginLeader),
         (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
             Some(CommandId::InvokeSemantic(SemanticCommandId::SidebarToggle))
         }

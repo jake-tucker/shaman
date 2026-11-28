@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::chord::{Key, Platform};
+use crate::chord::Platform;
 
 /// Every terminal binding the catalog declares, as the TUI has always
 /// answered to them: the command, whether its key follows the Leader, the
@@ -130,14 +130,8 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 20] = [
 ];
 
 #[test]
-fn every_terminal_binding_reaches_its_command_and_says_its_key() {
+fn every_terminal_binding_is_declared_as_it_always_was() {
     for (id, after_leader, chord, label) in TERMINAL_BINDINGS {
-        assert_eq!(
-            command_for_terminal_chord(chord, after_leader),
-            Some(id),
-            "{label} reaches {}",
-            id.as_str()
-        );
         assert_eq!(
             descriptor(id).terminal,
             Some(TerminalBinding {
@@ -163,26 +157,6 @@ fn no_command_has_a_terminal_binding_but_those_it_always_had() {
         .collect::<HashSet<_>>();
 
     assert_eq!(bound, expected);
-}
-
-#[test]
-fn a_key_after_the_leader_and_the_same_key_alone_are_told_apart() {
-    // `g` after the Leader toggles the Transcript's Groups; Ctrl+G alone
-    // cycles the posture, and Ctrl+G after the Leader is nothing.
-    assert_eq!(
-        command_for_terminal_chord(Chord::plain('g'), true),
-        Some(SemanticCommandId::TranscriptGroupsToggle)
-    );
-    assert_eq!(
-        command_for_terminal_chord(Chord::ctrl('g'), false),
-        Some(SemanticCommandId::ApprovalPostureCycle)
-    );
-    assert_eq!(command_for_terminal_chord(Chord::ctrl('g'), true), None);
-    assert_eq!(command_for_terminal_chord(Chord::plain('g'), false), None);
-    assert_eq!(
-        command_for_terminal_chord(Chord::new(Key::Char('b'), Modifiers::ALT), false),
-        None
-    );
 }
 
 #[test]

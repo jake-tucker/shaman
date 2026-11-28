@@ -65,7 +65,7 @@ use super::{
     model_picker::CatalogNames,
     slots::{SlotText, truncate_slot_text},
     spinner,
-    text_binding::{TextBindings, binding_style},
+    text_binding::{BindingStyle as _, TextBindings},
     text_layout::{StyledLayout, StyledLine, StyledRow, StyledSpan, TextLayout},
 };
 
@@ -4558,10 +4558,7 @@ fn push_user_message(
             bindings
                 .recognized_in(&content)
                 .map(|binding| {
-                    let style = theme
-                        .surface
-                        .elevated
-                        .patch(binding_style(&binding.kind, theme));
+                    let style = theme.surface.elevated.patch(binding.kind.style(theme));
                     (binding.span.clone(), style)
                 })
                 .collect::<Vec<_>>()

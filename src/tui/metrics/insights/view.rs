@@ -1,5 +1,5 @@
 //! Draws the Insights tab beneath the range bar: its panels in the columns
-//! [`InsightsPanel::LAYOUT`] stands them in, each bordered and titled, the
+//! [`LAYOUT`](super::LAYOUT) stands them in, each bordered and titled, the
 //! focused one's border in the accent; or what stands in for them while the
 //! read is on its way, or where it was refused.
 //!
@@ -436,7 +436,7 @@ pub(super) fn bar(part: u64, whole: u64, width: usize) -> String {
 }
 
 /// A Cost as a panel states it, on the terms every figure of either tab
-/// is stated: see [`MetricsMeasure::stated`].
+/// is stated: see [`MetricsMeasureView::stated`](crate::tui::metrics::chart::MetricsMeasureView::stated).
 pub(super) fn stated_cost(cost: CountedCost) -> String {
     MetricsMeasure::Cost.stated(Figure::from(cost))
 }

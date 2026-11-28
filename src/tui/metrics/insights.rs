@@ -556,7 +556,7 @@ struct Targets {
     /// Where each panel drew the items a reader selects among, how many
     /// columns each takes, and the place of the first it drew, in the same
     /// order. They stand in rows a line apiece, as many to a row as
-    /// [`InsightsPanel::across`] says: the Turns panel's bins a column
+    /// [`PanelItems::across`] says: the Turns panel's bins a column
     /// apiece in one row, the heatmap's hours two apiece in a row for each
     /// day, and the Tools panel's Tools a row apiece from the first in view.
     items: [Option<(Rect, u16, usize)>; PANELS.len()],

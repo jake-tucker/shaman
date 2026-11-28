@@ -16,6 +16,7 @@ use crate::protocol::{
     ApprovalId, AttachmentId, Outlook, QuestionnaireId, SessionReference, TurnId, WorkspaceId,
 };
 
+use shaman_client_model::commands::LEADER;
 pub use shaman_client_model::commands::{NumericDigit, SemanticCommandId};
 pub(super) use shaman_client_model::{
     commands::{
@@ -205,24 +206,54 @@ pub(super) fn command_for_direct_semantic_key(key: KeyEvent) -> Option<SemanticC
 }
 
 fn command_for_terminal_key(key: KeyEvent, after_leader: bool) -> Option<SemanticCommandId> {
+    let pressed = as_reported(key);
     descriptors().find_map(|command| {
         command
             .terminal
             .filter(|binding| {
-                binding.after_leader == after_leader
-                    && terminal_key(binding.chord) == (key.code, key.modifiers)
+                binding.after_leader == after_leader && terminal_key(binding.chord) == pressed
             })
             .map(|_| command.id)
     })
 }
 
-/// The terminal's key for the model's `chord`. A terminal has no ⌘, so the
-/// primary modifier is Ctrl here.
+/// Whether `key` begins a Leader sequence: the model's [`LEADER`], as a
+/// terminal sends it.
+pub(super) fn is_leader(key: KeyEvent) -> bool {
+    as_reported(key) == terminal_key(LEADER)
+}
+
+/// `key` in the one form [`terminal_key`] gives a chord: a terminal sends
+/// Shift+Tab as BackTab with Shift or without, and a capital letter with
+/// Shift or without, so both hold Shift here.
+fn as_reported(key: KeyEvent) -> (KeyCode, KeyModifiers) {
+    match key.code {
+        KeyCode::BackTab => (KeyCode::BackTab, key.modifiers | KeyModifiers::SHIFT),
+        KeyCode::Char(character) if character.is_uppercase() => {
+            (key.code, key.modifiers | KeyModifiers::SHIFT)
+        }
+        code => (code, key.modifiers),
+    }
+}
+
+/// The terminal's key for the model's `chord`, as a terminal reports it. A
+/// terminal has no ⌘, so the primary modifier is Ctrl here; Shift with a
+/// letter sends the capital, and Shift with Tab sends BackTab, each still
+/// holding Shift.
 pub(super) fn terminal_key(chord: Chord) -> (KeyCode, KeyModifiers) {
+    let shifted = chord.modifiers.contains(Modifiers::SHIFT);
     let code = match chord.key {
+        Key::Char(character) if shifted && character.is_lowercase() => {
+            let mut capitals = character.to_uppercase();
+            match (capitals.next(), capitals.next()) {
+                (Some(capital), None) => KeyCode::Char(capital),
+                _ => KeyCode::Char(character),
+            }
+        }
         Key::Char(character) => KeyCode::Char(character),
         Key::Enter => KeyCode::Enter,
         Key::Esc => KeyCode::Esc,
+        Key::Tab if shifted => KeyCode::BackTab,
         Key::Tab => KeyCode::Tab,
         Key::Backspace => KeyCode::Backspace,
         Key::Delete => KeyCode::Delete,
@@ -435,12 +466,70 @@ mod tests {
         );
         // A terminal has no ⌘, so the primary modifier is Ctrl there.
         assert_eq!(
+            terminal_key(Chord::primary('b')),
+            (KeyCode::Char('b'), KeyModifiers::CONTROL)
+        );
+    }
+
+    #[test]
+    fn a_shifted_chord_is_the_key_a_terminal_sends_for_it() {
+        // Shift with a letter sends its capital, and Shift with Tab sends
+        // BackTab, each still holding Shift.
+        assert_eq!(
+            terminal_key(Chord::plain('b').with(Modifiers::SHIFT)),
+            (KeyCode::Char('B'), KeyModifiers::SHIFT)
+        );
+        assert_eq!(
             terminal_key(Chord::primary('b').with(Modifiers::SHIFT)),
             (
-                KeyCode::Char('b'),
+                KeyCode::Char('B'),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT
             )
         );
+        assert_eq!(
+            terminal_key(Chord::new(Key::Tab, Modifiers::SHIFT)),
+            (KeyCode::BackTab, KeyModifiers::SHIFT)
+        );
+        assert_eq!(
+            terminal_key(Chord::new(Key::Char(','), Modifiers::SHIFT)),
+            (KeyCode::Char(','), KeyModifiers::SHIFT),
+            "a mark has no capital"
+        );
+        // Either way a terminal sends them, they are the same key.
+        for sent in [
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(
+                as_reported(sent),
+                terminal_key(Chord::new(Key::Tab, Modifiers::SHIFT))
+            );
+        }
+        for sent in [
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(
+                as_reported(sent),
+                terminal_key(Chord::plain('b').with(Modifiers::SHIFT))
+            );
+        }
+    }
+
+    #[test]
+    fn the_leader_is_ctrl_x_as_a_terminal_sends_it() {
+        assert!(is_leader(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_leader(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_leader(KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! The model both Clients draw from, cut at what a terminal owns (ADR-0084):
 //! it takes events and commands and returns transitions and readings, in its
 //! own types, and a Client draws what a reading answers in its own way. It
-//! names no cell, no key press and no colour, no async runtime, and nothing
-//! that finds or starts a Server.
+//! names no terminal's cell, key event or style, no colour, no async
+//! runtime, and nothing that finds or starts a Server. A command that acts on
+//! a place on screen carries no place: the Client that drew the screen names
+//! it beside the command.
 //!
 //! What has moved here so far: the listing of Sessions; the plan of a
 //! Transcript with its units, their keys and each one's disclosure; the

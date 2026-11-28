@@ -1,7 +1,7 @@
 //! Frame rendering: the landing and Session screens, the pickers and overlays,
 //! and the shared text and layout helpers they draw with.
 
-use super::text_binding::binding_style;
+use super::text_binding::BindingStyle as _;
 use crate::tui::commands::InvokeOn as _;
 use std::borrow::Cow;
 
@@ -8943,7 +8943,7 @@ fn wrapped_composer_lines(
                     .iter()
                     .find(|binding| binding.span.contains(&offset))
                 {
-                    binding_style(&binding.kind, theme)
+                    binding.kind.style(theme)
                 } else {
                     theme.form_field.text
                 };
