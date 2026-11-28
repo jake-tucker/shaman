@@ -321,5 +321,5 @@ async fn main() -> Result<ExitCode> {
 }
 
 fn default_client_config() -> Result<ManagedClientConfig> {
-    ManagedClientConfig::for_this_user(Channel::from_environment()?)
+    ManagedClientConfig::for_this_user(Channel::from_environment())
 }

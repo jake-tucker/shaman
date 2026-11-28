@@ -104,6 +104,15 @@ impl ChannelName for String {
     }
 }
 
+/// A Channel already chosen, or why none could be, as [`Channel::from_environment`] answers: a
+/// configuration made from it fails for the reason only once every other variable it reads has been
+/// read.
+impl ChannelName for Result<Channel> {
+    fn into_channel(self) -> Result<Channel> {
+        self
+    }
+}
+
 impl ChannelName for &String {
     fn into_channel(self) -> Result<Channel> {
         Channel::new(self.as_str())

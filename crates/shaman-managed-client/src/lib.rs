@@ -18,7 +18,7 @@ use tokio::{
 use shaman_protocol as protocol;
 
 use crate::{
-    channel::{Channel, ChannelName, RuntimeConfig},
+    channel::{ChannelName, RuntimeConfig},
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CheckoutStateChanged, CreateSessionRequest, Health, InterruptOutcome, InvitePreview,
@@ -107,8 +107,9 @@ impl ManagedClientConfig {
     /// data and Config Document directories as `SHAMAN_STATE_DIR`, `SHAMAN_DATA_DIR` and
     /// `SHAMAN_CONFIG_DIR` name them, else this user's own, and the store `SHAMAN_IDENTITY_STORE`
     /// names for a new identity key. The Server it launches is this process's executable until
-    /// [`Self::with_server_executable`] names another.
-    pub fn for_this_user(channel: Channel) -> Result<Self> {
+    /// [`Self::with_server_executable`] names another. A `channel` that could not be chosen fails
+    /// it only once those variables are read, so a variable naming no store is told first.
+    pub fn for_this_user(channel: impl ChannelName) -> Result<Self> {
         let state_base_dir = match std::env::var_os("SHAMAN_STATE_DIR") {
             Some(path) => PathBuf::from(path),
             None => dirs::state_dir()
