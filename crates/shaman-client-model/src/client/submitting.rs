@@ -562,7 +562,9 @@ impl ClientModel {
         // for anything else — a client that never drew a claim for it — is
         // opened as it always was.
         if released.is_none()
-            && let Some(pending) = self.submissions.take_creation_made(snapshot)
+            && let Some(pending) = self
+                .submissions
+                .take_creation_made(&self.in_outlook(snapshot.session.id), snapshot)
         {
             // The Session is theirs and reaches the Sidebar through the
             // catalog, but the submission that made it settles where its draft
@@ -656,8 +658,9 @@ impl ClientModel {
         }
         self.reconcile_pending_submission();
         self.reconcile_failed_submissions();
-        self.reconcile_followed_prompts(taken.hydrated.is_some());
-        self.reconcile_withdrawn_prompts();
+        let fresh = taken.hydrated.is_some();
+        self.reconcile_followed_prompts(fresh);
+        self.reconcile_withdrawn_prompts(fresh);
         self.forget_delivered_drafts();
     }
 
@@ -667,7 +670,7 @@ impl ClientModel {
         else {
             return;
         };
-        let Some(pending) = self.submissions.take_reported(snapshot) else {
+        let Some(pending) = self.submissions.take_reported(&session, snapshot) else {
             return;
         };
         self.drafts.admission_reconciled(
@@ -710,13 +713,18 @@ impl ClientModel {
         }
     }
 
-    fn reconcile_withdrawn_prompts(&mut self) {
+    /// Settles the withdrawals this Client is owed from the open Session
+    /// against what just landed of it, read afresh where `fresh`.
+    fn reconcile_withdrawn_prompts(&mut self, fresh: bool) {
         let (Some(snapshot), Some(session)) =
             (self.open.snapshot(), self.open.reference().cloned())
         else {
             return;
         };
-        for prompt in self.submissions.settle_withdrawals(&session, snapshot) {
+        for prompt in self
+            .submissions
+            .settle_withdrawals(&session, snapshot, fresh)
+        {
             self.drafts
                 .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
         }

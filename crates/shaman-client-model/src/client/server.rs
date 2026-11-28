@@ -78,7 +78,7 @@ impl ClientModel {
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
         ) {
-            self.submissions.outlive_server(origin);
+            self.submissions.note_server_gone(origin);
         }
     }
 
@@ -140,9 +140,10 @@ impl ClientModel {
     /// Session is left, with what was asked of it.
     ///
     /// No Prompt this Client admitted to the open Session and followed as
-    /// pending outlives its Server: the new one withdrew whatever still
-    /// waited, or never held it. Each goes back to the Session's draft, by the
-    /// rule a withdrawn Prompt has, in the order admitted, ahead of the draft
+    /// pending, nor one it asked the Session to withdraw, outlives its Server:
+    /// the new one withdrew whatever still waited, or never held it. Each
+    /// goes back to the Session's draft once, by the rule a withdrawn Prompt
+    /// has, those followed in the order admitted, ahead of the draft
     /// coming home, so the reader finds it there and nothing is sent again by
     /// itself. The Session is left unread, so nothing reads what the new
     /// Server holds of it. Those followed in the Client's own Server's other
@@ -155,11 +156,11 @@ impl ClientModel {
         if worktree_intended && let Some(prompt_id) = self.pending_prompt_id() {
             released = self.fail_pending_submission(prompt_id, PREPARATION_INTERRUPTED.to_owned());
         }
-        self.submissions.outlive_server(&Outlook::Local);
+        self.submissions.note_server_gone(&Outlook::Local);
         let ended = self.open.reference().cloned();
         if let Some(reference) = &ended {
             if reference.origin == Outlook::Local {
-                for prompt in self.submissions.give_back_followed_to(reference) {
+                for prompt in self.submissions.give_back_waiting_in(reference) {
                     self.drafts
                         .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
                 }

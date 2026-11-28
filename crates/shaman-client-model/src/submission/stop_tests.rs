@@ -8,7 +8,7 @@
 //! readings out.
 
 use shaman_protocol::{
-    AttachmentId, InitialPrompt, Outlook, PromptDelivery, PromptStatus, SessionChange, SessionId,
+    AttachmentId, InitialPrompt, PromptDelivery, PromptStatus, SessionChange, SessionId,
     SessionSnapshot, TurnStatus,
 };
 
@@ -250,15 +250,69 @@ fn a_prompt_still_waiting_after_the_stop_is_shown_as_reported_and_followed_on() 
     assert!(model.drafts().is_empty(&key));
 }
 
+/// The open Session's stream is its own: a catalog or lifecycle stream may
+/// drop and answer again while it stays up, and what it goes on saying
+/// settles a Prompt this Client follows as it always did.
 #[test]
-fn what_lands_before_the_session_is_read_afresh_settles_nothing_of_a_stop() {
+fn an_update_after_a_loss_still_lets_a_steer_its_turn_took_go() {
+    let session = working();
+    let mut model = open_on(&session);
+    let (steer, held) = admit(&mut model, &session, "Steering", PromptDelivery::Steer);
+    assert_eq!(model.pending_prompts(session.session.id).len(), 1);
+
+    lose_local_server(&mut model);
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: steer.id,
+            status: PromptStatus::Delivered,
+        }],
+    );
+
+    assert!(
+        model.pending_prompts(session.session.id).is_empty(),
+        "a delivered steer is not drawn as on its way under its own Message"
+    );
+}
+
+#[test]
+fn an_update_after_a_loss_still_gives_back_a_steer_a_compaction_left_unfinished() {
     let session = working();
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
-    let (prompt, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
+    let (steer, held) = admit(
+        &mut model,
+        &session,
+        "After the compaction",
+        PromptDelivery::Steer,
+    );
 
     lose_local_server(&mut model);
-    // An update the stopped Server sent, landing late.
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptWithdrawn {
+            prompt_id: steer.id,
+            withdrawal: shaman_protocol::PromptWithdrawal::CompactionUnfinished {
+                turn_id: held.turns[0].id,
+            },
+        }],
+    );
+
+    assert_eq!(model.drafts().text(&key), "After the compaction");
+}
+
+/// A plain cancel an update reports was asked for by a reader: a stop's
+/// withdrawals reach a Client only in a fresh reading of the next Server.
+#[test]
+fn a_readers_own_cancel_after_a_loss_is_not_given_back_then_or_at_the_next_reading() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (prompt, held) = admit(&mut model, &session, "Never mind", PromptDelivery::Queue);
+
+    lose_local_server(&mut model);
     update(
         &mut model,
         &held,
@@ -269,10 +323,129 @@ fn what_lands_before_the_session_is_read_afresh_settles_nothing_of_a_stop() {
     );
     assert!(model.drafts().is_empty(&key));
 
+    let mut read_again = settling(&held, held.prompts.len() - 1, PromptStatus::Cancelled);
+    read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 2);
+    land(&mut model, &read_again);
+    assert!(
+        model.drafts().is_empty(&key),
+        "nor when the Session is read again"
+    );
+}
+
+/// Return on an idle Session, then an interrupt this Client confirmed, and the
+/// Server goes before the cancel lands: the Prompt is owed back twice over,
+/// to its writer and to its interrupter, and comes back once.
+fn interrupted_before_the_stop() -> (ClientModel, SessionSnapshot, DraftKey) {
+    let mut session = snapshot();
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Go", PromptDelivery::Steer);
+    let moment = moment();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::RequestInterrupt(moment),
+    );
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::ConfirmInterrupt(moment),
+    );
+    (model, held, key)
+}
+
+#[test]
+fn a_prompt_interrupted_and_lost_to_a_crash_comes_back_once() {
+    let (mut model, held, key) = interrupted_before_the_stop();
+    let before = handed_back(&model, &key);
+
+    lose_local_server(&mut model);
     let mut restored = as_restored(&held);
-    restored.revision = shaman_protocol::SessionRevision(held.revision.0 + 2);
+    restored.prompts.clear();
     land(&mut model, &restored);
-    assert_eq!(model.drafts().text(&key), "Queued");
+
+    assert_eq!(model.drafts().text(&key), "Go");
+    assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
+}
+
+#[test]
+fn a_prompt_interrupted_and_withdrawn_at_a_stop_comes_back_once() {
+    let (mut model, held, key) = interrupted_before_the_stop();
+    let before = handed_back(&model, &key);
+
+    lose_local_server(&mut model);
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Go");
+    assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
+}
+
+#[test]
+fn a_prompt_interrupted_and_lost_to_a_replacement_comes_back_once() {
+    let (mut model, _, key) = interrupted_before_the_stop();
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
+            worktree_intended: false,
+            moment: moment(),
+        },
+    );
+    let before = handed_back(&model, &key);
+
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
+            worktree_intended: false,
+            moment: moment(),
+        },
+    );
+
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "Go");
+    assert_eq!(
+        handed_back(&model, &DraftKey::Landing),
+        before + 1,
+        "once, not twice"
+    );
+}
+
+/// The Prompt that began a Session is this Client's as much as any it sent
+/// there, and a stop before its Turn was stored withdraws it.
+#[test]
+fn a_sessions_first_prompt_a_stop_withdrew_comes_back_to_its_composer() {
+    let mut model = crate::fixtures::model();
+    write(&mut model, "Begin here");
+    let request = match submit(&mut model, PromptDelivery::Steer).transition {
+        ClientTransition::CreateSession(request) => request,
+        other => panic!("expected a creation, got {other:?}"),
+    };
+    let made = holding(
+        &snapshot(),
+        &request.prompt,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(made.clone()),
+            moment: moment(),
+        },
+    );
+    land(&mut model, &made);
+    let key = draft_key(&model, &made);
+    assert!(model.drafts().is_empty(&key));
+    assert_eq!(
+        model.pending_prompts(made.session.id).len(),
+        1,
+        "drawn once, from this Client's hand and the Session's alike"
+    );
+
+    lose_local_server(&mut model);
+    land(&mut model, &as_restored(&made));
+
+    assert_eq!(model.drafts().text(&key), "Begin here");
+    assert!(model.pending_prompts(made.session.id).is_empty());
 }
 
 #[test]
@@ -419,19 +592,24 @@ fn a_remote_that_stopped_gives_back_what_it_withdrew_to_the_client_that_stayed()
             moment: moment(),
         },
     );
-    let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
+    let key = DraftKey::Session(reference);
+    let (_, held) = admit(
+        &mut model,
+        &session,
+        "Cancelled there",
+        PromptDelivery::Queue,
+    );
+    let (_, held) = admit(&mut model, &held, "Queued there", PromptDelivery::Queue);
 
-    // The Local Server's loss is not the Remote's.
+    // The local Server's loss is not the Remote's: a fresh reading of the
+    // Remote's Session finding the first cancelled says a reader cancelled it.
     lose_local_server(&mut model);
-    let mut read_again = held.clone();
+    let mut read_again = settling(&held, 0, PromptStatus::Cancelled);
     read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
     land(&mut model, &read_again);
-    assert!(
-        model
-            .drafts()
-            .is_empty(&DraftKey::Session(reference.clone()))
-    );
+    assert!(model.drafts().is_empty(&key));
 
+    let before = handed_back(&model, &key);
     catalog(
         &mut model,
         &studio(),
@@ -440,9 +618,10 @@ fn a_remote_that_stopped_gives_back_what_it_withdrew_to_the_client_that_stayed()
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     land(&mut model, &as_restored(&read_again));
 
+    assert_eq!(model.drafts().text(&key), "Queued there");
     assert_eq!(
-        model.drafts().text(&DraftKey::Session(reference)),
-        "Queued there"
+        handed_back(&model, &key),
+        before + 1,
+        "the first is not given back"
     );
-    assert_ne!(Outlook::Local, studio());
 }
