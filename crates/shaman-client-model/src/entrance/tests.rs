@@ -18,6 +18,7 @@ use crate::{
     commands::SemanticCommandId,
     draft::DraftKey,
     events::ManagedEvent,
+    fixtures::kept_going_by_a_subagent,
     fixtures::{
         act, apply, command, health, holding, land, model, moment, moment_at, open_on, root,
         snapshot, submit, turn, write,
@@ -218,16 +219,34 @@ fn an_interrupt_confirmed_while_the_session_is_claimed_is_sent_once_it_arrives()
 #[test]
 fn a_root_session_whose_turn_settles_while_open_is_reported_viewed() {
     let mut session = snapshot();
-    session.turns = vec![turn(None, TurnStatus::Active)];
+    let working = turn(None, TurnStatus::Active);
+    session.turns = vec![working.clone()];
     let mut model = open_on(&session);
-    let mut settled = session.clone();
-    settled.revision = shaman_protocol::SessionRevision(2);
-    settled.turns[0].status = TurnStatus::Completed;
 
-    let applied = land(&mut model, &settled);
+    // An update that settles nothing asks nothing.
+    let unsettled = crate::fixtures::update(
+        &mut model,
+        &session,
+        vec![shaman_protocol::SessionChange::SessionStatusChanged {
+            status: shaman_protocol::SessionStatus::Active,
+        }],
+    );
+    assert_eq!(unsettled.transition, ClientTransition::Continue);
+
+    let mut at = session.clone();
+    at.revision = shaman_protocol::SessionRevision(session.revision.0 + 1);
+    let settled = crate::fixtures::update(
+        &mut model,
+        &at,
+        vec![shaman_protocol::SessionChange::TurnStatusChanged {
+            turn_id: working.id,
+            status: TurnStatus::Completed,
+            settled_at: Some(shaman_protocol::SessionTimestamp(2_000)),
+        }],
+    );
 
     assert_eq!(
-        applied.transition,
+        settled.transition,
         ClientTransition::ViewSession(model.in_outlook(session.session.id))
     );
 }
@@ -333,7 +352,8 @@ fn a_deleted_open_session_ends_with_its_draft_and_what_was_asked_of_it() {
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "Never sent");
     let (_, steer) = admitted(&submit(&mut model, PromptDelivery::Steer));
-    act(&mut model, ReaderAct::OpenQueuedPrompts);
+    // The Leader would stand across anything that leaves the keys alone.
+    act(&mut model, ReaderAct::BeginLeader);
 
     let applied = lifecycle(
         &mut model,
@@ -789,26 +809,6 @@ fn an_origins_change_passed_over_says_it_is_newer() {
     let applied = catalog(&mut model, studio.clone(), ManagedEvent::ChangeSkipped);
 
     assert_eq!(applied.newer, Some(studio));
-}
-
-/// A Session at rest whose working Subagents keep it going.
-fn kept_going_by_a_subagent() -> SessionSnapshot {
-    let mut session = snapshot();
-    let working = turn(None, TurnStatus::Completed);
-    session.activities.push(Activity::Subagent {
-        id: ActivityId::new(),
-        turn_id: working.id,
-        status: ActivityStatus::Active,
-        name: "explorer".to_owned(),
-        description: "Look around".to_owned(),
-        model: None,
-        session_id: SessionId::new(),
-        brokered: false,
-        duration_ms: None,
-        delegated_at: None,
-    });
-    session.turns = vec![working];
-    session
 }
 
 #[test]

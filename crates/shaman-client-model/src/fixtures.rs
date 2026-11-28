@@ -249,3 +249,45 @@ pub(crate) fn open_landing(model: &mut crate::client::ClientModel) -> crate::ent
         crate::entrance::CommandContext::default(),
     )
 }
+
+/// Lands `changes` on the open Session `session` as its stream would send
+/// them, at the revision after `session`'s.
+pub(crate) fn update(
+    model: &mut crate::client::ClientModel,
+    session: &SessionSnapshot,
+    changes: Vec<shaman_protocol::SessionChange>,
+) -> crate::entrance::Applied {
+    apply(
+        model,
+        crate::entrance::ClientEvent::Session {
+            event: crate::events::SessionEvent::Updated(shaman_protocol::SessionUpdate {
+                session_id: session.session.id,
+                revision: SessionRevision(session.revision.0 + 1),
+                changes,
+            }),
+            moment: moment(),
+        },
+    )
+}
+
+/// A Session at rest that working Subagents keep going.
+pub(crate) fn kept_going_by_a_subagent() -> SessionSnapshot {
+    let mut session = snapshot();
+    let settled = turn(None, shaman_protocol::TurnStatus::Completed);
+    session
+        .activities
+        .push(shaman_protocol::Activity::Subagent {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: settled.id,
+            status: shaman_protocol::ActivityStatus::Active,
+            name: "explorer".to_owned(),
+            description: "Look around".to_owned(),
+            model: None,
+            session_id: shaman_protocol::SessionId::new(),
+            brokered: false,
+            duration_ms: None,
+            delegated_at: None,
+        });
+    session.turns = vec![settled];
+    session
+}

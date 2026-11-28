@@ -67,6 +67,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
 mod tests;
 
 /// What the model takes in.

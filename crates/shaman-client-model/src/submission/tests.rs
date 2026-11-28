@@ -145,22 +145,51 @@ fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_dra
 }
 
 #[test]
-fn a_snapshot_arriving_says_beforehand_that_it_lets_the_claim_go_and_then_does() {
+fn a_snapshot_says_beforehand_that_it_lets_the_claim_go_and_no_longer_once_it_has() {
     let mut model = model();
     write(&mut model, "Begin");
     submit(&mut model, PromptDelivery::Steer);
+    let claim = model.provisional_reference().expect("the claim stands");
+    model.hold_view(claim.clone());
     let session = snapshot();
     let event = crate::events::SessionEvent::snapshot(session.clone());
 
+    // Only beforehand can a Client learn it, while the Landing is still the
+    // one in view: once the snapshot is taken there is no claim to answer for.
     assert!(model.session_event_releases_claim(&event));
-    let taken = model.take_landing(event).expect("a snapshot lands");
+    let taken = model.take_landing(event.clone()).expect("a snapshot lands");
+    assert!(!model.session_event_releases_claim(&event));
     model.settle_landing(&taken, moment());
 
     assert!(model.provisional().is_none());
-    assert_eq!(
-        model.open().reference(),
-        Some(&model.in_outlook(session.session.id))
+    assert!(
+        model.view(&claim).is_none(),
+        "the claim's view went with it"
     );
+    let opened = model.in_outlook(session.session.id);
+    assert_eq!(model.open().reference(), Some(&opened));
+    assert!(
+        model.view(&opened).is_some(),
+        "the Session landed in its place"
+    );
+}
+
+#[test]
+fn a_snapshot_passed_over_while_events_are_blocked_leaves_the_claim_standing() {
+    // Leaving a Session for the Landing passes over what its stream still
+    // sends, and a claim made there is answered by none of it.
+    let left = snapshot();
+    let mut model = open_on(&left);
+    crate::fixtures::open_landing(&mut model);
+    write(&mut model, "Begin");
+    submit(&mut model, PromptDelivery::Steer);
+    let event = crate::events::SessionEvent::snapshot(left.clone());
+
+    assert!(!model.session_event_releases_claim(&event));
+    land(&mut model, &left);
+
+    assert!(model.provisional().is_some());
+    assert!(model.open().route().is_none());
 }
 
 #[test]
