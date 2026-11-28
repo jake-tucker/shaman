@@ -21,18 +21,14 @@ use crate::{
     channel::{ChannelName, RuntimeConfig},
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
-        CheckoutStateChanged, CreateSessionRequest, Health, InterruptOutcome, InvitePreview,
-        IssueInviteRequest, IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome,
-        MoveSessionRequest, Outlook, Peer, Prompt, PromptId, RedeemInviteRequest, Relay,
-        RelayListing, RelayLogin, RelayMachines, RelayRemoval, Remote, RemoteHealth, RemoteRemoval,
-        ResolveWorkspaceRequest, RuntimeDescriptor, ServerShutdown, SessionApprovalPosture,
-        SessionCatalogSnapshot, SessionCreated, SessionDeleted, SessionId, SessionListItem,
-        SessionMonitoringChanged, SessionRemoteSubsessionsChanged, SessionSettlementChanged,
-        SessionSnapshot, SessionStandingInputsChanged, SessionSummary, SessionTitleChanged,
-        SessionUsageChanged, SessionWorkingChanged, SettingMutation, SettingsSnapshot,
-        ShutdownReason, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
-        UpdateApprovalPostureRequest, ViewSessionRequest, WorkspaceDescriptionChanged,
-        WorkspaceIconChanged, WorkspaceId, WorkspaceListing,
+        CreateSessionRequest, Health, InterruptOutcome, InvitePreview, IssueInviteRequest,
+        IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, Peer,
+        Prompt, PromptId, RedeemInviteRequest, Relay, RelayListing, RelayLogin, RelayMachines,
+        RelayRemoval, Remote, RemoteHealth, RemoteRemoval, ResolveWorkspaceRequest,
+        RuntimeDescriptor, SessionApprovalPosture, SessionId, SessionListItem, SessionSnapshot,
+        SessionSummary, SettingMutation, SettingsSnapshot, ShutdownReason, SkillCatalog,
+        SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+        ViewSessionRequest, WorkspaceId, WorkspaceListing,
     },
 };
 
@@ -45,18 +41,21 @@ mod launcher;
 mod lifecycle;
 mod loopback;
 mod recovery;
-mod session_projection;
 
 pub use administration::Administration;
 pub use keeper::{KeeperTimings, keep_server};
 #[doc(hidden)]
 pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, StartupError, StartupFailure, StoppedDuringLaunch};
-pub use session_projection::SessionProjection;
 pub use shaman_client::{
-    RecoveryBackoff, RecoveryStatus, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
-    SessionCommandTimings, SessionCommands, SessionEvent, SessionStreamError, SessionSubscription,
-    SubagentTreeEvent, SubagentTreeSubscription,
+    RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent, SessionCommandTimings,
+    SessionCommands, SessionStreamError, SessionSubscription, SubagentTreeSubscription,
+};
+// What the managed Client hands a Client is the model's input, which the model defines beneath anything that finds a
+// Server (ADR-0084); it is named here too, where a Client has always found it.
+pub use shaman_client_model::{
+    events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
+    session::SessionProjection,
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -281,211 +280,6 @@ impl ManagedClientConfig {
 
     fn lock_path(&self) -> PathBuf {
         self.runtime.lock_path()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ManagedEvent {
-    Connecting,
-    Connected(Health),
-    /// The server's effective-settings view: pushed right after every connect
-    /// and again whenever the server replaces it.
-    SettingsSnapshot(SettingsSnapshot),
-    /// The server's Model Catalog: pushed right after the Settings snapshot on
-    /// every connect, and again whenever a Provider's discovery settles or its
-    /// Enablement turns, so a client names Models without asking for them.
-    ModelCatalog(ModelCatalog),
-    /// A server-authoritative Skill Catalog changed after discovery or
-    /// invalidation. Every attached client receives the same state transition.
-    SkillCatalogUpdated(SkillCatalog),
-    Recovering(RecoveryStatus),
-    /// The Server's Relays and how each stands: pushed after the Model
-    /// Catalog on every connect, and again whenever any of them changes, so a
-    /// client follows them without asking. The lifecycle stream is the local
-    /// Server's, so they are always its own.
-    Relays(crate::protocol::RelayListing),
-    /// How the Server's Serving listener stands: pushed after its Relays on
-    /// every connect, and again whenever it changes, so a client offers the
-    /// machine's own addresses in an Invite only while the listener listens.
-    ServingListener(crate::protocol::ListenerState),
-    /// How the Server's latest short code stands, as it connects and again
-    /// whenever that changes. Never the code.
-    ShortCode(crate::protocol::ShortCodeStanding),
-    /// How the Server's latest Invite stands, as it connects, once one has been
-    /// issued, and again as that changes.
-    InviteStanding(crate::protocol::InviteStanding),
-    /// The offers to pair back the Server holds and has made, as it connects
-    /// where there are any, and again whenever they change.
-    PairBack(crate::protocol::PairBackOffers),
-    /// The Server's Workspace listing, as its `GET /v1/workspaces` answers
-    /// it: pushed on its Session catalog stream after the Model Catalog on
-    /// every connect, and again whenever what it lists moves (ADR 0052), so
-    /// a client holds each Server's listing before it asks. It arrives from
-    /// whichever Server's catalog the client follows.
-    WorkspaceListing(crate::protocol::WorkspaceListing),
-    /// Whether the Server has been onboarded: pushed after how its Serving
-    /// listener stands on every connect, and again the moment any Client marks
-    /// it so, so each closes the Onboarding it offered. A Client reads it in
-    /// its health too, but that is read before the stream opens; this is the
-    /// word that holds from then on.
-    Onboarded(bool),
-    /// A Remote catalog stream resumed after a transient link failure.
-    RemoteRecovered,
-    /// A Remote rejected further use of its Pairing. Unlike a transient drop,
-    /// this ends the current Outlook and must not be retried automatically.
-    RemoteFailed {
-        status: crate::protocol::RemoteStatus,
-        message: String,
-    },
-    ServerShutdown(ServerShutdown),
-    /// A Session joined the catalog. It carries an id and no more, so a
-    /// surface listing Sessions answers it by asking for the listing the new
-    /// row is drawn from.
-    SessionCreated(SessionCreated),
-    SessionCatalogInvalidated {
-        session_id: SessionId,
-    },
-    CheckoutStateChanged(CheckoutStateChanged),
-    SessionDeleted(SessionDeleted),
-    /// A Session's derived Title and Icon landed. It arrives for every Session
-    /// the server holds, open or not, because the picker lists Sessions this
-    /// client has never opened.
-    SessionTitleChanged(SessionTitleChanged),
-    /// A Session was set aside as done for now, or brought back. It arrives on
-    /// the same terms as a Title change, and for the same reason: every client
-    /// lists the Session, and only some have it open.
-    SessionSettlementChanged(SessionSettlementChanged),
-    /// A Session's latest Turn began or settled, moving what a listing says
-    /// live work has been running for. It arrives on the same terms as a Title
-    /// change, and for the same reason: every client lists the Session, and
-    /// only some have it open.
-    SessionWorkingChanged(SessionWorkingChanged),
-    /// A Session began or stopped Monitoring. It arrives on the same terms as
-    /// a Working change, and for the same reason; unlike one it moves no
-    /// Session's last activity, since a Watch starting or settling is no work
-    /// of the Agent's.
-    SessionMonitoringChanged(SessionMonitoringChanged),
-    /// A Session's latest Turn Settled, replacing the facts from which every
-    /// client derives its Sidebar Standing.
-    SessionStandingInputsChanged(SessionStandingInputsChanged),
-    /// A Session's total Usage moved, its own Turns and its Subagent subtree
-    /// counted together. It arrives on the same terms as a Working change, so
-    /// a client listing Sessions it has never opened can state what each of
-    /// them has consumed.
-    SessionUsageChanged(SessionUsageChanged),
-    /// A Workspace's Icon landed, or — once issue #360 lands a way to choose
-    /// one — changed. It names no Session, unlike every other catalog event
-    /// here: a Workspace may hold no Session this client currently lists, and
-    /// the Landing draws its current Workspace's Icon whether or not it ever
-    /// has.
-    WorkspaceIconChanged(WorkspaceIconChanged),
-    /// A Workspace's Description was derived, set, or cleared. Like a
-    /// Workspace's Icon it names no Session, and like it, it moves the
-    /// catalog: it belongs to the Origin whose stream carried it, and only
-    /// that Origin's rows may take it.
-    WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
-    /// The Sessions a Sidekick's Session began on Remotes changed. It arrives
-    /// on the same terms as a Title change, and for the same reason: a
-    /// client hiding Subsessions reads it wherever it lists that Session.
-    SessionRemoteSubsessionsChanged(SessionRemoteSubsessionsChanged),
-    SessionCatalogReconciled(SessionCatalogSnapshot),
-    /// The Server's catalog sent a change of a kind this build does not
-    /// know, being newer than it, and it was passed over (ADR-0078).
-    ChangeSkipped,
-    Fatal(String),
-}
-
-impl ManagedEvent {
-    /// Whether this event says anything a client draws the moment it lands. A
-    /// Session another client made says an id and no more — the row it becomes
-    /// comes with the listing a surface asks for in answer — so a client that
-    /// draws on demand pays for the answer rather than for the announcement
-    /// (ADR 0007). Everything else moves something on screen as it arrives.
-    pub const fn is_drawn_on_arrival(&self) -> bool {
-        // A total moving draws nothing yet either: no listing surface states
-        // one, and the client with the Session open reads its total off the
-        // Session's own stream.
-        !matches!(self, Self::SessionCreated(_) | Self::SessionUsageChanged(_))
-    }
-
-    /// Whether this event reports the body of work moving: a Session made,
-    /// retitled, deleted, set aside, brought back, worked on, left Monitoring,
-    /// or a whole catalog reconciled after a reconnection. A surface listing Sessions is
-    /// only as truthful as the last such change it was told about, so it asks
-    /// the server again for everything the change itself does not say — for a
-    /// Turn starting, the last activity the commit moved and the order a
-    /// listing keeps by it.
-    ///
-    /// A total moving is deliberately not one of them: unlike the others it
-    /// carries the whole of what it moved and moves nothing a listing is
-    /// ordered or drawn by, so there is nothing left to ask the server for.
-    pub const fn moves_the_session_catalog(&self) -> bool {
-        matches!(
-            self,
-            Self::SessionCatalogInvalidated { .. }
-                | Self::CheckoutStateChanged(_)
-                | Self::SessionCreated(_)
-                | Self::SessionDeleted(_)
-                | Self::SessionTitleChanged(_)
-                | Self::SessionSettlementChanged(_)
-                | Self::SessionWorkingChanged(_)
-                | Self::SessionMonitoringChanged(_)
-                | Self::SessionStandingInputsChanged(_)
-                | Self::WorkspaceIconChanged(_)
-                | Self::WorkspaceDescriptionChanged(_)
-                | Self::SessionRemoteSubsessionsChanged(_)
-                | Self::SessionCatalogReconciled(_)
-        )
-    }
-}
-
-impl From<SessionCatalogEvent> for ManagedEvent {
-    fn from(event: SessionCatalogEvent) -> Self {
-        match event {
-            SessionCatalogEvent::ModelCatalog(catalog) => Self::ModelCatalog(catalog),
-            SessionCatalogEvent::SkillCatalogUpdated(catalog) => Self::SkillCatalogUpdated(catalog),
-            SessionCatalogEvent::WorkspaceListing(listing) => Self::WorkspaceListing(listing),
-            SessionCatalogEvent::Recovering(status) => Self::Recovering(status),
-            SessionCatalogEvent::RemoteRecovered => Self::RemoteRecovered,
-            SessionCatalogEvent::RemoteFailed { status, message } => {
-                Self::RemoteFailed { status, message }
-            }
-            SessionCatalogEvent::SessionCreated(created) => Self::SessionCreated(created),
-            SessionCatalogEvent::SessionCatalogInvalidated { session_id } => {
-                Self::SessionCatalogInvalidated { session_id }
-            }
-            SessionCatalogEvent::CheckoutStateChanged(changed) => {
-                Self::CheckoutStateChanged(changed)
-            }
-            SessionCatalogEvent::SessionDeleted(deleted) => Self::SessionDeleted(deleted),
-            SessionCatalogEvent::SessionTitleChanged(changed) => Self::SessionTitleChanged(changed),
-            SessionCatalogEvent::SessionSettlementChanged(changed) => {
-                Self::SessionSettlementChanged(changed)
-            }
-            SessionCatalogEvent::SessionWorkingChanged(changed) => {
-                Self::SessionWorkingChanged(changed)
-            }
-            SessionCatalogEvent::SessionMonitoringChanged(changed) => {
-                Self::SessionMonitoringChanged(changed)
-            }
-            SessionCatalogEvent::SessionStandingInputsChanged(changed) => {
-                Self::SessionStandingInputsChanged(changed)
-            }
-            SessionCatalogEvent::SessionUsageChanged(changed) => Self::SessionUsageChanged(changed),
-            SessionCatalogEvent::WorkspaceIconChanged(changed) => {
-                Self::WorkspaceIconChanged(changed)
-            }
-            SessionCatalogEvent::WorkspaceDescriptionChanged(changed) => {
-                Self::WorkspaceDescriptionChanged(changed)
-            }
-            SessionCatalogEvent::SessionRemoteSubsessionsChanged(changed) => {
-                Self::SessionRemoteSubsessionsChanged(changed)
-            }
-            SessionCatalogEvent::SessionCatalogReconciled(snapshot) => {
-                Self::SessionCatalogReconciled(snapshot)
-            }
-            SessionCatalogEvent::ChangeSkipped => Self::ChangeSkipped,
-        }
     }
 }
 

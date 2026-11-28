@@ -15,35 +15,10 @@ use crate::protocol::{
 };
 
 use crate::{
-    RecoveryBackoff,
+    RecoveryBackoff, SubagentTreeEvent,
     remote_connection::{self, RemoteConnectionFailure},
     transport::{self, Transport, TransportResponse},
 };
-
-/// What a per-tree subscription tells its reader.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SubagentTreeEvent {
-    /// The whole tree, naming its top-level Session. It arrives first and
-    /// again after every reconnection, and replaces whatever tree the reader
-    /// held — so a change missed while disconnected is already in it.
-    Snapshot(SubagentTreeSnapshot),
-    /// One change to the tree the latest snapshot named, in the order the
-    /// Server made them. The tree's deletion never arrives as a change: it
-    /// arrives as [`Self::Deleted`].
-    Changed(SubagentTreeChange),
-    /// The top-level Session heading the tree was deleted, and every Session
-    /// in the tree with it — whether the Server said so on the live stream or
-    /// the subscription found the tree gone when it reconnected. The
-    /// subscription has ended.
-    Deleted,
-    /// The tree cannot be read — its Server holds no such Session, or the
-    /// Remote serving it ended the Pairing — and the subscription has ended.
-    Failed(String),
-    /// The Server sent a change of a kind this build does not know, being
-    /// newer than it, and it was passed over (ADR-0078): some of what it
-    /// moved may not show. The subscription goes on.
-    ChangeSkipped,
-}
 
 /// A reconnecting subscription to the tree one Session belongs to, on the
 /// Server one transport reaches. Its lifetime is the interest: dropping it aborts

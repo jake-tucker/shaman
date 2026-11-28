@@ -17,6 +17,8 @@ test-support = []
 [dependencies]
 # The redeemer whose "ask this Remote" the Pairing transport carries every request by.
 shaman-pairing = { path = "../shaman-pairing" }
+# What the readers hand their reader: the events, and how a reader recovering a Server stands, that the model takes.
+shaman-client-model = { path = "../shaman-client-model" }
 shaman-protocol = { path = "../shaman-protocol" }
 anyhow = "1.0.99"
 async-trait = "0.1"

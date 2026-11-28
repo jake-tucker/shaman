@@ -16,6 +16,8 @@ test-support = []
 
 [dependencies]
 shaman-client = { path = "../shaman-client" }
+# The events a Client is handed, which are the model's input, and the open Session's projection.
+shaman-client-model = { path = "../shaman-client-model" }
 shaman-private-files = { path = "../shaman-private-files" }
 shaman-protocol = { path = "../shaman-protocol" }
 anyhow = "1.0.99"

@@ -24,7 +24,7 @@ use crate::protocol::{
 };
 
 use crate::{
-    RecoveryBackoff, RecoveryStatus,
+    ManagedEvent, RecoveryBackoff, RecoveryStatus,
     remote_connection::{self, RemoteConnectionFailure},
     transport::{self, Transport, TransportResponse, TryNow},
 };
@@ -78,6 +78,66 @@ pub enum SessionCatalogEvent {
     /// newer than it, and it was passed over (ADR-0078): some of what it
     /// moved may not show.
     ChangeSkipped,
+}
+
+/// The catalog reader's event as the managed Client hands it on, among the
+/// rest of what a Client hears of its Servers.
+impl From<SessionCatalogEvent> for ManagedEvent {
+    fn from(event: SessionCatalogEvent) -> Self {
+        match event {
+            SessionCatalogEvent::ModelCatalog(catalog) => ManagedEvent::ModelCatalog(catalog),
+            SessionCatalogEvent::SkillCatalogUpdated(catalog) => {
+                ManagedEvent::SkillCatalogUpdated(catalog)
+            }
+            SessionCatalogEvent::WorkspaceListing(listing) => {
+                ManagedEvent::WorkspaceListing(listing)
+            }
+            SessionCatalogEvent::Recovering(status) => ManagedEvent::Recovering(status),
+            SessionCatalogEvent::RemoteRecovered => ManagedEvent::RemoteRecovered,
+            SessionCatalogEvent::RemoteFailed { status, message } => {
+                ManagedEvent::RemoteFailed { status, message }
+            }
+            SessionCatalogEvent::SessionCreated(created) => ManagedEvent::SessionCreated(created),
+            SessionCatalogEvent::SessionCatalogInvalidated { session_id } => {
+                ManagedEvent::SessionCatalogInvalidated { session_id }
+            }
+            SessionCatalogEvent::CheckoutStateChanged(changed) => {
+                ManagedEvent::CheckoutStateChanged(changed)
+            }
+            SessionCatalogEvent::SessionDeleted(deleted) => ManagedEvent::SessionDeleted(deleted),
+            SessionCatalogEvent::SessionTitleChanged(changed) => {
+                ManagedEvent::SessionTitleChanged(changed)
+            }
+            SessionCatalogEvent::SessionSettlementChanged(changed) => {
+                ManagedEvent::SessionSettlementChanged(changed)
+            }
+            SessionCatalogEvent::SessionWorkingChanged(changed) => {
+                ManagedEvent::SessionWorkingChanged(changed)
+            }
+            SessionCatalogEvent::SessionMonitoringChanged(changed) => {
+                ManagedEvent::SessionMonitoringChanged(changed)
+            }
+            SessionCatalogEvent::SessionStandingInputsChanged(changed) => {
+                ManagedEvent::SessionStandingInputsChanged(changed)
+            }
+            SessionCatalogEvent::SessionUsageChanged(changed) => {
+                ManagedEvent::SessionUsageChanged(changed)
+            }
+            SessionCatalogEvent::WorkspaceIconChanged(changed) => {
+                ManagedEvent::WorkspaceIconChanged(changed)
+            }
+            SessionCatalogEvent::WorkspaceDescriptionChanged(changed) => {
+                ManagedEvent::WorkspaceDescriptionChanged(changed)
+            }
+            SessionCatalogEvent::SessionRemoteSubsessionsChanged(changed) => {
+                ManagedEvent::SessionRemoteSubsessionsChanged(changed)
+            }
+            SessionCatalogEvent::SessionCatalogReconciled(snapshot) => {
+                ManagedEvent::SessionCatalogReconciled(snapshot)
+            }
+            SessionCatalogEvent::ChangeSkipped => ManagedEvent::ChangeSkipped,
+        }
+    }
 }
 
 async fn open_over(

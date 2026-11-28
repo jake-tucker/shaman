@@ -6,18 +6,23 @@
 //! a place on screen carries no place: the Client that drew the screen names
 //! it beside the command.
 //!
-//! What has moved here so far: the listing of Sessions; the plan of a
-//! Transcript with its units, their keys and each one's disclosure; the
-//! command catalog, with the keys that reach each command in the model's own
-//! chord; the things bound to spans of a draft's text; and completion
-//! filtering with the matching it ranks by.
+//! What has moved here so far: the events a Client is handed of its Servers,
+//! which are the model's input, and the open Session's projection; the
+//! listing of Sessions; the plan of a Transcript with its units, their keys
+//! and each one's disclosure; the command catalog, with the keys that reach
+//! each command in the model's own chord; the things bound to spans of a
+//! draft's text; and completion filtering with the matching it ranks by.
 
 pub mod chord;
 pub mod commands;
 pub mod completion;
+pub mod events;
 pub mod figures;
+#[cfg(test)]
+mod fixtures;
 pub mod listing;
 pub mod matching;
 pub mod metrics;
+pub mod session;
 pub mod text_binding;
 pub mod transcript;

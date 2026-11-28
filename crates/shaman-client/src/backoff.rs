@@ -40,17 +40,6 @@ impl RecoveryBackoff {
     }
 }
 
-/// How a reader recovering its Server stands: which attempt it is waiting
-/// to make, and how long until it does.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecoveryStatus {
-    pub attempt: u32,
-    pub retry_in: Duration,
-    /// Why the Remote recovering cannot be reached, where its user can do
-    /// something about it rather than wait; never given for the local Server.
-    pub unreachable: Option<crate::protocol::UnreachableReason>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

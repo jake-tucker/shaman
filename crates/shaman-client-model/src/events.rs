@@ -1,0 +1,230 @@
+//! What a Client is handed of the Servers it reads, which is the model's input
+//! (ADR-0084): the events of its own Server's lifecycle and of a Server's
+//! Session catalog, how a reader recovering a Server stands, and the events
+//! of an open Session's stream and of the tree of Subagents it belongs to.
+//!
+//! They are defined here, beneath anything that finds or reads a Server, so
+//! the model can take them without naming a transport: the readers in
+//! `shaman-client` and the managed Client in `shaman-managed-client` hand a
+//! Client these very types.
+
+use std::time::Duration;
+
+use shaman_protocol::{
+    CheckoutStateChanged, Health, ModelCatalog, ServerShutdown, SessionCatalogSnapshot,
+    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
+    SessionRemoteSubsessionsChanged, SessionSettlementChanged, SessionSnapshot,
+    SessionStandingInputsChanged, SessionTitleChanged, SessionUpdate, SessionUsageChanged,
+    SessionWorkingChanged, SettingsSnapshot, SkillCatalog, SubagentTreeChange,
+    SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged, WorkspaceIconChanged,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// How a reader recovering its Server stands: which attempt it is waiting
+/// to make, and how long until it does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryStatus {
+    pub attempt: u32,
+    pub retry_in: Duration,
+    /// Why the Remote recovering cannot be reached, where its user can do
+    /// something about it rather than wait; never given for the local Server.
+    pub unreachable: Option<UnreachableReason>,
+}
+
+/// What an open Session's stream tells its reader: the whole Session, first
+/// and again after every reconnection, and then each update to it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionEvent {
+    Snapshot(Box<SessionSnapshot>),
+    Updated(SessionUpdate),
+}
+
+impl SessionEvent {
+    pub fn snapshot(snapshot: SessionSnapshot) -> Self {
+        Self::Snapshot(Box::new(snapshot))
+    }
+}
+
+/// What a per-tree subscription tells its reader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubagentTreeEvent {
+    /// The whole tree, naming its top-level Session. It arrives first and
+    /// again after every reconnection, and replaces whatever tree the reader
+    /// held — so a change missed while disconnected is already in it.
+    Snapshot(SubagentTreeSnapshot),
+    /// One change to the tree the latest snapshot named, in the order the
+    /// Server made them. The tree's deletion never arrives as a change: it
+    /// arrives as [`Self::Deleted`].
+    Changed(SubagentTreeChange),
+    /// The top-level Session heading the tree was deleted, and every Session
+    /// in the tree with it — whether the Server said so on the live stream or
+    /// the subscription found the tree gone when it reconnected. The
+    /// subscription has ended.
+    Deleted,
+    /// The tree cannot be read — its Server holds no such Session, or the
+    /// Remote serving it ended the Pairing — and the subscription has ended.
+    Failed(String),
+    /// The Server sent a change of a kind this build does not know, being
+    /// newer than it, and it was passed over (ADR-0078): some of what it
+    /// moved may not show. The subscription goes on.
+    ChangeSkipped,
+}
+
+/// What the managed Client tells a Client of its own Server's lifecycle and,
+/// stamped with the Origin it came from, of a Server's Session catalog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedEvent {
+    Connecting,
+    Connected(Health),
+    /// The server's effective-settings view: pushed right after every connect
+    /// and again whenever the server replaces it.
+    SettingsSnapshot(SettingsSnapshot),
+    /// The server's Model Catalog: pushed right after the Settings snapshot on
+    /// every connect, and again whenever a Provider's discovery settles or its
+    /// Enablement turns, so a client names Models without asking for them.
+    ModelCatalog(ModelCatalog),
+    /// A server-authoritative Skill Catalog changed after discovery or
+    /// invalidation. Every attached client receives the same state transition.
+    SkillCatalogUpdated(SkillCatalog),
+    Recovering(RecoveryStatus),
+    /// The Server's Relays and how each stands: pushed after the Model
+    /// Catalog on every connect, and again whenever any of them changes, so a
+    /// client follows them without asking. The lifecycle stream is the local
+    /// Server's, so they are always its own.
+    Relays(shaman_protocol::RelayListing),
+    /// How the Server's Serving listener stands: pushed after its Relays on
+    /// every connect, and again whenever it changes, so a client offers the
+    /// machine's own addresses in an Invite only while the listener listens.
+    ServingListener(shaman_protocol::ListenerState),
+    /// How the Server's latest short code stands, as it connects and again
+    /// whenever that changes. Never the code.
+    ShortCode(shaman_protocol::ShortCodeStanding),
+    /// How the Server's latest Invite stands, as it connects, once one has been
+    /// issued, and again as that changes.
+    InviteStanding(shaman_protocol::InviteStanding),
+    /// The offers to pair back the Server holds and has made, as it connects
+    /// where there are any, and again whenever they change.
+    PairBack(shaman_protocol::PairBackOffers),
+    /// The Server's Workspace listing, as its `GET /v1/workspaces` answers
+    /// it: pushed on its Session catalog stream after the Model Catalog on
+    /// every connect, and again whenever what it lists moves (ADR 0052), so
+    /// a client holds each Server's listing before it asks. It arrives from
+    /// whichever Server's catalog the client follows.
+    WorkspaceListing(shaman_protocol::WorkspaceListing),
+    /// Whether the Server has been onboarded: pushed after how its Serving
+    /// listener stands on every connect, and again the moment any Client marks
+    /// it so, so each closes the Onboarding it offered. A Client reads it in
+    /// its health too, but that is read before the stream opens; this is the
+    /// word that holds from then on.
+    Onboarded(bool),
+    /// A Remote catalog stream resumed after a transient link failure.
+    RemoteRecovered,
+    /// A Remote rejected further use of its Pairing. Unlike a transient drop,
+    /// this ends the current Outlook and must not be retried automatically.
+    RemoteFailed {
+        status: shaman_protocol::RemoteStatus,
+        message: String,
+    },
+    ServerShutdown(ServerShutdown),
+    /// A Session joined the catalog. It carries an id and no more, so a
+    /// surface listing Sessions answers it by asking for the listing the new
+    /// row is drawn from.
+    SessionCreated(SessionCreated),
+    SessionCatalogInvalidated {
+        session_id: SessionId,
+    },
+    CheckoutStateChanged(CheckoutStateChanged),
+    SessionDeleted(SessionDeleted),
+    /// A Session's derived Title and Icon landed. It arrives for every Session
+    /// the server holds, open or not, because the picker lists Sessions this
+    /// client has never opened.
+    SessionTitleChanged(SessionTitleChanged),
+    /// A Session was set aside as done for now, or brought back. It arrives on
+    /// the same terms as a Title change, and for the same reason: every client
+    /// lists the Session, and only some have it open.
+    SessionSettlementChanged(SessionSettlementChanged),
+    /// A Session's latest Turn began or settled, moving what a listing says
+    /// live work has been running for. It arrives on the same terms as a Title
+    /// change, and for the same reason: every client lists the Session, and
+    /// only some have it open.
+    SessionWorkingChanged(SessionWorkingChanged),
+    /// A Session began or stopped Monitoring. It arrives on the same terms as
+    /// a Working change, and for the same reason; unlike one it moves no
+    /// Session's last activity, since a Watch starting or settling is no work
+    /// of the Agent's.
+    SessionMonitoringChanged(SessionMonitoringChanged),
+    /// A Session's latest Turn Settled, replacing the facts from which every
+    /// client derives its Sidebar Standing.
+    SessionStandingInputsChanged(SessionStandingInputsChanged),
+    /// A Session's total Usage moved, its own Turns and its Subagent subtree
+    /// counted together. It arrives on the same terms as a Working change, so
+    /// a client listing Sessions it has never opened can state what each of
+    /// them has consumed.
+    SessionUsageChanged(SessionUsageChanged),
+    /// A Workspace's Icon landed, or — once issue #360 lands a way to choose
+    /// one — changed. It names no Session, unlike every other catalog event
+    /// here: a Workspace may hold no Session this client currently lists, and
+    /// the Landing draws its current Workspace's Icon whether or not it ever
+    /// has.
+    WorkspaceIconChanged(WorkspaceIconChanged),
+    /// A Workspace's Description was derived, set, or cleared. Like a
+    /// Workspace's Icon it names no Session, and like it, it moves the
+    /// catalog: it belongs to the Origin whose stream carried it, and only
+    /// that Origin's rows may take it.
+    WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
+    /// The Sessions a Sidekick's Session began on Remotes changed. It arrives
+    /// on the same terms as a Title change, and for the same reason: a
+    /// client hiding Subsessions reads it wherever it lists that Session.
+    SessionRemoteSubsessionsChanged(SessionRemoteSubsessionsChanged),
+    SessionCatalogReconciled(SessionCatalogSnapshot),
+    /// The Server's catalog sent a change of a kind this build does not
+    /// know, being newer than it, and it was passed over (ADR-0078).
+    ChangeSkipped,
+    Fatal(String),
+}
+
+impl ManagedEvent {
+    /// Whether this event says anything a client draws the moment it lands. A
+    /// Session another client made says an id and no more — the row it becomes
+    /// comes with the listing a surface asks for in answer — so a client that
+    /// draws on demand pays for the answer rather than for the announcement
+    /// (ADR 0007). Everything else moves something on screen as it arrives.
+    pub const fn is_drawn_on_arrival(&self) -> bool {
+        // A total moving draws nothing yet either: no listing surface states
+        // one, and the client with the Session open reads its total off the
+        // Session's own stream.
+        !matches!(self, Self::SessionCreated(_) | Self::SessionUsageChanged(_))
+    }
+
+    /// Whether this event reports the body of work moving: a Session made,
+    /// retitled, deleted, set aside, brought back, worked on, left Monitoring,
+    /// or a whole catalog reconciled after a reconnection. A surface listing Sessions is
+    /// only as truthful as the last such change it was told about, so it asks
+    /// the server again for everything the change itself does not say — for a
+    /// Turn starting, the last activity the commit moved and the order a
+    /// listing keeps by it.
+    ///
+    /// A total moving is deliberately not one of them: unlike the others it
+    /// carries the whole of what it moved and moves nothing a listing is
+    /// ordered or drawn by, so there is nothing left to ask the server for.
+    pub const fn moves_the_session_catalog(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionCatalogInvalidated { .. }
+                | Self::CheckoutStateChanged(_)
+                | Self::SessionCreated(_)
+                | Self::SessionDeleted(_)
+                | Self::SessionTitleChanged(_)
+                | Self::SessionSettlementChanged(_)
+                | Self::SessionWorkingChanged(_)
+                | Self::SessionMonitoringChanged(_)
+                | Self::SessionStandingInputsChanged(_)
+                | Self::WorkspaceIconChanged(_)
+                | Self::WorkspaceDescriptionChanged(_)
+                | Self::SessionRemoteSubsessionsChanged(_)
+                | Self::SessionCatalogReconciled(_)
+        )
+    }
+}

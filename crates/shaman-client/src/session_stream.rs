@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 
 use crate::{
-    RecoveryBackoff,
+    RecoveryBackoff, SessionEvent,
     remote_connection::{self, RemoteConnectionFailure},
     transport::{self, BodyError, Transport, TransportResponse, TryNow},
 };
@@ -115,18 +115,6 @@ impl std::fmt::Display for SessionStreamError {
 }
 
 impl std::error::Error for SessionStreamError {}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SessionEvent {
-    Snapshot(Box<SessionSnapshot>),
-    Updated(SessionUpdate),
-}
-
-impl SessionEvent {
-    pub fn snapshot(snapshot: SessionSnapshot) -> Self {
-        Self::Snapshot(Box::new(snapshot))
-    }
-}
 
 /// How many decoded Session events a subscription holds that its reader has
 /// not yet taken: how far a Server streaming a Turn may run ahead of the
