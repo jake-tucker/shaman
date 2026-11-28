@@ -4594,7 +4594,7 @@ impl SessionOperation {
             Self::PromotePrompt {
                 session_id,
                 prompt_id,
-            } => operation_result(
+            } => promotion_result(
                 session,
                 commands
                     .promote_prompt(session_id, prompt_id)
@@ -4733,6 +4733,22 @@ fn interrupt_result(session: SessionReference, result: anyhow::Result<()>) -> Su
         return SubmissionResult::OperationSucceeded(session);
     }
     operation_result(session, result)
+}
+
+/// What a promotion to steer came to: a refusal leaves the Prompt queued, and
+/// the composer line says why in the model's words.
+fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+    operation_result(
+        session,
+        result.map_err(
+            |error| match error.downcast_ref::<crate::protocol::SessionError>() {
+                Some(refusal) => anyhow::anyhow!(
+                    shaman_client_model::promotion::promotion_refusal_text(refusal)
+                ),
+                None => error,
+            },
+        ),
+    )
 }
 
 fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
@@ -7461,6 +7477,37 @@ mod compaction_refusal_tests {
             interrupt_result(session, refused(SessionErrorCode::SessionNotFound)),
             SubmissionResult::OperationFailed { .. }
         ));
+    }
+
+    /// A promotion the Server refuses says why on the composer line: a
+    /// compaction running in the Client's own words, and a refusal its
+    /// admission as a steer would give in the Server's, as a refused
+    /// admission is said.
+    #[test]
+    fn a_refused_promotion_says_why() {
+        use crate::protocol::Outlook;
+        use crate::tui::event_loop::{SessionReference, SubmissionResult, promotion_result};
+        let said = |code| {
+            let session = SessionReference::new(Outlook::Local, crate::protocol::SessionId::new());
+            match promotion_result(
+                session,
+                Err(anyhow::Error::new(SessionError {
+                    code,
+                    message: "Claude does not support Skill Invocations for Steer Prompts; queue this Prompt instead".to_owned(),
+                    unreachable: None,
+                })),
+            ) {
+                SubmissionResult::OperationFailed { error, .. } => error,
+                _ => panic!("a refused promotion is a failure"),
+            }
+        };
+        assert_eq!(
+            said(SessionErrorCode::CompactionInProgress),
+            "A compaction is running and takes no steer; the prompt stays queued"
+        );
+        assert!(
+            said(SessionErrorCode::InvalidSkillInvocation).contains("queue this Prompt instead")
+        );
     }
 
     #[test]

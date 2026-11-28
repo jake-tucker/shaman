@@ -26,7 +26,8 @@
 //! of the composer's modes holds the keys, and the interrupt; and completion
 //! filtering with the matching it ranks by. Beside them, new here rather than
 //! moved: which side to update where a Server is of another release, with the
-//! words each Client says it in ([`another_release`]).
+//! words each Client says it in ([`another_release`]), and why a promotion to steer was
+//! refused ([`promotion`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,
@@ -52,6 +53,7 @@ pub mod listing;
 pub mod matching;
 pub mod metrics;
 pub mod moves;
+pub mod promotion;
 pub mod session;
 pub mod sidebar;
 pub mod submission;
