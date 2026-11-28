@@ -7766,7 +7766,7 @@ mod thumbnail_tests {
         bytes.into_inner()
     }
 
-    const REQUEST: ThumbnailRequest = ThumbnailRequest::by_hand(7);
+    const REQUEST: ThumbnailRequest = ThumbnailRequest::numbered(7);
 
     fn asked(attachment_id: &AttachmentId) -> ThumbnailAsked {
         ThumbnailAsked {

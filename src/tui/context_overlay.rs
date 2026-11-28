@@ -11,14 +11,7 @@ use super::usage::compact_count;
 /// How many of a source's items are named before the rest are summed into one row.
 const NAMED_ITEMS: usize = 5;
 
-/// Why a Session's Provider gave no Context Breakdown, as the overlay explains it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ContextBreakdownRefusal {
-    /// The Provider attributes none of its context.
-    Unsupported,
-    /// The request failed, for the reason given.
-    Failed(String),
-}
+pub use shaman_client_model::context::ContextBreakdownRefusal;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ContextOverlay {

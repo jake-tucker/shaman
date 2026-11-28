@@ -90,3 +90,22 @@ pub enum InsightsPanel {
     /// opening its trend on Overview.
     Workspaces,
 }
+
+/// Why a Usage Metrics view has no fresh figures to show.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MetricsReadRefusal {
+    /// The Server answered, and refused the read, in its own words.
+    Refused(String),
+    /// The read never reached a Server that could answer it, for the reason
+    /// given: an Origin that stopped answering, or a request that failed.
+    Failed(String),
+}
+
+impl MetricsReadRefusal {
+    /// The reason, in whoever's words gave it.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Refused(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}

@@ -15,16 +15,7 @@ use super::{
     text_binding::BoundAttachment,
 };
 
-/// One check of whether a recall's Attachments are still stored, so its
-/// answer reaches the draft it was asked for.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct AttachmentCheckId(u64);
-
-impl Default for AttachmentCheckId {
-    fn default() -> Self {
-        Self(1)
-    }
-}
+pub use shaman_client_model::attachments::AttachmentCheckId;
 
 /// The checks still waiting on their answer.
 #[derive(Clone, Debug, Default)]
@@ -64,7 +55,7 @@ impl AttachmentChecks {
         recalled: Vec<BoundAttachment>,
     ) -> (AttachmentCheckId, Vec<AttachmentId>) {
         let check = self.next;
-        self.next = AttachmentCheckId(check.0 + 1);
+        self.next = check.after();
         let mut attachments = Vec::with_capacity(recalled.len());
         for bound in &recalled {
             if !attachments.contains(bound.attachment_id()) {

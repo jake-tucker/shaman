@@ -152,23 +152,7 @@ impl MetricsTabView for MetricsTab {
     }
 }
 
-/// Why the view has no fresh figures to show.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MetricsReadRefusal {
-    /// The Server answered, and refused the read, in its own words.
-    Refused(String),
-    /// The read never reached a Server that could answer it, for the reason
-    /// given: an Origin that stopped answering, or a request that failed.
-    Failed(String),
-}
-
-impl MetricsReadRefusal {
-    pub(super) fn reason(&self) -> &str {
-        match self {
-            Self::Refused(reason) | Self::Failed(reason) => reason,
-        }
-    }
-}
+pub use shaman_client_model::metrics::MetricsReadRefusal;
 
 /// The view's state. Its choices outlive its closing, for the rest of the
 /// TUI process; what it read does not, since the next opening reads again.

@@ -361,49 +361,7 @@ enum OpeningLoadingState {
     Visible,
 }
 
-/// The Workspace Picker's request for the Workspaces its Outlook's Server
-/// lists from its Workspace Registry. Each opening of the picker numbers a
-/// new one, so only the reply to the latest lands.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WorkspaceListRequest {
-    id: u64,
-    outlook: Outlook,
-}
-
-impl WorkspaceListRequest {
-    pub(super) const fn new(id: u64, outlook: Outlook) -> Self {
-        Self { id, outlook }
-    }
-
-    pub fn outlook(&self) -> &Outlook {
-        &self.outlook
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum WorkspaceResolutionSurface {
-    WorktreeList,
-    WorktreeSelection,
-    Outlook,
-    /// A Workspace chosen in the Workspace Picker, or a directory chosen in
-    /// the Directory Browser, whose Landing the reader already stands on
-    /// while its Server answers.
-    WorkspacePicker,
-    /// `/sidekick`, which opens the Landing in the Sidekick Workspace once
-    /// the Outlook's Server has answered with it.
-    Sidekick,
-    /// Where the open Session now works after it Moved, which the Client's
-    /// current Workspace follows once the Session's Server has resolved it.
-    Move,
-    /// The open Session's Repository, read for the Move picker to list. Nothing
-    /// of the Client's own location adopts the answer.
-    MovePicker,
-    /// A Workspace chosen to Move the open Session to, whose Server says where
-    /// in it that is, or a bare Repository chosen in the Directory Browser. The
-    /// picker that chose stands while it answers, holding the purpose the
-    /// answer concludes by.
-    MoveWorkspace,
-}
+pub use shaman_client_model::workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListRequest {

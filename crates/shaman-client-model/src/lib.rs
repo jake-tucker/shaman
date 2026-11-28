@@ -36,12 +36,14 @@
 
 mod agent_selection;
 pub mod another_release;
+pub mod attachments;
 pub mod chord;
 pub mod client;
 pub mod commands;
 pub mod compaction;
 pub mod completion;
 pub mod connection;
+pub mod context;
 pub mod draft;
 pub mod entrance;
 pub mod events;
@@ -60,3 +62,4 @@ pub mod submission;
 pub mod text_binding;
 pub mod transcript;
 pub mod view;
+pub mod workspaces;

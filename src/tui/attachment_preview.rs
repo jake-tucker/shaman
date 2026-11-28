@@ -289,20 +289,7 @@ impl AttachmentStrip {
     }
 }
 
-/// Which fetch a thumbnail answers. A reply is taken only by the fetch that
-/// asked for it, so one asked for before the cache was dropped and filled
-/// again never lands in the place of the fetch that replaced it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ThumbnailRequest(u64);
-
-impl ThumbnailRequest {
-    /// A request made by hand, for a test that answers one without a cache
-    /// having asked.
-    #[cfg(test)]
-    pub(super) const fn by_hand(request: u64) -> Self {
-        Self(request)
-    }
-}
+pub use shaman_client_model::attachments::ThumbnailRequest;
 
 /// Whose Attachments the cache holds thumbnails of: one Session, known by its
 /// identity and Origin together, since a Session id on another Origin is
@@ -533,7 +520,7 @@ impl AttachmentPreviews {
                 self.thumbnails.entry((id.clone(), cell_size))
             {
                 self.requests = self.requests.wrapping_add(1);
-                let request = ThumbnailRequest(self.requests);
+                let request = ThumbnailRequest::numbered(self.requests);
                 entry.insert(Entry::Fetching(request));
                 return Some((request, id, cell_size, protocol));
             }
