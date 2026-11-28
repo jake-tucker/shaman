@@ -255,6 +255,9 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
                 failed.log_open = !failed.log_open;
             }
         });
+    if let Some(looked) = looked_for(&failed.failure.cause) {
+        disclosure = disclosure.child(mono(looked, "failure-looked"));
+    }
     if let Some(error) = &failed.failure.error {
         disclosure = disclosure.child(mono(error.clone(), "failure-error"));
     }
@@ -350,10 +353,24 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
     }
 }
 
-/// What "Copy details" copies: what the window says, where the log is, what the start said where the window has no
-/// words of its own for it, and the log's tail.
+/// Where the app looked for a `shaman` it did not find there, for whoever has to put one there.
+fn looked_for(cause: &Cause) -> Option<String> {
+    match cause {
+        Cause::Missing { carried } => Some(format!(
+            "The app looks for its shaman at {}.",
+            carried.display()
+        )),
+        _ => None,
+    }
+}
+
+/// What "Copy details" copies: what the window says, where the app looked for a `shaman` it did not find, where the
+/// log is, what the start said where the window has no words of its own for it, and the log's tail.
 fn details(failure: &StartFailure, development: bool) -> String {
     let mut details = format!("{START_FAILED}\n{}\n", cause(&failure.cause, development));
+    if let Some(looked) = looked_for(&failure.cause) {
+        details.push_str(&format!("{looked}\n"));
+    }
     if let Some(log) = &failure.log {
         details.push_str(&format!("{LOG}: {}\n", log.display()));
     }
@@ -644,13 +661,24 @@ mod tests {
 
     #[test]
     fn what_is_copied_of_a_wire_that_differs_names_no_version() {
+        // The failure as the app makes it of the launcher's, whose words name both wires' numbers.
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858").unwrap();
+        let launcher = shaman_managed_client::StartupError::standing_in(
+            StartupFailure::WireDiffers,
+            "registered Shaman server protocol version 120 is incompatible with client protocol \
+             version 121. Inspect \"server.log\" and retry.",
+        );
+        let failure = StartFailure::of_connect(&anyhow::Error::new(launcher), &client);
         let Opened {
             mut rt, recorded, ..
         } = opened();
-        land(&mut rt, failed(wire_differs()));
+        land(&mut rt, StartEvent::Failed(failure));
         press(&mut rt, "copy-details");
+        press(&mut rt, "details/trigger");
         let copied = recorded.copied.borrow();
         assert!(!copied[0].to_lowercase().contains("version"), "{copied:?}");
+        assert!(find(&rt, "failure-error").is_none());
     }
 
     #[test]
@@ -702,12 +730,19 @@ mod tests {
             "No shaman was built beside this app: build both with scripts/desktop-dev.sh."
         );
         assert!(!cause(&missing, false).contains("scripts/"));
-        let Opened { mut rt, .. } = opened();
+        let Opened {
+            mut rt, recorded, ..
+        } = opened();
         land(&mut rt, failed(missing));
         assert!(
             find(&rt, "try-again").is_some(),
             "once built, it may be tried again"
         );
+        let looked = "The app looks for its shaman at shaman.";
+        press(&mut rt, "details/trigger");
+        assert_eq!(text_of(&rt, "failure-looked"), looked);
+        press(&mut rt, "copy-details");
+        assert!(recorded.copied.borrow()[0].contains(looked));
     }
 
     #[test]

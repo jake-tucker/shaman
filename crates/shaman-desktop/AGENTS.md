@@ -137,8 +137,10 @@ function every event reaches the window through. A test calls `land` itself, thr
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
 `StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
 its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`); a later state joins as a case
-of `WholeWindow`. Every timing the window waits on is in its `Timings`, and a test passes time as the `dt` of its
-frames.
+of `WholeWindow`. Until then the start is still a start, and nothing recovers by itself: a Server stopped, lost or quiet
+for `StartConfig::with_attach_limit` before its Settings fails it, and the client is let go of with its recovery.
+`follow` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing the
+window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
 
 `tests/server.rs` runs the start against real Servers, each on a Channel of the test's own and never `debug` or the
 release Channel. Its executable is also the `shaman` the start launches: given `__server` it serves the Channel it is

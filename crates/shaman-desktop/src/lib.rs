@@ -26,7 +26,9 @@ mod window;
 use launch::Launch;
 use shaman_managed_client::ManagedClientConfig;
 use shaman_managed_client::channel::Channel;
-use start::{ServerStart, StartConfig, StartRequests};
+use std::path::PathBuf;
+
+use start::{ReceivedRequests, ServerStart, StartConfig, StartRequests};
 
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
@@ -47,23 +49,22 @@ pub fn main() -> ExitCode {
         }
         Launch::Leave => ExitCode::SUCCESS,
         Launch::Open { channel, serves } => {
-            let (requests, received) = StartRequests::channel();
-            let config = start_config(&channel);
-            let window = window::Window::opening(channel, requests, os::Services::rune());
+            let (window, start) = opening(channel, serves, os::Services::rune(), start_config);
             let app = window::app(window);
-            let _start = if !serves {
-                None
-            } else {
-                let handle = app.handle();
-                let land: start::Land =
-                    Arc::new(move |event| handle.update(move |window, _| window.land(event)));
-                match ServerStart::spawn(config, received, land) {
-                    Ok(start) => Some(start),
-                    Err(error) => {
-                        eprintln!(
-                            "shaman-desktop could not start the thread its server starts on: {error}"
-                        );
-                        return ExitCode::FAILURE;
+            let _start = match start {
+                None => None,
+                Some((config, received)) => {
+                    let handle = app.handle();
+                    let land: start::Land =
+                        Arc::new(move |event| handle.update(move |window, _| window.land(event)));
+                    match ServerStart::spawn(config, received, land) {
+                        Ok(start) => Some(start),
+                        Err(error) => {
+                            eprintln!(
+                                "shaman-desktop could not start the thread its server starts on: {error}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
                     }
                 }
             };
@@ -73,21 +74,132 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// What the process's start is spawned with: what it starts on, and where it hears the window ask again.
+type Start = (anyhow::Result<StartConfig>, ReceivedRequests);
+
+/// The window a launch on `channel` opens, and the start to spawn beside it where the launch `serves`. A launch that
+/// only poses a scene gets none, and what to start on, `config`, is never even worked out.
+fn opening(
+    channel: Channel,
+    serves: bool,
+    services: os::Services,
+    config: impl FnOnce(&Channel) -> anyhow::Result<StartConfig>,
+) -> (window::Window, Option<Start>) {
+    let (requests, received) = StartRequests::channel();
+    let start = serves.then(|| (config(&channel), received));
+    let window = window::Window::opening(channel, requests, services);
+    (window, start)
+}
+
 /// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
 /// and the `shaman` the app carries, found from its own executable.
 fn start_config(channel: &Channel) -> anyhow::Result<StartConfig> {
-    let executable = own_executable().context("find the app's own executable")?;
+    let executable = std::env::current_exe().context("find the app's own executable")?;
+    let executable = resolved(executable).context("find where the app's own executable is")?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
     Ok(StartConfig::new(client, carried))
 }
 
-/// The app's own executable, through any link it was launched by: on macOS and Linux a link to the app's executable
-/// (one put on `PATH`, say) is not where the app is, and the `shaman` beside the link is not the one it carries.
+/// The app's `executable` through any link it was launched by: on macOS and Linux a link to the app's executable (one
+/// put on `PATH`, say) is not where the app is, and the `shaman` beside the link is not the one it carries. One that
+/// cannot be followed is an error, never the link's own place, since the app starts only the `shaman` it carries.
 /// Windows launches the file itself.
-fn own_executable() -> std::io::Result<std::path::PathBuf> {
-    let executable = std::env::current_exe()?;
+fn resolved(executable: PathBuf) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
-    let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+    let executable = std::fs::canonicalize(executable)?;
     Ok(executable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Platform;
+
+    #[test]
+    fn a_launch_that_poses_a_scene_opens_its_window_and_starts_nothing() {
+        let channel = Channel::new("debug").unwrap();
+        let (window, start) = opening(channel, false, os::Services::recording().0, |_| {
+            panic!("a posed scene works out nothing to start")
+        });
+        assert!(start.is_none());
+        // Its asking again reaches nothing, and costs nothing.
+        window.start.ask(start::StartRequest::Start);
+    }
+
+    #[test]
+    fn a_launch_that_serves_starts_beside_its_window() {
+        let channel = Channel::new("issue-858").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (_window, start) = opening(channel, true, os::Services::recording().0, |channel| {
+            let client = ManagedClientConfig::new(state.path(), channel.clone())?;
+            Ok(StartConfig::new(client, state.path().join("shaman")))
+        });
+        let (config, _received) = start.expect("a start");
+        assert!(config.is_ok());
+    }
+
+    #[cfg(unix)]
+    mod links {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        use super::*;
+
+        /// An executable file at `path`, its directories made.
+        fn executable(path: &Path) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+
+        #[test]
+        fn a_link_into_a_bundle_carries_the_bundles_shaman() {
+            let root = tempfile::tempdir().unwrap();
+            let bundle = root.path().join("Applications").join("Shaman.app");
+            let app = bundle.join("Contents").join("MacOS").join("shaman-desktop");
+            executable(&app);
+            let link = root.path().join("bin").join("shaman-desktop");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&app, &link).unwrap();
+            let resolved = resolved(link).unwrap();
+            assert_eq!(
+                carried::carried_shaman(&resolved, Platform::Mac),
+                std::fs::canonicalize(&bundle)
+                    .unwrap()
+                    .join("Contents")
+                    .join("Helpers")
+                    .join("shaman")
+            );
+        }
+
+        #[test]
+        fn a_link_outside_a_bundle_carries_the_shaman_beside_what_it_links_to() {
+            let root = tempfile::tempdir().unwrap();
+            let installed = root.path().join("lib").join("shaman");
+            executable(&installed.join("shaman-desktop"));
+            let link = root.path().join("bin").join("shaman-desktop");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(installed.join("shaman-desktop"), &link).unwrap();
+            let resolved = resolved(link).unwrap();
+            assert_eq!(
+                carried::carried_shaman(&resolved, Platform::Linux),
+                std::fs::canonicalize(&installed).unwrap().join("shaman")
+            );
+        }
+
+        #[test]
+        fn a_link_that_cannot_be_followed_starts_nothing() {
+            let root = tempfile::tempdir().unwrap();
+            let link = root.path().join("shaman-desktop");
+            symlink(root.path().join("gone"), &link).unwrap();
+            assert!(resolved(link).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_takes_the_executable_as_launched() {
+        let executable = PathBuf::from(r"C:\Users\someone\AppData\Local\Shaman\shaman-desktop.exe");
+        assert_eq!(resolved(executable.clone()).unwrap(), executable);
+    }
 }
