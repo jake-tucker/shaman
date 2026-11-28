@@ -13,25 +13,15 @@ use shaman_protocol::{
 use super::ClientModel;
 use crate::{
     compaction::{CompactionRefusal, compaction_refusal_text},
-    draft::DraftKey,
-    entrance::ClientTransition,
+    draft::{DraftKey, LeftBehind},
+    entrance::{Applied, ClientTransition},
     moves::move_pending_acknowledgement,
     submission::ProvisionalSession,
-    text_binding::BoundAttachment,
 };
 
 /// The words the composer line gives a Worktree preparation the Landing's
 /// intent was left behind by.
 const INTENT_LEFT: &str = "Worktree preparation left in its previous context; draft retained";
-
-/// What turning the Outlook came to.
-#[derive(Debug, Default)]
-pub(crate) struct Turned {
-    pub(crate) released: Option<ProvisionalSession>,
-    /// The Attachments the Landing's draft no longer binds, its labels
-    /// standing as plain text, and those its history no longer binds.
-    pub(crate) left_behind: (Vec<BoundAttachment>, Vec<BoundAttachment>),
-}
 
 impl ClientModel {
     /// Carries the main view into `target` at once, before anything of it has
@@ -81,7 +71,7 @@ impl ClientModel {
     /// Attachments — stored on the Server turned from — left behind as plain
     /// labels after the route is left, which may have handed the Landing back
     /// a Prompt written there, and what was asked there let go of.
-    pub(crate) fn turn_outlook(&mut self, outlook: Outlook) -> Turned {
+    pub(crate) fn turn_outlook(&mut self, outlook: Outlook) -> Applied {
         self.selections.remember_landing_for(&self.outlook);
         self.turn_to(outlook);
         let (_, released) = self.leave_session();
@@ -90,16 +80,17 @@ impl ClientModel {
                 .draft_mut(DraftKey::Landing)
                 .leave_attachments_behind()
         } else {
-            Default::default()
+            LeftBehind::default()
         };
         self.block_session_events();
         self.submissions.forget_in_flight();
         self.selections.resume_landing_for(&self.outlook);
         self.keys.close();
         self.clear_composer_line();
-        Turned {
+        Applied {
             released,
             left_behind,
+            ..Applied::default()
         }
     }
 
@@ -131,9 +122,13 @@ impl ClientModel {
     }
 
     /// The open Session a command acts on, or `None` with the command
-    /// refused: `not_started` while the Session is still Provisional,
+    /// refused in the composer line: `not_started` while the Session is still Provisional,
     /// `none_open` on the Landing.
-    fn open_session_for(&mut self, not_started: &str, none_open: &str) -> Option<SessionReference> {
+    pub fn open_session_for(
+        &mut self,
+        not_started: &str,
+        none_open: &str,
+    ) -> Option<SessionReference> {
         let session = self.open.reference().cloned();
         if session.is_none() {
             let refusal = if self.provisional().is_some() {

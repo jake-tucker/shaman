@@ -12,7 +12,7 @@ use shaman_protocol::{
 use super::ClientModel;
 use crate::{
     draft::DraftKey,
-    entrance::{ClientTransition, SubmissionOutcome},
+    entrance::{Applied, ClientTransition, SubmissionOutcome},
     events::SessionEvent,
     session::SessionEventTaken,
     submission::{
@@ -21,14 +21,6 @@ use crate::{
     },
     transcript::PendingPrompt,
 };
-
-/// What a Server's answer to something this Client asked came to: whether it
-/// answered what was awaited, and the claim it let go of, where it did.
-#[derive(Debug, Default)]
-pub(crate) struct Answered {
-    pub(crate) answered: bool,
-    pub(crate) released: Option<ProvisionalSession>,
-}
 
 impl ClientModel {
     /// What the composer line says, where it says anything.
@@ -361,13 +353,14 @@ impl ClientModel {
         attempt: PreparationAttempt,
         prompt_id: PromptId,
         error: String,
-    ) -> Answered {
+    ) -> Applied {
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
-            return Answered::default();
+            return Applied::default();
         }
-        Answered {
+        Applied {
             answered: true,
             released: self.refuse_creation(prompt_id, error, false),
+            ..Applied::default()
         }
     }
 
@@ -377,17 +370,18 @@ impl ClientModel {
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
         error: String,
-    ) -> Answered {
+    ) -> Applied {
         if !self.submissions.awaits_creation(prompt_id) {
-            return Answered::default();
+            return Applied::default();
         }
-        Answered {
+        Applied {
             answered: true,
             released: self.refuse_creation(
                 prompt_id,
                 error,
                 code == Some(SessionErrorCode::InvalidSkillInvocation),
             ),
+            ..Applied::default()
         }
     }
 
@@ -419,13 +413,14 @@ impl ClientModel {
         session: &SessionReference,
         prompt_id: PromptId,
         error: String,
-    ) -> Answered {
+    ) -> Applied {
         if !self.submissions.awaits_admission(session, prompt_id) {
-            return Answered::default();
+            return Applied::default();
         }
-        Answered {
+        Applied {
             answered: true,
             released: self.fail_pending_submission(prompt_id, error),
+            ..Applied::default()
         }
     }
 

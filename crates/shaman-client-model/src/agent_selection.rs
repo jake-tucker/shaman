@@ -28,6 +28,19 @@ pub(crate) enum SelectionAsk {
     },
 }
 
+/// What a Server's answer about an Agent Selection came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SelectionAnswer {
+    /// It answered nothing in flight: a newer ask replaced the one it
+    /// answers, or none was asked.
+    Stale,
+    /// It settled the ask in flight, and a newer choice waiting behind it is
+    /// asked next.
+    Asks(SelectionAsk),
+    /// It settled the ask in flight, and nothing waits behind it.
+    Settled,
+}
+
 #[derive(Clone, Debug)]
 struct PendingAgentSelection {
     session: SessionReference,
@@ -148,37 +161,40 @@ impl AgentSelections {
     }
 
     /// The Client's own Server confirmed `selection` for the Landing, which
-    /// `outlook` is the Landing of. `None` where no confirmation was awaited;
-    /// otherwise what to ask next, if anything.
+    /// `outlook` is the Landing of. Stale where no confirmation was awaited.
     pub(crate) fn take_landing_confirmation(
         &mut self,
         selection: AgentSelection,
         outlook: &Outlook,
-    ) -> Option<Option<SelectionAsk>> {
-        self.pending_landing.take()?;
+    ) -> SelectionAnswer {
+        if self.pending_landing.take().is_none() {
+            return SelectionAnswer::Stale;
+        }
         self.confirmed_landing = Some(selection.clone());
         if let Some(queued) = self.queued_landing.take()
             && queued != selection
         {
-            return Some(Some(self.begin_landing_confirmation(queued)));
+            return SelectionAnswer::Asks(self.begin_landing_confirmation(queued));
         }
         self.landing = Some(selection);
         self.by_outlook
             .insert(outlook.clone(), self.landing.clone());
-        Some(None)
+        SelectionAnswer::Settled
     }
 
-    /// The Client's own Server refused the Landing's selection. `None` where
-    /// no confirmation was awaited; otherwise what to ask next, where a newer
-    /// choice supersedes the refusal, or `None` with the last confirmed
-    /// selection back in force and the refusal the reader's to be told.
-    pub(crate) fn take_landing_refusal(&mut self) -> Option<Option<SelectionAsk>> {
-        self.pending_landing.take()?;
+    /// The Client's own Server refused the Landing's selection: Stale where no
+    /// confirmation was awaited, a newer choice asked where one supersedes the
+    /// refusal, and otherwise Settled with the last confirmed selection back
+    /// in force and the refusal the reader's to be told.
+    pub(crate) fn take_landing_refusal(&mut self) -> SelectionAnswer {
+        if self.pending_landing.take().is_none() {
+            return SelectionAnswer::Stale;
+        }
         if let Some(queued) = self.queued_landing.take() {
-            return Some(Some(self.begin_landing_confirmation(queued)));
+            return SelectionAnswer::Asks(self.begin_landing_confirmation(queued));
         }
         self.landing = self.confirmed_landing.clone();
-        Some(None)
+        SelectionAnswer::Settled
     }
 
     /// Retires the in-flight Agent Selection update named by `operation_id`,
@@ -201,41 +217,44 @@ impl AgentSelections {
     }
 
     /// A Session's Server took the Agent Selection `operation_id` asked for,
-    /// as `selection`. `None` where the answer is stale; otherwise what to ask
-    /// next, if anything.
+    /// as `selection`, Stale where a newer ask replaced it.
     pub(crate) fn take_update(
         &mut self,
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
-    ) -> Option<Option<SelectionAsk>> {
-        let session = self.take_pending(operation_id)?;
+    ) -> SelectionAnswer {
+        let Some(session) = self.take_pending(operation_id) else {
+            return SelectionAnswer::Stale;
+        };
         if let Some((queued_session, queued)) = self.queued.take()
             && queued_session == session
             && queued != selection
         {
             self.confirmed = Some((session, selection));
-            return Some(Some(self.begin_update(queued_session, queued)));
+            return SelectionAnswer::Asks(self.begin_update(queued_session, queued));
         }
         self.confirmed = Some((session, selection));
-        Some(None)
+        SelectionAnswer::Settled
     }
 
     /// A Session's Server refused the Agent Selection `operation_id` asked
-    /// for. `None` where the answer is stale; otherwise what to ask next, where
-    /// a newer choice supersedes the refusal, or `None` with the refusal the
+    /// for: Stale where a newer ask replaced it, a newer choice asked where
+    /// one supersedes the refusal, and otherwise Settled with the refusal the
     /// reader's to be told. Any prior confirmed acceptance is kept: it is
     /// newer authoritative state than the snapshot base.
     pub(crate) fn take_update_refusal(
         &mut self,
         operation_id: AgentSelectionOperationId,
-    ) -> Option<Option<SelectionAsk>> {
-        let session = self.take_pending(operation_id)?;
+    ) -> SelectionAnswer {
+        let Some(session) = self.take_pending(operation_id) else {
+            return SelectionAnswer::Stale;
+        };
         if let Some((queued_session, queued)) = self.queued.take()
             && queued_session == session
         {
-            return Some(Some(self.begin_update(queued_session, queued)));
+            return SelectionAnswer::Asks(self.begin_update(queued_session, queued));
         }
-        Some(None)
+        SelectionAnswer::Settled
     }
 
     /// Lets go of every Agent Selection asked of a Session.

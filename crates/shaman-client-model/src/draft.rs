@@ -61,6 +61,15 @@ struct HistoryEntry {
     bindings: TextBindings,
 }
 
+/// The Attachments a draft no longer binds once they are left behind, their
+/// labels standing as plain text: those its text bound, in text order, and
+/// those its history and the draft set aside for a walk bound.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LeftBehind {
+    pub in_draft: Vec<BoundAttachment>,
+    pub elsewhere: Vec<BoundAttachment>,
+}
+
 /// One composer's draft.
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -360,17 +369,16 @@ impl Draft {
     /// Drops every Attachment binding the draft keeps — in its text, in the
     /// draft set aside for a history walk, and in each history entry —
     /// leaving their labels as plain text. Skill Invocations stay bound.
-    /// Answers those dropped from the draft's text, in text order, and then
-    /// those dropped from history and the set-aside draft.
-    pub(crate) fn leave_attachments_behind(
-        &mut self,
-    ) -> (Vec<BoundAttachment>, Vec<BoundAttachment>) {
+    pub(crate) fn leave_attachments_behind(&mut self) -> LeftBehind {
         let in_draft = self.demote_attachments(|_| true);
         let mut elsewhere = Vec::new();
         for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
             elsewhere.extend(entry.bindings.drop_attachments(|_| true));
         }
-        (in_draft, elsewhere)
+        LeftBehind {
+            in_draft,
+            elsewhere,
+        }
     }
 
     /// Empties the draft, which forgets the walk and the Prompt it was a

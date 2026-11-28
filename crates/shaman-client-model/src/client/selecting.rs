@@ -3,7 +3,7 @@
 use shaman_protocol::{AgentSelection, AgentSelectionOperationId, Outlook};
 
 use super::ClientModel;
-use crate::agent_selection::SelectionAsk;
+use crate::agent_selection::{SelectionAnswer, SelectionAsk};
 
 impl ClientModel {
     /// The Agent Selection the composer in view reads: the Landing's, a
@@ -50,11 +50,10 @@ impl ClientModel {
         &mut self,
         selection: AgentSelection,
     ) -> Option<SelectionAsk> {
-        let ask = self
+        let answer = self
             .selections
-            .take_landing_confirmation(selection, &self.outlook)?;
-        self.submissions.clear_line();
-        ask
+            .take_landing_confirmation(selection, &self.outlook);
+        self.settled_clearing(answer)
     }
 
     /// The Client's own Server refused the Landing's selection, for `error`.
@@ -62,11 +61,8 @@ impl ClientModel {
         &mut self,
         error: String,
     ) -> Option<SelectionAsk> {
-        let ask = self.selections.take_landing_refusal()?;
-        if ask.is_none() {
-            self.submissions.say(error);
-        }
-        ask
+        let answer = self.selections.take_landing_refusal();
+        self.settled_saying(answer, error)
     }
 
     /// A Session's Server took the Agent Selection `operation_id` asked for,
@@ -76,9 +72,8 @@ impl ClientModel {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
     ) -> Option<SelectionAsk> {
-        let ask = self.selections.take_update(operation_id, selection)?;
-        self.submissions.clear_line();
-        ask
+        let answer = self.selections.take_update(operation_id, selection);
+        self.settled_clearing(answer)
     }
 
     /// A Session's Server refused the Agent Selection `operation_id` asked
@@ -88,11 +83,37 @@ impl ClientModel {
         operation_id: AgentSelectionOperationId,
         error: String,
     ) -> Option<SelectionAsk> {
-        let ask = self.selections.take_update_refusal(operation_id)?;
-        if ask.is_none() {
-            self.submissions.say(error);
+        let answer = self.selections.take_update_refusal(operation_id);
+        self.settled_saying(answer, error)
+    }
+
+    /// What an acceptance came to: the composer line is cleared once it
+    /// answers anything in flight.
+    fn settled_clearing(&mut self, answer: SelectionAnswer) -> Option<SelectionAsk> {
+        match answer {
+            SelectionAnswer::Stale => None,
+            SelectionAnswer::Asks(ask) => {
+                self.submissions.clear_line();
+                Some(ask)
+            }
+            SelectionAnswer::Settled => {
+                self.submissions.clear_line();
+                None
+            }
         }
-        ask
+    }
+
+    /// What a refusal came to: `error` is said where nothing newer supersedes
+    /// it.
+    fn settled_saying(&mut self, answer: SelectionAnswer, error: String) -> Option<SelectionAsk> {
+        match answer {
+            SelectionAnswer::Stale => None,
+            SelectionAnswer::Asks(ask) => Some(ask),
+            SelectionAnswer::Settled => {
+                self.submissions.say(error);
+                None
+            }
+        }
     }
 
     /// Forgets the Landing's selection remembered for `outlook`, whose

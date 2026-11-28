@@ -35,9 +35,6 @@ mod submitting;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use server::ServerNews;
-pub(crate) use submitting::Answered;
-
 /// The Remote the Outlook is turned toward while the reader is shown its
 /// loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

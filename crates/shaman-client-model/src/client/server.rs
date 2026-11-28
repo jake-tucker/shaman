@@ -3,32 +3,16 @@
 //! Session. The share of a catalog event for the Sidebar's listing is the
 //! Client's Sidebar's to take, through the listing's own acts.
 
-use shaman_protocol::{Outlook, SessionReference, SettingsDiagnostic};
+use shaman_protocol::{Outlook, SessionReference};
 
 use super::ClientModel;
-use crate::{connection::Lifecycle, events::ManagedEvent, submission::ProvisionalSession};
+use crate::{
+    connection::Lifecycle, entrance::Applied, events::ManagedEvent, submission::ProvisionalSession,
+};
 
 /// The words the composer line gives a Worktree preparation a replaced Server
 /// interrupted.
 const PREPARATION_INTERRUPTED: &str = "Worktree preparation interrupted by server replacement; submit again to resume the same preparation";
-
-/// What an event a Server sent came to.
-#[derive(Debug, Default)]
-pub(crate) struct ServerNews {
-    /// What the event said of the Client's own Server's lifecycle.
-    pub(crate) lifecycle: Option<Lifecycle>,
-    /// The problems the Server found in its configuration, where the event
-    /// pushed Settings.
-    pub(crate) diagnostics: Option<Vec<SettingsDiagnostic>>,
-    /// The open Session the event ended, where it ended one.
-    pub(crate) ended: Option<SessionReference>,
-    /// The claim the event let go of.
-    pub(crate) released: Option<ProvisionalSession>,
-    /// Whether the Landing in view took the Agent Selection the Server said.
-    pub(crate) landing_selection_taken: bool,
-    /// The Origin the event says is newer than this Client.
-    pub(crate) newer: Option<Outlook>,
-}
 
 impl ClientModel {
     /// Takes an event of the Client's own Server's lifecycle stream, the
@@ -37,7 +21,7 @@ impl ClientModel {
         &mut self,
         event: &ManagedEvent,
         worktree_intended: bool,
-    ) -> ServerNews {
+    ) -> Applied {
         self.take_departure(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
         // what the Sidebar lists of it, which the Sidebar takes itself.
@@ -45,28 +29,24 @@ impl ClientModel {
             && (event.moves_the_session_catalog()
                 || matches!(event, ManagedEvent::SkillCatalogUpdated(_)))
         {
-            return ServerNews::default();
+            return Applied::default();
         }
         self.take_news(&Outlook::Local, event, worktree_intended)
     }
 
     /// Takes an event of `origin`'s catalog stream.
-    pub(crate) fn take_catalog_event(
-        &mut self,
-        origin: &Outlook,
-        event: &ManagedEvent,
-    ) -> ServerNews {
+    pub(crate) fn take_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) -> Applied {
         match event {
             // A change passed over is the Origin's own news, whichever Outlook
             // the reader is turned toward.
             ManagedEvent::ChangeSkipped => {
-                return ServerNews {
+                return Applied {
                     newer: Some(origin.clone()).filter(|origin| *origin != Outlook::Local),
-                    ..ServerNews::default()
+                    ..Applied::default()
                 };
             }
             ManagedEvent::ModelCatalog(_) | ManagedEvent::WorkspaceListing(_) => {
-                return ServerNews::default();
+                return Applied::default();
             }
             _ => {}
         }
@@ -79,10 +59,10 @@ impl ClientModel {
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
         ) {
-            return ServerNews::default();
+            return Applied::default();
         }
         if origin != &self.outlook {
-            return ServerNews::default();
+            return Applied::default();
         }
         self.take_news(origin, event, false)
     }
@@ -94,7 +74,7 @@ impl ClientModel {
         origin: &Outlook,
         event: &ManagedEvent,
         worktree_intended: bool,
-    ) -> ServerNews {
+    ) -> Applied {
         // A fatal error is the managed Client's own, whichever way it reached
         // the Client, so it is the Client's own Server's to take.
         let lifecycle_origin = if matches!(event, ManagedEvent::Fatal(_)) {
@@ -102,9 +82,10 @@ impl ClientModel {
         } else {
             origin
         };
-        let mut news = ServerNews {
+        let mut news = Applied {
             lifecycle: Some(self.take_lifecycle(lifecycle_origin, event)),
-            ..ServerNews::default()
+            news_of_outlook: true,
+            ..Applied::default()
         };
         match event {
             ManagedEvent::Connected(health) => {

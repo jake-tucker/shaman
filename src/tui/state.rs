@@ -24,6 +24,7 @@ use shaman_client_model::{
     client::ClientModel,
     compaction::CompactionRefusal,
     connection::Lifecycle,
+    draft::LeftBehind,
     entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, Moment, QueuedPromptStep},
@@ -792,7 +793,7 @@ enum OutlookTurn {
 
 pub(super) use shaman_client_model::{
     keys::ComposerMode,
-    submission::{ClaimState, ProvisionalSession, ProvisionalSessionPhase, QueuedPrompt},
+    submission::{ClaimState, ProvisionalSessionPhase, QueuedPrompt},
 };
 
 impl Default for TuiState {
@@ -917,14 +918,7 @@ impl TuiState {
 
     fn cancel_worktree_intent(&mut self) {
         if self.new_worktree.take().is_some() {
-            let claim = self.model.provisional_reference();
-            if self
-                .apply_reader(ReaderAct::LeaveWorktreeIntent)
-                .released
-                .is_some()
-            {
-                self.let_go_of_claim(claim);
-            }
+            self.apply_letting_go(ClientEvent::Reader(ReaderAct::LeaveWorktreeIntent));
         }
     }
 
@@ -1536,6 +1530,17 @@ impl TuiState {
         self.apply_reader(ReaderAct::CloseComposerMode);
     }
 
+    /// Hands `event` to the model's one entrance, and lets go of what the TUI
+    /// kept for a claim the event let go of.
+    fn apply_letting_go(&mut self, event: ClientEvent) -> Applied {
+        let claim = self.model.provisional_reference();
+        let applied = self.apply_event(event);
+        if applied.released.is_some() {
+            self.let_go_of_claim(claim);
+        }
+        applied
+    }
+
     /// Lets go of what the TUI kept for a claim standing, ahead of an act the
     /// model lets every standing claim go in, while the Landing is still the
     /// one in view.
@@ -1652,7 +1657,10 @@ impl TuiState {
     /// names those the draft shows, and the Log has the ids of all of them.
     fn report_attachments_left_behind(
         &mut self,
-        (demoted, elsewhere): (Vec<BoundAttachment>, Vec<BoundAttachment>),
+        LeftBehind {
+            in_draft: demoted,
+            elsewhere,
+        }: LeftBehind,
     ) {
         if !elsewhere.is_empty() {
             let mut ids = elsewhere
@@ -1860,26 +1868,20 @@ impl TuiState {
     }
 
     pub fn apply(&mut self, event: ManagedEvent) {
-        let claim = self.model.provisional_reference();
         let moment = self.moment();
-        let applied = self.apply_event(ClientEvent::Lifecycle {
+        let applied = self.apply_letting_go(ClientEvent::Lifecycle {
             event: Box::new(event.clone()),
             worktree_intended: self.new_worktree.is_some(),
             moment,
         });
-        if applied.released.is_some() {
-            self.let_go_of_claim(claim);
-        }
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.adopt_checkout_state(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
         // Outlook has its own main view and pickers, but Everywhere still
-        // keeps the local Origin's Sidebar rows live in the background.
-        if *self.model.outlook() != Outlook::Local
-            && (event.moves_the_session_catalog()
-                || matches!(&event, ManagedEvent::SkillCatalogUpdated(_)))
-        {
+        // keeps the local Origin's Sidebar rows live in the background, which
+        // is what the model answers an event that is not the Outlook's news.
+        if !applied.news_of_outlook {
             if event.moves_the_session_catalog() {
                 if self.model.sidebar().includes_origin(&Outlook::Local) {
                     self.apply_sidebar_catalog_event(&Outlook::Local, &event);
@@ -1890,24 +1892,22 @@ impl TuiState {
             }
             return;
         }
-        self.apply_managed_event(&Outlook::Local, event, &applied);
+        self.apply_managed_event(event, &applied);
     }
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
-        let claim = self.model.provisional_reference();
         let moment = self.moment();
-        let applied = self.apply_event(ClientEvent::Catalog {
+        let applied = self.apply_letting_go(ClientEvent::Catalog {
             origin: outlook.clone(),
             event: Box::new(event.clone()),
             moment,
         });
-        if applied.released.is_some() {
-            self.let_go_of_claim(claim);
-        }
         // A change passed over is the Origin's own news, whichever Outlook
         // the reader is turned toward.
+        if let Some(newer) = &applied.newer {
+            self.note_newer_server(newer);
+        }
         if matches!(event, ManagedEvent::ChangeSkipped) {
-            self.note_newer_server(outlook);
             return;
         }
         if let ManagedEvent::ModelCatalog(catalog) = event {
@@ -1952,8 +1952,8 @@ impl TuiState {
         if matches!(&event, ManagedEvent::RemoteRecovered) {
             return;
         }
-        if outlook == self.model.outlook() {
-            self.apply_managed_event(outlook, event, &applied);
+        if applied.news_of_outlook {
+            self.apply_managed_event(event, &applied);
         } else if event.moves_the_session_catalog() {
             if self.model.sidebar().includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
@@ -2342,7 +2342,7 @@ impl TuiState {
 
     /// Applies an event of the catalog the Outlook is turned toward, or of
     /// the Client's own Server's lifecycle, heard from `origin`.
-    fn apply_managed_event(&mut self, origin: &Outlook, event: ManagedEvent, applied: &Applied) {
+    fn apply_managed_event(&mut self, event: ManagedEvent, applied: &Applied) {
         // Every change the session-catalog stream reports leaves the Sidebar
         // asking the server for its listing again. What the change says is
         // taken in place below, so the frame is right before the answer lands;
@@ -2354,7 +2354,6 @@ impl TuiState {
         self.session_picker.take_catalog_event(&outlook, &event);
         // What the event says of this machine's own Server's life, and of the
         // open Session, the model took first.
-        let _ = origin;
         let lifecycle = applied.lifecycle.unwrap_or(Lifecycle::Unmoved);
         match event {
             ManagedEvent::Connecting => {
@@ -2821,21 +2820,6 @@ impl TuiState {
     fn refuse(&mut self, reason: &str) -> ApplicationTransition {
         self.model.say(reason.to_owned());
         ApplicationTransition::Continue
-    }
-
-    /// The open Session a command acts on, or `None` with the command
-    /// refused: `not_started` while the Session is still Provisional,
-    /// `none_open` on the Landing.
-    fn open_session_for(&mut self, not_started: &str, none_open: &str) -> Option<SessionReference> {
-        let session = self.model.open().reference().cloned();
-        if session.is_none() {
-            self.refuse(if self.model.provisional().is_some() {
-                not_started
-            } else {
-                none_open
-            });
-        }
-        session
     }
 
     fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<SessionEventTaken> {
@@ -3650,21 +3634,6 @@ impl TuiState {
         } else {
             theme.accent.primary
         }
-    }
-
-    /// What the TUI does as the model takes a refusal of a Session this
-    /// Client asked for: the claim `claim` named is let go of where the
-    /// refusal gave the reader back to the Landing, and otherwise said
-    /// refused.
-    fn take_refusal(
-        &mut self,
-        claim: Option<SessionReference>,
-        released: Option<ProvisionalSession>,
-    ) {
-        if released.is_some() {
-            self.let_go_of_claim(claim);
-        }
-        self.note_claim_refused();
     }
 
     /// What the TUI does as the model takes the Server's refusal of a Session
@@ -6350,8 +6319,7 @@ impl Application {
                 {
                     intent.source = result.preparation.destination.clone();
                 }
-                let claim = self.state.model.provisional_reference();
-                let applied = self.state.model.apply(ClientEvent::CheckoutPrepared {
+                let applied = self.state.apply_letting_go(ClientEvent::CheckoutPrepared {
                     attempt,
                     prompt_id,
                     prepared: Prepared {
@@ -6360,11 +6328,11 @@ impl Application {
                         ready: result.preparation.ready,
                     },
                     error: result.error,
-                })?;
+                });
                 if applied.transition == ClientTransition::Continue {
                     // Preparation refusals have the same retry affordance as
                     // creation refusals.
-                    self.state.take_refusal(claim, applied.released);
+                    self.state.note_claim_refused();
                     self.state.sync_composer_completion();
                 }
                 Ok(application_transition(applied.transition))
@@ -6377,17 +6345,15 @@ impl Application {
                 let Some(attempt) = preparation_attempt(attempt_id) else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                let claim = self.state.model.provisional_reference();
                 let applied = self
                     .state
-                    .model
-                    .apply(ClientEvent::CheckoutPreparationFailed {
+                    .apply_letting_go(ClientEvent::CheckoutPreparationFailed {
                         attempt,
                         prompt_id,
                         error,
-                    })?;
+                    });
                 if applied.answered {
-                    self.state.take_refusal(claim, applied.released);
+                    self.state.note_claim_refused();
                     self.state.sync_composer_completion();
                 }
                 Ok(application_transition(applied.transition))
@@ -6397,14 +6363,15 @@ impl Application {
                 code,
                 error,
             } => {
-                let claim = self.state.model.provisional_reference();
-                let applied = self.state.model.apply(ClientEvent::SessionCreationFailed {
-                    prompt_id,
-                    code,
-                    error,
-                })?;
+                let applied = self
+                    .state
+                    .apply_letting_go(ClientEvent::SessionCreationFailed {
+                        prompt_id,
+                        code,
+                        error,
+                    });
                 if applied.answered {
-                    self.state.take_refusal(claim, applied.released);
+                    self.state.note_claim_refused();
                 }
                 Ok(application_transition(applied.transition))
             }
@@ -8798,19 +8765,13 @@ impl Application {
     }
 
     fn confirm_interrupt(&mut self) -> ApplicationTransition {
-        let claim = self.state.model.provisional_reference();
         let moment = self.state.moment();
-        let Ok(applied) = self
+        let applied = self
             .state
-            .model
-            .apply(ClientEvent::Reader(ReaderAct::ConfirmInterrupt(moment)))
-        else {
-            return ApplicationTransition::Continue;
-        };
+            .apply_letting_go(ClientEvent::Reader(ReaderAct::ConfirmInterrupt(moment)));
         if applied.released.is_some() {
             // The claim was still preparing its Worktree, and its Prompt is
             // back in the Landing's draft.
-            self.state.let_go_of_claim(claim);
             self.state.sync_composer_completion();
         }
         if let ClientTransition::InterruptSession { session } = &applied.transition {
@@ -9034,7 +8995,7 @@ impl Application {
     /// Opens the Context overlay on the open Session and asks its Provider
     /// what fills that Session's context.
     fn read_open_session_context(&mut self) -> ApplicationTransition {
-        let Some(session) = self.state.open_session_for(
+        let Some(session) = self.state.model.open_session_for(
             "This session has not started yet, so nothing fills its context",
             "Open a session to see what fills its context",
         ) else {
@@ -9537,14 +9498,10 @@ impl Application {
     /// be submitted there fails with `message`, and an open Session's composer
     /// and interaction state come home rather than stranding.
     fn leave_current_remote(&mut self, outlook: &Outlook, message: &str) {
-        let claim = self.state.model.provisional_reference();
-        let applied = self.state.apply_event(ClientEvent::RemoteLeft {
+        let applied = self.state.apply_letting_go(ClientEvent::RemoteLeft {
             origin: outlook.clone(),
             message: message.to_owned(),
         });
-        if applied.released.is_some() {
-            self.state.let_go_of_claim(claim);
-        }
         if let Some(reference) = &applied.ended {
             self.state.session_interactions.remove(reference);
         }
@@ -9709,12 +9666,9 @@ impl Application {
     /// of its own to do but let go of a claim the event let go of, and asks
     /// of a Server what the model asks.
     fn apply_to_model(&mut self, event: ClientEvent) -> Result<ApplicationTransition> {
-        let claim = self.state.model.provisional_reference();
-        let applied = self.state.model.apply(event)?;
-        if applied.released.is_some() {
-            self.state.let_go_of_claim(claim);
-        }
-        Ok(application_transition(applied.transition))
+        Ok(application_transition(
+            self.state.apply_letting_go(event).transition,
+        ))
     }
 
     fn accept_agent_selection_update(

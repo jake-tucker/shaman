@@ -47,11 +47,11 @@ use crate::{
     client::ClientModel,
     compaction::CompactionRefusal,
     connection::Lifecycle,
+    draft::LeftBehind,
     events::{ManagedEvent, SessionEvent},
     keys::{Interrupted, Moment, QueuedPromptStep},
     session::{SessionEventTaken, UpdateRefused},
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
-    text_binding::BoundAttachment,
     view::Disclosure,
 };
 
@@ -318,9 +318,13 @@ pub struct Applied {
     pub landing_selection_taken: bool,
     /// The Origin an event says is newer than this Client.
     pub newer: Option<Outlook>,
-    /// The Attachments the Landing's draft, and then its history, no longer
-    /// bind, where turning the Outlook left them behind.
-    pub left_behind: (Vec<BoundAttachment>, Vec<BoundAttachment>),
+    /// The Attachments the Landing no longer binds, where turning the
+    /// Outlook left them behind.
+    pub left_behind: LeftBehind,
+    /// Whether a Server's event was news of the Server the Outlook is turned
+    /// toward, which the Client's own surfaces take as that Server's rather
+    /// than as a background Origin's.
+    pub news_of_outlook: bool,
     /// The Session to open a Move picker on, where a Move named no path.
     pub opens_move_picker: Option<SessionReference>,
 }
@@ -348,14 +352,6 @@ impl Applied {
     fn releasing(released: Option<ProvisionalSession>) -> Self {
         Self {
             released,
-            ..Self::default()
-        }
-    }
-
-    fn answering(answered: crate::client::Answered) -> Self {
-        Self {
-            answered: answered.answered,
-            released: answered.released,
             ..Self::default()
         }
     }
@@ -416,7 +412,7 @@ impl ClientModel {
             } => {
                 let news = self.take_lifecycle_event(&event, worktree_intended);
                 self.settle_composer_mode(moment);
-                news.into()
+                news
             }
             ClientEvent::Catalog {
                 origin,
@@ -425,7 +421,7 @@ impl ClientModel {
             } => {
                 let news = self.take_catalog_event(&origin, &event);
                 self.settle_composer_mode(moment);
-                news.into()
+                news
             }
             ClientEvent::SettingsReported(snapshot) => Applied {
                 diagnostics: Some(self.take_settings(*snapshot)),
@@ -464,7 +460,7 @@ impl ClientModel {
                 session,
                 prompt_id,
                 error,
-            } => Applied::answering(self.take_admission_failure(&session, prompt_id, error)),
+            } => self.take_admission_failure(&session, prompt_id, error),
             ClientEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -486,7 +482,7 @@ impl ClientModel {
                 attempt,
                 prompt_id,
                 error,
-            } => Applied::answering(self.take_preparation_failure(attempt, prompt_id, error)),
+            } => self.take_preparation_failure(attempt, prompt_id, error),
             ClientEvent::SessionCreated { snapshot, moment } => {
                 let claim = match self.take_created_session(&snapshot) {
                     CreationTaken::AnswersAnotherClaim => return Ok(Applied::default()),
@@ -512,7 +508,7 @@ impl ClientModel {
                 prompt_id,
                 code,
                 error,
-            } => Applied::answering(self.take_creation_failure(prompt_id, code, error)),
+            } => self.take_creation_failure(prompt_id, code, error),
             ClientEvent::LandingAgentSelectionConfirmed(selection) => {
                 Applied::selection(self.take_landing_confirmation(selection))
             }
@@ -607,14 +603,7 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
-            ReaderAct::TurnOutlook(outlook) => {
-                let turned = self.turn_outlook(outlook);
-                Applied {
-                    released: turned.released,
-                    left_behind: turned.left_behind,
-                    ..Applied::default()
-                }
-            }
+            ReaderAct::TurnOutlook(outlook) => self.turn_outlook(outlook),
             ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
             ReaderAct::Compact {
                 instructions,
@@ -633,20 +622,6 @@ impl ClientModel {
                 session,
                 destination,
             } => Applied::asking(self.move_session(session, destination)),
-        }
-    }
-}
-
-impl From<crate::client::ServerNews> for Applied {
-    fn from(news: crate::client::ServerNews) -> Self {
-        Self {
-            released: news.released,
-            ended: news.ended,
-            lifecycle: news.lifecycle,
-            diagnostics: news.diagnostics,
-            landing_selection_taken: news.landing_selection_taken,
-            newer: news.newer,
-            ..Self::default()
         }
     }
 }
