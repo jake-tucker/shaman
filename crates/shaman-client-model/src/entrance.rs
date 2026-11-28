@@ -48,7 +48,7 @@ use crate::{
     compaction::CompactionRefusal,
     connection::Lifecycle,
     events::{ManagedEvent, SessionEvent},
-    keys::{ClientFacts, Interrupted, QueuedPromptStep},
+    keys::{Interrupted, Moment, QueuedPromptStep},
     session::{SessionEventTaken, UpdateRefused},
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
     text_binding::BoundAttachment,
@@ -65,16 +65,13 @@ pub enum ClientEvent {
     Reader(ReaderAct),
     /// The moment a Client's tick comes round: live outputs shown long
     /// enough grow, and an interrupt's confirmation left too long lapses.
-    Tick(ClientFacts),
+    Tick(Moment),
     /// An event of the open Session's stream.
-    Session {
-        event: SessionEvent,
-        facts: ClientFacts,
-    },
+    Session { event: SessionEvent, moment: Moment },
     /// The Session the main view's route attached to, as its Server answered.
     SessionAttached {
         snapshot: Box<SessionSnapshot>,
-        facts: ClientFacts,
+        moment: Moment,
     },
     /// The route's Session could not be attached, for `error`.
     SessionAttachFailed(String),
@@ -83,13 +80,13 @@ pub enum ClientEvent {
     Lifecycle {
         event: Box<ManagedEvent>,
         worktree_intended: bool,
-        facts: ClientFacts,
+        moment: Moment,
     },
     /// An event of `origin`'s catalog stream.
     Catalog {
         origin: Outlook,
         event: Box<ManagedEvent>,
-        facts: ClientFacts,
+        moment: Moment,
     },
     /// The Settings the Client's own Server reports, beside an answer to
     /// something else asked of it.
@@ -134,7 +131,7 @@ pub enum ClientEvent {
     /// The Session a creation this Client asked for made.
     SessionCreated {
         snapshot: Box<SessionSnapshot>,
-        facts: ClientFacts,
+        moment: Moment,
     },
     /// The Server refused the Session `prompt_id` asked for.
     SessionCreationFailed {
@@ -195,9 +192,9 @@ pub enum ReaderAct {
     /// Take the selected queued Prompt back.
     CancelSelectedPrompt,
     /// The interrupt's first press.
-    RequestInterrupt(ClientFacts),
+    RequestInterrupt(Moment),
     /// The interrupt's second press.
-    ConfirmInterrupt(ClientFacts),
+    ConfirmInterrupt(Moment),
     /// Open or fold what the open Session's Transcript shows.
     Disclose(Disclosure),
     /// Open `target` as the main view's Session, before anything of it loads.
@@ -383,26 +380,26 @@ impl ClientModel {
     pub fn apply(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {
         Ok(match event {
             ClientEvent::Reader(act) => self.apply_act(act),
-            ClientEvent::Tick(facts) => {
-                self.take_tick(facts);
+            ClientEvent::Tick(moment) => {
+                self.take_tick(moment);
                 Applied::default()
             }
-            ClientEvent::Session { event, facts } => {
+            ClientEvent::Session { event, moment } => {
                 let released = self
                     .session_event_releases_claim(&event)
                     .then(|| self.provisional().cloned())
                     .flatten();
                 let taken = self.take_landing(event)?;
-                self.settle_landing(&taken, facts);
+                self.settle_landing(&taken, moment);
                 Applied {
                     released,
                     ..Applied::landed(taken)
                 }
             }
-            ClientEvent::SessionAttached { snapshot, facts } => {
+            ClientEvent::SessionAttached { snapshot, moment } => {
                 let released = self.provisional().cloned();
                 let taken = self.take_attached(*snapshot)?;
-                self.settle_landing(&taken, facts);
+                self.settle_landing(&taken, moment);
                 Applied {
                     released: released.filter(|_| self.provisional().is_none()),
                     ..Applied::landed(taken)
@@ -417,19 +414,19 @@ impl ClientModel {
             ClientEvent::Lifecycle {
                 event,
                 worktree_intended,
-                facts,
+                moment,
             } => {
                 let news = self.take_lifecycle_event(&event, worktree_intended);
-                self.settle_composer_mode(facts);
+                self.settle_composer_mode(moment);
                 news.into()
             }
             ClientEvent::Catalog {
                 origin,
                 event,
-                facts,
+                moment,
             } => {
                 let news = self.take_catalog_event(&origin, &event);
-                self.settle_composer_mode(facts);
+                self.settle_composer_mode(moment);
                 news.into()
             }
             ClientEvent::SettingsReported(snapshot) => Applied {
@@ -492,7 +489,7 @@ impl ClientModel {
                 prompt_id,
                 error,
             } => Applied::answering(self.take_preparation_failure(attempt, prompt_id, error)),
-            ClientEvent::SessionCreated { snapshot, facts } => {
+            ClientEvent::SessionCreated { snapshot, moment } => {
                 let claim = match self.take_created_session(&snapshot) {
                     CreationTaken::AnswersAnotherClaim => return Ok(Applied::default()),
                     CreationTaken::Detached => {
@@ -504,7 +501,7 @@ impl ClientModel {
                     CreationTaken::Open { released } => released,
                 };
                 let taken = self.take_landing(SessionEvent::Snapshot(snapshot))?;
-                self.settle_landing(&taken, facts);
+                self.settle_landing(&taken, moment);
                 let transition = self.send_held_interrupt(claim.as_ref());
                 Applied {
                     transition,
@@ -588,11 +585,11 @@ impl ClientModel {
                         ClientTransition::CancelPrompt { session, prompt_id }
                     }),
             ),
-            ReaderAct::RequestInterrupt(facts) => {
-                self.request_interrupt(facts);
+            ReaderAct::RequestInterrupt(moment) => {
+                self.request_interrupt(moment);
                 Applied::default()
             }
-            ReaderAct::ConfirmInterrupt(facts) => match self.confirm_interrupt(facts) {
+            ReaderAct::ConfirmInterrupt(moment) => match self.confirm_interrupt(moment) {
                 Interrupted::Nothing => Applied::default(),
                 Interrupted::Withdrew(claim) => Applied::releasing(Some(claim)),
                 Interrupted::Session(session) => {

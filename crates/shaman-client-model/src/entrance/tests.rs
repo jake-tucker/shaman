@@ -4,7 +4,7 @@
 //! Turn it began, queues another and promotes it, and interrupts; and what a
 //! Server says ends, replaces or moves the Session under them.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, CommandAutoExpand, CompactSessionRequest,
@@ -18,8 +18,8 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, facts, facts_at, health, holding, land, model, open_on, root, snapshot, submit,
-        turn, write,
+        act, apply, health, holding, land, model, moment, moment_at, open_on, root, snapshot,
+        submit, turn, write,
     },
     keys::ComposerMode,
     transcript::FoldStep,
@@ -39,7 +39,7 @@ fn lifecycle(model: &mut ClientModel, event: ManagedEvent, worktree_intended: bo
         ClientEvent::Lifecycle {
             event: Box::new(event),
             worktree_intended,
-            facts: facts(),
+            moment: moment(),
         },
     )
 }
@@ -50,7 +50,7 @@ fn catalog(model: &mut ClientModel, origin: Outlook, event: ManagedEvent) -> App
         ClientEvent::Catalog {
             origin,
             event: Box::new(event),
-            facts: facts(),
+            moment: moment(),
         },
     )
 }
@@ -88,7 +88,7 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
         &mut model,
         ClientEvent::SessionCreated {
             snapshot: Box::new(made.clone()),
-            facts: facts(),
+            moment: moment(),
         },
     );
     assert!(applied.released.is_some(), "the claim is let go of");
@@ -152,7 +152,7 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
     );
 
     // The interrupt asks for a second press, then stops the working Turn.
-    act(&mut model, ReaderAct::RequestInterrupt(facts()));
+    act(&mut model, ReaderAct::RequestInterrupt(moment()));
     assert!(matches!(
         model.composer_mode(),
         ComposerMode::InterruptConfirmation {
@@ -161,7 +161,7 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
         }
     ));
     assert_eq!(
-        act(&mut model, ReaderAct::ConfirmInterrupt(facts())).transition,
+        act(&mut model, ReaderAct::ConfirmInterrupt(moment())).transition,
         ClientTransition::InterruptSession { session }
     );
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
@@ -176,9 +176,9 @@ fn an_interrupt_confirmed_while_the_session_is_claimed_is_sent_once_it_arrives()
     else {
         panic!("the claim asks for its Session");
     };
-    act(&mut model, ReaderAct::RequestInterrupt(facts()));
+    act(&mut model, ReaderAct::RequestInterrupt(moment()));
     assert_eq!(
-        act(&mut model, ReaderAct::ConfirmInterrupt(facts())).transition,
+        act(&mut model, ReaderAct::ConfirmInterrupt(moment())).transition,
         ClientTransition::Continue,
         "nothing to send it to yet"
     );
@@ -195,7 +195,7 @@ fn an_interrupt_confirmed_while_the_session_is_claimed_is_sent_once_it_arrives()
         &mut model,
         ClientEvent::SessionCreated {
             snapshot: Box::new(made.clone()),
-            facts: facts(),
+            moment: moment(),
         },
     );
     let session = model.in_outlook(made.session.id);
@@ -433,7 +433,7 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(session),
-            facts: facts(),
+            moment: moment(),
         },
     );
     write(&mut model, "Going home");
@@ -596,27 +596,27 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
     );
     let command = ActivityId::new();
     let session = running_command(command);
-    let opened = Instant::now();
+    let opened = crate::fixtures::start();
     let target = model.in_outlook(session.session.id);
     act(&mut model, ReaderAct::OpenSession(target.clone()));
     apply(
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(session.clone()),
-            facts: facts_at(opened),
+            moment: moment_at(opened),
         },
     );
 
     apply(
         &mut model,
-        ClientEvent::Tick(facts_at(opened + Duration::from_millis(100))),
+        ClientEvent::Tick(moment_at(opened + Duration::from_millis(100))),
     );
     let view = model.view(&target).expect("the open Session's view");
     assert!(view.can_auto_promote(command), "too soon to grow");
 
     apply(
         &mut model,
-        ClientEvent::Tick(facts_at(opened + Duration::from_millis(600))),
+        ClientEvent::Tick(moment_at(opened + Duration::from_millis(600))),
     );
     let view = model.view(&target).expect("the open Session's view");
     assert!(!view.can_auto_promote(command));
@@ -645,7 +645,7 @@ fn a_hydrating_session_renews_what_a_client_draws_from() {
             &mut model,
             ClientEvent::SessionAttached {
                 snapshot: Box::new(session),
-                facts: facts(),
+                moment: moment(),
             },
         );
         model
@@ -733,7 +733,7 @@ fn a_groups_posture_is_left_alone_while_grouping_is_off() {
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(session),
-            facts: facts(),
+            moment: moment(),
         },
     );
     let group = ActivityId::new();
@@ -762,4 +762,79 @@ fn an_origins_change_passed_over_says_it_is_newer() {
     let applied = catalog(&mut model, studio.clone(), ManagedEvent::ChangeSkipped);
 
     assert_eq!(applied.newer, Some(studio));
+}
+
+/// A Session at rest whose working Subagents keep it going.
+fn kept_going_by_a_subagent() -> SessionSnapshot {
+    let mut session = snapshot();
+    let working = turn(None, TurnStatus::Completed);
+    session.activities.push(Activity::Subagent {
+        id: ActivityId::new(),
+        turn_id: working.id,
+        status: ActivityStatus::Active,
+        name: "explorer".to_owned(),
+        description: "Look around".to_owned(),
+        model: None,
+        session_id: SessionId::new(),
+        brokered: false,
+        duration_ms: None,
+        delegated_at: None,
+    });
+    session.turns = vec![working];
+    session
+}
+
+#[test]
+fn a_replaced_server_gives_back_an_interrupt_armed_for_the_subagents_of_the_session_it_ended() {
+    let mut model = open_on(&kept_going_by_a_subagent());
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+        false,
+    );
+    act(&mut model, ReaderAct::RequestInterrupt(moment()));
+    assert_eq!(
+        model.composer_mode(),
+        ComposerMode::InterruptConfirmation {
+            turn_id: None,
+            armed_at: crate::fixtures::start()
+        },
+        "the Subagents the snapshot shows are the model's own to read"
+    );
+
+    // The Client's half, read as the event arrives while the Session is
+    // still open, counts for nothing once the replacement has left it.
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
+            worktree_intended: false,
+            moment: Moment {
+                now: crate::fixtures::start(),
+                sessions_beneath_working: true,
+            },
+        },
+    );
+
+    assert!(model.open().route().is_none());
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
+}
+
+#[test]
+fn the_leader_stands_across_a_replaced_server() {
+    let mut model = open_on(&snapshot());
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+        false,
+    );
+    act(&mut model, ReaderAct::BeginLeader);
+
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+        false,
+    );
+
+    assert_eq!(model.composer_mode(), ComposerMode::Leader);
 }

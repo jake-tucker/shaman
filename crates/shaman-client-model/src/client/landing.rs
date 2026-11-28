@@ -15,7 +15,7 @@ use shaman_protocol::{Activity, ActivityId, SessionSnapshot};
 use super::ClientModel;
 use crate::{
     events::SessionEvent,
-    keys::ClientFacts,
+    keys::Moment,
     moves::{directory_name, move_pending_acknowledgement},
     session::{SessionEventTaken, UpdateRefused},
     transcript::{ActivityVisibility, Grouping, TranscriptDisclosure, streams_live_output},
@@ -76,19 +76,19 @@ impl ClientModel {
     /// growth of any no longer live is let go, what this Client asked of the
     /// Session is settled against it, and the composer's mode gives the keys
     /// back where what held them no longer stands.
-    pub fn settle_landing(&mut self, taken: &SessionEventTaken, facts: ClientFacts) {
+    pub fn settle_landing(&mut self, taken: &SessionEventTaken, moment: Moment) {
         if !taken.landed {
             return;
         }
-        self.sight_live_outputs(facts);
+        self.sight_live_outputs(moment);
         self.reconcile_submissions(taken);
-        self.settle_composer_mode(facts);
+        self.settle_composer_mode(moment);
     }
 
     /// Records the first sighting of every Active Command and Tool Call the
     /// open Session shows, forgets those that settled or left, and lets go of
     /// the growth of any no longer live.
-    fn sight_live_outputs(&mut self, facts: ClientFacts) {
+    fn sight_live_outputs(&mut self, moment: Moment) {
         let active = self
             .open
             .snapshot()
@@ -97,7 +97,7 @@ impl ClientModel {
             .filter(|activity| streams_live_output(activity))
             .map(Activity::id)
             .collect::<HashSet<ActivityId>>();
-        self.live_outputs.sight(&active, facts.now);
+        self.live_outputs.sight(&active, moment.now);
         if let Some(reference) = self.open.reference().cloned() {
             self.hold_view(reference)
                 .retain_automatic_promotions(&active);
@@ -106,12 +106,12 @@ impl ClientModel {
 
     /// The tick: every live output shown long enough to be watched grows, and
     /// an interrupt's confirmation left too long gives the keys back.
-    pub(crate) fn take_tick(&mut self, facts: ClientFacts) {
-        self.promote_aged_live_outputs(facts);
-        self.settle_composer_mode(facts);
+    pub(crate) fn take_tick(&mut self, moment: Moment) {
+        self.promote_aged_live_outputs(moment);
+        self.settle_composer_mode(moment);
     }
 
-    fn promote_aged_live_outputs(&mut self, facts: ClientFacts) {
+    fn promote_aged_live_outputs(&mut self, moment: Moment) {
         let Some(threshold_ms) = self.settings.transcript.command_auto_expand.after_millis() else {
             return;
         };
@@ -130,7 +130,7 @@ impl ClientModel {
         // has grown.
         let ready = self
             .live_outputs
-            .aged(facts.now, threshold_ms)
+            .aged(moment.now, threshold_ms)
             .filter(|activity_id| view.can_auto_promote(*activity_id))
             .collect::<Vec<_>>();
         if ready.is_empty() {

@@ -15,7 +15,7 @@ use crate::{
     draft::DraftKey,
     entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
     fixtures::{
-        act, apply, facts, holding, land, landing, model, open_on, root, settling, snapshot,
+        act, apply, holding, land, landing, model, moment, open_on, root, settling, snapshot,
         submit, write,
     },
 };
@@ -79,9 +79,9 @@ fn submit_preparing(model: &mut ClientModel) -> Applied {
 }
 
 fn interrupt(model: &mut ClientModel) -> Applied {
-    let facts = facts();
-    act(model, ReaderAct::RequestInterrupt(facts));
-    act(model, ReaderAct::ConfirmInterrupt(facts))
+    let moment = moment();
+    act(model, ReaderAct::RequestInterrupt(moment));
+    act(model, ReaderAct::ConfirmInterrupt(moment))
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_dra
         &mut model,
         ClientEvent::SessionCreated {
             snapshot: Box::new(made.clone()),
-            facts: facts(),
+            moment: moment(),
         },
     );
 
@@ -154,7 +154,7 @@ fn a_snapshot_arriving_says_beforehand_that_it_lets_the_claim_go_and_then_does()
 
     assert!(model.session_event_releases_claim(&event));
     let taken = model.take_landing(event).expect("a snapshot lands");
-    model.settle_landing(&taken, facts());
+    model.settle_landing(&taken, moment());
 
     assert!(model.provisional().is_none());
     assert_eq!(
@@ -280,7 +280,7 @@ fn a_creation_answered_after_the_reader_left_settles_its_draft_and_opens_nothing
         &mut model,
         ClientEvent::SessionCreated {
             snapshot: Box::new(made),
-            facts: facts(),
+            moment: moment(),
         },
     );
 
@@ -302,7 +302,7 @@ fn a_creation_answering_another_claim_leaves_the_claim_standing() {
         &mut model,
         ClientEvent::SessionCreated {
             snapshot: Box::new(snapshot()),
-            facts: facts(),
+            moment: moment(),
         },
     );
 
@@ -699,7 +699,7 @@ fn a_withdrawal_owed_is_forgotten_once_the_reader_leaves_the_session() {
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(settling(&waiting, 0, PromptStatus::Cancelled)),
-            facts: facts(),
+            moment: moment(),
         },
     );
 

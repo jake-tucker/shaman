@@ -60,18 +60,25 @@ pub(crate) fn recovering(attempt: u32) -> crate::events::RecoveryStatus {
     }
 }
 
-/// The facts a Client hands in, at the moment `now`, with no Subagent at
-/// work beneath the open Session.
-pub(crate) fn facts_at(now: std::time::Instant) -> crate::keys::ClientFacts {
-    crate::keys::ClientFacts {
+/// The moment a Client hands in at `now`, with no Session it lists beneath
+/// the open one at work.
+pub(crate) fn moment_at(now: std::time::Instant) -> crate::keys::Moment {
+    crate::keys::Moment {
         now,
-        subagents_working: false,
+        sessions_beneath_working: false,
     }
 }
 
-/// The facts a Client hands in, now.
-pub(crate) fn facts() -> crate::keys::ClientFacts {
-    facts_at(std::time::Instant::now())
+/// The one moment the tests stand at, read once and handed on as a value, so
+/// no test reads the clock as it goes.
+pub(crate) fn start() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// The moment a Client hands in, at the tests' one moment.
+pub(crate) fn moment() -> crate::keys::Moment {
+    moment_at(start())
 }
 
 /// A Landing standing in the fixtures' root, intending no Worktree.
@@ -136,7 +143,7 @@ pub(crate) fn land(
         model,
         crate::entrance::ClientEvent::Session {
             event: crate::events::SessionEvent::snapshot(session.clone()),
-            facts: facts(),
+            moment: moment(),
         },
     )
 }
@@ -150,7 +157,7 @@ pub(crate) fn open_on(session: &SessionSnapshot) -> crate::client::ClientModel {
         &mut model,
         crate::entrance::ClientEvent::SessionAttached {
             snapshot: Box::new(session.clone()),
-            facts: facts(),
+            moment: moment(),
         },
     );
     model

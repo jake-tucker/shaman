@@ -72,14 +72,16 @@ pub enum QueuedPromptStep {
     Next,
 }
 
-/// What a Client supplies with an event that reads them, since the model has
-/// no clock and holds no Subagent tree: the moment on the Client's
-/// presentation clock, and whether the Sessions it lists beneath the open
-/// one, its Subagents among them, have any working.
+/// The moment on the Client's presentation clock an event arrives at, with
+/// what the Client alone knows then, since the model has no clock and holds
+/// no Subagent tree: whether any of the Sessions it lists beneath the open
+/// one in a Sidekick's tree is working. The open Session's own working
+/// Subagents the model reads off its snapshot itself, after the event has
+/// landed; the Client's half counts only while a Session stays open.
 #[derive(Clone, Copy, Debug)]
-pub struct ClientFacts {
+pub struct Moment {
     pub now: Instant,
-    pub subagents_working: bool,
+    pub sessions_beneath_working: bool,
 }
 
 /// What confirming an interrupt came to.

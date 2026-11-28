@@ -26,7 +26,7 @@ use shaman_client_model::{
     connection::Lifecycle,
     entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
-    keys::{ClientFacts, InterruptTarget, QueuedPromptStep},
+    keys::{InterruptTarget, Moment, QueuedPromptStep},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared},
@@ -1861,11 +1861,11 @@ impl TuiState {
 
     pub fn apply(&mut self, event: ManagedEvent) {
         let claim = self.model.provisional_reference();
-        let facts = self.client_facts();
+        let moment = self.moment();
         let applied = self.apply_event(ClientEvent::Lifecycle {
             event: Box::new(event.clone()),
             worktree_intended: self.new_worktree.is_some(),
-            facts,
+            moment,
         });
         if applied.released.is_some() {
             self.let_go_of_claim(claim);
@@ -1895,11 +1895,11 @@ impl TuiState {
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
         let claim = self.model.provisional_reference();
-        let facts = self.client_facts();
+        let moment = self.moment();
         let applied = self.apply_event(ClientEvent::Catalog {
             origin: outlook.clone(),
             event: Box::new(event.clone()),
-            facts,
+            moment,
         });
         if applied.released.is_some() {
             self.let_go_of_claim(claim);
@@ -2746,8 +2746,8 @@ impl TuiState {
             self.sync_composer_completion();
             self.follow_move(left);
         }
-        let facts = self.client_facts();
-        self.model.settle_landing(&taken, facts);
+        let moment = self.moment();
+        self.model.settle_landing(&taken, moment);
         if taken.agent_selection_changed {
             let current = self.agent_selection().cloned();
             self.model_picker.refocus(current.as_ref());
@@ -3849,14 +3849,15 @@ impl TuiState {
     /// the Aside knows of the Sessions beneath the open one.
     fn interrupt_target(&self) -> Option<InterruptTarget> {
         self.model
-            .interrupt_target(!self.working_subagent_references().is_empty())
+            .interrupt_target(self.working_sessions_beneath().next().is_some())
     }
 
-    /// What an interrupt's work stands on beyond the open Session's own
-    /// snapshot, at this moment on the presentation clock.
-    fn client_facts(&self) -> ClientFacts {
-        ClientFacts {
-            subagents_working: !self.working_subagent_references().is_empty(),
+    /// The moment on the presentation clock, with what the Aside alone knows
+    /// of the Sessions beneath the open one; the open Session's own working
+    /// Subagents the model reads itself.
+    fn moment(&self) -> Moment {
+        Moment {
+            sessions_beneath_working: self.working_sessions_beneath().next().is_some(),
             now: self.presentation_clock.now(),
         }
     }
@@ -8788,7 +8789,7 @@ impl Application {
             }
             CommandId::PromoteSelectedPrompt => ReaderAct::PromoteSelectedPrompt,
             CommandId::CancelSelectedPrompt => ReaderAct::CancelSelectedPrompt,
-            CommandId::RequestInterrupt => ReaderAct::RequestInterrupt(self.state.client_facts()),
+            CommandId::RequestInterrupt => ReaderAct::RequestInterrupt(self.state.moment()),
             CommandId::ConfirmInterrupt => return self.confirm_interrupt(),
             _ => return ApplicationTransition::Continue,
         };
@@ -8798,11 +8799,11 @@ impl Application {
 
     fn confirm_interrupt(&mut self) -> ApplicationTransition {
         let claim = self.state.model.provisional_reference();
-        let reach = self.state.client_facts();
+        let moment = self.state.moment();
         let Ok(applied) = self
             .state
             .model
-            .apply(ClientEvent::Reader(ReaderAct::ConfirmInterrupt(reach)))
+            .apply(ClientEvent::Reader(ReaderAct::ConfirmInterrupt(moment)))
         else {
             return ApplicationTransition::Continue;
         };
@@ -13075,8 +13076,8 @@ impl Application {
         {
             self.update_text_selection_drag(press.pointer, rows);
         }
-        let facts = self.state.client_facts();
-        self.state.apply_event(ClientEvent::Tick(facts));
+        let moment = self.state.moment();
+        self.state.apply_event(ClientEvent::Tick(moment));
         self.state.spinner_frame = self.state.spinner_frame.wrapping_add(1);
     }
 }

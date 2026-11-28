@@ -7,7 +7,7 @@ use shaman_protocol::{
 
 use super::ClientModel;
 use crate::{
-    keys::{ClientFacts, ComposerMode, InterruptTarget, Interrupted, QueuedPromptStep},
+    keys::{ComposerMode, InterruptTarget, Interrupted, Moment, QueuedPromptStep},
     submission::ProvisionalSession,
     transcript::{FoldStep, streams_live_output},
 };
@@ -62,6 +62,27 @@ impl ClientModel {
         Some((session, selected))
     }
 
+    /// Whether Subagents keep the open Session going: the working Subagents
+    /// its snapshot shows, or, while a Session is open, those of the Sessions
+    /// the Client lists beneath it.
+    fn subagents_working(&self, sessions_beneath_working: bool) -> bool {
+        if self.open.route().is_none() {
+            return false;
+        }
+        sessions_beneath_working
+            || self.open.snapshot().is_some_and(|snapshot| {
+                snapshot.activities.iter().any(|activity| {
+                    matches!(
+                        activity,
+                        shaman_protocol::Activity::Subagent {
+                            status: ActivityStatus::Active,
+                            ..
+                        }
+                    )
+                })
+            })
+    }
+
     fn active_turn_id(&self) -> Option<TurnId> {
         self.open
             .snapshot()?
@@ -78,11 +99,14 @@ impl ClientModel {
     /// interrupt withdraws that Prompt rather than stopping a Turn that does not
     /// exist. So is a Provisional Session, whose claim the reader may give up
     /// before the Server has answered at all.
-    pub fn interrupt_target(&self, subagents_working: bool) -> Option<InterruptTarget> {
+    /// `sessions_beneath_working` is the Client's half of whether Subagents
+    /// keep the Session going: the Sessions it lists beneath the open one,
+    /// which count only while a Session is open.
+    pub fn interrupt_target(&self, sessions_beneath_working: bool) -> Option<InterruptTarget> {
         if let Some(turn_id) = self.active_turn_id() {
             return Some(InterruptTarget::Turn(turn_id));
         }
-        if subagents_working {
+        if self.subagents_working(sessions_beneath_working) {
             return Some(InterruptTarget::Subagents);
         }
         if self.provisional().is_some_and(|claim| !claim.refused()) {
@@ -108,7 +132,7 @@ impl ClientModel {
     /// Prompt it has admitted and not delivered; or else its Watches, or what
     /// a pending Move waits on. With none of them there is nothing to stop and
     /// the key stays inert.
-    pub(crate) fn request_interrupt(&mut self, facts: ClientFacts) {
+    pub(crate) fn request_interrupt(&mut self, moment: Moment) {
         // A claim that has already taken the reader's confirmation is waiting
         // on the Session to send it to; asking again would arm a gesture that
         // has nothing left to say.
@@ -118,19 +142,19 @@ impl ClientModel {
         {
             return;
         }
-        if let Some(target) = self.interrupt_target(facts.subagents_working) {
-            self.keys.arm_interrupt(target, facts.now);
+        if let Some(target) = self.interrupt_target(moment.sessions_beneath_working) {
+            self.keys.arm_interrupt(target, moment.now);
         }
     }
 
     /// The second press of the interrupt, which carries it out where its
     /// confirmation still stands, and is a first press again where it does
     /// not.
-    pub(crate) fn confirm_interrupt(&mut self, facts: ClientFacts) -> Interrupted {
+    pub(crate) fn confirm_interrupt(&mut self, moment: Moment) -> Interrupted {
         // Validate at the action boundary as well as on presentation ticks: a
         // delayed second Esc must not interrupt merely because the run loop
         // had no opportunity to draw between the two presses.
-        self.settle_composer_mode(facts);
+        self.settle_composer_mode(moment);
         let confirming = self.keys.confirming();
         // Worktree preparation precedes Prompt admission. Confirming Escape in
         // this phase cancels only this client attempt: Git may safely finish in
@@ -149,7 +173,7 @@ impl ClientModel {
                 self.keys.close();
                 self.submissions.hold_claim_interrupt();
             } else {
-                self.request_interrupt(facts);
+                self.request_interrupt(moment);
             }
             return Interrupted::Nothing;
         }
@@ -159,10 +183,10 @@ impl ClientModel {
             // This press was routed as a confirmation from the mode visible
             // before expiry was reconciled. It becomes the first press of a
             // fresh two-step gesture instead of interrupting late.
-            self.request_interrupt(facts);
+            self.request_interrupt(moment);
             return Interrupted::Nothing;
         };
-        let target = self.interrupt_target(facts.subagents_working);
+        let target = self.interrupt_target(moment.sessions_beneath_working);
         self.keys.close();
         if let Some(turn_id) = turn_id {
             self.keep_interrupted_turn_open(turn_id);
@@ -220,7 +244,7 @@ impl ClientModel {
     /// stands: a queued Prompt no longer queued gives way to the first still
     /// queued, and an interrupt's confirmation stands only while what it
     /// would stop is still running and its time has not run out.
-    pub(crate) fn settle_composer_mode(&mut self, facts: ClientFacts) {
+    pub(crate) fn settle_composer_mode(&mut self, moment: Moment) {
         let queued = self.open.projection().map(|open| {
             self.queued_prompts(open.session_id())
                 .iter()
@@ -229,7 +253,7 @@ impl ClientModel {
         });
         self.keys.settle_queue(queued.as_deref());
         let active = self.active_turn_id();
-        let target = self.interrupt_target(facts.subagents_working);
+        let target = self.interrupt_target(moment.sessions_beneath_working);
         // The confirmation stands only while what it would stop is still
         // running: the Turn it named, or — for the interrupt owed to
         // Subagents alone — any Subagent still working.
@@ -246,7 +270,7 @@ impl ClientModel {
                     )
                 ),
             },
-            facts.now,
+            moment.now,
         );
     }
 
