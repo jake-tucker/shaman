@@ -32,6 +32,15 @@ impl Form {
     pub(crate) fn is_dark(self) -> bool {
         self == Form::Dark
     }
+
+    /// The other form.
+    #[cfg(test)]
+    pub(crate) fn other(self) -> Form {
+        match self {
+            Form::Light => Form::Dark,
+            Form::Dark => Form::Light,
+        }
+    }
 }
 
 /// A theme: the kit each of its two forms builds. A later theme is another pair.
@@ -106,22 +115,32 @@ pub(crate) fn pinned(mode: Option<AppearanceMode>) -> Option<Form> {
 /// eight.
 ///
 /// None is picked by hand. They are derived from the kit, as Rune derives its syntax colours
-/// (`SyntaxTheme::from_kit`): six fixed hues at one lightness a step from the text's, with the bright six a step
-/// further toward the text and more vivid, and four greys between the background and the text. Each is then floored
-/// by contrast: where it would not read against a surface a Command's output may stand on, it moves toward the text's
-/// lightness until it does. So any theme's colours read without its choosing them.
+/// (`SyntaxTheme::from_kit`): six fixed hues at one lightness a step from the text's, the bright six a step further
+/// from the background and more vivid, and four greys from partway between the background and the text out to the
+/// text. Each is then floored by contrast: where it would not read against a surface a Command's output may stand on,
+/// it moves away from the background, past the text's own lightness where it must, toward the end of the lightness
+/// range (white in a dark form, black in a light one) until it does. The greys move together, in order and at least
+/// [`GREY_STEP`] apart. So any theme's colours read without its choosing them, wherever some lightness reads against
+/// both its surfaces; where none does, each colour stands at that end of the range, which reads best of all there is,
+/// and the greys meet there.
 pub(crate) struct Ansi([Color; 16]);
 
 /// The hues of red, green, yellow, blue, magenta and cyan, in OKLCH degrees.
 const HUES: [f32; 6] = [25.0, 145.0, 95.0, 255.0, 330.0, 195.0];
 
-/// How much further toward the text's lightness, and how much more chroma, a bright colour stands from its plain one.
-const BRIGHT: (f32, f32) = (0.06, 0.04);
+/// How much further from the background a bright colour stands than its plain one, in OKLab lightness.
+const BRIGHT_STEP: f32 = 0.06;
 
-/// Where each grey stands from the background (0) to the text (1), in OKLab lightness, in the dark form: black, bright
-/// black, white and bright white. The light form runs them the other way, so black is always the darkest. Floored, the
-/// greys keep their order and their spacing toward the text.
+/// How much more chroma a bright colour has than its plain one.
+const BRIGHT_CHROMA: f32 = 0.04;
+
+/// Where each grey is derived, from the background (0) to the text (1), in OKLab lightness: nearest the background
+/// first. In a dark form that is black, bright black, white and bright white; a light form runs them the other way,
+/// so black is always the darkest.
 const GREYS: [f32; 4] = [0.6, 0.7, 0.88, 1.0];
+
+/// The least OKLab lightness between one grey and the next, so the four stay told apart however far they are pushed.
+const GREY_STEP: f32 = 0.04;
 
 /// The contrast an ANSI colour holds against each surface: WCAG 2.2's 4.5 to 1 for text (success criterion 1.4.3, level
 /// AA), with room for the rounding to 8 bits a display is given.
@@ -145,45 +164,55 @@ impl Ansi {
         } else {
             ((text + 0.3).clamp(0.38, 0.52), 0.12)
         };
-        let toward_text = if text >= background { 1.0 } else { -1.0 };
-        // `at`, or the least step from it toward `text`, where `paint` paints the text's lightness, at which `paint`
-        // reads; `text` itself where nothing does.
-        let floored = |at: f32, text: f32, paint: &dyn Fn(f32) -> Color| {
-            if reads(paint(at)) {
-                return at;
+        // The end of the lightness range away from the background, and which way it lies.
+        let (far_end, away) = if text >= background {
+            (1.0, 1.0)
+        } else {
+            (0.0, -1.0)
+        };
+        // The first lightness from `from` toward the far end at which `paint` reads, or the far end where none does.
+        let first_reading = |from: f32, paint: &dyn Fn(f32) -> Color| {
+            let from = from.clamp(0.0, 1.0);
+            if reads(paint(from)) {
+                return from;
             }
-            if !reads(paint(text)) {
-                return text;
+            if !reads(paint(far_end)) {
+                return far_end;
             }
-            let (mut low, mut high) = (at, text);
+            let (mut short, mut reaching) = (from, far_end);
             for _ in 0..24 {
-                let mid = (low + high) / 2.0;
+                let mid = (short + reaching) / 2.0;
                 if reads(paint(mid)) {
-                    high = mid;
+                    reaching = mid;
                 } else {
-                    low = mid;
+                    short = mid;
                 }
             }
-            high
+            reaching
         };
-        let hue = |chroma: f32, hue: f32| move |l: f32| oklch(l.clamp(0.0, 1.0), chroma, hue);
+        let painted = |chroma: f32, hue: f32| move |l: f32| oklch(l, chroma, hue);
         let mut plain = [Color::BLACK; 6];
         let mut bright = [Color::BLACK; 6];
-        for (n, h) in HUES.into_iter().enumerate() {
-            let at = floored(lightness, text, &hue(chroma, h));
-            plain[n] = hue(chroma, h)(at);
-            let further = hue(chroma + BRIGHT.1, h);
-            bright[n] = further(floored(at + toward_text * BRIGHT.0, text, &further));
+        for (n, hue) in HUES.into_iter().enumerate() {
+            let at = first_reading(lightness, &painted(chroma, hue));
+            plain[n] = painted(chroma, hue)(at);
+            let vivid = painted(chroma + BRIGHT_CHROMA, hue);
+            bright[n] = vivid(first_reading(at + away * BRIGHT_STEP, &vivid));
         }
-        // The greys, spaced from where the one nearest the background first reads, out to the text.
-        let grey = |at: f32| oklch(background + (text - background) * at, 0.0, 0.0);
-        let first = floored(GREYS[0], 1.0, &grey);
-        let spaced = GREYS.map(|g| first + (g - GREYS[0]) / (1.0 - GREYS[0]) * (1.0 - first));
-        let [black, bright_black, white, bright_white] = if kit.dark {
-            spaced.map(grey)
+        // The greys keep their spacing out from the first that reads, at least a step apart, short of the far end.
+        let grey = |l: f32| oklch(l, 0.0, 0.0);
+        let derived = GREYS.map(|g| background + (text - background) * g);
+        let first = first_reading(derived[0], &grey);
+        let span = ((derived[3] - first) * away).max(3.0 * GREY_STEP);
+        let greys = GREYS.map(|g| {
+            let out = span * (g - GREYS[0]) / (GREYS[3] - GREYS[0]);
+            grey((first + away * out).clamp(0.0, 1.0))
+        });
+        let [black, bright_black, white, bright_white] = if away > 0.0 {
+            greys
         } else {
-            let [a, b, c, d] = spaced;
-            [d, c, b, a].map(grey)
+            let [a, b, c, d] = greys;
+            [d, c, b, a]
         };
         let mut colours = [black; 16];
         colours[1..7].copy_from_slice(&plain);
@@ -223,23 +252,47 @@ pub(crate) mod tests {
     use crate::testing::{Opening, element, pose};
     use crate::window::Window;
 
-    /// A second theme, which exists only in tests: three odd colours, its light form a pale lime under a deep purple
-    /// and its dark form the other way about, with an orange accent. So the seam carries two themes.
-    pub(crate) const ODD: Theme = Theme { kit: odd };
-
-    fn odd(form: Form) -> Kit {
-        let colour = |h| hex(h).unwrap();
-        let (lime, purple, orange) = (colour("#d4ff3a"), colour("#3b0a57"), colour("#ff7a00"));
-        let (bg, fg) = match form {
-            Form::Light => (lime, purple),
-            Form::Dark => (purple, lime),
-        };
+    /// A kit from Rune's three seeds, each form's background and text as `light` and `dark` give them, with an orange
+    /// accent.
+    fn seeded(form: Form, light: [&str; 2], dark: [&str; 2]) -> Kit {
+        let [bg, fg] = match form {
+            Form::Light => light,
+            Form::Dark => dark,
+        }
+        .map(|h| hex(h).unwrap());
         Kit::from_palette(PaletteSeed {
             bg,
             fg,
-            accent: orange,
+            accent: hex("#ff7a00").unwrap(),
         })
     }
+
+    /// A second theme, which exists only in tests: three odd colours, its light form a pale lime under a deep purple
+    /// and its dark form the other way about, with an orange accent. So the seam carries two themes.
+    pub(crate) const ODD: Theme = Theme {
+        kit: |form| seeded(form, ["#d4ff3a", "#3b0a57"], ["#3b0a57", "#d4ff3a"]),
+    };
+
+    /// Themes whose text only just reads, which hold the ANSI rule where it has least room: Solarized's two pairs,
+    /// greys at the edge of reading, and a dusk of cream and slate.
+    const SOLARIZED: Theme = Theme {
+        kit: |form| seeded(form, ["#fdf6e3", "#657b83"], ["#002b36", "#839496"]),
+    };
+    const EDGE_GREYS: Theme = Theme {
+        kit: |form| seeded(form, ["#ffffff", "#6a6a6a"], ["#202020", "#909090"]),
+    };
+    const DUSK: Theme = Theme {
+        kit: |form| seeded(form, ["#decfb4", "#494f67"], ["#494f67", "#decfb4"]),
+    };
+
+    /// Every theme the tests know, by name: a theme added here is held by every test that takes them all.
+    const THEMES: [(&str, Theme); 5] = [
+        ("neutral", Theme::NEUTRAL),
+        ("odd", ODD),
+        ("solarized", SOLARIZED),
+        ("edge greys", EDGE_GREYS),
+        ("dusk", DUSK),
+    ];
 
     const FORMS: [Form; 2] = [Form::Light, Form::Dark];
 
@@ -289,17 +342,17 @@ pub(crate) mod tests {
     #[test]
     fn code_and_markdown_take_their_colours_from_each_themes_kit() {
         for form in FORMS {
-            for theme in [Theme::NEUTRAL, ODD] {
+            for (name, theme) in THEMES {
                 let styles = styles(theme, form);
                 assert_eq!(
                     styles.syntax,
                     SyntaxTheme::from_kit(&styles.kit),
-                    "{form:?}"
+                    "{name} {form:?}"
                 );
                 assert_eq!(
                     format!("{:?}", styles.markdown),
                     format!("{:?}", MarkdownStyle::from_kit(&styles.kit)),
-                    "{form:?}"
+                    "{name} {form:?}"
                 );
             }
             assert_ne!(
@@ -337,9 +390,9 @@ pub(crate) mod tests {
     #[test]
     fn the_16_ansi_colours_read_against_each_surface_a_commands_output_may_stand_on() {
         // Where the Transcript stands a Command's output is not yet decided: the window's fill, or the fill Rune
-        // gives a code block. Both are held, in both forms of both themes.
+        // gives a code block. Both are held, in both forms of every theme.
         let mut low = Vec::new();
-        for (name, theme) in [("neutral", Theme::NEUTRAL), ("odd", ODD)] {
+        for (name, theme) in THEMES {
             for form in FORMS {
                 let styles = styles(theme, form);
                 for (surface, fill) in [
@@ -367,22 +420,39 @@ pub(crate) mod tests {
 
     #[test]
     fn the_ansi_colours_are_told_apart_and_ordered_as_a_terminal_orders_them() {
-        for theme in [Theme::NEUTRAL, ODD] {
+        for (name, theme) in THEMES {
             for form in FORMS {
                 let ansi = styles(theme, form).ansi;
+                // As a display is given them, 8 bits a channel.
+                let painted = |n: u8| ansi.color(n).hex();
                 let lightness = |n: u8| ansi.color(n).to_oklab()[0];
                 assert!(
                     lightness(0) < lightness(8)
                         && lightness(8) < lightness(7)
                         && lightness(7) < lightness(15),
-                    "{form:?}: black, bright black, white and bright white grow lighter"
+                    "{name} {form:?}: black, bright black, white and bright white grow lighter"
                 );
                 for a in 0..16 {
                     for b in a + 1..16 {
-                        assert_ne!(ansi.color(a), ansi.color(b), "{form:?}: {a} and {b}");
+                        assert_ne!(
+                            painted(a),
+                            painted(b),
+                            "{name} {form:?}: {a} and {b} are painted alike"
+                        );
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn where_no_lightness_reads_the_colours_stand_at_the_end_of_the_range() {
+        // A dark form whose surfaces are so light that even white falls short: the greys meet at white.
+        let kit = seeded(Form::Dark, ["#ffffff", "#000000"], ["#767676", "#8a8a8a"]);
+        assert!(kit.dark);
+        let ansi = Ansi::of(&kit);
+        for number in [0, 7, 8, 15] {
+            assert_eq!(ansi.color(number).hex(), "#ffffffff", "{number}");
         }
     }
 

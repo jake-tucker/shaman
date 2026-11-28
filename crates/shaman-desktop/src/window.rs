@@ -22,9 +22,12 @@ pub(crate) const BAND: f32 = 40.0;
 /// How far the band's content stands from the controls' room, or from the window's edge where there are none.
 const BAND_INSET: f32 = 12.0;
 
-/// The width of the focus ring an element with none of its own draws, and how far outside its border box: Rune's own
-/// default ring's (AppKit's, 3 points just outside the box), so taking the kit's in its place changes only its colour.
-const FOCUS_RING: (f32, f32) = (3.0, 0.0);
+/// The width of the focus ring an element with none of its own draws, in points: Rune's own default ring's (AppKit's),
+/// so taking the kit's in its place changes only its colour.
+const FOCUS_RING_WIDTH: f32 = 3.0;
+
+/// How far outside an element's border box that ring stands, in points: Rune's default's, just outside the box.
+const FOCUS_RING_OFFSET: f32 = 0.0;
 
 /// A scene: its name, and what it sets of the window's state.
 pub(crate) type Scene = (&'static str, fn(&mut Window));
@@ -125,11 +128,11 @@ fn scenes() -> &'static [Scene] {
 /// while there is no Server to draw from.
 pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     // The OS's form is read only where the mode pins none: what a pinned form forces on the frame echoes back as it.
-    let form = theme::form(window.mode, || window.services.appearance.system(cx));
+    let form = theme::form(window.mode, || window.services.appearance.system(cx.env()));
     let styles = theme::styles(window.theme, form);
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
-    cx.focus_ring(FOCUS_RING.0, FOCUS_RING.1, kit.c.border_focus);
+    cx.focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, kit.c.border_focus);
     let controls = Controls::of(window.platform, cx.chrome_insets());
     let mut band = row()
         .key("band")
@@ -200,9 +203,9 @@ mod tests {
     use crate::testing::{Opened, Opening, answered, element, find, land, pose, settings};
     use crate::theme::Form;
 
-    /// The window as it opens under an OS whose form is dark where `dark`, laid out for `platform`.
-    fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-        let mut rt = Opening::new().os(Form::of_dark(dark)).open().rt;
+    /// The window as it opens under an OS whose form is `os`, laid out for `platform`.
+    fn drawn(platform: Platform, os: Form) -> Runtime<Window> {
+        let mut rt = Opening::new().os(os).open().rt;
         pose(&mut rt, platform.name());
         rt
     }
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn the_band_keeps_clear_of_each_platforms_controls() {
         for platform in Platform::ALL {
-            let rt = drawn(platform, false);
+            let rt = drawn(platform, Form::Light);
             let window = rect(&rt, "window");
             let band = rect(&rt, "band");
             let title = rect(&rt, "band-title");
@@ -245,7 +248,7 @@ mod tests {
 
     #[test]
     fn each_platform_lays_its_band_out_differently() {
-        let title_x = |platform| rect(&drawn(platform, false), "band-title")[0];
+        let title_x = |platform| rect(&drawn(platform, Form::Light), "band-title")[0];
         assert!(
             title_x(Platform::Mac) > title_x(Platform::Linux),
             "the traffic lights come before the Mac's title"
@@ -259,7 +262,7 @@ mod tests {
 
     #[test]
     fn this_platforms_controls_take_what_rune_says_they_do() {
-        let rt = drawn(Platform::current(), false);
+        let rt = drawn(Platform::current(), Form::Light);
         let reported = rt.chrome_insets();
         let at_rest = Platform::current().controls_at_rest();
         assert_eq!(
@@ -272,7 +275,7 @@ mod tests {
 
     #[test]
     fn the_band_follows_what_rune_reports_of_this_platforms_window() {
-        let mut rt = drawn(Platform::current(), false);
+        let mut rt = drawn(Platform::current(), Form::Light);
         let at_rest = rect(&rt, "band-title")[0];
         // As in full screen, where the window's controls take nothing of the band.
         rt.set_chrome_insets(rune::ChromeInsets::default());
@@ -287,14 +290,10 @@ mod tests {
 
     #[test]
     fn the_window_is_drawn_in_each_form() {
-        for dark in [false, true] {
-            let rt = drawn(Platform::current(), dark);
+        for os in [Form::Light, Form::Dark] {
+            let rt = drawn(Platform::current(), os);
             let window = element(&rt, "window");
-            assert_eq!(
-                window.fill,
-                kit(Form::of_dark(dark)).c.bg_base,
-                "dark: {dark}"
-            );
+            assert_eq!(window.fill, kit(os).c.bg_base, "{os:?}");
         }
     }
 
@@ -304,8 +303,8 @@ mod tests {
         theme::styles(Theme::NEUTRAL, form).kit
     }
 
-    /// A window as it opens under an OS whose form is `os`, settled.
-    fn opened(os: Form) -> Opened {
+    /// A window as it opens under an OS whose form is `os`, once Rune's colour motion has settled.
+    fn settled_under(os: Form) -> Opened {
         let mut opened = Opening::new().os(os).open();
         settle(&mut opened.rt);
         opened
@@ -365,12 +364,12 @@ mod tests {
     #[test]
     fn with_no_settings_the_window_paints_in_the_oss_form_and_follows_it() {
         for os in [Form::Light, Form::Dark] {
-            let mut opened = opened(os);
+            let mut opened = settled_under(os);
             assert_eq!(painted(&opened.rt), os, "starting");
             pose(&mut opened.rt, "start-failed");
             settle(&mut opened.rt);
             assert_eq!(painted(&opened.rt), os, "failed");
-            let other = Form::of_dark(!os.is_dark());
+            let other = os.other();
             os_turns(&mut opened.rt, other);
             assert_eq!(painted(&opened.rt), other, "failed, once the OS turns");
             assert_eq!(forced(&opened), [], "nothing is forced without Settings");
@@ -379,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_pinned_form_is_taken_as_the_settings_arrive() {
-        let mut opened = opened(Form::Light);
+        let mut opened = settled_under(Form::Light);
         landed(&mut opened.rt, answered());
         assert_eq!(
             painted(&opened.rt),
@@ -394,7 +393,7 @@ mod tests {
 
     #[test]
     fn under_system_the_window_follows_the_os_live_and_forces_nothing() {
-        let mut opened = opened(Form::Light);
+        let mut opened = settled_under(Form::Light);
         landed(&mut opened.rt, answered());
         landed(&mut opened.rt, settings(AppearanceMode::System));
         assert_eq!(painted(&opened.rt), Form::Light);
@@ -412,12 +411,12 @@ mod tests {
             (AppearanceMode::Dark, Form::Dark),
             (AppearanceMode::Light, Form::Light),
         ] {
-            let mut opened = opened(Form::of_dark(!pinned.is_dark()));
+            let mut opened = settled_under(pinned.other());
             landed(&mut opened.rt, answered());
             landed(&mut opened.rt, settings(mode));
             assert_eq!(painted(&opened.rt), pinned, "{mode:?}");
             assert_eq!(forced(&opened), [Some(pinned)], "{mode:?}");
-            for os in [pinned, Form::of_dark(!pinned.is_dark())] {
+            for os in [pinned, pinned.other()] {
                 os_turns(&mut opened.rt, os);
                 assert_eq!(
                     painted(&opened.rt),
@@ -437,7 +436,7 @@ mod tests {
 
     #[test]
     fn back_from_a_pinned_form_the_override_is_cleared_before_the_os_is_read() {
-        let mut opened = opened(Form::Light);
+        let mut opened = settled_under(Form::Light);
         landed(&mut opened.rt, answered());
         landed(&mut opened.rt, settings(AppearanceMode::Dark));
         assert_eq!(painted(&opened.rt), Form::Dark);
@@ -469,7 +468,7 @@ mod tests {
     fn each_pinned_form_is_a_scene() {
         for (name, pinned) in [("pinned-light", Form::Light), ("pinned-dark", Form::Dark)] {
             for os in [Form::Light, Form::Dark] {
-                let mut opened = opened(os);
+                let mut opened = settled_under(os);
                 pose(&mut opened.rt, name);
                 settle(&mut opened.rt);
                 assert!(find(&opened.rt, "main").is_some(), "{name} is attached");

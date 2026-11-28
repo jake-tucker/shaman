@@ -72,7 +72,7 @@ A scene never reaches a Server. A run that names one, headless or in a window (`
 Server on any Channel is attached to, started or replaced.
 
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The OS's form (light or dark) is
-not part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test, and the window paints in
+not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
 `Opening::theme`, as `theme::tests` draws one in its second theme, `ODD`, which exists only in tests.
@@ -103,7 +103,7 @@ element found by its key, its text, where it stands against another, and what an
 of the view's contract; a control is also checked for its role and label, which is what a screen reader is told. No
 tree is stored and compared. What the tests share is in [`src/testing.rs`](src/testing.rs): `Opening` builds the
 runtime from the window as it opens (on a Channel, in a theme, under an OS in a form) and frames it once, `pose` sets
-a scene, `land` feeds the window what its start would say, and `element(&rt, key)` finds what was drawn:
+a scene, and `element(&rt, key)` finds what was drawn:
 
 ```rust
 let mut rt = Opening::new().os(Form::Dark).open().rt; // also its start's requests, and what the OS was asked
@@ -200,4 +200,7 @@ or on the dependency it moved to makes Cargo pick it again. These stand apart fr
 
 The pin moves to the newest commit on Rune's `dev` whose own CI passed (`gh run list -R anomalyco/rune --branch dev
 --event push`). Where Rune breaks or lacks something, work around it here if that is cheap, with a comment naming what
-removes the workaround; anything more is a person's to decide.
+removes the workaround; anything more is a person's to decide. A bump also reads that Rune still resolves a Linux
+desktop whose portal does not answer to dark (`resolve_linux_dark`, in `crates/rune/src/platform/preferences.rs`): the
+app's "a Linux desktop with no portal reads dark" is Rune's decision, held by Rune's own test of it and nothing of
+Shaman's.

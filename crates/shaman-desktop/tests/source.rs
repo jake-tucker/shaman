@@ -7,31 +7,42 @@
 
 use std::path::{Path, PathBuf};
 
-/// Each way Rune lets a kit or a colour be built, as the check knows it, by what it is called:
-/// - a colour's own: a `Color { .. }` literal, any `Color::` item (its constants, `p3`, `p3a`, `from_oklab`,
-///   `from_oklab_unclamped`, `default`, `mix`), `Color` renamed by `as`, or a `type` alias that is `Color`;
-/// - the free constructors `oklch`, `oklcha`, `oklch_wide` and `oklcha_wide`, named anywhere, and `rune::color::hex`,
-///   called, named by its path or taken in a `use` of Rune's (the method `.hex()` only writes a colour out);
-/// - a colour mixed from two, `.mix(..)`;
-/// - `rune_kit::Hsv` (`Hsv::new`, `Hsv::from_hex`, `Hsv::from_srgb8`) and its `.to_color()`;
-/// - colours parsed from CSS, `rune_kit::css` (`box_shadows`);
-/// - Rune's core tokens and themes: `tok::` (`tok::theme`, `tok::accent`), `rune::theme` (`for_blend`,
-///   `srgb_equivalent`) and `rune::Theme` (`from_json`), by their path or a `use` of Rune's, Rune named by any alias;
-/// - the OS's contrast-theme colours, `Cx::system_contrast` and `SystemContrast`, which are not the theme's: the theme
-///   is where they would come in;
-/// - a kit: `Kit::` (`neutral`, `from_palette`, `from_palette_focus`) or a `Kit { .. }` literal, `Kit` renamed,
-///   `PaletteSeed`, a `Palette` or `StateColors` built, and a role of a kit set (`kit.c.text_base = ..`);
-/// - the rest the theme holds: `SyntaxTheme::` and `MarkdownStyle::` (`neutral`, `from_kit`) or their literals.
-///
-/// It does not see a colour that comes from `Default::default()` with its type left to inference, one built behind a
-/// macro, or one a Rune method composes from colours it is handed (a kit's own helpers), and it takes a `type` alias
-/// that holds `Color` among other things (`fn(&Kit) -> Color`) for no colour.
-const BUILDS: &str = "a kit or a colour";
-
-/// How the OS's accent colour is read: `Cx::accent()`, `Cx::focus_color`, `rune::system_accent` and `SystemAccent`.
-/// A `#[cfg(test)]` module, in the file it gates, may set one to show it is not followed. (A builder's `.accent(x)`,
-/// which takes a colour, is not a read.)
-const ACCENT: &str = "the OS's accent colour";
+/// What the check finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finding {
+    /// A kit or a colour built, each way Rune lets one be built as the check knows it, by what it is called:
+    /// - a colour's own: a `Color { .. }` literal, any `Color::` or `<Color>::` item (its constants, `p3`, `p3a`,
+    ///   `from_oklab`, `from_oklab_unclamped`, `default`, `mix`), and the same of any name `Color` is taken under, by
+    ///   `as` or by a `type` alias that is `Color` itself;
+    /// - the free constructors `oklch`, `oklcha`, `oklch_wide` and `oklcha_wide`, named anywhere, and `rune::color::hex`,
+    ///   called, named by its path or taken in a `use` of Rune's (the method `.hex()` only writes a colour out, and a
+    ///   file's own `fn hex` is its own);
+    /// - a colour mixed from two, `.mix(..)`;
+    /// - `rune_kit::Hsv` (`Hsv::new`, `Hsv::from_hex`, `Hsv::from_srgb8`) and its `.to_color()`;
+    /// - colours parsed from CSS, `rune_kit::css` (`box_shadows`);
+    /// - Rune's core tokens and themes: `tok::` (`tok::theme`, `tok::accent`), `rune::theme` (`for_blend`,
+    ///   `srgb_equivalent`) and `rune::Theme` (`from_json`), by their path, a `use` of Rune's, or after `use rune::*;`,
+    ///   Rune named by any alias;
+    /// - the OS's contrast-theme colours, `Cx::system_contrast` and `SystemContrast`, which are not the theme's: the
+    ///   theme is where they would come in;
+    /// - a kit: `Kit::` (`neutral`, `from_palette`, `from_palette_focus`) or a `Kit { .. }` literal, under any name it
+    ///   is taken under, `PaletteSeed`, a `Palette` or `StateColors` built, a role of a kit set or changed in place
+    ///   (`kit.c.text_base = ..`, `kit.c.text_base.a *= 0.5`), and a kit's form set (`kit.dark = ..`);
+    /// - the rest the theme holds: `SyntaxTheme::` and `MarkdownStyle::` (`neutral`, `from_kit`) or their literals.
+    ///
+    /// It does not see a colour that comes from `Default::default()` with its type left to inference, one built
+    /// behind a macro, one a Rune method composes from colours it is handed (a kit's own helpers), or a role set on a
+    /// palette copied out of a kit (`let mut p = kit.c; p.text_base = ..`). It finds what is no colour where a name
+    /// stands for two things: `.mix(..)`, a field `c` of a role's shape set (`x.c.y = ..`) and a field `dark` set, on
+    /// whatever has them; the app's own `theme::` and `Theme::` in a file that takes all of Rune with `use rune::*;`;
+    /// and a path through a name a `type` alias made of `Color` or `Kit`, wherever else that name is used.
+    Builds,
+    /// The OS's accent colour read: `Cx::accent()` or `Cx::accent(cx)`, `Cx::focus_color`, `rune::system_accent` and
+    /// `SystemAccent`. A `#[cfg(test)]` module, in the file it gates, may set one to show it is not followed; one in a
+    /// file of its own (`#[cfg(test)] mod tests;`) is not seen as one. A builder's `.accent(x)`, which takes a colour,
+    /// is not a read.
+    Accent,
+}
 
 /// A token of Rust source.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,7 +156,7 @@ fn raw_string(chars: &[char], i: usize) -> Option<(usize, usize)> {
 }
 
 /// What `source` builds of a kit or a colour, and where it reads the OS's accent: each as its line and which.
-fn findings(source: &str) -> Vec<(usize, &'static str)> {
+fn findings(source: &str) -> Vec<(usize, Finding)> {
     let tokens = tokens(source);
     let ident = |k: usize| match tokens.get(k) {
         Some((_, Token::Ident(name))) => Some(name.as_str()),
@@ -172,15 +183,43 @@ fn findings(source: &str) -> Vec<(usize, &'static str)> {
         }
     }
     let is_rune = |k: usize| ident(k).is_some_and(|name| rune.contains(&name));
+    // What a colour or a theme's value is built from, by every name it is taken under: renamed by `as`, or by a
+    // `type` alias that is the type itself (`type Ink = rune::Color;`).
+    let mut built_from = vec![
+        "Color",
+        "Kit",
+        "Palette",
+        "StateColors",
+        "SyntaxTheme",
+        "MarkdownStyle",
+    ];
+    for k in 0..tokens.len() {
+        let taken = match (ident(k), ident(k + 1), ident(k + 2)) {
+            (Some(name), Some("as"), Some(alias)) if built_from.contains(&name) => Some(alias),
+            (Some("type"), Some(alias), _) if punct(k + 2, '=') => {
+                let end = (k + 3..tokens.len()).find(|&j| punct(j, ';'));
+                end.filter(|&end| path_start(end - 1) == k + 3)
+                    .and_then(|end| ident(end - 1))
+                    .filter(|name| built_from.contains(name))
+                    .map(|_| alias)
+            }
+            _ => None,
+        };
+        built_from.extend(taken);
+    }
+    // Whether the file takes all of Rune (`use rune::*;`), and holds a `hex` of its own.
+    let takes_all_of_rune = (0..tokens.len())
+        .any(|k| ident(k) == Some("use") && is_rune(k + 1) && path(k + 2) && punct(k + 4, '*'));
+    let own_hex = (0..tokens.len()).any(|k| ident(k) == Some("fn") && ident(k + 1) == Some("hex"));
     let tests = test_modules(&tokens);
     let mut found = Vec::new();
-    // Whether the token is in a `use` of Rune's, or in a type alias.
-    let (mut in_rune_use, mut in_alias) = (false, false);
+    // Whether the token is in a `use` of Rune's.
+    let mut in_rune_use = false;
     for (k, (line, token)) in tokens.iter().enumerate() {
         let line = *line;
         let Token::Ident(name) = token else {
             if punct(k, ';') {
-                (in_rune_use, in_alias) = (false, false);
+                in_rune_use = false;
             }
             continue;
         };
@@ -192,56 +231,61 @@ fn findings(source: &str) -> Vec<(usize, &'static str)> {
             }
             j >= 2 && punct(j - 2, '-') && punct(j - 1, '>')
         };
-        // A literal, an item of its own or a rename.
-        let built = (punct(k + 1, '{') && !returned) || path(k + 1) || ident(k + 1) == Some("as");
+        // A literal, or an item of its own (`Color::WHITE`, `<Color>::WHITE`).
+        let built = (punct(k + 1, '{') && !returned)
+            || path(k + 1)
+            || (before_is(path_start(k), '<') && punct(k + 1, '>') && path(k + 2));
         // After Rune's name, as in `rune::theme`.
         let of_rune = k >= 3 && path(k - 2) && is_rune(k - 3);
+        // Set, or changed in place, as in `= ..` and `*= ..`, and not compared, as in `==`.
+        let set_at = |at: usize| {
+            (punct(at, '=') && !punct(at + 1, '='))
+                || (['+', '-', '*', '/', '%'].iter().any(|&op| punct(at, op)) && punct(at + 1, '='))
+        };
         let builds = match name.as_str() {
             "use" => {
                 in_rune_use = is_rune(k + 1) || (path(k + 1) && is_rune(k + 3));
                 false
             }
-            "type" => {
-                in_alias = true;
-                false
-            }
-            // In an alias, only where the alias is `Color` itself: `type Ink = rune::Color;`.
-            "Color" => built || (in_alias && punct(k + 1, ';') && before_is(path_start(k), '=')),
             "oklch" | "oklcha" | "oklch_wide" | "oklcha_wide" => true,
             "hex" => {
-                let defined = k >= 1 && ident(k - 1) == Some("fn");
                 (k >= 2 && path(k - 2))
                     || in_rune_use
-                    || (punct(k + 1, '(') && !before_is(k, '.') && !defined)
+                    || (punct(k + 1, '(') && !before_is(k, '.') && !own_hex)
             }
             "mix" | "to_color" => before_is(k, '.') && punct(k + 1, '('),
             "Hsv" | "box_shadows" | "system_contrast" | "SystemContrast" => true,
             "css" => path(k + 1),
             "tok" => path(k + 1) || in_rune_use,
-            // Rune's, by its path or its `use`; the app's own `theme` module and `Theme` are not.
-            "theme" | "Theme" => of_rune || in_rune_use,
-            "Kit" | "Palette" | "StateColors" | "SyntaxTheme" | "MarkdownStyle" => built,
+            // Rune's, by its path, its `use` or a file that takes all of it; the app's own `theme` and `Theme` are not.
+            "theme" | "Theme" => of_rune || in_rune_use || (takes_all_of_rune && path(k + 1)),
             "PaletteSeed" | "from_palette" | "from_palette_focus" => true,
             "c" if before_is(k, '.') => {
-                // `kit.c.<role> = ..` or `kit.c.<role>.<part> = ..`, and not `==`.
+                // `kit.c.<role> = ..`, `kit.c.<role>.<part> *= ..`.
                 let mut end = k + 1;
                 while punct(end, '.') && ident(end + 1).is_some() {
                     end += 2;
                 }
-                end > k + 1 && punct(end, '=') && !punct(end + 1, '=')
+                end > k + 1 && set_at(end)
             }
+            "dark" => before_is(k, '.') && set_at(k + 1),
+            name if built_from.contains(&name) => built,
             _ => false,
         };
         if builds {
-            found.push((line, BUILDS));
+            found.push((line, Finding::Builds));
         }
         let accent = match name.as_str() {
-            "accent" => before_is(k, '.') && punct(k + 1, '(') && punct(k + 2, ')'),
+            "accent" => {
+                let read = before_is(k, '.') && punct(k + 1, '(') && punct(k + 2, ')');
+                let by_path = k >= 3 && path(k - 2) && ident(k - 3) == Some("Cx");
+                read || by_path
+            }
             "focus_color" | "system_accent" | "SystemAccent" => true,
             _ => false,
         };
         if accent && !tests.iter().any(|range| range.contains(&k)) {
-            found.push((line, ACCENT));
+            found.push((line, Finding::Accent));
         }
     }
     found
@@ -301,13 +345,13 @@ fn root() -> &'static Path {
 }
 
 /// Every Rust file the crate holds, wherever under its manifest (`src`, `tests`, and any `examples`, `benches` or
-/// `build.rs` it comes to hold), leaving out what Cargo builds into it and what is hidden.
+/// `build.rs` it comes to hold), leaving out a build directory Cargo keeps beside the manifest and what is hidden.
 fn crate_source() -> Vec<PathBuf> {
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy();
-            if name.starts_with('.') || name == "target" {
+            let hidden = path.file_name().unwrap().to_string_lossy().starts_with('.');
+            if hidden || path == root().join("target") {
                 continue;
             }
             if path.is_dir() {
@@ -342,10 +386,10 @@ fn no_file_but_the_themes_builds_a_kit_or_a_colour_and_no_code_reads_the_accent(
     for file in &files {
         let source = std::fs::read_to_string(file).unwrap();
         for (line, what) in findings(&source) {
-            if what == BUILDS && *file == theme {
+            if what == Finding::Builds && *file == theme {
                 continue;
             }
-            wrong.push(format!("{}:{line} {what}", file.display()));
+            wrong.push(format!("{}:{line} {what:?}", file.display()));
         }
     }
     assert!(
@@ -372,7 +416,7 @@ fn each_file_reads_the_same_with_its_line_endings_turned_to_crlf() {
     let source = "fn view() {\n    // Color::WHITE\n    let c = Color::WHITE;\n}\n\
                   #[cfg(test)]\nmod tests {\n    use rune::SystemAccent;\n}\n";
     let crlf = source.replace('\n', "\r\n");
-    assert_eq!(findings(&crlf), [(3, BUILDS)]);
+    assert_eq!(findings(&crlf), [(3, Finding::Builds)]);
 }
 
 #[test]
@@ -389,8 +433,10 @@ fn the_check_finds_every_way_rune_builds_a_kit_or_a_colour() {
         "let c = Color::from_oklab_unclamped([0.5, 0.0, 0.0, 1.0]);",
         "let c = Color::default();",
         "let c = rune::Color::mix(a, b, 0.5);",
-        "use rune::Color as Colour;",
-        "type Colour = rune::Color;",
+        "use rune::Color as Colour; let c = Colour::WHITE;",
+        "type Colour = rune::Color; let c = Colour { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };",
+        "let c = <Color>::WHITE;",
+        "let c = <rune::Color>::default();",
         "let c = oklch(0.5, 0.1, 30.0);",
         "let c = rune::oklcha(0.5, 0.1, 30.0, 1.0);",
         "let c = rune::oklch_wide(0.5, 0.1, 30.0);",
@@ -426,7 +472,13 @@ fn the_check_finds_every_way_rune_builds_a_kit_or_a_colour() {
         "let kit = Kit::from_palette(seed);",
         "let kit = rune_kit::Kit::from_palette_focus(seed, focus);",
         "let kit = Kit { dark: true, ..other };",
-        "use rune_kit::Kit as K;",
+        "use rune_kit::Kit as K; let k = K::neutral(true);",
+        "type K = rune_kit::Kit; let k = K::neutral(true);",
+        "kit.dark = true;",
+        "kit.c.text_base.a *= 0.5;",
+        "kit.c.danger.fg += other;",
+        "use rune::*; let t = Theme::from_json(src, true);",
+        "use rune::*; let c = theme::for_blend(a, b);",
         "let s = PaletteSeed { bg, fg, accent };",
         "let p = Palette { ..kit.c };",
         "let s = StateColors { bg, fg, border, icon };",
@@ -439,12 +491,13 @@ fn the_check_finds_every_way_rune_builds_a_kit_or_a_colour() {
     ] {
         let found = findings(planted);
         assert!(
-            !found.is_empty() && found.iter().all(|f| *f == (1, BUILDS)),
+            !found.is_empty() && found.iter().all(|f| *f == (1, Finding::Builds)),
             "{planted:?} builds a kit or a colour: {found:?}"
         );
     }
     for planted in [
         "let c = cx.accent();",
+        "let c = Cx::accent(cx);",
         "let c = cx.focus_color();",
         "let a = rune::system_accent();",
         "rt.set_system_accent(SystemAccent::DEFAULT);",
@@ -453,7 +506,7 @@ fn the_check_finds_every_way_rune_builds_a_kit_or_a_colour() {
     ] {
         let found = findings(planted);
         assert!(
-            !found.is_empty() && found.iter().all(|(_, what)| *what == ACCENT),
+            !found.is_empty() && found.iter().all(|(_, what)| *what == Finding::Accent),
             "{planted:?} reads the accent: {found:?}"
         );
     }
@@ -484,6 +537,11 @@ fn the_check_lets_a_view_read_and_fade_the_themes_colours() {
             text("Shaman").color(kit.c.text_base).fill(kit.c.layer_01).border(1.0, kit.c.danger.fg)
         }
         fn hex(digest: &[u8]) -> String { String::new() }
+        fn digest(bytes: &[u8]) -> String { hex(bytes) }
+        impl Iterator for Inks { type Item = Color; fn next(&mut self) -> Option<Color> { None } }
+        use rune::Color as Ink;
+        fn ink(c: Ink) -> Ink { c }
+        fn faded(kit: &Kit) -> f32 { kit.c.text_base.a * 0.5 }
         fn takes(colour: rune::Color) -> rune::Color { colour }
         fn role<'a>(kit: &'a Kit) -> &'a Color { &kit.c.text_base }
         fn role_mut(kit: &mut Kit) -> &mut rune::Color { &mut kit.c.text_base }
@@ -499,5 +557,5 @@ fn the_check_lets_a_view_read_and_fade_the_themes_colours() {
 #[test]
 fn the_check_says_on_which_line() {
     let source = "fn view() {\n    let a = kit.c.text_base;\n    let b = Color::WHITE;\n}\n";
-    assert_eq!(findings(source), [(3, BUILDS)]);
+    assert_eq!(findings(source), [(3, Finding::Builds)]);
 }

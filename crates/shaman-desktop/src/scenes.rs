@@ -1,8 +1,8 @@
 //! The window's scenes: named states that `--snap` pictures and the tests draw, one catalogue for both.
 //!
 //! Compiled into debug and test builds only, so a released executable holds no scenes and no fake state. A scene sets
-//! the window's state and nothing else: the form it paints in is `--theme light|dark` on the command line and
-//! `Env::new(dark, scale)` in a test. `--list-scenes` names them.
+//! the window's state and nothing else: the OS's form and the theme are not a scene's, as the crate's `AGENTS.md`
+//! says under "Scenes and pictures". `--list-scenes` names them.
 
 use std::path::PathBuf;
 

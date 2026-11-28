@@ -18,10 +18,9 @@ use std::path::PathBuf;
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 
-use rune::{ColorScheme, Cx, Tx};
+use rune::{ColorScheme, Env, Tx};
 
 use crate::theme::Form;
-use crate::window::Window;
 
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
@@ -79,8 +78,9 @@ pub(crate) trait Clipboard {
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
 /// it paints in.
 pub(crate) trait Appearance {
-    /// The form of the OS's appearance as it stands for the view `cx` runs. The view runs again whenever it changes.
-    fn system(&self, cx: &Cx<Window>) -> Form;
+    /// The form of the OS's appearance as it stands in `env`, what a view's `Cx` says of the window it runs for. The
+    /// view runs again whenever it changes.
+    fn system(&self, env: Env) -> Form;
 
     /// Forces the window's native frame (its title bar, and on a Mac its traffic lights) into `form` once the handler
     /// is done, or with None clears what was forced, so the frame follows the OS again.
@@ -97,8 +97,8 @@ pub(crate) trait Appearance {
 struct RuneAppearance;
 
 impl Appearance for RuneAppearance {
-    fn system(&self, cx: &Cx<Window>) -> Form {
-        Form::of_dark(cx.system_dark())
+    fn system(&self, env: Env) -> Form {
+        Form::of_dark(env.system_dark)
     }
 
     fn force(&mut self, tx: &mut Tx, form: Option<Form>) {
@@ -166,9 +166,9 @@ struct RecordingAppearance {
 #[cfg(any(debug_assertions, test))]
 impl Appearance for RecordingAppearance {
     /// Answers what Rune's runtime says, which a test sets.
-    fn system(&self, cx: &Cx<Window>) -> Form {
+    fn system(&self, env: Env) -> Form {
         self.forced_or_read.borrow_mut().push(Asked::Read);
-        Form::of_dark(cx.system_dark())
+        Form::of_dark(env.system_dark)
     }
 
     fn force(&mut self, _: &mut Tx, form: Option<Form>) {
