@@ -1,9 +1,9 @@
 //! The runtime against a real Server in process over loopback, driven for a
-//! Client that is neither the TUI nor a window: its model lives on a thread
-//! of its own, and each event crosses to it and each reply back, as a
-//! window's would. What it does is what the first window needs: list
-//! Sessions, open one, read it live as a Turn runs, send a Prompt, and come
-//! back when its Server is replaced.
+//! Client that is neither the TUI nor the desktop app: its model lives on a
+//! thread of its own, and each event crosses to it and each reply back, as
+//! the desktop app's would. What it does is what the desktop app's first
+//! cut needs: list Sessions, open one, read it live as a Turn runs, send a
+//! Prompt, and come back when its Server is replaced.
 
 mod support;
 
@@ -161,6 +161,56 @@ async fn a_session_begun_from_the_landing_is_read_live() {
     client.stop().await;
 }
 
+/// What the reader does while an event is on its way to the model is carried
+/// out before the event's reply, in the order the model made them: an act
+/// standing where the reader stood before a Session was created never undoes
+/// that Session's being open, and its stream is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_act_made_before_an_event_is_taken_is_carried_out_before_its_reply() {
+    let server = TestServer::start("runtime-ordered").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let client = TestClient::start(server.connect().await, &workspace);
+    client
+        .until("the Client is connected", |held| {
+            held.model.settings_received().then_some(())
+        })
+        .await;
+
+    // Made on the Landing, as the model stands before it takes the Session
+    // the Server created.
+    client.act_ahead_of("created", |_| Vec::new());
+    let landing = workspace.clone();
+    client
+        .act(move |held| held.submit("Begin with the overlay", &landing))
+        .await;
+    let script = server.script_after(0).await;
+    client
+        .until("the created Session is open", |held| {
+            held.model.open().snapshot().map(|_| ())
+        })
+        .await;
+
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "On it.".to_owned(),
+            },
+        ],
+    );
+    client
+        .until("the new Session's stream is read", |held| {
+            held.messages()
+                .iter()
+                .any(|message| message.contains("On it."))
+                .then_some(())
+        })
+        .await;
+    client.stop().await;
+}
+
 /// A Client whose Server is replaced follows it to the new one: the Session
 /// it had open ends, as the TUI's does, and it lists, opens and reads it
 /// again from the Server now serving, and sends it a Prompt there.
@@ -241,5 +291,48 @@ async fn a_client_comes_back_when_its_server_is_replaced() {
                 .then_some(())
         })
         .await;
+    client.stop().await;
+}
+
+/// What the Client wants kept reaches the runtime on its replies: while it
+/// looks at something that moves of its own accord it is handed a tick each
+/// period, and once it no longer does, none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_is_ticked_only_while_it_wants_to_be() {
+    let server = TestServer::start("runtime-ticks").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let client = TestClient::start_with(
+        server.connect().await,
+        &workspace(&holder),
+        shaman_client_runtime::RuntimeTimings {
+            tick: std::time::Duration::from_millis(5),
+            ..shaman_client_runtime::RuntimeTimings::default()
+        },
+    );
+
+    client
+        .act(|held| {
+            held.ticking = true;
+            Vec::new()
+        })
+        .await;
+    client
+        .until("the Client is ticked", |held| {
+            (held.ticks >= 3).then_some(())
+        })
+        .await;
+
+    client
+        .act(|held| {
+            held.ticking = false;
+            Vec::new()
+        })
+        .await;
+    let stopped = client.read(|held| held.ticks).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        client.read(|held| held.ticks).await <= stopped + 1,
+        "no tick comes once the Client no longer wants them, but for one already on its way"
+    );
     client.stop().await;
 }

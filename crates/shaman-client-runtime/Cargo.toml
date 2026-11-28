@@ -31,7 +31,11 @@ shaman = { path = "../.." }
 # Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
 # executable without hashing the whole of it.
 shaman-build-id = { path = "../shaman-build-id" }
+# `SessionSubscription::fed_by`, a Session's stream fed by the test, which an attach the runtime's own tests answer carries.
+shaman-client = { path = "../shaman-client", features = ["test-support"] }
 # `ManagedClient::offline`, a Client of no Server, which the runtime's own tests ask what reaches no Server of.
 shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
+# `Session::for_tests`, which the Sessions the runtime's own tests hand over are built from.
+shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
 tempfile = "3.21.0"
 tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

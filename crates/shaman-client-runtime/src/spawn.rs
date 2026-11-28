@@ -54,12 +54,12 @@ pub(crate) enum Arrival {
     Answer(RuntimeEvent),
 }
 
-/// What a thumbnail fetch came to, the Client's picture made.
-pub(crate) struct PictureArrival<C: Client> {
+/// What a thumbnail fetch came to, the Client's drawable made.
+pub(crate) struct ThumbnailArrival<C: Client> {
     pub(crate) request: ThumbnailRequest,
     pub(crate) attachment_id: AttachmentId,
-    pub(crate) ask: C::PictureAsk,
-    pub(crate) picture: Option<C::Picture>,
+    pub(crate) at: C::DrawnAt,
+    pub(crate) drawable: Option<C::Drawable>,
 }
 
 pub(crate) enum SubmissionResult {
@@ -262,59 +262,56 @@ pub(crate) fn spawn_attachment_upload(
     });
 }
 
-/// Fetches an Attachment's bytes and has the Client make its picture of
-/// them, answering with it or with the failure that leaves the Attachment's
-/// dimmed line standing.
-pub(crate) fn spawn_picture<C: Client>(
+/// Fetches an Attachment's bytes and has the Client turn them into its
+/// thumbnail, answering with it or with the failure that leaves the
+/// Attachment's dimmed line standing.
+pub(crate) fn spawn_thumbnail<C: Client>(
     commands: SessionCommands,
     request: ThumbnailRequest,
     attachment_id: AttachmentId,
-    ask: C::PictureAsk,
-    pictures: UnboundedSender<PictureArrival<C>>,
+    at: C::DrawnAt,
+    thumbnails: UnboundedSender<ThumbnailArrival<C>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let fetched = commands.fetch_attachment(&attachment_id).await;
-        let answer = picture_answer::<C>(request, attachment_id, ask, fetched).await;
-        let _ = pictures.send(answer);
+        let answer = thumbnail_answer::<C>(request, attachment_id, at, fetched).await;
+        let _ = thumbnails.send(answer);
     })
 }
 
-/// What a thumbnail fetch answers once its bytes are in, or are not: the
-/// Client's picture, made on a blocking worker rather than the runtime's
-/// thread, or its failure, which is the Log's to record and no Notice's
-/// (ADR 0038). Either names the request that asked, which alone may take it.
-pub(crate) async fn picture_answer<C: Client>(
+/// What a thumbnail fetch answers once its bytes are in, or are not: what
+/// the Client turned them into, made on a blocking worker rather than the
+/// runtime's thread, or its failure, which is the Log's to record and no
+/// Notice's (ADR 0038). Either names the request that asked, which alone
+/// may take it, and what it was asked at, even where the worker failed.
+pub(crate) async fn thumbnail_answer<C: Client>(
     request: ThumbnailRequest,
     attachment_id: AttachmentId,
-    ask: C::PictureAsk,
+    at: C::DrawnAt,
     fetched: Result<(String, Vec<u8>)>,
-) -> PictureArrival<C> {
-    let (ask, made) = match fetched {
+) -> ThumbnailArrival<C> {
+    let made = match fetched {
         Ok((_, bytes)) => {
-            match tokio::task::spawn_blocking(move || {
-                let made = C::picture(&ask, bytes);
-                (ask, made)
-            })
-            .await
-            {
-                Ok((ask, made)) => (Some(ask), made),
-                Err(error) => (None, Err(anyhow::Error::from(error))),
-            }
+            let drawn_at = at.clone();
+            tokio::task::spawn_blocking(move || C::drawable(&drawn_at, bytes))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|made| made)
         }
-        Err(error) => (Some(ask), Err(error)),
+        Err(error) => Err(error),
     };
-    let picture = match made {
-        Ok(picture) => Some(picture),
+    let drawable = match made {
+        Ok(drawable) => Some(drawable),
         Err(error) => {
             tracing::warn!("could not make a thumbnail of attachment {attachment_id}: {error:#}");
             None
         }
     };
-    PictureArrival {
+    ThumbnailArrival {
         request,
         attachment_id,
-        ask: ask.expect("a picture's ask comes back from the worker that made it"),
-        picture,
+        at,
+        drawable,
     }
 }
 

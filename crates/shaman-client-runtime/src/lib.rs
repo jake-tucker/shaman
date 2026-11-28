@@ -2,22 +2,24 @@
 //! Server's streams, carries out what a Client's model asks of a Server,
 //! recovers, and keeps the timers that wake a Client. It stands over the
 //! model (`shaman-client-model`) and the managed Client
-//! (`shaman-managed-client`), and names tokio, and no terminal and no window.
+//! (`shaman-managed-client`), and names tokio, and no terminal and no Rune.
 //!
-//! It drives a model it does not hold, since a window's toolkit keeps its
-//! state on a thread of its own. [`Runtime::next`] hands its Client each
-//! [`Event`]; the Client applies it to its model where the model lives and
-//! hands back a [`Reply`], which [`Runtime::carry_out`] carries out. A Client
-//! whose model lives on another thread is driven by [`Runtime::run`]; the
-//! TUI, whose model is beside its loop, calls the two in that loop between
-//! reading its terminal and drawing, and tells the runtime what it wants
-//! kept ([`Wants`]) once it has drawn.
+//! It drives a model it does not hold, since the desktop app's toolkit
+//! keeps its state on a thread of its own. [`Runtime::next`] hands its Client
+//! each [`Event`] with a [`Ticket`]; the Client applies it to its model where
+//! the model lives and hands back a [`Reply`] naming that ticket, which
+//! [`Runtime::carry_out`] carries out, as it does a reply to what the reader
+//! did. A Client whose model lives on another thread is driven by
+//! [`Runtime::run`], its replies coming back on one route in the order its
+//! model made them; the TUI, whose model is beside its loop, calls the two in
+//! that loop between reading its terminal and drawing, and says what it
+//! wants kept ([`Wants`]) on the reply it makes once it has drawn.
 //!
 //! A Client supplies what only its platform can do ([`Client`]): reading the
 //! clipboard, opening a link, turning an image's bytes into something it can
 //! draw, and carrying out its own requests. Being handed an event is what
 //! wakes a Client to draw. What the runtime hands a Client of an image is
-//! its bytes, which the Client turns into its own picture.
+//! its bytes, which the Client turns into what it draws.
 //!
 //! What is carried out here is in three kinds of [`Ask`]: what the model's
 //! entrance asks ([`Ask::Model`]); what the runtime carries out of its own
@@ -39,7 +41,7 @@ mod spawn;
 mod tasks;
 mod timers;
 
-pub use asks::{Ask, Reply, RuntimeRequest, Standing, Wants};
-pub use client::{Client, Holder, Reach};
+pub use asks::{Ask, Reply, RuntimeRequest, Standing, Ticket, Wants};
+pub use client::{Client, OwnRequestContext};
 pub use events::{Event, RuntimeEvent};
 pub use runtime::{Runtime, RuntimeTimings};

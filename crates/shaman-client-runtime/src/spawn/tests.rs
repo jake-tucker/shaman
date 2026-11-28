@@ -13,10 +13,10 @@ use shaman_protocol::{
 
 use super::{
     SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
-    picture_answer, remote_failure_from_session_error, upload_failure_reason,
+    remote_failure_from_session_error, thumbnail_answer, upload_failure_reason,
     usage_metrics_refusal,
 };
-use crate::{Client, Reach, tasks::SessionTasks};
+use crate::{Client, OwnRequestContext, tasks::SessionTasks};
 
 fn refused(code: SessionErrorCode) -> anyhow::Error {
     anyhow::Error::new(SessionError {
@@ -174,17 +174,17 @@ fn a_remote_session_failure_says_the_remote_failed_for_good() {
     ));
 }
 
-/// A Client whose picture of an Attachment is its bytes' length, and which
-/// fails on bytes that are no picture.
+/// A Client that turns an image's bytes into their length, fails on bytes
+/// that are none, and panics, as a decoder may, on a lone zero byte.
 struct Counting;
 
 impl Client for Counting {
     type Request = ();
     type Answer = ();
-    type PictureAsk = &'static str;
-    type Picture = usize;
+    type DrawnAt = &'static str;
+    type Drawable = usize;
 
-    fn carry_out(&mut self, (): (), _: Reach<'_, ()>) {}
+    fn carry_out(&mut self, (): (), _: OwnRequestContext<'_, ()>) {}
 
     fn read_clipboard(&mut self, done: Box<dyn FnOnce(ClipboardRead) + Send>) {
         done(ClipboardRead::Empty);
@@ -192,32 +192,33 @@ impl Client for Counting {
 
     fn open_link(&mut self, _: &str) {}
 
-    fn picture(_: &&'static str, bytes: Vec<u8>) -> anyhow::Result<usize> {
-        if bytes.is_empty() {
-            anyhow::bail!("no picture");
+    fn drawable(_: &&'static str, bytes: Vec<u8>) -> anyhow::Result<usize> {
+        match bytes.as_slice() {
+            [] => anyhow::bail!("no image"),
+            [0] => panic!("the decoder fell over"),
+            _ => Ok(bytes.len()),
         }
-        Ok(bytes.len())
     }
 }
 
-/// The bytes fetched become the Client's picture of them, made by the
-/// Client, and a fetch refused or bytes that are no picture a failure;
-/// either way the answer names the request that asked and hands back what
-/// it asked for.
+/// The bytes fetched become what the Client draws, made by the Client, and
+/// a fetch refused, bytes that are no image, or a Client that falls over
+/// making it, a failure; whichever, the answer names the request that asked
+/// and hands back what it was asked at, so the thumbnail awaited is answered.
 #[tokio::test]
-async fn fetched_bytes_become_the_clients_picture_and_a_refused_or_unreadable_fetch_a_failure() {
+async fn fetched_bytes_become_what_the_client_draws_and_any_failure_still_answers() {
     let request = ThumbnailRequest::numbered(7);
     let id = AttachmentId::new("screenshot-hash");
 
-    let made = picture_answer::<Counting>(
+    let made = thumbnail_answer::<Counting>(
         request,
         id.clone(),
         "at 10x20",
-        Ok(("image/png".to_owned(), vec![0; 12])),
+        Ok(("image/png".to_owned(), vec![1; 12])),
     )
     .await;
     assert_eq!(
-        (made.request, made.attachment_id, made.ask, made.picture),
+        (made.request, made.attachment_id, made.at, made.drawable),
         (request, id.clone(), "at 10x20", Some(12))
     );
 
@@ -226,14 +227,15 @@ async fn fetched_bytes_become_the_clients_picture_and_a_refused_or_unreadable_fe
             "the fetched attachment is larger than an attachment may be"
         )),
         Ok(("image/png".to_owned(), Vec::new())),
+        Ok(("image/png".to_owned(), vec![0])),
     ] {
-        let failed = picture_answer::<Counting>(request, id.clone(), "at 10x20", fetched).await;
+        let failed = thumbnail_answer::<Counting>(request, id.clone(), "at 10x20", fetched).await;
         assert_eq!(
             (
                 failed.request,
                 failed.attachment_id,
-                failed.ask,
-                failed.picture
+                failed.at,
+                failed.drawable
             ),
             (request, id.clone(), "at 10x20", None)
         );

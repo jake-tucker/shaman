@@ -19,34 +19,47 @@ use shaman_protocol::{
 
 use crate::Client;
 
-/// What a Client hands back for an event, or for something its reader did:
-/// where it stands now, what to carry out, in order, and what it wants kept
+/// What a Client hands back, in the order its model made them: for an
+/// event, which it names by the [`Ticket`] the event was handed out with, or
+/// for something its reader did, which names none. Each says where the
+/// Client stands now, what to carry out, in order, and what it wants kept
 /// once that is carried out, where it says.
 ///
-/// Every event the runtime hands out is answered by one reply, the next the
-/// runtime is handed: an attach answered or a Session created is adopted by
-/// the Session that reply says is open.
+/// Every event the runtime hands out is answered by the reply naming its
+/// ticket, and only that reply settles what the event left: an attach
+/// answered or a Session created is adopted by the Session that reply says
+/// is open. A reply the reader's act made in the meantime settles nothing,
+/// whatever it says is open.
 pub struct Reply<C: Client> {
+    /// The event this reply answers, or `None` for a reader's act.
+    pub answers: Option<Ticket>,
     pub standing: Standing,
     pub asks: Vec<Ask<C>>,
-    /// What to keep, for a Client that says so with each reply; one that
-    /// says so once it has settled, as the TUI does once it has drawn, hands
-    /// it to [`crate::Runtime::keep`] instead.
+    /// What to keep as things now stand, for a Client that has settled: the
+    /// TUI says so once it has drawn.
     pub wants: Option<Wants>,
 }
 
 impl<C: Client> Reply<C> {
-    /// Nothing to carry out, the Client standing as `standing` says.
-    pub fn standing(standing: Standing) -> Self {
-        Self::asking(standing, [])
-    }
-
-    /// `asks`, the Client standing as `standing` says.
+    /// What the reader's act asks, the Client standing as `standing` says.
     pub fn asking(standing: Standing, asks: impl IntoIterator<Item = Ask<C>>) -> Self {
         Self {
+            answers: None,
             standing,
             asks: asks.into_iter().collect(),
             wants: None,
+        }
+    }
+
+    /// The answer to the event handed out with `ticket`.
+    pub fn answering(
+        ticket: Ticket,
+        standing: Standing,
+        asks: impl IntoIterator<Item = Ask<C>>,
+    ) -> Self {
+        Self {
+            answers: Some(ticket),
+            ..Self::asking(standing, asks)
         }
     }
 
@@ -56,6 +69,10 @@ impl<C: Client> Reply<C> {
         self
     }
 }
+
+/// Which event the runtime handed out, which the reply answering it names.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Ticket(pub(crate) u64);
 
 /// Where a Client stands, which the runtime reads a Server's answers by: an
 /// answer from a Server the Outlook has turned from is dropped, and a
@@ -76,14 +93,14 @@ pub enum Ask<C: Client> {
     /// listings, Workspaces, Skills, Attachments and the reads of a
     /// Session's context and a Server's metrics.
     Runtime(RuntimeRequest),
-    /// Fetch an Attachment's bytes from `origin` and have the Client make
-    /// what it draws them as, as `ask` says, answering with
-    /// [`crate::Event::Picture`] under `request`.
-    Picture {
+    /// Fetch an Attachment's bytes from `origin` and have the Client turn
+    /// them into what it draws as a thumbnail, at what `at` says, answering
+    /// with [`crate::Event::Thumbnail`] under `request`.
+    Thumbnail {
         request: ThumbnailRequest,
         origin: Outlook,
         attachment_id: AttachmentId,
-        ask: C::PictureAsk,
+        at: C::DrawnAt,
     },
     /// One of the Client's own requests, of a surface whose requests have
     /// not moved to the runtime, carried out by [`Client::carry_out`].
@@ -95,23 +112,23 @@ pub enum Ask<C: Client> {
 impl<C: Client> std::fmt::Debug for Ask<C>
 where
     C::Request: std::fmt::Debug,
-    C::PictureAsk: std::fmt::Debug,
+    C::DrawnAt: std::fmt::Debug,
 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Model(transition) => formatter.debug_tuple("Model").field(transition).finish(),
             Self::Runtime(request) => formatter.debug_tuple("Runtime").field(request).finish(),
-            Self::Picture {
+            Self::Thumbnail {
                 request,
                 origin,
                 attachment_id,
-                ask,
+                at,
             } => formatter
-                .debug_struct("Picture")
+                .debug_struct("Thumbnail")
                 .field("request", request)
                 .field("origin", origin)
                 .field("attachment_id", attachment_id)
-                .field("ask", ask)
+                .field("at", at)
                 .finish(),
             Self::Own(request) => formatter.debug_tuple("Own").field(request).finish(),
             Self::Exit => formatter.write_str("Exit"),
@@ -216,9 +233,9 @@ pub enum RuntimeRequest {
     OpenLink(String),
 }
 
-/// What a Client wants the runtime to keep as things stand, handed once it
-/// has settled (the TUI hands it each time round its loop, once it has
-/// drawn): the streams it follows and the timers that wake it.
+/// What a Client wants the runtime to keep as things stand, handed on a
+/// reply once it has settled (the TUI hands it each time round its loop,
+/// once it has drawn): the streams it follows and the timers that wake it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Wants {
     /// The Session the per-tree subscription of Subagents is asked

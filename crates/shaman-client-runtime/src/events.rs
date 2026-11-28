@@ -27,14 +27,14 @@ use crate::Client;
 pub enum Event<C: Client> {
     /// What a Server said, or what something the runtime carried out came to.
     Runtime(RuntimeEvent),
-    /// What a thumbnail fetch [`crate::Ask::Picture`] asked for came to: the
-    /// Client's picture of the Attachment's bytes, or `None` where the fetch
-    /// or the picture failed.
-    Picture {
+    /// What a thumbnail fetch [`crate::Ask::Thumbnail`] asked for came to:
+    /// what the Client turned the Attachment's bytes into, at what it asked,
+    /// or `None` where the fetch or the turning failed.
+    Thumbnail {
         request: ThumbnailRequest,
         attachment_id: AttachmentId,
-        ask: C::PictureAsk,
-        picture: Option<C::Picture>,
+        at: C::DrawnAt,
+        drawable: Option<C::Drawable>,
     },
     /// An answer to one of the Client's own requests.
     Own(C::Answer),
@@ -43,22 +43,22 @@ pub enum Event<C: Client> {
 impl<C: Client> std::fmt::Debug for Event<C>
 where
     C::Answer: std::fmt::Debug,
-    C::PictureAsk: std::fmt::Debug,
+    C::DrawnAt: std::fmt::Debug,
 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Runtime(event) => formatter.debug_tuple("Runtime").field(event).finish(),
-            Self::Picture {
+            Self::Thumbnail {
                 request,
                 attachment_id,
-                ask,
-                picture,
+                at,
+                drawable,
             } => formatter
-                .debug_struct("Picture")
+                .debug_struct("Thumbnail")
                 .field("request", request)
                 .field("attachment_id", attachment_id)
-                .field("ask", ask)
-                .field("made", &picture.is_some())
+                .field("at", at)
+                .field("made", &drawable.is_some())
                 .finish(),
             Self::Own(answer) => formatter.debug_tuple("Own").field(answer).finish(),
         }
@@ -75,11 +75,11 @@ pub enum RuntimeEvent {
         origin: Outlook,
         event: ManagedEvent,
     },
-    /// What the open Session's stream said of its Server's catalog as it
-    /// failed: that the Remote serving it failed for good, or that the
-    /// Session was deleted. It lands as the catalog's news would, the
-    /// catalog being behind it or never bringing it.
-    SessionStreamSaid {
+    /// The open Session's stream failed for good, saying why as `origin`'s
+    /// catalog would: the Remote serving it failed for good, or the Session
+    /// was deleted. It lands as the catalog's news would, the catalog being
+    /// behind it or never bringing it.
+    SessionStreamFailed {
         origin: Outlook,
         event: ManagedEvent,
     },

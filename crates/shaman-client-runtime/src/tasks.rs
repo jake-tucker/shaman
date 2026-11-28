@@ -369,6 +369,17 @@ impl SessionTasks {
         });
     }
 
+    /// Begins an attach of `reference` whose work `spawn` makes, for a test
+    /// that answers it by hand.
+    #[cfg(test)]
+    pub(crate) fn attach_with(
+        &mut self,
+        reference: SessionReference,
+        spawn: impl FnOnce(SessionReference, AttachOperationId) -> JoinHandle<()>,
+    ) {
+        self.session_attach.begin(reference, spawn);
+    }
+
     /// Whether a finished attach is still the one the reader is waiting
     /// on, forgetting it when it is.
     pub(crate) fn settle_attach(&mut self, operation: AttachOperationId) -> AttachOutcome {

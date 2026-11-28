@@ -15,14 +15,15 @@ use tokio::{
 };
 
 use crate::{
-    Ask, Client, Event, Holder, Reach, Reply, RuntimeEvent, RuntimeRequest, Standing, Wants,
+    Ask, Client, Event, OwnRequestContext, Reply, RuntimeEvent, RuntimeRequest, Standing, Ticket,
+    Wants,
     spawn::{
-        Arrival, PickerResult, PictureArrival, SessionOperation, SkillCatalogResult,
-        SubmissionResult, remote_failure_from_session_error, spawn_agent_selection_update,
+        Arrival, PickerResult, SessionOperation, SkillCatalogResult, SubmissionResult,
+        ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_insights_read,
-        spawn_landing_agent_selection_confirmation, spawn_picture, spawn_prompt_admission,
-        spawn_remotes_known, spawn_session_creation, spawn_session_operation, spawn_session_view,
+        spawn_landing_agent_selection_confirmation, spawn_prompt_admission, spawn_remotes_known,
+        spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
         spawn_usage_metrics_read,
     },
     tasks::SessionTasks,
@@ -64,8 +65,8 @@ pub struct Runtime<C: Client> {
     tasks: SessionTasks,
     arrivals: UnboundedSender<Arrival>,
     arrived: UnboundedReceiver<Arrival>,
-    pictures: UnboundedSender<PictureArrival<C>>,
-    pictured: UnboundedReceiver<PictureArrival<C>>,
+    thumbnails: UnboundedSender<ThumbnailArrival<C>>,
+    thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
     answers: UnboundedSender<C::Answer>,
     answered: UnboundedReceiver<C::Answer>,
     /// One grace period per Origin presently recovering, in the order they
@@ -79,8 +80,11 @@ pub struct Runtime<C: Client> {
     /// Armed only while the Client is ticking, so a Client still costs no
     /// wakeups (ADR 0009). Re-armed on every fire.
     tick: Option<Pin<Box<Sleep>>>,
-    /// What the event handed out last leaves for its reply to settle.
-    settling: Option<Settling>,
+    /// What the event handed out with the ticket beside it left for the
+    /// reply answering it to settle.
+    settling: Option<(Ticket, Settling)>,
+    /// How many events have been handed out, which numbers each ticket.
+    handed: u64,
 }
 
 /// What an event handed out leaves for the reply that answers it.
@@ -108,7 +112,7 @@ enum Source<C: Client> {
     Tick,
     Session(Option<Result<SessionEvent, SessionStreamError>>),
     Arrival(Option<Arrival>),
-    Picture(Option<PictureArrival<C>>),
+    Thumbnail(Option<ThumbnailArrival<C>>),
     Own(Option<C::Answer>),
 }
 
@@ -123,7 +127,7 @@ impl<C: Client> Runtime<C> {
         timings: RuntimeTimings,
     ) -> Self {
         let (arrivals, arrived) = unbounded_channel();
-        let (pictures, pictured) = unbounded_channel();
+        let (thumbnails, thumbnailed) = unbounded_channel();
         let (answers, answered) = unbounded_channel();
         Self {
             managed,
@@ -133,8 +137,8 @@ impl<C: Client> Runtime<C> {
             tasks: SessionTasks::default(),
             arrivals,
             arrived,
-            pictures,
-            pictured,
+            thumbnails,
+            thumbnailed,
             answers,
             answered,
             grace: Vec::new(),
@@ -142,6 +146,7 @@ impl<C: Client> Runtime<C> {
             tree_loading: None,
             tick: None,
             settling: None,
+            handed: 0,
         }
     }
 
@@ -165,12 +170,13 @@ impl<C: Client> Runtime<C> {
         &self.standing
     }
 
-    /// The next event to hand the Client. It is cancel safe: an event is
-    /// taken only as it is handed out.
+    /// The next event to hand the Client, with the ticket the reply that
+    /// answers it names. It is cancel safe: an event is taken only as it is
+    /// handed out.
     ///
     /// It fails where the managed Client stops, or the open Session's stream
     /// fails in a way no recovery mends.
-    pub async fn next(&mut self) -> Result<Event<C>> {
+    pub async fn next(&mut self) -> Result<(Ticket, Event<C>)> {
         loop {
             let source = tokio::select! {
                 event = self.managed.next() => Source::Lifecycle(event),
@@ -180,11 +186,11 @@ impl<C: Client> Runtime<C> {
                 () = wait_for_tick(&mut self.tick) => Source::Tick,
                 event = next_session_event(&mut self.tasks.subscription) => Source::Session(event),
                 arrival = self.arrived.recv() => Source::Arrival(arrival),
-                picture = self.pictured.recv() => Source::Picture(picture),
+                thumbnail = self.thumbnailed.recv() => Source::Thumbnail(thumbnail),
                 answer = self.answered.recv() => Source::Own(answer),
             };
             if let Some(event) = self.take(source)? {
-                return Ok(event);
+                return Ok(self.hand_out(event));
             }
         }
     }
@@ -192,7 +198,7 @@ impl<C: Client> Runtime<C> {
     /// An event of the open Session's stream that has already arrived, if
     /// any, taken exactly as [`Self::next`] would take it. A Client takes in
     /// a run of them at once this way, to draw them in one frame.
-    pub fn ready_session_event(&mut self) -> Result<Option<Event<C>>> {
+    pub fn ready_session_event(&mut self) -> Result<Option<(Ticket, Event<C>)>> {
         // An event can end the subscription — its stream ending, or the
         // Session it was for going — so it is looked up afresh each time.
         let Some(event) = self
@@ -203,49 +209,23 @@ impl<C: Client> Runtime<C> {
         else {
             return Ok(None);
         };
-        self.session_stream(event)
+        Ok(self
+            .session_stream(event)?
+            .map(|event| self.hand_out(event)))
     }
 
     /// Carries out what the Client replied, in order: first where it now
-    /// stands, which settles what the event it answers left — an attach
-    /// answered is adopted, and a Session created subscribed to, where the
-    /// Client has that Session open — then each ask, and last what it wants
-    /// kept, where it says. It breaks at [`Ask::Exit`], carrying out nothing
-    /// after it.
+    /// stands, which, where the reply answers the event that left it,
+    /// settles what that event left — an attach answered is adopted, and a
+    /// Session created subscribed to, where the Client has that Session open
+    /// — then each ask, and last what it wants kept, where it says. It breaks
+    /// at [`Ask::Exit`], carrying out nothing after it.
     pub fn carry_out(&mut self, reply: Reply<C>) -> ControlFlow<()> {
         self.standing = reply.standing;
-        match self.settling.take() {
-            Some(Settling::Attached {
-                reference,
-                subscription,
-            }) => {
-                if self.standing.session.as_ref() == Some(&reference) {
-                    self.tasks.adopt(subscription);
-                    self.tasks.abort_subscribing();
-                }
-            }
-            // A reader who left this creation for another Session is
-            // watching that one. Taking its stream away for a Session they
-            // are not in would be the late answer pulling them back by
-            // another route.
-            Some(Settling::Created {
-                outlook,
-                session_id,
-            }) if self
-                .standing
-                .session
-                .as_ref()
-                .map(|session| session.session_id)
-                == Some(session_id) =>
-            {
-                self.tasks.resubscribe(
-                    self.managed.session_commands_for(outlook.clone()),
-                    SessionReference::new(outlook, session_id),
-                    &self.arrivals,
-                );
-            }
-            Some(Settling::Created { .. }) => {}
-            None => {}
+        if let Some(answered) = reply.answers
+            && let Some((_, settling)) = self.settling.take_if(|(ticket, _)| *ticket == answered)
+        {
+            self.settle(settling);
         }
         for ask in reply.asks {
             self.ask(ask)?;
@@ -256,59 +236,40 @@ impl<C: Client> Runtime<C> {
         ControlFlow::Continue(())
     }
 
-    /// Keeps the streams the Client follows and the timers that wake it to
-    /// what it now wants.
-    pub fn keep(&mut self, wants: &Wants) {
-        if let Some(request) = &wants.skills {
-            let outlook = self.standing.outlook.clone();
-            self.tasks.list_skills_if_needed(
-                self.managed.session_commands_for(outlook.clone()),
-                outlook,
-                request.clone(),
-                &self.arrivals,
-            );
-        }
-        self.tasks
-            .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
-        self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
-        sync_reconnect_grace(
-            &mut self.grace,
-            &wants.awaiting_grace,
-            self.timings.reconnect_grace,
-        );
-        sync_deadline(&mut self.opening_loading, wants.opening_loading);
-        sync_deadline(&mut self.tree_loading, wants.tree_loading);
-        if !wants.ticking {
-            self.tick = None;
-        } else if self.tick.is_none() {
-            self.tick = Some(Box::pin(tokio::time::sleep(self.timings.tick)));
-        }
-    }
-
-    /// Drives the runtime for a Client whose model lives where `holder`
-    /// reaches it: each event is handed to it and its reply carried out, and
-    /// each reply the Client makes of its own accord, for something its
-    /// reader did, is carried out as it comes on `acts`. It ends when the
-    /// holder or a reply says so, or `acts` closes.
+    /// Drives the runtime for a Client whose model lives elsewhere: each
+    /// event is handed to it through `hand`, which answers whether the model
+    /// is still there to take it, and every reply its model makes — to an
+    /// event, or for something its reader did — comes back on `replies`, one
+    /// route, in the order the model made them, and is carried out in that
+    /// order. No event is handed out while the one before it is unanswered,
+    /// so what an event leaves is settled by its own reply. It ends when
+    /// `hand` says the model is gone, a reply says so, or `replies` closes.
     pub async fn run(
         mut self,
-        mut holder: impl Holder<C>,
-        mut acts: UnboundedReceiver<Reply<C>>,
+        mut hand: impl FnMut(Ticket, Event<C>) -> bool,
+        mut replies: UnboundedReceiver<Reply<C>>,
     ) -> Result<()> {
+        let mut unanswered = None;
         let ended = loop {
             let flow = tokio::select! {
-                event = self.next() => {
-                    let event = match event {
-                        Ok(event) => event,
-                        Err(error) => break Err(error),
-                    };
-                    match holder.apply(event).await {
-                        Some(reply) => self.carry_out(reply),
-                        None => ControlFlow::Break(()),
+                handed = self.next(), if unanswered.is_none() => match handed {
+                    Ok((ticket, event)) => {
+                        unanswered = Some(ticket);
+                        if hand(ticket, event) {
+                            ControlFlow::Continue(())
+                        } else {
+                            ControlFlow::Break(())
+                        }
                     }
-                }
-                reply = acts.recv() => match reply {
-                    Some(reply) => self.carry_out(reply),
+                    Err(error) => break Err(error),
+                },
+                reply = replies.recv() => match reply {
+                    Some(reply) => {
+                        if reply.answers.is_some() && reply.answers == unanswered {
+                            unanswered = None;
+                        }
+                        self.carry_out(reply)
+                    }
                     None => ControlFlow::Break(()),
                 },
             };
@@ -348,12 +309,91 @@ impl<C: Client> Runtime<C> {
     /// [`Self::next`] takes it, or `None` where no stream is held: for a test
     /// whose managed Client reports no lifecycle.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn next_session_event_for_tests(&mut self) -> Result<Option<Event<C>>> {
+    pub async fn next_session_event_for_tests(&mut self) -> Result<Option<(Ticket, Event<C>)>> {
         let Some(subscription) = self.tasks.subscription.as_mut() else {
             return Ok(None);
         };
         let event = subscription.next().await;
-        self.session_stream(event)
+        Ok(self
+            .session_stream(event)?
+            .map(|event| self.hand_out(event)))
+    }
+
+    /// Numbers `event` as it is handed out.
+    fn hand_out(&mut self, event: Event<C>) -> (Ticket, Event<C>) {
+        self.handed = self.handed.wrapping_add(1);
+        (Ticket(self.handed), event)
+    }
+
+    /// The ticket the event being taken will be handed out with.
+    fn ticket_ahead(&self) -> Ticket {
+        Ticket(self.handed.wrapping_add(1))
+    }
+
+    /// Settles what an answered event left, as the reply answering it says
+    /// the Client stands.
+    fn settle(&mut self, settling: Settling) {
+        match settling {
+            Settling::Attached {
+                reference,
+                subscription,
+            } => {
+                if self.standing.session.as_ref() == Some(&reference) {
+                    self.tasks.adopt(subscription);
+                    self.tasks.abort_subscribing();
+                }
+            }
+            // A reader who left this creation for another Session is
+            // watching that one. Taking its stream away for a Session they
+            // are not in would be the late answer pulling them back by
+            // another route.
+            Settling::Created {
+                outlook,
+                session_id,
+            } => {
+                let open = self
+                    .standing
+                    .session
+                    .as_ref()
+                    .map(|session| session.session_id);
+                if open == Some(session_id) {
+                    self.tasks.resubscribe(
+                        self.commands_for(outlook.clone()),
+                        SessionReference::new(outlook, session_id),
+                        &self.arrivals,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Keeps the streams the Client follows and the timers that wake it to
+    /// what it now wants.
+    fn keep(&mut self, wants: &Wants) {
+        if let Some(request) = &wants.skills {
+            let outlook = self.standing.outlook.clone();
+            self.tasks.list_skills_if_needed(
+                self.commands_for(outlook.clone()),
+                outlook,
+                request.clone(),
+                &self.arrivals,
+            );
+        }
+        self.tasks
+            .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
+        self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
+        sync_reconnect_grace(
+            &mut self.grace,
+            &wants.awaiting_grace,
+            self.timings.reconnect_grace,
+        );
+        sync_deadline(&mut self.opening_loading, wants.opening_loading);
+        sync_deadline(&mut self.tree_loading, wants.tree_loading);
+        if !wants.ticking {
+            self.tick = None;
+        } else if self.tick.is_none() {
+            self.tick = Some(Box::pin(tokio::time::sleep(self.timings.tick)));
+        }
     }
 
     fn commands_for(&self, outlook: Outlook) -> SessionCommands {
@@ -387,13 +427,14 @@ impl<C: Client> Runtime<C> {
                 let arrival = arrival.ok_or_else(|| anyhow!("runtime task channel stopped"))?;
                 self.arrival(arrival)
             }
-            Source::Picture(picture) => {
-                let picture = picture.ok_or_else(|| anyhow!("thumbnail task channel stopped"))?;
-                Some(Event::Picture {
-                    request: picture.request,
-                    attachment_id: picture.attachment_id,
-                    ask: picture.ask,
-                    picture: picture.picture,
+            Source::Thumbnail(thumbnail) => {
+                let thumbnail =
+                    thumbnail.ok_or_else(|| anyhow!("thumbnail task channel stopped"))?;
+                Some(Event::Thumbnail {
+                    request: thumbnail.request,
+                    attachment_id: thumbnail.attachment_id,
+                    at: thumbnail.at,
+                    drawable: thumbnail.drawable,
                 })
             }
             Source::Own(answer) => {
@@ -433,7 +474,7 @@ impl<C: Client> Runtime<C> {
             Some(Ok(event)) => RuntimeEvent::Session(event),
             Some(Err(error)) => {
                 if let Some(event) = remote_failure_from_session_error(&error) {
-                    RuntimeEvent::SessionStreamSaid {
+                    RuntimeEvent::SessionStreamFailed {
                         origin: self.standing.outlook.clone(),
                         event,
                     }
@@ -442,7 +483,7 @@ impl<C: Client> Runtime<C> {
                     // now. Its news lands as the catalog's would: the
                     // catalog may be behind it, or never bring it at all.
                     self.tasks.end_subscription();
-                    RuntimeEvent::SessionStreamSaid {
+                    RuntimeEvent::SessionStreamFailed {
                         origin: self.standing.outlook.clone(),
                         event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
                     }
@@ -561,10 +602,13 @@ impl<C: Client> Runtime<C> {
                 if outlook != &answered {
                     return None;
                 }
-                self.settling = Some(Settling::Created {
-                    outlook: answered,
-                    session_id: snapshot.session.id,
-                });
+                self.settling = Some((
+                    self.ticket_ahead(),
+                    Settling::Created {
+                        outlook: answered,
+                        session_id: snapshot.session.id,
+                    },
+                ));
                 RuntimeEvent::SessionCreated(snapshot)
             }
             SubmissionResult::PromptAdmitted { session, prompt_id } => {
@@ -692,10 +736,13 @@ impl<C: Client> Runtime<C> {
                 if !self.tasks.settle_attach(operation).is_current() {
                     return None;
                 }
-                self.settling = Some(Settling::Attached {
-                    reference: reference.clone(),
-                    subscription,
-                });
+                self.settling = Some((
+                    self.ticket_ahead(),
+                    Settling::Attached {
+                        reference: reference.clone(),
+                        subscription,
+                    },
+                ));
                 RuntimeEvent::SessionAttached {
                     reference,
                     snapshot,
@@ -719,24 +766,24 @@ impl<C: Client> Runtime<C> {
             Ask::Exit => return ControlFlow::Break(()),
             Ask::Model(transition) => self.model(transition),
             Ask::Runtime(request) => self.runtime(request),
-            Ask::Picture {
+            Ask::Thumbnail {
                 request,
                 origin,
                 attachment_id,
-                ask,
+                at,
             } => {
-                let task = spawn_picture::<C>(
+                let task = spawn_thumbnail::<C>(
                     self.commands_for(origin),
                     request,
                     attachment_id,
-                    ask,
-                    self.pictures.clone(),
+                    at,
+                    self.thumbnails.clone(),
                 );
                 self.tasks.fetch_thumbnail(request, task);
             }
             Ask::Own(request) => self.client.carry_out(
                 request,
-                Reach::new(&self.managed, &self.standing, &self.answers),
+                OwnRequestContext::new(&self.managed, &self.standing, &self.answers),
             ),
         }
         ControlFlow::Continue(())
@@ -858,7 +905,7 @@ impl<C: Client> Runtime<C> {
             ),
             RuntimeRequest::Attach(reference) => {
                 self.tasks.attach(
-                    self.managed.session_commands_for(reference.origin.clone()),
+                    self.commands_for(reference.origin.clone()),
                     reference,
                     &self.arrivals,
                 );
@@ -904,7 +951,7 @@ impl<C: Client> Runtime<C> {
                 self.tasks.reset_workspace_resolutions();
             }
             RuntimeRequest::RefreshSkills { outlook, request } => self.tasks.refresh_skills(
-                self.managed.session_commands_for(outlook.clone()),
+                self.commands_for(outlook.clone()),
                 outlook,
                 request,
                 &self.arrivals,
@@ -915,7 +962,7 @@ impl<C: Client> Runtime<C> {
                 request_id,
                 request,
             } => self.tasks.resolve_workspace(
-                self.managed.session_commands_for(outlook.clone()),
+                self.commands_for(outlook.clone()),
                 outlook,
                 surface,
                 request_id,
@@ -926,7 +973,7 @@ impl<C: Client> Runtime<C> {
                 outlook,
                 request_id,
             } => self.tasks.resolve_sidekick_workspace(
-                self.managed.session_commands_for(outlook.clone()),
+                self.commands_for(outlook.clone()),
                 outlook,
                 request_id,
                 &self.arrivals,
@@ -1014,3 +1061,6 @@ async fn next_session_event(
         None => pending().await,
     }
 }
+
+#[cfg(test)]
+mod tests;

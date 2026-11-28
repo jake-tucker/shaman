@@ -37,7 +37,8 @@ use ratatui::{
 };
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_runtime::{
-    Ask, Event, Reply, Runtime, RuntimeEvent, RuntimeRequest, RuntimeTimings, Standing, Wants,
+    Ask, Event, Reply, Runtime, RuntimeEvent, RuntimeRequest, RuntimeTimings, Standing, Ticket,
+    Wants,
 };
 use termina::Terminal as _;
 
@@ -50,7 +51,7 @@ use crate::terminal::{
     CellSize, GraphicsReply, TerminalEvents, TerminalFacts, TerminalInput, request_terminal_colors,
 };
 use own::{
-    ModelPickerResult, PairingResult, SubmissionResult, ThumbnailAsk, TuiAnswer, TuiClient,
+    ModelPickerResult, OwnSubmissionResult, PairingResult, ThumbnailAsk, TuiAnswer, TuiClient,
     TuiRequest,
 };
 
@@ -181,6 +182,7 @@ async fn run_loop(
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
+        let mut after_frame = Vec::new();
         if run.needs_redraw && run.application.first_frame_ready() {
             draw_frame(
                 terminal,
@@ -189,10 +191,10 @@ async fn run_loop(
             )?;
             run.needs_redraw = false;
             // A frame is what learns which thumbnails a strip in view needs.
-            run.fetch_wanted_thumbnails();
+            run.fetch_wanted_thumbnails(&mut after_frame);
             // And whether a Notice could be shown, which is when one of a
             // Relay needing a login is claimed of the Server.
-            run.claim_relay_notices();
+            run.claim_relay_notices(&mut after_frame);
         }
         // The terminal reports the pointer's every move only while a list on
         // screen follows it; one that cannot leaves such lists to clicks.
@@ -206,7 +208,7 @@ async fn run_loop(
         // Rendering records which animation is actually visible, including a
         // Working Indicator that may have scrolled out of the viewport, so
         // what the runtime keeps is told it once the frame is drawn.
-        run.keep();
+        run.keep(after_frame);
         sync_caret_blink(&mut run.caret_blink, run.application.caret_blink_deadline());
         run.sync_composer_top_change();
         // Every arm reports through ControlFlow so the events that can end
@@ -217,8 +219,11 @@ async fn run_loop(
                 copy_to_terminal(&mut TerminalOutput(terminal.backend_mut()), &text);
                 ControlFlow::Continue(())
             }
-            event = run.runtime.next() => run.receive(event?)?,
-            () = wait_for_deadline(&mut run.caret_blink) => {
+            handed = run.runtime.next() => {
+                let (ticket, event) = handed?;
+                run.receive(Some(ticket), event)?
+            }
+            () = wait_for_caret_blink(&mut run.caret_blink) => {
                 // The frame reads the caret's phase off the presentation
                 // clock, so the wakeup only has to draw it.
                 run.caret_blink = None;
@@ -375,10 +380,10 @@ impl RunLoop {
     /// woken the loop itself.
     fn take_ready_session_events(&mut self) -> Result<ControlFlow<Exit>> {
         for _ in 0..SESSION_EVENT_BATCH {
-            let Some(event) = self.runtime.ready_session_event()? else {
+            let Some((ticket, event)) = self.runtime.ready_session_event()? else {
                 break;
             };
-            let step = self.receive(event)?;
+            let step = self.receive(Some(ticket), event)?;
             if step.is_break() {
                 return Ok(step);
             }
@@ -442,9 +447,10 @@ impl RunLoop {
         Ok(self.dispatch_transition(transition))
     }
 
-    /// What the runtime is to keep as the Application now stands: the
-    /// streams it follows and the timers that wake it.
-    fn keep(&mut self) {
+    /// Hands the runtime what the frame just drawn asks, and what it is to
+    /// keep as the Application now stands: the streams it follows and the
+    /// timers that wake it.
+    fn keep(&mut self, after_frame: Vec<TuiAsk>) {
         let application = &self.application;
         let wants = Wants {
             subagent_tree: application.subagent_tree_request(),
@@ -457,7 +463,8 @@ impl RunLoop {
             tree_loading: application.subagent_tree_loading_deadline(),
             ticking: application.wants_spinner(),
         };
-        self.runtime.keep(&wants);
+        let reply = Reply::asking(standing_of(application), after_frame).wanting(wants);
+        let _ = self.runtime.carry_out(reply);
     }
 
     /// Hands the runtime `asks` to carry out, with where the Application now
@@ -527,11 +534,11 @@ impl RunLoop {
                 attachment_id,
                 cell_size,
                 protocol,
-            } => asks.push(Ask::Picture {
+            } => asks.push(Ask::Thumbnail {
                 request,
                 origin,
                 attachment_id,
-                ask: ThumbnailAsk {
+                at: ThumbnailAsk {
                     cell_size,
                     protocol,
                 },
@@ -740,34 +747,31 @@ impl RunLoop {
     /// Claims of the Server each Notice of a Relay needing a login the Client
     /// has heard asked for, once a frame that could show it is drawn, to
     /// raise it where the Server gives it this Client.
-    fn claim_relay_notices(&mut self) {
-        let mut asks: Vec<TuiAsk> = self
-            .application
-            .take_offer_notice_claims()
-            .into_iter()
-            .map(|id| Ask::Own(TuiRequest::ClaimOfferNotice(id)))
-            .collect();
+    fn claim_relay_notices(&mut self, asks: &mut Vec<TuiAsk>) {
+        asks.extend(
+            self.application
+                .take_offer_notice_claims()
+                .into_iter()
+                .map(|id| Ask::Own(TuiRequest::ClaimOfferNotice(id))),
+        );
         asks.extend(
             self.application
                 .take_relay_notice_claims()
                 .into_iter()
                 .map(|(address, lapse)| Ask::Own(TuiRequest::ClaimRelayNotice { address, lapse })),
         );
-        let _ = self.carry_out(asks);
     }
 
     /// Fetches every thumbnail the frame just drawn wanted and none is held
     /// or coming for.
-    fn fetch_wanted_thumbnails(&mut self) {
-        let mut asks = Vec::new();
+    fn fetch_wanted_thumbnails(&mut self, asks: &mut Vec<TuiAsk>) {
         loop {
             let transition = self.application.take_attachment_fetch();
             if transition == ApplicationTransition::Continue {
-                break;
+                return;
             }
-            self.asks_for(transition, &mut asks);
+            self.asks_for(transition, asks);
         }
-        let _ = self.carry_out(asks);
     }
 
     /// Takes the Client's current Workspace along with a Move the open Session
@@ -855,22 +859,22 @@ impl RunLoop {
         ControlFlow::Continue(())
     }
 
-    /// Hands the Application one event the runtime handed out, and the
-    /// runtime what it came to.
-    fn receive(&mut self, event: TuiEvent) -> Result<ControlFlow<Exit>> {
+    /// Hands the Application one event the runtime handed out with `ticket`,
+    /// and the runtime what it came to, answering that ticket.
+    fn receive(&mut self, ticket: Option<Ticket>, event: TuiEvent) -> Result<ControlFlow<Exit>> {
         let mut asks = Vec::new();
         let mut exit = Exit::Now;
         match event {
             Event::Runtime(event) => self.receive_runtime(event, &mut asks, &mut exit)?,
-            Event::Picture {
+            Event::Thumbnail {
                 request,
                 attachment_id,
-                ask,
-                picture,
+                at,
+                drawable,
             } => {
                 self.needs_redraw = true;
-                let cell_size = ask.cell_size;
-                let answer = match picture {
+                let cell_size = at.cell_size;
+                let answer = match drawable {
                     Some(thumbnail) => ApplicationEvent::AttachmentThumbnail {
                         request,
                         attachment_id,
@@ -888,7 +892,12 @@ impl RunLoop {
             }
             Event::Own(answer) => self.receive_own(answer, &mut asks)?,
         }
-        Ok(match self.carry_out(asks) {
+        let standing = standing_of(&self.application);
+        let reply = match ticket {
+            Some(ticket) => Reply::answering(ticket, standing, asks),
+            None => Reply::asking(standing, asks),
+        };
+        Ok(match self.runtime.carry_out(reply) {
             ControlFlow::Continue(()) => ControlFlow::Continue(()),
             ControlFlow::Break(()) => ControlFlow::Break(exit),
         })
@@ -914,7 +923,7 @@ impl RunLoop {
             }
             // The stream is finished, or its Remote is; either way what it
             // said lands as the catalog's news would, and is drawn.
-            RuntimeEvent::SessionStreamSaid { origin, event } => {
+            RuntimeEvent::SessionStreamFailed { origin, event } => {
                 self.needs_redraw = true;
                 self.receive_origin_catalog(origin, event, asks)?;
             }
@@ -1305,12 +1314,12 @@ impl RunLoop {
 
     fn receive_submission(
         &mut self,
-        submission: SubmissionResult,
+        submission: OwnSubmissionResult,
         asks: &mut Vec<TuiAsk>,
     ) -> Result<()> {
         self.needs_redraw = true;
         match submission {
-            SubmissionResult::CheckoutRemoval {
+            OwnSubmissionResult::CheckoutRemoval {
                 outlook,
                 request_id,
                 result,
@@ -1320,7 +1329,7 @@ impl RunLoop {
                         .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
                 }
             }
-            SubmissionResult::QuestionnaireReconciled {
+            OwnSubmissionResult::QuestionnaireReconciled {
                 session,
                 id,
                 snapshot,
@@ -1335,7 +1344,7 @@ impl RunLoop {
                     },
                 )?;
             }
-            SubmissionResult::ApprovalReconciled {
+            OwnSubmissionResult::ApprovalReconciled {
                 session,
                 id,
                 snapshot,
@@ -1349,8 +1358,8 @@ impl RunLoop {
                         error,
                     })?;
             }
-            SubmissionResult::OperationSucceeded => {}
-            SubmissionResult::SessionSettled(session) => {
+            OwnSubmissionResult::OperationSucceeded => {}
+            OwnSubmissionResult::SessionSettled(session) => {
                 if self.application.session_reference().as_ref() == Some(&session) {
                     self.apply(
                         ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -1360,7 +1369,7 @@ impl RunLoop {
                     )?;
                 }
             }
-            SubmissionResult::OperationFailed {
+            OwnSubmissionResult::OperationFailed {
                 session,
                 asked_from,
                 error,
@@ -1371,7 +1380,7 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
-            SubmissionResult::SessionDeletionFailed { session, error } => {
+            OwnSubmissionResult::SessionDeletionFailed { session, error } => {
                 if self.application.outlook() != &session.origin {
                     return Ok(());
                 }
@@ -1382,14 +1391,14 @@ impl RunLoop {
                     })?;
             }
             // A pin landing may finish Onboarding, which marks the Server.
-            SubmissionResult::SettingMutated { request } => {
+            OwnSubmissionResult::SettingMutated { request } => {
                 self.apply(ApplicationEvent::SettingMutated { request }, asks)?;
             }
-            SubmissionResult::SettingMutationFailed { request, error } => {
+            OwnSubmissionResult::SettingMutationFailed { request, error } => {
                 self.application
                     .handle_event(ApplicationEvent::SettingMutationFailed { request, error })?;
             }
-            SubmissionResult::WorkspaceIconSetFailed { origin, error } => {
+            OwnSubmissionResult::WorkspaceIconSetFailed { origin, error } => {
                 if self.application.outlook() != &origin {
                     return Ok(());
                 }
@@ -1398,19 +1407,19 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
-            SubmissionResult::RemoteIconSet { name, icon } => {
+            OwnSubmissionResult::RemoteIconSet { name, icon } => {
                 self.application
                     .handle_event(ApplicationEvent::RemoteIconSet { name, icon })?;
             }
             // A Remote's Icon is no Session's, so whichever is open says so,
             // whichever way the Outlook is turned: the Icon is the local
             // Server's to keep.
-            SubmissionResult::RemoteIconSetFailed { error } => {
+            OwnSubmissionResult::RemoteIconSetFailed { error } => {
                 let asked_from = self.application.session_reference();
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
-            SubmissionResult::WorkspaceDescriptionSaved {
+            OwnSubmissionResult::WorkspaceDescriptionSaved {
                 origin,
                 workspace_id,
             } => {
@@ -1420,7 +1429,7 @@ impl RunLoop {
                         workspace_id,
                     })?;
             }
-            SubmissionResult::WorkspaceDescriptionSetFailed {
+            OwnSubmissionResult::WorkspaceDescriptionSetFailed {
                 origin,
                 workspace_id,
                 error,
@@ -1631,9 +1640,9 @@ fn sync_caret_blink(
     *armed = Some((wanted, Box::pin(tokio::time::sleep_until(wanted.into()))));
 }
 
-async fn wait_for_deadline(delay: &mut Option<(Instant, Pin<Box<tokio::time::Sleep>>)>) {
-    match delay {
-        Some((_, delay)) => delay.as_mut().await,
+async fn wait_for_caret_blink(blink: &mut Option<(Instant, Pin<Box<tokio::time::Sleep>>)>) {
+    match blink {
+        Some((_, blink)) => blink.as_mut().await,
         None => pending().await,
     }
 }
@@ -3928,10 +3937,10 @@ mod thumbnail_tests {
     /// line standing.
     #[test]
     fn fetched_bytes_become_a_thumbnail_and_undecodable_ones_a_failure() {
-        let thumbnail = TuiClient::picture(&ASK, png()).expect("a PNG makes a thumbnail");
+        let thumbnail = TuiClient::drawable(&ASK, png()).expect("a PNG makes a thumbnail");
         assert_eq!((thumbnail.columns(), thumbnail.rows()), (12, 6));
 
-        assert!(TuiClient::picture(&ASK, b"\x89PNG\r\n\x1a\ntruncated".to_vec()).is_err());
+        assert!(TuiClient::drawable(&ASK, b"\x89PNG\r\n\x1a\ntruncated".to_vec()).is_err());
     }
 
     /// Switching scope gives up the fetch asked for the scope left: the
@@ -4578,7 +4587,9 @@ mod ready_event_tests {
 
     /// The next event of the run loop's Session stream, taken as the runtime
     /// takes it, until it holds no stream.
-    async fn next_session_event(run: &mut RunLoop) -> Option<super::TuiEvent> {
+    async fn next_session_event(
+        run: &mut RunLoop,
+    ) -> Option<(shaman_client_runtime::Ticket, super::TuiEvent)> {
         tokio::time::timeout(
             Duration::from_secs(10),
             run.runtime.next_session_event_for_tests(),
@@ -4700,9 +4711,9 @@ mod ready_event_tests {
             .expect("attach the session");
         run.runtime.adopt_for_tests(subscription);
 
-        while let Some(event) = next_session_event(&mut run).await {
+        while let Some((ticket, event)) = next_session_event(&mut run).await {
             let step = run
-                .receive(event)
+                .receive(Some(ticket), event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }
@@ -4719,10 +4730,13 @@ mod ready_event_tests {
 
         // The catalog catches up afterwards, with nothing left to do.
         let step = run
-            .receive(Event::Runtime(RuntimeEvent::Catalog {
-                origin: Outlook::Local,
-                event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
-            }))
+            .receive(
+                None,
+                Event::Runtime(RuntimeEvent::Catalog {
+                    origin: Outlook::Local,
+                    event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
+                }),
+            )
             .expect("the catalog's word of the deletion lands");
         assert_eq!(step, ControlFlow::Continue(()));
         assert_eq!(
@@ -4757,9 +4771,9 @@ mod ready_event_tests {
         assert!(hydration.is_ok(), "the session left behind was read once");
         run.runtime.adopt_for_tests(subscription);
 
-        while let Some(event) = next_session_event(&mut run).await {
+        while let Some((ticket, event)) = next_session_event(&mut run).await {
             let step = run
-                .receive(event)
+                .receive(Some(ticket), event)
                 .expect("a session's deletion does not end the client");
             assert_eq!(step, ControlFlow::Continue(()));
         }

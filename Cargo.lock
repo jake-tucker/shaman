@@ -5671,6 +5671,7 @@ dependencies = [
  "futures-util",
  "shaman",
  "shaman-build-id",
+ "shaman-client",
  "shaman-client-model",
  "shaman-managed-client",
  "shaman-protocol",

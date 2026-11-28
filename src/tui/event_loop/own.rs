@@ -11,7 +11,7 @@ use std::{collections::HashMap, future::Future, time::Duration};
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use shaman_client_runtime::{Client, Reach, Standing};
+use shaman_client_runtime::{Client, OwnRequestContext, Standing};
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
 use crate::{
@@ -85,7 +85,7 @@ pub(super) enum TuiRequest {
 /// What one of the TUI's own requests answered.
 #[derive(Debug)]
 pub(super) enum TuiAnswer {
-    Submission(SubmissionResult),
+    Submission(OwnSubmissionResult),
     Pairing(PairingResult),
     Models(ModelPickerResult),
     /// What an Origin answered the rename dialog.
@@ -115,9 +115,9 @@ impl<T> Clone for Answers<T> {
 }
 
 impl<T> Answers<T> {
-    fn to(reach: &Reach<'_, TuiAnswer>, answer: fn(T) -> TuiAnswer) -> Self {
+    fn to(context: &OwnRequestContext<'_, TuiAnswer>, answer: fn(T) -> TuiAnswer) -> Self {
         Self {
-            sender: reach.answers(),
+            sender: context.answers(),
             answer,
         }
     }
@@ -131,24 +131,24 @@ impl<T> Answers<T> {
 impl Client for TuiClient {
     type Request = TuiRequest;
     type Answer = TuiAnswer;
-    type PictureAsk = ThumbnailAsk;
-    type Picture = crate::tui::Thumbnail;
+    type DrawnAt = ThumbnailAsk;
+    type Drawable = crate::tui::Thumbnail;
 
-    fn carry_out(&mut self, request: TuiRequest, reach: Reach<'_, TuiAnswer>) {
+    fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
-            TuiRequest::Transition(transition) => self.transition(transition, &reach),
+            TuiRequest::Transition(transition) => self.transition(transition, &context),
             TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
-                reach.managed.administration(),
+                context.managed.administration(),
                 id,
                 self.notice_claimant,
-                Answers::to(&reach, TuiAnswer::Relay),
+                Answers::to(&context, TuiAnswer::Relay),
             ),
             TuiRequest::ClaimRelayNotice { address, lapse } => spawn_relay_notice_claim(
-                reach.managed.administration(),
+                context.managed.administration(),
                 address,
                 lapse,
                 self.notice_claimant,
-                Answers::to(&reach, TuiAnswer::Relay),
+                Answers::to(&context, TuiAnswer::Relay),
             ),
             TuiRequest::KeepTitleProposal(awaited) => {
                 if let Some((_, task)) = self
@@ -170,7 +170,8 @@ impl Client for TuiClient {
                     | ModelPickerResult::Failed { request, .. } => (request, true),
                 };
                 if settled || request.outlook() != &standing.outlook {
-                    finish_listing(&mut self.listing_models, request);
+                    self.listing_models
+                        .take_if(|(listing, _)| listing == request);
                 }
             }
             TuiAnswer::Renamed(ApplicationEvent::TitleProposed { request, .. }) => {
@@ -204,8 +205,8 @@ impl Client for TuiClient {
         }
     }
 
-    fn picture(ask: &ThumbnailAsk, bytes: Vec<u8>) -> Result<crate::tui::Thumbnail> {
-        crate::tui::Thumbnail::decode(&bytes, ask.cell_size, ask.protocol)
+    fn drawable(at: &ThumbnailAsk, bytes: Vec<u8>) -> Result<crate::tui::Thumbnail> {
+        crate::tui::Thumbnail::decode(&bytes, at.cell_size, at.protocol)
     }
 
     fn shutdown(&mut self) {
@@ -216,18 +217,22 @@ impl Client for TuiClient {
 impl TuiClient {
     /// Carries out a transition of a surface whose requests are still the
     /// TUI's.
-    fn transition(&mut self, transition: ApplicationTransition, reach: &Reach<'_, TuiAnswer>) {
-        let managed = reach.managed;
-        let outlook = || reach.standing.outlook.clone();
-        let submissions = || Answers::to(reach, TuiAnswer::Submission);
-        let pairing = || Answers::to(reach, TuiAnswer::Pairing);
-        let relays = || Answers::to(reach, TuiAnswer::Relay);
-        let renames = || Answers::to(reach, TuiAnswer::Renamed);
-        let operation = |session: SessionReference, operation: SessionOperation| {
-            spawn_session_operation(
+    fn transition(
+        &mut self,
+        transition: ApplicationTransition,
+        context: &OwnRequestContext<'_, TuiAnswer>,
+    ) {
+        let managed = context.managed;
+        let outlook = || context.standing.outlook.clone();
+        let submissions = || Answers::to(context, TuiAnswer::Submission);
+        let pairing = || Answers::to(context, TuiAnswer::Pairing);
+        let relays = || Answers::to(context, TuiAnswer::Relay);
+        let renames = || Answers::to(context, TuiAnswer::Renamed);
+        let operation = |session: SessionReference, operation: OwnSessionOperation| {
+            spawn_own_session_operation(
                 managed.session_commands_for(session.origin.clone()),
                 session,
-                reach.standing.session.clone(),
+                context.standing.session.clone(),
                 operation,
                 submissions(),
             );
@@ -247,7 +252,7 @@ impl TuiClient {
                             error: None,
                         })
                         .map_err(|e| e.to_string());
-                    let _ = results.send(SubmissionResult::CheckoutRemoval {
+                    let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
                         outlook,
                         request_id,
                         result,
@@ -266,7 +271,7 @@ impl TuiClient {
                         .remove_checkout(*request)
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = results.send(SubmissionResult::CheckoutRemoval {
+                    let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
                         outlook,
                         request_id,
                         result,
@@ -281,7 +286,7 @@ impl TuiClient {
                 let session_id = session.session_id;
                 operation(
                     session,
-                    SessionOperation::SubmitQuestionnaire {
+                    OwnSessionOperation::SubmitQuestionnaire {
                         session_id,
                         id,
                         submission,
@@ -296,7 +301,7 @@ impl TuiClient {
                 let session_id = session.session_id;
                 operation(
                     session,
-                    SessionOperation::SubmitDecision {
+                    OwnSessionOperation::SubmitDecision {
                         session_id,
                         id,
                         decision,
@@ -305,13 +310,13 @@ impl TuiClient {
             }
             ApplicationTransition::DeleteSession(session) => {
                 let session_id = session.session_id;
-                operation(session, SessionOperation::DeleteSession { session_id });
+                operation(session, OwnSessionOperation::DeleteSession { session_id });
             }
             ApplicationTransition::SettleSession { session, settled } => {
                 let session_id = session.session_id;
                 operation(
                     session,
-                    SessionOperation::SettleSession {
+                    OwnSessionOperation::SettleSession {
                         session_id,
                         settled,
                     },
@@ -321,7 +326,7 @@ impl TuiClient {
                 let session_id = session.session_id;
                 operation(
                     session,
-                    SessionOperation::SetSessionIcon { session_id, icon },
+                    OwnSessionOperation::SetSessionIcon { session_id, icon },
                 );
             }
             ApplicationTransition::SetSessionTitle { session, title } => {
@@ -385,16 +390,18 @@ impl TuiClient {
             }
             ApplicationTransition::ListModels(request) => {
                 let commands = managed.session_commands_for(request.outlook().clone());
-                let results = Answers::to(reach, TuiAnswer::Models);
-                replace_listing(&mut self.listing_models, request, |request| {
-                    spawn_model_listing(commands, request, results)
-                });
+                let results = Answers::to(context, TuiAnswer::Models);
+                if let Some((_, superseded)) = self.listing_models.take() {
+                    superseded.abort();
+                }
+                let task = spawn_model_listing(commands, request.clone(), results);
+                self.listing_models = Some((request, task));
             }
             ApplicationTransition::UpdateApprovalPosture { session, request } => {
                 spawn_approval_posture_update(
                     managed.session_commands_for(session.origin.clone()),
                     session,
-                    reach.standing.session.clone(),
+                    context.standing.session.clone(),
                     request,
                     submissions(),
                 );
@@ -409,7 +416,7 @@ impl TuiClient {
                 spawn_providers_recheck(
                     managed.session_commands(),
                     recheck,
-                    Answers::to(reach, TuiAnswer::Providers),
+                    Answers::to(context, TuiAnswer::Providers),
                 );
             }
             ApplicationTransition::BeginServing { request } => {
@@ -522,41 +529,20 @@ impl TuiClient {
                     managed.session_commands_for(outlook),
                     listing_id,
                     request,
-                    Answers::to(reach, TuiAnswer::Directory),
+                    Answers::to(context, TuiAnswer::Directory),
                 );
             }
-            other => unreachable!("the runtime carries out {other:?} of its own"),
+            // The loop's `asks_for` hands every other transition to the
+            // runtime as its own or the model's, so none reaches here.
+            other => unreachable!("{other:?} is the runtime's to carry out, not the TUI's own"),
         }
     }
 }
 
-fn replace_listing<Request: Clone>(
-    active: &mut Option<(Request, JoinHandle<()>)>,
-    request: Request,
-    spawn: impl FnOnce(Request) -> JoinHandle<()>,
-) {
-    if let Some((_, task)) = active.take() {
-        task.abort();
-    }
-    let task = spawn(request.clone());
-    *active = Some((request, task));
-}
-
-fn finish_listing<Request: PartialEq>(
-    active: &mut Option<(Request, JoinHandle<()>)>,
-    completed: &Request,
-) {
-    if active
-        .as_ref()
-        .is_some_and(|(request, _)| request == completed)
-    {
-        *active = None;
-    }
-}
-
-/// What a TUI's own request of a Session or its Server answered.
+/// What one of the TUI's own requests of a Session or its Server
+/// answered, apart from what the runtime's own answer.
 #[derive(Debug)]
-pub(super) enum SubmissionResult {
+pub(super) enum OwnSubmissionResult {
     CheckoutRemoval {
         outlook: Outlook,
         request_id: uuid::Uuid,
@@ -1344,15 +1330,15 @@ fn spawn_approval_posture_update(
     session: SessionReference,
     asked_from: Option<SessionReference>,
     request: UpdateApprovalPostureRequest,
-    results: Answers<SubmissionResult>,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         let result = match commands
             .update_approval_posture(session.session_id, request)
             .await
         {
-            Ok(_) => SubmissionResult::OperationSucceeded,
-            Err(error) => SubmissionResult::OperationFailed {
+            Ok(_) => OwnSubmissionResult::OperationSucceeded,
+            Err(error) => OwnSubmissionResult::OperationFailed {
                 session,
                 asked_from,
                 error: error.to_string(),
@@ -1362,7 +1348,10 @@ fn spawn_approval_posture_update(
     });
 }
 
-enum SessionOperation {
+/// What the TUI's own surfaces ask of a Session — an Intervention's answer,
+/// the Sidebar's deleting and settling, an Icon chosen — apart from what the
+/// model asks, which the runtime carries out.
+enum OwnSessionOperation {
     SubmitDecision {
         session_id: SessionId,
         id: crate::protocol::ApprovalId,
@@ -1386,8 +1375,12 @@ enum SessionOperation {
     },
 }
 
-impl SessionOperation {
-    async fn run(self, commands: SessionCommands, session: SessionReference) -> SubmissionResult {
+impl OwnSessionOperation {
+    async fn run(
+        self,
+        commands: SessionCommands,
+        session: SessionReference,
+    ) -> OwnSubmissionResult {
         match self {
             Self::SubmitDecision {
                 session_id,
@@ -1430,7 +1423,7 @@ impl SessionOperation {
                     ),
                     _ => delivery.err().map(|error| error.to_string()),
                 };
-                SubmissionResult::ApprovalReconciled {
+                OwnSubmissionResult::ApprovalReconciled {
                     session,
                     id,
                     snapshot,
@@ -1438,8 +1431,8 @@ impl SessionOperation {
                 }
             }
             Self::DeleteSession { session_id } => match commands.delete_session(session_id).await {
-                Ok(()) => SubmissionResult::OperationSucceeded,
-                Err(error) => SubmissionResult::SessionDeletionFailed {
+                Ok(()) => OwnSubmissionResult::OperationSucceeded,
+                Err(error) => OwnSubmissionResult::SessionDeletionFailed {
                     session,
                     error: error.to_string(),
                 },
@@ -1450,13 +1443,13 @@ impl SessionOperation {
                 session_id,
                 settled,
             } => match commands.settle_session(session_id, settled).await {
-                Ok(_) if settled => SubmissionResult::SessionSettled(session),
-                result => operation_result(session, result.map(|_| ())),
+                Ok(_) if settled => OwnSubmissionResult::SessionSettled(session),
+                result => own_operation_result(session, result.map(|_| ())),
             },
             // The catalog carries the resulting `TitleChanged` change to
             // every client, this one included, so nothing further is done
             // with the answered summary beyond reporting failure.
-            Self::SetSessionIcon { session_id, icon } => operation_result(
+            Self::SetSessionIcon { session_id, icon } => own_operation_result(
                 session,
                 commands
                     .set_session_icon(session_id, &icon)
@@ -1505,7 +1498,7 @@ impl SessionOperation {
                     ),
                     _ => delivery.err().map(|error| error.to_string()),
                 };
-                SubmissionResult::QuestionnaireReconciled {
+                OwnSubmissionResult::QuestionnaireReconciled {
                     session,
                     id,
                     snapshot,
@@ -1516,10 +1509,13 @@ impl SessionOperation {
     }
 }
 
-fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+fn own_operation_result(
+    session: SessionReference,
+    result: anyhow::Result<()>,
+) -> OwnSubmissionResult {
     match result {
-        Ok(()) => SubmissionResult::OperationSucceeded,
-        Err(error) => SubmissionResult::OperationFailed {
+        Ok(()) => OwnSubmissionResult::OperationSucceeded,
+        Err(error) => OwnSubmissionResult::OperationFailed {
             session,
             asked_from: None,
             error: error.to_string(),
@@ -1538,11 +1534,11 @@ fn spawn_workspace_icon_set(
     origin: Outlook,
     workspace_id: crate::protocol::WorkspaceId,
     icon: String,
-    results: Answers<SubmissionResult>,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         if let Err(error) = commands.set_workspace_icon(&workspace_id, &icon).await {
-            let _ = results.send(SubmissionResult::WorkspaceIconSetFailed {
+            let _ = results.send(OwnSubmissionResult::WorkspaceIconSetFailed {
                 origin,
                 error: error.to_string(),
             });
@@ -1557,12 +1553,12 @@ fn spawn_remote_icon_set(
     commands: Administration,
     name: String,
     icon: String,
-    results: Answers<SubmissionResult>,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         let result = match commands.set_remote_icon(&name, &icon).await {
-            Ok(()) => SubmissionResult::RemoteIconSet { name, icon },
-            Err(error) => SubmissionResult::RemoteIconSetFailed {
+            Ok(()) => OwnSubmissionResult::RemoteIconSet { name, icon },
+            Err(error) => OwnSubmissionResult::RemoteIconSetFailed {
                 error: error.to_string(),
             },
         };
@@ -1643,18 +1639,18 @@ fn spawn_workspace_description_set(
     workspace_id: crate::protocol::WorkspaceId,
     path: std::path::PathBuf,
     description: String,
-    results: Answers<SubmissionResult>,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         let result = match commands
             .set_workspace_description(&workspace_id, Some(&path), &description)
             .await
         {
-            Ok(()) => SubmissionResult::WorkspaceDescriptionSaved {
+            Ok(()) => OwnSubmissionResult::WorkspaceDescriptionSaved {
                 origin,
                 workspace_id,
             },
-            Err(error) => SubmissionResult::WorkspaceDescriptionSetFailed {
+            Err(error) => OwnSubmissionResult::WorkspaceDescriptionSetFailed {
                 origin,
                 workspace_id,
                 error: error.to_string(),
@@ -1670,12 +1666,12 @@ fn spawn_setting_mutation(
     commands: Administration,
     mutation: SettingMutation,
     request: SettingRequest,
-    results: Answers<SubmissionResult>,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         let result = match commands.mutate_setting(mutation).await {
-            Ok(_) => SubmissionResult::SettingMutated { request },
-            Err(error) => SubmissionResult::SettingMutationFailed {
+            Ok(_) => OwnSubmissionResult::SettingMutated { request },
+            Err(error) => OwnSubmissionResult::SettingMutationFailed {
                 request,
                 error: error.to_string(),
             },
@@ -1695,17 +1691,17 @@ fn spawn_onboarded_mark(commands: Administration) {
     });
 }
 
-fn spawn_session_operation(
+fn spawn_own_session_operation(
     commands: SessionCommands,
     session: SessionReference,
     asked_from: Option<SessionReference>,
-    operation: SessionOperation,
-    results: Answers<SubmissionResult>,
+    operation: OwnSessionOperation,
+    results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         let result = match operation.run(commands, session).await {
-            SubmissionResult::OperationFailed { session, error, .. } => {
-                SubmissionResult::OperationFailed {
+            OwnSubmissionResult::OperationFailed { session, error, .. } => {
+                OwnSubmissionResult::OperationFailed {
                     session,
                     asked_from,
                     error,

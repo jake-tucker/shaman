@@ -1,7 +1,8 @@
 //! What the runtime's tests stand on: a real Server of Shaman's own in
 //! process, on a Channel of the test's own, whose one Provider is scripted;
-//! and a Client that is neither the TUI nor a window, whose model lives on a
-//! thread of its own, as a window's lives on its main thread.
+//! and a Client that is neither the TUI nor the desktop app, whose model
+//! lives on a thread of its own, as the desktop app's lives on its main
+//! thread.
 
 #![allow(dead_code)]
 
@@ -35,8 +36,8 @@ use shaman_client_model::{
     listing::{SessionListScope, SessionListSurface, SessionListing},
 };
 use shaman_client_runtime::{
-    Ask, Client, Event, Holder, Reach, Reply, Runtime, RuntimeEvent, RuntimeRequest,
-    RuntimeTimings, Standing, Wants,
+    Ask, Client, Event, OwnRequestContext, Reply, Runtime, RuntimeEvent, RuntimeRequest,
+    RuntimeTimings, Standing, Ticket, Wants,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -355,7 +356,7 @@ impl ProviderSession for ScriptedSession {
 }
 
 /// What the test Client supplies the runtime: a clipboard that holds
-/// nothing, links it only counts, and an Attachment's bytes as its picture.
+/// nothing, links it only counts, and an image's bytes as what it draws.
 #[derive(Default)]
 pub struct Supplied {
     links: Arc<Mutex<Vec<String>>>,
@@ -364,10 +365,10 @@ pub struct Supplied {
 impl Client for Supplied {
     type Request = ();
     type Answer = ();
-    type PictureAsk = ();
-    type Picture = Vec<u8>;
+    type DrawnAt = ();
+    type Drawable = Vec<u8>;
 
-    fn carry_out(&mut self, (): (), _reach: Reach<'_, ()>) {}
+    fn carry_out(&mut self, (): (), _context: OwnRequestContext<'_, ()>) {}
 
     fn read_clipboard(
         &mut self,
@@ -380,7 +381,7 @@ impl Client for Supplied {
         self.links.lock().unwrap().push(target.to_owned());
     }
 
-    fn picture(_ask: &(), bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    fn drawable(_at: &(), bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         Ok(bytes)
     }
 }
@@ -388,17 +389,24 @@ impl Client for Supplied {
 pub type TestAsk = Ask<Supplied>;
 
 /// What the test Client's thread holds: its model, and the listing of
-/// Sessions it opens one from, as a window's state would.
+/// Sessions it opens one from, as the desktop app's state would.
 pub struct Held {
     pub model: ClientModel,
     pub listing: SessionListing,
     /// Every event the model was handed, by what kind it was, so a test can
     /// say what the runtime handed over.
     pub handed: Vec<&'static str>,
+    /// Whether the reader looks at something that moves of its own accord,
+    /// which the runtime's tick answers.
+    pub ticking: bool,
+    /// How many ticks the model has been handed.
+    pub ticks: usize,
+    /// The one route every reply the model makes takes back to the runtime.
+    replies: mpsc::UnboundedSender<Reply<Supplied>>,
 }
 
 impl Held {
-    fn new(workspace: &Path) -> Self {
+    fn new(workspace: &Path, replies: mpsc::UnboundedSender<Reply<Supplied>>) -> Self {
         let workspace = Workspace::directory(workspace.to_owned());
         Self {
             model: ClientModel::new(workspace.clone()),
@@ -410,7 +418,17 @@ impl Held {
                 SessionListScope::AllWorkspaces,
             ),
             handed: Vec::new(),
+            ticking: false,
+            ticks: 0,
+            replies,
         }
+    }
+
+    /// Hands the runtime what the reader's act asks, on the route the
+    /// model's every reply takes.
+    fn reply(&self, asks: Vec<TestAsk>) {
+        let reply = Reply::asking(self.standing(), asks).wanting(self.wants());
+        let _ = self.replies.send(reply);
     }
 
     pub fn standing(&self) -> Standing {
@@ -420,18 +438,22 @@ impl Held {
         }
     }
 
+    /// What the runtime is to keep as the model now stands.
     fn wants(&self) -> Wants {
-        Wants::default()
+        Wants {
+            ticking: self.ticking,
+            ..Wants::default()
+        }
     }
 
-    /// Applies one event the runtime handed over, and answers what it came
-    /// to.
-    fn take(&mut self, event: Event<Supplied>) -> Reply<Supplied> {
+    /// Applies one event the runtime handed over with `ticket`, and answers
+    /// what it came to.
+    fn take(&mut self, ticket: Ticket, event: Event<Supplied>) -> Reply<Supplied> {
         let asks = match event {
             Event::Runtime(event) => self.take_runtime(event),
-            Event::Picture { .. } | Event::Own(()) => Vec::new(),
+            Event::Thumbnail { .. } | Event::Own(()) => Vec::new(),
         };
-        Reply::asking(self.standing(), asks).wanting(self.wants())
+        Reply::answering(ticket, self.standing(), asks).wanting(self.wants())
     }
 
     fn take_runtime(&mut self, event: RuntimeEvent) -> Vec<TestAsk> {
@@ -451,7 +473,7 @@ impl Held {
                 return asks;
             }
             RuntimeEvent::Catalog { origin, event }
-            | RuntimeEvent::SessionStreamSaid { origin, event } => {
+            | RuntimeEvent::SessionStreamFailed { origin, event } => {
                 self.handed.push("catalog");
                 self.apply(ClientEvent::Catalog {
                     origin,
@@ -516,7 +538,10 @@ impl Held {
             RuntimeEvent::SessionOperationFailed { asked_from, error } => {
                 self.apply(ClientEvent::SessionOperationFailed { asked_from, error })
             }
-            RuntimeEvent::Tick => self.apply(ClientEvent::Tick(moment)),
+            RuntimeEvent::Tick => {
+                self.ticks += 1;
+                self.apply(ClientEvent::Tick(moment))
+            }
             _ => return Vec::new(),
         };
         asks_of(applied)
@@ -609,36 +634,40 @@ fn moment() -> Moment {
 
 /// What reaches the test Client's thread.
 enum Message {
-    Event(Box<Event<Supplied>>, oneshot::Sender<Reply<Supplied>>),
+    Event(Ticket, Box<Event<Supplied>>),
     Do(Box<dyn FnOnce(&mut Held) + Send>),
 }
 
-/// The test Client as the runtime reaches it: each event crosses to the
-/// thread its model lives on, and the reply crosses back.
-struct Crossing(std::sync::mpsc::Sender<Message>);
-
-impl Holder<Supplied> for Crossing {
-    fn apply(
-        &mut self,
-        event: Event<Supplied>,
-    ) -> impl std::future::Future<Output = Option<Reply<Supplied>>> + Send {
-        let (reply, replied) = oneshot::channel();
-        let sent = self.0.send(Message::Event(Box::new(event), reply)).is_ok();
-        async move {
-            if !sent {
-                return None;
-            }
-            replied.await.ok()
-        }
+/// What kind of event the runtime handed over, as a test waits on it.
+fn kind(event: &Event<Supplied>) -> &'static str {
+    match event {
+        Event::Runtime(RuntimeEvent::SessionCreated(_)) => "created",
+        Event::Runtime(RuntimeEvent::SessionAttached { .. }) => "attached",
+        Event::Runtime(_) => "runtime",
+        Event::Thumbnail { .. } => "thumbnail",
+        Event::Own(()) => "own",
     }
 }
 
-/// A Client that is neither the TUI nor a window: its model lives on a
-/// thread of its own, the runtime runs on the test's tokio runtime, and the
-/// two meet only by what crosses between them.
+/// An act the reader makes just ahead of the next event of its kind.
+type Ahead = Arc<
+    Mutex<
+        Option<(
+            &'static str,
+            Box<dyn FnOnce(&mut Held) -> Vec<TestAsk> + Send>,
+        )>,
+    >,
+>;
+
+/// A Client that is neither the TUI nor the desktop app: its model lives on
+/// a thread of its own, the runtime runs on the test's tokio runtime, and
+/// the two meet only by what crosses between them, as they would in the
+/// desktop app. Each event crosses to the model's thread, and every reply
+/// the model makes, to an event or for what the reader did, crosses back on
+/// one route in the order it made them.
 pub struct TestClient {
     to_model: std::sync::mpsc::Sender<Message>,
-    acts: mpsc::UnboundedSender<Reply<Supplied>>,
+    ahead: Ahead,
     running: tokio::task::JoinHandle<anyhow::Result<()>>,
     model_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -653,23 +682,44 @@ impl TestClient {
     pub fn start_with(managed: ManagedClient, workspace: &Path, timings: RuntimeTimings) -> Self {
         let workspace: PathBuf = workspace.to_owned();
         let (to_model, messages) = std::sync::mpsc::channel::<Message>();
+        let (replies, replied) = mpsc::unbounded_channel::<Reply<Supplied>>();
         let model_thread = std::thread::spawn(move || {
-            let mut held = Held::new(&workspace);
+            let mut held = Held::new(&workspace, replies);
             while let Ok(message) = messages.recv() {
                 match message {
-                    Message::Event(event, reply) => {
-                        let _ = reply.send(held.take(*event));
+                    Message::Event(ticket, event) => {
+                        let reply = held.take(ticket, *event);
+                        let _ = held.replies.send(reply);
                     }
                     Message::Do(act) => act(&mut held),
                 }
             }
         });
-        let (acts, acted) = mpsc::unbounded_channel();
+        let ahead = Ahead::default();
         let runtime = Runtime::new(managed, Supplied::default(), Standing::default(), timings);
-        let running = tokio::spawn(runtime.run(Crossing(to_model.clone()), acted));
+        let hand = {
+            let to_model = to_model.clone();
+            let ahead = ahead.clone();
+            move |ticket, event: Event<Supplied>| {
+                let act = ahead
+                    .lock()
+                    .unwrap()
+                    .take_if(|(ahead, _)| *ahead == kind(&event));
+                if let Some((_, act)) = act {
+                    let _ = to_model.send(Message::Do(Box::new(move |held| {
+                        let asks = act(held);
+                        held.reply(asks);
+                    })));
+                }
+                to_model
+                    .send(Message::Event(ticket, Box::new(event)))
+                    .is_ok()
+            }
+        };
+        let running = tokio::spawn(runtime.run(hand, replied));
         Self {
             to_model,
-            acts,
+            ahead,
             running,
             model_thread: Some(model_thread),
         }
@@ -712,24 +762,31 @@ impl TestClient {
     /// Does what a reader did, on the model's thread, and hands the runtime
     /// what it asks.
     pub async fn act(&self, act: impl FnOnce(&mut Held) -> Vec<TestAsk> + Send + 'static) {
-        let acts = self.acts.clone();
         let (done, acted) = oneshot::channel();
         self.to_model
             .send(Message::Do(Box::new(move |held| {
                 let asks = act(held);
-                let reply = Reply::asking(held.standing(), asks).wanting(held.wants());
-                let _ = acts.send(reply);
+                held.reply(asks);
                 let _ = done.send(());
             })))
             .expect("the model's thread runs");
         acted.await.expect("the model's thread acts");
     }
 
+    /// Has the reader do `act` just as the runtime hands over the next event
+    /// of `kind`, before the model's thread takes that event: the act's
+    /// reply is made first, standing where the reader stood before it.
+    pub fn act_ahead_of(
+        &self,
+        kind: &'static str,
+        act: impl FnOnce(&mut Held) -> Vec<TestAsk> + Send + 'static,
+    ) {
+        *self.ahead.lock().unwrap() = Some((kind, Box::new(act)));
+    }
+
     /// Ends the run: the runtime stops, and the model's thread with it.
     pub async fn stop(mut self) {
-        let _ = self
-            .acts
-            .send(Reply::asking(Standing::default(), [Ask::Exit]));
+        self.act(|_| vec![Ask::Exit]).await;
         self.running
             .await
             .expect("the runtime's task ends")
