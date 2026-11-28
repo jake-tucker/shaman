@@ -6,16 +6,15 @@
 //! `cargo nextest run -p shaman-desktop --run-ignored only -E 'binary(smoke)'`; `SHAMAN_DESKTOP_PICTURES=<dir>` keeps the pictures
 //! there, as `desktop.yml` does.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const EXE: &str = env!("CARGO_BIN_EXE_shaman-desktop");
 
 fn scenes() -> Vec<String> {
-    let output = Command::new(EXE)
-        .arg("--list-scenes")
-        .output()
-        .expect("the executable starts");
+    let output = support::run_to_deadline(Command::new(EXE).arg("--list-scenes"));
     assert!(
         output.status.success(),
         "{}",
@@ -60,12 +59,12 @@ fn every_scene_is_pictured_in_each_form() {
     for scene in scenes() {
         for form in ["light", "dark"] {
             let picture = dir.join(format!("{scene}-{form}.png"));
-            let output = Command::new(EXE)
-                .args(["--snap"])
-                .arg(&picture)
-                .args(["--scene", &scene, "--theme", form, "--scale", "2"])
-                .output()
-                .expect("the executable starts");
+            let output = support::run_to_deadline(
+                Command::new(EXE)
+                    .arg("--snap")
+                    .arg(&picture)
+                    .args(["--scene", &scene, "--theme", form, "--scale", "2"]),
+            );
             assert!(
                 output.status.success(),
                 "{scene} in {form} exited {:?}: {}",

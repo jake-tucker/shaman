@@ -1,28 +1,20 @@
 //! The executable refuses what it was given before any window opens.
 //!
 //! Run under `--release` too (`desktop.yml` does), where Rune's `tooling` is off: there even Rune's own flags are refused,
-//! which is how a released executable is seen to take none of them and to hold no scenes to picture.
+//! which is how a released executable is seen to take none of them and to hold no scenes to picture. A run that opened
+//! a window instead would not end of itself, and is killed and failed at the deadline.
+
+mod support;
 
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
-
-/// Long enough for a debug executable to start on a busy runner; a refusal comes long before it.
-const LIMIT: Duration = Duration::from_secs(60);
 
 fn launched_with(arguments: &[&str]) -> Output {
-    let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_shaman-desktop"))
-        .args(arguments)
-        // A Channel of the test's own, so nothing it does reaches a window of the reader's.
-        .env("SHAMAN_CHANNEL", "shaman-desktop-arguments-test")
-        .output()
-        .expect("the executable starts");
-    assert!(
-        start.elapsed() < LIMIT,
-        "{arguments:?} took {:?}",
-        start.elapsed()
-    );
-    output
+    support::run_to_deadline(
+        Command::new(env!("CARGO_BIN_EXE_shaman-desktop"))
+            .args(arguments)
+            // A Channel of the test's own, so nothing it does reaches a window of the reader's.
+            .env("SHAMAN_CHANNEL", "shaman-desktop-arguments-test"),
+    )
 }
 
 fn assert_refused(arguments: &[&str]) {
@@ -60,7 +52,8 @@ fn only_a_debug_build_takes_runes_flags() {
         assert!(!output.stdout.is_empty(), "a debug build lists its scenes");
     } else {
         assert_refused(&["--list-scenes"]);
-        let picture = tempfile::tempdir().unwrap().path().join("refused.png");
+        let pictures = tempfile::tempdir().unwrap();
+        let picture = pictures.path().join("refused.png");
         assert_refused(&["--snap", picture.to_str().unwrap()]);
         assert!(!picture.exists(), "a release build pictures nothing");
     }

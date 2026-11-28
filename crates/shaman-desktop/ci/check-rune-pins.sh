@@ -11,6 +11,11 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 python=${PYTHON:-python3}
+if ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2> /dev/null; then
+    echo "Rune's pin check needs Python 3.11 or newer, and $python is older or missing." >&2
+    echo "Name another with PYTHON=/path/to/python3.12." >&2
+    exit 1
+fi
 rev=$(sed -n 's/^rune = { git = "https:\/\/github.com\/anomalyco\/rune", rev = "\([0-9a-f]*\)".*/\1/p' \
     "$root/crates/shaman-desktop/Cargo.toml")
 if [ -z "$rev" ]; then

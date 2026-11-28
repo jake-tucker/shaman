@@ -15,6 +15,14 @@ on:
   pull_request:
     paths:
       - crates/shaman-desktop/**
+      # The crates of the workspace the app depends on, directly or through another.
+      - crates/shaman-client/**
+      - crates/shaman-managed-client/**
+      - crates/shaman-pairing/**
+      - crates/shaman-private-files/**
+      - crates/shaman-protocol/**
+      - crates/shaman-relay-protocol/**
+      - crates/shaman-text/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -38,6 +46,7 @@ jobs:
   rune-pins:
     name: Rune's pin
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +56,9 @@ jobs:
   desktop:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # A backstop: each test kills an executable that outlives its deadline, but a build or a step that hangs otherwise
+    # holds a runner for six hours. A cold run builds Rune twice, for debug and release.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
