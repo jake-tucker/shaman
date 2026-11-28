@@ -211,7 +211,7 @@ fn opening_the_landing_from_a_session_carries_its_selection_over() {
     let (_, first) = update(choose(&mut model, "fast"));
     updated(&mut model, first, "fast");
 
-    let applied = act(&mut model, ReaderAct::OpenLanding);
+    let applied = crate::fixtures::open_landing(&mut model);
 
     assert!(applied.left);
     assert_eq!(model.landing_agent_selection(), Some(&selection("fast")));

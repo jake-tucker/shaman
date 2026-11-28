@@ -226,7 +226,7 @@ fn leaving_a_refused_claim_keeps_its_prompt_as_the_landings_draft() {
     let first = created(submit(&mut model, PromptDelivery::Steer));
     refuse_creation(&mut model, &first.prompt, None);
 
-    let applied = act(&mut model, ReaderAct::OpenLanding);
+    let applied = crate::fixtures::open_landing(&mut model);
 
     assert!(applied.released.is_some());
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
@@ -257,7 +257,7 @@ fn a_creation_refused_after_the_reader_left_is_said_on_the_landing_they_return_t
     refuse_creation(&mut model, &first.prompt, None);
     assert_eq!(model.composer_line(), None, "said nowhere but the Landing");
 
-    let left = act(&mut model, ReaderAct::OpenLanding);
+    let left = crate::fixtures::open_landing(&mut model);
     assert!(left.left);
     assert_eq!(model.composer_line(), Some("no room"));
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
@@ -268,7 +268,7 @@ fn a_creation_answered_after_the_reader_left_settles_its_draft_and_opens_nothing
     let mut model = model();
     write(&mut model, "Begin");
     let first = created(submit(&mut model, PromptDelivery::Steer));
-    act(&mut model, ReaderAct::OpenLanding);
+    crate::fixtures::open_landing(&mut model);
     let made = holding(
         &snapshot(),
         &first.prompt,
@@ -548,7 +548,7 @@ fn a_steer_admitted_after_the_reader_left_is_followed_there() {
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "Look here");
     let steer = admitted(submit(&mut model, PromptDelivery::Steer));
-    act(&mut model, ReaderAct::OpenLanding);
+    crate::fixtures::open_landing(&mut model);
 
     apply(
         &mut model,

@@ -15,15 +15,16 @@ use shaman_protocol::{
 
 use super::*;
 use crate::{
+    commands::SemanticCommandId,
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, health, holding, land, model, moment, moment_at, open_on, root, snapshot,
-        submit, turn, write,
+        act, apply, command, health, holding, land, model, moment, moment_at, open_on, root,
+        snapshot, submit, turn, write,
     },
     keys::ComposerMode,
     transcript::FoldStep,
-    view::{Disclosure, FoldDisclosure, UnitPress},
+    view::{FoldDisclosure, PressedUnit, UnitPress},
 };
 
 fn admitted(applied: &Applied) -> (SessionReference, AdmitPromptRequest) {
@@ -459,12 +460,14 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
 fn a_compaction_is_refused_before_anything_is_sent_where_the_client_knows_it_must_be() {
     let mut model = model();
     let compact = |model: &mut ClientModel, refusal| {
-        act(
+        command(
             model,
-            ReaderAct::Compact {
-                instructions: None,
-                refusal,
-                provider: Some("Codex".to_owned()),
+            SemanticCommandId::SessionCompact,
+            CommandSubject::View,
+            CommandContext {
+                compaction_refusal: refusal,
+                provider_name: Some("Codex".to_owned()),
+                in_sidekick_workspace: false,
             },
         )
         .transition
@@ -505,11 +508,13 @@ fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer(
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
 
-    let refused = act(
+    let refused = command(
         &mut model,
-        ReaderAct::Move {
-            path: Some(root().join("elsewhere")),
-            sidekicks: true,
+        SemanticCommandId::SessionMove,
+        CommandSubject::Text(root().join("elsewhere").display().to_string()),
+        CommandContext {
+            in_sidekick_workspace: true,
+            ..CommandContext::default()
         },
     );
     assert_eq!(refused.transition, ClientTransition::Continue);
@@ -518,20 +523,24 @@ fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer(
         Some("A sidekick's session never moves: the sidekick workspace is what makes it one")
     );
 
-    let picker = act(
+    let picker = command(
         &mut model,
-        ReaderAct::Move {
-            path: None,
-            sidekicks: false,
+        SemanticCommandId::SessionMove,
+        CommandSubject::View,
+        CommandContext {
+            in_sidekick_workspace: false,
+            ..CommandContext::default()
         },
     );
     assert_eq!(picker.opens_move_picker, Some(reference.clone()));
 
-    let asked = act(
+    let asked = command(
         &mut model,
-        ReaderAct::Move {
-            path: Some(root().join("elsewhere")),
-            sidekicks: false,
+        SemanticCommandId::SessionMove,
+        CommandSubject::Text(root().join("elsewhere").display().to_string()),
+        CommandContext {
+            in_sidekick_workspace: false,
+            ..CommandContext::default()
         },
     );
     assert!(matches!(
@@ -673,7 +682,7 @@ fn pressing_a_unit_opens_and_folds_it_by_the_steps_its_fold_was_drawn_with() {
 
     act(
         &mut model,
-        ReaderAct::Disclose(Disclosure::PressActivity {
+        ReaderAct::Press(PressedUnit::Activity {
             activity_id: command,
             fold: FoldDisclosure::Staged(FoldStep::Folded),
             press: press(false, true, true),
@@ -682,7 +691,7 @@ fn pressing_a_unit_opens_and_folds_it_by_the_steps_its_fold_was_drawn_with() {
     assert_eq!(view_of(&model), FoldStep::Peek);
     act(
         &mut model,
-        ReaderAct::Disclose(Disclosure::PressActivity {
+        ReaderAct::Press(PressedUnit::Activity {
             activity_id: command,
             fold: FoldDisclosure::Staged(FoldStep::Peek),
             press: press(true, false, true),
@@ -691,7 +700,7 @@ fn pressing_a_unit_opens_and_folds_it_by_the_steps_its_fold_was_drawn_with() {
     assert_eq!(view_of(&model), FoldStep::Expanded);
     act(
         &mut model,
-        ReaderAct::Disclose(Disclosure::PressActivity {
+        ReaderAct::Press(PressedUnit::Activity {
             activity_id: command,
             fold: FoldDisclosure::Staged(FoldStep::Expanded),
             press: press(false, false, false),
@@ -704,7 +713,7 @@ fn pressing_a_unit_opens_and_folds_it_by_the_steps_its_fold_was_drawn_with() {
     );
     act(
         &mut model,
-        ReaderAct::Disclose(Disclosure::PressActivity {
+        ReaderAct::Press(PressedUnit::Activity {
             activity_id: command,
             fold: FoldDisclosure::Staged(FoldStep::Expanded),
             press: press(false, true, false),
@@ -739,18 +748,36 @@ fn a_groups_posture_is_left_alone_while_grouping_is_off() {
     let group = ActivityId::new();
     let collapsed = model.view(&target).expect("the view").is_collapsed(group);
 
-    act(
-        &mut model,
-        ReaderAct::Disclose(Disclosure::ToggleGroupPosture),
-    );
-
+    let groups_toggle = |model: &mut ClientModel| {
+        command(
+            model,
+            SemanticCommandId::TranscriptGroupsToggle,
+            CommandSubject::View,
+            CommandContext::default(),
+        )
+    };
+    groups_toggle(&mut model);
     assert_eq!(
         model.view(&target).expect("the view").is_collapsed(group),
-        collapsed
+        collapsed,
+        "with grouping off the posture is not flipped unseen"
     );
-    act(
+
+    let mut grouped = EffectiveSettings::default();
+    grouped.transcript.groups = shaman_protocol::GroupPosture::Collapsed;
+    apply(
         &mut model,
-        ReaderAct::Disclose(Disclosure::ToggleFoldPosture),
+        ClientEvent::SettingsReported(Box::new(SettingsSnapshot {
+            settings: grouped,
+            pinned: Default::default(),
+            diagnostics: Vec::new(),
+        })),
+    );
+    groups_toggle(&mut model);
+    assert_ne!(
+        model.view(&target).expect("the view").is_collapsed(group),
+        collapsed,
+        "with grouping on it flips"
     );
 }
 
@@ -887,7 +914,7 @@ fn opening_the_landing_passes_over_what_the_left_sessions_stream_still_sends() {
     let mut model = open_on(&session);
     write(&mut model, "left behind");
 
-    let applied = act(&mut model, ReaderAct::OpenLanding);
+    let applied = crate::fixtures::open_landing(&mut model);
     assert!(applied.left);
     assert!(model.drafts().is_empty(&DraftKey::Landing));
 

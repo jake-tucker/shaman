@@ -5,13 +5,13 @@
 use super::ClientModel;
 use crate::{
     transcript::Grouping,
-    view::{Disclosure, SessionView},
+    view::{PressedUnit, SessionView, Unfolding},
 };
 
 impl ClientModel {
     /// Carries out `disclosure` on the open Session's view.
-    pub(crate) fn disclose(&mut self, disclosure: Disclosure) {
-        if disclosure == Disclosure::ToggleGroupPosture
+    pub(crate) fn disclose(&mut self, disclosure: Unfolding) {
+        if disclosure == Unfolding::ToggleGroupPosture
             && Grouping::of(&self.settings.transcript) == Grouping::Off
         {
             return;
@@ -21,16 +21,18 @@ impl ClientModel {
         };
         let view: &SessionView = self.hold_view(reference);
         match disclosure {
-            Disclosure::PressActivity {
+            Unfolding::Press(PressedUnit::Activity {
                 activity_id,
                 fold,
                 press,
-            } => view.press_activity(activity_id, fold, press),
-            Disclosure::PressGroup { group_id, press } => view.press_group(group_id, press),
-            Disclosure::ToggleTurn(turn_id) => view.toggle_turn(turn_id),
-            Disclosure::ToggleFoldPosture => view.toggle_fold_posture(),
-            Disclosure::ToggleGroupPosture => view.toggle_group_posture(),
-            Disclosure::ToggleTurnPosture => view.toggle_turn_posture(),
+            }) => view.press_activity(activity_id, fold, press),
+            Unfolding::Press(PressedUnit::Group { group_id, press }) => {
+                view.press_group(group_id, press);
+            }
+            Unfolding::ToggleTurn(turn_id) => view.toggle_turn(turn_id),
+            Unfolding::ToggleFoldPosture => view.toggle_fold_posture(),
+            Unfolding::ToggleGroupPosture => view.toggle_group_posture(),
+            Unfolding::ToggleTurnPosture => view.toggle_turn_posture(),
         }
     }
 }

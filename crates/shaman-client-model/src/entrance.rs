@@ -15,14 +15,24 @@
 //! when a landing will, and every act that leaves the route lets go of a
 //! claim standing.
 //!
+//! The Semantic Commands that act on a Session come in as themselves
+//! ([`ReaderAct::Command`]), and the model turns each into its act;
+//! [`SessionCommand::acts_on_session`] says which they are. A command a
+//! terminal alone has, or one of a surface that has not moved to the model,
+//! stays its Client's. The reader's other acts here — submitting, the queued
+//! Prompts, the interrupt's two presses, the Leader — are the composer's,
+//! which a Client reaches by its own keys.
+//!
 //! What a Client must supply beside the events: the time, and whether the
-//! Sessions it lists beneath the open one have any working, as
-//! [`ClientFacts`]; the Landing's place, as [`LandingPlace`]; whether its
-//! Landing intends a new Worktree as its own Server's lifecycle changes; the
-//! Provider's declared refusal of a Compaction; and, before it submits, the
-//! draft's Skills resolved against what it knows of their Catalog and any
-//! command the draft spells carried out — the draft is submitted only once
-//! neither applies.
+//! Sessions it lists beneath the open one in a Sidekick's tree have any
+//! working, as a [`Moment`]; the Landing's place, as [`LandingPlace`];
+//! whether its Landing intends a new Worktree as its own Server's lifecycle
+//! changes; beside a command, what the Provider registry declares against a
+//! Compaction and whether the open Session stands in its Server's Sidekick
+//! Workspace, as a [`CommandContext`]; the unit a press fell on, as a
+//! [`PressedUnit`]; and, before it submits, the draft's Skills resolved
+//! against what it knows of their Catalog and any command the draft spells
+//! carried out — the draft is submitted only once neither applies.
 //!
 //! The Client's other events and transitions are not here yet. Those the
 //! runtime carries out — subscribing to and attaching Sessions, listing
@@ -39,12 +49,13 @@ use shaman_protocol::{
     AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, CompactSessionRequest,
     CreateSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Outlook,
     PrepareCheckoutRequest, PromptDelivery, PromptId, SessionErrorCode, SessionReference,
-    SessionSnapshot, SettingsDiagnostic, UpdateAgentSelectionRequest,
+    SessionSnapshot, SettingsDiagnostic, TurnId, UpdateAgentSelectionRequest,
 };
 
 use crate::{
     agent_selection::SelectionAsk,
     client::ClientModel,
+    commands::SemanticCommandId,
     compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
@@ -52,7 +63,7 @@ use crate::{
     keys::{Interrupted, Moment, QueuedPromptStep},
     session::{SessionEventTaken, UpdateRefused},
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
-    view::Disclosure,
+    view::{PressedUnit, Unfolding},
 };
 
 #[cfg(test)]
@@ -195,37 +206,95 @@ pub enum ReaderAct {
     RequestInterrupt(Moment),
     /// The interrupt's second press.
     ConfirmInterrupt(Moment),
-    /// Open or fold what the open Session's Transcript shows.
-    Disclose(Disclosure),
+    /// A Semantic Command that acts on a Session, with what the Client
+    /// supplies beside it; [`SessionCommand::acts_on_session`] says which
+    /// commands those are.
+    Command(SessionCommand),
+    /// Open or fold the unit of the open Session's Transcript a press fell
+    /// on, which the Client that drew it resolved.
+    Press(PressedUnit),
     /// Open `target` as the main view's Session, before anything of it loads.
     OpenSession(SessionReference),
-    /// Open the Landing with a cleared composer.
-    OpenLanding,
     /// Turn the Client toward another Server.
     TurnOutlook(Outlook),
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works.
     LeaveWorktreeIntent,
-    /// Ask the open Session's Provider to compact now, with `instructions`
-    /// for the summary where given. `refusal` is what the Provider, named
-    /// `provider`, declares against it, which a Client reads off the
-    /// Provider's declared capability.
-    Compact {
-        instructions: Option<String>,
-        refusal: Option<CompactionRefusal>,
-        provider: Option<String>,
-    },
-    /// Move the open Session to `path`, or open the Move picker on it where
-    /// none was typed. `sidekicks` where the open Session is a Sidekick's.
-    Move {
-        path: Option<PathBuf>,
-        sidekicks: bool,
-    },
     /// Move `session` to `destination`, as a Move picker chose.
     MoveTo {
         session: SessionReference,
         destination: MoveDestination,
     },
+}
+
+/// A Semantic Command that acts on a Session, as a key, a Slash Command, the
+/// Command Palette or a menu asked for it, with what it names and what the
+/// Client supplies beside it.
+#[derive(Clone, Debug)]
+pub struct SessionCommand {
+    pub id: SemanticCommandId,
+    pub subject: CommandSubject,
+    pub context: CommandContext,
+}
+
+/// What a Semantic Command acting on a Session names beside its id.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CommandSubject {
+    /// The open Session as a whole.
+    #[default]
+    View,
+    /// One settled Turn, as its Turn Fold's marker names it.
+    Turn(TurnId),
+    /// What was typed after the command's Slash Command: a Compaction's
+    /// instructions, or where a Move goes.
+    Text(String),
+}
+
+/// What a Client supplies beside a Semantic Command, read off what is still
+/// the Client's own: the Provider registry, and where the Session's Server
+/// keeps its Sidekick Workspace.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CommandContext {
+    /// What the open Session's Provider declares against a Compaction asked
+    /// now, with the instructions the command carries.
+    pub compaction_refusal: Option<CompactionRefusal>,
+    /// The open Session's Provider's name, as a refusal names it.
+    pub provider_name: Option<String>,
+    /// Whether the open Session stands in its Server's Sidekick Workspace,
+    /// which makes it a Sidekick's, one that never Moves.
+    pub in_sidekick_workspace: bool,
+}
+
+impl SessionCommand {
+    /// The command `id` on the open Session as a whole, with nothing
+    /// supplied beside it.
+    pub fn on_view(id: SemanticCommandId) -> Self {
+        Self {
+            id,
+            subject: CommandSubject::View,
+            context: CommandContext::default(),
+        }
+    }
+
+    /// Whether the model carries out `id` through the entrance. These are the
+    /// commands that act on the open Session or on how far its Transcript is
+    /// opened, and beginning a Session anew from the Landing. Every other
+    /// Semantic Command is still its Client's: those a terminal alone has,
+    /// and those of a surface that has not moved to the model — the pickers,
+    /// the overlays, the Sidebar, the Aside, the settings panel, Usage
+    /// Metrics, pairing and Serving — each move with its surface.
+    pub const fn acts_on_session(id: SemanticCommandId) -> bool {
+        matches!(
+            id,
+            SemanticCommandId::TranscriptFoldsToggle
+                | SemanticCommandId::TranscriptGroupsToggle
+                | SemanticCommandId::TranscriptTurnsToggle
+                | SemanticCommandId::TranscriptTurnToggle
+                | SemanticCommandId::SessionCompact
+                | SemanticCommandId::SessionMove
+                | SemanticCommandId::SessionNew
+        )
+    }
 }
 
 /// What the model asks of a Server.
@@ -590,12 +659,84 @@ impl ClientModel {
                     Applied::asking(ClientTransition::InterruptSession { session })
                 }
             },
-            ReaderAct::Disclose(disclosure) => {
-                self.disclose(disclosure);
+            ReaderAct::Command(command) => self.take_command(command),
+            ReaderAct::Press(unit) => {
+                self.disclose(Unfolding::Press(unit));
                 Applied::default()
             }
             ReaderAct::OpenSession(target) => Applied::releasing(self.open_session(target)),
-            ReaderAct::OpenLanding => {
+            ReaderAct::TurnOutlook(outlook) => self.turn_outlook(outlook),
+            ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
+            ReaderAct::MoveTo {
+                session,
+                destination,
+            } => Applied::asking(self.move_session(session, destination)),
+        }
+    }
+
+    /// Carries out a Semantic Command that acts on a Session, and does
+    /// nothing for any other, which is its Client's. A command that changes
+    /// how the Transcript is opened, compacts or Moves gives the keys back to
+    /// the draft, in the order each always has.
+    fn take_command(&mut self, command: SessionCommand) -> Applied {
+        let SessionCommand {
+            id,
+            subject,
+            context,
+        } = command;
+        let (text, turn) = match subject {
+            CommandSubject::Text(text) => (Some(text), None),
+            CommandSubject::Turn(turn_id) => (None, Some(turn_id)),
+            CommandSubject::View => (None, None),
+        };
+        match id {
+            SemanticCommandId::TranscriptFoldsToggle => {
+                self.disclose(Unfolding::ToggleFoldPosture);
+                self.close_composer_mode();
+                Applied::default()
+            }
+            SemanticCommandId::TranscriptGroupsToggle => {
+                self.disclose(Unfolding::ToggleGroupPosture);
+                self.close_composer_mode();
+                Applied::default()
+            }
+            SemanticCommandId::TranscriptTurnsToggle => {
+                self.disclose(Unfolding::ToggleTurnPosture);
+                self.close_composer_mode();
+                Applied::default()
+            }
+            // The Turn is the command's subject, so an invocation that names
+            // none has no Turn to flip and leaves the view where it is.
+            SemanticCommandId::TranscriptTurnToggle => {
+                if let Some(turn_id) = turn {
+                    self.disclose(Unfolding::ToggleTurn(turn_id));
+                }
+                Applied::default()
+            }
+            // What was typed after `/compact` is the instructions for the
+            // summary; a bare `/compact` names none.
+            SemanticCommandId::SessionCompact => {
+                self.close_composer_mode();
+                Applied::asking(self.compact(
+                    text,
+                    context.compaction_refusal,
+                    context.provider_name.as_deref(),
+                ))
+            }
+            // What was typed after `/move` is the destination, read by the
+            // Session's Server; a bare `/move` names none, and opens the Move
+            // picker.
+            SemanticCommandId::SessionMove => {
+                self.close_composer_mode();
+                let (transition, opens_move_picker) =
+                    self.move_open_session(text.map(PathBuf::from), context.in_sidekick_workspace);
+                Applied {
+                    transition,
+                    opens_move_picker,
+                    ..Applied::default()
+                }
+            }
+            SemanticCommandId::SessionNew => {
                 let (left, released) = self.open_landing();
                 Applied {
                     left,
@@ -603,25 +744,7 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
-            ReaderAct::TurnOutlook(outlook) => self.turn_outlook(outlook),
-            ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
-            ReaderAct::Compact {
-                instructions,
-                refusal,
-                provider,
-            } => Applied::asking(self.compact(instructions, refusal, provider.as_deref())),
-            ReaderAct::Move { path, sidekicks } => {
-                let (transition, opens_move_picker) = self.move_open_session(path, sidekicks);
-                Applied {
-                    transition,
-                    opens_move_picker,
-                    ..Applied::default()
-                }
-            }
-            ReaderAct::MoveTo {
-                session,
-                destination,
-            } => Applied::asking(self.move_session(session, destination)),
+            _ => Applied::default(),
         }
     }
 }

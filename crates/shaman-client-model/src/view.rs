@@ -73,20 +73,28 @@ impl LiveOutputs {
     }
 }
 
-/// A reader's act on how far the open Session's Transcript is opened.
+/// A unit of the open Session's Transcript a reader pressed, with how it was
+/// drawn and where in it the press fell, as the Client that drew it resolved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Disclosure {
-    /// The reader pressed an Activity, drawn with `fold`, at `press`.
-    PressActivity {
+pub enum PressedUnit {
+    /// An Activity, drawn with `fold`, pressed at `press`.
+    Activity {
         activity_id: ActivityId,
         fold: FoldDisclosure,
         press: UnitPress,
     },
-    /// The reader pressed a Group's unit at `press`.
-    PressGroup {
+    /// A Group's unit, pressed at `press`.
+    Group {
         group_id: ActivityId,
         press: UnitPress,
     },
+}
+
+/// What a reader does to how far the open Session's Transcript is opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unfolding {
+    /// The reader pressed a unit.
+    Press(PressedUnit),
     /// The reader flips one settled Turn between its marker and its work.
     ToggleTurn(TurnId),
     /// The reader flips every Activity between folded and expanded by

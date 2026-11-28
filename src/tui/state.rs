@@ -25,13 +25,16 @@ use shaman_client_model::{
     compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
-    entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SubmissionOutcome},
+    entrance::{
+        Applied, ClientEvent, ClientTransition, CommandContext, CommandSubject, ReaderAct,
+        SessionCommand, SubmissionOutcome,
+    },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, Moment, QueuedPromptStep},
     session::{Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared},
-    view::{Disclosure, SessionView, UnitPress},
+    view::{PressedUnit, SessionView, UnitPress},
 };
 
 use crate::{
@@ -42,8 +45,8 @@ use crate::{
         PromptDelivery, PromptId, QuestionnaireId, RelayState, ResolveWorkspaceRequest,
         SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
         SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest,
-        TextSelectionCopy, TurnId, UnreachableReason, UpdateAgentSelectionRequest,
-        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
+        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
         settings::SettingChoiceSurface,
     },
     provider::built_in_providers,
@@ -3275,14 +3278,14 @@ impl TuiState {
             | UnitKey::SidekickAnswer {
                 row: activity_id, ..
             } => {
-                self.disclose(Disclosure::PressActivity {
+                self.press(PressedUnit::Activity {
                     activity_id,
                     fold: start.fold,
                     press,
                 });
             }
             UnitKey::Group(group_id) => {
-                self.disclose(Disclosure::PressGroup { group_id, press });
+                self.press(PressedUnit::Group { group_id, press });
             }
             UnitKey::TurnFold(turn_id) => {
                 return Some(SemanticCommandId::TranscriptTurnToggle.on_turn(turn_id));
@@ -3317,34 +3320,12 @@ impl TuiState {
         None
     }
 
-    /// Hands what the reader did to how far the open Session's Transcript is
-    /// opened to the model, with the TUI's half of the view held.
-    fn disclose(&mut self, disclosure: Disclosure) {
+    /// Hands the unit of the open Session's Transcript a press fell on to the
+    /// model, with the TUI's half of the view held.
+    fn press(&mut self, unit: PressedUnit) {
         if self.current_view().is_some() {
-            self.apply_reader(ReaderAct::Disclose(disclosure));
+            self.apply_reader(ReaderAct::Press(unit));
         }
-    }
-
-    /// Flips the Session view between folded-by-default and expanded-by-default.
-    fn toggle_fold_posture(&mut self) {
-        self.disclose(Disclosure::ToggleFoldPosture);
-    }
-
-    /// Flips the Session view between collapsed-by-default and
-    /// expanded-by-default Groups, which the model refuses with grouping off.
-    fn toggle_group_posture(&mut self) {
-        self.disclose(Disclosure::ToggleGroupPosture);
-    }
-
-    /// Flips the Session view between folded-by-default and
-    /// expanded-by-default Turn Folds.
-    fn toggle_turn_posture(&mut self) {
-        self.disclose(Disclosure::ToggleTurnPosture);
-    }
-
-    /// Flips one settled Turn between its marker and the work behind it.
-    fn toggle_turn_fold(&mut self, turn_id: TurnId) {
-        self.disclose(Disclosure::ToggleTurn(turn_id));
     }
 
     fn follow_latest(&mut self) {
@@ -8904,44 +8885,52 @@ impl Application {
         application_transition(applied.transition)
     }
 
-    /// Asks the open Session's Provider to compact its context now, with
-    /// `instructions` for the summary where the reader gave any, as the model
-    /// decides; what the Provider declares against it is read off its
-    /// declared capability here, the Provider registry being Shaman's own.
-    fn compact_open_session(&mut self, instructions: Option<String>) -> ApplicationTransition {
-        let provider = self
-            .state
-            .model
-            .open()
-            .projection()
-            .and_then(|session| session.snapshot().session.agent_selection.as_ref())
-            .and_then(|selection| {
-                built_in_providers()
-                    .iter()
-                    .find(|provider| provider.id == selection.provider)
-            });
-        let refusal = provider
-            .and_then(|provider| provider.manual_compaction.refusal(instructions.is_some()))
-            .map(compaction_refusal);
-        let act = ReaderAct::Compact {
-            instructions,
-            refusal,
-            provider: provider.map(|provider| provider.display_name.to_string()),
+    /// Hands a Semantic Command that acts on a Session to the model, which
+    /// carries it out, with what the TUI alone knows supplied beside it: what
+    /// the open Session's Provider declares against a Compaction, read off
+    /// the Provider registry, and whether the Session is a Sidekick's.
+    fn take_session_command(&mut self, invocation: SemanticInvocation) -> ApplicationTransition {
+        let subject = match invocation.subject {
+            SemanticSubject::Text(text) => CommandSubject::Text(text),
+            SemanticSubject::Turn(turn_id) => CommandSubject::Turn(turn_id),
+            _ => CommandSubject::View,
         };
-        application_transition(self.state.apply_reader(act).transition)
-    }
-
-    /// Asks the open Session's Server to Move it to `path`, which that
-    /// Server reads against where the Session works, or opens the Move picker
-    /// where no path was typed. Whatever the Server answers reaches every
-    /// Client viewing the Session on its own stream, this one included, so
-    /// only a refusal comes back here.
-    fn move_open_session(&mut self, path: Option<String>) -> ApplicationTransition {
-        let sidekicks = self.state.open_session_is_sidekicks();
-        let applied = self.state.apply_reader(ReaderAct::Move {
-            path: path.map(PathBuf::from),
-            sidekicks,
-        });
+        let mut context = CommandContext::default();
+        match invocation.id {
+            SemanticCommandId::SessionCompact => {
+                let provider = self
+                    .state
+                    .model
+                    .open()
+                    .projection()
+                    .and_then(|session| session.snapshot().session.agent_selection.as_ref())
+                    .and_then(|selection| {
+                        built_in_providers()
+                            .iter()
+                            .find(|provider| provider.id == selection.provider)
+                    });
+                let instructions = matches!(subject, CommandSubject::Text(_));
+                context.compaction_refusal = provider
+                    .and_then(|provider| provider.manual_compaction.refusal(instructions))
+                    .map(compaction_refusal);
+                context.provider_name = provider.map(|provider| provider.display_name.to_string());
+            }
+            SemanticCommandId::SessionMove => {
+                context.in_sidekick_workspace = self.state.open_session_is_sidekicks();
+            }
+            // How far the Transcript is opened is the view's, whose TUI half
+            // is held with it.
+            _ => {
+                self.state.current_view();
+            }
+        }
+        let applied = self
+            .state
+            .apply_letting_go(ClientEvent::Reader(ReaderAct::Command(SessionCommand {
+                id: invocation.id,
+                subject,
+                context,
+            })));
         if let Some(session) = applied.opens_move_picker {
             return self.open_move_picker(session);
         }
@@ -10981,21 +10970,14 @@ impl Application {
             | SemanticCommandId::DirectoryBrowserHiddenToggle) => {
                 Ok(self.handle_directory_browser_command(command, invocation.subject))
             }
-            SemanticCommandId::TranscriptFoldsToggle => {
-                self.state.toggle_fold_posture();
-                self.state.close_composer_mode();
-                Ok(ApplicationTransition::Continue)
-            }
-            SemanticCommandId::TranscriptGroupsToggle => {
-                self.state.toggle_group_posture();
-                self.state.close_composer_mode();
-                Ok(ApplicationTransition::Continue)
-            }
-            SemanticCommandId::TranscriptTurnsToggle => {
-                self.state.toggle_turn_posture();
-                self.state.close_composer_mode();
-                Ok(ApplicationTransition::Continue)
-            }
+            // The commands that act on a Session, or on how far its Transcript
+            // is opened, are the model's to carry out.
+            SemanticCommandId::TranscriptFoldsToggle
+            | SemanticCommandId::TranscriptGroupsToggle
+            | SemanticCommandId::TranscriptTurnsToggle
+            | SemanticCommandId::TranscriptTurnToggle
+            | SemanticCommandId::SessionCompact
+            | SemanticCommandId::SessionMove => Ok(self.take_session_command(invocation)),
             SemanticCommandId::SubagentBrowse => {
                 self.state.open_subagent_picker();
                 Ok(ApplicationTransition::Continue)
@@ -11074,34 +11056,6 @@ impl Application {
                         parent,
                     ))
                 })),
-            // The Turn is the command's subject, so an invocation that names
-            // none has no Turn to flip and leaves the view where it is.
-            SemanticCommandId::TranscriptTurnToggle => {
-                if let SemanticSubject::Turn(turn_id) = invocation.subject {
-                    self.state.toggle_turn_fold(turn_id);
-                }
-                Ok(ApplicationTransition::Continue)
-            }
-            // What was typed after `/compact` rides as the invocation's text,
-            // the instructions for the summary; a bare `/compact` names none.
-            SemanticCommandId::SessionCompact => {
-                self.state.close_composer_mode();
-                let instructions = match invocation.subject {
-                    SemanticSubject::Text(text) => Some(text),
-                    _ => None,
-                };
-                Ok(self.compact_open_session(instructions))
-            }
-            // What was typed after `/move` is the destination, read by the
-            // Session's Server; a bare `/move` names none.
-            SemanticCommandId::SessionMove => {
-                self.state.close_composer_mode();
-                let path = match invocation.subject {
-                    SemanticSubject::Text(text) => Some(text),
-                    _ => None,
-                };
-                Ok(self.move_open_session(path))
-            }
             SemanticCommandId::SessionContext => {
                 self.state.close_composer_mode();
                 Ok(self.read_open_session_context())
@@ -11629,7 +11583,10 @@ impl Application {
         self.state.forget_route_resolutions();
         self.state.opening_led = None;
         self.state.let_go_of_any_claim();
-        self.state.apply_reader(ReaderAct::OpenLanding);
+        self.state
+            .apply_reader(ReaderAct::Command(SessionCommand::on_view(
+                SemanticCommandId::SessionNew,
+            )));
         self.state.leave_route_surfaces();
         self.state.abandon_pending_attach();
         self.state.sync_composer_completion();

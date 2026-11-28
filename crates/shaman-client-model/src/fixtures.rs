@@ -221,3 +221,31 @@ pub(crate) fn turn(
         model_shares: Vec::new(),
     }
 }
+
+/// The reader asks the Semantic Command `id` of the open Session, naming
+/// `subject`, with `context` supplied beside it.
+pub(crate) fn command(
+    model: &mut crate::client::ClientModel,
+    id: crate::commands::SemanticCommandId,
+    subject: crate::entrance::CommandSubject,
+    context: crate::entrance::CommandContext,
+) -> crate::entrance::Applied {
+    act(
+        model,
+        crate::entrance::ReaderAct::Command(crate::entrance::SessionCommand {
+            id,
+            subject,
+            context,
+        }),
+    )
+}
+
+/// The reader opens the Landing anew.
+pub(crate) fn open_landing(model: &mut crate::client::ClientModel) -> crate::entrance::Applied {
+    command(
+        model,
+        crate::commands::SemanticCommandId::SessionNew,
+        crate::entrance::CommandSubject::View,
+        crate::entrance::CommandContext::default(),
+    )
+}
