@@ -2252,7 +2252,7 @@ mod tests {
     use std::mem::discriminant;
 
     use super::*;
-    use crate::ClientKind;
+    use crate::{ApprovalPosture, ClientKind};
 
     /// The Server declares what it adds to a Setting by the mutation that
     /// resets it, so no two Settings may share one.
@@ -2383,219 +2383,284 @@ mod tests {
         }
     }
 
-    /// The Settings an Approval Posture is made of, in the order the table
-    /// below reads them.
-    const POSTURE_SETTINGS: [&str; 4] = [
-        keys::PROVIDER_CLAUDE_PERMISSION_MODE,
-        keys::PROVIDER_CODEX_APPROVAL_POLICY,
-        keys::PROVIDER_CODEX_SANDBOX_MODE,
-        keys::PROVIDER_COPILOT_PERMISSIONS,
-    ];
-
     /// Every posture value's plain words and meaning, as the spec's table has
-    /// them: a reader reads these, so a word drifting is a change to what they
-    /// are told, made here on purpose or not at all.
-    const POSTURE_WORDS: [(&str, &str, &str, &str); 14] = [
+    /// them and in its order: a reader reads these, so a word drifting is a
+    /// change to what they are told, made here on purpose or not at all.
+    const POSTURE_WORDS: [(&str, &str, PlainWords); 14] = [
         (
             keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             "default",
-            "Ask each time",
-            "Asks before an edit, a command that changes anything, or a fetch from the network",
+            PlainWords {
+                words: "Ask each time",
+                meaning: "Asks before an edit, a command that changes anything, or a fetch from the network",
+            },
         ),
         (
             keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             "acceptEdits",
-            "Accept edits",
-            "Edits, moves and deletes files in the working directory unasked; asks before other commands",
+            PlainWords {
+                words: "Accept edits",
+                meaning: "Edits, moves and deletes files in the working directory unasked; asks before other commands",
+            },
         ),
         (
             keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             "dontAsk",
-            "Never ask",
-            "Asks nothing, and refuses what it would have asked about",
+            PlainWords {
+                words: "Never ask",
+                meaning: "Asks nothing, and refuses what it would have asked about",
+            },
         ),
         (
             keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             "bypassPermissions",
-            "Allow everything",
-            "Asks nothing but what your own Claude rules say to ask or refuse",
+            PlainWords {
+                words: "Allow everything",
+                meaning: "Asks nothing but what your own Claude rules say to ask or refuse",
+            },
         ),
         (
             keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             "auto",
-            "Auto",
-            "Claude's classifier lets routine work run and blocks what it judges risky",
+            PlainWords {
+                words: "Auto",
+                meaning: "Claude's classifier lets routine work run and blocks what it judges risky",
+            },
         ),
         (
             keys::PROVIDER_CODEX_APPROVAL_POLICY,
             "untrusted",
-            "Ask each time",
-            "Asks before every command and every edit, unless a Codex rule allows it",
+            PlainWords {
+                words: "Ask each time",
+                meaning: "Asks before every command and every edit, unless a Codex rule allows it",
+            },
         ),
         (
             keys::PROVIDER_CODEX_APPROVAL_POLICY,
             "on-request",
-            "Ask when needed",
-            "Works inside the sandbox unasked, and asks when the agent wants out of it",
+            PlainWords {
+                words: "Ask when needed",
+                meaning: "Works inside the sandbox unasked, and asks when the agent wants out of it",
+            },
         ),
         (
             keys::PROVIDER_CODEX_APPROVAL_POLICY,
             "never",
-            "Never ask",
-            "Asks nothing, and refuses what the sandbox stops",
+            PlainWords {
+                words: "Never ask",
+                meaning: "Asks nothing, and refuses what the sandbox stops",
+            },
         ),
         (
             keys::PROVIDER_CODEX_SANDBOX_MODE,
             "read-only",
-            "Read only",
-            "Unasked work reads anywhere and writes nothing, with no network",
+            PlainWords {
+                words: "Read only",
+                meaning: "Unasked work reads anywhere and writes nothing, with no network",
+            },
         ),
         (
             keys::PROVIDER_CODEX_SANDBOX_MODE,
             "workspace-write",
-            "Write in workspace",
-            "Unasked work writes in the session's directory and temp directories, with no network",
+            PlainWords {
+                words: "Write in workspace",
+                meaning: "Unasked work writes in the session's directory and temp directories, with no network",
+            },
         ),
         (
             keys::PROVIDER_CODEX_SANDBOX_MODE,
             "danger-full-access",
-            "Full access",
-            "No sandbox: reads and writes anywhere, network included",
+            PlainWords {
+                words: "Full access",
+                meaning: "No sandbox: reads and writes anywhere, network included",
+            },
         ),
         (
             keys::PROVIDER_COPILOT_PERMISSIONS,
             "ask",
-            "Ask each time",
-            "Asks before each kind of tool use, reads and fetches included",
+            PlainWords {
+                words: "Ask each time",
+                meaning: "Asks before each kind of tool use, reads and fetches included",
+            },
         ),
         (
             keys::PROVIDER_COPILOT_PERMISSIONS,
             "auto",
-            "Auto",
-            "Copilot's judge passes what it recommends and asks about the rest",
+            PlainWords {
+                words: "Auto",
+                meaning: "Copilot's judge passes what it recommends and asks about the rest",
+            },
         ),
         (
             keys::PROVIDER_COPILOT_PERMISSIONS,
             "allowAll",
-            "Allow everything",
-            "Asks nothing, unless your organisation requires a person's decision",
+            PlainWords {
+                words: "Allow everything",
+                meaning: "Asks nothing, unless your organisation requires a person's decision",
+            },
         ),
     ];
+
+    /// One Setting an Approval Posture is made of, and every value its type
+    /// can hold as the pin of it.
+    struct PostureSetting {
+        key: &'static str,
+        values: Vec<SettingMutation>,
+    }
+
+    /// Every Setting an Approval Posture is made of: each Provider the schema
+    /// names that has a posture, and each Setting its kind of posture takes.
+    /// The match names every kind of posture, and every part of one, so a
+    /// Provider or a part a posture gains stops this building until its
+    /// Settings are named here.
+    fn posture_settings() -> Vec<PostureSetting> {
+        let defaults = EffectiveSettings::default();
+        let mut providers = SCHEMA
+            .iter()
+            .filter_map(|setting| setting.key.strip_prefix("provider."))
+            .filter_map(|rest| rest.split_once('.').map(|(provider, _)| provider))
+            .collect::<Vec<_>>();
+        providers.sort_unstable();
+        providers.dedup();
+        providers
+            .into_iter()
+            .filter_map(|provider| {
+                ApprovalPosture::for_provider(&ProviderId::new(provider), &defaults)
+            })
+            .flat_map(|posture| match posture {
+                ApprovalPosture::Claude { permission_mode: _ } => vec![PostureSetting {
+                    key: keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+                    values: every_value(|value| SettingMutation::ProviderClaudePermissionMode {
+                        value: Some(value),
+                    }),
+                }],
+                ApprovalPosture::Codex {
+                    approval_policy: _,
+                    sandbox_mode: _,
+                } => vec![
+                    PostureSetting {
+                        key: keys::PROVIDER_CODEX_APPROVAL_POLICY,
+                        values: every_value(|value| SettingMutation::ProviderCodexApprovalPolicy {
+                            value: Some(value),
+                        }),
+                    },
+                    PostureSetting {
+                        key: keys::PROVIDER_CODEX_SANDBOX_MODE,
+                        values: every_value(|value| SettingMutation::ProviderCodexSandboxMode {
+                            value: Some(value),
+                        }),
+                    },
+                ],
+                ApprovalPosture::Copilot { permissions: _ } => vec![PostureSetting {
+                    key: keys::PROVIDER_COPILOT_PERMISSIONS,
+                    values: every_value(|value| SettingMutation::ProviderCopilotPermissions {
+                        value: Some(value),
+                    }),
+                }],
+                ApprovalPosture::Unknown => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Every value of the unit enum `T` but the one it reads a value it does
+    /// not know as, each as `pin` makes it, read off the names serde knows
+    /// its variants by: a value the type gains is among them without being
+    /// listed anywhere.
+    fn every_value<T: serde::de::DeserializeOwned + PartialEq>(
+        pin: fn(T) -> SettingMutation,
+    ) -> Vec<SettingMutation> {
+        let mut names: &'static [&'static str] = &[];
+        let _ = T::deserialize(VariantNames(&mut names));
+        assert!(!names.is_empty(), "serde names the variants");
+        let unknown = serde_json::from_str::<T>("\"\"").expect("an unknown value reads");
+        names
+            .iter()
+            .map(|name| {
+                serde_json::from_value::<T>(name.to_owned().into()).expect("a variant reads")
+            })
+            .filter(|value| *value != unknown)
+            .map(pin)
+            .collect()
+    }
+
+    /// A deserializer that reads nothing, and keeps the names of the
+    /// variants of the enum asked of it.
+    struct VariantNames<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for VariantNames<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("only an enum's variants are read"))
+        }
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = variants;
+            Err(serde::de::Error::custom("the variants are read"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map struct identifier
+            ignored_any
+        }
+    }
 
     /// Each posture Setting's choices are the table's rows, no more and no
     /// fewer, each in the table's words and meaning.
     #[test]
     fn every_posture_choice_reads_in_the_words_and_meaning_of_its_row() {
-        let read = POSTURE_SETTINGS
+        let mut read = posture_settings()
             .into_iter()
-            .flat_map(|key| {
-                setting(key).values.named().iter().map(move |choice| {
-                    (
-                        key,
-                        choice.value,
-                        choice.plain.map(|plain| (plain.words, plain.meaning)),
-                    )
-                })
+            .flat_map(|posture| {
+                setting(posture.key)
+                    .values
+                    .named()
+                    .iter()
+                    .map(move |choice| (posture.key, choice.value, choice.plain))
             })
             .collect::<Vec<_>>();
-        let rows = POSTURE_WORDS
+        let mut rows = POSTURE_WORDS
             .into_iter()
-            .map(|(key, value, words, meaning)| (key, value, Some((words, meaning))))
+            .map(|(key, value, plain)| (key, value, Some(plain)))
             .collect::<Vec<_>>();
+        read.sort_by_key(|&(key, value, _)| (key, value));
+        rows.sort_by_key(|&(key, value, _)| (key, value));
         assert_eq!(read, rows);
-        for choice in POSTURE_SETTINGS
-            .into_iter()
-            .flat_map(|key| setting(key).values.named())
-        {
-            let plain = choice.plain.expect("a posture choice has plain words");
+        for (key, value, plain) in POSTURE_WORDS {
+            let choice = setting(key)
+                .values
+                .named()
+                .iter()
+                .find(|choice| choice.value == value)
+                .unwrap_or_else(|| panic!("{key} names {value}"));
             assert_eq!(choice.words(), plain.words);
             assert_eq!(choice.meaning(), Some(plain.meaning));
         }
     }
 
-    /// Every value a Provider's posture takes is a choice of its Setting, and
-    /// so, by the rows above, has plain words: a value a Provider gains cannot
-    /// reach a reader bare.
+    /// Every value a Provider's posture can hold is a choice of its Setting
+    /// with plain words, so a value a Provider gains cannot reach a reader
+    /// bare.
     #[test]
     fn every_posture_value_is_a_choice_with_plain_words() {
-        // Each match names every value, so a value a Provider gains fails to
-        // build here until it is added to the list beside it, and then to the
-        // schema and the table above.
-        let claude = [
-            ClaudePermissionMode::Default,
-            ClaudePermissionMode::AcceptEdits,
-            ClaudePermissionMode::DontAsk,
-            ClaudePermissionMode::BypassPermissions,
-            ClaudePermissionMode::Auto,
-        ];
-        let _ = |mode: ClaudePermissionMode| match mode {
-            ClaudePermissionMode::Default
-            | ClaudePermissionMode::AcceptEdits
-            | ClaudePermissionMode::DontAsk
-            | ClaudePermissionMode::BypassPermissions
-            | ClaudePermissionMode::Auto
-            | ClaudePermissionMode::Unknown => {}
-        };
-        let policies = [
-            CodexApprovalPolicy::Untrusted,
-            CodexApprovalPolicy::OnRequest,
-            CodexApprovalPolicy::Never,
-        ];
-        let _ = |policy: CodexApprovalPolicy| match policy {
-            CodexApprovalPolicy::Untrusted
-            | CodexApprovalPolicy::OnRequest
-            | CodexApprovalPolicy::Never
-            | CodexApprovalPolicy::Unknown => {}
-        };
-        let sandboxes = [
-            CodexSandboxMode::ReadOnly,
-            CodexSandboxMode::WorkspaceWrite,
-            CodexSandboxMode::DangerFullAccess,
-        ];
-        let _ = |sandbox: CodexSandboxMode| match sandbox {
-            CodexSandboxMode::ReadOnly
-            | CodexSandboxMode::WorkspaceWrite
-            | CodexSandboxMode::DangerFullAccess
-            | CodexSandboxMode::Unknown => {}
-        };
-        let copilot = [
-            CopilotPermissions::Ask,
-            CopilotPermissions::Auto,
-            CopilotPermissions::AllowAll,
-        ];
-        let _ = |permissions: CopilotPermissions| match permissions {
-            CopilotPermissions::Ask
-            | CopilotPermissions::Auto
-            | CopilotPermissions::AllowAll
-            | CopilotPermissions::Unknown => {}
-        };
-        let values = claude
-            .map(|mode| SettingMutation::ProviderClaudePermissionMode { value: Some(mode) })
-            .into_iter()
-            .chain(
-                policies.map(|policy| SettingMutation::ProviderCodexApprovalPolicy {
-                    value: Some(policy),
-                }),
-            )
-            .chain(
-                sandboxes.map(|sandbox| SettingMutation::ProviderCodexSandboxMode {
-                    value: Some(sandbox),
-                }),
-            )
-            .chain(
-                copilot.map(|permissions| SettingMutation::ProviderCopilotPermissions {
-                    value: Some(permissions),
-                }),
-            )
-            .collect::<Vec<_>>();
-        assert_eq!(values.len(), POSTURE_WORDS.len());
-        for value in values {
-            let choice = POSTURE_SETTINGS
-                .into_iter()
-                .flat_map(|key| setting(key).values.named())
-                .find(|choice| choice.mutation() == value)
-                .unwrap_or_else(|| panic!("{value:?} is a choice of its Setting"));
-            assert!(choice.plain.is_some(), "{value:?} has plain words");
+        for posture in posture_settings() {
+            let named = setting(posture.key).values.named();
+            for value in posture.values {
+                let choice = named
+                    .iter()
+                    .find(|choice| choice.mutation() == value)
+                    .unwrap_or_else(|| panic!("{value:?} is a choice of {}", posture.key));
+                assert!(choice.plain.is_some(), "{value:?} has plain words");
+            }
         }
     }
 
