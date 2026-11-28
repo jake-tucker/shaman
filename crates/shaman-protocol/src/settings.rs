@@ -1,7 +1,8 @@
 //! What every Client reads of the Settings schema: each Setting's key, its
 //! label and description, the group whose tab presents it, its scope and so
-//! which Client it governs, the values it takes, the change each of them sends,
-//! and its built-in default. A Client lists and changes Settings from this
+//! which Client it governs, the values it takes, each in plain words where its
+//! spelling is a Provider's own, the change each of them sends, and its
+//! built-in default. A Client lists and changes Settings from this
 //! alone, so the desktop app's settings view and the TUI's panel read one
 //! table, and a Setting reaches both by being declared here.
 //!
@@ -659,16 +660,48 @@ impl SettingValues {
 
 /// One value a Setting can hold, and the mutation factory that pins it.
 pub struct SettingChoice {
-    /// The value as a Config Document spells it, which is also what a client
+    /// The value as a Config Document spells it, which is also what the TUI
     /// shows: what the reader sees and what they would type are the same word.
     /// The spelling elides JSON's own quoting, so a string choice reads
     /// `folded` rather than `"folded"` and a boolean one reads `true`.
     pub value: &'static str,
+    /// The value in words of Shaman's own, for a choice whose spelling is a
+    /// Provider's native value rather than words a reader knows: each choice
+    /// of an Approval Posture's Settings has them, and a Client may name the
+    /// value by them beside its spelling. `None` reads the choice by its
+    /// spelling alone. A Config Document, a Sidekick's Tools and a diagnostic
+    /// always spell the value, and the TUI shows the spelling too.
+    pub plain: Option<PlainWords>,
     /// Builds the mutation that pins this value, even when it is the built-in default.
     pub build_mutation: fn() -> SettingMutation,
 }
 
+/// A choice's value named in words of Shaman's own, and what choosing it
+/// means. Two choices meaning the same thing share their words, even where
+/// they are two Providers' values: Claude's `dontAsk` and Codex's `never` both
+/// read "Never ask".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlainWords {
+    /// What the value is called, as a label: "Ask each time".
+    pub words: &'static str,
+    /// What the value does, in one line.
+    pub meaning: &'static str,
+}
+
 impl SettingChoice {
+    /// What a reader calls this choice: its plain words where it has them,
+    /// and otherwise its spelling, which is how every choice without them has
+    /// always read.
+    pub fn words(&self) -> &'static str {
+        self.plain.map_or(self.value, |plain| plain.words)
+    }
+
+    /// What choosing this value means, in one line, where the choice has
+    /// plain words to say it with.
+    pub fn meaning(&self) -> Option<&'static str> {
+        self.plain.map(|plain| plain.meaning)
+    }
+
     /// Builds the typed mutation for this choice. A function keeps the static
     /// schema able to name choices whose mutation owns data, such as a Theme
     /// name, without leaking or special-casing that Setting.
@@ -972,6 +1005,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "system",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceTheme {
                     value: Some("system".to_owned()),
                 },
@@ -994,18 +1028,21 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "system",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::System),
                 },
             },
             SettingChoice {
                 value: "dark",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::Dark),
                 },
             },
             SettingChoice {
                 value: "light",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::Light),
                 },
@@ -1022,12 +1059,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "Minimal",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceLandingPage {
                     value: Some(LandingPage::Minimal),
                 },
             },
             SettingChoice {
                 value: "Fancy",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceLandingPage {
                     value: Some(LandingPage::Fancy),
                 },
@@ -1044,10 +1083,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(true) },
             },
         ]),
@@ -1062,12 +1103,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "folded",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
                     value: Some(FoldPosture::Folded),
                 },
             },
             SettingChoice {
                 value: "expanded",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
                     value: Some(FoldPosture::Expanded),
                 },
@@ -1084,18 +1127,21 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "collapsed",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Collapsed),
                 },
             },
             SettingChoice {
                 value: "expanded",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Expanded),
                 },
             },
             SettingChoice {
                 value: "off",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Off),
                 },
@@ -1112,12 +1158,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "hidden",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptReasoningVisibility {
                     value: Some(ReasoningVisibility::Hidden),
                 },
             },
             SettingChoice {
                 value: "shown",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptReasoningVisibility {
                     value: Some(ReasoningVisibility::Shown),
                 },
@@ -1134,12 +1182,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptToolCallVisibility {
                     value: Some(ToolCallVisibility::Shown),
                 },
             },
             SettingChoice {
                 value: "hidden",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptToolCallVisibility {
                     value: Some(ToolCallVisibility::Hidden),
                 },
@@ -1159,6 +1209,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 // Config Document spelling, which is the boolean `false` the
                 // Setting accepts rather than a second string spelling.
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptCommandAutoExpand {
                     value: Some(CommandAutoExpand::Off),
                 },
@@ -1183,10 +1234,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(false) },
             },
         ]),
@@ -1201,6 +1254,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "fill",
+                plain: None,
                 build_mutation: || SettingMutation::SessionContentWidth {
                     value: Some(SessionContentWidth::Fill),
                 },
@@ -1226,12 +1280,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[
                 SettingChoice {
                     value: "session",
+                    plain: None,
                     build_mutation: || SettingMutation::DerivationErrand {
                         value: Some(DerivationErrand::FollowSession),
                     },
                 },
                 SettingChoice {
                     value: "off",
+                    plain: None,
                     build_mutation: || SettingMutation::DerivationErrand {
                         value: Some(DerivationErrand::Off),
                     },
@@ -1277,12 +1333,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarInitialVisibility {
                     value: Some(SidebarVisibility::Shown),
                 },
             },
             SettingChoice {
                 value: "hidden",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarInitialVisibility {
                     value: Some(SidebarVisibility::Hidden),
                 },
@@ -1313,18 +1371,21 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "all_workspaces",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::AllWorkspaces),
                 },
             },
             SettingChoice {
                 value: "current_workspace",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::CurrentWorkspace),
                 },
             },
             SettingChoice {
                 value: "everywhere",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::Everywhere),
                 },
@@ -1341,18 +1402,21 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "detailed",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Detailed),
                 },
             },
             SettingChoice {
                 value: "balanced",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Balanced),
                 },
             },
             SettingChoice {
                 value: "compact",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Compact),
                 },
@@ -1372,6 +1436,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "off",
+                plain: None,
                 build_mutation: || SettingMutation::SidebarAutoSettle {
                     value: Some(AutoSettle::Off),
                 },
@@ -1394,10 +1459,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(true) },
             },
         ]),
@@ -1412,12 +1479,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
+                plain: None,
                 build_mutation: || SettingMutation::AsideInitialVisibility {
                     value: Some(AsideVisibility::Shown),
                 },
             },
             SettingChoice {
                 value: "hidden",
+                plain: None,
                 build_mutation: || SettingMutation::AsideInitialVisibility {
                     value: Some(AsideVisibility::Hidden),
                 },
@@ -1452,12 +1521,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "release",
+                plain: None,
                 build_mutation: || SettingMutation::TextSelectionCopy {
                     value: Some(TextSelectionCopy::Release),
                 },
             },
             SettingChoice {
                 value: "manual",
+                plain: None,
                 build_mutation: || SettingMutation::TextSelectionCopy {
                     value: Some(TextSelectionCopy::Manual),
                 },
@@ -1474,12 +1545,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "visible",
+                plain: None,
                 build_mutation: || SettingMutation::TextSelectionPlainText {
                     value: Some(TextSelectionPlainText::Visible),
                 },
             },
             SettingChoice {
                 value: "markdown",
+                plain: None,
                 build_mutation: || SettingMutation::TextSelectionPlainText {
                     value: Some(TextSelectionPlainText::Markdown),
                 },
@@ -1496,10 +1569,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(false) },
             },
         ]),
@@ -1514,18 +1589,21 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "all",
+                plain: None,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::All),
                 },
             },
             SettingChoice {
                 value: "attention",
+                plain: None,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::Attention),
                 },
             },
             SettingChoice {
                 value: "none",
+                plain: None,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::None),
                 },
@@ -1542,6 +1620,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "off",
+                plain: None,
                 build_mutation: || SettingMutation::WorktreeAutoReclaim {
                     value: Some(AutoReclaim::Off),
                 },
@@ -1564,12 +1643,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "return",
+                plain: None,
                 build_mutation: || SettingMutation::WorktreeAfterCreation {
                     value: Some(AfterWorktreeCreation::Return),
                 },
             },
             SettingChoice {
                 value: "stay",
+                plain: None,
                 build_mutation: || SettingMutation::WorktreeAfterCreation {
                     value: Some(AfterWorktreeCreation::Stay),
                 },
@@ -1603,10 +1684,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(false) },
             },
         ]),
@@ -1623,24 +1706,28 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "auto",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Auto),
                 },
             },
             SettingChoice {
                 value: "concise",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Concise),
                 },
             },
             SettingChoice {
                 value: "detailed",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Detailed),
                 },
             },
             SettingChoice {
                 value: "none",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::None),
                 },
@@ -1657,18 +1744,30 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "untrusted",
+                plain: Some(PlainWords {
+                    words: "Ask each time",
+                    meaning: "Asks before every command and every edit, unless a Codex rule allows it",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::Untrusted),
                 },
             },
             SettingChoice {
                 value: "on-request",
+                plain: Some(PlainWords {
+                    words: "Ask when needed",
+                    meaning: "Works inside the sandbox unasked, and asks when the agent wants out of it",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::OnRequest),
                 },
             },
             SettingChoice {
                 value: "never",
+                plain: Some(PlainWords {
+                    words: "Never ask",
+                    meaning: "Asks nothing, and refuses what the sandbox stops",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::Never),
                 },
@@ -1685,18 +1784,30 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "read-only",
+                plain: Some(PlainWords {
+                    words: "Read only",
+                    meaning: "Unasked work reads anywhere and writes nothing, with no network",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::ReadOnly),
                 },
             },
             SettingChoice {
                 value: "workspace-write",
+                plain: Some(PlainWords {
+                    words: "Write in workspace",
+                    meaning: "Unasked work writes in the session's directory and temp directories, with no network",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::WorkspaceWrite),
                 },
             },
             SettingChoice {
                 value: "danger-full-access",
+                plain: Some(PlainWords {
+                    words: "Full access",
+                    meaning: "No sandbox: reads and writes anywhere, network included",
+                }),
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::DangerFullAccess),
                 },
@@ -1713,10 +1824,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(false) },
             },
         ]),
@@ -1731,18 +1844,30 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "ask",
+                plain: Some(PlainWords {
+                    words: "Ask each time",
+                    meaning: "Asks before each kind of tool use, reads and fetches included",
+                }),
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::Ask),
                 },
             },
             SettingChoice {
                 value: "auto",
+                plain: Some(PlainWords {
+                    words: "Auto",
+                    meaning: "Copilot's judge passes what it recommends and asks about the rest",
+                }),
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::Auto),
                 },
             },
             SettingChoice {
                 value: "allowAll",
+                plain: Some(PlainWords {
+                    words: "Allow everything",
+                    meaning: "Asks nothing, unless your organisation requires a person's decision",
+                }),
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::AllowAll),
                 },
@@ -1759,10 +1884,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(false) },
             },
         ]),
@@ -1777,30 +1904,50 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "default",
+                plain: Some(PlainWords {
+                    words: "Ask each time",
+                    meaning: "Asks before an edit, a command that changes anything, or a fetch from the network",
+                }),
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::Default),
                 },
             },
             SettingChoice {
                 value: "acceptEdits",
+                plain: Some(PlainWords {
+                    words: "Accept edits",
+                    meaning: "Edits, moves and deletes files in the working directory unasked; asks before other commands",
+                }),
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::AcceptEdits),
                 },
             },
             SettingChoice {
                 value: "dontAsk",
+                plain: Some(PlainWords {
+                    words: "Never ask",
+                    meaning: "Asks nothing, and refuses what it would have asked about",
+                }),
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::DontAsk),
                 },
             },
             SettingChoice {
                 value: "bypassPermissions",
+                plain: Some(PlainWords {
+                    words: "Allow everything",
+                    meaning: "Asks nothing but what your own Claude rules say to ask or refuse",
+                }),
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::BypassPermissions),
                 },
             },
             SettingChoice {
                 value: "auto",
+                plain: Some(PlainWords {
+                    words: "Auto",
+                    meaning: "Claude's classifier lets routine work run and blocks what it judges risky",
+                }),
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::Auto),
                 },
@@ -1818,10 +1965,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(true) },
             },
         ]),
@@ -1836,10 +1985,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ServingListener { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ServingListener { value: Some(false) },
             },
         ]),
@@ -1869,24 +2020,28 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[
                 SettingChoice {
                     value: "127.0.0.1",
+                    plain: None,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                     },
                 },
                 SettingChoice {
                     value: "::1",
+                    plain: None,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                     },
                 },
                 SettingChoice {
                     value: "0.0.0.0",
+                    plain: None,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
                     },
                 },
                 SettingChoice {
                     value: "::",
+                    plain: None,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
                     },
@@ -1924,10 +2079,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::BrokerEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::BrokerEnabled { value: Some(false) },
             },
         ]),
@@ -1975,12 +2132,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
                     value: Some(false),
                 },
             },
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
                     value: Some(true),
                 },
@@ -1997,12 +2156,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
+                plain: None,
                 build_mutation: || SettingMutation::CompactionScheduledEnabled {
                     value: Some(false),
                 },
             },
             SettingChoice {
                 value: "true",
+                plain: None,
                 build_mutation: || SettingMutation::CompactionScheduledEnabled {
                     value: Some(true),
                 },
@@ -2038,12 +2199,14 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "active",
+                plain: None,
                 build_mutation: || SettingMutation::CompactionScheduledSessions {
                     value: Some(ScheduledCompactionSessions::Active),
                 },
             },
             SettingChoice {
                 value: "all",
+                plain: None,
                 build_mutation: || SettingMutation::CompactionScheduledSessions {
                     value: Some(ScheduledCompactionSessions::All),
                 },
@@ -2218,6 +2381,244 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// The Settings an Approval Posture is made of, in the order the table
+    /// below reads them.
+    const POSTURE_SETTINGS: [&str; 4] = [
+        keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+        keys::PROVIDER_CODEX_APPROVAL_POLICY,
+        keys::PROVIDER_CODEX_SANDBOX_MODE,
+        keys::PROVIDER_COPILOT_PERMISSIONS,
+    ];
+
+    /// Every posture value's plain words and meaning, as the spec's table has
+    /// them: a reader reads these, so a word drifting is a change to what they
+    /// are told, made here on purpose or not at all.
+    const POSTURE_WORDS: [(&str, &str, &str, &str); 14] = [
+        (
+            keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+            "default",
+            "Ask each time",
+            "Asks before an edit, a command that changes anything, or a fetch from the network",
+        ),
+        (
+            keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+            "acceptEdits",
+            "Accept edits",
+            "Edits, moves and deletes files in the working directory unasked; asks before other commands",
+        ),
+        (
+            keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+            "dontAsk",
+            "Never ask",
+            "Asks nothing, and refuses what it would have asked about",
+        ),
+        (
+            keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+            "bypassPermissions",
+            "Allow everything",
+            "Asks nothing but what your own Claude rules say to ask or refuse",
+        ),
+        (
+            keys::PROVIDER_CLAUDE_PERMISSION_MODE,
+            "auto",
+            "Auto",
+            "Claude's classifier lets routine work run and blocks what it judges risky",
+        ),
+        (
+            keys::PROVIDER_CODEX_APPROVAL_POLICY,
+            "untrusted",
+            "Ask each time",
+            "Asks before every command and every edit, unless a Codex rule allows it",
+        ),
+        (
+            keys::PROVIDER_CODEX_APPROVAL_POLICY,
+            "on-request",
+            "Ask when needed",
+            "Works inside the sandbox unasked, and asks when the agent wants out of it",
+        ),
+        (
+            keys::PROVIDER_CODEX_APPROVAL_POLICY,
+            "never",
+            "Never ask",
+            "Asks nothing, and refuses what the sandbox stops",
+        ),
+        (
+            keys::PROVIDER_CODEX_SANDBOX_MODE,
+            "read-only",
+            "Read only",
+            "Unasked work reads anywhere and writes nothing, with no network",
+        ),
+        (
+            keys::PROVIDER_CODEX_SANDBOX_MODE,
+            "workspace-write",
+            "Write in workspace",
+            "Unasked work writes in the session's directory and temp directories, with no network",
+        ),
+        (
+            keys::PROVIDER_CODEX_SANDBOX_MODE,
+            "danger-full-access",
+            "Full access",
+            "No sandbox: reads and writes anywhere, network included",
+        ),
+        (
+            keys::PROVIDER_COPILOT_PERMISSIONS,
+            "ask",
+            "Ask each time",
+            "Asks before each kind of tool use, reads and fetches included",
+        ),
+        (
+            keys::PROVIDER_COPILOT_PERMISSIONS,
+            "auto",
+            "Auto",
+            "Copilot's judge passes what it recommends and asks about the rest",
+        ),
+        (
+            keys::PROVIDER_COPILOT_PERMISSIONS,
+            "allowAll",
+            "Allow everything",
+            "Asks nothing, unless your organisation requires a person's decision",
+        ),
+    ];
+
+    /// Each posture Setting's choices are the table's rows, no more and no
+    /// fewer, each in the table's words and meaning.
+    #[test]
+    fn every_posture_choice_reads_in_the_words_and_meaning_of_its_row() {
+        let read = POSTURE_SETTINGS
+            .into_iter()
+            .flat_map(|key| {
+                setting(key).values.named().iter().map(move |choice| {
+                    (
+                        key,
+                        choice.value,
+                        choice.plain.map(|plain| (plain.words, plain.meaning)),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let rows = POSTURE_WORDS
+            .into_iter()
+            .map(|(key, value, words, meaning)| (key, value, Some((words, meaning))))
+            .collect::<Vec<_>>();
+        assert_eq!(read, rows);
+        for choice in POSTURE_SETTINGS
+            .into_iter()
+            .flat_map(|key| setting(key).values.named())
+        {
+            let plain = choice.plain.expect("a posture choice has plain words");
+            assert_eq!(choice.words(), plain.words);
+            assert_eq!(choice.meaning(), Some(plain.meaning));
+        }
+    }
+
+    /// Every value a Provider's posture takes is a choice of its Setting, and
+    /// so, by the rows above, has plain words: a value a Provider gains cannot
+    /// reach a reader bare.
+    #[test]
+    fn every_posture_value_is_a_choice_with_plain_words() {
+        // Each match names every value, so a value a Provider gains fails to
+        // build here until it is added to the list beside it, and then to the
+        // schema and the table above.
+        let claude = [
+            ClaudePermissionMode::Default,
+            ClaudePermissionMode::AcceptEdits,
+            ClaudePermissionMode::DontAsk,
+            ClaudePermissionMode::BypassPermissions,
+            ClaudePermissionMode::Auto,
+        ];
+        let _ = |mode: ClaudePermissionMode| match mode {
+            ClaudePermissionMode::Default
+            | ClaudePermissionMode::AcceptEdits
+            | ClaudePermissionMode::DontAsk
+            | ClaudePermissionMode::BypassPermissions
+            | ClaudePermissionMode::Auto
+            | ClaudePermissionMode::Unknown => {}
+        };
+        let policies = [
+            CodexApprovalPolicy::Untrusted,
+            CodexApprovalPolicy::OnRequest,
+            CodexApprovalPolicy::Never,
+        ];
+        let _ = |policy: CodexApprovalPolicy| match policy {
+            CodexApprovalPolicy::Untrusted
+            | CodexApprovalPolicy::OnRequest
+            | CodexApprovalPolicy::Never
+            | CodexApprovalPolicy::Unknown => {}
+        };
+        let sandboxes = [
+            CodexSandboxMode::ReadOnly,
+            CodexSandboxMode::WorkspaceWrite,
+            CodexSandboxMode::DangerFullAccess,
+        ];
+        let _ = |sandbox: CodexSandboxMode| match sandbox {
+            CodexSandboxMode::ReadOnly
+            | CodexSandboxMode::WorkspaceWrite
+            | CodexSandboxMode::DangerFullAccess
+            | CodexSandboxMode::Unknown => {}
+        };
+        let copilot = [
+            CopilotPermissions::Ask,
+            CopilotPermissions::Auto,
+            CopilotPermissions::AllowAll,
+        ];
+        let _ = |permissions: CopilotPermissions| match permissions {
+            CopilotPermissions::Ask
+            | CopilotPermissions::Auto
+            | CopilotPermissions::AllowAll
+            | CopilotPermissions::Unknown => {}
+        };
+        let values = claude
+            .map(|mode| SettingMutation::ProviderClaudePermissionMode { value: Some(mode) })
+            .into_iter()
+            .chain(
+                policies.map(|policy| SettingMutation::ProviderCodexApprovalPolicy {
+                    value: Some(policy),
+                }),
+            )
+            .chain(
+                sandboxes.map(|sandbox| SettingMutation::ProviderCodexSandboxMode {
+                    value: Some(sandbox),
+                }),
+            )
+            .chain(
+                copilot.map(|permissions| SettingMutation::ProviderCopilotPermissions {
+                    value: Some(permissions),
+                }),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), POSTURE_WORDS.len());
+        for value in values {
+            let choice = POSTURE_SETTINGS
+                .into_iter()
+                .flat_map(|key| setting(key).values.named())
+                .find(|choice| choice.mutation() == value)
+                .unwrap_or_else(|| panic!("{value:?} is a choice of its Setting"));
+            assert!(choice.plain.is_some(), "{value:?} has plain words");
+        }
+    }
+
+    /// A choice without plain words reads by its spelling, which is how every
+    /// choice read before any had them, and has no meaning to show.
+    #[test]
+    fn a_choice_without_plain_words_reads_by_its_spelling() {
+        let bare = SCHEMA
+            .iter()
+            .flat_map(|setting| setting.values.named())
+            .filter(|choice| choice.plain.is_none())
+            .collect::<Vec<_>>();
+        assert!(!bare.is_empty());
+        for choice in bare {
+            assert_eq!(choice.words(), choice.value);
+            assert_eq!(choice.meaning(), None);
+        }
+        assert_eq!(
+            setting(keys::NOTIFICATIONS_EVENTS)
+                .default_choice()
+                .map(SettingChoice::words),
+            Some("all")
+        );
     }
 
     fn setting(key: &str) -> &'static SettingDescriptor {

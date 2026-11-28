@@ -1822,6 +1822,7 @@ mod tests {
     /// them must describe and the other cannot express at all.
     const FOLDED: &[SettingChoice] = &[SettingChoice {
         value: "folded",
+        plain: None,
         build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
             value: Some(FoldPosture::Folded),
         },
