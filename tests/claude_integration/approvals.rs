@@ -1640,3 +1640,210 @@ async fn a_use_declined_before_its_block_closes_settles_failed_showing_what_it_w
     );
     live.shutdown().await;
 }
+
+/// The loop echoing back the result of its one use `tool_use_id`, with what the tool reports of it
+/// beside the message, as the CLI writes a use's `tool_use_result`.
+fn tool_result_reporting(
+    tool_use_id: &str,
+    content: &str,
+    is_error: bool,
+    report: Value,
+) -> String {
+    emit(&json!({
+        "type": "user",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error},
+        ]},
+        "parent_tool_use_id": null,
+        "session_id": "prov-session",
+        "tool_use_result": report,
+    }))
+}
+
+/// The patch of each diff the File Change `row` keeps, as a Client is answered when it asks.
+async fn patches(live: &LiveTurn, row: &Activity) -> Vec<String> {
+    live.client
+        .file_change_diffs(live.session_id, row.id())
+        .await
+        .expect("ask for the File Change's diffs")
+        .files
+        .into_iter()
+        .map(|diff| diff.patch)
+        .collect()
+}
+
+/// ADR-0085: an Approval of a Claude File Change names its row, and that row holds the diff the
+/// Server built from the file before the write — the one a Client draws for the Approval — which
+/// what Claude reports as the change completes then takes the place of. An edit whose string the
+/// file does not hold is offered with no diff and still goes ahead, and a Write declined keeps
+/// the diff it proposed.
+#[tokio::test]
+async fn an_approval_of_a_claude_file_change_names_the_row_holding_its_proposed_diff() {
+    let edit = json!({"file_path": "notes.txt", "old_string": "b", "new_string": "B"});
+    let unfound = json!({"file_path": "other.txt", "old_string": "gone", "new_string": "here"});
+    let write = json!({"file_path": "new.txt", "content": "hello\n"});
+    // The files stand untouched where the CLI works as it asks, before anything is written.
+    let timeline = [
+        "      printf 'a\\nb\\nc\\n' > notes.txt\n      printf 'x\\n' > other.txt\n".to_owned(),
+        chunk(json!({"type": "message_start", "message": {"role": "assistant"}})),
+        opened_tool_use(0, "toolu_edit", "Edit", &edit),
+        closed_block(0),
+        can_use_tool("edit", "Edit", "toolu_edit", &edit),
+        opened_tool_use(1, "toolu_unfound", "Edit", &unfound),
+        closed_block(1),
+        can_use_tool("unfound", "Edit", "toolu_unfound", &unfound),
+        opened_tool_use(2, "toolu_write", "Write", &write),
+        closed_block(2),
+        can_use_tool("write", "Write", "toolu_write", &write),
+        chunk(json!({"type": "message_stop"})),
+    ]
+    .concat();
+    // What Claude reports of each edit it made: the strings it replaced and the file as it found
+    // it, the file the unfound edit names having changed under it since the Approval.
+    let edited = tool_result_reporting(
+        "toolu_edit",
+        "The file notes.txt has been updated successfully.",
+        false,
+        json!({"filePath": "notes.txt", "oldString": "b", "newString": "B",
+            "originalFile": "a\nb\nc\n", "replaceAll": false, "userModified": false,
+            "structuredPatch": [{"oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 3,
+                "lines": [" a", "-b", "+B", " c"]}]}),
+    );
+    let unfound_made = [
+        tool_result_reporting(
+            "toolu_unfound",
+            "The file other.txt has been updated successfully.",
+            false,
+            json!({"filePath": "other.txt", "oldString": "gone", "newString": "here",
+                "originalFile": "gone\n", "replaceAll": false, "userModified": false,
+                "structuredPatch": [{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                    "lines": ["-gone", "+here"]}]}),
+        ),
+        tool_result_reporting(
+            "toolu_write",
+            "User declined the tool request",
+            true,
+            json!("Error: User declined the tool request"),
+        ),
+        turn_result("Edited."),
+    ]
+    .concat();
+    let fixture = ScriptedClaude::new(&format!(
+        "{}{}{}{}",
+        discovery_arms(CLAUDE_MODELS),
+        answered_arm("edit", &edited),
+        answered_arm("unfound", &unfound_made),
+        user_turn_arm(&timeline),
+    ));
+    let mut live = LiveTurn::start(
+        ClaudeRuntime::new(fixture.executable()),
+        "claude-file-change-diffs",
+        "Edit the notes",
+    )
+    .await;
+
+    let asked = live
+        .wait_for("all three uses ask", |snapshot| {
+            snapshot.pending_approvals.len() == 3
+        })
+        .await;
+    let by_path = |snapshot: &SessionSnapshot, path: &str| {
+        snapshot
+            .pending_approvals
+            .iter()
+            .copied()
+            .find(|id| {
+                matches!(gated_row(snapshot, *id), Activity::FileChange { changes, .. }
+                    if changes.iter().any(|change| matches!(change,
+                        FileChange::Update { path: changed, .. } | FileChange::Add { path: changed }
+                            if changed == &PathBuf::from(path))))
+            })
+            .unwrap_or_else(|| panic!("an Approval gates the change of {path}"))
+    };
+    let (edit_approval, unfound_approval, write_approval) = (
+        by_path(&asked, "notes.txt"),
+        by_path(&asked, "other.txt"),
+        by_path(&asked, "new.txt"),
+    );
+    let edit_row = gated_row(&asked, edit_approval).clone();
+    let proposed_edit = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
+    assert_eq!(
+        patches(&live, &edit_row).await,
+        [proposed_edit],
+        "the row the Approval names holds the diff built from the untouched file"
+    );
+    let unfound_row = gated_row(&asked, unfound_approval).clone();
+    assert!(
+        matches!(
+            &unfound_row,
+            Activity::FileChange {
+                diff_summary: None,
+                ..
+            }
+        ),
+        "a string the file does not hold proposes no diff: {unfound_row:?}"
+    );
+    assert_eq!(patches(&live, &unfound_row).await, Vec::<String>::new());
+    let write_row = gated_row(&asked, write_approval).clone();
+    let proposed_write = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n";
+    assert_eq!(patches(&live, &write_row).await, [proposed_write]);
+
+    live.client
+        .submit_decision(live.session_id, edit_approval, Decision::Accept)
+        .await
+        .unwrap();
+    live.client
+        .submit_decision(live.session_id, write_approval, Decision::Decline)
+        .await
+        .unwrap();
+    live.client
+        .submit_decision(live.session_id, unfound_approval, Decision::Accept)
+        .await
+        .unwrap();
+    let settled = live
+        .wait_for("the Turn settles", |snapshot| {
+            snapshot.turns[0].status != TurnStatus::Active
+        })
+        .await;
+    assert_eq!(settled.turns[0].status, TurnStatus::Completed);
+    let row = |id: ApprovalId| gated_row(&settled, id).clone();
+    assert!(
+        matches!(
+            row(edit_approval),
+            Activity::FileChange { status: ActivityStatus::Completed, diff_summary: Some(summary), .. }
+                if summary.revision == 1
+        ),
+        "the edit made as proposed keeps its diff, unchanged: {:?}",
+        row(edit_approval)
+    );
+    assert_eq!(patches(&live, &row(edit_approval)).await, [proposed_edit]);
+    assert!(
+        matches!(
+            row(unfound_approval),
+            Activity::FileChange {
+                status: ActivityStatus::Completed,
+                diff_summary: Some(_),
+                ..
+            }
+        ),
+        "the change went ahead, and its completion has a diff: {:?}",
+        row(unfound_approval)
+    );
+    assert_eq!(
+        patches(&live, &row(unfound_approval)).await,
+        ["--- a/other.txt\n+++ b/other.txt\n@@ -1,1 +1,1 @@\n-gone\n+here\n"]
+    );
+    assert!(matches!(
+        row(write_approval),
+        Activity::FileChange {
+            status: ActivityStatus::Failed,
+            ..
+        }
+    ));
+    assert_eq!(
+        patches(&live, &row(write_approval)).await,
+        [proposed_write],
+        "the declined Write keeps what it proposed"
+    );
+    live.shutdown().await;
+}

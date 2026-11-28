@@ -1,0 +1,45 @@
+{
+  "toolu_012AvP7mthe2Yz6KTtjpuhan": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/repeat.txt",
+            "kept": true,
+            "added": 2,
+            "removed": 2
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/repeat.txt",
+            "patch": "--- a/{workspace}/repeat.txt\n+++ b/{workspace}/repeat.txt\n@@ -1,3 +1,3 @@\n-a\n+c\n b\n-a\n+c\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/repeat.txt",
+          "kept": true,
+          "added": 2,
+          "removed": 2
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/repeat.txt",
+          "patch": "--- a/{workspace}/repeat.txt\n+++ b/{workspace}/repeat.txt\n@@ -1,3 +1,3 @@\n-a\n+c\n b\n-a\n+c\n"
+        }
+      ]
+    }
+  }
+}

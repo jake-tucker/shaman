@@ -1,0 +1,45 @@
+{
+  "toolu_0186gfWayA9YF1seLophciJT": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/notes.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/notes.txt",
+            "patch": "--- a/{workspace}/notes.txt\n+++ b/{workspace}/notes.txt\n@@ -3,7 +3,7 @@\n three\n four\n five\n-six\n+SIX\n seven\n eight\n nine\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/notes.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/notes.txt",
+          "patch": "--- a/{workspace}/notes.txt\n+++ b/{workspace}/notes.txt\n@@ -3,7 +3,7 @@\n three\n four\n five\n-six\n+SIX\n seven\n eight\n nine\n"
+        }
+      ]
+    }
+  }
+}

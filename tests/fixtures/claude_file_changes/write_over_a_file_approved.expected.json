@@ -1,0 +1,45 @@
+{
+  "toolu_019FVveh3MXNDRSLPFkDmH3H": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/overwrite.txt",
+            "kept": true,
+            "added": 2,
+            "removed": 3
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/overwrite.txt",
+            "patch": "--- a/{workspace}/overwrite.txt\n+++ b/{workspace}/overwrite.txt\n@@ -1,3 +1,2 @@\n-old one\n-old two\n-old three\n+first\n+second\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/overwrite.txt",
+          "kept": true,
+          "added": 2,
+          "removed": 3
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/overwrite.txt",
+          "patch": "--- a/{workspace}/overwrite.txt\n+++ b/{workspace}/overwrite.txt\n@@ -1,3 +1,2 @@\n-old one\n-old two\n-old three\n+first\n+second\n"
+        }
+      ]
+    }
+  }
+}

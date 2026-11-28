@@ -1,0 +1,45 @@
+{
+  "toolu_018fee9vvkdnzQd7KhsSv3D8": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/bom.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/bom.txt",
+            "patch": "--- a/{workspace}/bom.txt\n+++ b/{workspace}/bom.txt\n@@ -1,3 +1,3 @@\n-﻿first\n+﻿FIRST\n second\n third\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/bom.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/bom.txt",
+          "patch": "--- a/{workspace}/bom.txt\n+++ b/{workspace}/bom.txt\n@@ -1,3 +1,3 @@\n-﻿first\n+﻿FIRST\n second\n third\n"
+        }
+      ]
+    }
+  }
+}

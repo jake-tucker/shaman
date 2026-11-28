@@ -1,0 +1,3 @@
+{
+  "tabs.go": "func main() {\n\tif ok {\n\t\tone()\n\t\ttwo()\n\t}\n}\n"
+}

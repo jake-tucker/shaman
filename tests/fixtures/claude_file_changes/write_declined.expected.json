@@ -1,0 +1,30 @@
+{
+  "toolu_01Ba1RTMQipspM48rGxnc4BN": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/declined.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 0
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/declined.txt",
+            "patch": "--- /dev/null\n+++ b/{workspace}/declined.txt\n@@ -0,0 +1 @@\n+nope\n"
+          }
+        ]
+      }
+    ],
+    "settled": "failed",
+    "reported": null
+  }
+}

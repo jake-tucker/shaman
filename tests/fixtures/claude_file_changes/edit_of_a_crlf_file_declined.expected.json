@@ -1,0 +1,30 @@
+{
+  "toolu_01L1Hj1HtzZFRb8NVpuTT1Fy": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/crlf.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/crlf.txt",
+            "patch": "--- a/{workspace}/crlf.txt\n+++ b/{workspace}/crlf.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
+          }
+        ]
+      }
+    ],
+    "settled": "failed",
+    "reported": null
+  }
+}

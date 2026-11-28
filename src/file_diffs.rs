@@ -300,6 +300,9 @@ fn hunk_lengths(header: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 

@@ -1,0 +1,45 @@
+{
+  "toolu_01FerQZ9zv7jaC9UvGdYxCm7": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/tabs.go",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/tabs.go",
+            "patch": "--- a/{workspace}/tabs.go\n+++ b/{workspace}/tabs.go\n@@ -1,6 +1,6 @@\n func main() {\n \tif ok {\n \t\tone()\n-\t\ttwo()\n+\t\tthree()\n \t}\n }\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/tabs.go",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/tabs.go",
+          "patch": "--- a/{workspace}/tabs.go\n+++ b/{workspace}/tabs.go\n@@ -1,6 +1,6 @@\n func main() {\n \tif ok {\n \t\tone()\n-\t\ttwo()\n+\t\tthree()\n \t}\n }\n"
+        }
+      ]
+    }
+  }
+}

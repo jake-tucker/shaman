@@ -1,5 +1,10 @@
 {
   "call_patch": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
     "proposed": [
       {
         "summaries": [

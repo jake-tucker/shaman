@@ -1,0 +1,27 @@
+{
+  "toolu_01ASpnq9zxtAEZ6VvbvEhgMP": {
+    "events": [
+      "started",
+      "approval",
+      "settled"
+    ],
+    "proposed": [],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/quotes.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/quotes.txt",
+          "patch": "--- a/{workspace}/quotes.txt\n+++ b/{workspace}/quotes.txt\n@@ -1,1 +1,1 @@\n-say “hi”\n+say “bye”\n"
+        }
+      ]
+    }
+  }
+}

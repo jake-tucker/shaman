@@ -968,6 +968,15 @@ impl ClaudeProjection {
         }
     }
 
+    /// Reads the files an Approval's diff is built against with `read`, waiting on it no longer
+    /// than `timeout`, so a test can watch a read that does not finish in time.
+    #[cfg(test)]
+    pub(super) fn reading_sources_with(mut self, read: SourceReader, timeout: Duration) -> Self {
+        self.source_reader = read;
+        self.diff_work_timeout = timeout;
+        self
+    }
+
     /// The attribution one conversation's events land under: the owning Session for the loop's
     /// own, and for a subagent's the Subagent its agent task is. A conversation whose task has not
     /// started yet names no Subagent orchestration holds, so what it carries lands nowhere.
@@ -3155,6 +3164,9 @@ fn content_text(content: &Value) -> String {
         _ => String::new(),
     }
 }
+
+#[cfg(test)]
+mod file_change_diff_tests;
 
 #[cfg(test)]
 mod tests {

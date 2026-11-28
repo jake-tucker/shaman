@@ -7,13 +7,13 @@
 //! pinned reference, as that directory's README says, and a capture can be
 //! dropped in beside them without changing this test.
 
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::file_diffs::{KeptDiffs, ReportedFileDiff, keep};
+use crate::file_diffs::fixtures::{Outcomes, assert_expected, fixtures};
 use crate::protocol::{AgentSelection, ModelId, ProviderId};
-use crate::provider::{ProviderActivityId, ProviderEvent, ProviderFileChangeStatus};
+use crate::provider::{ProviderActivityId, ProviderEvent};
 
 use super::super::transport::decode_notification;
 use super::{NativeCorrelation, project_native_notification};
@@ -46,24 +46,8 @@ fn turn(thread: &str, turn: &str) -> NativeCorrelation {
     correlation
 }
 
-/// What one File Change's reports came to, as its expected file spells it:
-/// each proposal in turn, so one made of what Codex streams as the model
-/// writes the patch would show.
-#[derive(Default)]
-struct Reported {
-    proposed: Vec<Value>,
-    settled: Option<&'static str>,
-    reported: Option<Value>,
-}
-
-fn kept(diffs: &[ReportedFileDiff]) -> Value {
-    let KeptDiffs { summaries, diffs } = keep(diffs);
-    json!({ "summaries": summaries, "diffs": diffs })
-}
-
 /// Every notification of the Turn `path` holds, through the adapter: what
-/// each File Change, by its item's id, proposed, how it settled and what it
-/// reported then.
+/// each File Change, by its item's id, came to.
 fn run(path: &Path) -> Value {
     let notifications = std::fs::read_to_string(path)
         .expect("read the fixture")
@@ -84,7 +68,9 @@ fn run(path: &Path) -> Value {
         .find_map(|(_, params)| Some((params["threadId"].as_str()?, params["turnId"].as_str()?)))
         .expect("the Turn names its thread and Turn");
     let mut correlation = turn(thread, turn_id);
-    let mut by_item = Vec::<(ProviderActivityId, String, Reported)>::new();
+    // Each File Change's row, by the identity it opens under, to the item it is.
+    let mut items = Vec::<(ProviderActivityId, String)>::new();
+    let mut outcomes = Outcomes::default();
     for (method, params) in &notifications {
         let item = params["item"]["id"]
             .as_str()
@@ -100,68 +86,25 @@ fn run(path: &Path) -> Value {
             let activity_id = match &event.event {
                 ProviderEvent::FileChangeStarted { activity_id, .. }
                 | ProviderEvent::FileChangeProposed { activity_id, .. }
-                | ProviderEvent::FileChangeCompleted { activity_id, .. } => activity_id.clone(),
+                | ProviderEvent::FileChangeCompleted { activity_id, .. } => activity_id,
                 _ => continue,
             };
-            let position = by_item
-                .iter()
-                .position(|(id, _, _)| *id == activity_id)
-                .unwrap_or_else(|| {
-                    by_item.push((activity_id, item.clone(), Reported::default()));
-                    by_item.len() - 1
-                });
-            let reported = &mut by_item[position].2;
-            match event.event {
-                ProviderEvent::FileChangeProposed { diffs, .. } => {
-                    reported.proposed.push(kept(&diffs));
+            let name = match items.iter().find(|(id, _)| id == activity_id) {
+                Some((_, name)) => name.clone(),
+                None => {
+                    items.push((activity_id.clone(), item.clone()));
+                    item.clone()
                 }
-                ProviderEvent::FileChangeCompleted { status, diffs, .. } => {
-                    reported.settled = Some(match status {
-                        ProviderFileChangeStatus::Completed => "completed",
-                        ProviderFileChangeStatus::Failed => "failed",
-                        ProviderFileChangeStatus::Interrupted => "interrupted",
-                    });
-                    reported.reported = diffs.as_deref().map(kept);
-                }
-                _ => {}
-            }
+            };
+            outcomes.record(&name, &event.event);
         }
     }
-    let outcome = by_item
-        .into_iter()
-        .map(|(_, item, reported)| {
-            (
-                item,
-                json!({
-                    "proposed": reported.proposed,
-                    "settled": reported.settled,
-                    "reported": reported.reported,
-                }),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    json!(outcome)
+    outcomes.into_json()
 }
 
 #[test]
 fn codexs_reports_of_file_changes_reach_the_diffs_expected() {
-    let mut fixtures = std::fs::read_dir(FIXTURES)
-        .expect("read the fixtures")
-        .map(|entry| entry.expect("a fixture").path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .collect::<Vec<_>>();
-    fixtures.sort();
-    assert!(fixtures.len() >= 3, "{fixtures:?}");
-    for fixture in fixtures {
-        let expected_path = fixture.with_extension("expected.json");
-        let expected: Value = serde_json::from_str(
-            &std::fs::read_to_string(&expected_path)
-                .unwrap_or_else(|error| panic!("{}: {error}", expected_path.display())),
-        )
-        .expect("the expected diffs are JSON");
-        assert_eq!(run(&fixture), expected, "{}", fixture.display());
+    for fixture in fixtures(FIXTURES, 3) {
+        assert_expected(&fixture, &run(&fixture));
     }
 }

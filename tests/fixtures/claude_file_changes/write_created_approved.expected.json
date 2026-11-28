@@ -1,0 +1,45 @@
+{
+  "toolu_01NBaDz9v5Vt2MZWWcw7WxHG": {
+    "events": [
+      "started",
+      "proposed",
+      "approval",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/created.txt",
+            "kept": true,
+            "added": 3,
+            "removed": 0
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/created.txt",
+            "patch": "--- /dev/null\n+++ b/{workspace}/created.txt\n@@ -0,0 +1,3 @@\n+red\n+green\n+blue\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/created.txt",
+          "kept": true,
+          "added": 3,
+          "removed": 0
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/created.txt",
+          "patch": "--- /dev/null\n+++ b/{workspace}/created.txt\n@@ -0,0 +1,3 @@\n+red\n+green\n+blue\n"
+        }
+      ]
+    }
+  }
+}
