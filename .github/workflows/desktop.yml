@@ -15,14 +15,20 @@ on:
   pull_request:
     paths:
       - crates/shaman-desktop/**
-      # The crates of the workspace the app depends on, directly or through another.
+      # The crates of the workspace the app depends on, directly or through another, its tests' among them.
+      - crates/shaman-build-id/**
       - crates/shaman-client/**
+      - crates/shaman-client-model/**
+      - crates/shaman-icons/**
       - crates/shaman-managed-client/**
       - crates/shaman-pairing/**
       - crates/shaman-private-files/**
       - crates/shaman-protocol/**
       - crates/shaman-relay-protocol/**
       - crates/shaman-text/**
+      # The root package, which the Server-backed tests run a Server of: what it is built from.
+      - src/**
+      - migrations/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml

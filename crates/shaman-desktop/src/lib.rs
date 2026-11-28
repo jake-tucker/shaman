@@ -2,21 +2,31 @@
 //!
 //! No Rune type appears outside this crate, and there is no layer over Rune inside it. What the app asks of its OS
 //! goes through [`os`]'s interfaces, the platform a window lays out for is [`platform::Platform`], a value, and the
-//! states the window is pictured and tested in are [`scenes`], compiled into debug and test builds only. `AGENTS.md`
-//! beside this crate's manifest says how to draw a scene, take its picture and run the crate's checks.
+//! states the window is pictured and tested in are [`scenes`], compiled into debug and test builds only. The Server's
+//! start, [`start`], belongs to the process. `AGENTS.md` beside this crate's manifest says how to draw a scene, take
+//! its picture and run the crate's checks.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use anyhow::Context;
+
+mod carried;
 mod launch;
 mod os;
 mod platform;
 #[cfg(any(debug_assertions, test))]
 mod scenes;
+#[doc(hidden)]
+pub mod start;
 mod theme;
+mod whole_window;
 mod window;
 
 use launch::Launch;
+use shaman_managed_client::ManagedClientConfig;
 use shaman_managed_client::channel::Channel;
+use start::{ServerStart, StartConfig, StartRequests};
 
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
@@ -34,8 +44,36 @@ pub fn main() -> ExitCode {
         }
         Launch::Leave => ExitCode::SUCCESS,
         Launch::Open { channel } => {
-            window::app(window::Window::opening(channel)).run();
+            let (requests, received) = StartRequests::channel();
+            let config = start_config(&channel);
+            let window = window::Window::opening(channel, requests, os::Services::rune());
+            let app = window::app(window);
+            // A headless run (Rune's `--snap`, `--tree`) pictures scenes, and starts no Server.
+            let _start = if rune::is_headless() {
+                None
+            } else {
+                let handle = app.handle();
+                let land: start::Land =
+                    Arc::new(move |event| handle.update(move |window, _| window.land(event)));
+                match ServerStart::spawn(config, received, land) {
+                    Ok(start) => Some(start),
+                    Err(error) => {
+                        eprintln!("shaman-desktop could not start its Server's thread: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            app.run();
             ExitCode::SUCCESS
         }
     }
+}
+
+/// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
+/// and the `shaman` the app carries, found from its own executable.
+fn start_config(channel: &Channel) -> anyhow::Result<StartConfig> {
+    let executable = std::env::current_exe().context("find the app's own executable")?;
+    let carried = carried::carried_shaman(&executable, platform::Platform::current());
+    let client = ManagedClientConfig::for_this_user(channel.clone())?;
+    Ok(StartConfig::new(client, carried))
 }

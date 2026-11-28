@@ -5643,12 +5643,18 @@ dependencies = [
 name = "shaman-desktop"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "png 0.18.1",
  "rune",
  "rune-kit",
  "serde_json",
+ "shaman",
+ "shaman-build-id",
  "shaman-managed-client",
+ "shaman-protocol",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

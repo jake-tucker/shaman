@@ -6,8 +6,11 @@ use rune::{App, AppSpec, Cx, El, Titlebar, col, row, text};
 
 use shaman_managed_client::channel::Channel;
 
+use crate::os::Services;
 use crate::platform::{Controls, Platform};
+use crate::start::StartRequests;
 use crate::theme;
+use crate::whole_window::{self, ServerStanding, Timings};
 
 /// The size the window opens at, in points, the size the prototypes were drawn at.
 const OPENING_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -29,16 +32,31 @@ pub(crate) struct Window {
     pub(crate) platform: Platform,
     /// The Channel the window serves.
     pub(crate) channel: Channel,
+    /// Where the window stands with its Server.
+    pub(crate) server: ServerStanding,
+    /// Where the window asks the process's start for a start.
+    pub(crate) start: StartRequests,
+    /// The OS's services, as the window's handlers reach them.
+    pub(crate) services: Services,
+    /// How long the window waits on what it waits on.
+    pub(crate) timings: Timings,
+    /// Whether this is a development build, whose failures name the script that builds the app with its `shaman`.
+    pub(crate) development: bool,
 }
 
 impl Window {
-    /// The window as it opens on `channel`, laid out for this build's platform: the one place its opening state is
-    /// made, which nothing else sets at start.
-    pub(crate) fn opening(channel: Channel) -> Window {
+    /// The window as it opens on `channel`, laid out for this build's platform and starting its Server, which it asks
+    /// for again through `start`: the one place its opening state is made, which nothing else sets at start.
+    pub(crate) fn opening(channel: Channel, start: StartRequests, services: Services) -> Window {
         Window {
             size: OPENING_SIZE,
             platform: Platform::current(),
             channel,
+            server: ServerStanding::opening(),
+            start,
+            services,
+            timings: Timings::default(),
+            development: cfg!(debug_assertions),
         }
     }
 }
@@ -49,6 +67,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
     // never called.
     let spec = AppSpec {
         scenes: scenes(),
+        poll: Some(whole_window::poll),
         ..AppSpec::new(
             "Shaman",
             window.size,
@@ -77,7 +96,8 @@ fn scenes() -> &'static [Scene] {
     }
 }
 
-/// Draws the window: the band across its top and the main view beneath.
+/// Draws the window: the band across its top, and beneath it the main view, or the whole-window state that stands
+/// while there is no Server to draw from.
 pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     let kit = theme::kit(cx.system_dark());
     let controls = Controls::of(window.platform, cx.chrome_insets());
@@ -100,6 +120,21 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     if !window.platform.keeps_system_frame() {
         band = band.window_drag();
     }
+    let beneath = match &window.server {
+        ServerStanding::WholeWindow(state) => whole_window::view(window, state, &kit),
+        ServerStanding::Attached => main(window, &kit),
+    };
+    col()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(kit.c.bg_base)
+        .child(band)
+        .child(beneath)
+}
+
+/// The main view, once there is a Server to draw from.
+fn main(window: &Window, kit: &rune_kit::Kit) -> El {
     let mut main = col()
         .key("main")
         .w_full()
@@ -123,13 +158,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 .color(kit.c.text_faint),
         );
     }
-    col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(kit.c.bg_base)
-        .child(band)
-        .child(main)
+    main
 }
 
 #[cfg(test)]
@@ -140,7 +169,12 @@ mod tests {
     use crate::scenes;
 
     fn drawn(platform: Platform, dark: bool) -> Runtime<Window> {
-        let window = Window::opening(Channel::new("debug").unwrap());
+        let (start, _) = StartRequests::channel();
+        let window = Window::opening(
+            Channel::new("debug").unwrap(),
+            start,
+            Services::recording().0,
+        );
         let size = window.size;
         let mut rt = app(window).headless_runtime(size, Env::new(dark, 2.0));
         scenes::lay_out_for(platform)(&mut rt.state);
