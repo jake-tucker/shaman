@@ -548,6 +548,47 @@ async fn every_prompt_a_stop_left_waiting_is_withdrawn_queued_or_steering() {
     assert_eq!(reloaded.snapshot, restored, "the withdrawal is durable");
 }
 
+/// A Session a stored Worktree preparation can still bring to its first Turn
+/// keeps the Prompt that preparation owes a Turn, and only that one: a Prompt
+/// queued behind it is withdrawn as it would be anywhere else.
+#[tokio::test]
+async fn a_rejoinable_preparation_keeps_its_own_prompt_and_no_other() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = StorageRepository::open(directory.path()).await.unwrap();
+    let mut root = persisted(directory.path(), None);
+    let owed = prompt(1, "Begin in the new Worktree", PromptDelivery::Steer);
+    let queued = prompt(2, "Then tidy up", PromptDelivery::Queue);
+    root.snapshot.prompts = vec![owed.clone(), queued.clone()];
+    let root_id = root.snapshot.session.id;
+    let (writer, sink) = StorageWriter::spawn(repository);
+    let store = SessionStore::new(
+        RestoredSessions {
+            readable: vec![root],
+            ..Default::default()
+        },
+        sink,
+        vec![root_id],
+        Default::default(),
+    );
+
+    let restored = store.subscribe(root_id).unwrap().snapshot;
+    let status = |id: PromptId| {
+        restored
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(
+        status(owed.id),
+        PromptStatus::Pending,
+        "left for the preparation to deliver"
+    );
+    assert_eq!(status(queued.id), PromptStatus::Cancelled);
+    writer.shutdown().await.unwrap();
+}
+
 fn prompt(order: u64, text: &str, delivery: PromptDelivery) -> Prompt {
     Prompt {
         id: PromptId::new(),

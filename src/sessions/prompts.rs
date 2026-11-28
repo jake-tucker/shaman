@@ -183,11 +183,13 @@ impl SessionStoreState {
     /// recovered only by a client still holding it, since nothing that
     /// survives the stop carries it back to a composer.
     ///
-    /// The exception is a Session a stored Worktree preparation can still
-    /// bring to its first Turn: that intention is the durable record of a
-    /// Prompt still owed a Turn, and rejoining the preparation is what
-    /// delivers it. Once the preparation has recorded the Session it admitted,
-    /// the delivery was this process's to make and nothing survives it.
+    /// The exception is the Prompt a stored Worktree preparation can still
+    /// bring to its Session's first Turn: that intention is the durable record
+    /// of a Prompt still owed a Turn, and rejoining the preparation is what
+    /// delivers it. Any other Prompt waiting in that Session is withdrawn as
+    /// anywhere else, since nothing durable owes it anything. Once the
+    /// preparation has recorded the Session it admitted, the delivery was
+    /// this process's to make and nothing survives it.
     ///
     /// Deferred Sessions are passed over rather than reported: their histories
     /// have not been read yet, and hydrating one is what brings it here.
@@ -197,12 +199,18 @@ impl SessionStoreState {
         sessions: impl IntoIterator<Item = SessionId>,
     ) {
         for session_id in sessions {
-            if self.is_deferred(session_id) || self.resumable_preparations.contains(&session_id) {
+            if self.is_deferred(session_id) {
                 continue;
             }
             let Some(record) = self.sessions.get(&session_id) else {
                 continue;
             };
+            let rejoinable = self
+                .resumable_preparations
+                .contains(&session_id)
+                .then(|| withheld_preparation_prompt(&record.snapshot))
+                .flatten()
+                .map(|prompt| prompt.id);
             let holding = holding_turn(&record.snapshot);
             let stranded = record
                 .snapshot
@@ -210,6 +218,7 @@ impl SessionStoreState {
                 .iter()
                 .filter(|prompt| {
                     prompt.status == PromptStatus::Pending
+                        && Some(prompt.id) != rejoinable
                         && !record
                             .snapshot
                             .turns
