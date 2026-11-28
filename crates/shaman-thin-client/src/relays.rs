@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use shaman_pairing::{
     ByteStream, Identity, RelayJoin, RelayRefusal, RelayWays, Wanted,
     relay::{
-        self, Extension, HeldRelay, LoginStanding, Observed, RelayClient, RelayClientTimings,
+        Extension, HeldRelay, LoginStanding, Observed, RelayClient, RelayClientTimings,
         RelayFailure, RelayHooks, StoredRelay,
     },
 };
@@ -447,7 +447,7 @@ impl Relays {
             message,
             again: "Try again".to_owned(),
         };
-        let Some(address) = relay::holdable_address(relay) else {
+        let Some(address) = shaman_protocol::holdable_relay_address(relay) else {
             tell(failed(format!("{relay} is not the address of a relay")));
             return false;
         };
@@ -648,7 +648,7 @@ fn other_account(client: &RelayClient<PhoneHooks>, relay: &str, account: Option<
 }
 
 fn standing(client: &RelayClient<PhoneHooks>, relay: &str) -> Standing {
-    let Some(address) = relay::holdable_address(relay) else {
+    let Some(address) = shaman_protocol::holdable_relay_address(relay) else {
         return Standing::NoLogin;
     };
     let relays = client.lock();
@@ -783,6 +783,8 @@ fn refused_words(shown: &str, reason: &RelayLoginRefusal, message: &str) -> Stri
 
 #[cfg(test)]
 mod tests {
+    use shaman_pairing::relay;
+
     use super::*;
 
     /// The Account the phone stores on an entry rides beside whatever

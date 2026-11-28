@@ -1,0 +1,14 @@
+[package]
+name = "shaman-relay-address"
+# Never published, so its version says nothing. What it reads as a Relay's address is part of the Relay protocol, which
+# re-exports it, and is held to compatibility with it (ADR-0047).
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The one way a Relay's address is written. Beneath both the Relay protocol, which re-exports it, and the protocol
+# every Client shares with the Server, which holds a Config Document's Relays to it; so it depends on `url` alone and
+# carries no cryptography beneath either.
+
+[dependencies]
+url = "2.5"

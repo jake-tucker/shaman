@@ -68,7 +68,7 @@ const MOST_DIRECT_WAYS: usize = 16;
 /// The most ways an Invite sent for an offer may offer, and be dialled: as many
 /// as a Server sends. Past it the Invite is refused undialled, since each way
 /// is one more address another machine could have this one dial in turn.
-const MOST_WAYS_DIALLED: usize = MOST_DIRECT_WAYS + crate::pairing::MAX_TOLD_RELAYS;
+const MOST_WAYS_DIALLED: usize = MOST_DIRECT_WAYS + crate::protocol::MAX_TOLD_RELAYS;
 
 /// An offer as the Server it was made to holds it, on the Peer that made it.
 /// Nothing in it came from that Peer but its id: a reader knows it by the name

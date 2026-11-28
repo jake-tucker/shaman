@@ -28,7 +28,6 @@
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
     fmt, fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::IntErrorKind,
@@ -43,7 +42,6 @@ use jsonc_parser::{
 };
 use serde_json::Value;
 
-use crate::pairing::relay::holdable_address;
 use crate::protocol::{
     AfterWorktreeCreation, AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim,
     AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
@@ -53,7 +51,7 @@ use crate::protocol::{
     ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
     SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
     SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy, TextSelectionPlainText,
-    ToolCallVisibility,
+    ToolCallVisibility, holdable_relay_address, holdable_relay_addresses,
 };
 
 /// The Config Document Shaman prefers when both accepted names exist.
@@ -555,31 +553,15 @@ pub(crate) const WORKSPACE_ROOTS_LIST: TextListSettingChoice = TextListSettingCh
 )
 .of_directories();
 
-/// `addresses`, each one a Relay is reached at, written the one way a Relay's
-/// is and held once, where it first stands.
-fn one_entry_each(addresses: Vec<String>) -> Vec<String> {
-    let mut held = Vec::with_capacity(addresses.len());
-    let mut seen = HashSet::with_capacity(addresses.len());
-    for address in addresses
-        .iter()
-        .filter_map(|address| holdable_address(address))
-    {
-        if seen.insert(address.clone()) {
-            held.push(address);
-        }
-    }
-    held
-}
-
 const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::new(
     "Relays this server holds an entry for",
     "add a relay's address",
     "an http:// or https:// address of at most 512 characters naming a relay's host, with no \
      credentials, query or fragment",
-    |address| holdable_address(address).is_some(),
+    |address| holdable_relay_address(address).is_some(),
     |settings| settings.serving.relays.clone(),
     |addresses| SettingMutation::ServingRelays {
-        value: Some(one_entry_each(addresses)),
+        value: Some(holdable_relay_addresses(addresses)),
     },
 )
 .told_by_place();
@@ -2409,7 +2391,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::ServingRelays { value: None },
         apply: |settings, value| {
             SERVING_RELAYS_LIST.apply(value, |relays| {
-                settings.serving.relays = one_entry_each(relays);
+                settings.serving.relays = holdable_relay_addresses(relays);
             })
         },
     },
@@ -4260,16 +4242,16 @@ mod tests {
         assert!(
             SERVING_RELAYS_LIST
                 .entry
-                .contains(&crate::pairing::MAX_TOLD_RELAY_LEN.to_string())
+                .contains(&crate::protocol::MAX_TOLD_RELAY_LEN.to_string())
         );
-        let longest = crate::pairing::MAX_TOLD_RELAY_LEN - "https://.test".len();
+        let longest = crate::protocol::MAX_TOLD_RELAY_LEN - "https://.test".len();
         let at_most = format!("https://{}.test", "a".repeat(longest));
         let too_long = format!("https://{}.test", "a".repeat(longest + 1));
         assert!((SERVING_RELAYS_LIST.admits)(&at_most));
         assert!(!(SERVING_RELAYS_LIST.admits)(&too_long));
 
         assert_eq!(
-            one_entry_each(vec![
+            holdable_relay_addresses(vec![
                 "b.example.test".to_owned(),
                 "a.example.test:443".to_owned(),
                 "https://B.example.test/".to_owned(),

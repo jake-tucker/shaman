@@ -17,6 +17,7 @@ on:
   pull_request:
     paths:
       - crates/shaman-relay/**
+      - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
       - docs/relay/**
       - Cargo.lock

@@ -1360,8 +1360,8 @@ impl ServingController {
     /// `relays`, each written the one way a Relay's address is: those its
     /// user has chosen it Serve through and it has logged in at, a Login
     /// needing renewal withdrawing none, as its Relays say whenever any of
-    /// them changes — no more of them than [`MAX_TOLD_RELAYS`](crate::pairing::MAX_TOLD_RELAYS), none longer
-    /// than [`MAX_TOLD_RELAY_LEN`](crate::pairing::MAX_TOLD_RELAY_LEN). Each Peer connected is told at once where
+    /// them changes — no more of them than [`MAX_TOLD_RELAYS`](crate::protocol::MAX_TOLD_RELAYS), none longer
+    /// than [`MAX_TOLD_RELAY_LEN`](crate::protocol::MAX_TOLD_RELAY_LEN). Each Peer connected is told at once where
     /// they differ from what it was last told.
     pub(crate) fn offer_relays(&self, relays: Vec<String>) {
         self.offered_relays.send_if_modified(|offered| {

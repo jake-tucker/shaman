@@ -42,11 +42,11 @@ use tokio::{
 };
 
 use crate::{
-    ByteStream, Identity, MAX_TOLD_RELAY_LEN, PairingFailure, RelayJoin, RelayRefusal, RelayWays,
-    Wanted, machine_hostname, no_longer_wanted,
+    ByteStream, Identity, PairingFailure, RelayJoin, RelayRefusal, RelayWays, Wanted,
+    machine_hostname, no_longer_wanted,
     protocol::{
-        RelayAccount, RelayLogin, RelayLoginOutcome, RelayLoginRefusal, RelayRemoval, RelaySide,
-        RelayState, RelayUnreachable, SessionErrorCode, UnreachableReason,
+        MAX_TOLD_RELAY_LEN, RelayAccount, RelayLogin, RelayLoginOutcome, RelayLoginRefusal,
+        RelayRemoval, RelaySide, RelayState, RelayUnreachable, SessionErrorCode, UnreachableReason,
     },
     read_records, write_private_json,
 };
@@ -1195,17 +1195,9 @@ fn stopped_answering() -> RelayFailure {
 }
 
 /// The address `address` names a Relay by, written the one way a Relay's
-/// address is, where it is one an entry can be held for: what a Config
-/// Document's list is held to, as everything asked of a Relay by its address
-/// is.
-pub fn holdable_address(address: &str) -> Option<String> {
-    relay_protocol::canonical_address(address).filter(|address| address.len() <= MAX_TOLD_RELAY_LEN)
-}
-
-/// The address `address` names a Relay by, written the one way a Relay's
 /// address is (see [`relay_protocol::canonical_address`]).
 pub fn relay_address(address: &str) -> std::result::Result<String, RelayFailure> {
-    holdable_address(address).ok_or_else(|| {
+    crate::protocol::holdable_relay_address(address).ok_or_else(|| {
         // A Relay a Server Serves through is told to its Peers by its
         // address, whole, which bounds how long one may run.
         RelayFailure::new(

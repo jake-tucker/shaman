@@ -33,10 +33,10 @@ use uuid::Uuid;
 
 use super::{
     Behind, BoxError, EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER,
-    GivenRelays, Identity, IdentityMaterial, Keepalive, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS,
-    OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH,
-    PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, RelayWays,
-    STREAMS_AT_ONCE, ToldOffer, author_header, canonical_relay,
+    GivenRelays, Identity, IdentityMaterial, Keepalive, OFFERED_RELAYS_PATH, OfferedRelays,
+    PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth,
+    PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer, author_header,
+    canonical_relay,
     client::{
         Answer, AnswerBody, CheckedConnection, DirectProxies, NoAnswer, PairingHttpClient,
         PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer, dial_enrollment,
@@ -48,8 +48,9 @@ use super::{
     validate_remote_name, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus,
-    SessionError, SessionErrorCode, SessionTimestamp, Way,
+    AUTHOR_HEADER, Author, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS, RedeemInviteRequest, Remote,
+    RemoteHealth, RemoteRemoval, RemoteStatus, SessionError, SessionErrorCode, SessionTimestamp,
+    Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.

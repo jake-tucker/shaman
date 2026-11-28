@@ -2,7 +2,7 @@
 # Says whether the Relay has changed between two commits, so that it is released only when it does (ADR-0047):
 # whether anything `shaman-relay` is built and released from differs, and nothing else the repository holds. It
 # compares
-#   - the Relay's two crates, their tests aside, its container image among them;
+#   - the Relay's three crates, their tests aside, its container image among them;
 #   - the packages and features a build of the Relay resolves to, as `cargo tree` reads each commit's Cargo.lock,
 #     so a release of Shaman, or a dependency only Shaman uses, changes nothing;
 #   - the workspace's build profiles the Relay is built with, its toolchain and its Cargo configuration;
@@ -24,8 +24,9 @@ previous=$1
 current=${2:-HEAD}
 changed=()
 
-if ! git diff --quiet "$previous" "$current" -- crates/shaman-relay crates/shaman-relay-protocol \
-  ':(exclude)crates/shaman-relay/tests' ':(exclude)crates/shaman-relay-protocol/tests'; then
+if ! git diff --quiet "$previous" "$current" -- crates/shaman-relay crates/shaman-relay-address \
+  crates/shaman-relay-protocol ':(exclude)crates/shaman-relay/tests' ':(exclude)crates/shaman-relay-address/tests' \
+  ':(exclude)crates/shaman-relay-protocol/tests'; then
   changed+=("the Relay's crates")
 fi
 if ! git diff --quiet "$previous" "$current" -- rust-toolchain.toml .cargo/config.toml; then

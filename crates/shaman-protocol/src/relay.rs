@@ -4,6 +4,8 @@
 //! logged in there under the same Account (ADR-0064). This is server
 //! administration, refused to Peers and offered to no Sidekick.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -13,6 +15,40 @@ pub const RELAY_LOGIN_EVENT: &str = "relay_login";
 /// The event the Server's own event stream pushes its Relays under: as a
 /// client connects, and again whenever any of them changes.
 pub const RELAYS_EVENT: &str = "relays";
+
+/// The most Relays a Serving Server tells its Peers it Serves through, and a
+/// Peer takes up from what it is told: so the most a Server Serves through.
+pub const MAX_TOLD_RELAYS: usize = 16;
+
+/// The longest address of a Relay a Serving Server tells its Peers of, and a
+/// Peer takes up: so the longest a Relay the Server holds an entry for has.
+pub const MAX_TOLD_RELAY_LEN: usize = 512;
+
+/// The address `address` names a Relay by, written the one way a Relay's
+/// address is, where it is one an entry can be held for: what a Config
+/// Document's list is held to, and the settings panel's editor of it, as
+/// everything asked of a Relay by its address is.
+pub fn holdable_relay_address(address: &str) -> Option<String> {
+    shaman_relay_address::canonical_address(address)
+        .filter(|address| address.len() <= MAX_TOLD_RELAY_LEN)
+}
+
+/// Of `addresses`, each one an entry can be held for, written the one way a
+/// Relay's address is, and held once, where it first stands: what a Server's
+/// list of Relays holds, however it was pinned.
+pub fn holdable_relay_addresses(addresses: Vec<String>) -> Vec<String> {
+    let mut held = Vec::with_capacity(addresses.len());
+    let mut seen = HashSet::with_capacity(addresses.len());
+    for address in addresses
+        .iter()
+        .filter_map(|address| holdable_relay_address(address))
+    {
+        if seen.insert(address.clone()) {
+            held.push(address);
+        }
+    }
+    held
+}
 
 /// The Server's Relays as they stood at `revision` of the run of the Server
 /// that is `instance`. Every change to them moves the revision forward, so

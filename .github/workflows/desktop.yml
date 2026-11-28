@@ -24,6 +24,7 @@ on:
       - crates/shaman-pairing/**
       - crates/shaman-private-files/**
       - crates/shaman-protocol/**
+      - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
       - crates/shaman-text/**
       # The root package, which the Server-backed tests run a Server of: what it is built from.

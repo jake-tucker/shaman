@@ -169,14 +169,6 @@ pub const PAIRING_WITHDRAWAL_PATH: &str = "/v1/pairing/withdrawal";
 /// the answer open.
 pub const OFFERED_RELAYS_PATH: &str = "/v1/pairing/offered-relays";
 
-/// The most Relays a Serving Server tells its Peers it Serves through, and a
-/// Peer takes up from what it is told: so the most a Server Serves through.
-pub const MAX_TOLD_RELAYS: usize = 16;
-
-/// The longest address of a Relay a Serving Server tells its Peers of, and a
-/// Peer takes up: so the longest a Relay the Server holds an entry for has.
-pub const MAX_TOLD_RELAY_LEN: usize = 512;
-
 /// The most this Server reads of an answer the Pairing's own exchanges give —
 /// a health check, an enrollment, a refusal, a conflict the proxy looks into
 /// — each a few small fields, so another Server saying more than this, faulty

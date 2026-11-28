@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::{
     pairing::{
-        MAX_TOLD_RELAYS, RelayJoin, RelayWays, Wanted,
+        RelayJoin, RelayWays, Wanted,
         relay::{
             Conversation, Ending, HeldRelay, LoginStanding, Observed, RelayClient,
             RelayClientTimings, RelayFailure, RelayHooks, RelayJoiner, StoredRelay,
@@ -49,9 +49,9 @@ use crate::{
         },
     },
     protocol::{
-        Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginLead, RelayLoginStanding,
-        RelayMachines, RelayMachinesAnswer, RelayRemoval, RelayUnreachable, SessionErrorCode,
-        WorkspacePaths, relay_pinned_message,
+        MAX_TOLD_RELAYS, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginLead,
+        RelayLoginStanding, RelayMachines, RelayMachinesAnswer, RelayRemoval, RelayUnreachable,
+        SessionErrorCode, WorkspacePaths, relay_pinned_message,
     },
     serving::{ServingController, ServingStretch},
 };

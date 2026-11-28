@@ -356,7 +356,7 @@ impl ThinClient {
         relay: String,
         listener: Arc<dyn DeviceLoginListener>,
     ) -> Arc<Subscription> {
-        let offered = shaman_pairing::relay::holdable_address(&relay)
+        let offered = shaman_protocol::holdable_relay_address(&relay)
             .is_some_and(|address| self.inner.offers_relay(&address));
         if !offered {
             listener.changed(DeviceLogin::Failed {

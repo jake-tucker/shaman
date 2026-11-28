@@ -144,6 +144,7 @@ jobs:
               echo "The Relay's first release."
             else
               changes=$(git cliff --strip all --include-path 'crates/shaman-relay/**' \
+                --include-path 'crates/shaman-relay-address/**' \
                 --include-path 'crates/shaman-relay-protocol/**' "$previous..$TAG")
               echo "${changes:-No user-facing changes.}"
             fi

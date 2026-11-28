@@ -5788,6 +5788,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "shaman-relay-address",
  "uuid",
  "zeroize",
 ]
@@ -5826,6 +5827,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaman-relay-address"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "shaman-relay-protocol"
 version = "0.1.0"
 dependencies = [
@@ -5835,7 +5843,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "url",
+ "shaman-relay-address",
  "x509-parser",
 ]
 

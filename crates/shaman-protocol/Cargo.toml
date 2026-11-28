@@ -22,5 +22,8 @@ blake3 = "1.8.2"
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std", "uuid1"], optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
+# The one way a Relay's address is written, which the Relays' Setting holds each entry to; it takes `url` alone, so
+# this crate carries no cryptography.
+shaman-relay-address = { path = "../shaman-relay-address" }
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
 zeroize = "1.9.0"
