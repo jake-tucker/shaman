@@ -3,12 +3,14 @@
 //! Session. The share of a catalog event for the Sidebar's listing is the
 //! Client's Sidebar's to take, through the listing's own acts.
 
+use std::collections::HashSet;
+
 use shaman_protocol::{Outlook, SessionReference};
 
 use super::ClientModel;
 use crate::{
     connection::Lifecycle, draft::DraftKey, entrance::Applied, events::ManagedEvent,
-    submission::ProvisionalSession,
+    sidebar::SidebarListingScope, submission::ProvisionalSession,
 };
 
 /// The words the composer line gives a Worktree preparation a replaced Server
@@ -82,6 +84,42 @@ impl ClientModel {
         }
     }
 
+    /// The Remotes whose catalog streams this Client follows as things stand:
+    /// under Everywhere, every Remote taking part, and otherwise the
+    /// Outlook's own where it is a Remote. A Client may follow more for a
+    /// surface of its own, which only makes this ask too little of them.
+    fn remotes_followed_now(&self) -> HashSet<Outlook> {
+        if *self.sidebar.scope() == SidebarListingScope::Everywhere {
+            return self
+                .sidebar
+                .everywhere_origins()
+                .iter()
+                .filter(|origin| matches!(origin, Outlook::Remote(_)))
+                .cloned()
+                .collect();
+        }
+        match &self.outlook {
+            Outlook::Local => HashSet::new(),
+            remote @ Outlook::Remote(_) => HashSet::from([remote.clone()]),
+        }
+    }
+
+    /// Notes each Remote whose catalog stream this Client has stopped
+    /// following as possibly gone: its Server may stop and start again
+    /// unheard while nothing follows it, so the next fresh reading of each of
+    /// its Sessions judges what this Client holds waiting there as after a
+    /// loss. That may give back to its writer a Prompt another Client
+    /// cancelled meanwhile, as well as to whoever cancelled it, but never
+    /// sends one again. A Remote followed throughout, as Everywhere follows
+    /// every one, is marked by its own stream instead.
+    pub(crate) fn note_remotes_no_longer_followed(&mut self) {
+        let followed = self.remotes_followed_now();
+        for remote in self.remotes_followed.difference(&followed) {
+            self.submissions.note_server_gone(remote);
+        }
+        self.remotes_followed = followed;
+    }
+
     /// What an event of the Server the Outlook is turned toward says of the
     /// Client's own Server, its Settings and the open Session.
     fn take_news(
@@ -101,6 +139,11 @@ impl ClientModel {
         } else {
             origin
         };
+        // Read before the lifecycle moves on: a Client launched afresh, after
+        // a stop, has heard no instance, and its first answer replaces none.
+        let same_instance = lifecycle_origin == &Outlook::Local
+            && matches!(event, ManagedEvent::Connected(health)
+                if self.connection.identity().is_some_and(|heard| heard.instance_id == health.instance_id));
         let mut news = Applied {
             lifecycle: Some(self.take_lifecycle(lifecycle_origin, event)),
             news_of_outlook: true,
@@ -112,6 +155,10 @@ impl ClientModel {
                     let (ended, released) = self.server_replaced(worktree_intended);
                     news.ended = ended;
                     news.released = released;
+                } else if same_instance {
+                    // The instance last heard answers again: whatever its
+                    // stream lost, nothing stopped.
+                    self.submissions.forget_loss(&Outlook::Local);
                 }
                 news.landing_selection_taken =
                     self.take_server_landing_selection(health.landing_agent_selection.clone());

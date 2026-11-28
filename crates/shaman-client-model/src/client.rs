@@ -98,6 +98,10 @@ pub struct ClientModel {
     /// Session hydrating, a claim begun, refused, retried or let go — so a
     /// cache of the drawing never trusts a revision across a replacement.
     transcript_generation: u64,
+    /// The Remotes whose catalog streams this Client followed as the last
+    /// event was taken, so one it stops following is known to have gone
+    /// unheard from.
+    remotes_followed: HashSet<Outlook>,
 }
 
 impl ClientModel {
@@ -122,6 +126,7 @@ impl ClientModel {
             live_outputs: LiveOutputs::default(),
             moves: MovesInFlight::default(),
             transcript_generation: 0,
+            remotes_followed: HashSet::new(),
         }
     }
 

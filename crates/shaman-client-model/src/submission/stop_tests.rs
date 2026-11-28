@@ -745,3 +745,256 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
         "Queued there"
     );
 }
+
+/// The reader turns to `outlook`.
+fn turn_to(model: &mut ClientModel, outlook: shaman_protocol::Outlook) {
+    crate::fixtures::act(model, crate::entrance::ReaderAct::TurnOutlook(outlook));
+}
+
+/// The reader opens `session` where the Outlook is turned, and it attaches
+/// as `read`.
+fn open_as(model: &mut ClientModel, session: &SessionSnapshot, read: &SessionSnapshot) {
+    let reference = model.in_outlook(session.session.id);
+    crate::fixtures::act(model, crate::entrance::ReaderAct::OpenSession(reference));
+    apply(
+        model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(read.clone()),
+            moment: moment(),
+        },
+    );
+}
+
+/// A model turned toward `studio` with `session` open there.
+fn open_on_studio(session: &SessionSnapshot) -> ClientModel {
+    let mut model = crate::fixtures::model();
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    turn_to(&mut model, studio());
+    open_as(&mut model, session, session);
+    model
+}
+
+/// Nothing follows a Remote's catalog while the Outlook is turned away from
+/// it, outside Everywhere, so its Server may stop and start again unheard:
+/// the next fresh reading of its Session judges what this Client holds there
+/// as after a loss.
+#[test]
+fn a_remote_that_stops_unheard_while_the_outlook_is_turned_away_gives_back_when_next_read() {
+    let session = working();
+    let mut model = open_on_studio(&session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
+
+    turn_to(&mut model, shaman_protocol::Outlook::Local);
+    turn_to(&mut model, studio());
+    open_as(&mut model, &session, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Queued there");
+}
+
+/// Everywhere follows every Remote's catalog throughout, so turning away
+/// from one stops nothing being heard, and its own stream says whether it
+/// went away.
+#[test]
+fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
+    let session = working();
+    let mut model = open_on_studio(&session);
+    let sidebar = model.sidebar_mut();
+    sidebar.choose_scope(crate::sidebar::SidebarListingScope::Everywhere);
+    sidebar.ask_for_sessions();
+    let discovery = sidebar
+        .take_everywhere_remote_request()
+        .expect("Everywhere asks for the paired Remotes first");
+    sidebar
+        .load_everywhere_remotes(
+            discovery,
+            vec![shaman_protocol::Remote {
+                name: "studio".to_owned(),
+                fingerprint: "fingerprint".to_owned(),
+                ways: Vec::new(),
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+            }],
+        )
+        .expect("the answer is the one awaited");
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(
+        &mut model,
+        &session,
+        "Cancelled there",
+        PromptDelivery::Queue,
+    );
+
+    turn_to(&mut model, shaman_protocol::Outlook::Local);
+    turn_to(&mut model, studio());
+    let mut read_again = settling(&held, held.prompts.len() - 1, PromptStatus::Cancelled);
+    read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
+    open_as(&mut model, &session, &read_again);
+
+    assert!(
+        model.drafts().is_empty(&key),
+        "nothing went unheard, so a reader cancelled it"
+    );
+}
+
+/// The lifecycle stream drops and the very instance last heard answers again
+/// while the Session's own stream stays up: nothing stopped, and a cancel the
+/// Session reports later was a reader's.
+#[test]
+fn the_same_instance_answering_again_forgets_the_loss() {
+    let session = working();
+    let mut model = crate::fixtures::model();
+    let instance = SessionId::new();
+    let connect = |model: &mut ClientModel| {
+        apply(
+            model,
+            ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::Connected(health(instance))),
+                worktree_intended: false,
+                moment: moment(),
+            },
+        );
+    };
+    connect(&mut model);
+    open_as(&mut model, &session, &session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Never mind", PromptDelivery::Queue);
+
+    lose_local_server(&mut model);
+    connect(&mut model);
+    crate::fixtures::open_landing(&mut model);
+    let mut read_again = settling(&held, held.prompts.len() - 1, PromptStatus::Cancelled);
+    read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
+    open_as(&mut model, &session, &read_again);
+
+    assert!(model.drafts().is_empty(&key));
+}
+
+/// A Session made after a loss was made by the Server answering since: a
+/// creation the reader walked away from is read as fresh as its answer, so
+/// another Client's interrupt of its first Prompt is that Client's to get
+/// back, not its writer's too.
+#[test]
+fn a_session_created_detached_after_a_loss_is_judged_from_its_creation() {
+    let mut model = crate::fixtures::model();
+    lose_local_server(&mut model);
+    write(&mut model, "Begin");
+    let request = match submit(&mut model, PromptDelivery::Steer).transition {
+        ClientTransition::CreateSession(request) => request,
+        other => panic!("expected a creation, got {other:?}"),
+    };
+    crate::fixtures::open_landing(&mut model);
+    let made = holding(
+        &snapshot(),
+        &request.prompt,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
+    );
+    let applied = apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(made.clone()),
+            moment: moment(),
+        },
+    );
+    assert!(applied.detached);
+    let key = draft_key(&model, &made);
+    let before = handed_back(&model, &key);
+
+    open_as(
+        &mut model,
+        &made,
+        &settling(&made, 0, PromptStatus::Cancelled),
+    );
+
+    assert_eq!(handed_back(&model, &key), before, "not given back");
+}
+
+#[test]
+fn a_pairing_that_ends_forgets_what_was_held_waiting_there() {
+    let session = working();
+    let mut model = open_on_studio(&session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::Recovering(recovering(1)),
+    );
+
+    apply(&mut model, ClientEvent::PairingEnded(studio()));
+    open_as(&mut model, &session, &as_restored(&held));
+
+    assert!(model.drafts().is_empty(&key), "nothing held there is left");
+}
+
+/// The Client's own Server replaced with a Remote's Session open: that
+/// Session is left, but its Server was not the one replaced, so what is
+/// followed there is kept to settle when it is next read.
+#[test]
+fn a_replaced_local_server_keeps_what_is_followed_in_a_remotes_open_session() {
+    let session = working();
+    let mut model = open_on_studio(&session);
+    let key = draft_key(&model, &session);
+    connect_to_a_new_instance(&mut model);
+    let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
+
+    let applied = connect_to_a_new_instance(&mut model);
+    assert!(applied.ended.is_some(), "the Session is left");
+    assert!(
+        model.drafts().is_empty(&DraftKey::Landing),
+        "nothing of the Remote's is given back for the local Server's sake"
+    );
+
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::Recovering(recovering(1)),
+    );
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    open_as(&mut model, &session, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Queued there");
+}
+
+#[test]
+fn a_second_loss_before_the_first_reading_gives_back_once() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
+    let before = handed_back(&model, &key);
+
+    lose_local_server(&mut model);
+    lose_local_server(&mut model);
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Queued");
+    assert_eq!(handed_back(&model, &key), before + 1);
+}
+
+/// Reading one Session afresh says nothing of another of the same Server:
+/// each is judged by its own first reading since the loss.
+#[test]
+fn two_sessions_of_one_server_read_at_different_times_each_give_back_their_own() {
+    let first = working();
+    let mut second = working();
+    second.session.id = SessionId::new();
+    let mut model = open_on(&first);
+    let (_, first_held) = admit(&mut model, &first, "In the first", PromptDelivery::Queue);
+    open_as(&mut model, &second, &second);
+    let (_, second_held) = admit(&mut model, &second, "In the second", PromptDelivery::Queue);
+
+    lose_local_server(&mut model);
+    open_as(&mut model, &first, &as_restored(&first_held));
+    assert_eq!(
+        model.drafts().text(&draft_key(&model, &first)),
+        "In the first"
+    );
+
+    open_as(&mut model, &second, &as_restored(&second_held));
+    assert_eq!(
+        model.drafts().text(&draft_key(&model, &second)),
+        "In the second"
+    );
+}

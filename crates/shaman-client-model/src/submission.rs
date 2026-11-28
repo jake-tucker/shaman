@@ -591,6 +591,9 @@ impl Submissions {
             .take()
             .expect("the settling submission was just observed");
         self.follow_reported(&pending.target, &pending.prompt, session);
+        // The Session was made by the Server answering now, after whatever
+        // loss came before it.
+        self.losses.read_afresh(session);
         Some(pending)
     }
 
@@ -731,6 +734,13 @@ impl Submissions {
     /// the next fresh reading of each of its Sessions says.
     pub(crate) fn note_server_gone(&mut self, origin: &Outlook) {
         self.losses.note(origin);
+    }
+
+    /// The Server of `origin` answers again as the instance last heard, so
+    /// whatever its stream missed, nothing stopped, and nothing held waiting
+    /// there is owed back on its account.
+    pub(crate) fn forget_loss(&mut self, origin: &Outlook) {
+        self.losses.forget(origin);
     }
 
     /// `session` was read afresh, and what this Client holds waiting there

@@ -482,6 +482,15 @@ impl Applied {
 impl ClientModel {
     /// Takes one event and says what it came to.
     pub fn apply(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {
+        // A Client turns its Sidebar after the model has taken the event that
+        // turned it, so what it follows is read both before and after.
+        self.note_remotes_no_longer_followed();
+        let applied = self.apply_event(event);
+        self.note_remotes_no_longer_followed();
+        applied
+    }
+
+    fn apply_event(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {
         Ok(match event {
             ClientEvent::Reader(act) => self.apply_act(act),
             ClientEvent::Tick(moment) => {
