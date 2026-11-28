@@ -3,13 +3,13 @@
 //! of panels each reading its own part of one report.
 //!
 //! A panel is a variant of [`InsightsPanel`]: where it stands among the
-//! others is [`InsightsPanel::LAYOUT`], and the order focus moves through
-//! them, the order they are read in there, [`InsightsPanel::ALL`];
+//! others is [`LAYOUT`], and the order focus moves through
+//! them, the order they are read in there, [`PANELS`];
 //! its title, its height, and how it draws itself — what it says where the
 //! range holds nothing for it among them — are its module's; and so are the
 //! items it lets a reader select, by their place, which the panel commands
 //! move among and select whichever panel holds them. A panel's items stand
-//! in rows of as many as [`InsightsPanel::across`] says, the first row
+//! in rows of as many as [`PanelItems::across`] says, the first row
 //! first, so ←/→ step through them in order and ↑/↓ move a row. Only the
 //! focused panel holds a selection, so Esc clears that, then leaves the
 //! panel, then closes the view.
@@ -59,30 +59,7 @@ pub(in crate::tui) use tools::ToolsSort;
 pub(super) use view::render;
 use workspaces::WorkspaceRow;
 
-/// A panel of the Insights tab.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum InsightsPanel {
-    /// The Turns placed in each hour of the reader's week.
-    WhenYouWork,
-    /// How long Turns took to Settle, and how they ended.
-    Turns,
-    /// How often each Tool was used, and how many of those uses failed.
-    Tools,
-    /// How many Compactions there were, of each trigger and how many
-    /// failed, and how much of the context they freed.
-    Compactions,
-    /// How much of the input was read from cache, and an estimate of
-    /// what that saved.
-    Cache,
-    /// How many Approvals were asked, and how each was decided.
-    Approvals,
-    /// How Cost divides between the user's own Sessions and the work
-    /// delegated to Subagents, Sidekicks, and Subsessions.
-    Delegation,
-    /// The Workspaces the range's work was done in, ranked by Cost, each
-    /// opening its trend on Overview.
-    Workspaces,
-}
+pub use shaman_client_model::metrics::InsightsPanel;
 
 /// A part of the tab's layout: a panel, or columns standing side by side
 /// within the width it is given.
@@ -103,104 +80,131 @@ pub(super) struct Column {
     pub(super) places: &'static [Place],
 }
 
-impl InsightsPanel {
-    /// Where each panel stands, as the Insights mockup lays them out: When
-    /// you work at the top left, Turns then Cache in a column beneath it
-    /// beside Compactions then Approvals, and Workspaces, Tools, then
-    /// Delegation in the right-hand column. The weights share 120 columns
-    /// as near as the panels' figures allow to the mockup's shares: When
-    /// you work its hours two columns apiece, the small panels their
-    /// briefest figures, and Delegation its bars beside their Costs. Each
-    /// column stacks its own panels, so a short one never waits on its
-    /// neighbour's height.
-    ///
-    /// The left-hand column stands beside the right from 50 columns, as
-    /// wide as the mockup's own frame of 100 makes it: narrower, the two
-    /// would cut short the hours of When you work and the names Workspaces
-    /// and Tools give, so every panel stacks in one column as wide as the
-    /// frame, which scrolls.
-    pub(super) const LAYOUT: Place = Place::Beside(&[
-        Column {
-            weight: 61,
-            narrowest: 50,
-            places: &[
-                Place::Panel(Self::WhenYouWork),
-                Place::Beside(&[
-                    Column {
-                        weight: 29,
-                        narrowest: view::BESIDE_WIDTH,
-                        places: &[Place::Panel(Self::Turns), Place::Panel(Self::Cache)],
-                    },
-                    Column {
-                        weight: 30,
-                        narrowest: view::BESIDE_WIDTH,
-                        places: &[
-                            Place::Panel(Self::Compactions),
-                            Place::Panel(Self::Approvals),
-                        ],
-                    },
-                ]),
-            ],
-        },
-        Column {
-            weight: 53,
-            narrowest: view::BESIDE_WIDTH,
-            places: &[
-                Place::Panel(Self::Workspaces),
-                Place::Panel(Self::Tools),
-                Place::Panel(Self::Delegation),
-            ],
-        },
-    ]);
+/// Where each panel stands, as the Insights mockup lays them out: When
+/// you work at the top left, Turns then Cache in a column beneath it
+/// beside Compactions then Approvals, and Workspaces, Tools, then
+/// Delegation in the right-hand column. The weights share 120 columns
+/// as near as the panels' figures allow to the mockup's shares: When
+/// you work its hours two columns apiece, the small panels their
+/// briefest figures, and Delegation its bars beside their Costs. Each
+/// column stacks its own panels, so a short one never waits on its
+/// neighbour's height.
+///
+/// The left-hand column stands beside the right from 50 columns, as
+/// wide as the mockup's own frame of 100 makes it: narrower, the two
+/// would cut short the hours of When you work and the names Workspaces
+/// and Tools give, so every panel stacks in one column as wide as the
+/// frame, which scrolls.
+pub(super) const LAYOUT: Place = Place::Beside(&[
+    Column {
+        weight: 61,
+        narrowest: 50,
+        places: &[
+            Place::Panel(InsightsPanel::WhenYouWork),
+            Place::Beside(&[
+                Column {
+                    weight: 29,
+                    narrowest: view::BESIDE_WIDTH,
+                    places: &[
+                        Place::Panel(InsightsPanel::Turns),
+                        Place::Panel(InsightsPanel::Cache),
+                    ],
+                },
+                Column {
+                    weight: 30,
+                    narrowest: view::BESIDE_WIDTH,
+                    places: &[
+                        Place::Panel(InsightsPanel::Compactions),
+                        Place::Panel(InsightsPanel::Approvals),
+                    ],
+                },
+            ]),
+        ],
+    },
+    Column {
+        weight: 53,
+        narrowest: view::BESIDE_WIDTH,
+        places: &[
+            Place::Panel(InsightsPanel::Workspaces),
+            Place::Panel(InsightsPanel::Tools),
+            Place::Panel(InsightsPanel::Delegation),
+        ],
+    },
+]);
 
-    /// How many panels there are, every one of which [`Self::LAYOUT`]
-    /// places once.
-    pub(crate) const COUNT: usize = 8;
+/// How many panels there are, every one of which [`LAYOUT`]
+/// places once.
+pub(crate) const PANEL_COUNT: usize = 8;
 
-    /// Every panel, in the order [`Self::LAYOUT`] reads them — down each
-    /// column, the left first, columns standing beside one another read
-    /// before the place beneath them — which is the order focus moves
-    /// among them.
-    pub(crate) const ALL: [Self; Self::COUNT] = {
-        let mut all = [Self::WhenYouWork; Self::COUNT];
-        let placed = Self::gather(&Self::LAYOUT, &mut all, 0);
-        assert!(placed == all.len(), "the layout places every panel");
-        all
-    };
+/// Every panel, in the order [`LAYOUT`] reads them — down each
+/// column, the left first, columns standing beside one another read
+/// before the place beneath them — which is the order focus moves
+/// among them.
+pub(crate) const PANELS: [InsightsPanel; PANEL_COUNT] = {
+    let mut all = [InsightsPanel::WhenYouWork; PANEL_COUNT];
+    let placed = gather(&LAYOUT, &mut all, 0);
+    assert!(placed == all.len(), "the layout places every panel");
+    all
+};
 
-    /// Places `place`'s panels in `all` in reading order from `placed` on,
-    /// answering how many are placed then.
-    const fn gather(place: &Place, all: &mut [Self; Self::COUNT], placed: usize) -> usize {
-        match place {
-            Place::Panel(panel) => {
-                all[placed] = *panel;
-                placed + 1
-            }
-            Place::Beside(columns) => {
-                let mut placed = placed;
-                let mut column = 0;
-                while column < columns.len() {
-                    let places = columns[column].places;
-                    let mut at = 0;
-                    while at < places.len() {
-                        placed = Self::gather(&places[at], all, placed);
-                        at += 1;
-                    }
-                    column += 1;
+/// Places `place`'s panels in `all` in reading order from `placed` on,
+/// answering how many are placed then.
+const fn gather(place: &Place, all: &mut [InsightsPanel; PANEL_COUNT], placed: usize) -> usize {
+    match place {
+        Place::Panel(panel) => {
+            all[placed] = *panel;
+            placed + 1
+        }
+        Place::Beside(columns) => {
+            let mut placed = placed;
+            let mut column = 0;
+            while column < columns.len() {
+                let places = columns[column].places;
+                let mut at = 0;
+                while at < places.len() {
+                    placed = gather(&places[at], all, placed);
+                    at += 1;
                 }
-                placed
+                column += 1;
             }
+            placed
         }
     }
+}
 
-    pub(crate) fn place(self) -> usize {
-        Self::ALL
+/// What the Insights tab makes of a panel: where focus finds it, and its
+/// title.
+pub(in crate::tui) trait InsightsPanelView {
+    /// Where the panel stands in [`PANELS`], from nought.
+    fn place(self) -> usize;
+
+    fn title(self) -> &'static str;
+}
+
+/// How a panel's items stand: how many there are, how many to a row, and
+/// how many rows it has room for.
+trait PanelItems {
+    /// How many items `kept` and `workspaces` give the panel for a reader
+    /// to select among, in the order its keys move through them.
+    fn items(self, kept: &KeptReport, workspaces: &[WorkspaceRow]) -> usize;
+
+    /// How many of the panel's items stand in each row.
+    fn across(self) -> usize;
+
+    /// How many lines the panel has for its rows of items, where it may
+    /// have more than fit, so that it scrolls; none where all stand in view.
+    fn room(self) -> Option<usize>;
+}
+
+impl InsightsPanelView for InsightsPanel {
+    fn place(self) -> usize {
+        PANELS
             .iter()
             .position(|panel| *panel == self)
             .expect("every panel is laid out")
     }
 
-    pub(crate) fn title(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             Self::WhenYouWork => "When you work (turns by hour)",
             Self::Turns => "Turns",
@@ -212,9 +216,9 @@ impl InsightsPanel {
             Self::Workspaces => "Workspaces by cost",
         }
     }
+}
 
-    /// How many items `kept` and `workspaces` give the panel for a reader
-    /// to select among, in the order its keys move through them.
+impl PanelItems for InsightsPanel {
     fn items(self, kept: &KeptReport, workspaces: &[WorkspaceRow]) -> usize {
         match self {
             Self::WhenYouWork => heatmap::items(&kept.heatmap),
@@ -225,7 +229,6 @@ impl InsightsPanel {
         }
     }
 
-    /// How many of the panel's items stand in each row.
     fn across(self) -> usize {
         match self {
             Self::WhenYouWork => heatmap::HOURS,
@@ -239,8 +242,6 @@ impl InsightsPanel {
         }
     }
 
-    /// How many lines the panel has for its rows of items, where it may
-    /// have more than fit, so that it scrolls; none where all stand in view.
     fn room(self) -> Option<usize> {
         match self {
             Self::WhenYouWork
@@ -550,15 +551,15 @@ impl<T, C> RangeReads<T, C> {
 #[derive(Clone, Copy, Debug, Default)]
 struct Targets {
     /// Each panel's place in the layout, borders included, in
-    /// [`InsightsPanel::ALL`] order.
-    panels: [Option<Rect>; InsightsPanel::ALL.len()],
+    /// [`PANELS`] order.
+    panels: [Option<Rect>; PANELS.len()],
     /// Where each panel drew the items a reader selects among, how many
     /// columns each takes, and the place of the first it drew, in the same
     /// order. They stand in rows a line apiece, as many to a row as
     /// [`InsightsPanel::across`] says: the Turns panel's bins a column
     /// apiece in one row, the heatmap's hours two apiece in a row for each
     /// day, and the Tools panel's Tools a row apiece from the first in view.
-    items: [Option<(Rect, u16, usize)>; InsightsPanel::ALL.len()],
+    items: [Option<(Rect, u16, usize)>; PANELS.len()],
     /// The part of the body the panels were shown through.
     body: Option<Rect>,
     /// Where the panels were laid out, before any was scrolled.
@@ -571,8 +572,8 @@ struct Targets {
 #[derive(Clone, Copy, Debug)]
 struct Laid {
     /// Each panel's first row and how many it took, in
-    /// [`InsightsPanel::ALL`] order.
-    panels: [Option<(u16, u16)>; InsightsPanel::ALL.len()],
+    /// [`PANELS`] order.
+    panels: [Option<(u16, u16)>; PANELS.len()],
     height: u16,
     shown: u16,
 }
@@ -660,9 +661,9 @@ pub(in crate::tui) struct InsightsView {
     /// panel's items.
     selected: Option<usize>,
     /// How many rows down each panel is scrolled, in
-    /// [`InsightsPanel::ALL`] order: always none for a panel whose rows all
+    /// [`PANELS`] order: always none for a panel whose rows all
     /// stand in view.
-    scrolled: [usize; InsightsPanel::ALL.len()],
+    scrolled: [usize; PANELS.len()],
     tools_sort: ToolsSort,
     /// How many rows the panels are scrolled up the body, from their top.
     /// Each frame settles it no further than brings their last rows to its
@@ -947,14 +948,14 @@ impl InsightsView {
     }
 
     pub(in crate::tui) fn move_focus(&mut self, to: PanelMove) {
-        let count = InsightsPanel::ALL.len();
+        let count = PANELS.len();
         let place = match (to, self.focused) {
             (PanelMove::Next, Some(focused)) => (focused.place() + 1) % count,
             (PanelMove::Previous, Some(focused)) => (focused.place() + count - 1) % count,
             (PanelMove::Next, None) => 0,
             (PanelMove::Previous, None) => count - 1,
         };
-        self.focus(InsightsPanel::ALL[place]);
+        self.focus(PANELS[place]);
     }
 
     /// Leaves the focused panel, and what it had selected.
@@ -1130,7 +1131,7 @@ impl InsightsView {
                 shown: body.height,
             });
             targets.panels = targets.panels.map(|area| area.and_then(shown));
-            for (items, panel) in targets.items.iter_mut().zip(InsightsPanel::ALL) {
+            for (items, panel) in targets.items.iter_mut().zip(PANELS) {
                 *items = items.and_then(|(area, width, first)| {
                     let cut = shown(area)?;
                     // Each row scrolled out of view above takes its items.
@@ -1154,7 +1155,7 @@ impl InsightsView {
     /// What the last frame drew at `position` that a pointer can act on.
     pub(in crate::tui) fn target_at(&self, position: Position) -> Option<InsightsTarget> {
         let targets = self.targets.get();
-        let Some(panel) = InsightsPanel::ALL.into_iter().find(|panel| {
+        let Some(panel) = PANELS.into_iter().find(|panel| {
             targets.panels[panel.place()].is_some_and(|area| area.contains(position))
         }) else {
             return targets
@@ -1178,13 +1179,15 @@ impl InsightsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{InsightsContent, InsightsPanel, InsightsView, Laid, MetricsRange, Outlook};
+    use super::{
+        InsightsContent, InsightsPanelView as _, InsightsView, Laid, MetricsRange, Outlook, PANELS,
+    };
     use crate::protocol::{InsightsReport, SessionTimestamp};
 
     /// Panels laid out at each of `spans` — a first row and a height — in a
     /// body showing `shown` rows at once.
     fn laid(shown: u16, spans: &[(u16, u16)]) -> Laid {
-        let mut panels = [None; InsightsPanel::ALL.len()];
+        let mut panels = [None; PANELS.len()];
         for (panel, span) in panels.iter_mut().zip(spans) {
             *panel = Some(*span);
         }
@@ -1242,7 +1245,7 @@ mod tests {
     /// The layout places each panel once, so each has a place of its own.
     #[test]
     fn the_layout_places_every_panel_once() {
-        for (place, panel) in InsightsPanel::ALL.into_iter().enumerate() {
+        for (place, panel) in PANELS.into_iter().enumerate() {
             assert_eq!(panel.place(), place, "{panel:?} is placed once");
         }
     }

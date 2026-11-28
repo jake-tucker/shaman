@@ -17,6 +17,8 @@
 //! offset in force at the quarter-hour, daylight saving included, so each is
 //! placed by its own instant rather than by one offset for the range.
 
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
 use jiff::{Timestamp, tz::TimeZone};
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;

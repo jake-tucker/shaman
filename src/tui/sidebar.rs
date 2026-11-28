@@ -1,5 +1,6 @@
 //! The Sidebar: the collapsible column beside the main view listing Sessions.
 
+use crate::tui::commands::InvokeOn as _;
 use std::{cell::RefCell, cmp::Reverse, collections::HashSet, ops::Range, path::Path};
 
 use ratatui::layout::Position;
@@ -3049,6 +3050,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ratatui::layout::Position;
+
+    use crate::tui::commands::InvokeOn as _;
 
     use crate::{
         protocol::{

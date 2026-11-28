@@ -1831,7 +1831,7 @@ fn binding_for(key: KeyEvent) -> Option<&'static CommandBinding> {
 pub(super) fn binding_label(command: &CommandId) -> &'static str {
     if let CommandId::InvokeSemantic(command) = command {
         return descriptor(*command)
-            .keybinding
+            .terminal
             .map_or("", |binding| binding.label);
     }
     COMMAND_BINDINGS

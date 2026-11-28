@@ -4,14 +4,14 @@
 
 use std::ops::Range;
 
-use crate::protocol::{AttachmentBinding, AttachmentDescriptor, AttachmentId, TextSpan};
+use shaman_protocol::{AttachmentBinding, AttachmentDescriptor, AttachmentId, TextSpan};
 
 use super::{BindingKind, TextBinding, TextBindings};
 
 /// The Attachment a span of text is bound to, and the label it is written as
 /// there.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::tui) struct BoundAttachment {
+pub struct BoundAttachment {
     attachment_id: AttachmentId,
     label: String,
 }
@@ -41,11 +41,11 @@ impl BoundAttachment {
         text == self.label
     }
 
-    pub(in crate::tui) fn attachment_id(&self) -> &AttachmentId {
+    pub fn attachment_id(&self) -> &AttachmentId {
         &self.attachment_id
     }
 
-    pub(in crate::tui) fn label(&self) -> &str {
+    pub fn label(&self) -> &str {
         &self.label
     }
 }
@@ -53,7 +53,7 @@ impl BoundAttachment {
 impl TextBindings {
     /// Binds the uploaded Attachment `attachment_id` to the `label` written at
     /// `span`.
-    pub(in crate::tui) fn bind_attachment(
+    pub fn bind_attachment(
         &mut self,
         span: Range<usize>,
         attachment_id: AttachmentId,
@@ -69,16 +69,14 @@ impl TextBindings {
     }
 
     /// Each Attachment bound beside the text, in text order.
-    pub(in crate::tui) fn attachments(
-        &self,
-    ) -> impl Iterator<Item = (&Range<usize>, &BoundAttachment)> {
+    pub fn attachments(&self) -> impl Iterator<Item = (&Range<usize>, &BoundAttachment)> {
         self.0.iter().filter_map(TextBinding::attachment)
     }
 
     /// One line per Attachment bound beside the text, in text order: the line
     /// describing it where `describe` knows what it was stored as, and its
     /// label alone until then.
-    pub(in crate::tui) fn attachment_lines<'a>(
+    pub fn attachment_lines<'a>(
         &self,
         describe: impl Fn(&AttachmentId) -> Option<&'a AttachmentDescriptor>,
     ) -> Vec<String> {
@@ -94,7 +92,7 @@ impl TextBindings {
 
     /// Drops the binding of each Attachment `drop` picks, leaving its label
     /// in the text as plain text, and answers what was dropped in text order.
-    pub(in crate::tui) fn drop_attachments(
+    pub fn drop_attachments(
         &mut self,
         drop: impl Fn(&BoundAttachment) -> bool,
     ) -> Vec<BoundAttachment> {
@@ -111,7 +109,7 @@ impl TextBindings {
 
     /// The highest `N` among the `[Image N]` labels bound beside the text, or
     /// zero with none.
-    pub(in crate::tui) fn highest_image_number(&self) -> u32 {
+    pub fn highest_image_number(&self) -> u32 {
         self.attachments()
             .filter_map(|(_, attachment)| image_label_number(&attachment.label))
             .max()
@@ -120,7 +118,7 @@ impl TextBindings {
 }
 
 /// The label the `number`th image pasted into a draft stands in its text as.
-pub(in crate::tui) fn image_label(number: u32) -> String {
+pub fn image_label(number: u32) -> String {
     format!("[Image {number}]")
 }
 
@@ -134,7 +132,7 @@ fn image_label_number(label: &str) -> Option<u32> {
 
 /// What a reader calls the Attachment `label` stands for: the label without
 /// its brackets, as in `Image 1`.
-pub(in crate::tui) fn attachment_name(label: &str) -> &str {
+pub fn attachment_name(label: &str) -> &str {
     label
         .strip_prefix('[')
         .and_then(|label| label.strip_suffix(']'))
@@ -146,13 +144,13 @@ pub(in crate::tui) fn attachment_name(label: &str) -> &str {
 /// `Image 1 · PNG · 1280×720 · 312 KiB`.
 fn attachment_line(label: &str, descriptor: &AttachmentDescriptor) -> String {
     match descriptor.kind {
-        crate::protocol::AttachmentKind::Image { width, height } => format!(
+        shaman_protocol::AttachmentKind::Image { width, height } => format!(
             "{} · {} · {width}×{height} · {}",
             attachment_name(label),
             format_name(&descriptor.mime_type),
             byte_size(descriptor.byte_length)
         ),
-        crate::protocol::AttachmentKind::Unknown => format!(
+        shaman_protocol::AttachmentKind::Unknown => format!(
             "{} · {} · {}",
             attachment_name(label),
             format_name(&descriptor.mime_type),
@@ -197,7 +195,7 @@ fn byte_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::AttachmentKind;
+    use shaman_protocol::AttachmentKind;
 
     fn descriptor(
         mime_type: &str,

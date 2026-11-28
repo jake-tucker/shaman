@@ -14,6 +14,8 @@ pub(crate) mod insights;
 mod mix;
 mod view;
 
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
 use std::{cell::Cell, collections::HashSet};
 
 use jiff::tz::TimeZone;
@@ -110,41 +112,42 @@ impl Offered for UsageMetricsModelView {
     }
 }
 
-/// A tab of the view, beneath its title bar and above the range bar.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum MetricsTab {
-    /// The chart of what was consumed, where the view opens.
-    #[default]
-    Overview,
-    /// Panels saying how the work went.
-    Insights,
+pub use shaman_client_model::metrics::MetricsTab;
+
+/// What the Usage Metrics view makes of a tab, which the model names: its
+/// label and where it stands in the tab bar.
+pub(in crate::tui) trait MetricsTabView {
+    fn label(self) -> &'static str;
+
+    fn place(self) -> usize;
+
+    /// The tab after this one, or this one where it is the last.
+    fn next(self) -> Self;
+
+    /// The tab before this one, or this one where it is the first.
+    fn previous(self) -> Self;
 }
 
-impl MetricsTab {
-    /// Every tab, in the order the tab bar lists them.
-    pub const ALL: [Self; 2] = [Self::Overview, Self::Insights];
-
-    pub(crate) fn label(self) -> &'static str {
+impl MetricsTabView for MetricsTab {
+    fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Insights => "Insights",
         }
     }
 
-    pub(crate) fn place(self) -> usize {
+    fn place(self) -> usize {
         Self::ALL
             .iter()
             .position(|tab| *tab == self)
             .expect("every tab is listed")
     }
 
-    /// The tab after this one, or this one where it is the last.
-    pub(crate) fn next(self) -> Self {
+    fn next(self) -> Self {
         Self::ALL[(self.place() + 1).min(Self::ALL.len() - 1)]
     }
 
-    /// The tab before this one, or this one where it is the first.
-    pub(crate) fn previous(self) -> Self {
+    fn previous(self) -> Self {
         Self::ALL[self.place().saturating_sub(1)]
     }
 }

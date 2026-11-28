@@ -3,6 +3,7 @@
 //! failed first. Rows past the panel's height fold into a last "(N more)"
 //! row, which the arrows and the wheel scroll into.
 
+use super::PanelItems as _;
 use std::{borrow::Cow, cmp::Reverse};
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};

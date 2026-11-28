@@ -1,6 +1,10 @@
 //! Application and view state: the Session projection the TUI renders, the
 //! events it accepts, and the transitions it asks the runtime to perform.
 
+use crate::tui::commands::InvokeOn as _;
+use crate::tui::metrics::MetricsTabView as _;
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -11888,7 +11892,9 @@ impl Application {
         modifiers: KeyModifiers,
     ) -> Result<ApplicationTransition> {
         self.invoke_semantic(SemanticInvocation {
-            id: SemanticCommandId::PointerClick { modifiers },
+            id: SemanticCommandId::PointerClick {
+                modifiers: super::commands::model_modifiers(modifiers),
+            },
             subject: SemanticSubject::ScreenPosition(position),
         })
     }
@@ -12177,7 +12183,11 @@ impl Application {
                 }
                 // Resolve a recognized click through the same mode table as other
                 // input, so overlays retain their ownership of pointer actions.
-                self.resolve_pointer(MouseEventKind::Up(MouseButton::Left), position, modifiers)
+                self.resolve_pointer(
+                    MouseEventKind::Up(MouseButton::Left),
+                    position,
+                    super::commands::terminal_modifiers(modifiers),
+                )
             }
             SemanticCommandId::PointerDrag => {
                 // The Usage Metrics view covers the whole frame and holds no

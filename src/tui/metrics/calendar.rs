@@ -13,42 +13,57 @@ use jiff::{
 
 use crate::protocol::{MAX_USAGE_METRICS_BUCKETS, SessionTimestamp, UsageMetricsInterval};
 
-/// The span of time a Usage Metrics view covers, ending with the present.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum MetricsRange {
-    /// Today's local hours, a bucket each.
-    Today,
-    /// Today and the 6 local days before it, a bucket each.
-    SevenDays,
-    /// Today and the 29 local days before it, a bucket each.
-    #[default]
-    ThirtyDays,
-    /// This calendar month and the 11 before it, a bucket each.
-    Year,
-    /// Every calendar month since the earliest timed work's, gathered into
-    /// quarters past [`ALL_TIME_MONTHS`] months and into years past
-    /// [`ALL_TIME_QUARTERS`] quarters' worth of them.
-    AllTime,
-}
+pub use shaman_client_model::metrics::MetricsRange;
 
 /// The most months All time shows one bar each.
 pub(crate) const ALL_TIME_MONTHS: i64 = 36;
 /// The most months All time shows by the quarter, twelve years' worth.
 pub(crate) const ALL_TIME_QUARTERS: i64 = 12 * 12;
 
-impl MetricsRange {
-    /// Every range, in the order the range bar lists them and `1`–`5` and
-    /// `[`/`]` step through them.
-    pub const ALL: [Self; 5] = [
-        Self::Today,
-        Self::SevenDays,
-        Self::ThirtyDays,
-        Self::Year,
-        Self::AllTime,
-    ];
-
+/// What the Usage Metrics view makes of a range, which the model names: its
+/// words, how long it is in the reader's calendar, and where it stands in the
+/// range bar.
+pub(in crate::tui) trait MetricsRangeView {
     /// How the range bar names the range.
-    pub(crate) fn label(self) -> &'static str {
+    fn label(self) -> &'static str;
+
+    /// How the range bar names the range where it has no room for
+    /// [`Self::label`].
+    fn short_label(self) -> &'static str;
+
+    /// How a heading names the span the range covers.
+    fn title(self) -> &'static str;
+
+    /// How long the range is in the reader's calendar, ending with the
+    /// present: so many local days or calendar months. All time has no
+    /// length of its own; it runs from the earliest timed work.
+    fn length(self) -> Option<RangeLength>;
+
+    /// How a comparison names the period the range is compared with, where
+    /// it is compared with any.
+    fn compared_with(self) -> Option<String>;
+
+    /// What the view says of the range where it holds no Usage.
+    fn no_usage(self) -> &'static str;
+
+    /// How a note that the range holds none of something ends: "No Turns
+    /// in the last 7 days", or "No Turns yet" for All time.
+    fn within(self) -> &'static str;
+
+    /// The range after this one in the range bar, or this one where it is
+    /// the last: the wheel stops at either end rather than spinning round.
+    fn next(self) -> Self;
+
+    /// The range before this one in the range bar, or this one where it is
+    /// the first.
+    fn previous(self) -> Self;
+
+    /// Where the range stands in the range bar, from nought.
+    fn place(self) -> usize;
+}
+
+impl MetricsRangeView for MetricsRange {
+    fn label(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::SevenDays => "7 days",
@@ -58,9 +73,7 @@ impl MetricsRange {
         }
     }
 
-    /// How the range bar names the range where it has no room for
-    /// [`Self::label`].
-    pub(crate) fn short_label(self) -> &'static str {
+    fn short_label(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::SevenDays => "7d",
@@ -70,8 +83,7 @@ impl MetricsRange {
         }
     }
 
-    /// How a heading names the span the range covers.
-    pub(crate) fn title(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::SevenDays => "Last 7 days",
@@ -81,10 +93,7 @@ impl MetricsRange {
         }
     }
 
-    /// How long the range is in the reader's calendar, ending with the
-    /// present: so many local days or calendar months. All time has no
-    /// length of its own; it runs from the earliest timed work.
-    pub(crate) fn length(self) -> Option<RangeLength> {
+    fn length(self) -> Option<RangeLength> {
         match self {
             Self::Today => Some(RangeLength::Days(1)),
             Self::SevenDays => Some(RangeLength::Days(7)),
@@ -94,9 +103,7 @@ impl MetricsRange {
         }
     }
 
-    /// How a comparison names the period the range is compared with, where
-    /// it is compared with any.
-    pub(crate) fn compared_with(self) -> Option<String> {
+    fn compared_with(self) -> Option<String> {
         Some(match self.length()? {
             RangeLength::Days(1) => "vs yesterday".to_owned(),
             RangeLength::Days(days) => format!("vs prev {days}d"),
@@ -104,8 +111,7 @@ impl MetricsRange {
         })
     }
 
-    /// What the view says of the range where it holds no Usage.
-    pub(crate) fn no_usage(self) -> &'static str {
+    fn no_usage(self) -> &'static str {
         match self {
             Self::Today => "No usage today.",
             Self::SevenDays => "No usage in the last 7 days.",
@@ -115,9 +121,7 @@ impl MetricsRange {
         }
     }
 
-    /// How a note that the range holds none of something ends: "No Turns
-    /// in the last 7 days", or "No Turns yet" for All time.
-    pub(crate) fn within(self) -> &'static str {
+    fn within(self) -> &'static str {
         match self {
             Self::Today => "today",
             Self::SevenDays => "in the last 7 days",
@@ -127,21 +131,16 @@ impl MetricsRange {
         }
     }
 
-    /// The range after this one in the range bar, or this one where it is
-    /// the last: the wheel stops at either end rather than spinning round.
-    pub(crate) fn next(self) -> Self {
+    fn next(self) -> Self {
         let place = self.place();
         Self::ALL[(place + 1).min(Self::ALL.len() - 1)]
     }
 
-    /// The range before this one in the range bar, or this one where it is
-    /// the first.
-    pub(crate) fn previous(self) -> Self {
+    fn previous(self) -> Self {
         Self::ALL[self.place().saturating_sub(1)]
     }
 
-    /// Where the range stands in the range bar, from nought.
-    pub(crate) fn place(self) -> usize {
+    fn place(self) -> usize {
         Self::ALL
             .iter()
             .position(|range| *range == self)

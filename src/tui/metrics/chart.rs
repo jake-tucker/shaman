@@ -23,25 +23,57 @@ use super::{
     calendar::{BucketUnit, CalendarBucket, RangeBuckets},
 };
 
-/// What the y-axis measures. Every report carries them all, so choosing
-/// one reads nothing.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum MetricsMeasure {
-    /// Cost, in billionths of a dollar, as Cost Coverage counts it.
-    #[default]
-    Cost,
-    /// The blended token figure every other surface shows.
-    Tokens,
-    /// The top-level Sessions that did any work, each counted once, its
-    /// Subagents not among them.
-    Sessions,
+pub use shaman_client_model::metrics::MetricsMeasure;
+
+/// What the Usage Metrics view makes of a measure, which the model names: its
+/// label, where it stands, and how it reads and writes a figure.
+pub(in crate::tui) trait MetricsMeasureView: Copy {
+    fn label(self) -> &'static str;
+
+    /// The measure after this one, the last turning back to the first.
+    fn next(self) -> Self;
+
+    fn place(self) -> usize;
+
+    /// `aggregate`'s figure in the measure, as a surface states it.
+    fn figure_of(self, aggregate: &UsageMetricsAggregate) -> Figure;
+
+    /// `aggregate`'s figure in the measure as the chart plots it: none
+    /// where nothing was measured.
+    fn value(self, aggregate: &UsageMetricsAggregate) -> u64;
+
+    /// Whether `aggregate`'s figure says less than its Turns consumed.
+    fn is_partial(self, aggregate: &UsageMetricsAggregate) -> bool;
+
+    /// Whether the series' figures add up to their whole. Sessions do not:
+    /// a Session that worked under several keys counts once under each and
+    /// once in the whole.
+    fn adds_up(self) -> bool;
+
+    /// The smallest step the y-axis climbs by: a cent, the least a Cost is
+    /// written to, and a single token or Session.
+    fn resolution(self) -> u64;
+
+    /// A figure in the measure's unit, as compactly as every other surface
+    /// writes it.
+    fn format(self, value: u64) -> String;
+
+    /// A figure, with a `+` after it where it says less than was consumed.
+    fn figure(self, value: u64, is_partial: bool) -> String;
+
+    /// A figure as every surface of both tabs states it: its value, `+`
+    /// where it is partial; or, where it measured nothing, whether that is
+    /// for want of a price or of any work — never a zero nobody measured.
+    /// The chart plots such a figure at no height all the same.
+    fn stated(self, figure: Figure) -> String;
+
+    /// A range's whole, named in the measure's unit, stated as
+    /// [`Self::stated`] states a figure.
+    fn total(self, figure: Figure) -> String;
 }
 
-impl MetricsMeasure {
-    /// Every measure, in the order the view offers them.
-    pub const ALL: [Self; 3] = [Self::Cost, Self::Tokens, Self::Sessions];
-
-    pub(crate) fn label(self) -> &'static str {
+impl MetricsMeasureView for MetricsMeasure {
+    fn label(self) -> &'static str {
         match self {
             Self::Cost => "Cost",
             Self::Tokens => "Tokens",
@@ -49,29 +81,25 @@ impl MetricsMeasure {
         }
     }
 
-    /// The measure after this one, the last turning back to the first.
-    pub(crate) fn next(self) -> Self {
+    fn next(self) -> Self {
         Self::ALL[(self.place() + 1) % Self::ALL.len()]
     }
 
-    pub(crate) fn place(self) -> usize {
+    fn place(self) -> usize {
         Self::ALL
             .iter()
             .position(|measure| *measure == self)
             .expect("every measure is listed")
     }
 
-    /// `aggregate`'s figure in the measure, as a surface states it.
-    pub(crate) fn figure_of(self, aggregate: &UsageMetricsAggregate) -> Figure {
+    fn figure_of(self, aggregate: &UsageMetricsAggregate) -> Figure {
         match self {
             Self::Cost => Figure::from(aggregate.cost),
             Self::Tokens | Self::Sessions => Figure::measured(self.value(aggregate)),
         }
     }
 
-    /// `aggregate`'s figure in the measure as the chart plots it: none
-    /// where nothing was measured.
-    pub(crate) fn value(self, aggregate: &UsageMetricsAggregate) -> u64 {
+    fn value(self, aggregate: &UsageMetricsAggregate) -> u64 {
         match self {
             Self::Cost => aggregate.cost.amount.map_or(0, Cost::nano_usd),
             Self::Tokens => aggregate.blended_tokens().unwrap_or(0),
@@ -79,26 +107,20 @@ impl MetricsMeasure {
         }
     }
 
-    /// Whether `aggregate`'s figure says less than its Turns consumed.
-    pub(crate) fn is_partial(self, aggregate: &UsageMetricsAggregate) -> bool {
+    fn is_partial(self, aggregate: &UsageMetricsAggregate) -> bool {
         match self {
             Self::Cost => aggregate.cost.is_partial,
             Self::Tokens | Self::Sessions => false,
         }
     }
 
-    /// Whether the series' figures add up to their whole. Sessions do not:
-    /// a Session that worked under several keys counts once under each and
-    /// once in the whole.
-    pub(crate) fn adds_up(self) -> bool {
+    fn adds_up(self) -> bool {
         match self {
             Self::Cost | Self::Tokens => true,
             Self::Sessions => false,
         }
     }
 
-    /// The smallest step the y-axis climbs by: a cent, the least a Cost is
-    /// written to, and a single token or Session.
     fn resolution(self) -> u64 {
         match self {
             Self::Cost => 10_000_000,
@@ -106,26 +128,19 @@ impl MetricsMeasure {
         }
     }
 
-    /// A figure in the measure's unit, as compactly as every other surface
-    /// writes it.
-    pub(crate) fn format(self, value: u64) -> String {
+    fn format(self, value: u64) -> String {
         match self {
             Self::Cost => compact_cost(Cost::from_nano_usd(value)),
             Self::Tokens | Self::Sessions => compact_count(value),
         }
     }
 
-    /// A figure, with a `+` after it where it says less than was consumed.
-    pub(crate) fn figure(self, value: u64, is_partial: bool) -> String {
+    fn figure(self, value: u64, is_partial: bool) -> String {
         let figure = self.format(value);
         if is_partial { figure + "+" } else { figure }
     }
 
-    /// A figure as every surface of both tabs states it: its value, `+`
-    /// where it is partial; or, where it measured nothing, whether that is
-    /// for want of a price or of any work — never a zero nobody measured.
-    /// The chart plots such a figure at no height all the same.
-    pub(crate) fn stated(self, figure: Figure) -> String {
+    fn stated(self, figure: Figure) -> String {
         match (figure.is_measured, figure.is_partial) {
             (true, is_partial) => self.figure(figure.value, is_partial),
             (false, true) => "unpriced".to_owned(),
@@ -133,9 +148,7 @@ impl MetricsMeasure {
         }
     }
 
-    /// A range's whole, named in the measure's unit, stated as
-    /// [`Self::stated`] states a figure.
-    pub(crate) fn total(self, figure: Figure) -> String {
+    fn total(self, figure: Figure) -> String {
         match self {
             Self::Cost => self.stated(figure),
             Self::Tokens => format!("{} tokens", self.stated(figure)),

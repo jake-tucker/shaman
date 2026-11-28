@@ -1,16 +1,20 @@
 //! Typed composer completion modes and their shared interaction state.
+//!
+//! What a draft offers to complete, and the candidates it offers, are the
+//! model's ([`shaman_client_model::completion`]); which is selected, what
+//! was dismissed, and the window the rows are shown through are the TUI's.
 
 use std::{collections::HashSet, ops::Range};
 
-use crate::protocol::{SkillCatalog, SkillCatalogStatus, SkillDescriptor, SkillId};
+use shaman_client_model::completion::{SkillCompletion, skill_completion, skill_trigger};
+
+use crate::protocol::{SkillCatalog, SkillDescriptor, SkillId};
 
 use super::commands::{
-    AUTOCOMPLETE_LIMIT, SemanticCommandDescriptor, SemanticCommandId, command_matches, descriptor,
-    fuzzy_score, slash_trigger,
+    SemanticCommandDescriptor, SemanticCommandId, command_matches, descriptor, slash_trigger,
 };
 use ratatui::layout::Position;
 
-use super::text_binding::skill_invocation_can_start;
 use super::{
     list_window::{ListWindow, WindowEntry},
     pointer_targets::PointerTargets,
@@ -103,49 +107,12 @@ impl CompletionMode {
         bound_skills: &HashSet<SkillId>,
         selected: usize,
     ) -> Self {
-        let (mut matches, presentations, message) = match catalog.map(|catalog| &catalog.status) {
-            None | Some(SkillCatalogStatus::Loading) => {
-                (Vec::new(), Vec::new(), Some("Loading skills…".to_owned()))
-            }
-            Some(SkillCatalogStatus::Fresh { warning }) => (
-                catalog.map_or_else(Vec::new, |catalog| skill_matches(&trigger.query, catalog)),
-                Vec::new(),
-                warning.clone(),
-            ),
-            Some(SkillCatalogStatus::Refreshing) => (
-                Vec::new(),
-                catalog.map_or_else(Vec::new, |catalog| skill_matches(&trigger.query, catalog)),
-                Some("Refreshing skills…".to_owned()),
-            ),
-            Some(SkillCatalogStatus::Stale { message }) => (
-                Vec::new(),
-                catalog.map_or_else(Vec::new, |catalog| skill_matches(&trigger.query, catalog)),
-                Some(format!("Skills unavailable · {message}")),
-            ),
-            Some(SkillCatalogStatus::Unavailable { message }) => (
-                Vec::new(),
-                Vec::new(),
-                Some(format!("Skills unavailable · {message}")),
-            ),
-            Some(SkillCatalogStatus::Unknown) => (
-                Vec::new(),
-                Vec::new(),
-                Some("Skills stand in a way this Shaman does not know".to_owned()),
-            ),
-        };
-        let mut disabled = Vec::new();
-        if let Some(limit) = catalog.and_then(|catalog| {
-            matches!(catalog.status, SkillCatalogStatus::Fresh { .. })
-                .then_some(catalog.capabilities.max_distinct_invocations)
-                .flatten()
-        }) && bound_skills.len() >= limit as usize
-        {
-            let (still_available, at_limit): (Vec<_>, Vec<_>) = matches
-                .into_iter()
-                .partition(|skill| bound_skills.contains(&skill.id));
-            matches = still_available;
-            disabled = at_limit;
-        }
+        let SkillCompletion {
+            offered: matches,
+            stale: presentations,
+            disabled,
+            message,
+        } = skill_completion(&trigger.query, catalog, bound_skills);
         let selected = selected.min(matches.len().saturating_sub(1));
         Self {
             kind: CompletionKind::Skills,
@@ -491,59 +458,4 @@ impl ComposerCompletion {
     fn hide(&mut self) {
         self.mode = None;
     }
-}
-
-fn skill_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize>)> {
-    if cursor > text.len() || !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let token_start = text[..cursor]
-        .char_indices()
-        .rev()
-        .find_map(|(index, character)| {
-            character
-                .is_whitespace()
-                .then_some(index + character.len_utf8())
-        })
-        .unwrap_or(0);
-    let start =
-        text[token_start..cursor]
-            .char_indices()
-            .rev()
-            .find_map(|(offset, character)| {
-                let start = token_start + offset;
-                (character == '$' && skill_invocation_can_start(text, start)).then_some(start)
-            })?;
-    let query = &text[start + 1..cursor];
-    Some((query, start..cursor))
-}
-
-fn skill_matches(query: &str, catalog: &SkillCatalog) -> Vec<SkillDescriptor> {
-    let mut matches = catalog
-        .skills
-        .iter()
-        .filter_map(|skill| {
-            let score = fuzzy_score(query, &skill.name)
-                .into_iter()
-                .chain(fuzzy_score(query, &skill.description).map(|score| score + 1_000))
-                .min()?;
-            Some((
-                score,
-                skill.name.to_ascii_lowercase(),
-                skill.id.as_str(),
-                skill,
-            ))
-        })
-        .collect::<Vec<_>>();
-    matches.sort_unstable_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(right.2))
-    });
-    matches
-        .into_iter()
-        .take(AUTOCOMPLETE_LIMIT)
-        .map(|(_, _, _, skill)| skill.clone())
-        .collect()
 }

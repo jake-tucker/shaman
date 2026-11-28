@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use crate::protocol::{
+use shaman_protocol::{
     SkillCatalog, SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
     UnmatchedSkills, match_skill_by_name, push_skill_name_once, skill_marker_matches,
 };
@@ -13,7 +13,7 @@ use super::{BindingKind, TextBinding, TextBindings};
 
 /// The Skill a span of text is bound to.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::tui) struct BoundSkill {
+pub struct BoundSkill {
     skill_id: SkillId,
     name: String,
     scope: Option<String>,
@@ -31,9 +31,9 @@ pub(in crate::tui) struct BoundSkill {
 /// A span of a draft that keeps it from being submitted, because the Skill
 /// it names cannot be invoked as written.
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct SkillIssue {
-    pub(in crate::tui) span: Range<usize>,
-    pub(in crate::tui) message: String,
+pub struct SkillIssue {
+    pub span: Range<usize>,
+    pub message: String,
 }
 
 impl BoundSkill {
@@ -119,12 +119,12 @@ impl BoundSkill {
 
 impl TextBindings {
     /// Binds the Skill the user chose to the `$skill-name` written at `span`.
-    pub(in crate::tui) fn bind_skill(&mut self, span: Range<usize>, skill: &SkillDescriptor) {
+    pub fn bind_skill(&mut self, span: Range<usize>, skill: &SkillDescriptor) {
         self.bind(span, BindingKind::Skill(BoundSkill::new(skill, false)));
     }
 
     /// Takes every bound Skill as made before its Session Moved.
-    pub(in crate::tui) fn carry_skills(&mut self) {
+    pub fn carry_skills(&mut self) {
         for (_, skill) in self.skills_mut() {
             skill.inferred = false;
             skill.carried = true;
@@ -133,7 +133,7 @@ impl TextBindings {
 
     /// Takes every bound Skill as made where the draft now stands, for a
     /// draft leaving the Session it was carried with.
-    pub(in crate::tui) fn settle_carried_skills(&mut self) {
+    pub fn settle_carried_skills(&mut self) {
         for (_, skill) in self.skills_mut() {
             skill.carried = false;
         }
@@ -145,7 +145,7 @@ impl TextBindings {
     /// submitted. Without a fresh Catalog every bound Skill is stale, or where
     /// it was carried over a Move, awaits the destination's or says it could
     /// not be read.
-    pub(in crate::tui) fn resolve_skills(
+    pub fn resolve_skills(
         &mut self,
         text: &str,
         catalog: Option<&SkillCatalog>,
@@ -227,7 +227,7 @@ impl TextBindings {
 
     /// Whether any bound Skill was carried over a Move and has yet to be found
     /// in the destination.
-    pub(in crate::tui) fn has_carried_skills(&self) -> bool {
+    pub fn has_carried_skills(&self) -> bool {
         self.skills().any(|(_, skill)| skill.carried)
     }
 
@@ -282,7 +282,7 @@ impl TextBindings {
     }
 
     /// The Skills these bindings invoke with no issue standing against them.
-    pub(in crate::tui) fn valid_skill_ids(&self, issues: &[SkillIssue]) -> HashSet<SkillId> {
+    pub fn valid_skill_ids(&self, issues: &[SkillIssue]) -> HashSet<SkillId> {
         self.skills()
             .filter(|(span, _)| !issues.iter().any(|issue| issue.span == **span))
             .map(|(_, skill)| skill.skill_id.clone())
@@ -340,7 +340,7 @@ fn skill_name_end(text: &str, start: usize, canonical: &str) -> Option<usize> {
 
 /// Whether the `$` at byte `start` of `text` can begin a written Skill
 /// Invocation, rather than a word's middle, a shell variable, or an amount.
-pub(in crate::tui) fn skill_invocation_can_start(text: &str, start: usize) -> bool {
+pub fn skill_invocation_can_start(text: &str, start: usize) -> bool {
     let before_is_word = text[..start]
         .chars()
         .next_back()

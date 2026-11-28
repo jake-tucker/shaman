@@ -11,6 +11,9 @@
 //! the Model view stands beneath the breakdown, on the row that says what
 //! became of a read: the controls row has no room for it in a narrow frame.
 
+use crate::tui::metrics::MetricsTabView as _;
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
 use ratatui::{
     Frame,
     buffer::Buffer,

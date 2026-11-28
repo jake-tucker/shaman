@@ -2,6 +2,8 @@
 //! Tokens, Sessions, Turns, and the share of input served from cache — each
 //! compared with the period before it.
 
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;
 

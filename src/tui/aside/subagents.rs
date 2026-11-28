@@ -10,6 +10,7 @@
 //! Session on a Remote names that Remote at the head of its second line, and
 //! choosing it opens it there, turning the Outlook toward that Remote.
 
+use crate::tui::commands::InvokeOn as _;
 use ratatui::{
     style::Style,
     text::{Line, Span},

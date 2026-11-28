@@ -42,7 +42,7 @@ impl<'a> CompletionDetails<'a> {
                         .join(", ");
                     pane.line(&format!("{label} {names}"), width, theme.text.subdued);
                 }
-                if let Some(keybinding) = command.keybinding {
+                if let Some(keybinding) = command.terminal {
                     pane.line(
                         &format!("Key {}", keybinding.label),
                         width,

@@ -18,6 +18,7 @@
 //! thumbnails of the Attachments the open Session and the draft in view bind,
 //! keyed by id and cell size.
 
+use crate::tui::commands::InvokeOn as _;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},

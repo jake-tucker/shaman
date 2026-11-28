@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use crate::{protocol::InitialPrompt, tui::usage::grouped_count};
+use shaman_protocol::InitialPrompt;
+
+use crate::figures::grouped_count;
 
 use super::{BindingKind, TextBinding, TextBindings, shift};
 
@@ -17,7 +19,7 @@ const COLLAPSED_ABOVE_CHARACTERS: usize = 400;
 
 /// The pasted text a span is bound to, and the label it is written as there.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::tui) struct BoundPaste {
+pub struct BoundPaste {
     label: String,
     text: String,
 }
@@ -31,7 +33,7 @@ impl BoundPaste {
 /// Whether pasted `text` is large enough to stand in a draft as a label. Text
 /// of nothing but whitespace never is: a label would make a Prompt of it look
 /// like it said something.
-pub(in crate::tui) fn collapses(text: &str) -> bool {
+pub fn collapses(text: &str) -> bool {
     !text.trim().is_empty()
         && (written_lines(text) >= COLLAPSED_FROM_LINES
             || text.chars().count() > COLLAPSED_ABOVE_CHARACTERS)
@@ -40,7 +42,7 @@ pub(in crate::tui) fn collapses(text: &str) -> bool {
 /// The label the `number`th Collapsed Paste of a draft stands in its text as,
 /// saying how much it folds away: its lines, or the characters of a single
 /// long line.
-pub(in crate::tui) fn paste_label(number: u32, text: &str) -> String {
+pub fn paste_label(number: u32, text: &str) -> String {
     let lines = written_lines(text);
     if lines > 1 {
         format!("[Paste {number}: {} lines]", grouped(lines))
@@ -76,7 +78,7 @@ impl TextBinding {
 
 impl TextBindings {
     /// Binds the pasted `text` to the `label` written at `span`.
-    pub(in crate::tui) fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) {
+    pub fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) {
         self.bind(span, BindingKind::Paste(BoundPaste { label, text }));
     }
 
@@ -89,13 +91,13 @@ impl TextBindings {
     }
 
     /// Whether any Collapsed Paste is bound beside the text.
-    pub(in crate::tui) fn has_pastes(&self) -> bool {
+    pub fn has_pastes(&self) -> bool {
         self.0.iter().any(|binding| binding.paste().is_some())
     }
 
     /// The highest `N` among the `[Paste N: …]` labels bound beside the text,
     /// or zero with none.
-    pub(in crate::tui) fn highest_paste_number(&self) -> u32 {
+    pub fn highest_paste_number(&self) -> u32 {
         self.0
             .iter()
             .filter_map(TextBinding::paste)
@@ -107,7 +109,7 @@ impl TextBindings {
     /// The Collapsed Paste a cursor at `offset` in `text` stands on: one whose
     /// label the cursor touches, or else one the cursor stands a single space
     /// after, where pasting it left the cursor.
-    pub(in crate::tui) fn paste_beside(&self, text: &str, offset: usize) -> Option<Range<usize>> {
+    pub fn paste_beside(&self, text: &str, offset: usize) -> Option<Range<usize>> {
         self.pastes_in(text)
             .find(|(span, _)| span.start <= offset && offset <= span.end)
             .or_else(|| {
@@ -118,7 +120,7 @@ impl TextBindings {
     }
 
     /// The words the Collapsed Paste at exactly `span` stands for.
-    pub(in crate::tui) fn pasted_text(&self, span: &Range<usize>) -> Option<&str> {
+    pub fn pasted_text(&self, span: &Range<usize>) -> Option<&str> {
         self.0
             .iter()
             .filter_map(TextBinding::paste)
@@ -129,7 +131,7 @@ impl TextBindings {
     /// The `range` of `text` as it reads with every Collapsed Paste inside it
     /// put back: what a reader copying or cutting that range takes. A range
     /// takes a label whole or not at all, as a selection does.
-    pub(in crate::tui) fn expanded(&self, text: &str, range: Range<usize>) -> String {
+    pub fn expanded(&self, text: &str, range: Range<usize>) -> String {
         let mut expanded = String::new();
         let mut copied = range.start;
         for (span, paste) in self.pastes_in(text) {
@@ -175,7 +177,7 @@ impl TextBindings {
     /// Whether a draft of `text` bound as these are would be sent as exactly
     /// `prompt`: the same words once its Collapsed Pastes are put back, and
     /// the same bindings beside them.
-    pub(in crate::tui) fn lowers_to(&self, text: &str, prompt: &InitialPrompt) -> bool {
+    pub fn lowers_to(&self, text: &str, prompt: &InitialPrompt) -> bool {
         if !self.has_pastes() {
             return text == prompt.text && self.are_carried_by(prompt);
         }
@@ -188,7 +190,7 @@ impl TextBindings {
     /// stood, and beside them whatever the Prompt binds now, moved back to
     /// where it stands among the labels. `None` where the Prompt no longer
     /// reads as that draft did, so its own text is all there is to show.
-    pub(in crate::tui) fn folded_over(&self, text: &str, prompt: &InitialPrompt) -> Option<Self> {
+    pub fn folded_over(&self, text: &str, prompt: &InitialPrompt) -> Option<Self> {
         if self.expanded(text, 0..text.len()) != prompt.text {
             return None;
         }
@@ -235,7 +237,7 @@ impl TextBindings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{PromptId, SkillId, SkillInvocation, TextSpan};
+    use shaman_protocol::{PromptId, SkillId, SkillInvocation, TextSpan};
 
     fn invocation(name: &str, span: Range<usize>) -> SkillInvocation {
         SkillInvocation {

@@ -2,6 +2,7 @@
 //! Workspace Registry, ordered for choosing and narrowed by what the reader
 //! types.
 
+use crate::tui::commands::InvokeOn as _;
 use std::{
     cell::RefCell,
     collections::HashMap,

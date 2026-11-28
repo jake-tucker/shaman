@@ -17,6 +17,9 @@
 //! scrolled into view, and none is lost. What a pointer can act on is
 //! recorded where it is shown, and nowhere it is scrolled out of view.
 
+use crate::tui::metrics::calendar::MetricsRangeView as _;
+use crate::tui::metrics::chart::MetricsMeasureView as _;
+use crate::tui::metrics::insights::InsightsPanelView as _;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -109,9 +112,9 @@ pub(in crate::tui) fn render(
 /// with a word at its foot where more stand above or below.
 fn render_report(buffer: &mut Buffer, body: Rect, drawing: &Drawing<'_>) {
     let view = drawing.view;
-    let mut laid = Vec::with_capacity(InsightsPanel::COUNT);
+    let mut laid = Vec::with_capacity(super::PANEL_COUNT);
     let height = lay_out(
-        InsightsPanel::LAYOUT,
+        super::LAYOUT,
         (body.x, 0, body.width),
         false,
         drawing.kept,

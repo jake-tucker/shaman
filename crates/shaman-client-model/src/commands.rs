@@ -1,0 +1,1145 @@
+//! The command catalog: every Semantic Command a Client can invoke, by its
+//! semantic ID, with what is declared beside it — its title and description,
+//! how far its work travels, the slash command it answers to, and the keys
+//! that reach it, in the model's own [`Chord`] — and what is read from that:
+//! a command's descriptor, and the command a submitted draft spells.
+//!
+//! A command is the same command whichever Client invokes it and whatever
+//! invokes it there, a key, a slash command, a click or a future plugin, so
+//! both Clients answer to one catalog. What a command acts on when a Client
+//! names a subject for it is that Client's.
+
+pub(crate) mod catalog;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    chord::{Chord, Modifiers, WindowChord},
+    metrics::{InsightsPanel, MetricsMeasure, MetricsRange, MetricsTab},
+};
+use shaman_protocol::{UsageMetricsBreakdown, UsageMetricsModelView};
+
+use catalog::{NUMERIC_INSERT_COMMANDS, SEMANTIC_COMMANDS};
+
+/// A Semantic Command, by its semantic ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SemanticCommandId {
+    ApprovalOpen,
+    ApprovalHide,
+    ApprovalChoicePrevious,
+    ApprovalChoiceNext,
+    ApprovalChoose,
+    ApprovalAccept,
+    ApprovalAcceptForSession,
+    ApprovalDecline,
+    ApprovalDeclineAndInterrupt,
+    ApprovalPostureCycle,
+    ApprovalPostureOpen,
+    ApprovalPosturePrevious,
+    ApprovalPostureNext,
+    ApprovalPostureSelect,
+    ApprovalPostureClose,
+
+    QuestionnaireScrollUp,
+    QuestionnaireScrollDown,
+    QuestionnaireRequestPrevious,
+    QuestionnaireRequestNext,
+    QuestionnaireBack,
+    QuestionnaireNext,
+    QuestionnaireOmit,
+    QuestionnaireOpen,
+    QuestionnaireHide,
+    QuestionnaireChoicePrevious,
+    QuestionnaireChoiceNext,
+    QuestionnaireSelect,
+    QuestionnaireReview,
+    QuestionnaireSubmit,
+    QuestionnaireDecline,
+
+    ApplicationExit,
+    ComposerPlaceCursor,
+    /// Gives the composer back the keys a side column holds, which a press
+    /// anywhere in the main view asks for.
+    ComposerFocus,
+    /// Pastes what the host clipboard holds into the composer: an image as an
+    /// Attachment, text as a bracketed paste of it would, and nothing else.
+    ComposerClipboardPaste,
+    /// Puts the words of the Collapsed Paste the composer's cursor stands
+    /// beside back in place of its label, as ordinary text.
+    ComposerPasteExpand,
+    ComposerMenuPrevious,
+    ComposerMenuNext,
+    /// Invokes the composer menu's selected item, the way Enter acts on the
+    /// Sidebar's own row menu.
+    ComposerMenuSelect,
+    /// Dismisses the composer's menu, leaving the draft alone.
+    ComposerMenuClose,
+    /// A click on the screen cell its subject names, with `modifiers` held,
+    /// which the surface resolving it may read it differently by.
+    PointerClick {
+        modifiers: Modifiers,
+    },
+    PointerDrag,
+    HyperlinkOpen,
+    /// Opens an Attachment at full size from its thumbnail. Reserved, and
+    /// bound to a thumbnail's click target, but it does nothing yet.
+    AttachmentOpen,
+    TextSelectionCopy,
+    TextSelectionClear,
+    TextSelectionWord,
+    TextSelectionLine,
+    ThemeList,
+    ModelList,
+    ModelOptions,
+    ModelOptionsPrevious,
+    ModelOptionsNext,
+    ModelOptionsSelect,
+    ModelOptionsApply,
+    ModelOptionsCancel,
+    ModelOptionReasoningCycle,
+    SessionList,
+    SessionDelete,
+    SessionNew,
+    /// Opens the Landing in the Sidekick Workspace of the Server the Outlook
+    /// is turned toward, asking that Server for it — and so having it made
+    /// there — first.
+    SessionSidekick,
+    /// Opens the Session of the Sidekick that sent a Message, or gave a
+    /// Questionnaire its Answer, on the user's behalf, from what names it.
+    SidekickOpen,
+    /// Opens a Subsession, a Session a Sidekick began, from the row in the
+    /// Sidekick's Transcript that records beginning it.
+    SubsessionOpen,
+    /// Opens a top-level Session from an entry standing for it beneath a
+    /// Sidekick's Session — in the Aside, or in the Subagent Picker — which
+    /// says nothing of whether the Sidekick began it or only acted on it.
+    SessionOpen,
+    SessionSettle,
+    SessionUnsettle,
+    /// Asks the open Session's Provider to compact its context now, carrying
+    /// what was typed after `/compact` as instructions for the summary.
+    SessionCompact,
+    /// Asks the open Session's Provider what occupies its context, and shows
+    /// the answer over the main view.
+    SessionContext,
+    ContextScrollUp,
+    ContextScrollDown,
+    ContextPageUp,
+    ContextPageDown,
+    ContextClose,
+    /// Opens the Usage Metrics view over the whole frame and reads the
+    /// Usage Metrics of the Server the Outlook is turned toward.
+    MetricsShow,
+    /// Reads the Usage Metrics view's figures again.
+    MetricsRefresh,
+    /// Closes the Usage Metrics view, back to whatever it covered.
+    MetricsClose,
+    /// Shows one range in the Usage Metrics view, reading it anew.
+    MetricsRangeSelect(MetricsRange),
+    /// Shows the range after the Usage Metrics view's in its range bar.
+    MetricsRangeNext,
+    /// Shows the range before the Usage Metrics view's in its range bar.
+    MetricsRangePrevious,
+    /// Plots one measure in the Usage Metrics view, from the figures it
+    /// already holds.
+    MetricsMeasureSelect(MetricsMeasure),
+    /// Plots the measure after the Usage Metrics view's, the last turning
+    /// back to the first.
+    MetricsMeasureNext,
+    /// Splits the Usage Metrics view's bars by one breakdown, reading them
+    /// anew.
+    MetricsBreakdownSelect(UsageMetricsBreakdown),
+    /// Splits the Usage Metrics view's bars by the breakdown after its own,
+    /// the last turning back to the first.
+    MetricsBreakdownNext,
+    /// Files the Usage Metrics view's work under the Models its Agent
+    /// Selections named or the Models that ran it, reading it anew, where
+    /// its bars are split by Model.
+    MetricsModelViewSelect(UsageMetricsModelView),
+    /// Files the Usage Metrics view's work under the other Model view, where
+    /// its bars are split by Model.
+    MetricsModelViewToggle,
+    /// Selects the bucket before the Usage Metrics view's selected one, or
+    /// the last where none is, stopping at the first.
+    MetricsBucketPrevious,
+    /// Selects the bucket after the Usage Metrics view's selected one, or
+    /// the first where none is, stopping at the last.
+    MetricsBucketNext,
+    /// Selects the Usage Metrics view's first bucket.
+    MetricsBucketFirst,
+    /// Selects the Usage Metrics view's last bucket.
+    MetricsBucketLast,
+    /// Selects one of the Usage Metrics view's buckets by its place among
+    /// them, counted from the first; a place past the last selects the last.
+    MetricsBucketSelect {
+        bucket: usize,
+    },
+    /// Clears the Usage Metrics view's bucket selection, so its legend reads
+    /// the range again.
+    MetricsBucketClear,
+    /// Hides one of the Usage Metrics view's series from its chart, or shows
+    /// it again, by its place among the legend's rows, counted from the
+    /// first.
+    MetricsSeriesToggle {
+        series: usize,
+    },
+    /// Shows one of the Usage Metrics view's series alone, hiding every
+    /// other, by its place among the legend's rows; where it is already shown
+    /// alone, shows every series again.
+    MetricsSeriesSolo {
+        series: usize,
+    },
+    /// Focuses the row before the Usage Metrics view's focused one among its
+    /// lists, or the last where none is focused.
+    MetricsFocusPrevious,
+    /// Focuses the row after the Usage Metrics view's focused one among its
+    /// lists, or the first where none is focused.
+    MetricsFocusNext,
+    /// Lets go of the Usage Metrics view's list focus.
+    MetricsFocusClear,
+    /// Opens one of the Sessions the Usage Metrics view lists as costing the
+    /// most, by its place among them, counted from the first, closing the
+    /// view.
+    MetricsSessionOpen {
+        session: usize,
+    },
+    /// Shows one tab of the Usage Metrics view, reading it where it has no
+    /// figures for the range.
+    MetricsTabSelect(MetricsTab),
+    /// Shows the Usage Metrics view's tab after the one showing.
+    MetricsTabNext,
+    /// Shows the Usage Metrics view's tab before the one showing.
+    MetricsTabPrevious,
+    /// Focuses one of the Insights tab's panels.
+    MetricsPanelFocus(InsightsPanel),
+    /// Focuses the Insights panel after the focused one, the last turning
+    /// round to the first, or the first where none is focused.
+    MetricsPanelFocusNext,
+    /// Focuses the Insights panel before the focused one, the first turning
+    /// round to the last, or the last where none is focused.
+    MetricsPanelFocusPrevious,
+    /// Leaves the focused Insights panel, and what it had selected.
+    MetricsPanelFocusClear,
+    /// Clears what the focused Insights panel has selected, keeping its
+    /// focus.
+    MetricsPanelItemClear,
+    /// Selects the item before the one the focused Insights panel has
+    /// selected — a Turns panel's duration bin, say — or its last where none
+    /// is.
+    MetricsPanelItemPrevious,
+    /// Selects the item after the one the focused Insights panel has
+    /// selected, or its first where none is.
+    MetricsPanelItemNext,
+    /// Selects the item a row above the one the focused Insights panel has
+    /// selected — the same hour of the day before, on the heatmap — or its
+    /// last where none is.
+    MetricsPanelItemUp,
+    /// Selects the item a row below the one the focused Insights panel has
+    /// selected, or its first where none is.
+    MetricsPanelItemDown,
+    /// Selects one of an Insights panel's items by its place among them,
+    /// counted from the first, focusing the panel.
+    MetricsPanelItemSelect {
+        panel: InsightsPanel,
+        item: usize,
+    },
+    /// Opens one of an Insights panel's items by its place among them,
+    /// counted from the first: a Workspaces row opens Overview by Workspace
+    /// showing that Workspace alone. A panel whose items open nothing does
+    /// nothing.
+    MetricsPanelItemOpen {
+        panel: InsightsPanel,
+        item: usize,
+    },
+    /// Scrolls an Insights panel's rows a row back toward its first,
+    /// whether or not it is focused.
+    MetricsPanelScrollUp {
+        panel: InsightsPanel,
+    },
+    /// Scrolls an Insights panel's rows a row on toward its last, whether
+    /// or not it is focused.
+    MetricsPanelScrollDown {
+        panel: InsightsPanel,
+    },
+    /// Sorts the Insights Tools panel by failures, or by uses again.
+    MetricsToolsSortToggle,
+    /// Scrolls the Insights tab's panels a frame back toward the first.
+    MetricsInsightsPageUp,
+    /// Scrolls the Insights tab's panels a frame on toward the last.
+    MetricsInsightsPageDown,
+    /// Scrolls the Insights tab's panels a wheel's step back toward the
+    /// first.
+    MetricsInsightsScrollUp,
+    /// Scrolls the Insights tab's panels a wheel's step on toward the last.
+    MetricsInsightsScrollDown,
+    /// Opens the Icon Picker over a Session, which the picker only does while
+    /// `appearance.showIcons` is on: inert with it off, so a header press or a
+    /// menu item stays quiet rather than opening a picker no glyph could draw.
+    SessionIconChoose,
+    /// Opens the Icon Picker over a Workspace, on the same terms
+    /// [`Self::SessionIconChoose`] opens it over a Session: inert while
+    /// `appearance.showIcons` is off.
+    WorkspaceIconChoose,
+    /// Opens the Icon Picker over a Remote — the one its Origin subject
+    /// names — on the same terms [`Self::SessionIconChoose`] opens it over a
+    /// Session: inert while `appearance.showIcons` is off.
+    RemoteIconChoose,
+    /// Opens the rename dialog over a Session — the one its subject names, or
+    /// the open one where it names none. `/rename <title>` names the Title
+    /// itself, which is set at once where it can stand as written.
+    SessionRename,
+    /// Moves the open Session to another directory of its Server: the one
+    /// `/move <path>` names, read there as the Directory Browser's path
+    /// field reads one, or the one chosen from the picker bare `/move` opens.
+    SessionMove,
+    RenameInsert,
+    RenameDeleteBackward,
+    /// Empties the rename dialog's field.
+    RenameClear,
+    /// Asks the Session's Origin for a Title proposal derived from its
+    /// Prompts so far, which replaces the field's text when it arrives.
+    RenameDerive,
+    /// Renames the Session to what the field holds.
+    RenameSave,
+    /// Stops a proposal still being derived, giving the field its text back,
+    /// or closes the dialog where none is.
+    RenameCancel,
+    IconPickerLeft,
+    IconPickerRight,
+    IconPickerUp,
+    IconPickerDown,
+    IconPickerChoose,
+    IconPickerClose,
+    IconPickerSearchInsert,
+    IconPickerSearchDelete,
+    /// Opens the Description editor over a Workspace the Workspace Picker
+    /// offers — the one its subject names, or the row the reader is on —
+    /// seeded with the Description it carries.
+    WorkspaceDescriptionEdit,
+    WorkspaceDescriptionInsert,
+    WorkspaceDescriptionDeleteBackward,
+    /// Empties the Description editor, which saved as it stands clears the
+    /// Workspace's Description so Shaman may derive one again.
+    WorkspaceDescriptionClear,
+    /// Sends the Description editor's text to its Workspace's own Origin.
+    WorkspaceDescriptionSave,
+    WorkspaceDescriptionCancel,
+    WorkspacePickerMenuPrevious,
+    WorkspacePickerMenuNext,
+    /// Invokes the Workspace Picker row menu's selected item, the way Enter
+    /// acts on the Sidebar's own row menu.
+    WorkspacePickerMenuSelect,
+    /// Dismisses the Workspace Picker row menu, leaving its row alone.
+    WorkspacePickerMenuClose,
+    ConnectOpen,
+    /// Opens the Connect overlay straight on Invite entry, where a Pairing is
+    /// formed, rather than on the picker that chooses among formed ones.
+    PairOpen,
+    ConnectConfirm,
+    ConnectFocusNext,
+    ConnectPrevious,
+    ConnectNext,
+    OutlookSelect,
+    ConnectMoveAddressUp,
+    ConnectMoveAddressDown,
+    ConnectPairAnother,
+    /// Asks the Server's Relays again which machines are logged in there.
+    ConnectLookAgain,
+    /// Arms the selected Remote's removal, and removes it when it is already
+    /// armed: ending a Pairing is asked for twice.
+    ConnectRemoveRemote,
+    /// Takes what the option to pair back offers: chooses it where it can be
+    /// chosen, and otherwise puts right what stands in its way.
+    ConnectPairBackAct,
+    /// Adds a Relay, for the option to pair back to have a way to offer.
+    ConnectPairBackAddRelay,
+    /// Names and accepts the offer to pair back the selected row is.
+    ConnectAcceptOffer,
+    /// Declines the offer to pair back the selected row is, asked twice.
+    ConnectDeclineOffer,
+    /// Withdraws the offer to pair back the selected Remote stands under.
+    ConnectWithdrawOffer,
+    /// Scrolls what overflows the Connect step the reader is on — an
+    /// Invite's preview, or why a redemption was refused — a Row back, or a
+    /// Row on, so every way an Invite offers is read before it is trusted.
+    ConnectScrollUp,
+    ConnectScrollDown,
+    /// Scrolls it a page back, or a page on.
+    ConnectPageUp,
+    ConnectPageDown,
+    ConnectClose,
+    ServeOpen,
+    ServePrevious,
+    ServeNext,
+    ServeToggleAddress,
+    ServeConfirm,
+    ServeCopyInvite,
+    ServeCopyShortCode,
+    ServeNewShortCode,
+    ServeRemovePeer,
+    /// Draws the Invite shown as a QR code in place of `/serve`'s overlay, and
+    /// takes it down again.
+    ServeShowQrCode,
+    ServeHideQrCode,
+    ServeRelayLogin,
+    ServeRelayServeThrough,
+    ServeRelayAdd,
+    ServeClose,
+    RelayOpen,
+    RelayPrevious,
+    RelayNext,
+    /// Opens the address entry from the Relay list, and adds the Relay at
+    /// the address typed there from the entry: adding is one act begun in one
+    /// place and finished in the other.
+    RelayAdd,
+    RelayAddressInsert,
+    RelayAddressDeleteBackward,
+    /// Logs in at the selected Relay, or shows again the login already under
+    /// way there. Naming a Relay, it opens the list on that one and logs in
+    /// there — or, where the Server holds no entry for it, offers to add it —
+    /// which is where a Notice of a Relay needing a login, and a Remote out
+    /// of reach for want of one, lead their reader.
+    RelayLogin,
+    RelayCopyAddress,
+    RelayCopyCode,
+    /// Arms the selected Relay's removal, and removes it when it is already
+    /// armed, as ending a Pairing is asked for twice.
+    RelayRemove,
+    /// Chooses that the Server Serves through the selected Relay where it
+    /// does not, and that it does not where it does. The choice is stored
+    /// with the Relay's entry whether or not the Server is logged in there,
+    /// and opens nothing until it is, and Serving is on.
+    RelayServeThroughToggle,
+    /// Steps back to the Relay list from the address entry or the login
+    /// display, and closes the list itself.
+    RelayClose,
+    /// Opens Onboarding at its first step over whatever is on screen, the
+    /// Landing or a Session, every step showing the current values.
+    OnboardingOpen,
+    /// Moves the cursor of Onboarding's Providers step to the Provider above,
+    /// or below, wrapping past either end.
+    OnboardingProvidersPrevious,
+    OnboardingProvidersNext,
+    /// Turns the Provider under the cursor of Onboarding's Providers step on
+    /// or off, writing its Enablement at once.
+    OnboardingProvidersToggle,
+    /// Re-reads every Provider's Availability from Onboarding's Providers
+    /// step, for a reader who has just fixed one outside Shaman.
+    OnboardingProvidersRecheck,
+    /// Moves Row Focus on Onboarding's Icons step to the answer above, or
+    /// below, wrapping past either end; from neither answer, to the last, or
+    /// the first.
+    OnboardingIconsPrevious,
+    OnboardingIconsNext,
+    /// Confirms the Onboarding step on show and moves to the next, or
+    /// finishes the flow on its last.
+    OnboardingNext,
+    OnboardingBack,
+    /// Leaves Onboarding from any step, which counts as taking it.
+    OnboardingLeave,
+    /// Moves Row Focus on Onboarding's Derivation step to the row above.
+    OnboardingDerivationPrevious,
+    /// Moves Row Focus on Onboarding's Derivation step to the row below.
+    OnboardingDerivationNext,
+    OnboardingDerivationPageUp,
+    OnboardingDerivationPageDown,
+    /// Moves focus on Onboarding's Workspace Roots step to the row above, or
+    /// below, wrapping past either end.
+    OnboardingRootsPrevious,
+    OnboardingRootsNext,
+    /// Adds the typed or pasted text its invocation carries to the end of
+    /// the focused row of Onboarding's Workspace Roots step.
+    OnboardingRootsInsert,
+    OnboardingRootsDeleteBackward,
+    /// Removes the focused entry from Onboarding's Workspace Roots step.
+    OnboardingRootsRemove,
+    /// Opens the Directory Browser over Onboarding's Workspace Roots step,
+    /// whose choice stands in the focused entry's place or is added at the
+    /// row past the last entry.
+    OnboardingRootsBrowse,
+    SidebarToggle,
+    SidebarWiden,
+    SidebarNarrow,
+    SidebarWidthSet {
+        columns: u64,
+    },
+    SidebarWidthReset,
+    SidebarPrevious,
+    SidebarNext,
+    SidebarAttach,
+    SidebarLeave,
+    /// Gives a shown Sidebar the keys without ever hiding it, which a press on
+    /// its search box asks for.
+    SidebarFocus,
+    SidebarMenuPrevious,
+    SidebarMenuNext,
+    SidebarMenuSelect,
+    SidebarMenuClose,
+    AsideToggle,
+    AsideWiden,
+    AsideNarrow,
+    AsideWidthSet {
+        columns: u64,
+    },
+    AsideWidthReset,
+    AsideLeave,
+    AsidePrevious,
+    AsideNext,
+    AsideOpen,
+    RemoteRetry,
+    SettingsOpen,
+    SettingsPrevious,
+    SettingsNext,
+    SettingsTabPrevious,
+    SettingsTabNext,
+    SettingsRowOpen,
+    /// Steps the keys back out of a Provider's own Settings onto the list of
+    /// Providers they were stepped into from.
+    SettingsProviderLeave,
+    SettingsValueCycle,
+    SettingsReset,
+    SettingsClose,
+    SettingsNumericInsert(NumericDigit),
+    SettingsNumericDeleteBackward,
+    SettingsNumericApply,
+    SettingsNumericCancel,
+    SettingsListPrevious,
+    SettingsListNext,
+    /// Adds the typed or pasted text its invocation carries to the end of the
+    /// list editor's focused row, which makes the row past the last entry an
+    /// entry of its own.
+    SettingsListInsert,
+    SettingsListDeleteBackward,
+    /// Removes the list editor's focused entry from the draft.
+    SettingsListRemove,
+    /// Opens the Directory Browser over the list editor of a list of
+    /// directories, whose choice stands in the focused entry's place or is
+    /// added at the row past the last entry.
+    SettingsListBrowse,
+    /// Pins the list editor's whole draft as one mutation, or names the entry
+    /// its Setting refuses.
+    SettingsListSave,
+    SettingsListCancel,
+    SubagentBrowse,
+    SubagentOpen,
+    SubagentStop,
+    SubagentLeave,
+    TranscriptFoldsToggle,
+    TranscriptGroupsToggle,
+    TranscriptTurnToggle,
+    TranscriptTurnsToggle,
+    WorkspaceList,
+    /// Opens the Directory Browser over the Outlook's Server's directories,
+    /// rooted at the Landing's Execution Directory.
+    WorkspaceBrowse,
+    DirectoryBrowserPrevious,
+    DirectoryBrowserNext,
+    /// Opens the Directory Browser's focused row where it is closed, and
+    /// closes it where it is open.
+    DirectoryBrowserRowToggle,
+    /// Opens the Directory Browser's focused row and steps focus onto its
+    /// first child.
+    DirectoryBrowserRowEnter,
+    /// Steps the Directory Browser's focus onto the focused row's parent, or
+    /// on the root stands the tree on the root's parent.
+    DirectoryBrowserRowParent,
+    /// Adds the typed or pasted text its invocation carries to the end of the
+    /// Directory Browser's path field.
+    DirectoryBrowserPathInsert,
+    DirectoryBrowserPathDeleteBackward,
+    /// Completes the Directory Browser's path field to the focused row.
+    DirectoryBrowserPathComplete,
+    /// Chooses the Directory Browser's focused row as where the next Session
+    /// works, as choosing a Workspace in the Workspace Picker does — or, for
+    /// a browser the list editor opened, as an entry of its draft.
+    DirectoryBrowserChoose,
+    DirectoryBrowserClose,
+    /// Shows the Directory Browser's hidden directories among the others, or
+    /// leaves them out again, for the rest of the client run.
+    DirectoryBrowserHiddenToggle,
+    WorktreeRemove,
+    WorktreeForceRemove,
+    WorktreeList,
+    WorktreePrevious,
+    WorktreeNext,
+    WorktreeSelect,
+    WorktreeClose,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NumericDigit {
+    Zero,
+    One,
+    Two,
+    Three,
+    Four,
+    Five,
+    Six,
+    Seven,
+    Eight,
+    Nine,
+}
+
+impl NumericDigit {
+    const ALL: [Self; 10] = [
+        Self::Zero,
+        Self::One,
+        Self::Two,
+        Self::Three,
+        Self::Four,
+        Self::Five,
+        Self::Six,
+        Self::Seven,
+        Self::Eight,
+        Self::Nine,
+    ];
+    const CHARACTERS: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    const COMMAND_IDS: [&'static str; 10] = [
+        "settings.numeric.insert.0",
+        "settings.numeric.insert.1",
+        "settings.numeric.insert.2",
+        "settings.numeric.insert.3",
+        "settings.numeric.insert.4",
+        "settings.numeric.insert.5",
+        "settings.numeric.insert.6",
+        "settings.numeric.insert.7",
+        "settings.numeric.insert.8",
+        "settings.numeric.insert.9",
+    ];
+    const TITLES: [&'static str; 10] = [
+        "Insert 0", "Insert 1", "Insert 2", "Insert 3", "Insert 4", "Insert 5", "Insert 6",
+        "Insert 7", "Insert 8", "Insert 9",
+    ];
+
+    pub fn from_char(character: char) -> Option<Self> {
+        Self::CHARACTERS
+            .iter()
+            .position(|candidate| *candidate == character)
+            .map(|index| Self::ALL[index])
+    }
+
+    pub const fn as_char(self) -> char {
+        Self::CHARACTERS[self as usize]
+    }
+
+    const fn command_id(self) -> &'static str {
+        Self::COMMAND_IDS[self as usize]
+    }
+
+    const fn title(self) -> &'static str {
+        Self::TITLES[self as usize]
+    }
+}
+
+impl SemanticCommandId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalOpen => "approval.open",
+            Self::ApprovalHide => "approval.hide",
+            Self::ApprovalChoicePrevious => "approval.choice.previous",
+            Self::ApprovalChoiceNext => "approval.choice.next",
+            Self::ApprovalChoose => "approval.choose",
+            Self::ApprovalAccept => "approval.decision.accept",
+            Self::ApprovalAcceptForSession => "approval.decision.accept-for-session",
+            Self::ApprovalDecline => "approval.decision.decline",
+            Self::ApprovalDeclineAndInterrupt => "approval.decision.decline-and-interrupt",
+            Self::ApprovalPostureCycle => "approval-posture.cycle",
+            Self::ApprovalPostureOpen => "approval-posture.open",
+            Self::ApprovalPosturePrevious => "approval-posture.previous",
+            Self::ApprovalPostureNext => "approval-posture.next",
+            Self::ApprovalPostureSelect => "approval-posture.select",
+            Self::ApprovalPostureClose => "approval-posture.close",
+            Self::QuestionnaireScrollUp => "questionnaire.scroll.up",
+            Self::QuestionnaireScrollDown => "questionnaire.scroll.down",
+            Self::QuestionnaireRequestPrevious => "questionnaire.request.previous",
+            Self::QuestionnaireRequestNext => "questionnaire.request.next",
+            Self::QuestionnaireBack => "questionnaire.back",
+            Self::QuestionnaireNext => "questionnaire.next",
+            Self::QuestionnaireOmit => "questionnaire.omit",
+            Self::QuestionnaireOpen => "questionnaire.open",
+            Self::QuestionnaireHide => "questionnaire.hide",
+            Self::QuestionnaireChoicePrevious => "questionnaire.choice.previous",
+            Self::QuestionnaireChoiceNext => "questionnaire.choice.next",
+            Self::QuestionnaireSelect => "questionnaire.select",
+            Self::QuestionnaireReview => "questionnaire.review",
+            Self::QuestionnaireSubmit => "questionnaire.submit",
+            Self::QuestionnaireDecline => "questionnaire.decline",
+            Self::PointerClick { .. } => "pointer.click",
+            Self::PointerDrag => "pointer.drag",
+            Self::HyperlinkOpen => "hyperlink.open",
+            Self::AttachmentOpen => "attachment.open",
+            Self::TextSelectionCopy => "text_selection.copy",
+            Self::TextSelectionClear => "text_selection.clear",
+            Self::TextSelectionWord => "text_selection.word",
+            Self::TextSelectionLine => "text_selection.line",
+            Self::ComposerPlaceCursor => "composer.cursor.place",
+            Self::ComposerFocus => "composer.focus",
+            Self::ComposerClipboardPaste => "composer.clipboard.paste",
+            Self::ComposerPasteExpand => "composer.paste.expand",
+            Self::ComposerMenuPrevious => "composer.menu.previous",
+            Self::ComposerMenuNext => "composer.menu.next",
+            Self::ComposerMenuSelect => "composer.menu.select",
+            Self::ComposerMenuClose => "composer.menu.close",
+            Self::ApplicationExit => "application.exit",
+            Self::ThemeList => "theme.list",
+            Self::ModelList => "model.list",
+            Self::ModelOptions => "model.options",
+            Self::ModelOptionsPrevious => "model.options.previous",
+            Self::ModelOptionsNext => "model.options.next",
+            Self::ModelOptionsSelect => "model.options.select",
+            Self::ModelOptionsApply => "model.options.apply",
+            Self::ModelOptionsCancel => "model.options.cancel",
+            Self::ModelOptionReasoningCycle => "model.option.reasoning.cycle",
+            Self::SessionList => "session.list",
+            Self::SessionDelete => "session.delete",
+            Self::SessionNew => "session.new",
+            Self::SessionSidekick => "session.sidekick",
+            Self::SidekickOpen => "sidekick.open",
+            Self::SubsessionOpen => "subsession.open",
+            Self::SessionOpen => "session.open",
+            Self::SessionSettle => "session.settle",
+            Self::SessionUnsettle => "session.unsettle",
+            Self::SessionCompact => "session.compact",
+            Self::SessionContext => "session.context",
+            Self::ContextScrollUp => "context.scroll-up",
+            Self::ContextScrollDown => "context.scroll-down",
+            Self::ContextPageUp => "context.page-up",
+            Self::ContextPageDown => "context.page-down",
+            Self::ContextClose => "context.close",
+            Self::MetricsShow => "metrics.show",
+            Self::MetricsRefresh => "metrics.refresh",
+            Self::MetricsClose => "metrics.close",
+            Self::MetricsRangeSelect(range) => match range {
+                MetricsRange::Today => "metrics.range.today",
+                MetricsRange::SevenDays => "metrics.range.seven-days",
+                MetricsRange::ThirtyDays => "metrics.range.thirty-days",
+                MetricsRange::Year => "metrics.range.year",
+                MetricsRange::AllTime => "metrics.range.all-time",
+            },
+            Self::MetricsRangeNext => "metrics.range.next",
+            Self::MetricsRangePrevious => "metrics.range.previous",
+            Self::MetricsMeasureSelect(measure) => match measure {
+                MetricsMeasure::Cost => "metrics.measure.cost",
+                MetricsMeasure::Tokens => "metrics.measure.tokens",
+                MetricsMeasure::Sessions => "metrics.measure.sessions",
+            },
+            Self::MetricsMeasureNext => "metrics.measure.next",
+            Self::MetricsBreakdownSelect(breakdown) => match breakdown {
+                UsageMetricsBreakdown::Model => "metrics.breakdown.model",
+                UsageMetricsBreakdown::Provider => "metrics.breakdown.provider",
+                UsageMetricsBreakdown::Workspace => "metrics.breakdown.workspace",
+            },
+            Self::MetricsBreakdownNext => "metrics.breakdown.next",
+            Self::MetricsModelViewSelect(view) => match view {
+                UsageMetricsModelView::Selected => "metrics.model-view.selected",
+                UsageMetricsModelView::Actual => "metrics.model-view.actual",
+            },
+            Self::MetricsModelViewToggle => "metrics.model-view.toggle",
+            Self::MetricsBucketPrevious => "metrics.bucket.previous",
+            Self::MetricsBucketNext => "metrics.bucket.next",
+            Self::MetricsBucketFirst => "metrics.bucket.first",
+            Self::MetricsBucketLast => "metrics.bucket.last",
+            Self::MetricsBucketSelect { .. } => "metrics.bucket.select",
+            Self::MetricsBucketClear => "metrics.bucket.clear",
+            Self::MetricsSeriesToggle { .. } => "metrics.series.toggle",
+            Self::MetricsSeriesSolo { .. } => "metrics.series.solo",
+            Self::MetricsFocusPrevious => "metrics.focus.previous",
+            Self::MetricsFocusNext => "metrics.focus.next",
+            Self::MetricsFocusClear => "metrics.focus.clear",
+            Self::MetricsSessionOpen { .. } => "metrics.session.open",
+            Self::MetricsTabSelect(tab) => match tab {
+                MetricsTab::Overview => "metrics.tab.overview",
+                MetricsTab::Insights => "metrics.tab.insights",
+            },
+            Self::MetricsTabNext => "metrics.tab.next",
+            Self::MetricsTabPrevious => "metrics.tab.previous",
+            Self::MetricsPanelFocus(panel) => match panel {
+                InsightsPanel::WhenYouWork => "metrics.panel.focus.when-you-work",
+                InsightsPanel::Turns => "metrics.panel.focus.turns",
+                InsightsPanel::Tools => "metrics.panel.focus.tools",
+                InsightsPanel::Compactions => "metrics.panel.focus.compactions",
+                InsightsPanel::Cache => "metrics.panel.focus.cache",
+                InsightsPanel::Approvals => "metrics.panel.focus.approvals",
+                InsightsPanel::Delegation => "metrics.panel.focus.delegation",
+                InsightsPanel::Workspaces => "metrics.panel.focus.workspaces",
+            },
+            Self::MetricsPanelFocusNext => "metrics.panel.focus.next",
+            Self::MetricsPanelFocusPrevious => "metrics.panel.focus.previous",
+            Self::MetricsPanelFocusClear => "metrics.panel.focus.clear",
+            Self::MetricsPanelItemClear => "metrics.panel.item.clear",
+            Self::MetricsPanelItemPrevious => "metrics.panel.item.previous",
+            Self::MetricsPanelItemNext => "metrics.panel.item.next",
+            Self::MetricsPanelItemUp => "metrics.panel.item.up",
+            Self::MetricsPanelItemDown => "metrics.panel.item.down",
+            Self::MetricsPanelItemSelect { .. } => "metrics.panel.item.select",
+            Self::MetricsPanelItemOpen { .. } => "metrics.panel.item.open",
+            Self::MetricsPanelScrollUp { .. } => "metrics.panel.scroll.up",
+            Self::MetricsPanelScrollDown { .. } => "metrics.panel.scroll.down",
+            Self::MetricsToolsSortToggle => "metrics.tools.sort.toggle",
+            Self::MetricsInsightsPageUp => "metrics.insights.page.up",
+            Self::MetricsInsightsPageDown => "metrics.insights.page.down",
+            Self::MetricsInsightsScrollUp => "metrics.insights.scroll.up",
+            Self::MetricsInsightsScrollDown => "metrics.insights.scroll.down",
+            Self::SessionIconChoose => "session.icon.choose",
+            Self::WorkspaceIconChoose => "workspace.icon.choose",
+            Self::RemoteIconChoose => "remote.icon.choose",
+            Self::SessionRename => "session.rename",
+            Self::SessionMove => "session.move",
+            Self::RenameInsert => "rename.insert",
+            Self::RenameDeleteBackward => "rename.delete-backward",
+            Self::RenameClear => "rename.clear",
+            Self::RenameDerive => "rename.derive",
+            Self::RenameSave => "rename.save",
+            Self::RenameCancel => "rename.cancel",
+            Self::IconPickerLeft => "icon-picker.left",
+            Self::IconPickerRight => "icon-picker.right",
+            Self::IconPickerUp => "icon-picker.up",
+            Self::IconPickerDown => "icon-picker.down",
+            Self::IconPickerChoose => "icon-picker.choose",
+            Self::IconPickerClose => "icon-picker.close",
+            Self::IconPickerSearchInsert => "icon-picker.search.insert",
+            Self::IconPickerSearchDelete => "icon-picker.search.delete-backward",
+            Self::WorkspaceDescriptionEdit => "workspace.description.edit",
+            Self::WorkspaceDescriptionInsert => "workspace-description.insert",
+            Self::WorkspaceDescriptionDeleteBackward => "workspace-description.delete-backward",
+            Self::WorkspaceDescriptionClear => "workspace-description.clear",
+            Self::WorkspaceDescriptionSave => "workspace-description.save",
+            Self::WorkspaceDescriptionCancel => "workspace-description.cancel",
+            Self::WorkspacePickerMenuPrevious => "workspace-picker.menu.previous",
+            Self::WorkspacePickerMenuNext => "workspace-picker.menu.next",
+            Self::WorkspacePickerMenuSelect => "workspace-picker.menu.select",
+            Self::WorkspacePickerMenuClose => "workspace-picker.menu.close",
+            Self::ConnectOpen => "connect.open",
+            Self::PairOpen => "pair.open",
+            Self::ConnectConfirm => "connect.confirm",
+            Self::ConnectFocusNext => "connect.focus.next",
+            Self::ConnectPrevious => "connect.previous",
+            Self::ConnectNext => "connect.next",
+            Self::OutlookSelect => "outlook.select",
+            Self::ConnectMoveAddressUp => "connect.address.move-up",
+            Self::ConnectMoveAddressDown => "connect.address.move-down",
+            Self::ConnectPairAnother => "connect.pair-another",
+            Self::ConnectLookAgain => "connect.look-again",
+            Self::ConnectRemoveRemote => "connect.remove",
+            Self::ConnectPairBackAct => "connect.pair-back.act",
+            Self::ConnectPairBackAddRelay => "connect.pair-back.add-relay",
+            Self::ConnectAcceptOffer => "connect.pair-back.accept",
+            Self::ConnectDeclineOffer => "connect.pair-back.decline",
+            Self::ConnectWithdrawOffer => "connect.pair-back.withdraw",
+            Self::ConnectScrollUp => "connect.scroll.up",
+            Self::ConnectScrollDown => "connect.scroll.down",
+            Self::ConnectPageUp => "connect.scroll.page-up",
+            Self::ConnectPageDown => "connect.scroll.page-down",
+            Self::ConnectClose => "connect.close",
+            Self::ServeOpen => "serve.open",
+            Self::ServePrevious => "serve.previous",
+            Self::ServeNext => "serve.next",
+            Self::ServeToggleAddress => "serve.address.toggle",
+            Self::ServeConfirm => "serve.confirm",
+            Self::ServeCopyInvite => "serve.invite.copy",
+            Self::ServeCopyShortCode => "serve.short-code.copy",
+            Self::ServeNewShortCode => "serve.short-code.new",
+            Self::ServeRemovePeer => "serve.peer.remove",
+            Self::ServeShowQrCode => "serve.qr-code.show",
+            Self::ServeHideQrCode => "serve.qr-code.hide",
+            Self::ServeRelayLogin => "serve.relay.login",
+            Self::ServeRelayServeThrough => "serve.relay.serve-through",
+            Self::ServeRelayAdd => "serve.relay.add",
+            Self::ServeClose => "serve.close",
+            Self::RelayOpen => "relay.open",
+            Self::RelayPrevious => "relay.previous",
+            Self::RelayNext => "relay.next",
+            Self::RelayAdd => "relay.add",
+            Self::RelayAddressInsert => "relay.address.insert",
+            Self::RelayAddressDeleteBackward => "relay.address.delete-backward",
+            Self::RelayLogin => "relay.login",
+            Self::RelayCopyAddress => "relay.login.copy-address",
+            Self::RelayCopyCode => "relay.login.copy-code",
+            Self::RelayRemove => "relay.remove",
+            Self::RelayServeThroughToggle => "relay.serve-through.toggle",
+            Self::RelayClose => "relay.close",
+            Self::OnboardingOpen => "onboarding.open",
+            Self::OnboardingProvidersPrevious => "onboarding.providers.previous",
+            Self::OnboardingProvidersNext => "onboarding.providers.next",
+            Self::OnboardingProvidersToggle => "onboarding.providers.toggle",
+            Self::OnboardingProvidersRecheck => "onboarding.providers.recheck",
+            Self::OnboardingIconsPrevious => "onboarding.icons.previous",
+            Self::OnboardingIconsNext => "onboarding.icons.next",
+            Self::OnboardingNext => "onboarding.next",
+            Self::OnboardingBack => "onboarding.back",
+            Self::OnboardingLeave => "onboarding.leave",
+            Self::OnboardingDerivationPrevious => "onboarding.derivation.previous",
+            Self::OnboardingDerivationNext => "onboarding.derivation.next",
+            Self::OnboardingDerivationPageUp => "onboarding.derivation.page-up",
+            Self::OnboardingDerivationPageDown => "onboarding.derivation.page-down",
+            Self::OnboardingRootsPrevious => "onboarding.roots.previous",
+            Self::OnboardingRootsNext => "onboarding.roots.next",
+            Self::OnboardingRootsInsert => "onboarding.roots.insert",
+            Self::OnboardingRootsDeleteBackward => "onboarding.roots.delete-backward",
+            Self::OnboardingRootsRemove => "onboarding.roots.remove",
+            Self::OnboardingRootsBrowse => "onboarding.roots.browse",
+            Self::SidebarToggle => "sidebar.toggle",
+            Self::SidebarWiden => "sidebar.width.widen",
+            Self::SidebarNarrow => "sidebar.width.narrow",
+            Self::SidebarWidthSet { .. } => "sidebar.width.set",
+            Self::SidebarWidthReset => "sidebar.width.reset",
+            Self::SidebarPrevious => "sidebar.previous",
+            Self::SidebarNext => "sidebar.next",
+            Self::SidebarAttach => "sidebar.attach",
+            Self::SidebarLeave => "sidebar.leave",
+            Self::SidebarFocus => "sidebar.focus",
+            Self::SidebarMenuPrevious => "sidebar.menu.previous",
+            Self::SidebarMenuNext => "sidebar.menu.next",
+            Self::SidebarMenuSelect => "sidebar.menu.select",
+            Self::SidebarMenuClose => "sidebar.menu.close",
+            Self::AsideToggle => "aside.toggle",
+            Self::AsideWiden => "aside.width.widen",
+            Self::AsideNarrow => "aside.width.narrow",
+            Self::AsideWidthSet { .. } => "aside.width.set",
+            Self::AsideWidthReset => "aside.width.reset",
+            Self::AsideLeave => "aside.leave",
+            Self::AsidePrevious => "aside.previous",
+            Self::AsideNext => "aside.next",
+            Self::AsideOpen => "aside.open",
+            Self::RemoteRetry => "remote.retry",
+            Self::SettingsOpen => "settings.open",
+            Self::SettingsPrevious => "settings.previous",
+            Self::SettingsNext => "settings.next",
+            Self::SettingsTabPrevious => "settings.tab.previous",
+            Self::SettingsTabNext => "settings.tab.next",
+            Self::SettingsRowOpen => "settings.row.open",
+            Self::SettingsProviderLeave => "settings.provider.leave",
+            Self::SettingsValueCycle => "settings.value.cycle",
+            Self::SettingsReset => "settings.reset",
+            Self::SettingsClose => "settings.close",
+            Self::SettingsNumericInsert(digit) => digit.command_id(),
+            Self::SettingsNumericDeleteBackward => "settings.numeric.delete-backward",
+            Self::SettingsNumericApply => "settings.numeric.apply",
+            Self::SettingsNumericCancel => "settings.numeric.cancel",
+            Self::SettingsListPrevious => "settings.list.previous",
+            Self::SettingsListNext => "settings.list.next",
+            Self::SettingsListInsert => "settings.list.insert",
+            Self::SettingsListDeleteBackward => "settings.list.delete-backward",
+            Self::SettingsListRemove => "settings.list.remove",
+            Self::SettingsListBrowse => "settings.list.browse",
+            Self::SettingsListSave => "settings.list.save",
+            Self::SettingsListCancel => "settings.list.cancel",
+            Self::SubagentBrowse => "subagent.browse",
+            Self::SubagentOpen => "subagent.open",
+            Self::SubagentStop => "subagent.stop",
+            Self::SubagentLeave => "subagent.leave",
+            Self::TranscriptFoldsToggle => "transcript.folds.toggle",
+            Self::TranscriptGroupsToggle => "transcript.groups.toggle",
+            Self::TranscriptTurnToggle => "transcript.turn.fold.toggle",
+            Self::TranscriptTurnsToggle => "transcript.turns.toggle",
+            Self::WorkspaceList => "workspace.list",
+            Self::WorkspaceBrowse => "workspace.browse",
+            Self::DirectoryBrowserPrevious => "directory-browser.previous",
+            Self::DirectoryBrowserNext => "directory-browser.next",
+            Self::DirectoryBrowserRowToggle => "directory-browser.row.toggle",
+            Self::DirectoryBrowserRowEnter => "directory-browser.row.enter",
+            Self::DirectoryBrowserRowParent => "directory-browser.row.parent",
+            Self::DirectoryBrowserPathInsert => "directory-browser.path.insert",
+            Self::DirectoryBrowserPathDeleteBackward => "directory-browser.path.delete-backward",
+            Self::DirectoryBrowserPathComplete => "directory-browser.path.complete",
+            Self::DirectoryBrowserChoose => "directory-browser.choose",
+            Self::DirectoryBrowserClose => "directory-browser.close",
+            Self::DirectoryBrowserHiddenToggle => "directory-browser.hidden.toggle",
+            Self::WorktreeRemove => "worktree.remove",
+            Self::WorktreeForceRemove => "worktree.force_remove",
+            Self::WorktreeList => "worktree.list",
+            Self::WorktreePrevious => "worktree.previous",
+            Self::WorktreeNext => "worktree.next",
+            Self::WorktreeSelect => "worktree.select",
+            Self::WorktreeClose => "worktree.close",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SemanticCommandDescriptor {
+    pub id: SemanticCommandId,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub reach: SemanticReach,
+    pub slash: Option<SlashCommand>,
+    /// The keys that reach the command in a terminal, where it has any.
+    pub terminal: Option<TerminalBinding>,
+    /// The chord that reaches the command in a window, declared beside its
+    /// terminal binding, where it has one.
+    pub window: Option<WindowChord>,
+}
+
+/// How far a semantic command's work has to travel. It is declared beside the
+/// command itself, so the one fact that decides whether an Origin which has
+/// stopped answering refuses a command lives where the command is defined
+/// rather than in a separate list that has to be kept in step with it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SemanticReach {
+    /// Moves only what the Client already holds: reading, scrolling, opening
+    /// and closing surfaces, choosing a Theme, turning the Outlook, leaving.
+    /// Nothing has to answer for it.
+    Client,
+    /// Goes to a Server — a Prompt, an Intervention answered, a Session
+    /// settled, unsettled, deleted or begun, a picker or catalog that has to
+    /// fetch. An Origin that cannot be reached refuses these and no others.
+    Origin,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    /// Whether the command reads what is typed after its name as its own
+    /// payload — `/compact <instructions>` — rather than the composer
+    /// sending that line on as a literal Prompt.
+    takes_text: bool,
+}
+
+/// The keys that reach a command in a terminal: a chord pressed after the
+/// Leader, or one pressed alone from the composer, and how a reader is told
+/// it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalBinding {
+    /// Whether the chord follows the Leader, [`LEADER`].
+    pub after_leader: bool,
+    pub chord: Chord,
+    pub label: &'static str,
+}
+
+impl TerminalBinding {
+    /// `chord`, pressed alone.
+    pub const fn direct(chord: Chord, label: &'static str) -> Self {
+        Self {
+            after_leader: false,
+            chord,
+            label,
+        }
+    }
+
+    /// `chord`, pressed after the Leader.
+    pub const fn after_leader(chord: Chord, label: &'static str) -> Self {
+        Self {
+            after_leader: true,
+            chord,
+            label,
+        }
+    }
+}
+
+/// The chord a terminal begins a Leader sequence with: `Ctrl+X`, after which
+/// one more key reaches a command.
+pub const LEADER: Chord = Chord::ctrl('x');
+
+/// Every command the catalog holds, each once: those a slash command, a key
+/// or a palette may reach, and the commands one surface's own keys reach.
+pub fn descriptors() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    SEMANTIC_COMMANDS
+        .iter()
+        .chain(NUMERIC_INSERT_COMMANDS.iter())
+}
+
+/// The command a terminal's `chord` reaches, pressed after the Leader where
+/// `after_leader` says so, or alone otherwise.
+pub fn command_for_terminal_chord(chord: Chord, after_leader: bool) -> Option<SemanticCommandId> {
+    descriptors().find_map(|command| {
+        command
+            .terminal
+            .filter(|binding| binding.after_leader == after_leader && binding.chord == chord)
+            .map(|_| command.id)
+    })
+}
+
+pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
+    SEMANTIC_COMMANDS
+        .iter()
+        .chain(NUMERIC_INSERT_COMMANDS.iter())
+        .find(|command| {
+            command.id == id
+                || matches!(
+                    (command.id, id),
+                    (
+                        SemanticCommandId::SidebarWidthSet { .. },
+                        SemanticCommandId::SidebarWidthSet { .. }
+                    ) | (
+                        SemanticCommandId::AsideWidthSet { .. },
+                        SemanticCommandId::AsideWidthSet { .. }
+                    ) | (
+                        SemanticCommandId::PointerClick { .. },
+                        SemanticCommandId::PointerClick { .. }
+                    ) | (
+                        SemanticCommandId::MetricsBucketSelect { .. },
+                        SemanticCommandId::MetricsBucketSelect { .. }
+                    ) | (
+                        SemanticCommandId::MetricsSeriesToggle { .. },
+                        SemanticCommandId::MetricsSeriesToggle { .. }
+                    ) | (
+                        SemanticCommandId::MetricsSeriesSolo { .. },
+                        SemanticCommandId::MetricsSeriesSolo { .. }
+                    ) | (
+                        SemanticCommandId::MetricsSessionOpen { .. },
+                        SemanticCommandId::MetricsSessionOpen { .. }
+                    ) | (
+                        SemanticCommandId::MetricsPanelItemSelect { .. },
+                        SemanticCommandId::MetricsPanelItemSelect { .. }
+                    ) | (
+                        SemanticCommandId::MetricsPanelItemOpen { .. },
+                        SemanticCommandId::MetricsPanelItemOpen { .. }
+                    ) | (
+                        SemanticCommandId::MetricsPanelScrollUp { .. },
+                        SemanticCommandId::MetricsPanelScrollUp { .. }
+                    ) | (
+                        SemanticCommandId::MetricsPanelScrollDown { .. },
+                        SemanticCommandId::MetricsPanelScrollDown { .. }
+                    )
+                )
+        })
+        .expect("every semantic command ID has one descriptor")
+}
+
+/// The command a submitted composer draft invokes, where the draft opens with
+/// the name — or an alias — of a slash command that takes text, spelled out
+/// whole and followed by nothing but whitespace or by its text: `/compact`,
+/// `/compact `, `/compact keep the parser notes`, or that over several lines.
+/// Such a command owns its whole draft, which is never a Prompt for the Agent,
+/// so a dismissed suggestion still sends the command. What follows the name,
+/// trimmed, is its text, and a draft with nothing after the name carries none.
+/// Every other draft is the composer's ordinary business.
+pub fn slash_text_invocation(text: &str) -> Option<(SemanticCommandId, Option<String>)> {
+    let draft = text.strip_prefix('/')?;
+    let (name, rest) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
+    let rest = rest.trim();
+    SEMANTIC_COMMANDS.iter().find_map(|command| {
+        let slash = command.slash.filter(|slash| slash.takes_text)?;
+        (slash.name == name || slash.aliases.contains(&name))
+            .then(|| (command.id, (!rest.is_empty()).then(|| rest.to_owned())))
+    })
+}
+
+/// The name a submitted composer draft spells as a slash command when no
+/// command answers to it: a draft opening with `/` and a word of letters,
+/// digits, `-` or `_` — `/zzzz`, `/zzzz and some text` — that is neither the
+/// name nor an alias of any slash command. Such a draft is refused rather
+/// than sent on as a Prompt, so a mistyped command never reaches the Agent.
+/// A draft whose first word carries anything else — a path such as
+/// `/tmp/build.log is empty`, or `//` — is not a command and is the
+/// composer's ordinary business.
+pub fn unknown_slash_command(text: &str) -> Option<&str> {
+    let draft = text.strip_prefix('/')?;
+    let name = draft
+        .split(char::is_whitespace)
+        .next()
+        .filter(|name| !name.is_empty())?;
+    if !name
+        .chars()
+        .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return None;
+    }
+    let known = SEMANTIC_COMMANDS.iter().any(|command| {
+        command
+            .slash
+            .is_some_and(|slash| slash.name == name || slash.aliases.contains(&name))
+    });
+    (!known).then_some(name)
+}
