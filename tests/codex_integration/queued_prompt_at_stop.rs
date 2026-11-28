@@ -1,26 +1,19 @@
 //! Prompts waiting behind a working Turn when a real `shaman __server` process
 //! running a scripted Codex stops, each way a process can: killed outright,
 //! killed at the moment of an admission, signalled, stopped by its reader, and
-//! replaced (#804, ADR 0029). The cases themselves are the shared ones in
+//! replaced (#804, ADR 0029). The cases themselves, and the probe they come from, are the shared ones in
 //! [`crate::support::queued_at_stop`].
 
 use crate::codex_integration::support::ScriptedCodex;
-use crate::support::{
-    PROGRESS_DEADLINE,
-    queued_at_stop::{
-        AgentLog, Host, Reading, Stop, process::ProcessHost,
-        queued_prompts_do_not_outlive_their_server,
-    },
-};
-use shaman::protocol::{
-    AdmitPromptRequest, CreateSessionRequest, InitialPrompt, PromptDelivery, PromptId,
-    PromptStatus, SessionSnapshot, TurnStatus,
+use crate::support::queued_at_stop::{
+    Reading, Stop, a_steer_waiting_on_the_working_turn_is_withdrawn, marked, process::ProcessHost,
+    queued_prompts_do_not_outlive_their_server,
 };
 
 /// A Codex that begins every Turn it is asked for, holds open the Turn of a
 /// Prompt carrying the hold mark and completes every other at once, and
-/// settles a Turn it is asked to interrupt. It never answers a steer, so a
-/// Prompt steering the held Turn waits on it.
+/// settles a Turn it is asked to interrupt. It answers no steer at all, so a
+/// Prompt steering the held Turn waits on it. Written through [`marked`].
 const CODEX: &str = r#"#!/bin/sh
 printf '%s\n' "$$" > "$CODEX_FIXTURE_PID"
 while IFS= read -r line; do
@@ -45,7 +38,7 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"turn":{"id":"native-turn-%s"}}}\n' "$id" "$turn"
       printf '{"method":"item/started","params":{"threadId":"native-thread","turnId":"native-turn-%s","item":{"type":"agentMessage","id":"message-%s","text":""}}}\n' "$turn" "$turn"
       case "$line" in
-        *HOLD-THIS-TURN*)
+        *__HOLD__*)
           printf ready > "$CODEX_FIXTURE_READY"
           ;;
         *)
@@ -63,19 +56,24 @@ while IFS= read -r line; do
 done
 "#;
 
+fn host<'a>(agent: &'a std::path::Path, channel: &str) -> ProcessHost<'a> {
+    ProcessHost::new("SHAMAN_CODEX_PATH", agent, channel).discovering_no_models()
+}
+
 async fn case(channel: &str, stop: Stop, reading: Reading) {
-    let codex = ScriptedCodex::new(CODEX);
-    let mut host =
-        ProcessHost::new("SHAMAN_CODEX_PATH", codex.executable(), channel).discovering_no_models();
+    let codex = ScriptedCodex::new(&marked(CODEX));
+    let mut host = host(codex.executable(), channel);
     let workspace = host.workspace.path().to_owned();
-    queued_prompts_do_not_outlive_their_server(
-        &mut host,
-        &AgentLog(codex.log()),
-        &workspace,
-        stop,
-        reading,
-    )
-    .await;
+    queued_prompts_do_not_outlive_their_server(&mut host, codex.log(), &workspace, stop, reading)
+        .await;
+}
+
+async fn steer_case(channel: &str, stop: Stop) {
+    let codex = ScriptedCodex::new(&marked(CODEX));
+    let mut host = host(codex.executable(), channel);
+    let workspace = host.workspace.path().to_owned();
+    a_steer_waiting_on_the_working_turn_is_withdrawn(&mut host, codex.log(), &workspace, stop)
+        .await;
 }
 
 #[tokio::test]
@@ -113,92 +111,12 @@ async fn a_session_left_unread_through_a_server_is_withdrawn_from_as_it_is_first
     case("queued-left-unread", Stop::Crash, Reading::LeftUnread).await;
 }
 
-/// The control the probe kept: a Prompt steering the held Turn, which Codex
-/// never answers, is withdrawn too, after a crash and after a replacement,
-/// as it was before.
 #[tokio::test]
-async fn a_prompt_steering_the_working_turn_is_withdrawn_at_a_crash_and_a_replacement() {
-    for (channel, stop) in [
-        ("steering-at-crash", Stop::Crash),
-        ("steering-at-replacement", Stop::Replacement),
-    ] {
-        let codex = ScriptedCodex::new(CODEX);
-        let mut host = ProcessHost::new("SHAMAN_CODEX_PATH", codex.executable(), channel)
-            .discovering_no_models();
-        let first = host.start().await;
-        let request = |path: &str| {
-            crate::support::loopback_client()
-                .post(format!("{}{path}", first.base_url))
-                .bearer_auth(&first.token)
-                .timeout(PROGRESS_DEADLINE)
-        };
-        let created = request("/v1/sessions")
-            .json(&CreateSessionRequest {
-                session_id: None,
-                preparation_id: None,
-                agent_selection: None,
-                execution_directory: shaman::protocol::ExecutionDirectory {
-                    path: host.workspace.path().to_owned(),
-                },
-                prompt: InitialPrompt {
-                    id: PromptId::new(),
-                    text: "A the Prompt whose Turn works HOLD-THIS-TURN".to_owned(),
-                    skill_invocations: Vec::new(),
-                    attachments: Vec::new(),
-                },
-            })
-            .send()
-            .await
-            .expect("request a Session")
-            .error_for_status()
-            .expect("create the Session")
-            .json::<SessionSnapshot>()
-            .await
-            .expect("decode the created Session");
-        codex.wait_until_ready().await;
-        let steer = PromptId::new();
-        let session_id = created.session.id;
-        request(&format!("/v1/sessions/{session_id}/prompts"))
-            .json(&AdmitPromptRequest {
-                prompt: InitialPrompt {
-                    id: steer,
-                    text: "S steering the working Turn".to_owned(),
-                    skill_invocations: Vec::new(),
-                    attachments: Vec::new(),
-                },
-                delivery: PromptDelivery::Steer,
-            })
-            .send()
-            .await
-            .expect("send the steer")
-            .error_for_status()
-            .expect("the steer is admitted");
+async fn a_steer_waiting_on_the_working_turn_is_withdrawn_at_a_crash() {
+    steer_case("steering-at-crash", Stop::Crash).await;
+}
 
-        host.stop(stop, &[steer]).await;
-        let next = host.start().await;
-        let restored = crate::support::loopback_client()
-            .get(format!("{}/v1/sessions/{session_id}", next.base_url))
-            .bearer_auth(&next.token)
-            .timeout(PROGRESS_DEADLINE)
-            .send()
-            .await
-            .expect("read the Session")
-            .json::<SessionSnapshot>()
-            .await
-            .expect("decode the Session");
-        let read = restored
-            .prompts
-            .iter()
-            .find(|prompt| prompt.id == steer)
-            .expect("storage held the steer");
-        assert_eq!(read.status, PromptStatus::Cancelled, "{stop:?}");
-        assert_eq!(read.withdrawal, None);
-        assert!(
-            restored
-                .turns
-                .iter()
-                .all(|turn| turn.status == TurnStatus::Failed)
-        );
-        host.stop(Stop::Manual, &[]).await;
-    }
+#[tokio::test]
+async fn a_steer_waiting_on_the_working_turn_is_withdrawn_at_a_replacement() {
+    steer_case("steering-at-replacement", Stop::Replacement).await;
 }

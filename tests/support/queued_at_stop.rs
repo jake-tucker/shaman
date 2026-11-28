@@ -1,16 +1,19 @@
-//! The cases of what becomes of Prompts waiting behind a working Turn when
-//! their Server stops (#804), as assertions any Provider's suite runs against
-//! its own scripted Agent: a Session's first Turn is held working, two Prompts
-//! are queued behind it, the Server is stopped one way, and the next Server
-//! must hold neither waiting on its idle Session, nor deliver either however
-//! the reader goes on — by a cancel, a promotion, an interrupt, or a Prompt of
-//! their own sent or queued.
+//! The cases ticket #804 ran against a real Server to see what becomes of
+//! Prompts waiting behind a working Turn when their Server stops — "the
+//! probe" below — as assertions any Provider's suite runs against its own
+//! scripted Agent. A Session's first Turn is held working, Prompts wait
+//! behind it, the Server is stopped one way, and the next Server must hold
+//! none waiting on its idle Session, nor deliver one however the reader goes
+//! on: by a cancel, a promotion, an interrupt, or a Prompt of their own sent
+//! or queued. The probe's control, a Prompt steering the held Turn that the
+//! Agent never answers, is withdrawn the same way.
 //!
 //! A suite supplies a [`Host`], which starts and stops the Server — a real
 //! `shaman __server` process, [`process::ProcessHost`], on Unix — and an
-//! Agent scripted to hold open the Turn of any Prompt carrying [`HOLD`] and to
-//! complete every other Turn at once, writing everything it was sent to a log
-//! the case reads.
+//! Agent scripted, through [`marked`], to hold open the Turn of any Prompt
+//! carrying [`HOLD`], to leave unanswered a steer carrying [`UNANSWERED`],
+//! and to complete every other Turn at once, writing everything it was sent
+//! to a log the case reads.
 
 use std::{future::Future, path::Path, time::Duration};
 
@@ -21,15 +24,29 @@ use shaman::protocol::{
 };
 use tokio::time::timeout;
 
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{
+    PROGRESS_DEADLINE,
+    attachments::{bound, png, uploaded},
+};
 
 /// What a scripted Agent finds in a Prompt whose Turn it holds open.
 pub const HOLD: &str = "HOLD-THIS-TURN";
 
-/// The Prompt whose Turn is working when the Server stops.
-const FIRST: &str = "A the Prompt whose Turn works HOLD-THIS-TURN";
-/// The Prompts queued behind it.
+/// What a scripted Agent finds in a steer it never answers.
+pub const UNANSWERED: &str = "STEER-UNANSWERED";
+
+/// `script` with the marks the Agent looks for written in place of
+/// `__HOLD__` and `__UNANSWERED__`.
+pub fn marked(script: &str) -> String {
+    script
+        .replace("__HOLD__", HOLD)
+        .replace("__UNANSWERED__", UNANSWERED)
+}
+
+/// The Prompts queued behind the working Turn, the second carrying a picture.
 const QUEUED: [&str; 2] = ["B1 queued first behind it", "B2 queued next behind it"];
+/// The label the second queued Prompt binds its picture to.
+const PICTURE: &str = "[Image 1]";
 /// What the reader sends once the next Server serves.
 const SENT_AFTER: &str = "C sent after the stop";
 /// What the reader queues after that.
@@ -44,7 +61,7 @@ const QUIET: Duration = Duration::from_millis(250);
 /// How a Server is stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
-    /// Killed outright once storage holds the Prompts queued.
+    /// Killed outright once storage holds the Prompts waiting.
     Crash,
     /// Killed outright as soon as the last Prompt's admission has answered,
     /// before storage may have taken it.
@@ -58,7 +75,7 @@ pub enum Stop {
 }
 
 /// Starts and stops the Server a case runs against, on the same state each
-/// time.
+/// time, and reads what that state holds of a Prompt.
 pub trait Host {
     /// Starts a Server and answers once it serves.
     fn start(&mut self) -> impl Future<Output = RuntimeDescriptor>;
@@ -66,18 +83,15 @@ pub trait Host {
     /// Session begun with no Agent Selection then waits on.
     fn discovers_models(&self) -> bool;
     /// Stops the Server started last as `stop` says, and answers once it has
-    /// gone. `queued` are the Prompts a crash must find stored first.
-    fn stop(&mut self, stop: Stop, queued: &[PromptId]) -> impl Future<Output = ()>;
+    /// gone. `waiting` are the Prompts a crash must find stored first.
+    fn stop(&mut self, stop: Stop, waiting: &[PromptId]) -> impl Future<Output = ()>;
+    /// How storage holds `prompt` while no Server runs, where it holds it.
+    fn stored_status(&self, prompt: PromptId) -> Option<PromptStatus>;
 }
 
-/// What a scripted Agent was sent, read from the log it writes.
-pub struct AgentLog<'a>(pub &'a Path);
-
-impl AgentLog<'_> {
-    /// Whether the Agent was ever sent `text`.
-    pub fn was_sent(&self, text: &str) -> bool {
-        std::fs::read_to_string(self.0).is_ok_and(|log| log.contains(text))
-    }
+/// Whether the Agent whose log is `agent_log` was ever sent `text`.
+fn sent(agent_log: &Path, text: &str) -> bool {
+    std::fs::read_to_string(agent_log).is_ok_and(|log| log.contains(text))
 }
 
 /// Whether the Session is read in the first Server after the stop, or only
@@ -90,16 +104,9 @@ pub enum Reading {
     LeftUnread,
 }
 
-/// Runs every case of the probe against one stop: the next Server holds no
-/// Prompt waiting on the idle Session and never delivers one withdrawn,
-/// whatever the reader does next.
-pub async fn queued_prompts_do_not_outlive_their_server(
-    host: &mut impl Host,
-    agent: &AgentLog<'_>,
-    workspace: &Path,
-    stop: Stop,
-    reading: Reading,
-) {
+/// Starts a Server and begins a Session on it whose first Turn the Agent
+/// holds open, answering once that Turn works.
+async fn working_session(host: &mut impl Host, workspace: &Path) -> (RuntimeDescriptor, SessionId) {
     let first = host.start().await;
     if host.discovers_models() {
         wait_for_a_model(&first).await;
@@ -112,7 +119,7 @@ pub async fn queued_prompts_do_not_outlive_their_server(
             execution_directory: shaman::protocol::ExecutionDirectory {
                 path: workspace.to_owned(),
             },
-            prompt: prompt(FIRST),
+            prompt: prompt(&format!("A the Prompt whose Turn works {HOLD}")),
         })
         .send()
         .await
@@ -130,30 +137,13 @@ pub async fn queued_prompts_do_not_outlive_their_server(
             .any(|turn| turn.status == TurnStatus::Active)
     })
     .await;
-    let mut queued = Vec::new();
-    for text in QUEUED {
-        let answer = admit(&first, session_id, text, PromptDelivery::Queue).await;
-        assert_eq!(answer.0, reqwest::StatusCode::CREATED, "queue {text}");
-        queued.push(answer.1);
-    }
+    (first, session_id)
+}
 
-    host.stop(stop, &queued).await;
-    let mut next = host.start().await;
-    if reading == Reading::LeftUnread {
-        let listed = list(&next).await;
-        let summary = listed
-            .iter()
-            .find_map(|item| item.readable().filter(|s| s.session.id == session_id))
-            .expect("the unread Session is listed");
-        assert_eq!(
-            summary.session.working_since, None,
-            "a listing never reports work no process is doing"
-        );
-        host.stop(Stop::Manual, &[]).await;
-        next = host.start().await;
-    }
-
-    let restored = read(&next, session_id).await;
+/// Asserts what the next Server read, `restored`, after `stop`: idle, nothing
+/// waiting, and each of `withdrawn` cancelled with no reason named, or, only
+/// after a crash at admission, not held at all.
+fn assert_withdrawn(restored: &SessionSnapshot, withdrawn: &[PromptId], stop: Stop) {
     assert_eq!(restored.session.status, SessionStatus::Idle, "{stop:?}");
     assert_eq!(restored.session.working_since, None, "{stop:?}");
     assert!(
@@ -164,24 +154,26 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         "after {stop:?} no Prompt waits on the idle Session: {:?}",
         restored.prompts
     );
-    for (id, text) in queued.iter().zip(QUEUED) {
+    for id in withdrawn {
         match restored.prompts.iter().find(|prompt| prompt.id == *id) {
             Some(prompt) => {
                 assert_eq!(
                     prompt.status,
                     PromptStatus::Cancelled,
-                    "{text} after {stop:?}"
+                    "{} after {stop:?}",
+                    prompt.text
                 );
                 assert_eq!(
                     prompt.withdrawal, None,
-                    "{text} is withdrawn naming no reason"
+                    "{} is withdrawn naming no reason",
+                    prompt.text
                 );
             }
             // Only a crash at admission may leave storage without it.
             None => assert_eq!(
                 stop,
                 Stop::CrashAtAdmission,
-                "{text} is lost after {stop:?}"
+                "a Prompt is lost after {stop:?}"
             ),
         }
     }
@@ -195,6 +187,71 @@ pub async fn queued_prompts_do_not_outlive_their_server(
             restored.turns
         );
     }
+}
+
+/// Runs every case of the probe against one stop: the next Server holds no
+/// Prompt waiting on the idle Session and never delivers one withdrawn,
+/// whatever the reader does next.
+pub async fn queued_prompts_do_not_outlive_their_server(
+    host: &mut impl Host,
+    agent_log: &Path,
+    workspace: &Path,
+    stop: Stop,
+    reading: Reading,
+) {
+    let (first, session_id) = working_session(host, workspace).await;
+    let picture = uploaded(&first, png(2, 2)).await;
+    let mut queued = Vec::new();
+    for (index, text) in QUEUED.into_iter().enumerate() {
+        let mut queuing = prompt(text);
+        if index == 1 {
+            queuing.text = format!("{text} {PICTURE}");
+            queuing.attachments = vec![bound(&picture, &queuing.text, PICTURE)];
+        }
+        queued.push(queuing.clone());
+        assert_eq!(
+            admit(&first, session_id, queuing, PromptDelivery::Queue).await,
+            reqwest::StatusCode::CREATED,
+            "queue {text}"
+        );
+    }
+    let queued_ids = queued.iter().map(|prompt| prompt.id).collect::<Vec<_>>();
+
+    host.stop(stop, &queued_ids).await;
+    let mut next = host.start().await;
+    if reading == Reading::LeftUnread {
+        let listed = list(&next).await;
+        let summary = listed
+            .iter()
+            .find_map(|item| item.readable().filter(|s| s.session.id == session_id))
+            .expect("the unread Session is listed");
+        assert_eq!(
+            summary.session.working_since, None,
+            "a listing never reports work no process is doing"
+        );
+        host.stop(Stop::Manual, &[]).await;
+        for id in &queued_ids {
+            assert_eq!(
+                host.stored_status(*id),
+                Some(PromptStatus::Pending),
+                "a Server that never read the Session left its Prompts as they were"
+            );
+        }
+        next = host.start().await;
+    }
+
+    let restored = read(&next, session_id).await;
+    assert_withdrawn(&restored, &queued_ids, stop);
+    if let Some(with_picture) = restored
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == queued_ids[1])
+    {
+        assert_eq!(
+            with_picture.attachments, queued[1].attachments,
+            "the withdrawn Prompt keeps the picture it binds"
+        );
+    }
     let turns_after_the_stop = restored.turns.len();
     tokio::time::sleep(QUIET).await;
     assert_eq!(
@@ -206,20 +263,22 @@ pub async fn queued_prompts_do_not_outlive_their_server(
     // Each act a reader might take on what the probe found still waiting: a
     // cancel finds it cancelled already, and a promotion ("Steer now") is
     // refused rather than leaving it waiting as a steer to be lost.
-    let [cancelled, promoted] = [queued[0], queued[1]];
-    let cancel = request(
-        &next,
-        reqwest::Method::POST,
-        &format!("/v1/sessions/{session_id}/prompts/{cancelled}/cancel"),
-    )
-    .send()
-    .await
-    .expect("cancel a withdrawn Prompt");
-    assert!(
-        cancel.status().is_success() || cancel.status().is_client_error(),
-        "cancelling a withdrawn Prompt: {}",
-        cancel.status()
-    );
+    let [cancelled, promoted] = [queued_ids[0], queued_ids[1]];
+    if restored.prompts.iter().any(|prompt| prompt.id == cancelled) {
+        let cancel = request(
+            &next,
+            reqwest::Method::POST,
+            &format!("/v1/sessions/{session_id}/prompts/{cancelled}/cancel"),
+        )
+        .send()
+        .await
+        .expect("cancel a withdrawn Prompt");
+        assert!(
+            cancel.status().is_success(),
+            "a withdrawn Prompt cancels as one cancelled already: {}",
+            cancel.status()
+        );
+    }
     let promote = request(
         &next,
         reqwest::Method::POST,
@@ -262,15 +321,20 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         (SENT_AFTER, PromptDelivery::Steer),
         (QUEUED_AFTER, PromptDelivery::Queue),
     ] {
-        let (status, sent) = admit(&next, session_id, text, delivery).await;
-        assert_eq!(status, reqwest::StatusCode::CREATED, "send {text}");
+        let sending = prompt(text);
+        let sent_id = sending.id;
+        assert_eq!(
+            admit(&next, session_id, sending, delivery).await,
+            reqwest::StatusCode::CREATED,
+            "send {text}"
+        );
         read_until(
             &next,
             session_id,
             "the Prompt sent after the stop is delivered and its Turn settles",
             |snapshot| {
                 snapshot.turns.iter().any(|turn| {
-                    turn.prompt_id == Some(sent) && turn.status == TurnStatus::Completed
+                    turn.prompt_id == Some(sent_id) && turn.status == TurnStatus::Completed
                 }) && snapshot.session.working_since.is_none()
             },
         )
@@ -284,9 +348,9 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         "only the reader's own Prompts began Turns: {:?}",
         after.turns
     );
-    for (id, text) in queued.iter().zip(QUEUED) {
+    for (id, text) in queued_ids.iter().zip(QUEUED) {
         assert!(
-            !agent.was_sent(text),
+            !sent(agent_log, text),
             "the Agent is never sent {text}, written before the stop"
         );
         if let Some(prompt) = after.prompts.iter().find(|prompt| prompt.id == *id) {
@@ -301,9 +365,49 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         !after
             .messages
             .iter()
-            .any(|message| QUEUED.contains(&message.content.as_str())),
+            .any(|message| QUEUED.iter().any(|text| message.content.starts_with(text))),
         "no withdrawn Prompt stands in the Transcript"
     );
+    host.stop(Stop::Manual, &[]).await;
+}
+
+/// The probe's control: a Prompt steering the held Turn, sent to the Agent
+/// and never answered, is withdrawn after `stop` as a queued one is.
+pub async fn a_steer_waiting_on_the_working_turn_is_withdrawn(
+    host: &mut impl Host,
+    agent_log: &Path,
+    workspace: &Path,
+    stop: Stop,
+) {
+    let (first, session_id) = working_session(host, workspace).await;
+    let steer = prompt(&format!("S steering the working Turn {UNANSWERED}"));
+    let steer_id = steer.id;
+    assert_eq!(
+        admit(&first, session_id, steer, PromptDelivery::Steer).await,
+        reqwest::StatusCode::CREATED,
+        "send the steer"
+    );
+    timeout(PROGRESS_DEADLINE, async {
+        while !sent(agent_log, UNANSWERED) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Agent is sent the steer");
+    let steering = read(&first, session_id).await;
+    assert_eq!(
+        steering
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == steer_id)
+            .map(|prompt| prompt.status),
+        Some(PromptStatus::Pending),
+        "the steer waits on the Agent that never answers it"
+    );
+
+    host.stop(stop, &[steer_id]).await;
+    let next = host.start().await;
+    assert_withdrawn(&read(&next, session_id).await, &[steer_id], stop);
     host.stop(Stop::Manual, &[]).await;
 }
 
@@ -330,12 +434,10 @@ fn request(
 async fn admit(
     descriptor: &RuntimeDescriptor,
     session_id: SessionId,
-    text: &str,
+    prompt: InitialPrompt,
     delivery: PromptDelivery,
-) -> (reqwest::StatusCode, PromptId) {
-    let prompt = prompt(text);
-    let id = prompt.id;
-    let response = request(
+) -> reqwest::StatusCode {
+    request(
         descriptor,
         reqwest::Method::POST,
         &format!("/v1/sessions/{session_id}/prompts"),
@@ -343,8 +445,8 @@ async fn admit(
     .json(&AdmitPromptRequest { prompt, delivery })
     .send()
     .await
-    .expect("admit a Prompt");
-    (response.status(), id)
+    .expect("admit a Prompt")
+    .status()
 }
 
 async fn read(descriptor: &RuntimeDescriptor, session_id: SessionId) -> SessionSnapshot {
@@ -425,9 +527,9 @@ async fn read_until(
 pub mod process {
     use std::{path::Path, time::Duration};
 
-    use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_types::BigInt};
+    use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_types::Text};
     use shaman::{
-        protocol::{PromptId, RuntimeDescriptor, ShutdownReason},
+        protocol::{PromptId, PromptStatus, RuntimeDescriptor, ShutdownReason},
         server::ServerConfig,
     };
     use tokio::time::timeout;
@@ -482,25 +584,27 @@ pub mod process {
                 .with_data_dir(self.data.path())
         }
 
-        /// Whether storage holds `prompt`, which a crash would otherwise take
-        /// with it.
-        fn stored(&self, prompt: PromptId) -> bool {
+        /// How storage holds `prompt`, where it holds it.
+        fn stored(&self, prompt: PromptId) -> Option<PromptStatus> {
             #[derive(QueryableByName)]
-            struct Count {
-                #[diesel(sql_type = BigInt)]
-                count: i64,
+            struct Payload {
+                #[diesel(sql_type = Text)]
+                payload: String,
             }
             let path = self.config().data_dir().join("shaman.db");
-            let Ok(mut connection) =
+            let mut connection =
                 SqliteConnection::establish(path.to_str().expect("the database path is UTF-8"))
-            else {
-                return false;
-            };
-            diesel::sql_query(format!(
-                "SELECT count(*) AS count FROM prompts WHERE id = '{prompt}'"
-            ))
-            .get_result::<Count>(&mut connection)
-            .is_ok_and(|found| found.count == 1)
+                    .ok()?;
+            let stored =
+                diesel::sql_query(format!("SELECT payload FROM prompts WHERE id = '{prompt}'"))
+                    .get_result::<Payload>(&mut connection)
+                    .ok()?;
+            let payload = serde_json::from_str::<serde_json::Value>(&stored.payload)
+                .expect("a stored Prompt's payload is JSON");
+            Some(
+                serde_json::from_value(payload["status"].clone())
+                    .expect("a stored Prompt names its status"),
+            )
         }
 
         async fn exited(&mut self) {
@@ -523,6 +627,10 @@ pub mod process {
     impl Host for ProcessHost<'_> {
         fn discovers_models(&self) -> bool {
             self.discovers_models
+        }
+
+        fn stored_status(&self, prompt: PromptId) -> Option<PromptStatus> {
+            self.stored(prompt)
         }
 
         async fn start(&mut self) -> RuntimeDescriptor {
@@ -571,15 +679,15 @@ pub mod process {
             descriptor
         }
 
-        async fn stop(&mut self, stop: Stop, queued: &[PromptId]) {
+        async fn stop(&mut self, stop: Stop, waiting: &[PromptId]) {
             if stop == Stop::Crash {
                 timeout(PROGRESS_DEADLINE, async {
-                    while !queued.iter().all(|prompt| self.stored(*prompt)) {
+                    while !waiting.iter().all(|prompt| self.stored(*prompt).is_some()) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
                 .await
-                .expect("storage takes the queued Prompts");
+                .expect("storage takes the Prompts waiting");
             }
             let (process, descriptor) = self.running.as_mut().expect("a Server runs");
             match stop {

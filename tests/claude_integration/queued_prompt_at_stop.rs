@@ -1,7 +1,7 @@
 //! Prompts waiting behind a working Turn when a real `shaman __server` process
 //! running a scripted Claude stops, each way a process can: killed outright,
 //! killed at the moment of an admission, signalled, stopped by its reader, and
-//! replaced (#804, ADR 0029). The cases themselves are the shared ones in
+//! replaced (#804, ADR 0029). The cases themselves, and the probe they come from, are the shared ones in
 //! [`crate::support::queued_at_stop`].
 
 use crate::claude_integration::support::{
@@ -9,16 +9,18 @@ use crate::claude_integration::support::{
     user_turn_arm,
 };
 use crate::support::queued_at_stop::{
-    AgentLog, Reading, Stop, process::ProcessHost, queued_prompts_do_not_outlive_their_server,
+    Reading, Stop, marked, process::ProcessHost, queued_prompts_do_not_outlive_their_server,
 };
 
 /// What Claude plays for a Prompt: the loop's start and nothing more for one
-/// carrying the hold mark, so its Turn stays open, and an answer and a
-/// result at once for every other.
-const TIMELINE: &str = r#"      emit '{"type":"system","subtype":"init","session_id":"prov-session","model":"claude-fixture-1"}'
-      case "$line" in
-        *HOLD-THIS-TURN*) : ;;
+/// carrying the hold mark, so its Turn stays open, and an answer and a result
+/// at once for every other.
+const TIMELINE: &str = r#"      case "$line" in
+        *__HOLD__*)
+          emit '{"type":"system","subtype":"init","session_id":"prov-session","model":"claude-fixture-1"}'
+          ;;
         *)
+          emit '{"type":"system","subtype":"init","session_id":"prov-session","model":"claude-fixture-1"}'
           emit '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Answered"}]},"parent_tool_use_id":null,"session_id":"prov-session"}'
           emit '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"Answered","session_id":"prov-session"}'
           ;;
@@ -31,31 +33,29 @@ const ABORTED: &str = r#"      emit '{"type":"result","subtype":"error_during_ex
 
 /// A Claude that runs no Errand, plays [`TIMELINE`] for every Prompt its
 /// conversation receives, resumed or not, and ends the loop it is asked to
-/// interrupt.
+/// interrupt. Written through [`marked`].
 fn claude() -> ScriptedClaude {
     ScriptedClaude::with_preamble(
         &crashing_errand_preamble(),
-        &format!(
+        &marked(&format!(
             "{}{}{}",
             discovery_arms(CLAUDE_MODELS),
             interrupt_arm(ABORTED),
             user_turn_arm(TIMELINE),
-        ),
+        )),
     )
+}
+
+fn host<'a>(agent: &'a std::path::Path, channel: &str) -> ProcessHost<'a> {
+    ProcessHost::new("SHAMAN_CLAUDE_PATH", agent, channel)
 }
 
 async fn case(channel: &str, stop: Stop, reading: Reading) {
     let claude = claude();
-    let mut host = ProcessHost::new("SHAMAN_CLAUDE_PATH", claude.executable(), channel);
+    let mut host = host(claude.executable(), channel);
     let workspace = host.workspace.path().to_owned();
-    queued_prompts_do_not_outlive_their_server(
-        &mut host,
-        &AgentLog(claude.log()),
-        &workspace,
-        stop,
-        reading,
-    )
-    .await;
+    queued_prompts_do_not_outlive_their_server(&mut host, claude.log(), &workspace, stop, reading)
+        .await;
 }
 
 #[tokio::test]

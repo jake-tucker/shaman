@@ -866,8 +866,8 @@ async fn a_queued_sidekick_prompt_promoted_or_delivered_becomes_a_message_naming
 /// one — a Session Working only to deliver it — says so, the withdrawn Prompt
 /// still naming the Sidekick.
 #[tokio::test]
-async fn a_waiting_sidekick_prompt_keeps_its_author_across_a_restart_and_is_withdrawn_by_an_interrupt()
- {
+async fn a_sidekick_prompt_a_restart_withdraws_keeps_its_author_as_does_one_an_interrupt_withdraws()
+{
     const QUEUED: &str = "Then write the changelog entry.";
     const WITHDRAWN: &str = "Pick the parser back up where it stopped.";
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
@@ -898,9 +898,12 @@ async fn a_waiting_sidekick_prompt_keeps_its_author_across_a_restart_and_is_with
         host_claude(state_dir.path(), config_dir.path(), "sidekick-author-waits").await;
     let descriptor = server.descriptor().clone();
     let restored = read_session(&descriptor, target).await;
-    let waiting = prompt_saying(&restored, QUEUED);
+    let withdrawn_at_restart = prompt_saying(&restored, QUEUED);
     assert_eq!(
-        (waiting.status, waiting.author.clone()),
+        (
+            withdrawn_at_restart.status,
+            withdrawn_at_restart.author.clone()
+        ),
         (PromptStatus::Cancelled, Some(sidekick_author(sidekick_id))),
         "a Prompt still waiting is restored withdrawn, naming the Sidekick that sent it"
     );
