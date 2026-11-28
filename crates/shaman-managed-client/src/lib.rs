@@ -18,7 +18,7 @@ use tokio::{
 use shaman_protocol as protocol;
 
 use crate::{
-    channel::{ChannelName, RuntimeConfig},
+    channel::{Channel, ChannelName, RuntimeConfig},
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CheckoutStateChanged, CreateSessionRequest, Health, InterruptOutcome, InvitePreview,
@@ -100,6 +100,49 @@ impl ManagedClientConfig {
             attachment_fetch_timeout: ATTACHMENT_FETCH_TIMEOUT,
             election_handoff: None,
         })
+    }
+
+    /// The configuration every Client of this user's on `channel` reaches its Server with, the TUI's and the desktop
+    /// app's alike, so each finds the Server the other started: the state, data and Config Document directories as
+    /// `SHAMAN_STATE_DIR`, `SHAMAN_DATA_DIR` and `SHAMAN_CONFIG_DIR` name them, else this user's own, and the store
+    /// `SHAMAN_IDENTITY_STORE` names for a new identity key. The Server it launches is this process's executable until
+    /// [`Self::with_server_executable`] names another.
+    pub fn for_this_user(channel: Channel) -> Result<Self> {
+        let state_base_dir = match std::env::var_os("SHAMAN_STATE_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => dirs::state_dir()
+                .or_else(dirs::data_local_dir)
+                .context("determine the current user's state directory")?
+                .join("shaman"),
+        };
+        let data_base_dir = match std::env::var_os("SHAMAN_DATA_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => dirs::data_local_dir()
+                .context("determine the current user's data directory")?
+                .join("shaman"),
+        };
+        let config_dir = channel::resolve_config_root(
+            std::env::var_os("SHAMAN_CONFIG_DIR").as_deref(),
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            dirs::home_dir().as_deref(),
+        );
+        let identity_store = match std::env::var("SHAMAN_IDENTITY_STORE") {
+            Ok(store) => Some(
+                store
+                    .parse::<channel::IdentityStoreChoice>()
+                    .context("read SHAMAN_IDENTITY_STORE")?,
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error).context("read SHAMAN_IDENTITY_STORE"),
+        };
+        let mut config = Self::new(state_base_dir, channel)?.with_data_dir(data_base_dir);
+        if let Some(config_dir) = config_dir {
+            config = config.with_config_dir(config_dir);
+        }
+        if let Some(identity_store) = identity_store {
+            config = config.with_identity_store(identity_store);
+        }
+        Ok(config)
     }
 
     pub fn with_server_executable(mut self, executable: impl Into<PathBuf>) -> Self {

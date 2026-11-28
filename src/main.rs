@@ -321,40 +321,5 @@ async fn main() -> Result<ExitCode> {
 }
 
 fn default_client_config() -> Result<ManagedClientConfig> {
-    let state_base_dir = match std::env::var_os("SHAMAN_STATE_DIR") {
-        Some(path) => PathBuf::from(path),
-        None => dirs::state_dir()
-            .or_else(dirs::data_local_dir)
-            .context("determine the current user's state directory")?
-            .join("shaman"),
-    };
-    let data_base_dir = match std::env::var_os("SHAMAN_DATA_DIR") {
-        Some(path) => PathBuf::from(path),
-        None => dirs::data_local_dir()
-            .context("determine the current user's data directory")?
-            .join("shaman"),
-    };
-    let config_dir = shaman::settings::resolve_config_root(
-        std::env::var_os("SHAMAN_CONFIG_DIR").as_deref(),
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        dirs::home_dir().as_deref(),
-    );
-    let identity_store = match std::env::var("SHAMAN_IDENTITY_STORE") {
-        Ok(store) => Some(
-            store
-                .parse::<IdentityStoreChoice>()
-                .context("read SHAMAN_IDENTITY_STORE")?,
-        ),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error).context("read SHAMAN_IDENTITY_STORE"),
-    };
-    let mut config = ManagedClientConfig::new(state_base_dir, Channel::from_environment()?)?
-        .with_data_dir(data_base_dir);
-    if let Some(config_dir) = config_dir {
-        config = config.with_config_dir(config_dir);
-    }
-    if let Some(identity_store) = identity_store {
-        config = config.with_identity_store(identity_store);
-    }
-    Ok(config)
+    ManagedClientConfig::for_this_user(Channel::from_environment()?)
 }

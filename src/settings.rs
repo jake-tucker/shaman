@@ -28,7 +28,6 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
-    ffi::OsStr,
     fmt, fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::IntErrorKind,
@@ -2658,28 +2657,7 @@ impl From<AgentSelectionDocument> for AgentSelection {
     }
 }
 
-/// Resolves the config root the way the state directory resolves: an explicit
-/// `SHAMAN_CONFIG_DIR` wins, then `$XDG_CONFIG_HOME/shaman/`, then the literal
-/// `~/.config/shaman/` on every platform — raw XDG, replicating opencode,
-/// deliberately not the platform-native dirs used for state and data.
-pub fn resolve_config_root(
-    shaman_config_dir: Option<&OsStr>,
-    xdg_config_home: Option<&OsStr>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(dir) = shaman_config_dir.filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(xdg) = xdg_config_home.filter(|dir| !dir.is_empty()) {
-        let xdg = Path::new(xdg);
-        // The XDG base-directory spec says a relative XDG_CONFIG_HOME is
-        // invalid and must be ignored.
-        if xdg.is_absolute() {
-            return Some(xdg.join("shaman"));
-        }
-    }
-    home_dir.map(|home| home.join(".config").join("shaman"))
-}
+pub use crate::managed_client::channel::resolve_config_root;
 
 /// The Config Document stack the server reads and — as the file's only writer
 /// — edits. Cloneable so every request handler shares the one root and the one
@@ -4654,24 +4632,6 @@ mod tests {
         }
     }
 
-    /// An absolute directory on the platform under test. Absoluteness is
-    /// platform-defined — a POSIX `/home/user` is relative to Windows — and
-    /// [`resolve_config_root`] turns on exactly that judgement, so the
-    /// fixtures have to be rooted the way the running platform roots paths.
-    #[cfg(windows)]
-    const OVERRIDE_DIR: &str = r"C:\tmp\override";
-    #[cfg(windows)]
-    const XDG_CONFIG_HOME: &str = r"C:\Users\user\.xdg";
-    #[cfg(windows)]
-    const HOME_DIR: &str = r"C:\Users\user";
-
-    #[cfg(not(windows))]
-    const OVERRIDE_DIR: &str = "/tmp/override";
-    #[cfg(not(windows))]
-    const XDG_CONFIG_HOME: &str = "/home/user/.xdg";
-    #[cfg(not(windows))]
-    const HOME_DIR: &str = "/home/user";
-
     /// Workspace Roots rooted for the platform under test, one on a drive
     /// that is not there: a Root need not exist.
     #[cfg(windows)]
@@ -4689,41 +4649,4 @@ mod tests {
     const RELATIVE_ELSEWHERE: &str = "/home/user/src";
     #[cfg(not(windows))]
     const RELATIVE_ELSEWHERE: &str = r"C:\Users\user\src";
-
-    #[test]
-    fn shaman_config_dir_overrides_every_other_config_root() {
-        let root = resolve_config_root(
-            Some(OsStr::new(OVERRIDE_DIR)),
-            Some(OsStr::new(XDG_CONFIG_HOME)),
-            Some(Path::new(HOME_DIR)),
-        );
-        assert_eq!(root, Some(PathBuf::from(OVERRIDE_DIR)));
-    }
-
-    #[test]
-    fn xdg_config_home_hosts_the_shaman_directory() {
-        let root = resolve_config_root(
-            None,
-            Some(OsStr::new(XDG_CONFIG_HOME)),
-            Some(Path::new(HOME_DIR)),
-        );
-        assert_eq!(root, Some(Path::new(XDG_CONFIG_HOME).join("shaman")));
-    }
-
-    #[test]
-    fn relative_or_empty_xdg_config_home_falls_back_to_the_home_config_directory() {
-        for invalid in ["relative/config", ""] {
-            let root =
-                resolve_config_root(None, Some(OsStr::new(invalid)), Some(Path::new(HOME_DIR)));
-            assert_eq!(
-                root,
-                Some(Path::new(HOME_DIR).join(".config").join("shaman"))
-            );
-        }
-    }
-
-    #[test]
-    fn without_any_environment_there_is_no_config_root() {
-        assert_eq!(resolve_config_root(None, None, None), None);
-    }
 }
