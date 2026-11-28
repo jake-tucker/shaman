@@ -69,31 +69,73 @@ fn main() -> ExitCode {
     }
 }
 
+/// What a run of the tests was asked for, as libtest takes it.
+#[derive(Default)]
+struct Asked<'a> {
+    list: bool,
+    ignored: bool,
+    exact: bool,
+    filters: Vec<&'a str>,
+}
+
+/// Reads what nextest and `cargo test` pass, refusing anything else rather than running nothing and passing: a filter
+/// is a bare word, and the flags are `--list`, `--format terse`, `--ignored`, `--include-ignored`, `--exact`,
+/// `--nocapture`, `--quiet`, `--show-output` and `--test-threads N`, each of which this harness, running its tests
+/// one after another with their output shown, can honour.
+fn asked(arguments: &[String]) -> Result<Asked<'_>, String> {
+    let mut asked = Asked::default();
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        let (flag, attached) = match argument.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (argument, None),
+        };
+        let mut value = || attached.or_else(|| arguments.next());
+        match flag {
+            "--list" => asked.list = true,
+            "--ignored" => asked.ignored = true,
+            "--exact" => asked.exact = true,
+            "--include-ignored" | "--nocapture" | "--quiet" | "-q" | "--show-output" => {}
+            "--format" => match value() {
+                Some("terse") => {}
+                other => return Err(format!("--format {other:?} is not one this harness writes")),
+            },
+            "--test-threads" => match value().map(str::parse::<usize>) {
+                Some(Ok(_)) => {}
+                other => return Err(format!("--test-threads takes a number, not {other:?}")),
+            },
+            filter if !filter.starts_with('-') => asked.filters.push(filter),
+            unknown => return Err(format!("this harness does not take {unknown:?}")),
+        }
+    }
+    Ok(asked)
+}
+
 /// Lists or runs the tests as libtest would: `--list` names each (and with `--ignored`, none, since none is ignored),
 /// and otherwise each test a filter matches runs, every one where there is no filter.
 fn run(arguments: &[String]) -> ExitCode {
-    let flag = |flag: &str| arguments.iter().any(|argument| argument == flag);
-    if flag("--list") {
-        if !flag("--ignored") {
+    let asked = match asked(arguments) {
+        Ok(asked) => asked,
+        Err(refused) => {
+            eprintln!("{refused}");
+            return ExitCode::from(2);
+        }
+    };
+    if asked.list {
+        if !asked.ignored {
             for (name, _) in TESTS {
                 println!("{name}: test");
             }
         }
         return ExitCode::SUCCESS;
     }
-    if flag("--ignored") {
+    if asked.ignored {
         return ExitCode::SUCCESS;
     }
-    let exact = flag("--exact");
-    let filters: Vec<&str> = arguments
-        .iter()
-        .filter(|argument| !argument.starts_with('-'))
-        .map(String::as_str)
-        .collect();
     let chosen = |name: &str| {
-        filters.is_empty()
-            || filters.iter().any(|filter| {
-                if exact {
+        asked.filters.is_empty()
+            || asked.filters.iter().any(|filter| {
+                if asked.exact {
                     name == *filter
                 } else {
                     name.contains(filter)
@@ -121,29 +163,53 @@ fn serve(arguments: &[String]) -> ExitCode {
         eprintln!("{EXIT_MESSAGE}");
         return ExitCode::FAILURE;
     }
-    let value = |name: &str| {
-        arguments
-            .windows(2)
-            .find(|pair| pair[0] == name)
-            .map(|pair| pair[1].clone())
+    // The flags the launcher passes (`launcher.rs`'s `spawn_detached`, which `src/main.rs`'s `__server` takes), and
+    // no other: one this does not know fails the start, so the two cannot drift apart unseen.
+    let mut flags = std::collections::BTreeMap::new();
+    for pair in arguments.chunks(2) {
+        let [flag, value] = pair else {
+            panic!("launched with {:?} and no value", pair[0]);
+        };
+        let known = [
+            "--state-dir",
+            "--data-dir",
+            "--channel",
+            "--config-dir",
+            "--last-stop",
+            "--identity-store",
+            "--election-handoff-ms",
+        ];
+        assert!(
+            known.contains(&flag.as_str()),
+            "launched with {flag:?}, which this Server does not take"
+        );
+        flags.insert(flag.as_str(), value.clone());
+    }
+    let required = |name: &str| {
+        flags
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("launched without {name}"))
     };
-    let required = |name: &str| value(name).unwrap_or_else(|| panic!("launched without {name}"));
     let mut config = ServerConfig::new(required("--state-dir"), required("--channel"))
         .expect("the launcher names a Channel")
         .with_data_dir(required("--data-dir"))
         .launched_into_existing_dirs();
-    if let Some(config_dir) = value("--config-dir") {
+    if let Some(config_dir) = flags.get("--config-dir") {
         config = config.with_config_dir(config_dir);
     }
-    if let Some(last_stop) = value("--last-stop") {
+    if let Some(last_stop) = flags.get("--last-stop") {
         config = config.launched_after(last_stop.parse::<LastStop>().expect("a last stop"));
     }
-    if let Some(store) = value("--identity-store") {
+    if let Some(store) = flags.get("--identity-store") {
         config = config.with_identity_store(store.parse::<IdentityStoreChoice>().expect("a store"));
     }
+    let mut timings = ServerTimings::default();
+    if let Some(handoff) = flags.get("--election-handoff-ms") {
+        timings.election_handoff = Duration::from_millis(handoff.parse().expect("milliseconds"));
+    }
     // A Server the test failed to stop ends soon after the test's directory is gone.
-    let timings =
-        ServerTimings::default().with_state_dir_check_interval(Duration::from_millis(100));
+    let timings = timings.with_state_dir_check_interval(Duration::from_millis(100));
     let served = runtime().block_on(async move {
         let signals = ShutdownSignals::listen()?;
         server::spawn_with_provider_and_timings(config, Arc::new(Inert), timings)

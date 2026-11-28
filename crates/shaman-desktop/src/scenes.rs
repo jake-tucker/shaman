@@ -59,9 +59,7 @@ fn failed(window: &mut Window, cause: Cause, log_open: bool) {
 pub(crate) fn start_failure(cause: Cause) -> StartFailure {
     StartFailure {
         cause,
-        details: "detached Shaman server exited before becoming ready (exit code 1). Inspect \
-                  \"~/.local/state/shaman/debug/server.log\" and retry."
-            .to_owned(),
+        error: None,
         log: Some(PathBuf::from("~/.local/state/shaman/debug/server.log")),
         log_tail: Some(
             "2026-11-28T09:14:02Z  INFO shaman::server: starting\n\

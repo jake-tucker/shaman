@@ -23,8 +23,14 @@ pub(crate) const STARTING: &str = "Starting Shaman…";
 /// The script that builds the app and the `shaman` beside it, which a development build's failures name.
 const DEVELOPMENT_SCRIPT: &str = "scripts/desktop-dev.sh";
 
-/// What the disclosure holding the log's tail is called.
+/// What the disclosure holding what the start said and the log's tail is called.
+const DETAILS: &str = "Details";
+
+/// What the log's place in the copied details is called.
 const LOG: &str = "Server log";
+
+/// What the disclosure says where the server has written no log.
+const NO_LOG: &str = "The server hasn't written a log.";
 
 /// The widest a failure's text runs, in points.
 const FAILURE_WIDTH: f32 = 560.0;
@@ -234,30 +240,30 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
                 .wrap()
                 .selectable(true),
         );
-    let tail = failed
-        .failure
-        .log_tail
-        .clone()
-        .unwrap_or_else(|| "The server's log is empty.".to_owned());
-    content = content.child(
-        Collapsible::new(LOG, failed.log_open)
-            .arrow_always()
-            .on_toggle(|w: &mut Window| {
-                if let Some(failed) = w.start_failed() {
-                    failed.log_open = !failed.log_open;
-                }
-            })
-            .child(
-                text(tail)
-                    .key("failure-log")
-                    .font(kit.ty.mono)
-                    .color(kit.c.text_muted)
-                    .wrap()
-                    .selectable(true),
-            )
-            .build(kit)
-            .key("log"),
-    );
+    let mono = |said: String, key: &str| {
+        text(said)
+            .key(key)
+            .font(kit.ty.mono)
+            .color(kit.c.text_muted)
+            .wrap()
+            .selectable(true)
+    };
+    let mut disclosure = Collapsible::new(DETAILS, failed.log_open)
+        .arrow_always()
+        .on_toggle(|w: &mut Window| {
+            if let Some(failed) = w.start_failed() {
+                failed.log_open = !failed.log_open;
+            }
+        });
+    if let Some(error) = &failed.failure.error {
+        disclosure = disclosure.child(mono(error.clone(), "failure-error"));
+    }
+    let tail = failed.failure.log_tail.clone();
+    disclosure = disclosure.child(mono(
+        tail.unwrap_or_else(|| NO_LOG.to_owned()),
+        "failure-log",
+    ));
+    content = content.child(disclosure.build(kit).key("details"));
     let mut actions = row().key("failure-actions").gap(8.0);
     if offers_try_again(&failed.failure.cause) {
         actions = actions.child(
@@ -300,11 +306,12 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
 /// Whether a start that failed for `cause` may be tried again as it stands. One whose app and `shaman` speak
 /// different wires never comes good by trying again: it takes building, or installing, both together.
 fn offers_try_again(cause: &Cause) -> bool {
-    !matches!(cause, Cause::Startup(StartupFailure::WireDiffers { .. }))
+    !matches!(cause, Cause::Startup(StartupFailure::WireDiffers))
 }
 
-/// The one plain sentence a start that failed for `cause` gives for it. A development build names the script that
-/// builds the app and its `shaman` together, where building is what the cause wants.
+/// The one plain sentence a start that failed for `cause` gives for it, in the window's own words whatever the start
+/// said. A development build names the script that builds the app and its `shaman` together, where building is what
+/// the cause wants.
 pub(crate) fn cause(cause: &Cause, development: bool) -> String {
     match cause {
         Cause::Missing { .. } if development => {
@@ -313,11 +320,11 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
         Cause::Missing { .. } => {
             "The shaman this app carries is missing: install Shaman again.".to_owned()
         }
-        Cause::Startup(StartupFailure::WireDiffers { .. }) if development => format!(
+        Cause::Startup(StartupFailure::WireDiffers) if development => format!(
             "This app and the shaman beside it were built from different source: build both together with \
              {DEVELOPMENT_SCRIPT}."
         ),
-        Cause::Startup(StartupFailure::WireDiffers { .. }) => {
+        Cause::Startup(StartupFailure::WireDiffers) => {
             "This app and the shaman it carries don't match: install Shaman again.".to_owned()
         }
         Cause::Startup(StartupFailure::Unidentified) => {
@@ -336,31 +343,27 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
         Cause::Startup(StartupFailure::StreamsDidNotOpen) => {
             "The server started but didn't let this app attach.".to_owned()
         }
-        Cause::Other(line) => sentence(line),
+        Cause::Unconfigured => "Shaman couldn't work out how to start its server here.".to_owned(),
+        Cause::Stopped => "The server was stopped while Shaman was starting it.".to_owned(),
+        Cause::Lost => "The server stopped answering before it was ready.".to_owned(),
+        Cause::Unexplained => "Something unexpected stopped it: the details say what.".to_owned(),
     }
 }
 
-/// `line` as a sentence: its first letter a capital and a full stop at its end.
-fn sentence(line: &str) -> String {
-    let mut characters = line.trim().chars();
-    let Some(first) = characters.next() else {
-        return "Something went wrong.".to_owned();
-    };
-    let mut sentence: String = first.to_uppercase().chain(characters).collect();
-    if !sentence.ends_with(['.', '!', '?']) {
-        sentence.push('.');
-    }
-    sentence
-}
-
-/// What "Copy details" copies: what the state says, where the log is, and everything the start said of it.
+/// What "Copy details" copies: what the window says, where the log is, what the start said where the window has no
+/// words of its own for it, and the log's tail.
 fn details(failure: &StartFailure, development: bool) -> String {
     let mut details = format!("{START_FAILED}\n{}\n", cause(&failure.cause, development));
     if let Some(log) = &failure.log {
         details.push_str(&format!("{LOG}: {}\n", log.display()));
     }
-    details.push('\n');
-    details.push_str(&failure.details);
+    if let Some(error) = &failure.error {
+        details.push_str(&format!("\n{error}\n"));
+    }
+    match &failure.log_tail {
+        Some(tail) => details.push_str(&format!("\n{tail}\n")),
+        None => details.push_str(&format!("\n{NO_LOG}\n")),
+    }
     details
 }
 
@@ -369,6 +372,8 @@ mod tests {
     use rune::{ElementInfo, Env, Runtime};
     use shaman_managed_client::channel::Channel;
     use shaman_protocol::{Health, LifecycleState, ServerIdentity, SettingsSnapshot};
+
+    use shaman_managed_client::ManagedClientConfig;
 
     use super::*;
     use crate::os::{Recorded, Services};
@@ -553,13 +558,31 @@ mod tests {
         let Opened { mut rt, .. } = opened();
         land(&mut rt, failed(exited()));
         assert!(find(&rt, "failure-log").is_none(), "it opens closed");
-        press(&mut rt, "log/trigger");
+        press(&mut rt, "details/trigger");
         assert_eq!(
             text_of(&rt, "failure-log"),
             start_failure(exited()).log_tail.unwrap()
         );
-        press(&mut rt, "log/trigger");
+        assert!(
+            find(&rt, "failure-error").is_none(),
+            "a cause the window says in its own words keeps none of the start's"
+        );
+        press(&mut rt, "details/trigger");
         assert!(find(&rt, "failure-log").is_none());
+    }
+
+    #[test]
+    fn show_log_is_offered_only_where_there_is_a_log() {
+        let Opened { mut rt, .. } = opened();
+        let failure = StartFailure {
+            log: None,
+            log_tail: None,
+            ..start_failure(exited())
+        };
+        land(&mut rt, StartEvent::Failed(failure));
+        assert!(find(&rt, "show-log").is_none());
+        press(&mut rt, "details/trigger");
+        assert_eq!(text_of(&rt, "failure-log"), NO_LOG);
     }
 
     #[test]
@@ -613,10 +636,45 @@ mod tests {
             START_FAILED,
             "The server stopped before it was ready.",
             &failure.log.unwrap().display().to_string(),
-            &failure.details,
+            &failure.log_tail.unwrap(),
         ] {
             assert!(copied.contains(said), "{said:?} is not in {copied:?}");
         }
+    }
+
+    #[test]
+    fn what_is_copied_of_a_wire_that_differs_names_no_version() {
+        let Opened {
+            mut rt, recorded, ..
+        } = opened();
+        land(&mut rt, failed(wire_differs()));
+        press(&mut rt, "copy-details");
+        let copied = recorded.copied.borrow();
+        assert!(!copied[0].to_lowercase().contains("version"), "{copied:?}");
+    }
+
+    #[test]
+    fn a_failure_the_window_has_no_words_for_is_said_plainly_and_kept_for_the_details() {
+        let state = tempfile::tempdir().unwrap();
+        let error = ManagedClientConfig::new(state.path(), "not a channel")
+            .expect_err("a channel shaman refuses");
+        let client = ManagedClientConfig::new(state.path(), "issue-858").unwrap();
+        let failure = StartFailure::of_connect(&error, &client);
+        let said = format!("{error:#}");
+        let Opened {
+            mut rt, recorded, ..
+        } = opened();
+        land(&mut rt, StartEvent::Failed(failure));
+        let cause = text_of(&rt, "failure-cause");
+        assert_eq!(
+            cause,
+            "Something unexpected stopped it: the details say what."
+        );
+        assert!(find(&rt, "try-again").is_some());
+        press(&mut rt, "details/trigger");
+        assert_eq!(text_of(&rt, "failure-error"), said);
+        press(&mut rt, "copy-details");
+        assert!(recorded.copied.borrow()[0].contains(&said));
     }
 
     #[test]
@@ -654,13 +712,42 @@ mod tests {
 
     #[test]
     fn no_cause_says_version_or_capitalises_a_domain_term() {
+        // Real failures, each as the start meets it: what they say stays out of the sentence.
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858").unwrap();
+        let stopped = anyhow::Error::new(shaman_managed_client::StoppedDuringLaunch {
+            instance_id: uuid::Uuid::nil(),
+        });
+        let refused = ManagedClientConfig::new(state.path(), "not a channel")
+            .err()
+            .unwrap();
+        let unreadable = "neither"
+            .parse::<shaman_managed_client::channel::IdentityStoreChoice>()
+            .err()
+            .unwrap()
+            .context("read SHAMAN_IDENTITY_STORE");
+        let met = [
+            StartFailure::of_connect(&stopped, &client),
+            StartFailure::of_connect(&refused, &client),
+            StartFailure::unconfigured(&unreadable),
+        ];
+        assert_eq!(
+            met.each_ref().map(|failure| failure.cause.clone()),
+            [Cause::Stopped, Cause::Unexplained, Cause::Unconfigured]
+        );
+        for failure in &met {
+            let said = cause(&failure.cause, true);
+            let raw = failure.error.clone().unwrap_or_else(|| stopped.to_string());
+            assert!(!said.contains(&raw), "{said}");
+        }
         let mut causes = vec![
             Cause::Missing {
                 carried: "shaman".into(),
             },
             wire_differs(),
-            Cause::Other("the state directory is gone".to_owned()),
+            Cause::Lost,
         ];
+        causes.extend(met.map(|failure| failure.cause));
         causes.extend(
             [
                 StartupFailure::Unidentified,

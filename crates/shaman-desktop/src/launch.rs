@@ -15,8 +15,9 @@ pub(crate) enum Launch {
     Refuse(String),
     /// A window of the app is already open on this Channel and has been handed the launch.
     Leave,
-    /// Open the window, on this Channel.
-    Open { channel: Channel },
+    /// Open the window, on this Channel, and start its Server where `serves`: a window that only poses a scene
+    /// reaches no Server, so looking at a state never attaches to, starts or replaces the one its user works with.
+    Open { channel: Channel, serves: bool },
 }
 
 /// Decides a launch from what it was given and the Channel it serves.
@@ -24,13 +25,13 @@ pub(crate) enum Launch {
 /// `arguments` are what Rune left the app: in a debug build every argument but Rune's own flags, and in a release
 /// build, where Rune's `tooling` is off, every argument. The app takes none of its own, so any one is refused, and
 /// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `channel` is the
-/// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A headless run
-/// (Rune's `--snap`, `--tree`, `--list-scenes`) opens no window and claims nothing, so it never hands itself to a
-/// window already open.
+/// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A run that `poses` a
+/// scene, headless (Rune's `--snap`, `--tree`, `--list-scenes`) or in a window (`--scene` alone), claims nothing, so
+/// it never hands itself to a window already open, and starts no Server.
 pub(crate) fn launch(
     arguments: &[String],
     channel: Result<Channel, String>,
-    headless: bool,
+    poses: bool,
     instance: &mut dyn InstanceClaim,
 ) -> Launch {
     if let Some(argument) = arguments.first() {
@@ -47,10 +48,19 @@ pub(crate) fn launch(
             ));
         }
     };
-    if !headless && instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
+    if !poses && instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
         return Launch::Leave;
     }
-    Launch::Open { channel }
+    Launch::Open {
+        channel,
+        serves: !poses,
+    }
+}
+
+/// Whether a run poses the window for a look rather than serving: Rune's headless tooling, or a scene named for a
+/// window (`--scene NAME` without `--snap`), whose state real events from a Server would move on at once.
+pub(crate) fn poses(headless: bool, scene: Option<&str>) -> bool {
+    headless || scene.is_some()
 }
 
 /// The id a window of the app on `channel` claims, so a second launch finds only a window of its own Channel. A
@@ -127,7 +137,8 @@ mod tests {
         assert_eq!(
             open(None, &mut instance),
             Launch::Open {
-                channel: Channel::chosen(None).unwrap()
+                channel: Channel::chosen(None).unwrap(),
+                serves: true,
             }
         );
     }
@@ -139,15 +150,23 @@ mod tests {
     }
 
     #[test]
-    fn a_headless_run_claims_nothing() {
+    fn a_run_that_poses_a_scene_claims_nothing_and_starts_no_server() {
         let mut instance = RecordingInstance::answering(Claim::HeldElsewhere);
         let launched = launch(&[], chosen(Some("debug")), true, &mut instance);
         assert_eq!(
             launched,
             Launch::Open {
-                channel: Channel::new("debug").unwrap()
+                channel: Channel::new("debug").unwrap(),
+                serves: false,
             }
         );
         assert!(instance.claimed.is_empty());
+    }
+
+    #[test]
+    fn a_scene_named_for_a_window_poses_it() {
+        assert!(poses(false, Some("start-failed")));
+        assert!(poses(true, None));
+        assert!(!poses(false, None));
     }
 }

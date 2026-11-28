@@ -57,8 +57,8 @@ The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-manag
 `debug` in a debug build. The app reaches the Channel's Server as the TUI does (`ManagedClientConfig::for_this_user`),
 so the two share one Server, and a development build on the `debug` Channel replaces a Server of another build there,
 the one its user works in: name a Channel of your own for any run, and stop its Server when done. The executable takes
-no argument of its own: anything Rune does not take is refused with exit code 2 before any window opens. A second launch on the same Channel hands itself to the window already open
-(`rune::single_instance`) and exits.
+no argument of its own: anything Rune does not take is refused with exit code 2 before any window opens. A second
+launch on the same Channel hands itself to the window already open (`rune::single_instance`) and exits.
 
 ## Scenes and pictures
 
@@ -66,6 +66,10 @@ A **scene** is a named state of the window: a function over [`Window`](src/windo
 [`src/scenes.rs`](src/scenes.rs). The same scenes are what `--snap` pictures and what the tests draw, so a state worth
 looking at is a scene, and a test that draws it uses it by name (`scenes::scene("mac")`). The module is compiled into
 debug and test builds only.
+
+A scene never reaches a Server. A run that names one, headless or in a window (`"$exe" --scene start-failed`, with no
+`--snap`), claims no instance and starts nothing (`launch::poses`), so the window stays as the scene set it and no
+Server on any Channel is attached to, started or replaced.
 
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The form (light or dark) is not
 part of a scene: it is `--theme` on the command line and `Env::new(dark, scale)` in a test.
@@ -122,7 +126,8 @@ test makes to state the view reads: Rune draws again only for a change it is tol
 is still reported while it animates out, with `exiting` set; a test asking what is drawn passes it over.
 
 `App::headless_runtime` builds the runtime as the executable's window is built, from `window::app`, so a test runs the
-app's real spec.
+app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
+(Cargo keeps one under `~/.cargo/git/checkouts/rune-*/<rev>/`).
 
 ### Where the window's Server comes from
 
@@ -138,8 +143,8 @@ frames.
 `tests/server.rs` runs the start against real Servers, each on a Channel of the test's own and never `debug` or the
 release Channel. Its executable is also the `shaman` the start launches: given `__server` it serves the Channel it is
 named, as `shaman __server` does, which is why it has a harness of its own (`harness = false`) answering what nextest
-and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
-(Cargo keeps one under `~/.cargo/git/checkouts/rune-*/<rev>/`).
+and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. The harness refuses any argument
+it does not take, so a run it cannot honour fails rather than passing by running nothing.
 
 ## What the crate holds to
 

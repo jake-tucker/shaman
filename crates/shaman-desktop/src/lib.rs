@@ -34,7 +34,10 @@ pub fn main() -> ExitCode {
     let launched = launch::launch(
         rune::extra_args(),
         Channel::from_environment().map_err(|error| format!("{error:#}")),
-        rune::is_headless(),
+        launch::poses(
+            rune::is_headless(),
+            rune::tooling::Args::parse().scene.as_deref(),
+        ),
         &mut os::RuneInstance,
     );
     match launched {
@@ -43,13 +46,12 @@ pub fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Launch::Leave => ExitCode::SUCCESS,
-        Launch::Open { channel } => {
+        Launch::Open { channel, serves } => {
             let (requests, received) = StartRequests::channel();
             let config = start_config(&channel);
             let window = window::Window::opening(channel, requests, os::Services::rune());
             let app = window::app(window);
-            // A headless run (Rune's `--snap`, `--tree`) pictures scenes, and starts no Server.
-            let _start = if rune::is_headless() {
+            let _start = if !serves {
                 None
             } else {
                 let handle = app.handle();
@@ -58,7 +60,9 @@ pub fn main() -> ExitCode {
                 match ServerStart::spawn(config, received, land) {
                     Ok(start) => Some(start),
                     Err(error) => {
-                        eprintln!("shaman-desktop could not start its Server's thread: {error}");
+                        eprintln!(
+                            "shaman-desktop could not start the thread its server starts on: {error}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -72,8 +76,18 @@ pub fn main() -> ExitCode {
 /// What the app starts its Server on: the Channel's directories as the TUI finds them, so the two share one Server,
 /// and the `shaman` the app carries, found from its own executable.
 fn start_config(channel: &Channel) -> anyhow::Result<StartConfig> {
-    let executable = std::env::current_exe().context("find the app's own executable")?;
+    let executable = own_executable().context("find the app's own executable")?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
     Ok(StartConfig::new(client, carried))
+}
+
+/// The app's own executable, through any link it was launched by: on macOS and Linux a link to the app's executable
+/// (one put on `PATH`, say) is not where the app is, and the `shaman` beside the link is not the one it carries.
+/// Windows launches the file itself.
+fn own_executable() -> std::io::Result<std::path::PathBuf> {
+    let executable = std::env::current_exe()?;
+    #[cfg(unix)]
+    let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+    Ok(executable)
 }

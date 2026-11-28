@@ -1,7 +1,8 @@
 //! The Server's start: finding the Channel's Server, starting the `shaman` the app carries where none is ready, and
 //! attaching to it.
 //!
-//! The start belongs to the process, not to a window (seam 3): one [`ServerStart`] runs a tokio runtime on a thread
+//! The start belongs to the process, not to a window, since the process holds only what there is one of however many
+//! windows are open, and nothing a window shows: one [`ServerStart`] runs a tokio runtime on a thread
 //! of its own, and a window asks it for a start through the [`StartRequests`] it holds. Each [`StartEvent`] crosses
 //! back to the window through the one function that lands it there, which the executable calls from
 //! `AppHandle::update` and a test calls directly. Nothing here retries by itself: a start that fails stays failed
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use shaman_managed_client::{
     ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, StartupError, StartupFailure,
+    StoppedDuringLaunch,
 };
 use tokio::sync::mpsc;
 
@@ -53,9 +55,11 @@ pub enum StartEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartFailure {
     pub cause: Cause,
-    /// Everything the start said of it, as the TUI prints it.
-    pub details: String,
-    /// The Channel's `server.log`, where there is a Channel to have one.
+    /// What the start said of it, where its cause is one the window has no sentence of its own for: shown in the
+    /// failure's disclosure and copied with it. A cause the window says in its own words keeps nothing more, since
+    /// the launcher's words for it are an engineer's (a wire that differs is told in version numbers).
+    pub error: Option<String>,
+    /// The Channel's `server.log`, where there is one to show.
     pub log: Option<PathBuf>,
     /// The last of that log, where it holds anything.
     pub log_tail: Option<String>,
@@ -66,29 +70,54 @@ pub struct StartFailure {
 pub enum Cause {
     /// There is no `shaman` where the app carries it.
     Missing { carried: PathBuf },
+    /// The app could not tell what to start its Server from: its own executable, or this user's directories.
+    Unconfigured,
     /// The connect found no Server to attach to, for a reason it names.
     Startup(StartupFailure),
-    /// Anything else, in the words of its first line.
-    Other(String),
+    /// The Channel's Server was stopped while the start was under way.
+    Stopped,
+    /// The Server attached to stopped answering before its Settings arrived.
+    Lost,
+    /// A failure the start has no name for, which [`StartFailure::error`] says.
+    Unexplained,
 }
 
 impl StartFailure {
-    fn of(error: &anyhow::Error, client: Option<&ManagedClientConfig>) -> StartFailure {
-        let cause = match error.downcast_ref::<StartupError>() {
-            Some(startup) => Cause::Startup(startup.failure()),
-            None => Cause::Other(first_line(&error.to_string())),
-        };
+    /// A start that failed for `cause` on the Channel `client` reaches, the start having said `error` of it.
+    fn new(
+        cause: Cause,
+        error: Option<String>,
+        client: Option<&ManagedClientConfig>,
+    ) -> StartFailure {
+        let log = client
+            .map(ManagedClientConfig::server_log_path)
+            .filter(|log| log.is_file());
         StartFailure {
             cause,
-            details: format!("{error:#}"),
-            log: client.map(ManagedClientConfig::server_log_path),
-            log_tail: client.and_then(ManagedClientConfig::server_log_tail),
+            error,
+            log_tail: log
+                .as_ref()
+                .and(client)
+                .and_then(ManagedClientConfig::server_log_tail),
+            log,
         }
     }
-}
 
-fn first_line(message: &str) -> String {
-    message.lines().next().unwrap_or_default().trim().to_owned()
+    /// A start that could not tell what to start from, for `error`.
+    pub(crate) fn unconfigured(error: &anyhow::Error) -> StartFailure {
+        StartFailure::new(Cause::Unconfigured, Some(format!("{error:#}")), None)
+    }
+
+    /// A connect's failure, by what it names of it.
+    pub(crate) fn of_connect(error: &anyhow::Error, client: &ManagedClientConfig) -> StartFailure {
+        if let Some(startup) = error.downcast_ref::<StartupError>() {
+            return StartFailure::new(Cause::Startup(startup.failure()), None, Some(client));
+        }
+        if error.downcast_ref::<StoppedDuringLaunch>().is_some() {
+            return StartFailure::new(Cause::Stopped, None, Some(client));
+        }
+        StartFailure::new(Cause::Unexplained, Some(format!("{error:#}")), Some(client))
+    }
 }
 
 /// What a window asks of the start.
@@ -152,7 +181,12 @@ impl ServerStart {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        land(StartEvent::Failed(StartFailure::of(&error.into(), None)));
+                        let error = format!("could not build the start's runtime: {error}");
+                        land(StartEvent::Failed(StartFailure::new(
+                            Cause::Unexplained,
+                            Some(error),
+                            None,
+                        )));
                         return;
                     }
                 };
@@ -180,7 +214,7 @@ async fn serve(
                     }
                 },
                 Err(error) => {
-                    land(StartEvent::Failed(StartFailure::of(error, None)));
+                    land(StartEvent::Failed(StartFailure::unconfigured(error)));
                     None
                 }
             };
@@ -199,40 +233,42 @@ pub async fn attach(
     land: &(dyn Fn(StartEvent) + Send + Sync),
 ) -> Result<ManagedClient, StartFailure> {
     if !config.carried.is_file() {
-        return Err(StartFailure {
-            cause: Cause::Missing {
-                carried: config.carried.clone(),
-            },
-            details: format!("There is no shaman at {}.", config.carried.display()),
-            log: Some(config.client.server_log_path()),
-            log_tail: config.client.server_log_tail(),
-        });
+        let cause = Cause::Missing {
+            carried: config.carried.clone(),
+        };
+        return Err(StartFailure::new(cause, None, Some(&config.client)));
     }
     ManagedClient::connect_reporting(config.client.clone(), |stage| {
         land(StartEvent::Stage(stage));
     })
     .await
-    .map_err(|error| StartFailure::of(&error, Some(&config.client)))
+    .map_err(|error| StartFailure::of_connect(&error, &config.client))
 }
 
-/// Lands everything the attached Server says. A stream that fails before the Server has answered fails the start.
+/// Lands everything the attached Server says. Until its Settings have arrived the start is not over, so a Server that
+/// stops, or a stream that fails or ends, before then fails the start rather than leaving the window starting.
 async fn follow(mut client: ManagedClient, config: StartConfig, land: Land) {
-    let mut answered = false;
+    let mut attached = false;
+    let failed = |cause, error| {
+        land(StartEvent::Failed(StartFailure::new(
+            cause,
+            error,
+            Some(&config.client),
+        )));
+    };
     while let Some(event) = client.next().await {
         match event {
-            ManagedEvent::Fatal(message) if !answered => {
-                let error = anyhow::anyhow!(message);
-                land(StartEvent::Failed(StartFailure::of(
-                    &error,
-                    Some(&config.client),
-                )));
-                return;
-            }
+            // The only stop a client is told of: a replacement is followed to the Server that replaces it.
+            ManagedEvent::ServerShutdown(_) if !attached => return failed(Cause::Stopped, None),
+            ManagedEvent::Fatal(message) if !attached => return failed(Cause::Lost, Some(message)),
             event => {
-                answered |= matches!(event, ManagedEvent::Connected(_));
+                attached |= matches!(event, ManagedEvent::SettingsSnapshot(_));
                 land(StartEvent::Server(Box::new(event)));
             }
         }
+    }
+    if !attached {
+        failed(Cause::Lost, None);
     }
 }
 
@@ -266,17 +302,39 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_of_no_kind_the_connect_names_is_told_in_its_first_line() {
-        let error = anyhow::anyhow!("the channel's state directory is gone\nand more besides");
-        let failure = StartFailure::of(&error, None);
+    fn a_failure_the_connect_names_keeps_none_of_its_words() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858-named").unwrap();
+        let stopped = anyhow::Error::new(StoppedDuringLaunch {
+            instance_id: uuid::Uuid::nil(),
+        });
+        let failure = StartFailure::of_connect(&stopped, &client);
+        assert_eq!((failure.cause, failure.error), (Cause::Stopped, None));
+    }
+
+    #[test]
+    fn a_failure_of_no_kind_the_connect_names_keeps_what_it_said() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858-unnamed").unwrap();
+        let error = anyhow::anyhow!("the channel's state directory is gone");
+        let failure = StartFailure::of_connect(&error, &client);
+        assert_eq!(failure.cause, Cause::Unexplained);
         assert_eq!(
-            failure.cause,
-            Cause::Other("the channel's state directory is gone".to_owned())
+            failure.error.as_deref(),
+            Some("the channel's state directory is gone")
         );
-        assert_eq!(
-            failure.details,
-            "the channel's state directory is gone\nand more besides"
-        );
-        assert_eq!(failure.log, None);
+    }
+
+    #[test]
+    fn a_log_is_offered_only_where_there_is_one() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-858-log").unwrap();
+        let failure = StartFailure::new(Cause::Unexplained, None, Some(&client));
+        assert_eq!((failure.log, failure.log_tail), (None, None));
+        std::fs::create_dir_all(client.state_dir()).unwrap();
+        std::fs::write(client.server_log_path(), "the server said this\n").unwrap();
+        let failure = StartFailure::new(Cause::Unexplained, None, Some(&client));
+        assert_eq!(failure.log, Some(client.server_log_path()));
+        assert_eq!(failure.log_tail.as_deref(), Some("the server said this"));
     }
 }
