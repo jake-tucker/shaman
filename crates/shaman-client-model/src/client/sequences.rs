@@ -70,7 +70,9 @@ impl ClientModel {
     /// remembered for the Server turned from, the Session left, the Landing's
     /// Attachments — stored on the Server turned from — left behind as plain
     /// labels after the route is left, which may have handed the Landing back
-    /// a Prompt written there, and what was asked there let go of.
+    /// a Prompt written there, and the Prompt on its way there let go of. The
+    /// Prompts it follows in Sessions there are kept, as leaving a Session for
+    /// the Landing keeps them, to settle when the reader is back.
     pub(crate) fn turn_outlook(&mut self, outlook: Outlook) -> Applied {
         self.selections.remember_landing_for(&self.outlook);
         self.turn_to(outlook);
@@ -83,7 +85,7 @@ impl ClientModel {
             LeftBehind::default()
         };
         self.block_session_events();
-        self.submissions.forget_in_flight();
+        self.submissions.forget_on_its_way();
         self.selections.resume_landing_for(&self.outlook);
         self.keys.close();
         self.clear_composer_line();

@@ -139,15 +139,19 @@ impl ClientModel {
     /// back, the open Session's draft comes home to the Landing, and the
     /// Session is left, with what was asked of it.
     ///
-    /// No Prompt this Client admitted to the open Session and followed as
-    /// pending, nor one it asked the Session to withdraw, outlives its Server:
-    /// the new one withdrew whatever still waited, or never held it. Each
-    /// goes back to the Session's draft once, by the rule a withdrawn Prompt
-    /// has, those followed in the order admitted, ahead of the draft
-    /// coming home, so the reader finds it there and nothing is sent again by
-    /// itself. The Session is left unread, so nothing reads what the new
-    /// Server holds of it. Those followed in the Client's own Server's other
-    /// Sessions are settled as each is next read.
+    /// Where the open Session is the Client's own Server's, no Prompt this
+    /// Client admitted to it and followed as pending, nor one it asked it to
+    /// withdraw, outlives that Server: the new one withdrew whatever still
+    /// waited, or never held it. Each goes back to the Session's draft once,
+    /// by the rule a withdrawn Prompt has, those followed in the order
+    /// admitted, ahead of the draft coming home, so the reader finds it there
+    /// and nothing is sent again by itself. The Session is left unread, so
+    /// nothing reads what the new Server holds of it. Those followed in the
+    /// Client's own Server's other Sessions are settled as each is next read.
+    ///
+    /// Where it is a Remote's, it is left all the same, but its Server was not
+    /// the one replaced: the Prompts followed there are kept, still waiting
+    /// for all this Client knows, to settle as that Session is next read.
     fn server_replaced(
         &mut self,
         worktree_intended: bool,
@@ -167,7 +171,6 @@ impl ClientModel {
             }
             self.drafts.recover_session_to_landing(reference.clone());
             self.drop_view(reference);
-            self.submissions.forget_followed_to(reference);
         }
         let (_, left_claim) = self.leave_session();
         self.selections.forget_session_selections();
@@ -207,10 +210,13 @@ impl ClientModel {
     }
 
     /// Everything held for a Remote whose Pairing has ended: its recovery is
-    /// past, and the Landing's selection remembered there is forgotten.
+    /// past, and the Landing's selection remembered there and the Prompts
+    /// held waiting in its Sessions are forgotten, since none will be read
+    /// again.
     pub(crate) fn end_pairing(&mut self, outlook: &Outlook) {
         self.end_recovery(outlook);
         self.forget_landing_selection(outlook);
+        self.submissions.forget_origin(outlook);
     }
 
     /// The Remote the Outlook is turned toward failed for good, which the

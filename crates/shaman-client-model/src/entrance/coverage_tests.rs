@@ -502,8 +502,11 @@ fn a_deleted_session_lets_go_of_every_steer_and_refusal_asked_of_it() {
     assert!(!model.drafts().holds(&DraftKey::Session(reference)));
 }
 
+/// Turning the Outlook away and back leaves the Session as going to the
+/// Landing does, and keeps the steers followed there, as that does, to settle
+/// when the Session is next read.
 #[test]
-fn turning_the_outlook_lets_go_of_the_steers_followed_on_the_server_turned_from() {
+fn turning_the_outlook_keeps_the_steers_followed_on_the_server_turned_from() {
     let session = snapshot();
     let mut model = open_on(&session);
     write(&mut model, "A steer");
@@ -525,7 +528,14 @@ fn turning_the_outlook_lets_go_of_the_steers_followed_on_the_server_turned_from(
     act(&mut model, ReaderAct::TurnOutlook(studio()));
     act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
 
-    assert!(model.pending_prompts(session.session.id).is_empty());
+    assert_eq!(
+        model
+            .pending_prompts(session.session.id)
+            .iter()
+            .map(|pending| pending.prompt.id)
+            .collect::<Vec<_>>(),
+        vec![steer.prompt.id]
+    );
 }
 
 /// A settled Turn holding a Command that ran to its end, at an Activity of

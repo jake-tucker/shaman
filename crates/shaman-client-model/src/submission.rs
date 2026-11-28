@@ -19,7 +19,7 @@
 //! it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -203,15 +203,12 @@ struct DeferredRefusal {
     prompt: InitialPrompt,
 }
 
-/// A Prompt one client has asked a Session to withdraw and owes the reader
-/// back.
+/// A Prompt one client has asked a Session to withdraw, which it owes the
+/// reader back once the Session has.
 #[derive(Clone, Debug)]
-struct HeldPrompt {
+struct OwedWithdrawal {
     session: SessionReference,
     prompt: InitialPrompt,
-    /// Whether its Server has gone away since its Session was last read
-    /// afresh, as [`FollowedPrompt::server_gone_since_read`] says.
-    server_gone_since_read: bool,
 }
 
 /// A Prompt this Client admitted to a Session, followed until the Session
@@ -225,13 +222,48 @@ struct FollowedPrompt {
     /// The delivery it was admitted under. A queued one promoted since is
     /// drawn as a steer from what its Session reports, not from here.
     delivery: PromptDelivery,
-    /// Whether the Server it was admitted to has gone away since its Session
-    /// was last read afresh: stopped, or no longer answering, which may or
-    /// may not have been a stop. A stop withdraws every Prompt still waiting
-    /// (ADR 0029), and a crash may lose one storage had not yet taken, so the
-    /// next fresh reading that finds it withdrawn or not held at all gives it
-    /// back.
-    server_gone_since_read: bool,
+}
+
+/// Which Sessions' Servers have gone away since each was last read afresh:
+/// stopped, or no longer answering, which may or may not have been a stop. A
+/// stop withdraws every Prompt still waiting (ADR 0029), and a crash may lose
+/// one storage had not yet taken, so the next fresh reading of such a Session
+/// that finds a Prompt this Client holds waiting withdrawn, or not held at
+/// all, gives it back. Kept by Origin and Session rather than on each Prompt,
+/// so a Prompt this Client comes to hold after it heard of the loss, found
+/// admitted or asked to withdraw in the meantime, is judged by the same
+/// reading as the rest.
+#[derive(Clone, Debug, Default)]
+struct Losses {
+    /// The Origins whose Server has gone away at least once.
+    gone: HashSet<Outlook>,
+    /// The Sessions of those Origins read afresh since their Server last
+    /// went away.
+    read_since: HashSet<SessionReference>,
+}
+
+impl Losses {
+    fn note(&mut self, origin: &Outlook) {
+        self.gone.insert(origin.clone());
+        self.read_since.retain(|session| session.origin != *origin);
+    }
+
+    fn read_afresh(&mut self, session: &SessionReference) {
+        if self.gone.contains(&session.origin) {
+            self.read_since.insert(session.clone());
+        }
+    }
+
+    /// Whether `session`'s Server went away since the Session was last read
+    /// afresh.
+    fn unread_since_loss(&self, session: &SessionReference) -> bool {
+        self.gone.contains(&session.origin) && !self.read_since.contains(session)
+    }
+
+    fn forget(&mut self, origin: &Outlook) {
+        self.gone.remove(origin);
+        self.read_since.retain(|session| session.origin != *origin);
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -276,7 +308,9 @@ pub(crate) struct Submissions {
     /// The undelivered Prompts this client asked a Session to withdraw. Their
     /// text is this reader's to get back, which is why it is remembered here
     /// rather than derived from a Session every viewer reads the same.
-    withdrawing: Vec<HeldPrompt>,
+    withdrawing: Vec<OwedWithdrawal>,
+    /// Which Sessions' Servers have gone away since each was last read.
+    losses: Losses,
     /// A refusal owed to the Landing rather than to whatever the reader has
     /// since opened. A creation the reader walked away from still answers, and
     /// its answer belongs where the draft it hands back is: both wait here
@@ -556,7 +590,7 @@ impl Submissions {
             .pending
             .take()
             .expect("the settling submission was just observed");
-        self.follow(&pending.target, &pending.prompt, Some(session));
+        self.follow_reported(&pending.target, &pending.prompt, session);
         Some(pending)
     }
 
@@ -583,7 +617,9 @@ impl Submissions {
             .pending
             .take()
             .expect("detached pending submission was just observed");
-        self.follow(&pending.target, &pending.prompt, None);
+        if let SubmissionTarget::AdmitPrompt(session, delivery) = &pending.target {
+            self.follow(session, &pending.prompt, *delivery);
+        }
         Some(pending)
     }
 
@@ -619,32 +655,36 @@ impl Submissions {
     }
 
     /// Lets go of every Prompt followed to `session`.
-    pub(crate) fn forget_followed_to(&mut self, session: &SessionReference) {
+    fn forget_followed_to(&mut self, session: &SessionReference) {
         self.followed
             .retain(|followed| &followed.session != session);
     }
 
-    /// Lets go of the Prompt on its way and every Prompt followed.
-    pub(crate) fn forget_in_flight(&mut self) {
+    /// Lets go of the Prompt on its way. The Prompts followed are kept: each
+    /// is keyed by the Session it waits in, Origin and all, and settles as
+    /// that Session is next read, wherever the reader has been meanwhile.
+    pub(crate) fn forget_on_its_way(&mut self) {
         self.pending = None;
-        self.followed.clear();
     }
 
-    /// Follows `prompt`, admitted to `target`, where that is a Session's, or
-    /// one that began `created`, the Session its creation made, which is
-    /// waiting to begin its first Turn as any Prompt sent to steer an idle
-    /// Session does.
+    /// Lets go of everything held of `origin`, whose Pairing has ended, so
+    /// none of its Sessions will be read again.
+    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+        self.followed
+            .retain(|followed| followed.session.origin != *origin);
+        self.withdrawing
+            .retain(|awaited| awaited.session.origin != *origin);
+        self.losses.forget(origin);
+    }
+
+    /// Follows `prompt`, admitted to `session` as `delivery`, where it is not
+    /// followed already.
     fn follow(
         &mut self,
-        target: &SubmissionTarget,
+        session: &SessionReference,
         prompt: &InitialPrompt,
-        created: Option<&SessionReference>,
+        delivery: PromptDelivery,
     ) {
-        let (session, delivery) = match (target, created) {
-            (SubmissionTarget::AdmitPrompt(session, delivery), _) => (session, *delivery),
-            (SubmissionTarget::CreateSession, Some(created)) => (created, PromptDelivery::Steer),
-            (SubmissionTarget::CreateSession, None) => return,
-        };
         if self
             .followed
             .iter()
@@ -656,8 +696,27 @@ impl Submissions {
             session: session.clone(),
             prompt: prompt.clone(),
             delivery,
-            server_gone_since_read: false,
         });
+    }
+
+    /// Follows `prompt`, sent to `target` and found admitted in `reported_in`:
+    /// a Prompt that asked for a Session began the Session it is found in,
+    /// waiting to begin its first Turn as any Prompt sent to steer an idle
+    /// Session does.
+    fn follow_reported(
+        &mut self,
+        target: &SubmissionTarget,
+        prompt: &InitialPrompt,
+        reported_in: &SessionReference,
+    ) {
+        match target {
+            SubmissionTarget::AdmitPrompt(session, delivery) => {
+                self.follow(session, prompt, *delivery);
+            }
+            SubmissionTarget::CreateSession => {
+                self.follow(reported_in, prompt, PromptDelivery::Steer);
+            }
+        }
     }
 
     /// Whether this Client wrote `prompt_id`, which it admitted to `session`.
@@ -669,18 +728,15 @@ impl Submissions {
 
     /// The Server of `origin` has gone away, stopped or no longer answering:
     /// what this Client holds waiting there may not have outlived it, which
-    /// the next fresh reading of its Session says.
+    /// the next fresh reading of each of its Sessions says.
     pub(crate) fn note_server_gone(&mut self, origin: &Outlook) {
-        for followed in &mut self.followed {
-            if followed.session.origin == *origin {
-                followed.server_gone_since_read = true;
-            }
-        }
-        for awaited in &mut self.withdrawing {
-            if awaited.session.origin == *origin {
-                awaited.server_gone_since_read = true;
-            }
-        }
+        self.losses.note(origin);
+    }
+
+    /// `session` was read afresh, and what this Client holds waiting there
+    /// has been settled against that reading.
+    pub(crate) fn read_afresh(&mut self, session: &SessionReference) {
+        self.losses.read_afresh(session);
     }
 
     /// Lets go of every Prompt followed to `session`, and of every withdrawal
@@ -722,10 +778,9 @@ impl Submissions {
         {
             return;
         }
-        self.withdrawing.push(HeldPrompt {
+        self.withdrawing.push(OwedWithdrawal {
             session: session.clone(),
             prompt,
-            server_gone_since_read: false,
         });
     }
 
@@ -750,13 +805,15 @@ impl Submissions {
             .pending
             .take()
             .expect("pending submission was just observed");
-        self.follow(&pending.target, &pending.prompt, Some(session));
+        self.follow_reported(&pending.target, &pending.prompt, session);
         Some(pending)
     }
 
-    /// Takes each refused Prompt `snapshot` holds after all, following each.
+    /// Takes each refused Prompt `snapshot`, `session`, holds after all,
+    /// following each there.
     pub(crate) fn take_reported_refusals(
         &mut self,
+        session: &SessionReference,
         snapshot: &SessionSnapshot,
     ) -> Vec<FailedSubmission> {
         let reported = self
@@ -776,7 +833,7 @@ impl Submissions {
                 .failed
                 .remove(&prompt_id)
                 .expect("failed submission identity was just observed");
-            self.follow(&failed.target, &failed.prompt, None);
+            self.follow_reported(&failed.target, &failed.prompt, session);
             taken.push(failed);
         }
         taken
@@ -812,37 +869,25 @@ impl Submissions {
         snapshot: &SessionSnapshot,
         fresh: bool,
     ) -> Vec<InitialPrompt> {
-        let mut returned = Vec::new();
+        let stranded = fresh && self.losses.unread_since_loss(session);
         let withdrawing = &self.withdrawing;
-        self.followed.retain_mut(|followed| {
-            if &followed.session != session {
-                return true;
-            }
-            let stranded = followed.server_gone_since_read && fresh;
-            let owed = match snapshot
-                .prompts
-                .iter()
-                .find(|prompt| prompt.id == followed.prompt.id)
-            {
-                Some(prompt) if prompt.status == PromptStatus::Pending => {
-                    if fresh {
-                        followed.server_gone_since_read = false;
-                    }
-                    return true;
-                }
-                Some(Prompt {
-                    withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
-                    ..
-                }) => true,
-                Some(prompt) => stranded && prompt.status == PromptStatus::Cancelled,
-                None => stranded,
-            };
-            if owed && !awaits_withdrawal(withdrawing, followed.prompt.id) {
-                returned.push(followed.prompt.clone());
-            }
-            false
-        });
-        returned
+        settle_held(
+            &mut self.followed,
+            |followed| (&followed.session, &followed.prompt),
+            session,
+            snapshot,
+            |followed, reading| {
+                let owed = match reading {
+                    Some(Prompt {
+                        withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
+                        ..
+                    }) => true,
+                    Some(prompt) => stranded && prompt.status == PromptStatus::Cancelled,
+                    None => stranded,
+                };
+                owed && !awaits_withdrawal(withdrawing, followed.prompt.id)
+            },
+        )
     }
 
     /// Lets go of each withdrawal owed from `session` its `snapshot` has
@@ -856,32 +901,18 @@ impl Submissions {
         snapshot: &SessionSnapshot,
         fresh: bool,
     ) -> Vec<InitialPrompt> {
-        let mut returned = Vec::new();
-        self.withdrawing.retain_mut(|awaited| {
-            if &awaited.session != session {
-                return true;
-            }
-            let owed = match snapshot
-                .prompts
-                .iter()
-                .find(|prompt| prompt.id == awaited.prompt.id)
-            {
-                Some(prompt) if prompt.status == PromptStatus::Pending => {
-                    if fresh {
-                        awaited.server_gone_since_read = false;
-                    }
-                    return true;
-                }
+        let stranded = fresh && self.losses.unread_since_loss(session);
+        settle_held(
+            &mut self.withdrawing,
+            |awaited| (&awaited.session, &awaited.prompt),
+            session,
+            snapshot,
+            |_, reading| match reading {
                 Some(prompt) => prompt.status == PromptStatus::Cancelled,
-                // Gone from the Session as a stop lost it from storage.
-                None => awaited.server_gone_since_read && fresh,
-            };
-            if owed {
-                returned.push(awaited.prompt.clone());
-            }
-            false
-        });
-        returned
+                // Gone from the Session, as a crash lost it from storage.
+                None => stranded,
+            },
+        )
     }
 
     /// The steers this Client sent `session` and follows, in the order sent,
@@ -915,8 +946,36 @@ impl Submissions {
     }
 }
 
+/// Lets go of each of `held` waiting in `session`, as `waits_in` reads it,
+/// that `snapshot` no longer holds waiting, and answers, in their order,
+/// those `owed` says go back to the reader, given how `snapshot` reads each.
+fn settle_held<T>(
+    held: &mut Vec<T>,
+    waits_in: impl Fn(&T) -> (&SessionReference, &InitialPrompt),
+    session: &SessionReference,
+    snapshot: &SessionSnapshot,
+    owed: impl Fn(&T, Option<&Prompt>) -> bool,
+) -> Vec<InitialPrompt> {
+    let mut returned = Vec::new();
+    held.retain(|entry| {
+        let (waiting_in, prompt) = waits_in(entry);
+        if waiting_in != session {
+            return true;
+        }
+        let reading = snapshot.prompts.iter().find(|read| read.id == prompt.id);
+        if reading.is_some_and(|read| read.status == PromptStatus::Pending) {
+            return true;
+        }
+        if owed(entry, reading) {
+            returned.push(prompt.clone());
+        }
+        false
+    });
+    returned
+}
+
 /// Whether `prompt_id` is one of the withdrawals `withdrawing` holds owed.
-fn awaits_withdrawal(withdrawing: &[HeldPrompt], prompt_id: PromptId) -> bool {
+fn awaits_withdrawal(withdrawing: &[OwedWithdrawal], prompt_id: PromptId) -> bool {
     withdrawing
         .iter()
         .any(|awaited| awaited.prompt.id == prompt_id)

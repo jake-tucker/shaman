@@ -61,6 +61,19 @@ fn lose_local_server(model: &mut ClientModel) {
     );
 }
 
+/// The Client's own Server answers as an instance it has not heard before,
+/// which replaces whatever it heard before that.
+fn connect_to_a_new_instance(model: &mut ClientModel) -> crate::entrance::Applied {
+    apply(
+        model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
+            worktree_intended: false,
+            moment: moment(),
+        },
+    )
+}
+
 /// `session` as the next Server reads it: idle, its Turn failed, and every
 /// Prompt still waiting withdrawn as cancelled with no reason named.
 fn as_restored(session: &SessionSnapshot) -> SessionSnapshot {
@@ -382,24 +395,10 @@ fn a_prompt_interrupted_and_withdrawn_at_a_stop_comes_back_once() {
 #[test]
 fn a_prompt_interrupted_and_lost_to_a_replacement_comes_back_once() {
     let (mut model, _, key) = interrupted_before_the_stop();
-    apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    connect_to_a_new_instance(&mut model);
     let before = handed_back(&model, &key);
 
-    apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    connect_to_a_new_instance(&mut model);
 
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Go");
     assert_eq!(
@@ -486,25 +485,11 @@ fn a_prompt_given_back_after_a_stop_keeps_the_attachment_it_binds() {
 fn a_replaced_server_gives_back_the_prompts_waiting_in_the_session_it_ends() {
     let session = working();
     let mut model = open_on(&session);
-    apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    connect_to_a_new_instance(&mut model);
     let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
     admit(&mut model, &held, "Steering", PromptDelivery::Steer);
 
-    let applied = apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    let applied = connect_to_a_new_instance(&mut model);
 
     assert!(applied.ended.is_some(), "the Session is left");
     assert_eq!(
@@ -519,26 +504,12 @@ fn a_replaced_server_gives_back_the_prompts_waiting_in_the_session_it_ends() {
 fn a_replaced_server_leaves_a_draft_being_written_and_sets_its_prompts_in_history() {
     let session = working();
     let mut model = open_on(&session);
-    apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    connect_to_a_new_instance(&mut model);
     admit(&mut model, &session, "Queued", PromptDelivery::Queue);
     write(&mut model, "Half written");
     let before = handed_back(&model, &draft_key(&model, &session));
 
-    apply(
-        &mut model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
-            moment: moment(),
-        },
-    );
+    connect_to_a_new_instance(&mut model);
 
     assert_eq!(model.drafts().text(&DraftKey::Landing), "Half written");
     assert_eq!(handed_back(&model, &DraftKey::Landing), before + 1);
@@ -623,5 +594,154 @@ fn a_remote_that_stopped_gives_back_what_it_withdrew_to_the_client_that_stayed()
         handed_back(&model, &key),
         before + 1,
         "the first is not given back"
+    );
+}
+
+/// A Prompt still on its way when the loss is heard of, which the next Server
+/// stored and withdrew: found admitted and withdrawn in the same reading, it
+/// is this Client's own to give back like any it followed already.
+#[test]
+fn a_prompt_on_its_way_at_the_loss_and_withdrawn_comes_back() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    write(&mut model, "Racing the stop");
+    let prompt = match submit(&mut model, PromptDelivery::Queue).transition {
+        ClientTransition::AdmitPrompt { request, .. } => request.prompt,
+        other => panic!("expected an admission, got {other:?}"),
+    };
+
+    lose_local_server(&mut model);
+    let held = holding(
+        &session,
+        &prompt,
+        PromptDelivery::Queue,
+        PromptStatus::Pending,
+    );
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Racing the stop");
+}
+
+/// The same Prompt refused on its way, its text restored to the composer, and
+/// found stored and withdrawn by the next Server: finding it admitted after
+/// all takes the restored text away, and its withdrawal gives it back.
+#[test]
+fn a_prompt_refused_at_the_loss_and_withdrawn_stays_in_the_composer() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    write(&mut model, "Racing the stop");
+    let prompt = match submit(&mut model, PromptDelivery::Queue).transition {
+        ClientTransition::AdmitPrompt { request, .. } => request.prompt,
+        other => panic!("expected an admission, got {other:?}"),
+    };
+    let reference = model.in_outlook(session.session.id);
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmissionFailed {
+            session: reference,
+            prompt_id: prompt.id,
+            error: "the server went away".to_owned(),
+        },
+    );
+    assert_eq!(model.drafts().text(&key), "Racing the stop");
+
+    lose_local_server(&mut model);
+    let held = holding(
+        &session,
+        &prompt,
+        PromptDelivery::Queue,
+        PromptStatus::Pending,
+    );
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Racing the stop");
+}
+
+/// An interrupt the reader confirms while the Server does not answer, and a
+/// next Server that does not hold the Prompt it would have withdrawn: the
+/// withdrawal never lands, and the Prompt comes back once all the same.
+#[test]
+fn a_prompt_interrupted_during_the_outage_and_lost_comes_back_once() {
+    let mut session = snapshot();
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (_, held) = admit(&mut model, &session, "Go", PromptDelivery::Steer);
+    let before = handed_back(&model, &key);
+
+    lose_local_server(&mut model);
+    let moment = moment();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::RequestInterrupt(moment),
+    );
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::ConfirmInterrupt(moment),
+    );
+    let mut restored = as_restored(&held);
+    restored.prompts.clear();
+    land(&mut model, &restored);
+
+    assert_eq!(model.drafts().text(&key), "Go");
+    assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
+}
+
+/// Turning the Outlook away and back is leaving the Session as going to the
+/// Landing is: what this Client followed there settles when it is next read.
+#[test]
+fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next_read() {
+    let mut model = crate::fixtures::model();
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio()),
+    );
+    let session = working();
+    let reference = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(reference.clone()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            moment: moment(),
+        },
+    );
+    let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
+
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::Recovering(recovering(1)),
+    );
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(shaman_protocol::Outlook::Local),
+    );
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio()),
+    );
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(reference.clone()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(as_restored(&held)),
+            moment: moment(),
+        },
+    );
+
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(reference)),
+        "Queued there"
     );
 }

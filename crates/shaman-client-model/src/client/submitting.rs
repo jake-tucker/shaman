@@ -661,6 +661,9 @@ impl ClientModel {
         let fresh = taken.hydrated.is_some();
         self.reconcile_followed_prompts(fresh);
         self.reconcile_withdrawn_prompts(fresh);
+        if fresh && let Some(session) = self.open.reference().cloned() {
+            self.submissions.read_afresh(&session);
+        }
         self.forget_delivered_drafts();
     }
 
@@ -687,8 +690,8 @@ impl ClientModel {
         else {
             return;
         };
-        let destination = DraftKey::Session(session);
-        for failed in self.submissions.take_reported_refusals(snapshot) {
+        let destination = DraftKey::Session(session.clone());
+        for failed in self.submissions.take_reported_refusals(&session, snapshot) {
             if self.drafts.late_admission_reconciled(
                 failed.source,
                 destination.clone(),
