@@ -359,6 +359,12 @@ impl ScriptedCodex {
         &self.executable
     }
 
+    /// Where everything the runtime sent the app-server is written, a line
+    /// a request.
+    pub fn log(&self) -> &std::path::Path {
+        &self.log
+    }
+
     pub async fn wait_for_method(&self, expected: &str) {
         self.wait_for_method_count(expected, 1).await;
     }
