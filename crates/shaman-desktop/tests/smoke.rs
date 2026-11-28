@@ -1,0 +1,82 @@
+//! The smoke: the debug executable pictures every scene in each form through the platform's own GPU backend (Metal,
+//! D3D12 or Vulkan), which no headless test reaches. Each must exit 0 and write a picture that is not blank. No picture
+//! is compared with another; they are kept for a person or an agent to look at.
+//!
+//! Ignored by default, since it needs a GPU adapter (on Linux without one, `mesa-vulkan-drivers`). Run it with
+//! `cargo nextest run -p shaman-desktop --run-ignored only -E 'binary(smoke)'`; `SHAMAN_DESKTOP_PICTURES=<dir>` keeps the pictures
+//! there, as `desktop.yml` does.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const EXE: &str = env!("CARGO_BIN_EXE_shaman-desktop");
+
+fn scenes() -> Vec<String> {
+    let output = Command::new(EXE)
+        .arg("--list-scenes")
+        .output()
+        .expect("the executable starts");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let scenes: Vec<String> = String::from_utf8(output.stdout)
+        .expect("scene names are text")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!scenes.is_empty(), "the executable lists its scenes");
+    scenes
+}
+
+/// Whether a picture holds more than one colour.
+fn is_blank(picture: &Path) -> bool {
+    let file = std::fs::File::open(picture).expect("the picture was written");
+    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .expect("a PNG");
+    let mut pixels = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("a picture that fits in memory")
+    ];
+    let frame = reader.next_frame(&mut pixels).expect("its pixels");
+    let pixels = &pixels[..frame.buffer_size()];
+    let width = frame.color_type.samples() * usize::from(frame.bit_depth as u8).div_ceil(8);
+    let mut each = pixels.chunks_exact(width);
+    let first = each.next().expect("a picture with pixels");
+    each.all(|pixel| pixel == first)
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; desktop.yml runs it"]
+fn every_scene_is_pictured_in_each_form() {
+    let kept = std::env::var_os("SHAMAN_DESKTOP_PICTURES").map(PathBuf::from);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = kept.unwrap_or_else(|| scratch.path().to_owned());
+    std::fs::create_dir_all(&dir).unwrap();
+    for scene in scenes() {
+        for form in ["light", "dark"] {
+            let picture = dir.join(format!("{scene}-{form}.png"));
+            let output = Command::new(EXE)
+                .args(["--snap"])
+                .arg(&picture)
+                .args(["--scene", &scene, "--theme", form, "--scale", "2"])
+                .output()
+                .expect("the executable starts");
+            assert!(
+                output.status.success(),
+                "{scene} in {form} exited {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !is_blank(&picture),
+                "{scene} in {form} is blank: {}",
+                picture.display()
+            );
+        }
+    }
+}
