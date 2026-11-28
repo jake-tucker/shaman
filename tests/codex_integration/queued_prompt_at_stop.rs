@@ -1,8 +1,8 @@
 //! Prompts waiting behind a working Turn when a real `shaman __server` process
 //! running a scripted Codex stops, each way a process can: killed outright,
 //! killed at the moment of an admission, signalled, stopped by its reader, and
-//! replaced (#804, ADR 0029). The cases themselves, and the probe they come from, are the shared ones in
-//! [`crate::support::queued_at_stop`].
+//! replaced (#804, ADR 0029). The cases themselves, and the probe they come
+//! from, are the shared ones in [`crate::support::queued_at_stop`].
 
 use crate::codex_integration::support::ScriptedCodex;
 use crate::support::queued_at_stop::{

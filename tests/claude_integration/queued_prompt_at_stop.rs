@@ -1,8 +1,17 @@
 //! Prompts waiting behind a working Turn when a real `shaman __server` process
 //! running a scripted Claude stops, each way a process can: killed outright,
 //! killed at the moment of an admission, signalled, stopped by its reader, and
-//! replaced (#804, ADR 0029). The cases themselves, and the probe they come from, are the shared ones in
-//! [`crate::support::queued_at_stop`].
+//! replaced (#804, ADR 0029). The cases themselves, and the probe they come
+//! from, are the shared ones in [`crate::support::queued_at_stop`].
+//!
+//! The probe's control, a steer left waiting on the Agent at the stop, is not
+//! run here, because no scripted Claude can hold a steer waiting: the adapter
+//! writes a steer to the running loop's stdin as another user message, and
+//! once that write is done the Session records the steer delivered
+//! (`steer_turn` in `src/provider/claude/session.rs`, and the steer's
+//! delivery in `src/provider/orchestration.rs`). Under Claude a steer waits
+//! only in the instant before it is written, which no test can stop a Server
+//! in.
 
 use crate::claude_integration::support::{
     CLAUDE_MODELS, ScriptedClaude, crashing_errand_preamble, discovery_arms, interrupt_arm,

@@ -11,9 +11,11 @@
 //! A suite supplies a [`Host`], which starts and stops the Server — a real
 //! `shaman __server` process, [`process::ProcessHost`], on Unix — and an
 //! Agent scripted, through [`marked`], to hold open the Turn of any Prompt
-//! carrying [`HOLD`], to leave unanswered a steer carrying [`UNANSWERED`],
-//! and to complete every other Turn at once, writing everything it was sent
-//! to a log the case reads.
+//! carrying [`HOLD`] and to complete every other Turn at once, writing
+//! everything it was sent to a log the case reads. A suite that runs the
+//! control scripts its Agent to leave unanswered a steer carrying
+//! [`UNANSWERED`]; Claude's suite does not run it, since its adapter records
+//! a steer delivered as soon as it is written, as that suite's file says.
 
 use std::{future::Future, path::Path, time::Duration};
 
@@ -200,55 +202,21 @@ pub async fn queued_prompts_do_not_outlive_their_server(
     reading: Reading,
 ) {
     let (first, session_id) = working_session(host, workspace).await;
-    let picture = uploaded(&first, png(2, 2)).await;
-    let mut queued = Vec::new();
-    for (index, text) in QUEUED.into_iter().enumerate() {
-        let mut queuing = prompt(text);
-        if index == 1 {
-            queuing.text = format!("{text} {PICTURE}");
-            queuing.attachments = vec![bound(&picture, &queuing.text, PICTURE)];
-        }
-        queued.push(queuing.clone());
-        assert_eq!(
-            admit(&first, session_id, queuing, PromptDelivery::Queue).await,
-            reqwest::StatusCode::CREATED,
-            "queue {text}"
-        );
-    }
-    let queued_ids = queued.iter().map(|prompt| prompt.id).collect::<Vec<_>>();
+    let queued = queue_behind_the_working_turn(&first, session_id).await;
+    let ids = queued.iter().map(|prompt| prompt.id).collect::<Vec<_>>();
 
-    host.stop(stop, &queued_ids).await;
-    let mut next = host.start().await;
-    if reading == Reading::LeftUnread {
-        let listed = list(&next).await;
-        let summary = listed
-            .iter()
-            .find_map(|item| item.readable().filter(|s| s.session.id == session_id))
-            .expect("the unread Session is listed");
-        assert_eq!(
-            summary.session.working_since, None,
-            "a listing never reports work no process is doing"
-        );
-        host.stop(Stop::Manual, &[]).await;
-        for id in &queued_ids {
-            assert_eq!(
-                host.stored_status(*id),
-                Some(PromptStatus::Pending),
-                "a Server that never read the Session left its Prompts as they were"
-            );
-        }
-        next = host.start().await;
-    }
-
+    host.stop(stop, &ids).await;
+    let next = start_and_read_after(host, session_id, &ids, reading).await;
     let restored = read(&next, session_id).await;
-    assert_withdrawn(&restored, &queued_ids, stop);
-    if let Some(with_picture) = restored
+    assert_withdrawn(&restored, &ids, stop);
+    let with_picture = &queued[1];
+    if let Some(read) = restored
         .prompts
         .iter()
-        .find(|prompt| prompt.id == queued_ids[1])
+        .find(|prompt| prompt.id == with_picture.id)
     {
         assert_eq!(
-            with_picture.attachments, queued[1].attachments,
+            read.attachments, with_picture.attachments,
             "the withdrawn Prompt keeps the picture it binds"
         );
     }
@@ -260,13 +228,95 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         "the Server begins no Turn by itself"
     );
 
-    // Each act a reader might take on what the probe found still waiting: a
-    // cancel finds it cancelled already, and a promotion ("Steer now") is
-    // refused rather than leaving it waiting as a steer to be lost.
-    let [cancelled, promoted] = [queued_ids[0], queued_ids[1]];
+    withdrawn_prompts_answer_as_withdrawn(&next, &restored, ids[0], ids[1]).await;
+    the_readers_own_prompts_alone_begin_turns(
+        &next,
+        session_id,
+        agent_log,
+        &ids,
+        turns_after_the_stop,
+    )
+    .await;
+    host.stop(Stop::Manual, &[]).await;
+}
+
+/// Queues [`QUEUED`] behind the working Turn of `session_id`, the second
+/// carrying an uploaded picture, and answers them in the order queued.
+async fn queue_behind_the_working_turn(
+    descriptor: &RuntimeDescriptor,
+    session_id: SessionId,
+) -> Vec<InitialPrompt> {
+    let picture = uploaded(descriptor, png(2, 2)).await;
+    let [first, second] = QUEUED;
+    let plain = prompt(first);
+    let mut with_picture = prompt(&format!("{second} {PICTURE}"));
+    with_picture.attachments = vec![bound(&picture, &with_picture.text, PICTURE)];
+    for queuing in [&plain, &with_picture] {
+        assert_eq!(
+            admit(
+                descriptor,
+                session_id,
+                queuing.clone(),
+                PromptDelivery::Queue
+            )
+            .await,
+            reqwest::StatusCode::CREATED,
+            "queue {}",
+            queuing.text
+        );
+    }
+    vec![plain, with_picture]
+}
+
+/// Starts the next Server and answers it, having first, where `reading`
+/// says, let a whole Server come and go that only lists `session_id` and
+/// leaves `waiting` stored as they were.
+async fn start_and_read_after(
+    host: &mut impl Host,
+    session_id: SessionId,
+    waiting: &[PromptId],
+    reading: Reading,
+) -> RuntimeDescriptor {
+    let next = host.start().await;
+    if reading == Reading::AtOnce {
+        return next;
+    }
+    let listed = list(&next).await;
+    let summary = listed
+        .iter()
+        .find_map(|item| item.readable().filter(|s| s.session.id == session_id))
+        .expect("the unread Session is listed");
+    assert_eq!(
+        summary.session.working_since, None,
+        "a listing never reports work no process is doing"
+    );
+    host.stop(Stop::Manual, &[]).await;
+    for id in waiting {
+        assert_eq!(
+            host.stored_status(*id),
+            Some(PromptStatus::Pending),
+            "a Server that never read the Session left its Prompts as they were"
+        );
+    }
+    host.start().await
+}
+
+/// Each act a reader might take on what the probe found still waiting: a
+/// cancel of `cancelled` finds it cancelled already, a promotion ("Steer
+/// now") of `promoted` is refused rather than leaving it waiting as a steer
+/// to be lost, and an interrupt finds nothing to interrupt.
+async fn withdrawn_prompts_answer_as_withdrawn(
+    next: &RuntimeDescriptor,
+    restored: &SessionSnapshot,
+    cancelled: PromptId,
+    promoted: PromptId,
+) {
+    let session_id = restored.session.id;
+    // A crash at admission may have lost it, and then there is nothing to
+    // cancel.
     if restored.prompts.iter().any(|prompt| prompt.id == cancelled) {
         let cancel = request(
-            &next,
+            next,
             reqwest::Method::POST,
             &format!("/v1/sessions/{session_id}/prompts/{cancelled}/cancel"),
         )
@@ -280,7 +330,7 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         );
     }
     let promote = request(
-        &next,
+        next,
         reqwest::Method::POST,
         &format!("/v1/sessions/{session_id}/prompts/{promoted}/promote"),
     )
@@ -292,7 +342,7 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         "a withdrawn Prompt is not promoted: {}",
         promote.status()
     );
-    let unmoved = read(&next, session_id).await;
+    let unmoved = read(next, session_id).await;
     assert!(
         !unmoved
             .prompts
@@ -302,7 +352,7 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         unmoved.prompts
     );
     let interrupted = request(
-        &next,
+        next,
         reqwest::Method::POST,
         &format!("/v1/sessions/{session_id}/interrupt"),
     )
@@ -314,9 +364,18 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         reqwest::StatusCode::CONFLICT,
         "nothing waits to be interrupted"
     );
+}
 
-    // The reader's own Prompts begin Turns, and nothing withdrawn follows
-    // either of them.
+/// The reader sends a Prompt and queues another, and each begins a Turn of
+/// its own, which nothing withdrawn, `withdrawn`, follows: the Agent is never
+/// sent one, and none stands in the Transcript.
+async fn the_readers_own_prompts_alone_begin_turns(
+    next: &RuntimeDescriptor,
+    session_id: SessionId,
+    agent_log: &Path,
+    withdrawn: &[PromptId],
+    turns_after_the_stop: usize,
+) {
     for (text, delivery) in [
         (SENT_AFTER, PromptDelivery::Steer),
         (QUEUED_AFTER, PromptDelivery::Queue),
@@ -324,12 +383,12 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         let sending = prompt(text);
         let sent_id = sending.id;
         assert_eq!(
-            admit(&next, session_id, sending, delivery).await,
+            admit(next, session_id, sending, delivery).await,
             reqwest::StatusCode::CREATED,
             "send {text}"
         );
         read_until(
-            &next,
+            next,
             session_id,
             "the Prompt sent after the stop is delivered and its Turn settles",
             |snapshot| {
@@ -341,23 +400,26 @@ pub async fn queued_prompts_do_not_outlive_their_server(
         .await;
     }
     tokio::time::sleep(QUIET).await;
-    let after = read(&next, session_id).await;
+    let after = read(next, session_id).await;
     assert_eq!(
         after.turns.len(),
         turns_after_the_stop + 2,
         "only the reader's own Prompts began Turns: {:?}",
         after.turns
     );
-    for (id, text) in queued_ids.iter().zip(QUEUED) {
+    for text in QUEUED {
         assert!(
             !sent(agent_log, text),
             "the Agent is never sent {text}, written before the stop"
         );
+    }
+    for id in withdrawn {
         if let Some(prompt) = after.prompts.iter().find(|prompt| prompt.id == *id) {
             assert_eq!(
                 prompt.status,
                 PromptStatus::Cancelled,
-                "{text} stays withdrawn"
+                "{} stays withdrawn",
+                prompt.text
             );
         }
     }
@@ -368,7 +430,6 @@ pub async fn queued_prompts_do_not_outlive_their_server(
             .any(|message| QUEUED.iter().any(|text| message.content.starts_with(text))),
         "no withdrawn Prompt stands in the Transcript"
     );
-    host.stop(Stop::Manual, &[]).await;
 }
 
 /// The probe's control: a Prompt steering the held Turn, sent to the Agent
@@ -584,29 +645,6 @@ pub mod process {
                 .with_data_dir(self.data.path())
         }
 
-        /// How storage holds `prompt`, where it holds it.
-        fn stored(&self, prompt: PromptId) -> Option<PromptStatus> {
-            #[derive(QueryableByName)]
-            struct Payload {
-                #[diesel(sql_type = Text)]
-                payload: String,
-            }
-            let path = self.config().data_dir().join("shaman.db");
-            let mut connection =
-                SqliteConnection::establish(path.to_str().expect("the database path is UTF-8"))
-                    .ok()?;
-            let stored =
-                diesel::sql_query(format!("SELECT payload FROM prompts WHERE id = '{prompt}'"))
-                    .get_result::<Payload>(&mut connection)
-                    .ok()?;
-            let payload = serde_json::from_str::<serde_json::Value>(&stored.payload)
-                .expect("a stored Prompt's payload is JSON");
-            Some(
-                serde_json::from_value(payload["status"].clone())
-                    .expect("a stored Prompt names its status"),
-            )
-        }
-
         async fn exited(&mut self) {
             let (mut process, descriptor) = self.running.take().expect("a Server runs");
             timeout(PROGRESS_DEADLINE, async {
@@ -630,7 +668,25 @@ pub mod process {
         }
 
         fn stored_status(&self, prompt: PromptId) -> Option<PromptStatus> {
-            self.stored(prompt)
+            #[derive(QueryableByName)]
+            struct Payload {
+                #[diesel(sql_type = Text)]
+                payload: String,
+            }
+            let path = self.config().data_dir().join("shaman.db");
+            let mut connection =
+                SqliteConnection::establish(path.to_str().expect("the database path is UTF-8"))
+                    .ok()?;
+            let stored =
+                diesel::sql_query(format!("SELECT payload FROM prompts WHERE id = '{prompt}'"))
+                    .get_result::<Payload>(&mut connection)
+                    .ok()?;
+            let payload = serde_json::from_str::<serde_json::Value>(&stored.payload)
+                .expect("a stored Prompt's payload is JSON");
+            Some(
+                serde_json::from_value(payload["status"].clone())
+                    .expect("a stored Prompt names its status"),
+            )
         }
 
         async fn start(&mut self) -> RuntimeDescriptor {
@@ -682,7 +738,10 @@ pub mod process {
         async fn stop(&mut self, stop: Stop, waiting: &[PromptId]) {
             if stop == Stop::Crash {
                 timeout(PROGRESS_DEADLINE, async {
-                    while !waiting.iter().all(|prompt| self.stored(*prompt).is_some()) {
+                    while !waiting
+                        .iter()
+                        .all(|prompt| self.stored_status(*prompt).is_some())
+                    {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
