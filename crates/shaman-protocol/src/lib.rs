@@ -1,5 +1,6 @@
 //! The wire: what a Server's Clients and its Peers say to it, and what it
-//! answers.
+//! answers. Beside it stands the Settings schema both sides are built with
+//! ([`settings`]), which crosses no wire.
 //!
 //! Everything a Peer may ask crosses a Pairing to a Server that may be older
 //! or newer than this build, so it is read tolerantly (ADR-0078). No wire type
@@ -82,6 +83,7 @@ pub mod approval;
 mod file_change_diffs;
 pub mod questionnaire;
 pub mod session_projection;
+pub mod settings;
 
 mod workspace_paths;
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};

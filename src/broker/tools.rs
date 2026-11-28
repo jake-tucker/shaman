@@ -3124,7 +3124,7 @@ mod tests {
         ] {
             assert!(refusal.contains(&format!("`{key}`")), "{refusal}");
             assert!(
-                crate::settings::SCHEMA
+                crate::protocol::settings::SCHEMA
                     .iter()
                     .any(|descriptor| descriptor.key == key),
                 "the refusal names {key}, which the schema declares"

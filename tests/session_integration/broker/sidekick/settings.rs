@@ -24,8 +24,9 @@ use shaman::{
     protocol::{
         AppearanceMode, ClaudePermissionMode, ClientKind, FoldPosture, SettingMutation,
         SettingScope, SettingsDiagnosticSeverity, SettingsSnapshot,
+        settings::{SCHEMA, SettingDescriptor},
     },
-    settings::{SCHEMA, SettingDescriptor, SidekickAccess},
+    settings::{ServerSide, SidekickAccess},
 };
 
 use super::*;
@@ -110,7 +111,7 @@ async fn set(client: &mut McpClient, arguments: Value) -> Value {
 fn declaring(matches: impl Fn(SidekickAccess) -> bool) -> Vec<&'static SettingDescriptor> {
     SCHEMA
         .iter()
-        .filter(|descriptor| matches(descriptor.sidekick))
+        .filter(|descriptor| matches(descriptor.sidekick()))
         .collect()
 }
 
@@ -151,7 +152,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     let rows = list_settings(&mut sidekick, json!({})).await;
     let readable = SCHEMA
         .iter()
-        .filter(|setting| setting.sidekick != SidekickAccess::Hidden)
+        .filter(|setting| setting.sidekick() != SidekickAccess::Hidden)
         .map(|setting| setting.key)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -166,7 +167,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     );
     for setting in SCHEMA
         .iter()
-        .filter(|setting| setting.sidekick != SidekickAccess::Hidden)
+        .filter(|setting| setting.sidekick() != SidekickAccess::Hidden)
     {
         let governs = &rows
             .iter()
@@ -1112,7 +1113,7 @@ async fn a_setting_a_sidekick_may_only_read_is_listed_and_described_but_never_ch
     let listed = list_settings(&mut sidekick, json!({})).await;
     for setting in read_only {
         let key = setting.key;
-        let SidekickAccess::ReadOnly { why } = setting.sidekick else {
+        let SidekickAccess::ReadOnly { why } = setting.sidekick() else {
             unreachable!("only read-only Settings are tried");
         };
         assert!(keys(&listed).contains(&key), "{key} is listed");

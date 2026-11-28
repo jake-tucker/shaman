@@ -40,9 +40,9 @@ use crate::{
         SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy,
         TurnId, TurnStatus, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
         UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        settings::SettingChoiceSurface,
     },
     provider::built_in_providers,
-    settings::SettingChoiceSurface,
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
     theme::{Theme, ThemeCatalog},
 };

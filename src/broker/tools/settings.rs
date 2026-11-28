@@ -47,11 +47,12 @@ use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
 use crate::{
-    protocol::{SettingMutation, SettingsSnapshot},
-    server::operations::SettingChanged,
-    settings::{
-        self, SCHEMA, SettingDescriptor, SettingGroup, SettingsMutationError, SidekickAccess,
+    protocol::{
+        SettingMutation, SettingsSnapshot,
+        settings::{SCHEMA, SettingDescriptor, SettingGroup},
     },
+    server::operations::SettingChanged,
+    settings::{self, ServerSide, SettingsMutationError, SidekickAccess},
 };
 
 /// What a Sidekick may and may not do with Settings, in the one sentence the
@@ -272,7 +273,7 @@ struct ChangedSetting {
 fn readable() -> impl Iterator<Item = &'static SettingDescriptor> {
     SCHEMA
         .iter()
-        .filter(|descriptor| descriptor.sidekick != SidekickAccess::Hidden)
+        .filter(|descriptor| descriptor.sidekick() != SidekickAccess::Hidden)
 }
 
 /// Every Setting a Sidekick may read in `group`, or in every group, by its key
@@ -307,7 +308,7 @@ fn described(
         default: descriptor.value(&Default::default()),
         pinned: is_pinned(descriptor, snapshot),
         accepts: descriptor.expected(),
-        settable: descriptor.sidekick == SidekickAccess::ReadAndChange,
+        settable: descriptor.sidekick() == SidekickAccess::ReadAndChange,
     }
 }
 
@@ -329,7 +330,7 @@ fn named(key: &str, done: &str) -> Result<&'static SettingDescriptor, ToolRefusa
         )));
     }
     match SCHEMA.iter().find(|descriptor| descriptor.key == key) {
-        Some(descriptor) if descriptor.sidekick == SidekickAccess::Hidden => {
+        Some(descriptor) if descriptor.sidekick() == SidekickAccess::Hidden => {
             Err(ToolRefusal::new(format!(
                 "`{key}` is a Setting no Sidekick reads or changes, so {done}; the user may \
                  change it in Shaman's settings panel."
@@ -416,7 +417,7 @@ fn pin(
     value: Option<&Value>,
 ) -> Result<SettingMutation, ToolRefusal> {
     let key = descriptor.key;
-    match descriptor.sidekick {
+    match descriptor.sidekick() {
         SidekickAccess::ReadAndChange => {}
         SidekickAccess::ReadOnly { why } => {
             return Err(ToolRefusal::new(format!(
@@ -636,7 +637,7 @@ mod tests {
         let listed = listed_keys(&listing);
         for descriptor in SCHEMA {
             let description = named(descriptor.key, "nothing was described");
-            if descriptor.sidekick == SidekickAccess::Hidden {
+            if descriptor.sidekick() == SidekickAccess::Hidden {
                 assert!(!listed.contains(&descriptor.key), "{}", descriptor.key);
                 let Err(refusal) = description else {
                     panic!("{} is hidden, so it is refused", descriptor.key);
@@ -684,7 +685,7 @@ mod tests {
                     &descriptor.value(&EffectiveSettings::default()),
                     false,
                     descriptor.expected().as_str(),
-                    descriptor.sidekick == SidekickAccess::ReadAndChange,
+                    descriptor.sidekick() == SidekickAccess::ReadAndChange,
                 ),
                 "{} is described in the schema's own words",
                 descriptor.key
@@ -704,11 +705,11 @@ mod tests {
     fn every_setting_a_sidekick_may_change_is_pinned_by_what_it_accepts_and_no_other_is() {
         for descriptor in SCHEMA {
             let Ok(found) = named(descriptor.key, "nothing was changed") else {
-                assert_eq!(descriptor.sidekick, SidekickAccess::Hidden);
+                assert_eq!(descriptor.sidekick(), SidekickAccess::Hidden);
                 continue;
             };
             let default = descriptor.value(&EffectiveSettings::default());
-            match descriptor.sidekick {
+            match descriptor.sidekick() {
                 SidekickAccess::ReadAndChange => {
                     assert_eq!(pin(found, None), Ok(descriptor.reset.clone()));
                     assert_eq!(pin(found, Some(&Value::Null)), Ok(descriptor.reset.clone()));

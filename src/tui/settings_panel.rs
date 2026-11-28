@@ -45,12 +45,12 @@ use crate::{
     protocol::{
         ClientKind, EffectiveSettings, ModelCatalog, ProviderCatalogStatus, ProviderId,
         ProviderUnavailability, SettingMutation,
+        settings::{
+            NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor, SettingGroup,
+            TextListSettingChoice, provider_enablement, provider_settings,
+        },
     },
     provider::built_in_providers,
-    settings::{
-        NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor, SettingGroup,
-        TextListSettingChoice, provider_enablement, provider_settings,
-    },
 };
 
 mod rows;

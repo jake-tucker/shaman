@@ -18,8 +18,11 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    protocol::{ClientKind, EffectiveSettings, SettingScope, SettingsDiagnostic, WorkspacePaths},
-    settings::{SettingChoiceSurface, SettingDescriptor, SettingValues, SidekickAccess},
+    protocol::{
+        ClientKind, EffectiveSettings, SettingScope, SettingsDiagnostic, WorkspacePaths,
+        settings::{SettingChoiceSurface, SettingDescriptor, SettingValues},
+    },
+    settings::{ServerSide, SidekickAccess},
     theme::Theme,
 };
 
@@ -448,7 +451,7 @@ impl SettingAccount {
     ) -> Self {
         let defaults = EffectiveSettings::default();
         let in_force = descriptor.spelling(settings);
-        let default = descriptor.spelling(&defaults);
+        let default = descriptor.default_spelling();
         let named = descriptor.values.named();
         let mut values = named
             .iter()
@@ -485,7 +488,7 @@ impl SettingAccount {
             SettingValues::Fixed(_) => None,
             SettingValues::Open { accepts, .. } => Some(format!("or {accepts}")),
         };
-        let sidekicks = match descriptor.sidekick {
+        let sidekicks = match descriptor.sidekick() {
             SidekickAccess::ReadAndChange => Cow::Borrowed("read and change"),
             SidekickAccess::ReadOnly { why } => Cow::Owned(format!("read only, since {why}")),
             SidekickAccess::Hidden => Cow::Borrowed("hidden from them"),
@@ -625,7 +628,7 @@ fn draw_fact(drawn: &mut DrawnPane<'_>, label: &str, value: &str, width: u16, th
 
 #[cfg(test)]
 mod tests {
-    use crate::settings::SCHEMA;
+    use crate::protocol::settings::SCHEMA;
 
     use super::*;
 

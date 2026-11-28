@@ -34,9 +34,9 @@ use crate::{
     protocol::{
         AgentSelection, DerivationErrand, EffectiveSettings, ModelDescriptor, ModelId, Outlook,
         ProviderCatalogStatus, ProviderId, ProviderUnavailability, SettingMutation,
+        settings::{WORKSPACE_ROOTS_LIST, provider_enablement},
     },
     provider::{BuiltInProvider, built_in_providers},
-    settings::{WORKSPACE_ROOTS_LIST, provider_enablement},
     theme::Theme,
 };
 

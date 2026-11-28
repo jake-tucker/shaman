@@ -2552,7 +2552,7 @@ mod tests {
         ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
         built_in_providers, concise_remote_message, resolve_executable, runtimes,
     };
-    use crate::{protocol::EffectiveSettings, settings::provider_enablement};
+    use crate::protocol::{EffectiveSettings, settings::provider_enablement};
 
     /// Every Provider's binary resolution shares this scope, so they share its lock.
     static ENVIRONMENT: Mutex<()> = Mutex::new(());

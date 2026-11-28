@@ -5,8 +5,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# What every Client shares with the Server: the wire's types, Approvals, Questionnaires and the Session projection.
-# It does no I/O, so a thin Client links it on a platform the Server never runs on (iOS).
+# What every Client shares with the Server: the wire's types, Approvals, Questionnaires and the Session projection,
+# and the Settings schema both are built with, which crosses no wire. It does no I/O, so a thin Client links it on a
+# platform the Server never runs on (iOS).
 
 [features]
 # Fixtures, such as `Session::for_tests`, that Shaman's own tests build its types from.

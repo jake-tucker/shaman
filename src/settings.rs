@@ -1,17 +1,21 @@
 //! Settings and the Config Documents that pin them.
 //!
-//! The schema is compile-time: every Setting declares its dotted camelCase
-//! key, its scope (and so, for a Client Setting, which kind of Client it
-//! governs), and how a pinned JSON value becomes a typed field of
-//! [`EffectiveSettings`]. The loader collapses an ordered stack of Config
-//! Documents (depth one today; project-level documents later are additive)
-//! into one [`SettingsSnapshot`] and never lets a configuration problem stop
-//! the server: a file that fails to parse is ignored whole, an unknown or
-//! mistyped key is ignored alone, an entry a list Setting does not take is
-//! ignored alone while the rest of the list stands, and every ignore becomes a
-//! diagnostic naming the file, the key path, and the reason.
+//! The schema is compile-time, and what every Client reads of it — each
+//! Setting's key, label, values and the change each sends, its scope and so
+//! which kind of Client it governs — is declared once in `shaman-protocol`'s
+//! [`settings`](crate::protocol::settings). What only the Server needs of a
+//! Setting is declared here beside it, by the mutation that resets it: how a
+//! pinned JSON value becomes a typed field of [`EffectiveSettings`], what a
+//! Sidekick may do with it, and what becomes of an outside edit. The loader
+//! collapses an ordered stack of Config Documents (depth one today;
+//! project-level documents later are additive) into one [`SettingsSnapshot`]
+//! and never lets a configuration problem stop the server: a file that fails to
+//! parse is ignored whole, an unknown or mistyped key is ignored alone, an entry
+//! a list Setting does not take is ignored alone while the rest of the list
+//! stands, and every ignore becomes a diagnostic naming the file, the key path,
+//! and the reason.
 //!
-//! The schema also spells every value in force as a Config Document would,
+//! The Server also spells every value in force as a Config Document would,
 //! takes a value spelled so back as a typed pin, and has every Setting declare
 //! what a Sidekick may do with it, so the Broker's Settings Tools read all of
 //! it here and a new Setting reaches them by being declared.
@@ -27,10 +31,7 @@
 //! key.
 
 use std::{
-    borrow::Cow,
     fmt, fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::IntErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -42,16 +43,18 @@ use jsonc_parser::{
 };
 use serde_json::Value;
 
+/// The table and the group every Setting keeps company with, as the TUI's
+/// rendering tests name them here.
+pub use crate::protocol::settings::{SCHEMA, SettingGroup};
 use crate::protocol::{
-    AfterWorktreeCreation, AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim,
-    AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
-    CopilotPermissions, DerivationErrand, EffectiveSettings, FoldPosture, GroupPosture,
-    LandingPage, ModelId, ModelOptionChoiceId, ModelOptionId, ModelOptionSelection,
-    ModelOptionValue, NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail,
-    ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
-    SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
-    SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy, TextSelectionPlainText,
-    ToolCallVisibility, holdable_relay_address, holdable_relay_addresses,
+    AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+    CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId, ModelOptionChoiceId,
+    ModelOptionId, ModelOptionSelection, ModelOptionValue, ProviderId, SettingMutation,
+    SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot, holdable_relay_addresses,
+    settings::{
+        MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
+        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST, keys::*,
+    },
 };
 
 /// The Config Document Shaman prefers when both accepted names exist.
@@ -59,120 +62,12 @@ pub const PRIMARY_CONFIG_FILE: &str = "shaman.jsonc";
 /// Accepted when the primary file is absent; parsed just as leniently.
 pub const FALLBACK_CONFIG_FILE: &str = "shaman.json";
 
-// The dotted key of each Setting, named once so the schema and the typed
-// mutations that edit it can never drift apart.
-const APPEARANCE_THEME: &str = "appearance.theme";
-const APPEARANCE_MODE: &str = "appearance.mode";
-const APPEARANCE_LANDING_PAGE: &str = "appearance.landingPage";
-const APPEARANCE_SHOW_ICONS: &str = "appearance.showIcons";
-const TEXT_SELECTION_COPY: &str = "textSelection.copy";
-const TEXT_SELECTION_PLAIN_TEXT: &str = "textSelection.plainText";
-const COMPOSER_COLLAPSE_PASTES: &str = "composer.collapsePastes";
-const TRANSCRIPT_DEFAULT_FOLD_POSTURE: &str = "transcript.defaultFoldPosture";
-const TRANSCRIPT_GROUPS: &str = "transcript.groups";
-const TRANSCRIPT_REASONING_VISIBILITY: &str = "transcript.reasoningVisibility";
-const TRANSCRIPT_TOOL_CALL_VISIBILITY: &str = "transcript.toolCallVisibility";
-const TRANSCRIPT_COMMAND_AUTO_EXPAND: &str = "transcript.commandAutoExpand";
-const TRANSCRIPT_IMAGE_PREVIEWS: &str = "transcript.imagePreviews";
-const SESSION_CONTENT_WIDTH: &str = "session.contentWidth";
-// Scoped to Titles and Icons alone rather than Errand-wide, so a compaction
-// Errand arriving later gets its own key and turning these off can never
-// silently disable work that has nothing to do with them.
-const DERIVATION_ERRAND: &str = "derivation.errand";
-const SIDEBAR_INITIAL_VISIBILITY: &str = "sidebar.initialVisibility";
-const SIDEBAR_INITIAL_WIDTH: &str = "sidebar.initialWidth";
-const SIDEBAR_INITIAL_SCOPE: &str = "sidebar.initialScope";
-const SIDEBAR_AUTO_SETTLE: &str = "sidebar.autoSettle";
-const SIDEBAR_ROW_DENSITY: &str = "sidebar.rowDensity";
-const ASIDE_INITIAL_VISIBILITY: &str = "aside.initialVisibility";
-const ASIDE_INITIAL_WIDTH: &str = "aside.initialWidth";
-const SIDEKICK_HIDE_SUBSESSIONS: &str = "sidekick.hideSubsessions";
-const NOTIFICATIONS_EVENTS: &str = "notifications.events";
-const WORKTREE_AUTO_RECLAIM: &str = "worktree.autoReclaim";
-const WORKTREE_AFTER_CREATION: &str = "worktree.afterCreation";
-const WORKSPACE_ROOTS: &str = "workspace.roots";
-const PROVIDER_CODEX_ENABLED: &str = "provider.codex.enabled";
-const PROVIDER_CODEX_REASONING_SUMMARY: &str = "provider.codex.reasoningSummary";
-const PROVIDER_CODEX_APPROVAL_POLICY: &str = "provider.codex.approvalPolicy";
-const PROVIDER_CODEX_SANDBOX_MODE: &str = "provider.codex.sandboxMode";
-const PROVIDER_COPILOT_ENABLED: &str = "provider.copilot.enabled";
-const PROVIDER_COPILOT_PERMISSIONS: &str = "provider.copilot.permissions";
-const PROVIDER_COPILOT_FUSION_TIERS: &str = "provider.copilot.fusionTiers";
-const PROVIDER_CLAUDE_ENABLED: &str = "provider.claude.enabled";
-const PROVIDER_CLAUDE_PERMISSION_MODE: &str = "provider.claude.permissionMode";
-const SERVING_ENABLED: &str = "serving.enabled";
-const SERVING_LISTENER: &str = "serving.listener";
-const SERVING_PORT: &str = "serving.port";
-const SERVING_BIND_ADDRESS: &str = "serving.bindAddress";
-const SERVING_RELAYS: &str = "serving.relays";
-const BROKER_ENABLED: &str = "broker.enabled";
-const BROKER_MAX_DEPTH: &str = "broker.maxDepth";
-const BROKER_MAX_CONCURRENT_SUBAGENTS: &str = "broker.maxConcurrentSubagents";
-const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
-const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
-const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
-
 /// What a Config Document that does not exist yet is edited as.
 const EMPTY_DOCUMENT: &str = "{}\n";
 
-/// Which company a Setting keeps in the settings panel, which is the whole of
-/// what a Setting says about its own presentation: the panel maps a group to
-/// the tab that lists it, so moving a Setting between tabs stays a one-line
-/// schema change and a Setting can never belong to two.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SettingGroup {
-    /// Settings governing how every Client surface is painted.
-    Appearance,
-    /// Settings that configure no Provider.
-    General,
-    /// Settings governing how a Transcript is drawn.
-    Transcript,
-    /// Settings scoped to one Provider, which the panel presents beside the
-    /// Provider they configure rather than in a flat list.
-    Providers,
-    /// Settings governing source-control behavior owned by the Server.
-    SourceControl,
-    /// Settings still finding their shape, kept apart so a reader meets them
-    /// knowing as much. Nothing else follows from the group: an experimental
-    /// Setting is loaded, pinned, and edited exactly like any other, and
-    /// settling one is a one-line move to the group it belongs in.
-    Experimental,
-}
-
-impl SettingGroup {
-    /// Every group, in the order the schema declares them.
-    pub const ALL: [Self; 6] = [
-        Self::Appearance,
-        Self::General,
-        Self::Transcript,
-        Self::Providers,
-        Self::SourceControl,
-        Self::Experimental,
-    ];
-
-    /// The group's name where Settings are named in words rather than drawn
-    /// as the panel's tabs, which is what a Sidekick narrows a listing of
-    /// Settings by.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Appearance => "appearance",
-            Self::General => "general",
-            Self::Transcript => "transcript",
-            Self::Providers => "providers",
-            Self::SourceControl => "source_control",
-            Self::Experimental => "experimental",
-        }
-    }
-
-    /// The group `name` names, if any.
-    pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|group| group.name() == name)
-    }
-}
-
 /// What a Sidekick may do with a Setting through the Broker (ADR 0043),
-/// which every Setting declares beside its group and scope, so none reaches a
-/// Sidekick without its author having chosen how. A Sidekick reads and changes
+/// which the Server declares of every Setting, so none reaches a Sidekick
+/// without its author having chosen how. A Sidekick reads and changes
 /// Settings as the settings panel does, save those through which one Agent
 /// could widen what another is allowed, do what no later change undoes, or
 /// open the machine to another.
@@ -238,37 +133,6 @@ pub fn is_reserved_for_serving_and_pairing(key: &str) -> bool {
         .any(|reserved| reserved.eq_ignore_ascii_case(namespace))
 }
 
-/// One Setting's compile-time definition: what a Config Document calls it,
-/// what it may hold, and how each of those values is read and written.
-pub struct SettingDescriptor {
-    /// Dotted camelCase path of the Setting in a Config Document.
-    pub key: &'static str,
-    /// What the Setting is called where a person reads it rather than writes it.
-    pub label: &'static str,
-    /// What choosing between its values means, in one line.
-    pub description: &'static str,
-    /// Which tab of the settings panel presents this Setting.
-    pub group: SettingGroup,
-    /// Whether it governs a Client or the Server, and for a Client Setting
-    /// which kind of Client: a Client lists and offers only the Settings
-    /// [`SettingScope::offered_to`] it.
-    pub scope: SettingScope,
-    /// What a Sidekick may do with this Setting.
-    pub sidekick: SidekickAccess,
-    /// What becomes of an edit of its Config Document by anything but this
-    /// Server.
-    pub outside_edit: OutsideEdit,
-    /// What the Setting accepts, and whether the schema can name all of it.
-    pub values: SettingValues,
-    /// The mutation that takes this Setting's pin out of the Config Document,
-    /// so the built-in default resumes.
-    pub reset: SettingMutation,
-    /// Writes a pinned JSON value into the typed field it governs, and reports
-    /// whether it took the value whole, took it without entries it ignored, or
-    /// refused it as none of the accepted ones.
-    apply: fn(&mut EffectiveSettings, &Value) -> Applied,
-}
-
 /// What a Setting made of a value a Config Document pins.
 #[derive(Debug, Eq, PartialEq)]
 enum Applied {
@@ -283,656 +147,509 @@ enum Applied {
     Refused,
 }
 
-/// What a Setting accepts. Almost every Setting is Fixed: a set of compile-time
-/// choices, which is what lets a client cycle one through its values and what
-/// lets a diagnostic tell a reader exactly what to type. A Setting whose values
-/// are not all known until Shaman is running — one holding an Agent Selection
-/// discovered from a Provider, say — cannot be written down that way, so an
-/// Open one names the values the schema can and describes the rest.
-pub enum SettingValues {
-    /// The whole of what the Setting accepts, in the order a reader cycles
-    /// them.
-    Fixed(&'static [SettingChoice]),
-    /// A Setting the schema can only partly enumerate.
-    Open {
-        /// The values the schema does name, in the order a reader cycles them.
-        named: &'static [SettingChoice],
-        /// What the values it does not name are, phrased to stand as the last
-        /// item of a diagnostic's list of accepted values — "an Agent
-        /// Selection". A reader cannot be told what to type here, so they are
-        /// told what kind of thing belongs instead.
-        accepts: &'static str,
-        /// How the value in force reads when it is none of the named ones, so
-        /// a surface presenting the Setting draws what it holds rather than a
-        /// confession that it cannot say. Total, because the Setting can spell
-        /// anything its own typed field is able to hold.
-        spell: fn(&EffectiveSettings) -> String,
-        /// Where a reader chooses one of those unnamed values, for a Setting
-        /// whose unnamed values are theirs to pick. `None` where they are not:
-        /// a Setting holding something Shaman worked out for itself offers the
-        /// reader the named values and nothing more.
-        chosen_at: Option<SettingChoiceSurface>,
-    },
-}
-
-/// The surface a reader chooses an Open Setting's unnamed value at, and the pin
-/// that puts what they chose in force. The surface is one Shaman already has, so
-/// a Setting holding a value too rich to cycle through costs no second place to
-/// choose that kind of value.
+/// What the Server declares of a Setting beside what `shaman-protocol` does:
+/// what a Sidekick may do with it, what becomes of an outside edit of its
+/// Config Document, and how a value a Config Document pins becomes its typed
+/// field.
 #[derive(Clone, Copy)]
-pub enum SettingChoiceSurface {
-    /// The Model picker, which is where every Agent Selection in Shaman is
-    /// chosen.
-    AgentSelection {
-        /// The Selection in force, where the Setting is holding one, so the
-        /// picker opens on the Model the reader already chose rather than at
-        /// the top of the list.
-        current: fn(&EffectiveSettings) -> Option<AgentSelection>,
-        /// What the Selection they choose becomes.
-        pin: fn(AgentSelection) -> SettingMutation,
-    },
-    /// A numeric editor whose complete behavior is declared by the Setting.
-    /// The panel only hosts the editor; it never needs to know which typed
-    /// field the number belongs to or how that Setting spells it.
-    Numeric(NumericSettingChoice),
-    /// A Theme picker carrying only the current name and the mutation that
-    /// pins a chosen name. The picker need not know which Setting opened it.
-    Theme {
-        current: fn(&EffectiveSettings) -> String,
-        pin: fn(String) -> SettingMutation,
-    },
-    /// A list editor whose rows the reader adds, edits and removes, saved as
-    /// one pin of the whole list. Like the numeric editor it is declared whole
-    /// by the Setting, so the panel hosts it for any Setting holding a list of
-    /// strings.
-    TextList(TextListSettingChoice),
+struct ServerDeclaration {
+    /// What a Sidekick may do with this Setting.
+    sidekick: SidekickAccess,
+    /// What becomes of an edit of its Config Document by anything but this
+    /// Server.
+    outside_edit: OutsideEdit,
+    /// Writes a pinned JSON value into the typed field it governs, and reports
+    /// whether it took the value whole, took it without entries it ignored, or
+    /// refused it as none of the accepted ones.
+    apply: fn(&mut EffectiveSettings, &Value) -> Applied,
 }
 
-/// Everything a reusable numeric editor needs to edit one Setting. Callers
-/// receive the seed text and either a complete typed mutation or the concise
-/// validation explanation; the numeric value and its Setting-specific
-/// conversion stay behind this interface.
-#[derive(Clone, Copy, Debug)]
-pub struct NumericSettingChoice {
-    label: &'static str,
-    seed: fn(&EffectiveSettings) -> u64,
-    validate: fn(&str) -> Result<u64, &'static str>,
-    spell: fn(u64) -> String,
-    pin: fn(u64) -> SettingMutation,
-}
-
-impl NumericSettingChoice {
-    pub const fn new(
-        label: &'static str,
-        seed: fn(&EffectiveSettings) -> u64,
-        validate: fn(&str) -> Result<u64, &'static str>,
-        spell: fn(u64) -> String,
-        pin: fn(u64) -> SettingMutation,
-    ) -> Self {
-        Self {
-            label,
-            seed,
-            validate,
-            spell,
-            pin,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        self.label
-    }
-
-    pub fn seed(self, settings: &EffectiveSettings) -> String {
-        (self.seed)(settings).to_string()
-    }
-
-    pub fn accept(self, input: &str) -> Result<SettingMutation, &'static str> {
-        (self.validate)(input).map(self.pin)
-    }
-
-    pub fn spell(self, value: u64) -> String {
-        (self.spell)(value)
-    }
-}
-
-/// Everything a reusable list editor needs to edit one Setting holding a list
-/// of strings. The editor keeps rows of text and hands back the whole list,
-/// which becomes one typed mutation or names the first entry the Setting
-/// refuses; which typed field the list belongs to, and what one entry must be,
-/// stay behind this interface. The loader holds a Config Document's list to
-/// the same rule, so the editor and the document can never disagree about an
-/// entry.
-#[derive(Clone, Copy, Debug)]
-pub struct TextListSettingChoice {
-    label: &'static str,
-    placeholder: &'static str,
-    /// What every entry must be, in words that follow "is not".
-    entry: &'static str,
-    admits: fn(&str) -> bool,
-    seed: fn(&EffectiveSettings) -> Vec<String>,
-    pin: fn(Vec<String>) -> SettingMutation,
-    /// Whether each entry names a directory on the Server, which the editor
-    /// may then choose in the Directory Browser rather than have typed.
-    names_directories: bool,
-    /// Whether a diagnostic says which entry it ignored by its place in the
-    /// list alone: one of a kind kept out of the Log, every diagnostic reaching
-    /// it, which may hold what was never meant to be written down.
-    told_by_place: bool,
-}
-
-/// An entry a list Setting refuses: where it stands in the list, and why,
-/// naming it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RefusedEntry {
-    pub index: usize,
-    pub reason: String,
-}
-
-impl TextListSettingChoice {
-    pub const fn new(
-        label: &'static str,
-        placeholder: &'static str,
-        entry: &'static str,
-        admits: fn(&str) -> bool,
-        seed: fn(&EffectiveSettings) -> Vec<String>,
-        pin: fn(Vec<String>) -> SettingMutation,
-    ) -> Self {
-        Self {
-            label,
-            placeholder,
-            entry,
-            admits,
-            seed,
-            pin,
-            names_directories: false,
-            told_by_place: false,
-        }
-    }
-
-    /// The same list, each entry of which names a directory on the Server.
-    pub const fn of_directories(self) -> Self {
-        Self {
-            names_directories: true,
-            ..self
-        }
-    }
-
-    /// The same list, each entry of which a diagnostic says it ignored by its
-    /// place in the list alone.
-    const fn told_by_place(self) -> Self {
-        Self {
-            told_by_place: true,
-            ..self
-        }
-    }
-
-    /// Whether each entry names a directory on the Server, so the editor
-    /// offers the Directory Browser to choose one.
-    pub fn names_directories(self) -> bool {
-        self.names_directories
-    }
-
-    /// What the list holds, for the editor's heading.
-    pub fn label(self) -> &'static str {
-        self.label
-    }
-
-    /// What the row a reader adds an entry at reads before they type.
-    pub fn placeholder(self) -> &'static str {
-        self.placeholder
-    }
-
-    /// The entries in force, which the editor opens on.
-    pub fn seed(self, settings: &EffectiveSettings) -> Vec<String> {
-        (self.seed)(settings)
-    }
-
-    /// The one mutation pinning `entries` whole, or the first of them the
-    /// Setting refuses, so nothing is pinned until every entry is one it takes.
-    pub fn accept(self, entries: Vec<String>) -> Result<SettingMutation, RefusedEntry> {
-        match entries.iter().position(|entry| !(self.admits)(entry)) {
-            Some(index) => Err(RefusedEntry {
-                index,
-                reason: format!("\"{}\" is not {}", entries[index], self.entry),
-            }),
-            None => Ok((self.pin)(entries)),
-        }
-    }
-
-    /// Writes the entries of a list a Config Document pins that the Setting
-    /// takes, ignoring each other entry alone and saying why, naming it as the
-    /// document spells it, or by its place where it is
-    /// [told by that alone](Self::told_by_place). A value that is no list at
-    /// all is refused whole.
-    fn apply(self, value: &Value, write: impl FnOnce(Vec<String>)) -> Applied {
-        let Value::Array(entries) = value else {
-            return Applied::Refused;
-        };
-        let mut ignored = Vec::new();
-        let taken = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                Value::String(text) if (self.admits)(text) => Some(text.clone()),
-                refused => {
-                    let named = if self.told_by_place {
-                        format!("entry {}", index + 1)
-                    } else {
-                        format!("the entry {refused}")
-                    };
-                    ignored.push(format!("ignored {named} because it is not {}", self.entry));
-                    None
-                }
-            })
-            .collect();
-        write(taken);
-        if ignored.is_empty() {
-            Applied::Whole
-        } else {
-            Applied::Partly(ignored)
-        }
-    }
-}
-
-/// Whether `root` names one directory on this machine however Shaman's working
-/// directory moves: absolute, as this platform judges a path — a drive-rooted
-/// one on Windows — or beginning with `~`, for the user's home. Whether
-/// anything is there is no part of it, so a Root on an unplugged drive keeps
-/// its place.
-fn admits_workspace_root(root: &str) -> bool {
-    root.starts_with('~') || Path::new(root).is_absolute()
-}
-
-pub(crate) const WORKSPACE_ROOTS_LIST: TextListSettingChoice = TextListSettingChoice::new(
-    "Directories your work lives in",
-    "add a root",
-    "an absolute path or a path beginning with ~",
-    admits_workspace_root,
-    |settings| settings.workspace.roots.clone(),
-    |roots| SettingMutation::WorkspaceRoots { value: Some(roots) },
-)
-.of_directories();
-
-const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::new(
-    "Relays this server holds an entry for",
-    "add a relay's address",
-    "an http:// or https:// address of at most 512 characters naming a relay's host, with no \
-     credentials, query or fragment",
-    |address| holdable_relay_address(address).is_some(),
-    |settings| settings.serving.relays.clone(),
-    |addresses| SettingMutation::ServingRelays {
-        value: Some(holdable_relay_addresses(addresses)),
-    },
-)
-.told_by_place();
-
-fn spell_session_content_width(maximum: u64) -> String {
-    format!("max {maximum} columns")
-}
-
-fn validate_session_content_width(value: &str) -> Result<u64, &'static str> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|maximum| *maximum >= 50)
-        .ok_or("minimum: 50")
-}
-
-const SESSION_CONTENT_WIDTH_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Maximum columns",
-    |settings| match settings.session.content_width {
-        SessionContentWidth::Fill => 80,
-        SessionContentWidth::Maximum(maximum) => maximum,
-    },
-    validate_session_content_width,
-    spell_session_content_width,
-    |maximum| SettingMutation::SessionContentWidth {
-        value: Some(SessionContentWidth::Maximum(maximum)),
-    },
-);
-
-fn spell_command_auto_expand(milliseconds: u64) -> String {
-    format!("{milliseconds}ms")
-}
-
-fn validate_command_auto_expand(value: &str) -> Result<u64, &'static str> {
-    value.parse::<u64>().map_err(|_| "a whole number")
-}
-
-const COMMAND_AUTO_EXPAND_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Delay in milliseconds",
-    |settings| match settings.transcript.command_auto_expand {
-        CommandAutoExpand::Off => CommandAutoExpand::DEFAULT_MILLIS,
-        CommandAutoExpand::AfterMillis(milliseconds) => milliseconds,
-    },
-    validate_command_auto_expand,
-    spell_command_auto_expand,
-    |milliseconds| SettingMutation::TranscriptCommandAutoExpand {
-        value: Some(CommandAutoExpand::AfterMillis(milliseconds)),
-    },
-);
-
-fn spell_auto_settle_idle_days(days: u64) -> String {
-    if days == 1 {
-        "1 day".to_owned()
-    } else {
-        format!("{days} days")
-    }
-}
-
-fn validate_auto_settle_idle_days(value: &str) -> Result<u64, &'static str> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|days| *days >= AutoSettle::MINIMUM_IDLE_DAYS)
-        .ok_or("minimum: 1")
-}
-
-const SIDEBAR_AUTO_SETTLE_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Days idle",
-    |settings| match settings.sidebar.auto_settle {
-        // The built-in threshold, so a reader turning settling back on begins
-        // where it began rather than at nothing.
-        AutoSettle::Off => 3,
-        AutoSettle::Idle(days) => days,
-    },
-    validate_auto_settle_idle_days,
-    spell_auto_settle_idle_days,
-    |days| SettingMutation::SidebarAutoSettle {
-        value: Some(AutoSettle::Idle(days)),
-    },
-);
-
-const WORKTREE_AUTO_RECLAIM_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Days before reclaim",
-    |settings| match settings.worktree.auto_reclaim {
-        AutoReclaim::Off => 14,
-        AutoReclaim::AfterDays(days) => days,
-    },
-    |value| {
-        value
-            .parse::<u64>()
-            .ok()
-            .filter(|days| *days >= AutoReclaim::MINIMUM_DAYS)
-            .ok_or("minimum: 1")
-    },
-    spell_auto_settle_idle_days,
-    |days| SettingMutation::WorktreeAutoReclaim {
-        value: Some(AutoReclaim::AfterDays(days)),
-    },
-);
-
-/// The narrowest a side column — the Sidebar or the Aside — may be asked to
-/// begin. It is the TUI's own floor for either column, so a launch width below
-/// it could never be drawn.
-const MINIMUM_SIDE_COLUMN_WIDTH: u64 = 24;
-
-fn validate_side_column_width(value: &str) -> Result<u64, &'static str> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|columns| *columns >= MINIMUM_SIDE_COLUMN_WIDTH)
-        .ok_or("minimum: 24")
-}
-
-/// Takes a side column's launch width from a Config Document, refusing one
-/// below the columns' floor.
-fn side_column_width(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .filter(|width| *width >= MINIMUM_SIDE_COLUMN_WIDTH)
-}
-
-const SIDEBAR_INITIAL_WIDTH_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Columns at launch",
-    |settings| settings.sidebar.initial_width,
-    validate_side_column_width,
-    |columns| format!("{columns} columns"),
-    |columns| SettingMutation::SidebarInitialWidth {
-        value: Some(columns),
-    },
-);
-
-const ASIDE_INITIAL_WIDTH_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Columns at launch",
-    |settings| settings.aside.initial_width,
-    validate_side_column_width,
-    |columns| format!("{columns} columns"),
-    |columns| SettingMutation::AsideInitialWidth {
-        value: Some(columns),
-    },
-);
-
-fn validate_serving_port(value: &str) -> Result<u64, &'static str> {
-    value
-        .parse::<u16>()
-        .map(u64::from)
-        .map_err(|_| "a port from 0 to 65535")
-}
-
-const SERVING_PORT_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Serving port",
-    |settings| u64::from(settings.serving.port),
-    validate_serving_port,
-    |port| port.to_string(),
-    |port| SettingMutation::ServingPort {
-        value: Some(port as u16),
-    },
-);
-
-/// The least a Broker cap counts: a tree of the top-level Session alone, or one
-/// brokered Subagent at a time. A cap is typed rather than chosen from a list,
-/// and like the side columns' widths it is bounded below alone: Shaman sets it no
-/// maximum of its own. Its one ceiling is the most the `u32` the Broker counts
-/// in can hold, which the Setting names — as the Serving port names the most a
-/// port can be — so a count pinned past it is told so, rather than told of a
-/// minimum it met.
-const MINIMUM_BROKER_CAP: u32 = 1;
-
-/// What either Broker cap accepts, both ends of its bound named.
-const BROKER_CAP_ACCEPTS: &str = "an integer from 1 to 4294967295";
-
-fn validate_broker_cap(value: &str) -> Result<u64, &'static str> {
-    match value.parse::<u32>() {
-        Ok(cap) if cap >= MINIMUM_BROKER_CAP => Ok(u64::from(cap)),
-        Err(error) if *error.kind() == IntErrorKind::PosOverflow => Err("maximum: 4294967295"),
-        // A cap of none, and no cap typed at all, both fall short of the least.
-        _ => Err("minimum: 1"),
-    }
-}
-
-/// Takes a Broker cap from a Config Document, refusing one below the least cap
-/// or past the most the count it is kept in can hold.
-fn broker_cap(value: &Value) -> Option<u32> {
-    value
-        .as_u64()
-        .and_then(|cap| u32::try_from(cap).ok())
-        .filter(|cap| *cap >= MINIMUM_BROKER_CAP)
-}
-
-/// The count an accepted edit pins: the numeric editor only hands its pin what
-/// [`validate_broker_cap`] took, which parsed as the `u32` a cap is kept in.
-fn accepted_broker_cap(cap: u64) -> u32 {
-    u32::try_from(cap).expect("an accepted broker cap fits the u32 it is kept in")
-}
-
-const BROKER_MAX_DEPTH_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Sessions deep",
-    |settings| u64::from(settings.broker.max_depth),
-    validate_broker_cap,
-    |depth| depth.to_string(),
-    |depth| SettingMutation::BrokerMaxDepth {
-        value: Some(accepted_broker_cap(depth)),
-    },
-);
-
-const BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
-    "Subagents at once",
-    |settings| u64::from(settings.broker.max_concurrent_subagents),
-    validate_broker_cap,
-    |count| count.to_string(),
-    |count| SettingMutation::BrokerMaxConcurrentSubagents {
-        value: Some(accepted_broker_cap(count)),
-    },
-);
-
-/// Takes the whole number of cents a reader typed into the panel's numeric
-/// editor for the least Lapse Penalty worth a scheduled Compaction — typed in
-/// cents since the editor takes digits alone — refusing one that is no whole
-/// number or lies past the most a threshold holds.
-fn validate_penalty_threshold(value: &str) -> Result<u64, &'static str> {
-    match value.parse::<u64>() {
-        Ok(cents) if PenaltyThreshold::from_cents(cents).is_some() => Ok(cents),
-        Err(error) if *error.kind() != IntErrorKind::PosOverflow => Err("a whole number of cents"),
-        _ => Err("maximum: 100000000 cents"),
-    }
-}
-
-const COMPACTION_SCHEDULED_MINIMUM_PENALTY_NUMERIC: NumericSettingChoice =
-    NumericSettingChoice::new(
-        "Minimum in cents",
-        |settings| settings.compaction.scheduled.minimum_penalty.cents(),
-        validate_penalty_threshold,
-        |cents| format!("${}.{:02}", cents / 100, cents % 100),
-        |cents| SettingMutation::CompactionScheduledMinimumPenalty {
-            value: Some(
-                PenaltyThreshold::from_cents(cents)
-                    .expect("an accepted number of cents lies within a threshold's bound"),
-            ),
+/// What the Server declares of `setting`, found by the mutation that resets it,
+/// which is the Setting's own: every Setting has a variant of
+/// [`SettingMutation`], so one the Server declares nothing of cannot be built.
+///
+/// This is one of three switches over [`SettingMutation`], beside
+/// `shaman-protocol`'s reading of a Setting's value in force
+/// ([`SettingDescriptor::in_force`]) and [`pin_for`]'s spelling of a pin, and
+/// the compiler holds each to every variant. That they agree of each Setting is
+/// held by tests: `every_setting_resets_through_a_mutation_of_its_own` in
+/// `shaman-protocol` that no two Settings share a variant,
+/// `resetting_a_setting_unpins_the_key_that_setting_owns` that a reset pins the
+/// Setting's own key, and `every_settings_value_is_carried_whole_by_its_own_spelling`
+/// and `every_value_in_force_reads_as_its_pin_and_pins_back_to_itself` that what
+/// is read here is the field the value in force is read from.
+fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
+    match setting.reset {
+        SettingMutation::AppearanceTheme { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |theme| {
+                    settings.appearance.theme = theme;
+                })
+            },
         },
-    );
-
-impl SettingValues {
-    /// The values the schema names, which is everything a Fixed Setting accepts
-    /// and only part of what an Open one does. This is the list a client cycles
-    /// and the list a diagnostic spells out.
-    pub fn named(&self) -> &'static [SettingChoice] {
-        match *self {
-            Self::Fixed(choices) => choices,
-            Self::Open { named, .. } => named,
-        }
-    }
-
-    /// Where this Setting's unnamed values are chosen, if anywhere.
-    fn chosen_at(&self) -> Option<SettingChoiceSurface> {
-        match *self {
-            Self::Fixed(_) => None,
-            Self::Open { chosen_at, .. } => chosen_at,
-        }
+        SettingMutation::AppearanceMode { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |mode| {
+                    settings.appearance.mode = mode;
+                })
+            },
+        },
+        SettingMutation::AppearanceLandingPage { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |landing_page| {
+                    settings.appearance.landing_page = landing_page;
+                })
+            },
+        },
+        SettingMutation::AppearanceShowIcons { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |show_icons| {
+                    settings.appearance.show_icons = show_icons;
+                })
+            },
+        },
+        SettingMutation::TranscriptDefaultFoldPosture { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |posture| {
+                    settings.transcript.default_fold_posture = posture;
+                })
+            },
+        },
+        SettingMutation::TranscriptGroups { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |groups| {
+                    settings.transcript.groups = groups;
+                })
+            },
+        },
+        SettingMutation::TranscriptReasoningVisibility { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |visibility| {
+                    settings.transcript.reasoning_visibility = visibility;
+                })
+            },
+        },
+        SettingMutation::TranscriptToolCallVisibility { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |visibility| {
+                    settings.transcript.tool_call_visibility = visibility;
+                })
+            },
+        },
+        SettingMutation::TranscriptCommandAutoExpand { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |command_auto_expand| {
+                    settings.transcript.command_auto_expand = command_auto_expand;
+                })
+            },
+        },
+        SettingMutation::TranscriptImagePreviews { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |image_previews| {
+                    settings.transcript.image_previews = image_previews;
+                })
+            },
+        },
+        SettingMutation::SessionContentWidth { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |content_width| {
+                    settings.session.content_width = content_width;
+                })
+            },
+        },
+        SettingMutation::DerivationErrand { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| match derivation_errand_pinned(value) {
+                Some(errand) => {
+                    settings.derivation.errand = errand;
+                    Applied::Whole
+                }
+                None => Applied::Refused,
+            },
+        },
+        SettingMutation::SidebarInitialVisibility { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |visibility| {
+                    settings.sidebar.initial_visibility = visibility;
+                })
+            },
+        },
+        SettingMutation::SidebarInitialWidth { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                let Some(width) = side_column_width(value) else {
+                    return Applied::Refused;
+                };
+                settings.sidebar.initial_width = width;
+                Applied::Whole
+            },
+        },
+        SettingMutation::SidebarInitialScope { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |scope| {
+                    settings.sidebar.initial_scope = scope;
+                })
+            },
+        },
+        SettingMutation::SidebarRowDensity { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |density| {
+                    settings.sidebar.row_density = density;
+                })
+            },
+        },
+        SettingMutation::SidebarAutoSettle { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |auto_settle| {
+                    settings.sidebar.auto_settle = auto_settle;
+                })
+            },
+        },
+        SettingMutation::SidekickHideSubsessions { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |hide_subsessions| {
+                    settings.sidekick.hide_subsessions = hide_subsessions;
+                })
+            },
+        },
+        SettingMutation::AsideInitialVisibility { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |visibility| {
+                    settings.aside.initial_visibility = visibility;
+                })
+            },
+        },
+        SettingMutation::AsideInitialWidth { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                let Some(width) = side_column_width(value) else {
+                    return Applied::Refused;
+                };
+                settings.aside.initial_width = width;
+                Applied::Whole
+            },
+        },
+        SettingMutation::TextSelectionCopy { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| apply_value(value, |copy| settings.text_selection.copy = copy),
+        },
+        SettingMutation::TextSelectionPlainText { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |plain_text| {
+                    settings.text_selection.plain_text = plain_text
+                })
+            },
+        },
+        SettingMutation::ComposerCollapsePastes { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |collapse_pastes| {
+                    settings.composer.collapse_pastes = collapse_pastes;
+                })
+            },
+        },
+        SettingMutation::NotificationsEvents { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |events| {
+                    settings.notifications.events = events;
+                })
+            },
+        },
+        SettingMutation::WorktreeAutoReclaim { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadOnly {
+                why: "turning it on lets Shaman remove worktrees, ignored files and all, which no \
+                      later change can undo",
+            },
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |auto_reclaim| {
+                    settings.worktree.auto_reclaim = auto_reclaim;
+                })
+            },
+        },
+        SettingMutation::WorktreeAfterCreation { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |after_creation| {
+                    settings.worktree.after_creation = after_creation;
+                })
+            },
+        },
+        SettingMutation::WorkspaceRoots { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadOnly {
+                why: "the workspace roots bound where a sidekick may write",
+            },
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_list(
+                    WORKSPACE_ROOTS_LIST,
+                    EntryNamed::AsSpelled,
+                    value,
+                    |roots| {
+                        settings.workspace.roots = roots;
+                    },
+                )
+            },
+        },
+        SettingMutation::ProviderCodexEnabled { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.provider.codex.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::ProviderCodexReasoningSummary { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |detail| {
+                    settings.provider.codex.reasoning_summary = detail;
+                })
+            },
+        },
+        SettingMutation::ProviderCodexApprovalPolicy { .. } => ServerDeclaration {
+            sidekick: APPROVAL_POSTURE_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_known_value(value, CodexApprovalPolicy::Unknown, |policy| {
+                    settings.provider.codex.approval_policy = policy;
+                })
+            },
+        },
+        SettingMutation::ProviderCodexSandboxMode { .. } => ServerDeclaration {
+            sidekick: APPROVAL_POSTURE_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_known_value(value, CodexSandboxMode::Unknown, |mode| {
+                    settings.provider.codex.sandbox_mode = mode;
+                })
+            },
+        },
+        SettingMutation::ProviderCopilotEnabled { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.provider.copilot.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::ProviderCopilotPermissions { .. } => ServerDeclaration {
+            sidekick: APPROVAL_POSTURE_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_known_value(value, CopilotPermissions::Unknown, |permissions| {
+                    settings.provider.copilot.permissions = permissions;
+                })
+            },
+        },
+        SettingMutation::ProviderClaudeEnabled { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.provider.claude.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::ProviderClaudePermissionMode { .. } => ServerDeclaration {
+            sidekick: APPROVAL_POSTURE_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_known_value(value, ClaudePermissionMode::Unknown, |mode| {
+                    settings.provider.claude.permission_mode = mode
+                })
+            },
+        },
+        SettingMutation::ServingEnabled { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::Hidden,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.serving.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::ServingListener { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::Hidden,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |listener| {
+                    settings.serving.listener = listener;
+                })
+            },
+        },
+        SettingMutation::ServingPort { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::Hidden,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |port| {
+                    settings.serving.port = port;
+                })
+            },
+        },
+        SettingMutation::ServingBindAddress { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::Hidden,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |address| {
+                    settings.serving.bind_address = address;
+                })
+            },
+        },
+        SettingMutation::ServingRelays { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::Hidden,
+            // A pin is an entry and nothing more: it opens nothing and widens nothing,
+            // which is what rollouts rely on being live for.
+            outside_edit: OutsideEdit::Followed,
+            apply: |settings, value| {
+                apply_list(SERVING_RELAYS_LIST, EntryNamed::ByPlace, value, |relays| {
+                    settings.serving.relays = holdable_relay_addresses(relays);
+                })
+            },
+        },
+        SettingMutation::BrokerEnabled { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.broker.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::BrokerMaxDepth { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                let Some(depth) = broker_cap(value) else {
+                    return Applied::Refused;
+                };
+                settings.broker.max_depth = depth;
+                Applied::Whole
+            },
+        },
+        SettingMutation::BrokerMaxConcurrentSubagents { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                let Some(count) = broker_cap(value) else {
+                    return Applied::Refused;
+                };
+                settings.broker.max_concurrent_subagents = count;
+                Applied::Whole
+            },
+        },
+        SettingMutation::ProviderCopilotFusionTiers { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadOnly {
+                why: "a routing tier is the user's alone to choose, and turning this off takes \
+                      sessions off the one they chose",
+            },
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.provider.copilot.fusion_tiers = enabled;
+                })
+            },
+        },
+        SettingMutation::CompactionScheduledEnabled { .. } => ServerDeclaration {
+            sidekick: SCHEDULED_COMPACTION_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.compaction.scheduled.enabled = enabled;
+                })
+            },
+        },
+        SettingMutation::CompactionScheduledMinimumPenalty { .. } => ServerDeclaration {
+            sidekick: SCHEDULED_COMPACTION_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |minimum_penalty| {
+                    settings.compaction.scheduled.minimum_penalty = minimum_penalty;
+                })
+            },
+        },
+        SettingMutation::CompactionScheduledSessions { .. } => ServerDeclaration {
+            sidekick: SCHEDULED_COMPACTION_ACCESS,
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |sessions| {
+                    settings.compaction.scheduled.sessions = sessions;
+                })
+            },
+        },
     }
 }
 
-/// One value a Setting can hold, and the mutation factory that pins it.
-pub struct SettingChoice {
-    /// The value as a Config Document spells it, which is also what a client
-    /// shows: what the reader sees and what they would type are the same word.
-    /// The spelling elides JSON's own quoting, so a string choice reads
-    /// `folded` rather than `"folded"` and a boolean one reads `true`.
-    pub value: &'static str,
-    /// Builds the mutation that pins this value, even when it is the built-in default.
-    pub build_mutation: fn() -> SettingMutation,
-}
+/// The Server's side of a Setting, a Client Setting's as much as a Server
+/// Setting's: what the Server reads of it beside what every Client does, which
+/// is what a Sidekick may do with it, what becomes of an outside edit, and its
+/// values as a Config Document spells them.
+pub trait ServerSide {
+    /// What a Sidekick may do with this Setting.
+    fn sidekick(&self) -> SidekickAccess;
 
-impl SettingChoice {
-    /// Builds the typed mutation for this choice. A function keeps the static
-    /// schema able to name choices whose mutation owns data, such as a Theme
-    /// name, without leaking or special-casing that Setting.
-    pub fn mutation(&self) -> SettingMutation {
-        (self.build_mutation)()
-    }
-
-    /// The JSON this choice's pin writes into a Config Document, which is what
-    /// the loader reads back.
-    fn pinned_value(&self) -> Value {
-        pin_for(&self.mutation())
-            .1
-            .expect("a setting's choice always pins a value")
-    }
-
-    /// The choice as a message naming it spells it: quoted when a Config
-    /// Document spells it as a JSON string, bare when the document spells it
-    /// as a literal such as `true`. Telling the reader what to type is the
-    /// whole job of the diagnostic this feeds, so the quoting is not cosmetic.
-    fn spelled(&self) -> String {
-        match self.pinned_value() {
-            Value::String(_) => format!("{:?}", self.value),
-            _ => self.value.to_owned(),
-        }
-    }
-}
-
-impl SettingDescriptor {
-    /// The named choice the effective settings hold for this Setting, or `None`
-    /// when they hold a value the schema does not name — which is what an Open
-    /// Setting reads as whenever it is holding one of the values only its own
-    /// declaration could describe, and what a Fixed Setting that grew a value
-    /// without growing a choice for it would read as. Either way a client shows
-    /// it honestly rather than dying on the draw.
-    pub fn effective(&self, settings: &EffectiveSettings) -> Option<&'static SettingChoice> {
-        self.effective_index(settings)
-            .map(|index| &self.values.named()[index])
-    }
-
-    /// What the value in force reads as, which is what a surface presenting the
-    /// Setting draws: the named choice it is on, or an Open Setting's own
-    /// spelling of a value the schema never named. `None` is a Fixed Setting
-    /// holding a value outside its choices — a schema that fell behind its own
-    /// types, which a client says rather than guesses at.
-    pub fn spelling(&self, settings: &EffectiveSettings) -> Option<Cow<'static, str>> {
-        if let Some(choice) = self.effective(settings) {
-            return Some(Cow::Borrowed(choice.value));
-        }
-        match self.values {
-            SettingValues::Fixed(_) => None,
-            SettingValues::Open { spell, .. } => Some(Cow::Owned(spell(settings))),
-        }
-    }
-
-    /// The named choice one step on from the one in force, wrapping past the
-    /// last, which is how a reader cycles a Setting through its values. A value
-    /// the schema does not name has no neighbours, so the first choice is where
-    /// the step lands instead.
-    pub fn next_choice(&self, settings: &EffectiveSettings) -> Option<&'static SettingChoice> {
-        let named = self.values.named();
-        let index = match self.effective_index(settings) {
-            Some(current) => (current + 1) % named.len(),
-            None => 0,
-        };
-        named.get(index)
-    }
-
-    /// The surface this Setting's unnamed values are chosen at, which is what a
-    /// row acts on when a reader opens it.
-    pub fn chosen_at(&self) -> Option<SettingChoiceSurface> {
-        self.values.chosen_at()
-    }
+    /// What becomes of an edit of its Config Document by anything but this
+    /// Server.
+    fn outside_edit(&self) -> OutsideEdit;
 
     /// The value in force, as a Config Document spells it: the JSON a pin of
     /// it would write, which [`Self::pin`] takes back. Unlike
-    /// [`Self::spelling`], which is drawn for a reader, this is what one would
-    /// type.
-    pub fn value(&self, settings: &EffectiveSettings) -> Value {
-        pin_for(&in_force(&self.reset, settings))
-            .1
-            .expect("a value in force always pins one")
-    }
+    /// [`SettingDescriptor::spelling`], which is drawn for a reader, this is
+    /// what one would type.
+    fn value(&self, settings: &EffectiveSettings) -> Value;
 
     /// The pin putting `value` — spelled as a Config Document spells it — in
     /// force, or `None` where the Setting does not accept it, judged exactly
     /// as the loader judges a value a Config Document pins; [`Self::expected`]
     /// says what it accepts instead.
-    pub fn pin(&self, value: &Value) -> Option<SettingMutation> {
-        let mut accepted = EffectiveSettings::default();
-        ((self.apply)(&mut accepted, value) == Applied::Whole)
-            .then(|| in_force(&self.reset, &accepted))
-    }
-
-    fn effective_index(&self, settings: &EffectiveSettings) -> Option<usize> {
-        self.values
-            .named()
-            .iter()
-            .position(|choice| pins_effective_value(&choice.mutation(), settings))
-    }
+    fn pin(&self, value: &Value) -> Option<SettingMutation>;
 
     /// The accepted values, phrased for a diagnostic's "why" clause — and for
     /// a Sidekick, as what to type instead of a value it was refused. Read off
@@ -940,13 +657,31 @@ impl SettingDescriptor {
     /// diagnostic still naming the old set. An Open Setting's description of
     /// what else it takes stands as the last item, which is the only truthful
     /// thing to say where there is no word to tell the reader to type.
-    pub fn expected(&self) -> String {
-        let mut values = self
-            .values
-            .named()
-            .iter()
-            .map(SettingChoice::spelled)
-            .collect::<Vec<_>>();
+    fn expected(&self) -> String;
+}
+
+impl ServerSide for SettingDescriptor {
+    fn sidekick(&self) -> SidekickAccess {
+        server_declaration(self).sidekick
+    }
+
+    fn outside_edit(&self) -> OutsideEdit {
+        server_declaration(self).outside_edit
+    }
+
+    fn value(&self, settings: &EffectiveSettings) -> Value {
+        pin_for(&self.in_force(settings))
+            .1
+            .expect("a value in force always pins one")
+    }
+
+    fn pin(&self, value: &Value) -> Option<SettingMutation> {
+        let mut accepted = EffectiveSettings::default();
+        (apply(self, &mut accepted, value) == Applied::Whole).then(|| self.in_force(&accepted))
+    }
+
+    fn expected(&self) -> String {
+        let mut values = self.values.named().iter().map(spelled).collect::<Vec<_>>();
         if let SettingValues::Open { accepts, .. } = self.values {
             values.push(accepts.to_owned());
         }
@@ -959,1665 +694,98 @@ impl SettingDescriptor {
     }
 }
 
-/// Whether a pin would leave the Setting exactly where the effective settings
-/// already have it.
-fn pins_effective_value(mutation: &SettingMutation, settings: &EffectiveSettings) -> bool {
-    *mutation == in_force(mutation, settings)
+/// Writes `value`, as a Config Document pins it, into `setting`'s typed field
+/// of `settings`.
+fn apply(setting: &SettingDescriptor, settings: &mut EffectiveSettings, value: &Value) -> Applied {
+    (server_declaration(setting).apply)(settings, value)
 }
 
-/// The pin that would hold the Setting `mutation` targets exactly where the
-/// effective settings have it, whatever value `mutation` itself carries: the
-/// value in force, as a pin of it. Reading a Setting's typed field back out as
-/// its own mutation is what lets the schema spell any value in force the way a
-/// Config Document spells it, and take any value spelled so back in.
-fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> SettingMutation {
-    match mutation {
-        SettingMutation::AppearanceTheme { .. } => SettingMutation::AppearanceTheme {
-            value: Some(settings.appearance.theme.clone()),
-        },
-        SettingMutation::AppearanceMode { .. } => SettingMutation::AppearanceMode {
-            value: Some(settings.appearance.mode),
-        },
-        SettingMutation::AppearanceLandingPage { .. } => SettingMutation::AppearanceLandingPage {
-            value: Some(settings.appearance.landing_page),
-        },
-        SettingMutation::AppearanceShowIcons { .. } => SettingMutation::AppearanceShowIcons {
-            value: Some(settings.appearance.show_icons),
-        },
-        SettingMutation::TextSelectionCopy { .. } => SettingMutation::TextSelectionCopy {
-            value: Some(settings.text_selection.copy),
-        },
-        SettingMutation::TextSelectionPlainText { .. } => SettingMutation::TextSelectionPlainText {
-            value: Some(settings.text_selection.plain_text),
-        },
-        SettingMutation::ComposerCollapsePastes { .. } => SettingMutation::ComposerCollapsePastes {
-            value: Some(settings.composer.collapse_pastes),
-        },
-        SettingMutation::TranscriptDefaultFoldPosture { .. } => {
-            SettingMutation::TranscriptDefaultFoldPosture {
-                value: Some(settings.transcript.default_fold_posture),
-            }
-        }
-        SettingMutation::TranscriptGroups { .. } => SettingMutation::TranscriptGroups {
-            value: Some(settings.transcript.groups),
-        },
-        SettingMutation::TranscriptReasoningVisibility { .. } => {
-            SettingMutation::TranscriptReasoningVisibility {
-                value: Some(settings.transcript.reasoning_visibility),
-            }
-        }
-        SettingMutation::TranscriptToolCallVisibility { .. } => {
-            SettingMutation::TranscriptToolCallVisibility {
-                value: Some(settings.transcript.tool_call_visibility),
-            }
-        }
-        SettingMutation::TranscriptCommandAutoExpand { .. } => {
-            SettingMutation::TranscriptCommandAutoExpand {
-                value: Some(settings.transcript.command_auto_expand),
-            }
-        }
-        SettingMutation::TranscriptImagePreviews { .. } => {
-            SettingMutation::TranscriptImagePreviews {
-                value: Some(settings.transcript.image_previews),
-            }
-        }
-        SettingMutation::SessionContentWidth { .. } => SettingMutation::SessionContentWidth {
-            value: Some(settings.session.content_width),
-        },
-        SettingMutation::DerivationErrand { .. } => SettingMutation::DerivationErrand {
-            value: Some(settings.derivation.errand.clone()),
-        },
-        SettingMutation::SidebarInitialVisibility { .. } => {
-            SettingMutation::SidebarInitialVisibility {
-                value: Some(settings.sidebar.initial_visibility),
-            }
-        }
-        SettingMutation::SidebarInitialWidth { .. } => SettingMutation::SidebarInitialWidth {
-            value: Some(settings.sidebar.initial_width),
-        },
-        SettingMutation::SidebarInitialScope { .. } => SettingMutation::SidebarInitialScope {
-            value: Some(settings.sidebar.initial_scope),
-        },
-        SettingMutation::SidebarAutoSettle { .. } => SettingMutation::SidebarAutoSettle {
-            value: Some(settings.sidebar.auto_settle),
-        },
-        SettingMutation::SidebarRowDensity { .. } => SettingMutation::SidebarRowDensity {
-            value: Some(settings.sidebar.row_density),
-        },
-        SettingMutation::AsideInitialVisibility { .. } => SettingMutation::AsideInitialVisibility {
-            value: Some(settings.aside.initial_visibility),
-        },
-        SettingMutation::AsideInitialWidth { .. } => SettingMutation::AsideInitialWidth {
-            value: Some(settings.aside.initial_width),
-        },
-        SettingMutation::SidekickHideSubsessions { .. } => {
-            SettingMutation::SidekickHideSubsessions {
-                value: Some(settings.sidekick.hide_subsessions),
-            }
-        }
-        SettingMutation::NotificationsEvents { .. } => SettingMutation::NotificationsEvents {
-            value: Some(settings.notifications.events),
-        },
-        SettingMutation::WorktreeAutoReclaim { .. } => SettingMutation::WorktreeAutoReclaim {
-            value: Some(settings.worktree.auto_reclaim),
-        },
-        SettingMutation::WorktreeAfterCreation { .. } => SettingMutation::WorktreeAfterCreation {
-            value: Some(settings.worktree.after_creation),
-        },
-        SettingMutation::WorkspaceRoots { .. } => SettingMutation::WorkspaceRoots {
-            value: Some(settings.workspace.roots.clone()),
-        },
-        SettingMutation::ServingRelays { .. } => SettingMutation::ServingRelays {
-            value: Some(settings.serving.relays.clone()),
-        },
-        SettingMutation::ProviderCodexEnabled { .. } => SettingMutation::ProviderCodexEnabled {
-            value: Some(settings.provider.codex.enabled),
-        },
-        SettingMutation::ProviderCodexReasoningSummary { .. } => {
-            SettingMutation::ProviderCodexReasoningSummary {
-                value: Some(settings.provider.codex.reasoning_summary),
-            }
-        }
-        SettingMutation::ProviderCodexApprovalPolicy { .. } => {
-            SettingMutation::ProviderCodexApprovalPolicy {
-                value: Some(settings.provider.codex.approval_policy),
-            }
-        }
-        SettingMutation::ProviderCodexSandboxMode { .. } => {
-            SettingMutation::ProviderCodexSandboxMode {
-                value: Some(settings.provider.codex.sandbox_mode),
-            }
-        }
-        SettingMutation::ProviderCopilotEnabled { .. } => SettingMutation::ProviderCopilotEnabled {
-            value: Some(settings.provider.copilot.enabled),
-        },
-        SettingMutation::ProviderCopilotPermissions { .. } => {
-            SettingMutation::ProviderCopilotPermissions {
-                value: Some(settings.provider.copilot.permissions),
-            }
-        }
-        SettingMutation::ProviderCopilotFusionTiers { .. } => {
-            SettingMutation::ProviderCopilotFusionTiers {
-                value: Some(settings.provider.copilot.fusion_tiers),
-            }
-        }
-        SettingMutation::ProviderClaudeEnabled { .. } => SettingMutation::ProviderClaudeEnabled {
-            value: Some(settings.provider.claude.enabled),
-        },
-        SettingMutation::ProviderClaudePermissionMode { .. } => {
-            SettingMutation::ProviderClaudePermissionMode {
-                value: Some(settings.provider.claude.permission_mode),
-            }
-        }
-        SettingMutation::ServingEnabled { .. } => SettingMutation::ServingEnabled {
-            value: Some(settings.serving.enabled),
-        },
-        SettingMutation::ServingListener { .. } => SettingMutation::ServingListener {
-            value: Some(settings.serving.listener),
-        },
-        SettingMutation::ServingPort { .. } => SettingMutation::ServingPort {
-            value: Some(settings.serving.port),
-        },
-        SettingMutation::ServingBindAddress { .. } => SettingMutation::ServingBindAddress {
-            value: Some(settings.serving.bind_address),
-        },
-        SettingMutation::BrokerEnabled { .. } => SettingMutation::BrokerEnabled {
-            value: Some(settings.broker.enabled),
-        },
-        SettingMutation::BrokerMaxDepth { .. } => SettingMutation::BrokerMaxDepth {
-            value: Some(settings.broker.max_depth),
-        },
-        SettingMutation::BrokerMaxConcurrentSubagents { .. } => {
-            SettingMutation::BrokerMaxConcurrentSubagents {
-                value: Some(settings.broker.max_concurrent_subagents),
-            }
-        }
-        SettingMutation::CompactionScheduledEnabled { .. } => {
-            SettingMutation::CompactionScheduledEnabled {
-                value: Some(settings.compaction.scheduled.enabled),
-            }
-        }
-        SettingMutation::CompactionScheduledMinimumPenalty { .. } => {
-            SettingMutation::CompactionScheduledMinimumPenalty {
-                value: Some(settings.compaction.scheduled.minimum_penalty),
-            }
-        }
-        SettingMutation::CompactionScheduledSessions { .. } => {
-            SettingMutation::CompactionScheduledSessions {
-                value: Some(settings.compaction.scheduled.sessions),
-            }
-        }
+/// The JSON `choice`'s pin writes into a Config Document, which is what the
+/// loader reads back.
+fn pinned_json(choice: &SettingChoice) -> Value {
+    pin_for(&choice.mutation())
+        .1
+        .expect("a setting's choice always pins a value")
+}
+
+/// `choice` as a message naming it spells it: quoted when a Config Document
+/// spells it as a JSON string, bare when the document spells it as a literal
+/// such as `true`. Telling the reader what to type is the whole job of the
+/// diagnostic this feeds, so the quoting is not cosmetic.
+fn spelled(choice: &SettingChoice) -> String {
+    match pinned_json(choice) {
+        Value::String(_) => format!("{:?}", choice.value),
+        _ => choice.value.to_owned(),
     }
 }
 
-/// Every defined Setting. The panel, the loader, and future overlays all read
-/// this one table: a Setting arrives as its typed field on
-/// [`EffectiveSettings`], its entry here, and the [`SettingMutation`] variant
-/// through which a client edits it — the key each of them spells is a constant
-/// above, so the three can never drift apart.
-pub const SCHEMA: &[SettingDescriptor] = &[
-    SettingDescriptor {
-        key: APPEARANCE_THEME,
-        label: "Theme",
-        description: "The theme every open view is painted in",
-        group: SettingGroup::Appearance,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[SettingChoice {
-                value: "system",
-                build_mutation: || SettingMutation::AppearanceTheme {
-                    value: Some("system".to_owned()),
-                },
-            }],
-            accepts: "a theme name",
-            spell: |settings| settings.appearance.theme.clone(),
-            chosen_at: Some(SettingChoiceSurface::Theme {
-                current: |settings| settings.appearance.theme.clone(),
-                pin: |theme| SettingMutation::AppearanceTheme { value: Some(theme) },
-            }),
-        },
-        reset: SettingMutation::AppearanceTheme { value: None },
-        apply: |settings, value| {
-            apply_value(value, |theme| {
-                settings.appearance.theme = theme;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: APPEARANCE_MODE,
-        label: "Mode",
-        description: "Whether themes follow the terminal in the TUI and the system in the desktop app, or use a dark or light variant",
-        group: SettingGroup::Appearance,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "system",
-                build_mutation: || SettingMutation::AppearanceMode {
-                    value: Some(AppearanceMode::System),
-                },
-            },
-            SettingChoice {
-                value: "dark",
-                build_mutation: || SettingMutation::AppearanceMode {
-                    value: Some(AppearanceMode::Dark),
-                },
-            },
-            SettingChoice {
-                value: "light",
-                build_mutation: || SettingMutation::AppearanceMode {
-                    value: Some(AppearanceMode::Light),
-                },
-            },
-        ]),
-        reset: SettingMutation::AppearanceMode { value: None },
-        apply: |settings, value| {
-            apply_value(value, |mode| {
-                settings.appearance.mode = mode;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: APPEARANCE_LANDING_PAGE,
-        label: "Landing page",
-        description: "Minimal shows the composer alone; Fancy adds the Japanese Shaman banner",
-        group: SettingGroup::Appearance,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "Minimal",
-                build_mutation: || SettingMutation::AppearanceLandingPage {
-                    value: Some(LandingPage::Minimal),
-                },
-            },
-            SettingChoice {
-                value: "Fancy",
-                build_mutation: || SettingMutation::AppearanceLandingPage {
-                    value: Some(LandingPage::Fancy),
-                },
-            },
-        ]),
-        reset: SettingMutation::AppearanceLandingPage { value: None },
-        apply: |settings, value| {
-            apply_value(value, |landing_page| {
-                settings.appearance.landing_page = landing_page;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: APPEARANCE_SHOW_ICONS,
-        label: "Show icons",
-        description: "Show Nerd Font icons. Requires a Nerd Font in your terminal.",
-        group: SettingGroup::Appearance,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(false) },
-            },
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(true) },
-            },
-        ]),
-        reset: SettingMutation::AppearanceShowIcons { value: None },
-        apply: |settings, value| {
-            apply_value(value, |show_icons| {
-                settings.appearance.show_icons = show_icons;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_DEFAULT_FOLD_POSTURE,
-        label: "Default fold posture",
-        description: "How a session view opens: folded to its markers, or expanded in full",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "folded",
-                build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
-                    value: Some(FoldPosture::Folded),
-                },
-            },
-            SettingChoice {
-                value: "expanded",
-                build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
-                    value: Some(FoldPosture::Expanded),
-                },
-            },
-        ]),
-        reset: SettingMutation::TranscriptDefaultFoldPosture { value: None },
-        apply: |settings, value| {
-            apply_value(value, |posture| {
-                settings.transcript.default_fold_posture = posture;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_GROUPS,
-        label: "Groups",
-        description: "How a session view opens its groups of work (commands, tool calls, and edits) and of reasoning: collapsed, expanded, or not grouped at all",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "collapsed",
-                build_mutation: || SettingMutation::TranscriptGroups {
-                    value: Some(GroupPosture::Collapsed),
-                },
-            },
-            SettingChoice {
-                value: "expanded",
-                build_mutation: || SettingMutation::TranscriptGroups {
-                    value: Some(GroupPosture::Expanded),
-                },
-            },
-            SettingChoice {
-                value: "off",
-                build_mutation: || SettingMutation::TranscriptGroups {
-                    value: Some(GroupPosture::Off),
-                },
-            },
-        ]),
-        reset: SettingMutation::TranscriptGroups { value: None },
-        apply: |settings, value| {
-            apply_value(value, |groups| {
-                settings.transcript.groups = groups;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_REASONING_VISIBILITY,
-        label: "Reasoning visibility",
-        description: "Whether a transcript hides reasoning or draws it",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "hidden",
-                build_mutation: || SettingMutation::TranscriptReasoningVisibility {
-                    value: Some(ReasoningVisibility::Hidden),
-                },
-            },
-            SettingChoice {
-                value: "shown",
-                build_mutation: || SettingMutation::TranscriptReasoningVisibility {
-                    value: Some(ReasoningVisibility::Shown),
-                },
-            },
-        ]),
-        reset: SettingMutation::TranscriptReasoningVisibility { value: None },
-        apply: |settings, value| {
-            apply_value(value, |visibility| {
-                settings.transcript.reasoning_visibility = visibility;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_TOOL_CALL_VISIBILITY,
-        label: "Tool call visibility",
-        description: "Whether a transcript draws tool calls or hides them",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "shown",
-                build_mutation: || SettingMutation::TranscriptToolCallVisibility {
-                    value: Some(ToolCallVisibility::Shown),
-                },
-            },
-            SettingChoice {
-                value: "hidden",
-                build_mutation: || SettingMutation::TranscriptToolCallVisibility {
-                    value: Some(ToolCallVisibility::Hidden),
-                },
-            },
-        ]),
-        reset: SettingMutation::TranscriptToolCallVisibility { value: None },
-        apply: |settings, value| {
-            apply_value(value, |visibility| {
-                settings.transcript.tool_call_visibility = visibility;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_COMMAND_AUTO_EXPAND,
-        label: "Command auto-expansion",
-        description: "When an Active command or tool call grows into its live output tail, if it is not hidden in a collapsed group",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[SettingChoice {
-                // This is the named off choice. A SettingChoice shows the
-                // Config Document spelling, which is the boolean `false` the
-                // Setting accepts rather than a second string spelling.
-                value: "false",
-                build_mutation: || SettingMutation::TranscriptCommandAutoExpand {
-                    value: Some(CommandAutoExpand::Off),
-                },
-            }],
-            accepts: "a whole number of milliseconds",
-            spell: |settings| match settings.transcript.command_auto_expand {
-                CommandAutoExpand::Off => "false".to_owned(),
-                CommandAutoExpand::AfterMillis(milliseconds) => {
-                    COMMAND_AUTO_EXPAND_NUMERIC.spell(milliseconds)
-                }
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(COMMAND_AUTO_EXPAND_NUMERIC)),
-        },
-        reset: SettingMutation::TranscriptCommandAutoExpand { value: None },
-        apply: |settings, value| {
-            apply_value(value, |command_auto_expand| {
-                settings.transcript.command_auto_expand = command_auto_expand;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: TRANSCRIPT_IMAGE_PREVIEWS,
-        label: "Image previews",
-        description: "Whether the TUI draws an image attachment as a picture where its terminal can draw one",
-        group: SettingGroup::Transcript,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::TranscriptImagePreviews { value: None },
-        apply: |settings, value| {
-            apply_value(value, |image_previews| {
-                settings.transcript.image_previews = image_previews;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SESSION_CONTENT_WIDTH,
-        label: "Session content width",
-        description: "Whether the session content column fills the terminal or has a maximum",
-        group: SettingGroup::General,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[SettingChoice {
-                value: "fill",
-                build_mutation: || SettingMutation::SessionContentWidth {
-                    value: Some(SessionContentWidth::Fill),
-                },
-            }],
-            accepts: "an integer of at least 50",
-            spell: |settings| match settings.session.content_width {
-                SessionContentWidth::Fill => "fill".to_owned(),
-                SessionContentWidth::Maximum(maximum) => {
-                    SESSION_CONTENT_WIDTH_NUMERIC.spell(maximum)
-                }
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(SESSION_CONTENT_WIDTH_NUMERIC)),
-        },
-        reset: SettingMutation::SessionContentWidth { value: None },
-        apply: |settings, value| {
-            apply_value(value, |content_width| {
-                settings.session.content_width = content_width;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: DERIVATION_ERRAND,
-        label: "Title, icon, and branch derivation",
-        description: "Which agent selection derives a session's title, a workspace's icon, and a new managed worktree's branch name, if any",
-        group: SettingGroup::General,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[
-                SettingChoice {
-                    value: "session",
-                    build_mutation: || SettingMutation::DerivationErrand {
-                        value: Some(DerivationErrand::FollowSession),
-                    },
-                },
-                SettingChoice {
-                    value: "off",
-                    build_mutation: || SettingMutation::DerivationErrand {
-                        value: Some(DerivationErrand::Off),
-                    },
-                },
-            ],
-            accepts: "an agent selection",
-            spell: |settings| {
-                let errand = &settings.derivation.errand;
-                match errand {
-                    // The pin's own Model, not the one an Errand would resolve
-                    // to: a row reports the choice the reader made, and what a
-                    // live catalog makes of it is the Errand's business.
-                    DerivationErrand::Pinned(selection) => {
-                        format!("{} · {}", selection.provider, selection.model)
-                    }
-                    // Every other value spells itself the way a reader would
-                    // have typed it, read off the one place those words are
-                    // written down rather than repeated here.
-                    DerivationErrand::FollowSession | DerivationErrand::Off => errand
-                        .named()
-                        .expect("every value but a pinned selection has a word")
-                        .to_owned(),
-                }
-            },
-            chosen_at: Some(SettingChoiceSurface::AgentSelection {
-                current: |settings| match &settings.derivation.errand {
-                    DerivationErrand::Pinned(selection) => Some(selection.clone()),
-                    DerivationErrand::FollowSession | DerivationErrand::Off => None,
-                },
-                pin: |selection| SettingMutation::DerivationErrand {
-                    value: Some(DerivationErrand::Pinned(selection)),
-                },
-            }),
-        },
-        reset: SettingMutation::DerivationErrand { value: None },
-        apply: |settings, value| match derivation_errand_pinned(value) {
-            Some(errand) => {
-                settings.derivation.errand = errand;
-                Applied::Whole
-            }
-            None => Applied::Refused,
-        },
-    },
-    SettingDescriptor {
-        key: SIDEBAR_INITIAL_VISIBILITY,
-        label: "Sidebar at launch",
-        description: "Whether a client opens with the sidebar beside its main view",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "shown",
-                build_mutation: || SettingMutation::SidebarInitialVisibility {
-                    value: Some(SidebarVisibility::Shown),
-                },
-            },
-            SettingChoice {
-                value: "hidden",
-                build_mutation: || SettingMutation::SidebarInitialVisibility {
-                    value: Some(SidebarVisibility::Hidden),
-                },
-            },
-        ]),
-        reset: SettingMutation::SidebarInitialVisibility { value: None },
-        apply: |settings, value| {
-            apply_value(value, |visibility| {
-                settings.sidebar.initial_visibility = visibility;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SIDEBAR_INITIAL_WIDTH,
-        label: "Sidebar width at launch",
-        description: "How many columns wide a TUI's sidebar opens",
-        group: SettingGroup::General,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: "an integer of at least 24",
-            spell: |settings| SIDEBAR_INITIAL_WIDTH_NUMERIC.spell(settings.sidebar.initial_width),
-            chosen_at: Some(SettingChoiceSurface::Numeric(SIDEBAR_INITIAL_WIDTH_NUMERIC)),
-        },
-        reset: SettingMutation::SidebarInitialWidth { value: None },
-        apply: |settings, value| {
-            let Some(width) = side_column_width(value) else {
-                return Applied::Refused;
-            };
-            settings.sidebar.initial_width = width;
-            Applied::Whole
-        },
-    },
-    SettingDescriptor {
-        key: SIDEBAR_INITIAL_SCOPE,
-        label: "Sidebar scope at launch",
-        description: "Which workspaces a client's sidebar lists when it opens",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "all_workspaces",
-                build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::AllWorkspaces),
-                },
-            },
-            SettingChoice {
-                value: "current_workspace",
-                build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::CurrentWorkspace),
-                },
-            },
-            SettingChoice {
-                value: "everywhere",
-                build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::Everywhere),
-                },
-            },
-        ]),
-        reset: SettingMutation::SidebarInitialScope { value: None },
-        apply: |settings, value| {
-            apply_value(value, |scope| {
-                settings.sidebar.initial_scope = scope;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SIDEBAR_ROW_DENSITY,
-        label: "Sidebar row density",
-        description: "How many lines an active session's row takes: three, two or one",
-        group: SettingGroup::General,
-        scope: SettingScope::DESKTOP,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "detailed",
-                build_mutation: || SettingMutation::SidebarRowDensity {
-                    value: Some(SidebarRowDensity::Detailed),
-                },
-            },
-            SettingChoice {
-                value: "balanced",
-                build_mutation: || SettingMutation::SidebarRowDensity {
-                    value: Some(SidebarRowDensity::Balanced),
-                },
-            },
-            SettingChoice {
-                value: "compact",
-                build_mutation: || SettingMutation::SidebarRowDensity {
-                    value: Some(SidebarRowDensity::Compact),
-                },
-            },
-        ]),
-        reset: SettingMutation::SidebarRowDensity { value: None },
-        apply: |settings, value| {
-            apply_value(value, |density| {
-                settings.sidebar.row_density = density;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SIDEBAR_AUTO_SETTLE,
-        label: "Settle idle sessions",
-        description: "Whether a session settles itself once it has been left alone long enough",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        // One Setting rather than an enablement beside a threshold, per ADR
-        // 0012: the pair would admit a threshold pinned beside the `off` that
-        // makes it mean nothing, and the scalar cannot be read two ways.
-        values: SettingValues::Open {
-            named: &[SettingChoice {
-                value: "off",
-                build_mutation: || SettingMutation::SidebarAutoSettle {
-                    value: Some(AutoSettle::Off),
-                },
-            }],
-            accepts: "a whole number of days, at least 1",
-            spell: |settings| match settings.sidebar.auto_settle {
-                AutoSettle::Off => "off".to_owned(),
-                AutoSettle::Idle(days) => SIDEBAR_AUTO_SETTLE_NUMERIC.spell(days),
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(SIDEBAR_AUTO_SETTLE_NUMERIC)),
-        },
-        reset: SettingMutation::SidebarAutoSettle { value: None },
-        apply: |settings, value| {
-            apply_value(value, |auto_settle| {
-                settings.sidebar.auto_settle = auto_settle;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SIDEKICK_HIDE_SUBSESSIONS,
-        label: "Hide subsessions",
-        description: "Whether subsessions are left out of the sidebar and the session picker, reached through their sidekick's session instead",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(false) },
-            },
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(true) },
-            },
-        ]),
-        reset: SettingMutation::SidekickHideSubsessions { value: None },
-        apply: |settings, value| {
-            apply_value(value, |hide_subsessions| {
-                settings.sidekick.hide_subsessions = hide_subsessions;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: ASIDE_INITIAL_VISIBILITY,
-        label: "Aside at launch",
-        description: "Whether a client opens a session with the aside beside its main view",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "shown",
-                build_mutation: || SettingMutation::AsideInitialVisibility {
-                    value: Some(AsideVisibility::Shown),
-                },
-            },
-            SettingChoice {
-                value: "hidden",
-                build_mutation: || SettingMutation::AsideInitialVisibility {
-                    value: Some(AsideVisibility::Hidden),
-                },
-            },
-        ]),
-        reset: SettingMutation::AsideInitialVisibility { value: None },
-        apply: |settings, value| {
-            apply_value(value, |visibility| {
-                settings.aside.initial_visibility = visibility;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: ASIDE_INITIAL_WIDTH,
-        label: "Aside width at launch",
-        description: "How many columns wide a TUI's aside opens",
-        group: SettingGroup::General,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: "an integer of at least 24",
-            spell: |settings| ASIDE_INITIAL_WIDTH_NUMERIC.spell(settings.aside.initial_width),
-            chosen_at: Some(SettingChoiceSurface::Numeric(ASIDE_INITIAL_WIDTH_NUMERIC)),
-        },
-        reset: SettingMutation::AsideInitialWidth { value: None },
-        apply: |settings, value| {
-            let Some(width) = side_column_width(value) else {
-                return Applied::Refused;
-            };
-            settings.aside.initial_width = width;
-            Applied::Whole
-        },
-    },
-    // Each Provider's Enablement is ordered immediately before that Provider's
-    // other Settings, which is the order the loader's diagnostics and this
-    // table itself read in; the settings panel presents Enablement on the
-    // Provider's own row rather than in this order.
-    SettingDescriptor {
-        key: TEXT_SELECTION_COPY,
-        label: "Copy text selection",
-        description: "Copy when a drag ends, or manually with Ctrl+C or right-click",
-        group: SettingGroup::General,
-        scope: SettingScope::TUI,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "release",
-                build_mutation: || SettingMutation::TextSelectionCopy {
-                    value: Some(TextSelectionCopy::Release),
-                },
-            },
-            SettingChoice {
-                value: "manual",
-                build_mutation: || SettingMutation::TextSelectionCopy {
-                    value: Some(TextSelectionCopy::Manual),
-                },
-            },
-        ]),
-        reset: SettingMutation::TextSelectionCopy { value: None },
-        apply: |settings, value| apply_value(value, |copy| settings.text_selection.copy = copy),
-    },
-    SettingDescriptor {
-        key: TEXT_SELECTION_PLAIN_TEXT,
-        label: "Copy as plain text",
-        description: "What a text-only paste of several blocks holds: the words shown, or Markdown",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "visible",
-                build_mutation: || SettingMutation::TextSelectionPlainText {
-                    value: Some(TextSelectionPlainText::Visible),
-                },
-            },
-            SettingChoice {
-                value: "markdown",
-                build_mutation: || SettingMutation::TextSelectionPlainText {
-                    value: Some(TextSelectionPlainText::Markdown),
-                },
-            },
-        ]),
-        reset: SettingMutation::TextSelectionPlainText { value: None },
-        apply: |settings, value| {
-            apply_value(value, |plain_text| {
-                settings.text_selection.plain_text = plain_text
-            })
-        },
-    },
-    SettingDescriptor {
-        key: COMPOSER_COLLAPSE_PASTES,
-        label: "Collapse large pastes",
-        description: "Whether a large paste stands in the composer as a label such as [Paste 1: 12 lines] until the prompt is sent",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::ComposerCollapsePastes { value: None },
-        apply: |settings, value| {
-            apply_value(value, |collapse_pastes| {
-                settings.composer.collapse_pastes = collapse_pastes;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: NOTIFICATIONS_EVENTS,
-        label: "Notifications",
-        description: "What raises a notification: a session needing you, failing or finishing; the first two alone; or none",
-        group: SettingGroup::General,
-        scope: SettingScope::DESKTOP,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "all",
-                build_mutation: || SettingMutation::NotificationsEvents {
-                    value: Some(NotificationEvents::All),
-                },
-            },
-            SettingChoice {
-                value: "attention",
-                build_mutation: || SettingMutation::NotificationsEvents {
-                    value: Some(NotificationEvents::Attention),
-                },
-            },
-            SettingChoice {
-                value: "none",
-                build_mutation: || SettingMutation::NotificationsEvents {
-                    value: Some(NotificationEvents::None),
-                },
-            },
-        ]),
-        reset: SettingMutation::NotificationsEvents { value: None },
-        apply: |settings, value| {
-            apply_value(value, |events| {
-                settings.notifications.events = events;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: WORKTREE_AUTO_RECLAIM,
-        label: "Reclaim managed worktrees",
-        description: "Reclaim unused managed worktrees automatically",
-        group: SettingGroup::SourceControl,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadOnly {
-            why: "turning it on lets Shaman remove worktrees, ignored files and all, which no \
-                  later change can undo",
-        },
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[SettingChoice {
-                value: "off",
-                build_mutation: || SettingMutation::WorktreeAutoReclaim {
-                    value: Some(AutoReclaim::Off),
-                },
-            }],
-            accepts: "a whole number of days, at least 1",
-            spell: |settings| match settings.worktree.auto_reclaim {
-                AutoReclaim::Off => "off".to_owned(),
-                AutoReclaim::AfterDays(days) => WORKTREE_AUTO_RECLAIM_NUMERIC.spell(days),
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(WORKTREE_AUTO_RECLAIM_NUMERIC)),
-        },
-        reset: SettingMutation::WorktreeAutoReclaim { value: None },
-        apply: |settings, value| {
-            apply_value(value, |auto_reclaim| {
-                settings.worktree.auto_reclaim = auto_reclaim;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: WORKTREE_AFTER_CREATION,
-        label: "After creating a worktree",
-        description: "Return the landing to where it stood, or stay in the worktree created on submit",
-        group: SettingGroup::SourceControl,
-        scope: SettingScope::EVERY_CLIENT,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "return",
-                build_mutation: || SettingMutation::WorktreeAfterCreation {
-                    value: Some(AfterWorktreeCreation::Return),
-                },
-            },
-            SettingChoice {
-                value: "stay",
-                build_mutation: || SettingMutation::WorktreeAfterCreation {
-                    value: Some(AfterWorktreeCreation::Stay),
-                },
-            },
-        ]),
-        reset: SettingMutation::WorktreeAfterCreation { value: None },
-        apply: |settings, value| {
-            apply_value(value, |after_creation| {
-                settings.worktree.after_creation = after_creation;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: WORKSPACE_ROOTS,
-        label: "Workspace roots",
-        description: "The directories your work lives in, each an absolute path or one beginning with ~",
-        group: SettingGroup::SourceControl,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadOnly {
-            why: "the workspace roots bound where a sidekick may write",
-        },
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: "a list of absolute paths or paths beginning with ~",
-            spell: |settings| match settings.workspace.roots.as_slice() {
-                [] => "none".to_owned(),
-                roots => roots.join(", "),
-            },
-            chosen_at: Some(SettingChoiceSurface::TextList(WORKSPACE_ROOTS_LIST)),
-        },
-        reset: SettingMutation::WorkspaceRoots { value: None },
-        apply: |settings, value| {
-            WORKSPACE_ROOTS_LIST.apply(value, |roots| settings.workspace.roots = roots)
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CODEX_ENABLED,
-        label: "Codex provider",
-        description: "Whether Shaman offers Codex, or leaves it entirely alone",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::ProviderCodexEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.provider.codex.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CODEX_REASONING_SUMMARY,
-        // A Provider-scoped Setting is read under the Provider it configures,
-        // which names it, so the label names the Setting alone.
-        label: "Reasoning summary",
-        description: "How much reasoning summary detail each turn asks Codex for",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "auto",
-                build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
-                    value: Some(ReasoningSummaryDetail::Auto),
-                },
-            },
-            SettingChoice {
-                value: "concise",
-                build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
-                    value: Some(ReasoningSummaryDetail::Concise),
-                },
-            },
-            SettingChoice {
-                value: "detailed",
-                build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
-                    value: Some(ReasoningSummaryDetail::Detailed),
-                },
-            },
-            SettingChoice {
-                value: "none",
-                build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
-                    value: Some(ReasoningSummaryDetail::None),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderCodexReasoningSummary { value: None },
-        apply: |settings, value| {
-            apply_value(value, |detail| {
-                settings.provider.codex.reasoning_summary = detail;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CODEX_APPROVAL_POLICY,
-        label: "Approval policy",
-        description: "When Codex asks before running a tool",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: APPROVAL_POSTURE_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "untrusted",
-                build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
-                    value: Some(CodexApprovalPolicy::Untrusted),
-                },
-            },
-            SettingChoice {
-                value: "on-request",
-                build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
-                    value: Some(CodexApprovalPolicy::OnRequest),
-                },
-            },
-            SettingChoice {
-                value: "never",
-                build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
-                    value: Some(CodexApprovalPolicy::Never),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderCodexApprovalPolicy { value: None },
-        apply: |settings, value| {
-            apply_known_value(value, CodexApprovalPolicy::Unknown, |policy| {
-                settings.provider.codex.approval_policy = policy;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CODEX_SANDBOX_MODE,
-        label: "Sandbox mode",
-        description: "What Codex may access without an approval",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: APPROVAL_POSTURE_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "read-only",
-                build_mutation: || SettingMutation::ProviderCodexSandboxMode {
-                    value: Some(CodexSandboxMode::ReadOnly),
-                },
-            },
-            SettingChoice {
-                value: "workspace-write",
-                build_mutation: || SettingMutation::ProviderCodexSandboxMode {
-                    value: Some(CodexSandboxMode::WorkspaceWrite),
-                },
-            },
-            SettingChoice {
-                value: "danger-full-access",
-                build_mutation: || SettingMutation::ProviderCodexSandboxMode {
-                    value: Some(CodexSandboxMode::DangerFullAccess),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderCodexSandboxMode { value: None },
-        apply: |settings, value| {
-            apply_known_value(value, CodexSandboxMode::Unknown, |mode| {
-                settings.provider.codex.sandbox_mode = mode;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_COPILOT_ENABLED,
-        label: "Copilot provider",
-        description: "Whether Shaman offers Copilot, or leaves it entirely alone",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::ProviderCopilotEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.provider.copilot.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_COPILOT_PERMISSIONS,
-        label: "Permissions",
-        description: "When Copilot asks before using a tool",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: APPROVAL_POSTURE_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "ask",
-                build_mutation: || SettingMutation::ProviderCopilotPermissions {
-                    value: Some(CopilotPermissions::Ask),
-                },
-            },
-            SettingChoice {
-                value: "auto",
-                build_mutation: || SettingMutation::ProviderCopilotPermissions {
-                    value: Some(CopilotPermissions::Auto),
-                },
-            },
-            SettingChoice {
-                value: "allowAll",
-                build_mutation: || SettingMutation::ProviderCopilotPermissions {
-                    value: Some(CopilotPermissions::AllowAll),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderCopilotPermissions { value: None },
-        apply: |settings, value| {
-            apply_known_value(value, CopilotPermissions::Unknown, |permissions| {
-                settings.provider.copilot.permissions = permissions;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CLAUDE_ENABLED,
-        label: "Claude provider",
-        description: "Whether Shaman offers Claude, or leaves it entirely alone",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::ProviderClaudeEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.provider.claude.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_CLAUDE_PERMISSION_MODE,
-        label: "Permission mode",
-        description: "When Claude asks before using a tool",
-        group: SettingGroup::Providers,
-        scope: SettingScope::Server,
-        sidekick: APPROVAL_POSTURE_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "default",
-                build_mutation: || SettingMutation::ProviderClaudePermissionMode {
-                    value: Some(ClaudePermissionMode::Default),
-                },
-            },
-            SettingChoice {
-                value: "acceptEdits",
-                build_mutation: || SettingMutation::ProviderClaudePermissionMode {
-                    value: Some(ClaudePermissionMode::AcceptEdits),
-                },
-            },
-            SettingChoice {
-                value: "dontAsk",
-                build_mutation: || SettingMutation::ProviderClaudePermissionMode {
-                    value: Some(ClaudePermissionMode::DontAsk),
-                },
-            },
-            SettingChoice {
-                value: "bypassPermissions",
-                build_mutation: || SettingMutation::ProviderClaudePermissionMode {
-                    value: Some(ClaudePermissionMode::BypassPermissions),
-                },
-            },
-            SettingChoice {
-                value: "auto",
-                build_mutation: || SettingMutation::ProviderClaudePermissionMode {
-                    value: Some(ClaudePermissionMode::Auto),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderClaudePermissionMode { value: None },
-        apply: |settings, value| {
-            apply_known_value(value, ClaudePermissionMode::Unknown, |mode| {
-                settings.provider.claude.permission_mode = mode
-            })
-        },
-    },
-    // The experimental Settings stand last, as the tab presenting them does.
-    SettingDescriptor {
-        key: SERVING_ENABLED,
-        label: "Serving",
-        description: "Whether this server accepts paired servers at all, on its listener or through the relays it serves through",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::Hidden,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ServingEnabled { value: Some(false) },
-            },
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ServingEnabled { value: Some(true) },
-            },
-        ]),
-        reset: SettingMutation::ServingEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.serving.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SERVING_LISTENER,
-        label: "Serving listener",
-        description: "Whether, while serving, this server listens for paired servers at the serving bind address and port, beside the relays it serves through",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::Hidden,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ServingListener { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ServingListener { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::ServingListener { value: None },
-        apply: |settings, value| {
-            apply_value(value, |listener| {
-                settings.serving.listener = listener;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SERVING_PORT,
-        label: "Serving port",
-        description: "The TCP port the serving listener binds",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::Hidden,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: "a port from 0 to 65535",
-            spell: |settings| settings.serving.port.to_string(),
-            chosen_at: Some(SettingChoiceSurface::Numeric(SERVING_PORT_NUMERIC)),
-        },
-        reset: SettingMutation::ServingPort { value: None },
-        apply: |settings, value| {
-            apply_value(value, |port| {
-                settings.serving.port = port;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SERVING_BIND_ADDRESS,
-        label: "Serving bind address",
-        description: "Which local network address the serving listener binds",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::Hidden,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[
-                SettingChoice {
-                    value: "127.0.0.1",
-                    build_mutation: || SettingMutation::ServingBindAddress {
-                        value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                    },
-                },
-                SettingChoice {
-                    value: "::1",
-                    build_mutation: || SettingMutation::ServingBindAddress {
-                        value: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-                    },
-                },
-                SettingChoice {
-                    value: "0.0.0.0",
-                    build_mutation: || SettingMutation::ServingBindAddress {
-                        value: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                    },
-                },
-                SettingChoice {
-                    value: "::",
-                    build_mutation: || SettingMutation::ServingBindAddress {
-                        value: Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-                    },
-                },
-            ],
-            accepts: "an IP address",
-            spell: |settings| settings.serving.bind_address.to_string(),
-            chosen_at: None,
-        },
-        reset: SettingMutation::ServingBindAddress { value: None },
-        apply: |settings, value| {
-            apply_value(value, |address| {
-                settings.serving.bind_address = address;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: SERVING_RELAYS,
-        label: "Relays",
-        description: "The relays this server holds an entry for, each logged in to and served through only by its user's own choice on this machine; taken out of here, an entry stays until its user removes it",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::Hidden,
-        // A pin is an entry and nothing more: it opens nothing and widens nothing,
-        // which is what rollouts rely on being live for.
-        outside_edit: OutsideEdit::Followed,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: "a list of http:// or https:// addresses each naming a relay's host",
-            spell: |settings| match settings.serving.relays.as_slice() {
-                [] => "none".to_owned(),
-                relays => relays.join(", "),
-            },
-            chosen_at: Some(SettingChoiceSurface::TextList(SERVING_RELAYS_LIST)),
-        },
-        reset: SettingMutation::ServingRelays { value: None },
-        apply: |settings, value| {
-            SERVING_RELAYS_LIST.apply(value, |relays| {
-                settings.serving.relays = holdable_relay_addresses(relays);
-            })
-        },
-    },
-    SettingDescriptor {
-        key: BROKER_ENABLED,
-        label: "Broker",
-        description: "Whether every provider session is offered the broker's tools",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::BrokerEnabled { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::BrokerEnabled { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::BrokerEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.broker.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: BROKER_MAX_DEPTH,
-        label: "Broker depth limit",
-        description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: BROKER_CAP_ACCEPTS,
-            spell: |settings| BROKER_MAX_DEPTH_NUMERIC.spell(u64::from(settings.broker.max_depth)),
-            chosen_at: Some(SettingChoiceSurface::Numeric(BROKER_MAX_DEPTH_NUMERIC)),
-        },
-        reset: SettingMutation::BrokerMaxDepth { value: None },
-        apply: |settings, value| {
-            let Some(depth) = broker_cap(value) else {
-                return Applied::Refused;
-            };
-            settings.broker.max_depth = depth;
-            Applied::Whole
-        },
-    },
-    SettingDescriptor {
-        key: BROKER_MAX_CONCURRENT_SUBAGENTS,
-        label: "Broker concurrency limit",
-        description: "How many brokered subagents may work at once beneath one top-level session",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadAndChange,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: BROKER_CAP_ACCEPTS,
-            spell: |settings| {
-                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC
-                    .spell(u64::from(settings.broker.max_concurrent_subagents))
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(
-                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC,
-            )),
-        },
-        reset: SettingMutation::BrokerMaxConcurrentSubagents { value: None },
-        apply: |settings, value| {
-            let Some(count) = broker_cap(value) else {
-                return Applied::Refused;
-            };
-            settings.broker.max_concurrent_subagents = count;
-            Applied::Whole
-        },
-    },
-    SettingDescriptor {
-        key: PROVIDER_COPILOT_FUSION_TIERS,
-        label: "Copilot Fusion tiers",
-        description: "Whether Copilot's Auto model offers Fusion's routing tiers. Turned off, a session on a routing tier runs on plain Auto from its next turn",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SidekickAccess::ReadOnly {
-            why: "a routing tier is the user's alone to choose, and turning this off takes \
-                  sessions off the one they chose",
-        },
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
-                    value: Some(false),
-                },
-            },
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
-                    value: Some(true),
-                },
-            },
-        ]),
-        reset: SettingMutation::ProviderCopilotFusionTiers { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.provider.copilot.fusion_tiers = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: COMPACTION_SCHEDULED_ENABLED,
-        label: "Scheduled compaction",
-        description: "Whether Shaman compacts an idle session of its own accord two minutes before its prompt cache lapses, so it goes cold small, where the lapse penalty reaches the Scheduled compaction minimum",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SCHEDULED_COMPACTION_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                build_mutation: || SettingMutation::CompactionScheduledEnabled {
-                    value: Some(false),
-                },
-            },
-            SettingChoice {
-                value: "true",
-                build_mutation: || SettingMutation::CompactionScheduledEnabled {
-                    value: Some(true),
-                },
-            },
-        ]),
-        reset: SettingMutation::CompactionScheduledEnabled { value: None },
-        apply: |settings, value| {
-            apply_value(value, |enabled| {
-                settings.compaction.scheduled.enabled = enabled;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: COMPACTION_SCHEDULED_MINIMUM_PENALTY,
-        label: "Scheduled compaction minimum",
-        description: "The least lapse penalty, in dollars, worth a scheduled compaction: a session forecast below it, or not forecast at all, goes cold as it is, and 0 compacts every session with any priced context",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SCHEDULED_COMPACTION_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: PenaltyThreshold::ACCEPTS,
-            spell: |settings| {
-                COMPACTION_SCHEDULED_MINIMUM_PENALTY_NUMERIC
-                    .spell(settings.compaction.scheduled.minimum_penalty.cents())
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(
-                COMPACTION_SCHEDULED_MINIMUM_PENALTY_NUMERIC,
-            )),
-        },
-        reset: SettingMutation::CompactionScheduledMinimumPenalty { value: None },
-        apply: |settings, value| {
-            apply_value(value, |minimum_penalty| {
-                settings.compaction.scheduled.minimum_penalty = minimum_penalty;
-            })
-        },
-    },
-    SettingDescriptor {
-        key: COMPACTION_SCHEDULED_SESSIONS,
-        label: "Scheduled compaction reaches",
-        description: "Whether a scheduled compaction reaches only sessions that are not settled, or settled ones too",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        sidekick: SCHEDULED_COMPACTION_ACCESS,
-        outside_edit: OutsideEdit::AtNextStart,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "active",
-                build_mutation: || SettingMutation::CompactionScheduledSessions {
-                    value: Some(ScheduledCompactionSessions::Active),
-                },
-            },
-            SettingChoice {
-                value: "all",
-                build_mutation: || SettingMutation::CompactionScheduledSessions {
-                    value: Some(ScheduledCompactionSessions::All),
-                },
-            },
-        ]),
-        reset: SettingMutation::CompactionScheduledSessions { value: None },
-        apply: |settings, value| {
-            apply_value(value, |sessions| {
-                settings.compaction.scheduled.sessions = sessions;
-            })
-        },
-    },
-];
-
-/// The Setting through which the user turns one Provider on or off, which is
-/// what a surface presenting the Provider itself edits. Looked up by the key
-/// the schema keys Enablement on, so a Provider and its Enablement are tied by
-/// the Provider's own identity rather than by a second table to keep in step.
-pub fn provider_enablement(provider: &ProviderId) -> Option<&'static SettingDescriptor> {
-    let key = format!("provider.{provider}.enabled");
-    SCHEMA.iter().find(|descriptor| descriptor.key == key)
+/// How a diagnostic names an entry of a list it ignored.
+#[derive(Clone, Copy)]
+enum EntryNamed {
+    /// As the document spells it.
+    AsSpelled,
+    /// By its place in the list alone: an entry of a list kept out of the Log,
+    /// every diagnostic reaching it, which may hold what was never meant to be
+    /// written down.
+    ByPlace,
 }
 
-/// Everything else one Provider is configured by, in schema order: the
-/// Settings a surface presenting the Provider lists as the Provider's own, its
-/// Enablement left out because the Provider itself is that Setting's surface. Keyed on the
-/// Provider's own identity like [`provider_enablement`], so a Setting joins the
-/// Provider it names by being written down once. An Experimental Setting
-/// configuring the Provider is not among them: the tab of its group presents it,
-/// so a reader meets it knowing it is still finding its shape.
-pub fn provider_settings(provider: &ProviderId) -> Vec<&'static SettingDescriptor> {
-    let prefix = format!("provider.{provider}.");
-    // Read off `provider_enablement` rather than spelled again here, so the
-    // key the Provider's own row stands for is written down once.
-    let enablement = provider_enablement(provider).map(|descriptor| descriptor.key);
-    SCHEMA
+/// Writes the entries of a list a Config Document pins that `list` takes,
+/// ignoring each other entry alone and saying why, naming it as `named` says.
+/// A value that is no list at all is refused whole. The entries are held to
+/// the rule the settings panel's editor holds them to, so the editor and the
+/// document can never disagree about one.
+fn apply_list(
+    list: TextListSettingChoice,
+    named: EntryNamed,
+    value: &Value,
+    write: impl FnOnce(Vec<String>),
+) -> Applied {
+    let Value::Array(entries) = value else {
+        return Applied::Refused;
+    };
+    let mut ignored = Vec::new();
+    let taken = entries
         .iter()
-        .filter(|descriptor| {
-            descriptor.group == SettingGroup::Providers
-                && descriptor.key.starts_with(&prefix)
-                && Some(descriptor.key) != enablement
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            Value::String(text) if list.admits(text) => Some(text.clone()),
+            refused => {
+                let named = match named {
+                    EntryNamed::ByPlace => format!("entry {}", index + 1),
+                    EntryNamed::AsSpelled => format!("the entry {refused}"),
+                };
+                ignored.push(format!(
+                    "ignored {named} because it is not {}",
+                    list.entry()
+                ));
+                None
+            }
         })
-        .collect()
+        .collect();
+    write(taken);
+    if ignored.is_empty() {
+        Applied::Whole
+    } else {
+        Applied::Partly(ignored)
+    }
+}
+
+/// Takes a side column's launch width from a Config Document, refusing one
+/// below the columns' floor.
+fn side_column_width(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|width| *width >= MINIMUM_SIDE_COLUMN_WIDTH)
+}
+
+/// Takes a Broker cap from a Config Document, refusing one below the least cap
+/// or past the most the count it is kept in can hold.
+fn broker_cap(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|cap| u32::try_from(cap).ok())
+        .filter(|cap| *cap >= MINIMUM_BROKER_CAP)
 }
 
 fn apply_value<T: serde::de::DeserializeOwned>(value: &Value, write: impl FnOnce(T)) -> Applied {
@@ -2880,8 +1048,12 @@ fn next_in_force(
         ..in_force.clone()
     };
     for descriptor in SCHEMA {
-        if descriptor.outside_edit == OutsideEdit::Followed || changed == Some(descriptor.key) {
-            (descriptor.apply)(&mut next.settings, &descriptor.value(&said.settings));
+        if descriptor.outside_edit() == OutsideEdit::Followed || changed == Some(descriptor.key) {
+            apply(
+                descriptor,
+                &mut next.settings,
+                &descriptor.value(&said.settings),
+            );
             match said.pinned.get(descriptor.key) {
                 Some(document) => {
                     next.pinned
@@ -3415,7 +1587,7 @@ fn apply_key(
         return;
     }
     if let Some(descriptor) = SCHEMA.iter().find(|descriptor| descriptor.key == key) {
-        let (pins, ignored) = match (descriptor.apply)(&mut snapshot.settings, value) {
+        let (pins, ignored) = match apply(descriptor, &mut snapshot.settings, value) {
             Applied::Whole => (true, Vec::new()),
             // A list holding an entry the Setting does not take still pins
             // the rest of it, each entry ignored alone named by its own
@@ -3473,7 +1645,13 @@ fn apply_key(
 mod tests {
     use super::*;
 
-    use crate::protocol::{ClientKind, TranscriptSettings};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use crate::protocol::{
+        ClientKind, CommandAutoExpand, FoldPosture, SessionContentWidth, SettingScope,
+        TranscriptSettings,
+        settings::{RefusedEntry, SettingChoiceSurface},
+    };
     use serde_json::json;
 
     /// A Config Document is written by hand, so a key it holds that a
@@ -3488,7 +1666,8 @@ mod tests {
             .expect("derivation is a Setting");
         let mut settings = EffectiveSettings::default();
         assert_eq!(
-            (descriptor.apply)(
+            apply(
+                descriptor,
                 &mut settings,
                 &serde_json::json!({
                     "provider": "codex",
@@ -3524,7 +1703,7 @@ mod tests {
         ] {
             let mut settings = EffectiveSettings::default();
             assert_eq!(
-                (descriptor.apply)(&mut settings, &misspelt),
+                apply(descriptor, &mut settings, &misspelt),
                 Applied::Refused,
                 "{misspelt} holds a key no Agent Selection takes"
             );
@@ -3557,7 +1736,7 @@ mod tests {
             let mut settings = EffectiveSettings::default();
             for misspelt in ["sometimes", "unknown"] {
                 assert_eq!(
-                    (descriptor.apply)(&mut settings, &serde_json::json!(misspelt)),
+                    apply(descriptor, &mut settings, &serde_json::json!(misspelt)),
                     Applied::Refused,
                     "{key} = {misspelt:?}"
                 );
@@ -3634,15 +1813,8 @@ mod tests {
             description: "How a session view opens",
             group: SettingGroup::General,
             scope: SettingScope::EVERY_CLIENT,
-            sidekick: SidekickAccess::ReadAndChange,
-            outside_edit: OutsideEdit::AtNextStart,
             values,
             reset: SettingMutation::TranscriptDefaultFoldPosture { value: None },
-            apply: |settings, value| {
-                apply_value(value, |posture| {
-                    settings.transcript.default_fold_posture = posture;
-                })
-            },
         }
     }
 
@@ -3709,7 +1881,7 @@ mod tests {
             for choice in descriptor.values.named() {
                 let mut settings = EffectiveSettings::default();
                 assert!(
-                    (descriptor.apply)(&mut settings, &pinned_value(&choice.mutation()))
+                    apply(descriptor, &mut settings, &pinned_value(&choice.mutation()))
                         == Applied::Whole,
                     "{} rejects its own choice {:?}",
                     descriptor.key,
@@ -3750,7 +1922,7 @@ mod tests {
                     .next_choice(&settings)
                     .expect("a setting always offers somewhere to step");
                 assert!(
-                    (descriptor.apply)(&mut settings, &pinned_value(&next.mutation()))
+                    apply(descriptor, &mut settings, &pinned_value(&next.mutation()))
                         == Applied::Whole,
                     "{} rejects the choice it stepped to",
                     descriptor.key
@@ -3878,7 +2050,7 @@ mod tests {
 
         let mutation = choice.accept("275").expect("a millisecond delay is valid");
         assert_eq!(
-            (descriptor.apply)(&mut settings, &pinned_value(&mutation)),
+            apply(descriptor, &mut settings, &pinned_value(&mutation)),
             Applied::Whole
         );
         assert_eq!(
@@ -3966,7 +2138,11 @@ mod tests {
             "a setting holding one of its named values opens the picker on nothing in particular"
         );
         assert_eq!(
-            (descriptor.apply)(&mut settings, &pinned_value(&pin(chosen.clone()))),
+            apply(
+                descriptor,
+                &mut settings,
+                &pinned_value(&pin(chosen.clone()))
+            ),
             Applied::Whole
         );
 
@@ -4021,7 +2197,7 @@ mod tests {
                 descriptor.key
             );
             assert_eq!(
-                (descriptor.apply)(&mut settings, &Value::Bool(false)),
+                apply(descriptor, &mut settings, &Value::Bool(false)),
                 Applied::Whole,
                 "{} must accept a JSON boolean",
                 descriptor.key
@@ -4064,7 +2240,7 @@ mod tests {
             );
             for choice in descriptor.values.named() {
                 assert_eq!(
-                    descriptor.pin(&choice.pinned_value()).as_ref(),
+                    descriptor.pin(&pinned_json(choice)).as_ref(),
                     Some(&choice.mutation()),
                     "{} pins {:?} as the choice does",
                     descriptor.key,
@@ -4072,12 +2248,12 @@ mod tests {
                 );
                 let mut settings = defaults.clone();
                 assert_eq!(
-                    (descriptor.apply)(&mut settings, &choice.pinned_value()),
+                    apply(descriptor, &mut settings, &pinned_json(choice)),
                     Applied::Whole
                 );
                 assert_eq!(
                     descriptor.value(&settings),
-                    choice.pinned_value(),
+                    pinned_json(choice),
                     "{} reads {:?} back as it pins it",
                     descriptor.key,
                     choice.value
@@ -4241,14 +2417,14 @@ mod tests {
     fn the_relays_list_takes_what_a_server_can_hold_and_writes_it_one_way() {
         assert!(
             SERVING_RELAYS_LIST
-                .entry
+                .entry()
                 .contains(&crate::protocol::MAX_TOLD_RELAY_LEN.to_string())
         );
         let longest = crate::protocol::MAX_TOLD_RELAY_LEN - "https://.test".len();
         let at_most = format!("https://{}.test", "a".repeat(longest));
         let too_long = format!("https://{}.test", "a".repeat(longest + 1));
-        assert!((SERVING_RELAYS_LIST.admits)(&at_most));
-        assert!(!(SERVING_RELAYS_LIST.admits)(&too_long));
+        assert!(SERVING_RELAYS_LIST.admits(&at_most));
+        assert!(!SERVING_RELAYS_LIST.admits(&too_long));
 
         assert_eq!(
             holdable_relay_addresses(vec![
@@ -4298,7 +2474,7 @@ mod tests {
     fn declaring(matches: impl Fn(SidekickAccess) -> bool) -> Vec<&'static str> {
         SCHEMA
             .iter()
-            .filter(|descriptor| matches(descriptor.sidekick))
+            .filter(|descriptor| matches(descriptor.sidekick()))
             .map(|descriptor| descriptor.key)
             .collect()
     }
@@ -4330,7 +2506,7 @@ mod tests {
             if descriptor.value(&defaults) != descriptor.value(&moved) {
                 followed.push(descriptor.key);
                 assert_eq!(
-                    descriptor.sidekick,
+                    descriptor.sidekick(),
                     SidekickAccess::Hidden,
                     "{} governs serving, so no sidekick reads or changes it",
                     descriptor.key
@@ -4357,7 +2533,7 @@ mod tests {
     fn only_the_relays_pinned_follow_an_outside_edit_of_the_document() {
         let followed = SCHEMA
             .iter()
-            .filter(|descriptor| descriptor.outside_edit == OutsideEdit::Followed)
+            .filter(|descriptor| descriptor.outside_edit() == OutsideEdit::Followed)
             .map(|descriptor| descriptor.key)
             .collect::<Vec<_>>();
         assert_eq!(followed, [SERVING_RELAYS]);
@@ -4373,14 +2549,14 @@ mod tests {
                 .values
                 .named()
                 .iter()
-                .map(SettingChoice::pinned_value)
+                .map(pinned_json)
                 .chain([descriptor.value(&EffectiveSettings::default())]);
             for value in values {
                 let mut from = EffectiveSettings::default();
-                (descriptor.apply)(&mut from, &value);
+                apply(descriptor, &mut from, &value);
                 let mut carried = EffectiveSettings::default();
                 assert_eq!(
-                    (descriptor.apply)(&mut carried, &descriptor.value(&from)),
+                    apply(descriptor, &mut carried, &descriptor.value(&from)),
                     Applied::Whole,
                     "{} takes back {value}",
                     descriptor.key
@@ -4497,7 +2673,7 @@ mod tests {
         for descriptor in SCHEMA {
             if is_reserved_for_serving_and_pairing(descriptor.key) {
                 assert_eq!(
-                    descriptor.sidekick,
+                    descriptor.sidekick(),
                     SidekickAccess::Hidden,
                     "{} is keyed where serving and pairing are",
                     descriptor.key
@@ -4544,13 +2720,14 @@ mod tests {
         for descriptor in SCHEMA {
             let moves_a_posture = descriptor.values.named().iter().any(|choice| {
                 let mut settings = defaults.clone();
-                (descriptor.apply)(&mut settings, &choice.pinned_value());
+                apply(descriptor, &mut settings, &pinned_json(choice));
                 postures(&settings) != postures(&defaults)
             });
             if moves_a_posture {
                 moving.push(descriptor.key);
                 assert_eq!(
-                    descriptor.sidekick, APPROVAL_POSTURE_ACCESS,
+                    descriptor.sidekick(),
+                    APPROVAL_POSTURE_ACCESS,
                     "{} moves an approval posture, which no sidekick changes",
                     descriptor.key
                 );
@@ -4599,7 +2776,7 @@ mod tests {
             SCHEMA.len() - 15
         );
         for descriptor in SCHEMA {
-            if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
+            if let SidekickAccess::ReadOnly { why } = descriptor.sidekick() {
                 assert!(
                     why.starts_with(char::is_lowercase) && !why.ends_with('.'),
                     "{}'s reason reads after \"since\": {why:?}",
@@ -4687,7 +2864,11 @@ mod tests {
         ] {
             let descriptor = setting(key);
             assert_eq!(descriptor.group, group, "{key}");
-            assert_eq!(descriptor.sidekick, SidekickAccess::ReadAndChange, "{key}");
+            assert_eq!(
+                descriptor.sidekick(),
+                SidekickAccess::ReadAndChange,
+                "{key}"
+            );
             assert_eq!(
                 descriptor
                     .values
@@ -4771,7 +2952,8 @@ mod tests {
         let descriptor = setting(WORKSPACE_ROOTS);
         let mut settings = EffectiveSettings::default();
         assert_eq!(
-            (descriptor.apply)(
+            apply(
+                descriptor,
                 &mut settings,
                 &serde_json::json!(["~/src", "projects", ABSOLUTE_ROOT, null])
             ),
@@ -4808,6 +2990,91 @@ mod tests {
             let (key, value) = pin_for(&descriptor.reset);
             assert_eq!(key, descriptor.key);
             assert_eq!(value, None, "a reset never writes a value");
+        }
+    }
+
+    /// What a Client reads as a Setting's built-in default from its descriptor
+    /// alone is what the Server holds wherever nothing pins it: with no Config
+    /// Document, with one that pins nothing, and once a pin of any other value
+    /// is taken out again, each value it names and one its editor admits.
+    #[test]
+    fn every_setting_holds_the_default_its_descriptor_names_wherever_nothing_pins_it() {
+        let root = tempfile::tempdir().expect("create a config root");
+        let documents = ConfigDocuments::new(Some(root.path()));
+        let holds_defaults = |snapshot: &SettingsSnapshot, unpinned: &str| {
+            for descriptor in every_setting() {
+                assert!(
+                    descriptor.holds_default(&snapshot.settings),
+                    "{} {unpinned} holds {:?}, not the default its descriptor names, {:?}",
+                    descriptor.key,
+                    descriptor.value(&snapshot.settings),
+                    pin_for(&descriptor.built_in_default()).1,
+                );
+            }
+        };
+        holds_defaults(&documents.load(), "with no config document");
+        fs::write(root.path().join(PRIMARY_CONFIG_FILE), "{}\n").expect("write a document");
+        let mut in_force = documents.load();
+        holds_defaults(&in_force, "in a document pinning nothing");
+        for descriptor in SCHEMA {
+            let default = descriptor.built_in_default();
+            let pins = descriptor
+                .values
+                .named()
+                .iter()
+                .map(SettingChoice::mutation)
+                .chain(descriptor.chosen_at().map(admitted_pin))
+                .filter(|pin| *pin != default)
+                .collect::<Vec<_>>();
+            assert!(
+                !pins.is_empty(),
+                "{} offers no value but its default",
+                descriptor.key
+            );
+            for pin in pins {
+                let pinned = documents
+                    .mutate(&pin, &in_force)
+                    .expect("pin a value other than the default");
+                assert!(
+                    !descriptor.holds_default(&pinned.settings),
+                    "{} pinned by {pin:?} still reads as its default",
+                    descriptor.key,
+                );
+                in_force = documents
+                    .mutate(&descriptor.reset, &pinned)
+                    .expect("take the pin out");
+                holds_defaults(&in_force, &format!("once {pin:?} is unpinned"));
+            }
+        }
+        assert!(in_force.pinned.is_empty(), "{:?}", in_force.pinned);
+    }
+
+    /// A pin `surface` admits of a value other than the built-in default: one
+    /// step on from the number a numeric editor opens on, a list of one entry
+    /// the list takes, a Theme or an Agent Selection of the test's own.
+    fn admitted_pin(surface: SettingChoiceSurface) -> SettingMutation {
+        let defaults = EffectiveSettings::default();
+        match surface {
+            SettingChoiceSurface::Numeric(numeric) => {
+                let seed = numeric
+                    .seed(&defaults)
+                    .parse::<u64>()
+                    .expect("a numeric editor opens on a number");
+                numeric
+                    .accept(&(seed + 1).to_string())
+                    .or_else(|_| numeric.accept(&(seed - 1).to_string()))
+                    .expect("a numeric editor admits a number beside its seed")
+            }
+            SettingChoiceSurface::TextList(list) => [ABSOLUTE_ROOT, "https://relay.example.test"]
+                .into_iter()
+                .find_map(|entry| list.accept(vec![entry.to_owned()]).ok())
+                .expect("a list takes one of the test's entries"),
+            SettingChoiceSurface::Theme { pin, .. } => pin("a-theme-of-the-tests".to_owned()),
+            SettingChoiceSurface::AgentSelection { pin, .. } => pin(AgentSelection {
+                provider: ProviderId::new("codex"),
+                model: ModelId::new("a-model-of-the-tests"),
+                options: Vec::new(),
+            }),
         }
     }
 

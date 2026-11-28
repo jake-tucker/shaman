@@ -18,8 +18,7 @@ use ratatui::{layout::Position, text::Line};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    protocol::{EffectiveSettings, SettingMutation},
-    settings::TextListSettingChoice,
+    protocol::{EffectiveSettings, SettingMutation, settings::TextListSettingChoice},
     theme::Theme,
 };
 
