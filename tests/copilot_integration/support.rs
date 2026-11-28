@@ -604,6 +604,11 @@ impl ScriptedCopilot {
         &self.executable
     }
 
+    /// Where everything the runtime sent the CLI is written, a line a request.
+    pub fn log(&self) -> &std::path::Path {
+        &self.log
+    }
+
     /// How many times the fixture has been launched — one per shared-harness process.
     pub fn launches(&self) -> usize {
         std::fs::read_to_string(&self.attempts)

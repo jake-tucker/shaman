@@ -6,8 +6,8 @@
 //! the reader goes on — by a cancel, a promotion, an interrupt, or a Prompt of
 //! their own sent or queued.
 //!
-//! A suite supplies a [`Host`], which starts and stops the Server the way it
-//! can (a real `shaman __server` process, or one in this process), and an
+//! A suite supplies a [`Host`], which starts and stops the Server — a real
+//! `shaman __server` process, [`process::ProcessHost`], on Unix — and an
 //! Agent scripted to hold open the Turn of any Prompt carrying [`HOLD`] and to
 //! complete every other Turn at once, writing everything it was sent to a log
 //! the case reads.
@@ -55,9 +55,6 @@ pub enum Stop {
     Manual,
     /// Stopped to make way for another.
     Replacement,
-    /// Stopped by its owner in this process, which is what a signal or a
-    /// client's request runs.
-    Shutdown,
 }
 
 /// Starts and stops the Server a case runs against, on the same state each
@@ -65,6 +62,9 @@ pub enum Stop {
 pub trait Host {
     /// Starts a Server and answers once it serves.
     fn start(&mut self) -> impl Future<Output = RuntimeDescriptor>;
+    /// Whether the scripted Agent answers a discovery of its Models, which a
+    /// Session begun with no Agent Selection then waits on.
+    fn discovers_models(&self) -> bool;
     /// Stops the Server started last as `stop` says, and answers once it has
     /// gone. `queued` are the Prompts a crash must find stored first.
     fn stop(&mut self, stop: Stop, queued: &[PromptId]) -> impl Future<Output = ()>;
@@ -101,6 +101,9 @@ pub async fn queued_prompts_do_not_outlive_their_server(
     reading: Reading,
 ) {
     let first = host.start().await;
+    if host.discovers_models() {
+        wait_for_a_model(&first).await;
+    }
     let created = request(&first, reqwest::Method::POST, "/v1/sessions")
         .json(&CreateSessionRequest {
             session_id: None,
@@ -372,6 +375,32 @@ async fn list(descriptor: &RuntimeDescriptor) -> Vec<SessionListItem> {
         .expect("decode the listing")
 }
 
+/// Waits until the Server's Model Catalog offers a Model, which a Session
+/// begun with no Agent Selection takes its default from.
+async fn wait_for_a_model(descriptor: &RuntimeDescriptor) {
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let catalog = request(descriptor, reqwest::Method::GET, "/v1/models")
+                .send()
+                .await
+                .expect("read the Model Catalog")
+                .json::<shaman::protocol::ModelCatalog>()
+                .await
+                .expect("decode the Model Catalog");
+            if catalog
+                .providers
+                .iter()
+                .any(|provider| !provider.models.is_empty())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the scripted Agent's Models are discovered");
+}
+
 async fn read_until(
     descriptor: &RuntimeDescriptor,
     session_id: SessionId,
@@ -389,4 +418,204 @@ async fn read_until(
     })
     .await
     .unwrap_or_else(|_| panic!("{what}"))
+}
+
+/// The [`Host`] that runs real `shaman __server` processes.
+#[cfg(unix)]
+pub mod process {
+    use std::{path::Path, time::Duration};
+
+    use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_types::BigInt};
+    use shaman::{
+        protocol::{PromptId, RuntimeDescriptor, ShutdownReason},
+        server::ServerConfig,
+    };
+    use tokio::time::timeout;
+
+    use super::{Host, Stop};
+    use crate::support::{
+        PROGRESS_DEADLINE, detached_servers::DetachedServers, request_server_shutdown,
+    };
+
+    /// The state, data and Workspace directories `shaman __server` processes run
+    /// on, one after another, with the process running now, the scripted Agent
+    /// standing in for one Provider and the others pointed at nothing.
+    pub struct ProcessHost<'a> {
+        path_variable: &'static str,
+        discovers_models: bool,
+        agent: &'a Path,
+        state: DetachedServers,
+        data: tempfile::TempDir,
+        pub workspace: tempfile::TempDir,
+        channel: String,
+        running: Option<(std::process::Child, RuntimeDescriptor)>,
+        last: Option<RuntimeDescriptor>,
+    }
+
+    impl<'a> ProcessHost<'a> {
+        /// A host running the scripted Agent at `agent` as the Provider whose
+        /// program `path_variable` names, on `channel`.
+        pub fn new(path_variable: &'static str, agent: &'a Path, channel: &str) -> Self {
+            Self {
+                path_variable,
+                discovers_models: true,
+                agent,
+                state: DetachedServers::new(),
+                data: tempfile::tempdir().expect("create isolated data root"),
+                workspace: tempfile::tempdir().expect("create valid Workspace"),
+                channel: channel.to_owned(),
+                running: None,
+                last: None,
+            }
+        }
+
+        /// The same host for an Agent that answers no discovery of its
+        /// Models, whose Sessions begin without waiting on one.
+        pub fn discovering_no_models(mut self) -> Self {
+            self.discovers_models = false;
+            self
+        }
+
+        fn config(&self) -> ServerConfig {
+            ServerConfig::new(self.state.state_dir(), &self.channel)
+                .expect("configure isolated server")
+                .with_data_dir(self.data.path())
+        }
+
+        /// Whether storage holds `prompt`, which a crash would otherwise take
+        /// with it.
+        fn stored(&self, prompt: PromptId) -> bool {
+            #[derive(QueryableByName)]
+            struct Count {
+                #[diesel(sql_type = BigInt)]
+                count: i64,
+            }
+            let path = self.config().data_dir().join("shaman.db");
+            let Ok(mut connection) =
+                SqliteConnection::establish(path.to_str().expect("the database path is UTF-8"))
+            else {
+                return false;
+            };
+            diesel::sql_query(format!(
+                "SELECT count(*) AS count FROM prompts WHERE id = '{prompt}'"
+            ))
+            .get_result::<Count>(&mut connection)
+            .is_ok_and(|found| found.count == 1)
+        }
+
+        async fn exited(&mut self) {
+            let (mut process, descriptor) = self.running.take().expect("a Server runs");
+            timeout(PROGRESS_DEADLINE, async {
+                while process
+                    .try_wait()
+                    .expect("poll the server process")
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the server process exits");
+            self.last = Some(descriptor);
+        }
+    }
+
+    impl Host for ProcessHost<'_> {
+        fn discovers_models(&self) -> bool {
+            self.discovers_models
+        }
+
+        async fn start(&mut self) -> RuntimeDescriptor {
+            let config = self.config();
+            config
+                .create_private_runtime_dir()
+                .expect("make the server's directories");
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_shaman"));
+            command
+                .arg("__server")
+                .arg("--state-dir")
+                .arg(self.state.state_dir())
+                .arg("--data-dir")
+                .arg(self.data.path())
+                .arg("--channel")
+                .arg(&self.channel)
+                .envs(self.state.isolated_environment())
+                .env(self.path_variable, self.agent)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let process = command.spawn().expect("spawn isolated server process");
+            let previous = self.last.as_ref().map(|last| last.instance_id);
+            let descriptor = timeout(PROGRESS_DEADLINE, async {
+                loop {
+                    if let Some(descriptor) = std::fs::File::open(config.descriptor_path())
+                        .ok()
+                        .and_then(|file| serde_json::from_reader::<_, RuntimeDescriptor>(file).ok())
+                        .filter(|found| previous != Some(found.instance_id))
+                        && crate::support::loopback_client()
+                            .get(format!("{}/v1/sessions", descriptor.base_url))
+                            .bearer_auth(&descriptor.token)
+                            .timeout(Duration::from_millis(500))
+                            .send()
+                            .await
+                            .is_ok_and(|response| response.status().is_success())
+                    {
+                        return descriptor;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the server process publishes its descriptor and serves");
+            self.running = Some((process, descriptor.clone()));
+            descriptor
+        }
+
+        async fn stop(&mut self, stop: Stop, queued: &[PromptId]) {
+            if stop == Stop::Crash {
+                timeout(PROGRESS_DEADLINE, async {
+                    while !queued.iter().all(|prompt| self.stored(*prompt)) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("storage takes the queued Prompts");
+            }
+            let (process, descriptor) = self.running.as_mut().expect("a Server runs");
+            match stop {
+                Stop::Crash | Stop::CrashAtAdmission => {
+                    process.kill().expect("kill the server process");
+                }
+                Stop::Signal => {
+                    let pid = libc::pid_t::try_from(process.id()).expect("server PID fits a pid_t");
+                    assert_eq!(
+                        unsafe { libc::kill(pid, libc::SIGTERM) },
+                        0,
+                        "signal the server process"
+                    );
+                }
+                Stop::Manual | Stop::Replacement => {
+                    let reason = if stop == Stop::Manual {
+                        ShutdownReason::Manual
+                    } else {
+                        ShutdownReason::Replacement
+                    };
+                    let response = request_server_shutdown(descriptor, reason).await;
+                    assert!(response.status().is_success(), "{}", response.status());
+                }
+            }
+            self.exited().await;
+        }
+    }
+
+    impl Drop for ProcessHost<'_> {
+        fn drop(&mut self) {
+            if let Some((mut process, _)) = self.running.take()
+                && matches!(process.try_wait(), Ok(None))
+            {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        }
+    }
 }

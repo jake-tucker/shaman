@@ -4,25 +4,18 @@
 //! replaced (#804, ADR 0029). The cases themselves are the shared ones in
 //! [`crate::support::queued_at_stop`].
 
-use std::time::Duration;
-
-use crate::codex_integration::{
-    server_support::{detached_servers::DetachedServers, request_server_shutdown},
-    support::ScriptedCodex,
-};
+use crate::codex_integration::support::ScriptedCodex;
 use crate::support::{
     PROGRESS_DEADLINE,
-    queued_at_stop::{AgentLog, Host, Reading, Stop, queued_prompts_do_not_outlive_their_server},
-};
-use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_types::BigInt};
-use shaman::{
-    protocol::{
-        AdmitPromptRequest, CreateSessionRequest, InitialPrompt, PromptDelivery, PromptId,
-        PromptStatus, RuntimeDescriptor, SessionSnapshot, ShutdownReason, TurnStatus,
+    queued_at_stop::{
+        AgentLog, Host, Reading, Stop, process::ProcessHost,
+        queued_prompts_do_not_outlive_their_server,
     },
-    server::ServerConfig,
 };
-use tokio::time::timeout;
+use shaman::protocol::{
+    AdmitPromptRequest, CreateSessionRequest, InitialPrompt, PromptDelivery, PromptId,
+    PromptStatus, SessionSnapshot, TurnStatus,
+};
 
 /// A Codex that begins every Turn it is asked for, holds open the Turn of a
 /// Prompt carrying the hold mark and completes every other at once, and
@@ -70,174 +63,10 @@ while IFS= read -r line; do
 done
 "#;
 
-/// The state, data and Workspace directories `shaman __server` processes run
-/// on, one after another, with the process running now.
-struct ProcessHost<'a> {
-    codex: &'a ScriptedCodex,
-    state: DetachedServers,
-    data: tempfile::TempDir,
-    workspace: tempfile::TempDir,
-    channel: String,
-    running: Option<(std::process::Child, RuntimeDescriptor)>,
-    last: Option<RuntimeDescriptor>,
-}
-
-impl<'a> ProcessHost<'a> {
-    fn new(codex: &'a ScriptedCodex, channel: &str) -> Self {
-        Self {
-            codex,
-            state: DetachedServers::new(),
-            data: tempfile::tempdir().expect("create isolated data root"),
-            workspace: tempfile::tempdir().expect("create valid Workspace"),
-            channel: channel.to_owned(),
-            running: None,
-            last: None,
-        }
-    }
-
-    fn config(&self) -> ServerConfig {
-        ServerConfig::new(self.state.state_dir(), &self.channel)
-            .expect("configure isolated server")
-            .with_data_dir(self.data.path())
-    }
-
-    /// Whether storage holds `prompt`, which a crash would otherwise take
-    /// with it.
-    fn stored(&self, prompt: PromptId) -> bool {
-        #[derive(QueryableByName)]
-        struct Count {
-            #[diesel(sql_type = BigInt)]
-            count: i64,
-        }
-        let path = self.config().data_dir().join("shaman.db");
-        let Ok(mut connection) =
-            SqliteConnection::establish(path.to_str().expect("the database path is UTF-8"))
-        else {
-            return false;
-        };
-        diesel::sql_query(format!(
-            "SELECT count(*) AS count FROM prompts WHERE id = '{prompt}'"
-        ))
-        .get_result::<Count>(&mut connection)
-        .is_ok_and(|found| found.count == 1)
-    }
-
-    async fn exited(&mut self) {
-        let (mut process, descriptor) = self.running.take().expect("a Server runs");
-        timeout(PROGRESS_DEADLINE, async {
-            while process
-                .try_wait()
-                .expect("poll the server process")
-                .is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the server process exits");
-        self.last = Some(descriptor);
-    }
-}
-
-impl Host for ProcessHost<'_> {
-    async fn start(&mut self) -> RuntimeDescriptor {
-        let config = self.config();
-        config
-            .create_private_runtime_dir()
-            .expect("make the server's directories");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_shaman"));
-        command
-            .arg("__server")
-            .arg("--state-dir")
-            .arg(self.state.state_dir())
-            .arg("--data-dir")
-            .arg(self.data.path())
-            .arg("--channel")
-            .arg(&self.channel)
-            .envs(self.state.isolated_environment())
-            .env("SHAMAN_CODEX_PATH", self.codex.executable())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let process = command.spawn().expect("spawn isolated server process");
-        let previous = self.last.as_ref().map(|last| last.instance_id);
-        let descriptor = timeout(PROGRESS_DEADLINE, async {
-            loop {
-                if let Some(descriptor) = std::fs::File::open(config.descriptor_path())
-                    .ok()
-                    .and_then(|file| serde_json::from_reader::<_, RuntimeDescriptor>(file).ok())
-                    .filter(|found| previous != Some(found.instance_id))
-                    && crate::support::loopback_client()
-                        .get(format!("{}/v1/sessions", descriptor.base_url))
-                        .bearer_auth(&descriptor.token)
-                        .timeout(Duration::from_millis(500))
-                        .send()
-                        .await
-                        .is_ok_and(|response| response.status().is_success())
-                {
-                    return descriptor;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the server process publishes its descriptor and serves");
-        self.running = Some((process, descriptor.clone()));
-        descriptor
-    }
-
-    async fn stop(&mut self, stop: Stop, queued: &[PromptId]) {
-        if stop == Stop::Crash {
-            timeout(PROGRESS_DEADLINE, async {
-                while !queued.iter().all(|prompt| self.stored(*prompt)) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("storage takes the queued Prompts");
-        }
-        let (process, descriptor) = self.running.as_mut().expect("a Server runs");
-        match stop {
-            Stop::Crash | Stop::CrashAtAdmission => {
-                process.kill().expect("kill the server process");
-            }
-            Stop::Signal => {
-                let pid = libc::pid_t::try_from(process.id()).expect("server PID fits a pid_t");
-                assert_eq!(
-                    unsafe { libc::kill(pid, libc::SIGTERM) },
-                    0,
-                    "signal the server process"
-                );
-            }
-            Stop::Manual | Stop::Replacement => {
-                let reason = if stop == Stop::Manual {
-                    ShutdownReason::Manual
-                } else {
-                    ShutdownReason::Replacement
-                };
-                let response = request_server_shutdown(descriptor, reason).await;
-                assert!(response.status().is_success(), "{}", response.status());
-            }
-            Stop::Shutdown => unreachable!("a process is stopped from outside it"),
-        }
-        self.exited().await;
-    }
-}
-
-impl Drop for ProcessHost<'_> {
-    fn drop(&mut self) {
-        if let Some((mut process, _)) = self.running.take()
-            && matches!(process.try_wait(), Ok(None))
-        {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
-    }
-}
-
 async fn case(channel: &str, stop: Stop, reading: Reading) {
     let codex = ScriptedCodex::new(CODEX);
-    let mut host = ProcessHost::new(&codex, channel);
+    let mut host =
+        ProcessHost::new("SHAMAN_CODEX_PATH", codex.executable(), channel).discovering_no_models();
     let workspace = host.workspace.path().to_owned();
     queued_prompts_do_not_outlive_their_server(
         &mut host,
@@ -294,7 +123,8 @@ async fn a_prompt_steering_the_working_turn_is_withdrawn_at_a_crash_and_a_replac
         ("steering-at-replacement", Stop::Replacement),
     ] {
         let codex = ScriptedCodex::new(CODEX);
-        let mut host = ProcessHost::new(&codex, channel);
+        let mut host = ProcessHost::new("SHAMAN_CODEX_PATH", codex.executable(), channel)
+            .discovering_no_models();
         let first = host.start().await;
         let request = |path: &str| {
             crate::support::loopback_client()

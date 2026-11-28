@@ -495,6 +495,11 @@ impl ScriptedClaude {
         &self.executable
     }
 
+    /// Where everything the runtime wrote to the CLI is kept, a line a message.
+    pub fn log(&self) -> &std::path::Path {
+        &self.log
+    }
+
     /// How many times the fixture has been launched — one per short-lived CLI process.
     pub fn launches(&self) -> usize {
         self.exact_launches().len()
