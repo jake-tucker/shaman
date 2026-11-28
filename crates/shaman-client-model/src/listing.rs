@@ -13,6 +13,44 @@ use shaman_protocol::{
     SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading, Workspace,
 };
 
+use crate::events::ManagedEvent;
+
+/// What a Session catalog's event does to the rows a listing holds: whether
+/// it moves any, and whether in a way a surface keeping the reader on a row
+/// has to answer for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListingChange {
+    /// Nothing a row is drawn from moves.
+    Unmoved,
+    /// Rows are revised in place, none renamed and none gone.
+    Revised,
+    /// A row's Title moves, which is what a query is read against, so the
+    /// row the reader is on may leave the rows a query shows.
+    Retitled,
+    /// Rows leave the listing.
+    Dropped,
+}
+
+impl ListingChange {
+    /// What `event` does to a listing, said before it is taken, so a surface
+    /// can note where the reader stands only where that may move.
+    pub fn of(event: &ManagedEvent) -> Self {
+        match event {
+            ManagedEvent::SessionTitleChanged(_) => Self::Retitled,
+            ManagedEvent::SessionDeleted(_) | ManagedEvent::SessionCatalogReconciled(_) => {
+                Self::Dropped
+            }
+            ManagedEvent::SessionSettlementChanged(_)
+            | ManagedEvent::SessionWorkingChanged(_)
+            | ManagedEvent::SessionMonitoringChanged(_)
+            | ManagedEvent::SessionStandingInputsChanged(_)
+            | ManagedEvent::SessionRemoteSubsessionsChanged(_)
+            | ManagedEvent::WorkspaceIconChanged(_) => Self::Revised,
+            _ => Self::Unmoved,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq)]
 pub enum SessionListScope {
     CurrentWorkspace(Workspace),
@@ -845,6 +883,52 @@ impl SessionListing {
         }
     }
 
+    /// Takes what an event of `origin`'s Session catalog says of the rows
+    /// listed there into the listing in hand, so the frame is right before
+    /// the listing the change has a surface ask for lands; and says what it
+    /// did. A creation says an id and nothing a row is drawn from, and a
+    /// total moving or a Workspace's Description moves nothing a row draws.
+    pub fn take_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) -> ListingChange {
+        let origin = origin.clone();
+        match event {
+            ManagedEvent::SessionTitleChanged(retitled) => self.retitle_origin(
+                origin,
+                retitled.session_id,
+                retitled.title.clone(),
+                retitled.icon.clone(),
+            ),
+            ManagedEvent::SessionDeleted(deleted) => self.remove_origin(origin, deleted.session_id),
+            ManagedEvent::SessionCatalogReconciled(snapshot) => {
+                self.retain_origin(origin, &snapshot.session_ids);
+            }
+            ManagedEvent::SessionSettlementChanged(settled) => {
+                self.settle_origin(origin, settled.session_id, settled.settled_at);
+            }
+            ManagedEvent::SessionWorkingChanged(working) => {
+                self.set_working_origin(origin, working.session_id, working.working_since);
+            }
+            ManagedEvent::SessionMonitoringChanged(monitoring) => self.set_monitoring_origin(
+                origin,
+                monitoring.session_id,
+                monitoring.monitoring_since,
+            ),
+            ManagedEvent::SessionStandingInputsChanged(changed) => {
+                self.set_standing_inputs_origin(origin, changed.session_id, changed.inputs.clone())
+            }
+            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => self
+                .set_remote_subsessions_origin(
+                    origin,
+                    changed.session_id,
+                    changed.remote_subsessions.clone(),
+                ),
+            ManagedEvent::WorkspaceIconChanged(changed) => {
+                self.set_workspace_icon_origin(origin, &changed.workspace_id, changed.icon.clone());
+            }
+            _ => {}
+        }
+        ListingChange::of(event)
+    }
+
     /// The summary a readable Session is listed by, wherever it is listed.
     pub fn readable(&self, session: &SessionReference) -> Option<&SessionSummary> {
         self.origins
@@ -1456,6 +1540,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![root().join("here")]
         );
+    }
+
+    fn ids(listing: &SessionListing) -> Vec<SessionId> {
+        listing
+            .sessions()
+            .iter()
+            .map(|session| session.id())
+            .collect()
+    }
+
+    #[test]
+    fn a_catalog_event_moves_the_rows_of_its_own_origin_alone() {
+        use shaman_protocol::{SessionDeleted, SessionSettlementChanged, SessionTitleChanged};
+
+        use super::ListingChange;
+        use crate::events::ManagedEvent;
+
+        let mut listing = SessionListing::new(SessionListSurface::Sidebar, root().join("client"));
+        let request = listing.refresh();
+        let (kept, gone) = (summary("Kept", 2), summary("Gone", 1));
+        let (kept_id, gone_id) = (kept.id(), gone.id());
+        assert!(listing.load(&request, vec![kept, gone]));
+
+        let retitle = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
+            session_id: kept_id,
+            title: "Renamed".to_owned(),
+            icon: None,
+        });
+        // Another Origin's change names a Session of its own, whatever its id.
+        let studio = Outlook::Remote("studio".to_owned());
+        listing.take_catalog_event(&studio, &retitle);
+        assert_eq!(titles(&listing), ["Kept", "Gone"]);
+
+        assert_eq!(
+            listing.take_catalog_event(&Outlook::Local, &retitle),
+            ListingChange::Retitled
+        );
+        assert_eq!(titles(&listing), ["Renamed", "Gone"]);
+
+        let settled = ManagedEvent::SessionSettlementChanged(SessionSettlementChanged {
+            session_id: kept_id,
+            settled_at: Some(SessionTimestamp(9)),
+        });
+        assert_eq!(
+            listing.take_catalog_event(&Outlook::Local, &settled),
+            ListingChange::Revised
+        );
+        assert_eq!(
+            listing
+                .readable(&SessionReference::new(Outlook::Local, kept_id))
+                .and_then(|summary| summary.settled_at),
+            Some(SessionTimestamp(9))
+        );
+
+        let deleted = ManagedEvent::SessionDeleted(SessionDeleted {
+            session_id: gone_id,
+        });
+        assert_eq!(
+            listing.take_catalog_event(&Outlook::Local, &deleted),
+            ListingChange::Dropped
+        );
+        assert_eq!(ids(&listing), [kept_id]);
+
+        assert_eq!(
+            listing.take_catalog_event(&Outlook::Local, &ManagedEvent::Connecting),
+            ListingChange::Unmoved
+        );
+        assert_eq!(ids(&listing), [kept_id]);
     }
 
     fn titles(listing: &SessionListing) -> Vec<&str> {

@@ -6,14 +6,17 @@ use std::{cell::RefCell, cmp::Reverse, collections::HashSet, ops::Range, path::P
 use ratatui::layout::Position;
 
 use crate::protocol::{
-    AutoSettle, EffectiveSettings, Outlook, Remote, SessionId, SessionListItem, SessionReference,
-    SessionStandingInputs as ListedStandingInputs, SessionTimestamp,
-    SidebarScope as InitialSidebarScope, SidebarVisibility, StandingReading, WorkspaceId,
+    AutoSettle, EffectiveSettings, Outlook, Remote, SessionListItem, SessionReference,
+    SessionTimestamp, SidebarScope as InitialSidebarScope, SidebarVisibility, StandingReading,
+    WorkspaceId,
 };
 
-use shaman_client_model::listing::{
-    ListedSession, PresentedSession, SessionListing, everywhere_origins, listed_context, present,
-    rooted_at,
+use shaman_client_model::{
+    events::ManagedEvent,
+    listing::{
+        ListedSession, ListingChange, PresentedSession, SessionListing, everywhere_origins,
+        listed_context, present, rooted_at,
+    },
 };
 
 use super::{
@@ -1544,6 +1547,34 @@ impl Sidebar {
             .push(self.listing.catch_up_origin(outlook));
     }
 
+    /// Takes what an event of `outlook`'s Session catalog says of the rows
+    /// the Sidebar lists there. Every change it reports leaves the Sidebar
+    /// asking the server for that Origin's listing again, for everything the
+    /// change does not say; what it does say is taken in place, so the frame
+    /// is right before the answer lands, and the reader is kept on a row that
+    /// is still drawn.
+    pub(super) fn take_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
+        if !event.moves_the_session_catalog() {
+            return;
+        }
+        self.catch_up_origin(outlook.clone());
+        let change = ListingChange::of(event);
+        let before = if matches!(change, ListingChange::Retitled | ListingChange::Dropped) {
+            self.focus_order_before_change()
+        } else {
+            Vec::new()
+        };
+        self.listing.take_catalog_event(outlook, event);
+        match change {
+            // A Title is what a query is read against, so another client's
+            // retitle can carry the row the keys are on out of the results
+            // under them.
+            ListingChange::Retitled => self.keep_focus_drawn(&before),
+            ListingChange::Dropped => self.forget_absent(&before),
+            ListingChange::Revised | ListingChange::Unmoved => {}
+        }
+    }
+
     /// Whether a listing the server answered with would move anything the
     /// Sidebar draws, per [`SessionListing::would_move`].
     pub(super) fn would_move(
@@ -1824,101 +1855,6 @@ impl Sidebar {
         session: &SessionReference,
     ) -> Option<&crate::protocol::SessionSummary> {
         self.listing.readable(session)
-    }
-
-    pub(super) fn retitle_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        title: String,
-        icon: Option<String>,
-    ) {
-        let before = self.focus_order_before_change();
-        self.listing
-            .retitle_origin(outlook, session_id, title, icon);
-        // A Title is what a query is read against, so another client's retitle
-        // can carry the row the keys are on out of the results under them.
-        self.keep_focus_drawn(&before);
-    }
-
-    /// Takes a Workspace's newly derived Icon into every active row rooted
-    /// there. Unlike a retitle, this moves no row's Title, so the reader's
-    /// query results and row focus are untouched.
-    pub(super) fn set_workspace_icon_origin(
-        &mut self,
-        outlook: Outlook,
-        workspace_id: &crate::protocol::WorkspaceId,
-        icon: Option<String>,
-    ) {
-        self.listing
-            .set_workspace_icon_origin(outlook, workspace_id, icon);
-    }
-
-    pub(super) fn settle_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        settled_at: Option<SessionTimestamp>,
-    ) {
-        self.listing.settle_origin(outlook, session_id, settled_at);
-    }
-
-    pub(super) fn set_remote_subsessions_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        remote_subsessions: Vec<crate::protocol::RemoteSession>,
-    ) {
-        self.listing
-            .set_remote_subsessions_origin(outlook, session_id, remote_subsessions);
-    }
-
-    /// Takes a Turn the server reports starting or settling into the listing
-    /// in hand, so the row's Working label — and the tick
-    /// [`Self::shows_live_work`] arms off it — is true between listings.
-    pub(super) fn set_working_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        working_since: Option<SessionTimestamp>,
-    ) {
-        self.listing
-            .set_working_origin(outlook, session_id, working_since);
-    }
-
-    /// Takes a Session the server reports beginning or ending Monitoring into
-    /// the listing in hand, so the row's Monitoring label — and the tick
-    /// [`Self::shows_live_work`] arms off it — is true between listings.
-    pub(super) fn set_monitoring_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        monitoring_since: Option<SessionTimestamp>,
-    ) {
-        self.listing
-            .set_monitoring_origin(outlook, session_id, monitoring_since);
-    }
-
-    pub(super) fn set_standing_inputs_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        standing_inputs: ListedStandingInputs,
-    ) {
-        self.listing
-            .set_standing_inputs_origin(outlook, session_id, standing_inputs);
-    }
-
-    pub(super) fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
-        let before = self.focus_order_before_change();
-        self.listing.remove_origin(outlook, session_id);
-        self.forget_absent(&before);
-    }
-
-    pub(super) fn retain_origin_catalog(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
-        let before = self.focus_order_before_change();
-        self.listing.retain_origin(outlook, session_ids);
-        self.forget_absent(&before);
     }
 
     /// Moves the reader one row up the list, wrapping past the top.
@@ -3050,6 +2986,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ratatui::layout::Position;
+    use shaman_client_model::events::ManagedEvent;
 
     use crate::tui::commands::InvokeOn as _;
 
@@ -3363,7 +3300,10 @@ mod tests {
         sidebar.focus_next();
         assert_eq!(focused(&sidebar), Some("Doomed"));
 
-        sidebar.remove_origin(Outlook::Local, doomed);
+        sidebar.take_catalog_event(
+            &Outlook::Local,
+            &ManagedEvent::SessionDeleted(crate::protocol::SessionDeleted { session_id: doomed }),
+        );
 
         assert_eq!(
             focused(&sidebar),
@@ -4267,14 +4207,26 @@ mod tests {
         let mut sidebar = showing(vec![identified(idle, "Quiet", 1)]);
         assert!(!sidebar.shows_live_work(None));
 
-        sidebar.set_working_origin(Outlook::Local, idle, Some(SessionTimestamp(5)));
+        sidebar.take_catalog_event(
+            &Outlook::Local,
+            &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
+                session_id: idle,
+                working_since: Some(SessionTimestamp(5)),
+            }),
+        );
 
         assert!(
             sidebar.shows_live_work(None),
             "a turn starting in a listed session arms the tick its working duration rises on"
         );
 
-        sidebar.set_working_origin(Outlook::Local, idle, None);
+        sidebar.take_catalog_event(
+            &Outlook::Local,
+            &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
+                session_id: idle,
+                working_since: None,
+            }),
+        );
 
         assert!(
             !sidebar.shows_live_work(None),
@@ -4291,14 +4243,26 @@ mod tests {
         let mut sidebar = showing(vec![identified(idle, "Quiet", 1)]);
         assert!(!sidebar.shows_live_work(None));
 
-        sidebar.set_monitoring_origin(Outlook::Local, idle, Some(SessionTimestamp(5)));
+        sidebar.take_catalog_event(
+            &Outlook::Local,
+            &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
+                session_id: idle,
+                monitoring_since: Some(SessionTimestamp(5)),
+            }),
+        );
 
         assert!(
             sidebar.shows_live_work(None),
             "a session beginning to monitor arms the tick its duration rises on"
         );
 
-        sidebar.set_monitoring_origin(Outlook::Local, idle, None);
+        sidebar.take_catalog_event(
+            &Outlook::Local,
+            &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
+                session_id: idle,
+                monitoring_since: None,
+            }),
+        );
 
         assert!(!sidebar.shows_live_work(None));
     }

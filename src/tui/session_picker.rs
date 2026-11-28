@@ -3,13 +3,16 @@
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
 use crate::protocol::{
-    EffectiveSettings, Outlook, Remote, SessionId, SessionListItem, SessionReference,
-    SessionStatus, SessionTimestamp,
+    EffectiveSettings, Outlook, Remote, SessionListItem, SessionReference, SessionStatus,
+    SessionTimestamp,
 };
 
-use shaman_client_model::listing::{
-    ListedSession, PresentedSession, SessionListing, everywhere_origins, listed_context, present,
-    rooted_at,
+use shaman_client_model::{
+    events::ManagedEvent,
+    listing::{
+        ListedSession, ListingChange, PresentedSession, SessionListing, everywhere_origins,
+        listed_context, present, rooted_at,
+    },
 };
 
 use super::{
@@ -254,22 +257,23 @@ impl SessionPicker {
             .or_else(|| self.visible_references().first().cloned());
     }
 
-    pub(super) fn set_standing_inputs(
-        &mut self,
-        origin: crate::protocol::Outlook,
-        session_id: SessionId,
-        inputs: crate::protocol::SessionStandingInputs,
-    ) {
-        self.listing
-            .set_standing_inputs_origin(origin, session_id, inputs);
-    }
-
-    pub(super) fn retitle(&mut self, session_id: SessionId, title: String, icon: Option<String>) {
-        self.listing.retitle(session_id, title, icon);
-    }
-
-    pub(super) fn settle(&mut self, session_id: SessionId, settled_at: Option<SessionTimestamp>) {
-        self.listing.settle(session_id, settled_at);
+    /// Takes what an event of `outlook`'s Session catalog says of the rows
+    /// the picker holds there, asking for that Origin's listing again where
+    /// the change moves the catalog. Working and Monitoring are not drawn by
+    /// this picker, so neither is taken into its rows.
+    pub(super) fn take_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
+        if event.moves_the_session_catalog() {
+            self.catch_up_origin(outlook.clone());
+        }
+        if matches!(
+            event,
+            ManagedEvent::SessionWorkingChanged(_) | ManagedEvent::SessionMonitoringChanged(_)
+        ) {
+            return;
+        }
+        if self.listing.take_catalog_event(outlook, event) == ListingChange::Dropped {
+            self.forget_absent();
+        }
     }
 
     /// Whether a listing the server answered with would move anything the
@@ -575,66 +579,6 @@ impl SessionPicker {
         self.confirming_delete = None;
         self.deleting = Some(selected.clone());
         Some(selected)
-    }
-
-    pub(super) fn remove(&mut self, session_id: SessionId) {
-        self.listing.remove(session_id);
-        self.forget_absent();
-    }
-
-    pub(super) fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
-        self.listing.remove_origin(outlook, session_id);
-        self.forget_absent();
-    }
-
-    pub(super) fn retain_catalog(&mut self, session_ids: &[SessionId]) {
-        self.listing.retain(session_ids);
-        self.forget_absent();
-    }
-
-    pub(super) fn retain_origin_catalog(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
-        self.listing.retain_origin(outlook, session_ids);
-        self.forget_absent();
-    }
-
-    pub(super) fn retitle_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        title: String,
-        icon: Option<String>,
-    ) {
-        self.listing
-            .retitle_origin(outlook, session_id, title, icon);
-    }
-
-    pub(super) fn set_workspace_icon_origin(
-        &mut self,
-        outlook: Outlook,
-        workspace_id: &crate::protocol::WorkspaceId,
-        icon: Option<String>,
-    ) {
-        self.listing
-            .set_workspace_icon_origin(outlook, workspace_id, icon);
-    }
-
-    pub(super) fn settle_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        settled_at: Option<SessionTimestamp>,
-    ) {
-        self.listing.settle_origin(outlook, session_id, settled_at);
-    }
-
-    pub(super) fn set_remote_subsessions_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        remote_subsessions: Vec<crate::protocol::RemoteSession>,
-    ) {
-        self.listing
-            .set_remote_subsessions_origin(outlook, session_id, remote_subsessions);
     }
 
     pub(super) fn fail_deletion(&mut self, reference: &SessionReference, error: String) {

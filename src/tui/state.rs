@@ -2590,9 +2590,7 @@ impl TuiState {
         // moves as a Session is unsettled, most of all.
         let outlook = self.model.outlook().clone();
         self.apply_sidebar_catalog_event(&outlook, &event);
-        if event.moves_the_session_catalog() {
-            self.session_picker.catch_up_origin(outlook);
-        }
+        self.session_picker.take_catalog_event(&outlook, &event);
         // The lifecycle stream is this machine's own Server's, so what it says
         // of that Server's life is the model's to take first, and is the
         // local Server's whichever Outlook is on screen. A Remote's own loss
@@ -2717,49 +2715,29 @@ impl TuiState {
             | ManagedEvent::CheckoutStateChanged(_)
             | ManagedEvent::SessionCreated(_) => {}
             ManagedEvent::SessionDeleted(deleted) => {
-                self.session_picker.remove(deleted.session_id);
                 self.remove_deleted_session(deleted.session_id);
             }
-            ManagedEvent::SessionTitleChanged(retitled) => {
-                self.session_picker.retitle(
-                    retitled.session_id,
-                    retitled.title.clone(),
-                    retitled.icon.clone(),
-                );
-            }
-            ManagedEvent::SessionSettlementChanged(settled) => {
-                self.session_picker
-                    .settle(settled.session_id, settled.settled_at);
-            }
-            // Pending Questionnaires update the open picker immediately, just
-            // as they update the Sidebar, without moving its selection.
-            ManagedEvent::SessionStandingInputsChanged(changed) => {
-                self.session_picker.set_standing_inputs(
-                    self.model.outlook().clone(),
-                    changed.session_id,
-                    changed.inputs.clone(),
-                );
-            }
-            ManagedEvent::SessionWorkingChanged(_) | ManagedEvent::SessionMonitoringChanged(_) => {}
+            // Both listings took these above, pending Questionnaires among
+            // them, without moving the picker's selection.
+            ManagedEvent::SessionTitleChanged(_)
+            | ManagedEvent::SessionSettlementChanged(_)
+            | ManagedEvent::SessionStandingInputsChanged(_)
+            | ManagedEvent::SessionRemoteSubsessionsChanged(_)
+            | ManagedEvent::SessionWorkingChanged(_)
+            | ManagedEvent::SessionMonitoringChanged(_) => {}
             // Neither listing surface states a Session's total yet — the
             // footer of the Session in view reads its own — so the roll-up
             // the catalog announces moves nothing this client draws.
             ManagedEvent::SessionUsageChanged(_) => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
-                // The Sidebar already took this in `apply_sidebar_catalog_event`,
-                // called ahead of this match. What is left is the Landing's own
-                // current Workspace, the one it may still be waiting on, and
-                // the two pickers.
+                // Both listings already took this ahead of this match. What is
+                // left is the Landing's own current Workspace, the one it may
+                // still be waiting on, and the Workspace Picker.
                 for workspace in self.landing_workspaces_mut() {
                     if workspace.id == changed.workspace_id {
                         workspace.icon = changed.icon.clone();
                     }
                 }
-                self.session_picker.set_workspace_icon_origin(
-                    self.model.outlook().clone(),
-                    &changed.workspace_id,
-                    changed.icon.clone(),
-                );
                 self.workspace_picker.set_workspace_icon_origin(
                     self.model.outlook().clone(),
                     &changed.workspace_id,
@@ -2782,15 +2760,7 @@ impl TuiState {
                     changed.description,
                 );
             }
-            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
-                self.session_picker.set_remote_subsessions_origin(
-                    self.model.outlook().clone(),
-                    changed.session_id,
-                    changed.remote_subsessions,
-                );
-            }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
-                self.session_picker.retain_catalog(&snapshot.session_ids);
                 if let Some(session_id) = self
                     .model
                     .open()
@@ -2808,141 +2778,31 @@ impl TuiState {
     /// Applies the part of a catalog event that belongs to the merged Sidebar.
     /// The Origin is explicit because Session ids are only unique within it.
     fn apply_sidebar_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
-        if !event.moves_the_session_catalog() {
-            return;
-        }
-        self.sidebar.catch_up_origin(outlook.clone());
         match event {
-            ManagedEvent::SessionCatalogInvalidated { .. }
-            | ManagedEvent::CheckoutStateChanged(_)
-            | ManagedEvent::SessionCreated(_)
-            | ManagedEvent::SessionUsageChanged(_)
-            | ManagedEvent::WorkspaceDescriptionChanged(_)
-            | ManagedEvent::ChangeSkipped => {}
-            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
-                self.sidebar.set_remote_subsessions_origin(
-                    outlook.clone(),
-                    changed.session_id,
-                    changed.remote_subsessions.clone(),
-                );
-            }
             ManagedEvent::SessionDeleted(deleted) => {
                 if self.rename_dialog.session()
                     == Some(&SessionReference::new(outlook.clone(), deleted.session_id))
                 {
                     self.rename_dialog.close();
                 }
-                self.sidebar
-                    .remove_origin(outlook.clone(), deleted.session_id);
             }
             ManagedEvent::SessionTitleChanged(retitled) => {
                 self.rename_dialog.title_changed(
                     &SessionReference::new(outlook.clone(), retitled.session_id),
                     &retitled.title,
                 );
-                self.sidebar.retitle_origin(
-                    outlook.clone(),
-                    retitled.session_id,
-                    retitled.title.clone(),
-                    retitled.icon.clone(),
-                );
             }
-            ManagedEvent::SessionSettlementChanged(settled) => {
-                self.sidebar
-                    .settle_origin(outlook.clone(), settled.session_id, settled.settled_at)
-            }
-            ManagedEvent::SessionWorkingChanged(working) => self.sidebar.set_working_origin(
-                outlook.clone(),
-                working.session_id,
-                working.working_since,
-            ),
-            ManagedEvent::SessionMonitoringChanged(monitoring) => {
-                self.sidebar.set_monitoring_origin(
-                    outlook.clone(),
-                    monitoring.session_id,
-                    monitoring.monitoring_since,
-                )
-            }
-            ManagedEvent::SessionStandingInputsChanged(changed) => {
-                self.sidebar.set_standing_inputs_origin(
-                    outlook.clone(),
-                    changed.session_id,
-                    changed.inputs.clone(),
-                )
-            }
-            ManagedEvent::SessionCatalogReconciled(snapshot) => self
-                .sidebar
-                .retain_origin_catalog(outlook.clone(), &snapshot.session_ids),
-            ManagedEvent::WorkspaceIconChanged(changed) => self.sidebar.set_workspace_icon_origin(
-                outlook.clone(),
-                &changed.workspace_id,
-                changed.icon.clone(),
-            ),
-            ManagedEvent::Connecting
-            | ManagedEvent::Connected(_)
-            | ManagedEvent::SettingsSnapshot(_)
-            | ManagedEvent::ModelCatalog(_)
-            | ManagedEvent::SkillCatalogUpdated(_)
-            | ManagedEvent::Recovering(_)
-            | ManagedEvent::Relays(_)
-            | ManagedEvent::ServingListener(_)
-            | ManagedEvent::ShortCode(_)
-            | ManagedEvent::InviteStanding(_)
-            | ManagedEvent::PairBack(_)
-            | ManagedEvent::Onboarded(_)
-            | ManagedEvent::WorkspaceListing(_)
-            | ManagedEvent::RemoteRecovered
-            | ManagedEvent::RemoteFailed { .. }
-            | ManagedEvent::ServerShutdown(_)
-            | ManagedEvent::Fatal(_) => {}
+            _ => {}
         }
+        self.sidebar.take_catalog_event(outlook, event);
     }
 
     /// Applies the catalog facts a Session picker already on screen can take
-    /// in place for one Origin. Creation and Usage carry no row presentation,
-    /// and Working is not drawn by this picker.
+    /// in place for one Origin, and the Workspace Picker's share of them.
     fn apply_session_picker_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
-        if event.moves_the_session_catalog() {
-            self.session_picker.catch_up_origin(outlook.clone());
-        }
+        self.session_picker.take_catalog_event(outlook, event);
         match event {
-            ManagedEvent::SessionCatalogInvalidated { .. }
-            | ManagedEvent::CheckoutStateChanged(_)
-            | ManagedEvent::SessionCreated(_)
-            | ManagedEvent::SessionWorkingChanged(_)
-            | ManagedEvent::SessionMonitoringChanged(_)
-            | ManagedEvent::SessionUsageChanged(_)
-            | ManagedEvent::ChangeSkipped => {}
-            ManagedEvent::SessionStandingInputsChanged(changed) => {
-                self.session_picker.set_standing_inputs(
-                    outlook.clone(),
-                    changed.session_id,
-                    changed.inputs.clone(),
-                );
-            }
-            ManagedEvent::SessionDeleted(deleted) => self
-                .session_picker
-                .remove_origin(outlook.clone(), deleted.session_id),
-            ManagedEvent::SessionTitleChanged(retitled) => self.session_picker.retitle_origin(
-                outlook.clone(),
-                retitled.session_id,
-                retitled.title.clone(),
-                retitled.icon.clone(),
-            ),
-            ManagedEvent::SessionSettlementChanged(settled) => self.session_picker.settle_origin(
-                outlook.clone(),
-                settled.session_id,
-                settled.settled_at,
-            ),
-            ManagedEvent::SessionCatalogReconciled(snapshot) => self
-                .session_picker
-                .retain_origin_catalog(outlook.clone(), &snapshot.session_ids),
             ManagedEvent::WorkspaceIconChanged(changed) => {
-                self.session_picker.set_workspace_icon_origin(
-                    outlook.clone(),
-                    &changed.workspace_id,
-                    changed.icon.clone(),
-                );
                 self.workspace_picker.set_workspace_icon_origin(
                     outlook.clone(),
                     &changed.workspace_id,
@@ -2956,30 +2816,7 @@ impl TuiState {
                     changed.description.clone(),
                 );
             }
-            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
-                self.session_picker.set_remote_subsessions_origin(
-                    outlook.clone(),
-                    changed.session_id,
-                    changed.remote_subsessions.clone(),
-                );
-            }
-            ManagedEvent::Connecting
-            | ManagedEvent::Connected(_)
-            | ManagedEvent::SettingsSnapshot(_)
-            | ManagedEvent::ModelCatalog(_)
-            | ManagedEvent::SkillCatalogUpdated(_)
-            | ManagedEvent::Recovering(_)
-            | ManagedEvent::Relays(_)
-            | ManagedEvent::ServingListener(_)
-            | ManagedEvent::ShortCode(_)
-            | ManagedEvent::InviteStanding(_)
-            | ManagedEvent::PairBack(_)
-            | ManagedEvent::Onboarded(_)
-            | ManagedEvent::WorkspaceListing(_)
-            | ManagedEvent::RemoteRecovered
-            | ManagedEvent::RemoteFailed { .. }
-            | ManagedEvent::ServerShutdown(_)
-            | ManagedEvent::Fatal(_) => {}
+            _ => {}
         }
     }
 
