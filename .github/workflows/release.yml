@@ -70,7 +70,7 @@ jobs:
             exit 1
           fi
 
-          # The workspace's version, which the root package and the desktop app inherit; every other crate keeps its own.
+          # Read from `[workspace.package]`; every other crate keeps a version of its own and is left alone.
           current=$(awk -F'"' '/^\[/ { in_section = ($0 == "[workspace.package]") } in_section && /^version *=/ { print $2; exit }' Cargo.toml)
           if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Cargo.toml's [workspace.package] names no version like 1.2.3."
