@@ -40,6 +40,8 @@ use server::{DirectProxies, ServerConfig, ServerTimings};
 mod checkout_observation;
 #[path = "server_integration/directory_listing.rs"]
 mod directory_listing;
+#[path = "server_integration/file_change_diffs.rs"]
+mod file_change_diffs;
 #[path = "server_integration/onboarding.rs"]
 mod onboarding;
 #[path = "server_integration/preparation_recovery.rs"]

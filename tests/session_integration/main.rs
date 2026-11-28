@@ -11,6 +11,7 @@ mod compactions;
 mod context_breakdown;
 mod context_fill;
 mod continuations;
+mod file_change_diffs;
 mod hydration;
 mod icons;
 mod managed_client;

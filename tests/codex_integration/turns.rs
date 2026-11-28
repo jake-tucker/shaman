@@ -559,6 +559,33 @@ async fn scripted_codex_runs_initial_prompt_through_stdio_and_session_sse() {
         1,
         "Codex file-change updates must update one transcript row"
     );
+    // Codex's completed item holds what it made: the created and deleted
+    // files' whole texts, kept as patches under the Server's own header, and
+    // an update whose report has no hunk, which keeps no diff.
+    let patches = client
+        .file_change_patches(created.session.id, *file_change_activity_id)
+        .await
+        .expect("ask for the File Change's diffs");
+    assert_eq!(
+        patches
+            .files
+            .iter()
+            .map(|file| (
+                file.path.to_string_lossy().into_owned(),
+                file.patch.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "tests/session_protocol.rs".to_owned(),
+                "--- /dev/null\n+++ b/tests/session_protocol.rs\n@@ -0,0 +1 @@\n+private final test patch\n\\ No newline at end of file\n",
+            ),
+            (
+                "obsolete.txt".to_owned(),
+                "--- a/obsolete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-private deleted patch\n\\ No newline at end of file\n",
+            ),
+        ]
+    );
     // Each summary section Codex sent is a Reasoning Activity of its own, headed
     // by the title that section led with and timed over its own stretch of the Turn.
     for (index, expected_title, expected_content) in [
