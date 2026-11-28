@@ -5,10 +5,12 @@
 //! windows are open, and nothing a window shows: one [`ServerStart`] runs a tokio runtime on a thread of its own, and
 //! a window asks it for a start through the [`StartRequests`] it holds. Each [`StartEvent`] crosses back to the window
 //! through the one function that lands it there, which the executable calls from `AppHandle::update` and a test calls
-//! directly. Nothing here retries by itself: a start that fails stays failed until it is asked for again, and a start
-//! lasts until the Server's Settings have arrived, so a Server lost before then fails it rather than being recovered.
-//! A Manual stop and a Server of another release are not failures: whenever either lands, starting or attached, the
-//! start says so and lets go of its client, which neither starts the Server again nor replaces it.
+//! directly. Nothing here retries by itself: a start that fails stays failed until it is asked for again. A start
+//! lasts until the Server's Settings have arrived, within the attach limit: a Server lost before then is followed
+//! through the client's own recovery, which neither replaces a Server of another release nor passes a Manual stop,
+//! and what that recovery comes to decides the start. A Manual stop and a Server of another release are not failures:
+//! whenever either lands, starting or attached, the start says so and lets go of its client, which then neither
+//! starts the Server again nor replaces it.
 //!
 //! Public, and hidden from the docs, for the Server-backed tests alone, whose test executable is also the `shaman`
 //! the app starts. It names no Rune type.
@@ -100,6 +102,9 @@ pub enum Cause {
     Startup(StartupFailure),
     /// The Server attached to was lost, or said nothing for the attach limit, before its Settings arrived.
     Lost,
+    /// The Channel's Server is of another release, as the connect told it, where the window says so as a failure: in a
+    /// development build, whose `shaman` was built apart from it.
+    AnotherRelease(AnotherRelease),
     /// A failure the start has no name for, which [`StartFailure::error`] says.
     Unexplained,
 }
@@ -123,6 +128,11 @@ impl StartFailure {
                 .and_then(ManagedClientConfig::server_log_tail),
             log,
         }
+    }
+
+    /// A start that met a Server of another release, `release`, as the connect told it, which no log or retry helps.
+    pub(crate) fn of_another_release(release: AnotherRelease) -> StartFailure {
+        StartFailure::new(Cause::AnotherRelease(release), None, None)
     }
 
     /// A start that could not tell what to start from, for `error`.
@@ -296,12 +306,14 @@ impl Events for ManagedClient {
     }
 }
 
-/// Lands everything the attached Server says. Until its Settings have arrived the start is not over: a Server that
-/// is lost (its stream failing or ending, or the client setting out to recover it), or says nothing for
-/// [`StartConfig::with_attach_limit`], fails it rather than leaving the window starting. A Manual stop, or a Server of
-/// another release, ends it whenever it lands, starting or attached, and says which. A start that ends lets go of
-/// `events`, which for a [`ManagedClient`] ends the recovery it would otherwise keep up, launching Servers on its
-/// backoff for as long as it is held.
+/// Lands everything the attached Server says. Until its Settings have arrived the start is not over, and lasts at most
+/// [`StartConfig::with_attach_limit`], past which it fails. A Server lost before then (the client setting out to
+/// recover it) is followed through that recovery: a client always says it is recovering before saying what recovery
+/// found, a Server of another release or the Channel stopped by hand, and those are what decide the start, as a
+/// Server that answers afresh with its Settings does. A stream that fails or ends fails the start. A Manual stop, or a
+/// Server of another release, ends it whenever it lands, starting or attached, and says which. A start that ends lets
+/// go of `events`, which for a [`ManagedClient`] ends the recovery it would otherwise keep up, launching Servers on
+/// its backoff for as long as it is held.
 async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
     let failed = |cause| {
         land(StartEvent::Failed(StartFailure::new(
@@ -320,10 +332,10 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
             Some(ManagedEvent::AnotherRelease(release)) => {
                 return land(StartEvent::AnotherRelease(release));
             }
+            // Recovering says nothing yet of what recovery finds, which the start waits for within its limit.
+            Some(ManagedEvent::Recovering(_)) => {}
             // What a lost stream says is a client's words for an engineer: the window says it in its own.
-            Some(ManagedEvent::Fatal(_) | ManagedEvent::Recovering(_)) | None => {
-                return failed(Cause::Lost);
-            }
+            Some(ManagedEvent::Fatal(_)) | None => return failed(Cause::Lost),
             Some(event) => {
                 let attached = matches!(event, ManagedEvent::SettingsSnapshot(_));
                 land(StartEvent::Server(Box::new(event)));
@@ -456,6 +468,13 @@ mod tests {
         })
     }
 
+    /// Every side a Server of another release may be on.
+    const RELEASES: [AnotherRelease; 3] = [
+        AnotherRelease::Updated,
+        AnotherRelease::ServerNewer,
+        AnotherRelease::ServerOlder,
+    ];
+
     fn recovering() -> ManagedEvent {
         ManagedEvent::Recovering(RecoveryStatus {
             attempt: 1,
@@ -494,11 +513,7 @@ mod tests {
 
     #[test]
     fn a_server_of_another_release_once_attached_ends_the_start_saying_which() {
-        for release in [
-            AnotherRelease::Updated,
-            AnotherRelease::ServerNewer,
-            AnotherRelease::ServerOlder,
-        ] {
+        for release in RELEASES {
             let said = vec![
                 answered(),
                 settings(),
@@ -515,11 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn a_server_killed_before_its_settings_fails_the_start_and_is_not_recovered() {
+    fn a_server_lost_before_its_settings_is_followed_through_recovery_within_the_attach_limit() {
+        // Recovery that comes to nothing within the limit fails the start, and is let go of.
         let (landed, let_go) = followed(vec![answered(), recovering()], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(answered_then_failed(&landed), "{landed:?}");
         assert!(let_go, "the client, and with it its recovery, is let go of");
+        // Recovery that finds a Server, which answers afresh with its Settings, attaches.
+        let said = vec![answered(), recovering(), answered(), settings()];
+        let (landed, _) = followed(said, false);
+        assert_eq!(landed.len(), 3, "{landed:?}");
+        assert!(
+            matches!(
+                landed.last(),
+                Some(StartEvent::Server(event))
+                    if matches!(**event, ManagedEvent::SettingsSnapshot(_))
+            ),
+            "{landed:?}"
+        );
     }
 
     #[test]
@@ -537,20 +565,27 @@ mod tests {
     }
 
     #[test]
-    fn a_server_of_another_release_before_the_settings_ends_the_start_saying_which() {
-        let another = ManagedEvent::AnotherRelease(AnotherRelease::ServerNewer);
-        let (landed, let_go) = followed(vec![answered(), another], false);
+    fn what_recovery_finds_before_the_settings_decides_the_start() {
+        // As a client says it: recovering first, then what recovery found.
+        for release in RELEASES {
+            let said = vec![
+                answered(),
+                recovering(),
+                ManagedEvent::AnotherRelease(release),
+            ];
+            let (landed, let_go) = followed(said, false);
+            assert!(
+                matches!(&landed[..], [StartEvent::Server(_), StartEvent::AnotherRelease(r)] if *r == release),
+                "{landed:?}"
+            );
+            assert!(let_go, "the client is let go of, and replaces nothing");
+        }
+        let (landed, let_go) = followed(vec![answered(), recovering(), manual_stop()], false);
         assert!(
-            matches!(
-                &landed[..],
-                [
-                    StartEvent::Server(_),
-                    StartEvent::AnotherRelease(AnotherRelease::ServerNewer)
-                ]
-            ),
+            matches!(&landed[..], [StartEvent::Server(_), StartEvent::Stopped]),
             "{landed:?}"
         );
-        assert!(let_go);
+        assert!(let_go, "the client is let go of, and starts nothing");
     }
 
     #[test]

@@ -53,6 +53,11 @@ SHAMAN_CHANNEL=my-channel "$target/debug/shaman" server stop                    
 outside a bundle. It is never looked for on `PATH`. So the script builds both together, and an app built alone fails to
 start, saying what to build.
 
+A development build is held to the path it runs from as a release is (`src/lasting.rs`): run from a temporary folder
+(`/tmp`, `$TMPDIR`, `/var/folders`, `%TEMP%`) or a disk image, a RAM disk among them, it opens saying "Move Shaman to
+your Applications folder" (on Windows and Linux, out of the temporary folder) and starts nothing. Where a checkout or
+Cargo's target directory is in such a place, build into one that lasts.
+
 The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-managed-client`): `SHAMAN_CHANNEL`, else
 `debug` in a debug build. The app reaches the Channel's Server as the TUI does (`ManagedClientConfig::for_this_user`),
 so the two share one Server, and a development build on the `debug` Channel replaces a Server of another build there,
@@ -131,11 +136,12 @@ function every event reaches the window through. A test calls `land` itself, thr
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
 `StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
 its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`), each a case of `WholeWindow`.
-Until then the start is still a start, and nothing recovers by itself: a Server lost or quiet for
-`StartConfig::with_attach_limit` before its Settings fails it, and the client is let go of with its recovery. A Manual
-stop (`StartEvent::Stopped`) and a Server of another release (`StartEvent::AnotherRelease`) are not failures: either
-ends the start whenever it lands, starting or attached, lets go of the client, and stands the window in its own state.
-A place that does not last (`src/lasting.rs`, through `os::Places`) is decided before any start, and starts none.
+Until then the start is still a start, bounded by `StartConfig::with_attach_limit`: a Server lost before its Settings
+is followed through the client's own recovery, and what that comes to decides the start, and one that is still not
+attached at the limit fails it, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a
+Server of another release (`StartEvent::AnotherRelease`) are not failures: either ends the start whenever it lands,
+starting or attached, lets go of the client, and stands the window in its own state. A path that does not last
+(`src/lasting.rs`, through `os::Paths`) is decided before any start, and starts none.
 `follow` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing the
 window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
 
@@ -159,8 +165,8 @@ it does not take, so a run it cannot honour fails rather than passing by running
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
   revealing a file, the clipboard, the OS's light or dark appearance (read for "system", and forced on the native
-  frame for a pinned form), quitting, and what the OS says of the place the app runs from are there (`Services` holds the ones a window reaches); Notifications, files dropped in and
-  opening a link join them.
+  frame for a pinned form), quitting, and what the OS says of the path the app runs from are there (`Services` holds
+  the ones a window reaches); Notifications, files dropped in and opening a link join them.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
   process holds only what there is one of however many windows are open, such as the Server's start.
 - **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour**, and no code but a test's reads the OS's accent

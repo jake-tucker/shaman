@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use shaman_managed_client::temporary::{TEMPORARY_DIRECTORIES, within};
+
 /// Why a path a registration would name may not outlast an upgrade.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShortLived {
@@ -64,22 +66,20 @@ pub(super) fn short_lived(path: &Path, temporary: &Path) -> Option<ShortLived> {
     None
 }
 
-/// Directories whose contents do not last, wherever the platform keeps its own
-/// temporary directory. On macOS that is under `/var/folders`, and `/tmp` is
-/// still a place an archive is unpacked to.
-const TEMPORARY_DIRECTORIES: [&str; 3] = ["/tmp", "/private/tmp", "/var/tmp"];
-
+/// Whether `path` is in a directory whose contents do not last: one of
+/// [`TEMPORARY_DIRECTORIES`], the rule the desktop app holds a path to as well,
+/// or the platform's own `temporary` directory, as named or resolved.
 fn is_temporary(path: &Path, temporary: &Path) -> bool {
     TEMPORARY_DIRECTORIES
         .iter()
-        .any(|directory| path.starts_with(directory))
+        .any(|directory| within(path, Path::new(directory), false))
         || [
             Some(temporary.to_path_buf()),
             crate::paths::canonical(temporary).ok(),
         ]
         .iter()
         .flatten()
-        .any(|temporary| path.starts_with(temporary))
+        .any(|temporary| within(path, temporary, false))
 }
 
 /// Whether a path's `component` names a version anywhere in it: digits and a dot
@@ -308,7 +308,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_on_path_is_named_rather_than_the_version_it_leads_to() {
-        let root = tempfile::tempdir().unwrap();
+        // Made beside the test executable, in Cargo's target directory, since
+        // the machine's temporary directory is itself a path that does not last.
+        let beside = std::env::current_exe().unwrap();
+        let root = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
         let root = crate::paths::canonical(root.path()).unwrap();
         let temporary = rooted("/scratch/tmp");
         let cellar = root.join("Cellar").join("shaman").join("1.2.3").join("bin");

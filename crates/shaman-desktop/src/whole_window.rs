@@ -29,7 +29,8 @@ pub(crate) const STOPPED_SAYS: &str = "Sessions are kept. Start the server to ca
 
 /// What a Mac says where the app runs from a disk image or a temporary place.
 pub(crate) const MOVE_TO_APPLICATIONS: &str = "Move Shaman to your Applications folder";
-pub(crate) const MOVE_TO_APPLICATIONS_SAYS: &str = "Shaman is running from a disk image or a temporary place. Move it to Applications and open it from there.";
+pub(crate) const MOVE_TO_APPLICATIONS_SAYS: &str = "Shaman is running from a disk image or a temporary place. \
+                                                     Move it to Applications and open it from there.";
 
 /// What Windows and Linux say where the app runs from a temporary folder, which [`does_not_last`] names.
 pub(crate) const MOVE_OUT_OF_TEMPORARY: &str = "Move Shaman out of the temporary folder";
@@ -83,12 +84,13 @@ pub(crate) enum WholeWindow {
     /// A `shaman` of another release serves the Channel on a wire the app does not speak, which the app never
     /// replaces: "Quit" alone, and which side to update.
     AnotherRelease(AnotherRelease),
-    /// The app runs from a place that does not last, and does nothing at all there: "Quit" alone.
+    /// The app runs from a path that does not last, and does nothing at all there: "Quit" alone.
     DoesNotLast(Unlasting),
 }
 
 impl WholeWindow {
-    /// The key of the button that holds the keys as the state stands, where it has one.
+    /// The key of the button that holds the keys as the state stands, where it has one: the one place it is decided,
+    /// which the view makes the default button and [`poll`] focuses.
     fn main_button(&self) -> Option<&'static str> {
         match self {
             WholeWindow::Starting(_) => None,
@@ -199,7 +201,7 @@ impl Window {
 
     /// What a Server of another release comes to. A development build meets one as it starts only where its `shaman`
     /// is the Server's own build and the app speaks another wire, so the two were built from different source: that is
-    /// a start that failed, saying to build both together, since no update of either helps.
+    /// a start that failed for it, saying to build both together, since no update of either helps.
     fn another_release(&self, release: AnotherRelease) -> WholeWindow {
         let starting = matches!(
             self.server,
@@ -207,21 +209,16 @@ impl Window {
         );
         if self.development && starting && release == AnotherRelease::Updated {
             return WholeWindow::StartFailed(StartFailed {
-                failure: StartFailure {
-                    cause: Cause::Startup(StartupFailure::WireDiffers),
-                    error: None,
-                    log: None,
-                    log_tail: None,
-                },
+                failure: StartFailure::of_another_release(release),
                 log_open: false,
             });
         }
         WholeWindow::AnotherRelease(release)
     }
 
-    /// Asks the process's start for a fresh start, and stands starting again: "Try again", and "Start server", which
-    /// is a launch made after the stop.
-    fn try_again(&mut self) {
+    /// Asks the process's start for a fresh start, and stands starting again: what "Try again" and "Start server"
+    /// press, the second a launch made after the stop.
+    fn start_again(&mut self) {
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -292,25 +289,28 @@ pub(crate) fn view(window: &Window, state: &WholeWindow, kit: &Kit) -> El {
                     .color(kit.c.text_muted),
             );
         }
-        WholeWindow::StartFailed(failed) => whole = whole.child(failure(window, failed, kit)),
+        WholeWindow::StartFailed(failed) => {
+            whole = whole.child(failure(window, failed, state.main_button(), kit));
+        }
         WholeWindow::Stopped => {
             let start = Button::new("Start server")
                 .variant(ButtonVariant::Contrast)
-                .on_press(Window::try_again)
-                .build(kit)
-                .key("start-server")
-                .default_button();
+                .on_press(Window::start_again)
+                .build(kit);
             let said = stated("stopped", STOPPED, Some(STOPPED_SAYS), kit);
-            whole = whole.child(said.child(actions([start, quit(kit)])));
+            let buttons = [("start-server", start), ("quit", quit(kit))];
+            whole = whole.child(said.child(actions(state.main_button(), buttons)));
         }
         WholeWindow::AnotherRelease(release) => {
             let said = stated("another-release", release.in_a_window(), None, kit);
-            whole = whole.child(said.child(actions([quit(kit).default_button()])));
+            let buttons = [("quit", quit(kit))];
+            whole = whole.child(said.child(actions(state.main_button(), buttons)));
         }
         WholeWindow::DoesNotLast(unlasting) => {
             let (title, says) = does_not_last(window.platform, unlasting);
             let said = stated("does-not-last", &title, Some(&says), kit);
-            whole = whole.child(said.child(actions([quit(kit).default_button()])));
+            let buttons = [("quit", quit(kit))];
+            whole = whole.child(said.child(actions(state.main_button(), buttons)));
         }
     }
     // Any Channel but the release one is named in every whole-window state.
@@ -367,23 +367,29 @@ fn prose(said: &str) -> (String, Vec<Span>) {
     (read, spans)
 }
 
-/// A state's buttons, in the order Tab reaches them: the main one first.
-fn actions<const N: usize>(buttons: [El; N]) -> El {
-    buttons
-        .into_iter()
-        .fold(row().key("state-actions").gap(8.0), |actions, button| {
-            actions.child(button)
-        })
+/// A state's buttons, each by its key, in the order Tab reaches them: the main one first.
+fn actions<const N: usize>(main: Option<&str>, buttons: [(&'static str, El); N]) -> El {
+    buttons.into_iter().fold(
+        row().key("state-actions").gap(8.0),
+        |actions, (key, button)| actions.child(keyed(main, key, button)),
+    )
+}
+
+/// `button` keyed `key`, and the window's default button, which Return presses, where it is the state's `main` one.
+fn keyed(main: Option<&str>, key: &'static str, button: El) -> El {
+    let button = button.key(key);
+    if main == Some(key) {
+        button.default_button()
+    } else {
+        button
+    }
 }
 
 fn quit(kit: &Kit) -> El {
-    Button::new("Quit")
-        .on_press_tx(Window::quit)
-        .build(kit)
-        .key("quit")
+    Button::new("Quit").on_press_tx(Window::quit).build(kit)
 }
 
-/// What a window laid out for `platform` says where the app runs from a place that does not last: a Mac's words name
+/// What a window laid out for `platform` says where the app runs from a path that does not last: a Mac's words name
 /// the disk image or temporary place, Windows' and Linux's the temporary folder it runs from.
 pub(crate) fn does_not_last(platform: Platform, unlasting: &Unlasting) -> (String, String) {
     match (platform, unlasting) {
@@ -417,7 +423,7 @@ fn starting_line(stage: Option<ConnectStage>) -> &'static str {
     }
 }
 
-fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
+fn failure(window: &Window, failed: &StartFailed, main: Option<&str>, kit: &Kit) -> El {
     let cause = cause(&failed.failure.cause, window.development);
     let mut content = col()
         .key("start-failed")
@@ -471,14 +477,14 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
     content = content.child(disclosure.build(kit).key("details"));
     let mut actions = row().key("failure-actions").gap(8.0);
     if offers_try_again(&failed.failure.cause) {
-        actions = actions.child(
+        actions = actions.child(keyed(
+            main,
+            "try-again",
             Button::new("Try again")
                 .variant(ButtonVariant::Contrast)
-                .on_press(Window::try_again)
-                .build(kit)
-                .key("try-again")
-                .default_button(),
-        );
+                .on_press(Window::start_again)
+                .build(kit),
+        ));
     }
     if failed.failure.log.is_some() {
         actions = actions.child(
@@ -512,7 +518,10 @@ fn failure(window: &Window, failed: &StartFailed, kit: &Kit) -> El {
 /// Whether a start that failed for `cause` may be tried again as it stands. One whose app and `shaman` speak
 /// different wires never comes good by trying again: it takes building, or installing, both together.
 fn offers_try_again(cause: &Cause) -> bool {
-    !matches!(cause, Cause::Startup(StartupFailure::WireDiffers))
+    !matches!(
+        cause,
+        Cause::Startup(StartupFailure::WireDiffers) | Cause::AnotherRelease(_)
+    )
 }
 
 /// The one plain sentence a start that failed for `cause` gives for it, in the window's own words whatever the start
@@ -526,13 +535,16 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
         Cause::Missing { .. } => {
             "The shaman this app carries is missing: install Shaman again.".to_owned()
         }
-        Cause::Startup(StartupFailure::WireDiffers) if development => format!(
+        // A development build's `shaman` of the Server's build, beside an app that speaks another wire: the two were
+        // built from different source.
+        Cause::AnotherRelease(AnotherRelease::Updated) if development => format!(
             "This app and the shaman beside it were built from different source: build both together with \
              {DEVELOPMENT_SCRIPT}."
         ),
-        // A release meets this as another release, whose state says which side to update.
+        Cause::AnotherRelease(release) => release.in_a_window().to_owned(),
+        // The connect always says which side to update for this, as another release: it stands for no other case.
         Cause::Startup(StartupFailure::WireDiffers) => {
-            AnotherRelease::Updated.in_a_window().to_owned()
+            self::cause(&Cause::AnotherRelease(AnotherRelease::Updated), development)
         }
         Cause::Startup(StartupFailure::Unidentified) => {
             "The shaman this app carries couldn't be read.".to_owned()
@@ -612,8 +624,9 @@ mod tests {
         Cause::Startup(StartupFailure::Exited)
     }
 
+    /// How a development build's start that met a `shaman` built apart from it fails.
     fn wire_differs() -> Cause {
-        Cause::Startup(StartupFailure::WireDiffers)
+        Cause::AnotherRelease(AnotherRelease::Updated)
     }
 
     fn starting(rt: &Runtime<Window>) -> &Starting {
@@ -916,6 +929,9 @@ mod tests {
                 carried: "shaman".into(),
             },
             wire_differs(),
+            Cause::Startup(StartupFailure::WireDiffers),
+            Cause::AnotherRelease(AnotherRelease::ServerNewer),
+            Cause::AnotherRelease(AnotherRelease::ServerOlder),
             Cause::Lost,
         ];
         causes.extend(met.map(|failure| failure.cause));
@@ -1032,7 +1048,26 @@ mod tests {
         }
     }
 
-    // ---- Stopped, another release and a place that does not last ----
+    // ---- Stopped, another release and a path that does not last ----
+
+    /// The scene of every state that waits on its reader with "Quit": stopped, each side of another release, and each
+    /// platform's path that does not last.
+    const WAITING: [&str; 7] = [
+        "stopped",
+        "another-release-updated",
+        "another-release-newer",
+        "another-release-older",
+        "does-not-last-mac",
+        "does-not-last-windows",
+        "does-not-last-linux",
+    ];
+
+    /// Every side a Server of another release may be on.
+    const RELEASES: [AnotherRelease; 3] = [
+        AnotherRelease::Updated,
+        AnotherRelease::ServerNewer,
+        AnotherRelease::ServerOlder,
+    ];
 
     /// What a sentence holding a code span reads as, its backticks taken out.
     fn reads(said: &str) -> String {
@@ -1233,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_that_does_not_last_reads_in_each_platforms_words_with_quit_alone() {
+    fn a_path_that_does_not_last_reads_in_each_platforms_words_with_quit_alone() {
         let Opened { mut rt, .. } = opened();
         pose(&mut rt, "does-not-last-mac");
         assert_eq!(
@@ -1278,15 +1313,7 @@ mod tests {
 
     #[test]
     fn quit_quits_the_app_from_each_state_that_offers_it() {
-        for scene in [
-            "stopped",
-            "another-release-updated",
-            "another-release-newer",
-            "another-release-older",
-            "does-not-last-mac",
-            "does-not-last-windows",
-            "does-not-last-linux",
-        ] {
+        for scene in WAITING {
             let Opened {
                 mut rt,
                 mut requests,
@@ -1351,15 +1378,7 @@ mod tests {
 
     #[test]
     fn the_release_channel_is_named_in_none_of_these_states_and_another_is_in_each() {
-        for scene in [
-            "stopped",
-            "another-release-updated",
-            "another-release-newer",
-            "another-release-older",
-            "does-not-last-mac",
-            "does-not-last-windows",
-            "does-not-last-linux",
-        ] {
+        for scene in WAITING {
             let Opened { mut rt, .. } = opened_on(Channel::RELEASE);
             pose(&mut rt, scene);
             assert!(find(&rt, "channel").is_none(), "{scene}");
@@ -1383,11 +1402,7 @@ mod tests {
             let (title, says) = does_not_last(platform, &Unlasting::DiskImage);
             said.extend([title, says]);
         }
-        for release in [
-            AnotherRelease::Updated,
-            AnotherRelease::ServerNewer,
-            AnotherRelease::ServerOlder,
-        ] {
+        for release in RELEASES {
             said.push(release.in_a_window().to_owned());
         }
         for said in said {

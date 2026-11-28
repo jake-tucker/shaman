@@ -41,6 +41,7 @@ mod launcher;
 mod lifecycle;
 mod loopback;
 mod recovery;
+pub mod temporary;
 
 pub use administration::Administration;
 pub use keeper::{KeeperTimings, keep_server};

@@ -4,7 +4,7 @@
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, the OS's light or dark appearance,
-//! quitting, and what the OS says of the place the app runs from are here; posting and withdrawing a Notification, a
+//! quitting, and what the OS says of the path the app runs from are here; posting and withdrawing a Notification, a
 //! file dropped in and opening a link follow them as the app reaches them.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
@@ -235,32 +235,31 @@ impl Quit for RecordingQuit {
     }
 }
 
-/// What the OS says of a place the app could run from, which [`crate::lasting`] reads to tell whether it lasts.
-pub(crate) trait Places {
-    /// This user's temporary directories as the OS names them, and where each resolves to where that differs: on
-    /// macOS `$TMPDIR` under `/var/folders`, on Windows `%TEMP%`, and on Linux `$TMPDIR` or `/tmp`.
+/// What the OS says of a path the app could run from, which [`crate::lasting`] reads to tell whether it lasts.
+pub(crate) trait Paths {
+    /// This user's temporary directories as the OS names them: on macOS `$TMPDIR` under `/var/folders`, on Windows
+    /// `%TEMP%` and Windows' own, and on Linux `$TMPDIR` or `/tmp`.
     fn temporary(&self) -> Vec<PathBuf>;
 
-    /// Whether `path` lies on a disk image mounted as a volume. Only macOS mounts one an app is opened from, so
-    /// elsewhere it is never so.
-    fn on_disk_image(&self, path: &Path) -> bool;
+    /// This user's home directory, where the OS names one.
+    fn home(&self) -> Option<PathBuf>;
+
+    /// `path` as it resolves, through links and any other spelling of the same file (Windows' short names), or as
+    /// given where it cannot be resolved.
+    fn resolved(&self, path: &Path) -> PathBuf;
+
+    /// Whether `path` lies on a disk image mounted as a volume, or None where the OS cannot say. Only macOS mounts one
+    /// an app is opened from, so elsewhere it never does.
+    fn on_disk_image(&self, path: &Path) -> Option<bool>;
 }
 
-/// The places as the OS reports them.
-pub(crate) struct OsPlaces;
+/// The paths as the OS reports them.
+pub(crate) struct OsPaths;
 
-impl Places for OsPlaces {
+impl Paths for OsPaths {
     fn temporary(&self) -> Vec<PathBuf> {
-        let named = std::env::temp_dir();
-        let mut temporary = vec![named.clone()];
-        // A Mac's `$TMPDIR` is under `/var/folders`, a link to `/private/var/folders`, which is where the app's own
-        // executable resolves to. Windows launches the file itself, so its paths are compared as named.
-        #[cfg(unix)]
-        if let Ok(resolved) = std::fs::canonicalize(&named)
-            && resolved != named
-        {
-            temporary.push(resolved);
-        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut temporary = vec![std::env::temp_dir()];
         // Windows' own temporary directory, where a user's may not be.
         #[cfg(windows)]
         if let Some(root) = std::env::var_os("SystemRoot") {
@@ -269,7 +268,20 @@ impl Places for OsPlaces {
         temporary
     }
 
-    fn on_disk_image(&self, path: &Path) -> bool {
+    fn home(&self) -> Option<PathBuf> {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        std::env::var_os(variable)
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn resolved(&self, path: &Path) -> PathBuf {
+        // Windows' resolution names a path as a verbatim `\\?\C:\…`, which `dunce` gives back as `C:\…` where that
+        // names the same file, so the two sides compared, and the folder a reader is shown, read as they were named.
+        dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+    }
+
+    fn on_disk_image(&self, path: &Path) -> Option<bool> {
         #[cfg(target_os = "macos")]
         {
             disk_image::holds(path)
@@ -277,7 +289,7 @@ impl Places for OsPlaces {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = path;
-            false
+            Some(false)
         }
     }
 }
@@ -287,9 +299,8 @@ impl Places for OsPlaces {
 /// hardware.
 #[cfg(target_os = "macos")]
 mod disk_image {
-    use std::ffi::{c_char, c_void};
+    use std::ffi::{CStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     type CFTypeRef = *const c_void;
@@ -348,40 +359,36 @@ mod disk_image {
         }
     }
 
-    pub(super) fn holds(path: &Path) -> bool {
-        // Disk Arbitration knows a volume by where it is mounted, through no link.
-        let Some(volume) = std::fs::canonicalize(path)
-            .ok()
-            .and_then(|path| volume(&path))
-        else {
-            return false;
-        };
-        device_model(&volume).is_some_and(|model| model.trim() == DISK_IMAGE)
+    /// Whether `path` is on a disk image, or None where the volume holding it or its description cannot be read.
+    pub(super) fn holds(path: &Path) -> Option<bool> {
+        let volume = volume(path)?;
+        Some(device_model(&volume)?.trim() == DISK_IMAGE)
     }
 
-    /// Where the volume holding `path` is mounted: the furthest of its directories on the same device.
-    fn volume(path: &Path) -> Option<std::path::PathBuf> {
-        let device = std::fs::metadata(path).ok()?.dev();
-        let mut volume = path;
-        while let Some(parent) = volume.parent() {
-            match std::fs::metadata(parent) {
-                Ok(metadata) if metadata.dev() == device => volume = parent,
-                _ => break,
-            }
+    /// Where the volume holding `path` is mounted, as the OS says: on a Mac's own disk, a folder at its root such as
+    /// `/Applications` is the data volume's, mounted at `/System/Volumes/Data`.
+    fn volume(path: &Path) -> Option<Vec<u8>> {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `path` is NUL-terminated and `stat` is room for the one `statfs` fills.
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return None;
         }
-        Some(volume.to_owned())
+        // SAFETY: `statfs` succeeded, so it filled `stat`, whose mount point is NUL-terminated.
+        let stat = unsafe { stat.assume_init() };
+        let mounted = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+        Some(mounted.to_bytes().to_vec())
     }
 
     /// The device model Disk Arbitration describes the volume mounted at `volume` with.
-    fn device_model(volume: &Path) -> Option<String> {
-        let bytes = volume.as_os_str().as_bytes();
+    fn device_model(volume: &[u8]) -> Option<String> {
         // SAFETY: each call is given what it documents, a null allocator being the default one, and every object
         // created or copied is released by `Owned`. The model is read out of the description while it is held.
         unsafe {
             let url = Owned::new(CFURLCreateFromFileSystemRepresentation(
                 std::ptr::null(),
-                bytes.as_ptr(),
-                isize::try_from(bytes.len()).ok()?,
+                volume.as_ptr(),
+                isize::try_from(volume.len()).ok()?,
                 1,
             ))?;
             let session = Owned::new(DASessionCreate(std::ptr::null()))?;
@@ -400,7 +407,7 @@ mod disk_image {
                 return None;
             }
             Some(
-                std::ffi::CStr::from_ptr(buffer.as_ptr())
+                CStr::from_ptr(buffer.as_ptr())
                     .to_string_lossy()
                     .into_owned(),
             )

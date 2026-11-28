@@ -42,7 +42,7 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // A development build whose `shaman` was built from other source than the app.
     ("start-failed-wire", |w| {
-        failed(w, Cause::Startup(StartupFailure::WireDiffers), false);
+        failed(w, Cause::AnotherRelease(AnotherRelease::Updated), false);
     }),
     // After a Manual stop, or a stop that landed while the app was starting or recovering.
     ("stopped", |w| stands(w, WholeWindow::Stopped)),
@@ -56,7 +56,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("another-release-older", |w| {
         stands(w, WholeWindow::AnotherRelease(AnotherRelease::ServerOlder));
     }),
-    // Opened from a place that does not last, in each platform's words.
+    // Opened from a path that does not last, in each platform's words.
     ("does-not-last-mac", |w| {
         w.platform = Platform::Mac;
         stands(w, WholeWindow::DoesNotLast(Unlasting::DiskImage));

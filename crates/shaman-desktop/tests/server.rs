@@ -66,10 +66,6 @@ const TESTS: &[(&str, fn())] = &[
     ),
 ];
 
-/// How long a test watches for what must not happen: long enough for a client recovering its Server to have set out
-/// to launch another, which it does at once.
-const QUIET: Duration = Duration::from_millis(500);
-
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
@@ -493,11 +489,9 @@ fn a_manual_stop_stands_stopped_until_start_server_launches_another() {
             other => panic!("the start did not end as stopped: {other:?}"),
         }
     }
-    // The app starts nothing by itself: no stage, no Server, and no failure.
-    let after = started.events.recv_timeout(QUIET);
-    assert!(after.is_err(), "the start went on by itself: {after:?}");
-
-    // "Start server" is a launch made after the stop, which the stop does not hold back.
+    // "Start server" is a launch made after the stop, which the stop does not hold back. That it starts a Server of
+    // its own, the Channel having none, holds that nothing started one by itself in between, as `start`'s own tests
+    // hold that the client is let go of.
     started.requests.ask(StartRequest::Start);
     let (stages, second) = started.until_attached();
     assert_eq!(

@@ -1,5 +1,5 @@
 //! What a launch of the executable comes to before any window: refusing what it was given, leaving the launch to a
-//! window already open on its Channel, opening one, or opening one that says the app runs from a place that does not
+//! window already open on its Channel, opening one, or opening one that says the app runs from a path that does not
 //! last.
 
 use shaman_managed_client::channel::Channel;
@@ -20,8 +20,8 @@ pub(crate) enum Launch {
     /// Open the window, on this Channel, and start its Server where `serves`: a window that only poses a scene
     /// reaches no Server, so looking at a state never attaches to, starts or replaces the one its user works with.
     Open { channel: Channel, serves: bool },
-    /// Open the window on this Channel saying the app runs from a place that does not last, and nothing more: it
-    /// claims nothing, so the app opened again from a place that lasts is not handed to this window, and it neither
+    /// Open the window on this Channel saying the app runs from a path that does not last, and nothing more: it
+    /// claims nothing, so the app opened again from a path that lasts is not handed to this window, and it neither
     /// starts a Server nor attaches to one already running.
     DoesNotLast { channel: Channel, why: Unlasting },
 }
@@ -33,7 +33,7 @@ pub(crate) enum Launch {
 /// `__server` and `__keep-server` are refused as any other: only `shaman` serves or keeps a Server. `channel` is the
 /// Channel as `shaman` chooses it (`Channel::from_environment`), or why none could be chosen. A run that `poses` a
 /// scene, headless (Rune's `--snap`, `--tree`, `--list-scenes`) or in a window (`--scene` alone), claims nothing, so
-/// it never hands itself to a window already open, and starts no Server. Any other is asked whether the place the app
+/// it never hands itself to a window already open, and starts no Server. Any other is asked whether the path the app
 /// runs from lasts, `unlasting`, before anything is claimed.
 pub(crate) fn launch(
     arguments: &[String],
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_that_does_not_last_claims_nothing_and_starts_no_server() {
+    fn a_path_that_does_not_last_claims_nothing_and_starts_no_server() {
         let mut instance = RecordingInstance::answering(Claim::HeldElsewhere);
         let launched = launch(
             &[],
@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_that_does_not_last_is_asked_after_what_the_launch_was_given() {
+    fn a_path_that_does_not_last_is_asked_after_what_the_launch_was_given() {
         let mut instance = RecordingInstance::answering(Claim::First);
         let launched = launch(
             &["--bogus".to_owned()],

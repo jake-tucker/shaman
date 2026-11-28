@@ -25,6 +25,13 @@ anyhow = "1.0.99"
 shaman-protocol = { path = "../shaman-protocol" }
 # The runtime the Server's start runs on, on a thread of its own beside Rune's.
 tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
+# Resolves the path the app runs from, and its user's temporary directory, as the root package resolves a path,
+# naming a Windows path as it was named rather than as a verbatim `\\?\` one.
+dunce = "1.0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `statfs`, which says where the volume holding the app is mounted, to ask Disk Arbitration whether it is a disk image.
+libc = "0.2"
 
 [dev-dependencies]
 # A real Server, in the Server-backed tests' own process and in the one their start launches. A test's alone: what

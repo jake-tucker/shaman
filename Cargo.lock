@@ -5667,6 +5667,8 @@ name = "shaman-desktop"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "dunce",
+ "libc",
  "png 0.18.1",
  "rune",
  "rune-kit",

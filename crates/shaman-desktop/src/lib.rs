@@ -47,10 +47,10 @@ pub fn main() -> ExitCode {
             rune::is_headless(),
             rune::tooling::Args::parse().scene.as_deref(),
         ),
-        // An executable that cannot be found is no place to judge: its start fails, saying so.
+        // An executable that cannot be found is no path to judge: its start fails, saying so.
         || {
             let executable = executable.as_deref().ok()?;
-            lasting::unlasting(executable, platform::Platform::current(), &os::OsPlaces)
+            lasting::unlasting(executable, platform::Platform::current(), &os::OsPaths)
         },
         &mut os::RuneInstance,
     );
@@ -115,7 +115,7 @@ fn opening(
     (window, start)
 }
 
-/// Stands `window` in the state that says the app runs from a place that does not last, for good: it has no start.
+/// Stands `window` in the state that says the app runs from a path that does not last, for good: it has no start.
 fn stranded(window: &mut window::Window, why: Unlasting) {
     window.server = ServerStanding::WholeWindow(WholeWindow::DoesNotLast(why));
 }
@@ -165,10 +165,10 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_from_a_place_that_does_not_last_stands_so_and_starts_nothing() {
+    fn a_launch_from_a_path_that_does_not_last_stands_so_and_starts_nothing() {
         let channel = Channel::new("issue-886").unwrap();
         let (mut window, start) = opening(channel, false, os::Services::recording().0, |_| {
-            panic!("a place that does not last works out nothing to start")
+            panic!("a path that does not last works out nothing to start")
         });
         assert!(start.is_none());
         stranded(&mut window, Unlasting::DiskImage);
