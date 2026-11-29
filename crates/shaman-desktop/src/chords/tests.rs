@@ -334,15 +334,8 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
         let _ = open_and_attach(&mut rt, fixtures::snapshot(&s1, "First"));
         let _ = asked(&mut replies);
 
-        // Chords for unbuilt surfaces do nothing and write nothing to the composer line.
-        for (ch, shift) in [
-            ('m', true),
-            ('t', false),
-            ('g', false),
-            ('e', false),
-            (',', false),
-            ('p', true),
-        ] {
+        // Chords for unbuilt surfaces whose commands are available do nothing and write nothing to the composer line.
+        for (ch, shift) in [('m', true), ('g', false), (',', false)] {
             send_chord(&mut rt, platform, ch, shift);
             assert!(
                 find(&rt, "composer-line").is_none(),
@@ -353,6 +346,24 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
                 "{platform:?}: unbuilt chord ({ch}, shift={shift}) opens no dialog"
             );
         }
+
+        // Command palette chord toggles the palette open and shut.
+        send_chord(&mut rt, platform, 'p', true);
+        assert!(rt.state.model.command_palette().is_open());
+        send_chord(&mut rt, platform, 'p', true);
+        assert!(!rt.state.model.command_palette().is_open());
+
+        // Chords for listed commands that cannot act are refused with their availability sentence on the composer line.
+        send_chord(&mut rt, platform, 't', false);
+        assert_eq!(
+            text_of(&rt, "composer-line"),
+            "No concrete model is loaded yet; use /models to choose one"
+        );
+        send_chord(&mut rt, platform, 'e', false);
+        assert_eq!(
+            text_of(&rt, "composer-line"),
+            "The draft has no collapsed paste to expand"
+        );
 
         // Retry remote with no unreachable remote reports the availability sentence.
         send_chord(&mut rt, platform, 'r', false);

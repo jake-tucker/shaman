@@ -43,6 +43,7 @@ mod model;
 mod notice_strip;
 mod notifications;
 mod os;
+mod palette;
 mod pickers;
 mod platform;
 mod reconnect;

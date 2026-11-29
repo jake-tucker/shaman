@@ -98,6 +98,8 @@ pub(crate) struct Window {
     pub(crate) sidebar: sessions::Sidebar,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
     pub(crate) pickers: crate::pickers::Pickers,
+    /// What the window holds of the Command Palette beside the shared model's state: its search field and saved focus.
+    pub(crate) palette: crate::palette::PaletteViewState,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
@@ -210,6 +212,7 @@ impl Window {
             approval_focused: None,
             sidebar: sessions::Sidebar::default(),
             pickers: crate::pickers::Pickers::default(),
+            palette: crate::palette::PaletteViewState::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
@@ -248,13 +251,14 @@ impl Window {
         }
     }
 
-    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, or a picker dialog)
-    /// currently stands over the main view.
+    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, or the
+    /// Command Palette) currently stands over the main view.
     pub(crate) fn overlay_open(&self) -> bool {
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
+            || self.model.command_palette().is_open()
     }
 
     /// Tells the model which pane/surface holds the keyboard without altering Rune's focus inside it.
@@ -299,6 +303,9 @@ impl Window {
     /// Marks the resulting surface synchronized so `sync_focus` does not hijack Tab/Shift+Tab onto a toolbar button
     /// or other control back to the composer.
     pub(crate) fn surface_left_from_view(&mut self, surface: FocusedSurface) {
+        if self.model.command_palette().is_open() {
+            return;
+        }
         if surface == FocusedSurface::Aside {
             self.leave_aside();
         }
@@ -559,6 +566,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 cx.is_reduced_motion(),
                 &mut layer,
             );
+            crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
             restart::view(window, kit, &mut layer);
@@ -619,7 +627,8 @@ fn panes(
                 .min_w(0.0)
                 .child(transcript::view(window, styles, version)),
         );
-    SplitView::new(main)
+    let side = crate::palette::band_button_side(kit);
+    let split = SplitView::new(main)
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
@@ -633,12 +642,19 @@ fn panes(
         .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)
         .sidebar_toggle(
-            SidebarToggle::new().shortcut(crate::chords::sidebar_toggle_shortcut_spec()),
+            SidebarToggle::new()
+                .shortcut(crate::chords::sidebar_toggle_shortcut_spec())
+                .gap(crate::palette::sidebar_toggle_gap(side)),
         )
         .flat_main(true)
         .sidebar_peek(SidebarPeek::new().below(BAND))
         .reduced_motion(reduced_motion)
-        .build(kit)
+        .build(kit);
+    rune::el()
+        .w_full()
+        .h_full()
+        .child(split)
+        .child(crate::palette::band_button(window, kit, controls))
 }
 
 /// What names the styles a view is drawn in, the theme and its form, so a drawing kept against it is drawn again in

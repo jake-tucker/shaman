@@ -221,6 +221,10 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
 /// Keeps the model's `ComposerMode::QueuedPrompts` in step with Rune's focus entering or leaving the queue list (e.g.
 /// via `Shift+Tab` from the draft, or `Tab` moving on).
 fn handle_focus_change(window: &mut Window, focused: bool, _tx: &mut Tx) {
+    if !focused && window.model.command_palette().is_open() {
+        window.queue.focused = false;
+        return;
+    }
     window.queue.focused = focused;
     if focused {
         window.leave_aside();

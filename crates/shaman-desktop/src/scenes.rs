@@ -797,6 +797,21 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         w.land_restart_stage(shaman_managed_client::RestartStage::Stopping);
     }),
+    // The Command Palette open at top centre under the band with nothing typed, showing its groups and dimmed reasons.
+    ("palette", |w| {
+        working(w, Platform::current());
+        w.open_palette();
+    }),
+    // The Command Palette filtered by a query: enabled rows, dimmed rows, and TUI commands reading "in the terminal".
+    ("palette-query", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        w.open_palette();
+        w.palette.search = rune::TextEdit::new("s");
+        w.palette.search.focused = true;
+        w.model.command_palette_mut().set_query("s");
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed

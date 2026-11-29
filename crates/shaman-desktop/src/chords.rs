@@ -10,11 +10,11 @@
 
 use rune::{ChordKey, ChordMod, Color, El, Key as RuneKey, KeyEvent, TextStyle, Tx, row, text};
 use shaman_client_model::chord::{self, Chord, Key, Modifiers};
-use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
+use shaman_client_model::client::CommandAvailability;
 use shaman_client_model::commands::{SemanticCommandId, descriptor, window_chords};
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
-use shaman_client_model::entrance::{ClientEvent, ReaderAct};
+use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
 use shaman_client_model::keys::KeySurface;
 
 use crate::composer::{bare, keys_of};
@@ -225,6 +225,16 @@ impl Window {
             }
             return true;
         }
+        if matches!(self.server, ServerStanding::Attached)
+            && !self.reconnect_overlay_open()
+            && self.model.command_palette().is_open()
+            && pressed(self.platform, ev) == Some(SemanticCommandId::CommandPaletteOpen)
+        {
+            if !tx.key_repeat() {
+                self.dismiss_palette(tx);
+            }
+            return true;
+        }
         if !matches!(self.server, ServerStanding::Attached)
             || self.overlay_open()
             || self.has_open_menu()
@@ -307,16 +317,33 @@ impl Window {
         }
     }
 
-    /// Carries out the command `id`, which a chord or button pressed: answers whether the window carries it out. A
-    /// command whose surface is not built yet does nothing and returns `false`.
+    /// Carries out the command `id`, which a chord, button, or palette row invoked: answers whether the window carries
+    /// it out. Any listed command that cannot act as things stand is refused with the availability function's sentence
+    /// on the composer line (spec E11). A command whose surface is not built yet does nothing and returns `false`.
     pub(crate) fn run_command(&mut self, id: SemanticCommandId, tx: &mut Tx) -> bool {
+        let ctx = self.availability_context();
+        if let CommandAvailability::Unavailable(reason) = self.model.command_availability(id, &ctx)
+        {
+            self.model.say(reason);
+            return true;
+        }
         match id {
+            SemanticCommandId::CommandPaletteOpen => {
+                if !tx.key_repeat() {
+                    self.toggle_palette(tx);
+                }
+                true
+            }
             SemanticCommandId::SidebarToggle => {
                 self.toggle_sidebar(tx);
                 true
             }
             SemanticCommandId::AsideToggle => {
                 self.toggle_aside(tx);
+                true
+            }
+            SemanticCommandId::SidebarScopeChoose => {
+                self.choose_sidebar_scope(tx);
                 true
             }
             SemanticCommandId::SessionNew => {
@@ -329,14 +356,27 @@ impl Window {
                 self.switch_session(tx);
                 true
             }
-            SemanticCommandId::ApprovalOpen => {
-                if self.open_or_cycle_intervention() {
+            SemanticCommandId::SessionSettle => {
+                if let Some(session) = self.model.open().reference().cloned() {
+                    let settled = !self.model.open_session_is_settled();
+                    self.settle_session(session, settled);
                     true
-                } else if let CommandAvailability::Unavailable(reason) = self
-                    .model
-                    .command_availability(id, &AvailabilityContext::for_desktop())
-                {
-                    self.model.say(reason);
+                } else {
+                    false
+                }
+            }
+            SemanticCommandId::SessionCompact
+            | SemanticCommandId::TranscriptFoldsToggle
+            | SemanticCommandId::TranscriptGroupsToggle => {
+                self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
+                    SemanticSessionCommand::on_view(id),
+                )));
+                true
+            }
+            SemanticCommandId::ApprovalOpen => self.open_or_cycle_intervention(),
+            SemanticCommandId::SubagentBrowse => {
+                if self.open_subagent_picker() {
+                    tx.focus_when_shown(crate::subagent::SUBAGENT_PICKER_KEY, false);
                     true
                 } else {
                     false
@@ -368,19 +408,10 @@ impl Window {
                 self.open_restart_dialog();
                 true
             }
-            SemanticCommandId::RemoteRetry => match self
-                .model
-                .command_availability(id, &AvailabilityContext::for_desktop())
-            {
-                CommandAvailability::Available => {
-                    self.retry_unreachable_origin(self.model.outlook().clone());
-                    true
-                }
-                CommandAvailability::Unavailable(reason) => {
-                    self.model.say(reason);
-                    true
-                }
-            },
+            SemanticCommandId::RemoteRetry => {
+                self.retry_unreachable_origin(self.model.outlook().clone());
+                true
+            }
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true
