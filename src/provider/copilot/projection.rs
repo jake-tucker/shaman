@@ -160,6 +160,7 @@ use super::{
     routes::{self, Routes},
     session::{running_on, until_crash},
     skills::CopilotSkills,
+    steers::UntakenSteers,
     tools::{
         PictureCopy, PresentedToolCall, ToolDisposition, presented_tool_call, tool_activity_id,
     },
@@ -359,11 +360,16 @@ struct ActiveTurn {
     /// What Copilot reported going wrong inside this Turn, which is what it settles as once the
     /// loop goes idle. The first report wins, because the failures after it are its consequences.
     failure: Option<String>,
-    /// The idle the loop reported while Copilot was still compacting — `Some(aborted)` — which
-    /// the stretch settles on once the compaction does. A Continuation a compaction began has its
-    /// loop idle from the start. Loop output arriving, or a steer about to wake the loop, clears
-    /// it: the loop is running again, and its own next idle is the stretch's.
+    /// The idle the loop reported while something still held the stretch open — `Some(aborted)`
+    /// — which the stretch settles on once nothing does: Copilot still compacting, or a steer it
+    /// has not yet taken up. A Continuation a compaction began has its loop idle from the start.
+    /// Loop output arriving, a steer about to wake the loop, or a loop taking one up clears it:
+    /// the loop is running again, and its own next idle is the stretch's.
     idled: Option<bool>,
+    /// The steers sent into this stretch that Copilot has not yet taken up, whose idle does not
+    /// end the stretch: the run Copilot begins for a steer it took after its loop went idle is
+    /// this stretch's, and the idle of that run settles it.
+    steers: UntakenSteers,
     /// Whether Copilot owns this Continuation — it was reported with
     /// [`ProviderEvent::ContinuationStarted`] — so that the next Prompt or an interrupt stops what
     /// Copilot runs in it rather than Shaman settling it alone.
@@ -381,6 +387,7 @@ impl ActiveTurn {
             streams: ConversationStreams::default(),
             failure: None,
             idled: None,
+            steers: UntakenSteers::default(),
             owned: false,
             manual: None,
         }
@@ -473,14 +480,26 @@ pub(super) enum ManualCompactionAnswer {
     },
 }
 
-/// Where Copilot's answer to a manual compaction joins the Session's timeline. Holds the timeline
-/// only weakly, so the timeline still ends when Copilot's does.
+/// Where Copilot's answers to the requests whose outcome the timeline needs join the Session's
+/// timeline: a manual compaction, and a steer. Holds the timeline only weakly, so the timeline
+/// still ends when Copilot's does.
 #[derive(Clone)]
-pub(super) struct ManualCompactionAnswers {
+pub(super) struct TimelineAnswers {
     timeline: mpsc::WeakUnboundedSender<Result<TimelineEvent, ProviderError>>,
 }
 
-impl ManualCompactionAnswers {
+impl TimelineAnswers {
+    /// Puts Copilot's answer to the steer `admission` admitted on the timeline: the id it
+    /// accepted the message under, or `None` where the send failed. The SDK hands the answer to
+    /// Shaman apart from the timeline, so the `user.message` taking the steer up may come either
+    /// side of it, and an idle read while it is still to come is held for it.
+    pub(super) fn steer(&self, admission: SteerAdmission, accepted: Option<String>) {
+        self.send(TimelineEvent::SteerAnswered {
+            admission,
+            accepted,
+        });
+    }
+
     /// Puts `answer`, Copilot's answer to the manual compaction `turn_id` was begun for, on the
     /// timeline. The SDK hands answers and events to Shaman apart, so the compaction's own reports
     /// may still be on their way: should the Turn still be waiting on them `bound` on, the
@@ -1229,6 +1248,17 @@ impl CopilotCorrelation {
     }
 }
 
+/// A steer admitted into a running stretch, whose send's answer the timeline reads
+/// ([`CopilotCorrelation::admit_steer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SteerAdmission {
+    /// The stretch the steer joined, which alone waits on it.
+    stretch: u64,
+    /// The idle the stretch held when the steer was admitted, which a send that fails leaves it
+    /// holding again.
+    idled: Option<bool>,
+}
+
 /// What an interrupt is for, as it begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct InterruptScope {
@@ -1247,8 +1277,9 @@ pub(super) struct InterruptRemainder {
     pub(super) abort: bool,
     /// What settles a stretch whose loop had already stopped, which nothing else will report.
     pub(super) settled: Vec<AttributedProviderEvent>,
-    /// The abort is for Subagents working past a stretch whose loop had already stopped, which
-    /// the idle it ends in settles: the interrupt is not over until the timeline has carried it.
+    /// The abort is for Subagents working past a stretch whose loop had already stopped, or for
+    /// the run a steer Copilot has not taken up is to begin, which the idle it ends in settles:
+    /// the interrupt is not over until the timeline has carried it.
     pub(super) awaits_idle: bool,
     /// The interrupt stopped nothing: the stretch's loop had already stopped, and the compaction
     /// holding it open had already ended when the cancel reached Copilot. The stretch settles as
@@ -1266,8 +1297,8 @@ pub(super) struct TaskRosterSource {
 }
 
 /// Streams the Provider events projected from one Copilot Session's timeline, failing the stream
-/// when the shared harness process hosting it dies, beside where the Session's manual compactions
-/// put Copilot's answers on that timeline.
+/// when the shared harness process hosting it dies, beside where the Session puts Copilot's
+/// answers to its manual compactions and steers on that timeline.
 pub(super) fn provider_events(
     subscription: EventSubscription,
     harness: Arc<SharedHarnessHandle<CopilotConnection>>,
@@ -1276,12 +1307,12 @@ pub(super) fn provider_events(
     skills: CopilotSkills,
     approvals: Arc<super::approval::CopilotApprovals>,
     roster: TaskRosterSource,
-) -> (ProviderEventStream, ManualCompactionAnswers) {
+) -> (ProviderEventStream, TimelineAnswers) {
     // The SDK drops the oldest events on a subscriber that falls behind, and a dropped delta is
     // Transcript content Shaman cannot get back, so the timeline is drained as fast as it arrives
     // and queued here rather than at the pace the Session's consumer reads.
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let answers = ManualCompactionAnswers {
+    let answers = TimelineAnswers {
         timeline: events_tx.downgrade(),
     };
     tokio::spawn(drain_session_timeline(
@@ -1485,6 +1516,12 @@ enum TimelineEvent {
     /// Copilot answered the manual compaction `turn_id` was begun for a bound ago.
     ManualCompactionOverdue {
         turn_id: TurnId,
+    },
+    /// Copilot answered the send of the steer `admission` admitted: `accepted` names the message
+    /// it accepted, and is `None` where the send failed.
+    SteerAnswered {
+        admission: SteerAdmission,
+        accepted: Option<String>,
     },
 }
 
@@ -1712,6 +1749,18 @@ fn queue_projected(events: &mut CopilotEvents, event: TimelineEvent) {
                 .lock()
                 .expect("Copilot correlation lock is not poisoned")
                 .project_manual_compaction_overdue(turn_id);
+            events.pending.extend(settled.into_iter().map(Ok));
+            return;
+        }
+        TimelineEvent::SteerAnswered {
+            admission,
+            accepted,
+        } => {
+            let settled = events
+                .correlation
+                .lock()
+                .expect("Copilot correlation lock is not poisoned")
+                .project_steer_answered(admission, accepted);
             events.pending.extend(settled.into_iter().map(Ok));
             return;
         }
@@ -2066,6 +2115,12 @@ fn project_session_event(
         return Ok(projected);
     }
     match event.parsed_type() {
+        // A message the loop takes up adds nothing to the Transcript, which the Prompt or steer
+        // it was sent as already stands in; it says only that a steer is no longer waited on.
+        SessionEventType::UserMessage => {
+            correlation.project_message_taken_up(&event);
+            Ok(Vec::new())
+        }
         SessionEventType::AssistantTurnStart
         | SessionEventType::AssistantTurnEnd
         | SessionEventType::ModelCallStart
@@ -3570,7 +3625,7 @@ impl CopilotCorrelation {
                     let Some(turn) = self.turn.as_ref() else {
                         return Vec::new();
                     };
-                    let idled = turn.idled.filter(|_| settles);
+                    let idled = turn.idled.filter(|_| settles && turn.steers.is_empty());
                     let mut projected = vec![attributed(None, event)];
                     if let Some(aborted) = idled {
                         projected.extend(
@@ -3609,12 +3664,8 @@ impl CopilotCorrelation {
             ));
         }
         projected.push(attributed(None, event));
-        if !started && let Some(aborted) = self.turn.as_ref().and_then(|turn| turn.idled) {
-            projected.extend(
-                self.settle_turn(aborted)
-                    .into_iter()
-                    .map(|settled| attributed(None, settled)),
-            );
+        if !started {
+            projected.extend(self.settle_released());
         }
         projected
     }
@@ -3697,15 +3748,7 @@ impl CopilotCorrelation {
             }
             other => self.compaction = other,
         }
-        if let Some(aborted) = self.turn.as_ref().and_then(|turn| turn.idled)
-            && !self.compaction.holds_stretch()
-        {
-            projected.extend(
-                self.settle_turn(aborted)
-                    .into_iter()
-                    .map(|settled| attributed(None, settled)),
-            );
-        }
+        projected.extend(self.settle_released());
         projected
     }
 
@@ -3775,9 +3818,11 @@ impl CopilotCorrelation {
     /// settled meanwhile left nothing running, and whatever began since is no business of this
     /// interrupt. A loop still running is aborted, and the idle the abort ends in settles its
     /// stretch. A stretch whose loop had already stopped settles here as interrupted, since
-    /// nothing else will report its end — unless Subagents work on past it: the abort they need
-    /// ends in an idle of the loop's own, which settles the stretch instead, so that idle cannot
-    /// land in whatever Turn begins next. The interrupt waits for it ([`Self::expect_abort_idle`]).
+    /// nothing else will report its end — unless Subagents work on past it, or a steer Copilot
+    /// has not taken up is to begin a run of its own: the abort they need ends in an idle of the
+    /// loop's own, which settles the stretch instead, so that idle cannot land in whatever Turn
+    /// begins next. The interrupt waits for it ([`Self::expect_abort_idle`]), and settles the
+    /// stretch itself should it not come.
     ///
     /// A stopped loop's stretch that a compaction held is stopped by nothing, though, when the
     /// cancel found the compaction already over: the interrupt stopped nothing, and the stretch
@@ -3808,15 +3853,19 @@ impl CopilotCorrelation {
                 ..running
             };
         };
-        let subagents_work = self
-            .subagents
-            .values()
-            .any(|working| working.stretch != Stretch::Compacting);
+        // A loop gone idle still runs again for the Subagents working past it, and for a steer
+        // Copilot accepted and has not taken up, which it begins a run of its own for: both are
+        // stopped by an abort, whose idle settles the stretch.
+        let loop_runs_again = self.steers_untaken()
+            || self
+                .subagents
+                .values()
+                .any(|working| working.stretch != Stretch::Compacting);
         // The end of a compaction the cancel found already over settles the stretch should its
         // loop have gone idle by then — a working loop may yet — unless the idle of the abort its
-        // Subagents need is to.
+        // Subagents or an untaken steer need is to.
         if let Compacting::Ended { settles } = &mut self.compaction {
-            *settles = idled.is_none() || !subagents_work;
+            *settles = idled.is_none() || !loop_runs_again;
         }
         let Some(idled) = idled else {
             return running;
@@ -3824,7 +3873,7 @@ impl CopilotCorrelation {
         if self.compaction == Compacting::Running {
             self.compaction = Compacting::Stopped;
         }
-        if subagents_work {
+        if loop_runs_again {
             return InterruptRemainder {
                 awaits_idle: true,
                 ..running
@@ -3916,22 +3965,92 @@ impl CopilotCorrelation {
             .collect()
     }
 
-    /// A steer is about to reach Copilot. A loop already idle, with only a compaction holding the
-    /// stretch open, runs again on it, so the stretch is the loop's until its next idle rather
-    /// than the compaction's to settle — whichever of the steered loop's output and the
-    /// compaction's end comes first. Returns the idle it held, for [`Self::steer_undelivered`].
-    pub(super) fn steer_delivering(&mut self) -> Option<bool> {
-        self.turn.as_mut().and_then(|turn| turn.idled.take())
+    /// Admits a steer into the running stretch, about to be sent to Copilot, or refuses it with
+    /// no Turn running. Copilot's send names no Turn, so the check that one runs and the steer's
+    /// joining it are one step under the projection's lock: from here no idle read before Copilot
+    /// has taken the steer up settles the stretch, whichever side of that idle the steer reached
+    /// Copilot, until the send's answer says there is nothing to wait on
+    /// ([`Self::project_steer_answered`]). A steer refused here was never sent, and waits for the
+    /// Turn to end (ADR 0087).
+    ///
+    /// A loop already idle, with only a compaction holding the stretch open, runs again on the
+    /// steer, so the stretch is the loop's until its next idle rather than the compaction's to
+    /// settle — whichever of the steered loop's output and the compaction's end comes first.
+    pub(super) fn admit_steer(&mut self) -> Result<SteerAdmission, ProviderError> {
+        let Some(turn) = self.turn.as_mut() else {
+            return Err(copilot_error("Copilot has no active Turn to steer"));
+        };
+        turn.steers.admit();
+        Ok(SteerAdmission {
+            stretch: self.stretches,
+            idled: turn.idled.take(),
+        })
     }
 
-    /// The steer [`Self::steer_delivering`] prepared for never reached Copilot, whose loop is as
-    /// idle as it was.
-    pub(super) fn steer_undelivered(&mut self, idled: Option<bool>) {
-        if let Some(turn) = self.turn.as_mut()
-            && idled.is_some()
-        {
-            turn.idled = idled;
+    /// Reads Copilot's answer to the send of the steer `admission` admitted: `accepted` names the
+    /// message it accepted, and is `None` where the send failed, which leaves Copilot's loop as
+    /// idle as it was. A stretch that settled meanwhile — an interrupt's, whatever was still
+    /// outstanding — has nothing left to wait on, and the stretch after it never waited on this
+    /// steer. Answers the stretch's settle where its idle was held for this steer alone.
+    fn project_steer_answered(
+        &mut self,
+        admission: SteerAdmission,
+        accepted: Option<String>,
+    ) -> Vec<AttributedProviderEvent> {
+        let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|_| self.stretches == admission.stretch)
+        else {
+            return Vec::new();
+        };
+        if accepted.is_none() && admission.idled.is_some() {
+            turn.idled = admission.idled;
         }
+        turn.steers.answered(accepted.as_deref());
+        self.settle_released()
+    }
+
+    /// Reads a main `user.message`, which Copilot writes as a loop takes a message up, naming the
+    /// message by the id the send's answer gave it. One taking up a steer of the running stretch
+    /// runs the loop again, so the stretch is the loop's until its next idle.
+    fn project_message_taken_up(&mut self, event: &SessionEvent) {
+        let Some(id) = reported::<UserMessageData>(event).and_then(|message| message.message_id)
+        else {
+            return;
+        };
+        if let Some(turn) = self.turn.as_mut()
+            && turn.steers.taken_up(&id)
+        {
+            turn.idled = None;
+        }
+    }
+
+    /// Settles the running stretch on the idle it held, once nothing holds it open any longer:
+    /// no compaction, and no steer Copilot has not taken up.
+    fn settle_released(&mut self) -> Vec<AttributedProviderEvent> {
+        let Some(aborted) = self
+            .turn
+            .as_ref()
+            .filter(|turn| turn.steers.is_empty())
+            .and_then(|turn| turn.idled)
+        else {
+            return Vec::new();
+        };
+        if self.compaction.holds_stretch() {
+            return Vec::new();
+        }
+        self.settle_turn(aborted)
+            .into_iter()
+            .map(|settled| attributed(None, settled))
+            .collect()
+    }
+
+    /// Whether the running stretch waits on a steer Copilot has not taken up.
+    fn steers_untaken(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| !turn.steers.is_empty())
     }
 
     /// Settles the Turn on the signal that Copilot's agentic loop has stopped: the stretch is the
@@ -3956,6 +4075,17 @@ impl CopilotCorrelation {
             && let Some(turn) = self.turn.as_mut()
         {
             turn.idled = Some(aborted);
+            return Vec::new();
+        }
+        // A steer Copilot accepted and has not taken up begins a run of its own after this idle,
+        // which is the stretch's; that run's idle settles it. An idle the reader's interrupt
+        // ended in settles it whatever is outstanding, since Copilot's abort drops a message it
+        // had queued (docs/validation/0813-copilot-late-steer.md).
+        if !aborted
+            && let Some(turn) = self.turn.as_mut()
+            && !turn.steers.is_empty()
+        {
+            turn.idled = Some(false);
             return Vec::new();
         }
         self.settle_turn(aborted)
@@ -9657,7 +9787,11 @@ mod tests {
     #[test]
     fn a_steer_into_a_turn_a_compaction_holds_hands_the_turn_back_to_the_loop() {
         let mut correlation = held_by_a_compaction();
-        assert_eq!(correlation.steer_delivering(), Some(false));
+        let admission = correlation
+            .admit_steer()
+            .expect("the held Turn takes a steer");
+        assert_eq!(admission.idled, Some(false));
+        assert!(steer_answered(&mut correlation, admission, Some("m-steer")).is_empty());
         assert_eq!(
             project(
                 &mut correlation,
@@ -9667,6 +9801,7 @@ mod tests {
             [compacted()],
             "the compaction ending before the steered loop speaks settles nothing"
         );
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
         assert!(
             !project(
                 &mut correlation,
@@ -9685,8 +9820,10 @@ mod tests {
     #[test]
     fn a_steer_that_never_reached_copilot_leaves_the_turn_to_its_compaction() {
         let mut correlation = held_by_a_compaction();
-        let idled = correlation.steer_delivering();
-        correlation.steer_undelivered(idled);
+        let admission = correlation
+            .admit_steer()
+            .expect("the held Turn takes a steer");
+        assert!(steer_answered(&mut correlation, admission, None).is_empty());
         assert_eq!(
             project(
                 &mut correlation,
@@ -9695,6 +9832,242 @@ mod tests {
             ),
             [compacted(), ProviderEvent::TurnCompleted]
         );
+    }
+
+    /// Projects Copilot's answer to the send of the steer `admission` admitted, unwrapped to the
+    /// bare events for assertion.
+    fn steer_answered(
+        correlation: &mut CopilotCorrelation,
+        admission: SteerAdmission,
+        accepted: Option<&str>,
+    ) -> Vec<ProviderEvent> {
+        correlation
+            .project_steer_answered(admission, accepted.map(str::to_owned))
+            .into_iter()
+            .map(|attributed| attributed.event)
+            .collect()
+    }
+
+    /// Projects the `user.message` Copilot writes as a loop takes up the message it accepted
+    /// under `message_id`.
+    fn taken_up(correlation: &mut CopilotCorrelation, message_id: &str) -> Vec<ProviderEvent> {
+        project(
+            correlation,
+            "user.message",
+            json!({ "content": "Steered", "messageId": message_id, "delivery": "idle" }),
+        )
+    }
+
+    /// A Turn whose answer is in, with a steer Copilot accepted under `m-steer` and has not
+    /// taken up.
+    fn with_untaken_steer() -> CopilotCorrelation {
+        let mut correlation = in_turn();
+        project(
+            &mut correlation,
+            "assistant.message",
+            json!({ "messageId": "m-alpha", "content": "ALPHA" }),
+        );
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(steer_answered(&mut correlation, admission, Some("m-steer")).is_empty());
+        correlation
+    }
+
+    #[test]
+    fn an_idle_while_an_accepted_steer_is_untaken_leaves_the_turn_to_the_run_it_begins() {
+        let mut correlation = with_untaken_steer();
+        assert!(
+            project(&mut correlation, "session.idle", json!({})).is_empty(),
+            "the loop the steer was sent into has stopped, and Copilot is to run the steer"
+        );
+        assert!(correlation.is_turn_running());
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
+        let answer = project(
+            &mut correlation,
+            "assistant.message",
+            json!({ "messageId": "m-bravo", "content": "BRAVO" }),
+        );
+        assert!(
+            answer.contains(&ProviderEvent::AgentMessageCompleted),
+            "the steer's run answers in the Turn it joined: {answer:?}"
+        );
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted],
+            "the idle of the steer's run settles the Turn"
+        );
+    }
+
+    #[test]
+    fn an_idle_read_before_a_steers_send_is_answered_does_not_settle_the_turn() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(
+            project(&mut correlation, "session.idle", json!({})).is_empty(),
+            "from its admission the Turn waits on the steer"
+        );
+        assert!(correlation.is_turn_running());
+        assert!(steer_answered(&mut correlation, admission, Some("m-steer")).is_empty());
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn a_steer_the_loop_took_up_before_its_answer_was_read_settles_the_turn_on_that_answer() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
+        assert!(
+            project(&mut correlation, "session.idle", json!({})).is_empty(),
+            "nothing yet says the message taken up was the steer"
+        );
+        assert_eq!(
+            steer_answered(&mut correlation, admission, Some("m-steer")),
+            [ProviderEvent::TurnCompleted],
+            "the idle of the loop that took the steer up was the Turn's last"
+        );
+    }
+
+    #[test]
+    fn a_steer_whose_send_failed_leaves_the_idle_it_held_to_settle_the_turn() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert_eq!(
+            steer_answered(&mut correlation, admission, None),
+            [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn a_steer_copilot_named_no_message_for_leaves_nothing_to_wait_on() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(steer_answered(&mut correlation, admission, Some("")).is_empty());
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn an_aborted_idle_settles_the_turn_whatever_steer_is_untaken() {
+        let mut correlation = with_untaken_steer();
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({ "aborted": true })),
+            [ProviderEvent::TurnInterrupted]
+        );
+    }
+
+    #[test]
+    fn a_steer_finding_no_turn_running_is_refused_and_never_waited_on() {
+        let mut correlation = CopilotCorrelation::new();
+        assert!(correlation.admit_steer().is_err());
+        correlation.begin_turn().expect("open the Turn");
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted]
+        );
+        assert!(
+            correlation.admit_steer().is_err(),
+            "a steer that comes once the Turn has settled is refused at the step that checks"
+        );
+    }
+
+    #[test]
+    fn an_answer_for_a_stretch_that_settled_is_waited_on_by_none_after_it() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({ "aborted": true })),
+            [ProviderEvent::TurnInterrupted]
+        );
+        correlation.begin_turn().expect("open the next Turn");
+        assert!(steer_answered(&mut correlation, admission, Some("m-steer")).is_empty());
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted],
+            "the next Turn never waited on the steer"
+        );
+    }
+
+    #[test]
+    fn a_compactions_end_leaves_a_turn_to_the_steer_it_still_waits_on() {
+        let mut correlation = with_untaken_steer();
+        project(
+            &mut correlation,
+            "session.compaction_start",
+            compaction_started(),
+        );
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert_eq!(
+            project(
+                &mut correlation,
+                "session.compaction_complete",
+                compaction_completed(),
+            ),
+            [compacted()],
+            "the steer is still to be taken up"
+        );
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_of_a_turn_held_for_a_steer_aborts_and_settles_on_the_aborted_idle() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        let scope = correlation.begin_interrupt();
+        assert!(correlation.cancel_answered(scope, false).is_none());
+        assert_eq!(
+            correlation.finish_interrupt(scope, false),
+            InterruptRemainder {
+                abort: true,
+                settled: Vec::new(),
+                awaits_idle: true,
+                already_ended: false,
+            },
+            "Copilot is to run the steer, so its loop is aborted rather than taken for stopped"
+        );
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({ "aborted": true })),
+            [ProviderEvent::TurnInterrupted]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_of_a_turn_held_for_a_steer_settles_it_when_no_aborted_idle_comes() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        let scope = correlation.begin_interrupt();
+        correlation.cancel_answered(scope, false);
+        assert!(correlation.finish_interrupt(scope, false).awaits_idle);
+        assert_eq!(
+            correlation
+                .abort_idle_missing(scope)
+                .into_iter()
+                .map(|attributed| attributed.event)
+                .collect::<Vec<_>>(),
+            [ProviderEvent::TurnInterrupted]
+        );
+        assert!(!correlation.is_turn_running());
     }
 
     #[test]

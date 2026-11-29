@@ -40,8 +40,8 @@ use super::{
     catalog::{AUTO_MODEL_ID, model_descriptors, tier_id},
     copilot_error, copilot_error_context,
     projection::{
-        CopilotCorrelation, ManualCompactionAnswer, ManualCompactionAnswers, TaskRosterSource,
-        provider_events,
+        CopilotCorrelation, ManualCompactionAnswer, SteerAdmission, TaskRosterSource,
+        TimelineAnswers, provider_events,
     },
     skills::CopilotSkills,
     transport::CopilotConnection,
@@ -221,7 +221,7 @@ pub(super) async fn start_copilot_session(
         handle.connection().pricing(),
         selection.clone(),
     )));
-    let (events, compaction_answers) = provider_events(
+    let (events, answers) = provider_events(
         subscription,
         handle.clone(),
         event_drain,
@@ -292,7 +292,7 @@ pub(super) async fn start_copilot_session(
         execution_directory,
         interrupt_request_timeout,
         local_events,
-        compaction_answers,
+        answers,
         session_models_listed: tokio::sync::OnceCell::new(),
     });
     Ok(ProviderSessionConnection::new(
@@ -680,6 +680,30 @@ struct AppliedSelection {
     why: Option<String>,
 }
 
+/// A steer admitted into the running stretch whose send Copilot has yet to answer. The answer goes
+/// on the timeline, which waits on the steer until then; a steer whose send was given up without
+/// one answers that there is nothing to wait on, so the Turn it joined is not held for good.
+struct UnansweredSteer<'a> {
+    answers: &'a TimelineAnswers,
+    admission: Option<SteerAdmission>,
+}
+
+impl UnansweredSteer<'_> {
+    /// Puts Copilot's answer on the timeline: the id it accepted the message under, or `None`
+    /// where the send failed.
+    fn answer(&mut self, accepted: Option<String>) {
+        if let Some(admission) = self.admission.take() {
+            self.answers.steer(admission, accepted);
+        }
+    }
+}
+
+impl Drop for UnansweredSteer<'_> {
+    fn drop(&mut self) {
+        self.answer(None);
+    }
+}
+
 struct CopilotSession {
     questionnaires: Arc<super::questionnaire::CopilotQuestionnaires>,
     approvals: Arc<super::approval::CopilotApprovals>,
@@ -705,7 +729,7 @@ struct CopilotSession {
     local_events:
         tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
     /// Where Copilot's answer to a manual compaction joins the Session's timeline.
-    compaction_answers: ManualCompactionAnswers,
+    answers: TimelineAnswers,
 }
 
 impl CopilotSession {
@@ -754,10 +778,11 @@ impl CopilotSession {
         }
     }
 
-    /// Fails unless a Turn is running for `operation` to act on. Copilot takes both live-Turn
+    /// Fails unless a Turn is running for `operation` to act on. Copilot takes the live-Turn
     /// operations as Session-level requests, so nothing about them says which Turn they meant:
-    /// delivered with no Turn running, a steer would begin one and an interrupt would stop
-    /// whatever the Session picked up next.
+    /// delivered with no Turn running, an interrupt would stop whatever the Session picked up
+    /// next. A steer makes the same check in the step that joins it to the Turn
+    /// ([`CopilotCorrelation::admit_steer`]).
     fn require_running_turn(&self, operation: &str) -> Result<(), ProviderError> {
         if self
             .correlation
@@ -1251,7 +1276,7 @@ impl ProviderSession for CopilotSession {
                 .context_prompt_ready(input.turn_id, selection.clone());
             let native = self.native.clone();
             let handle = self.handle.clone();
-            let answers = self.compaction_answers.clone();
+            let answers = self.answers.clone();
             let bound = self.interrupt_request_timeout;
             let turn_id = input.turn_id;
             let instructions = input.instructions;
@@ -1265,7 +1290,6 @@ impl ProviderSession for CopilotSession {
 
     fn steer_turn(&self, input: ProviderSteerInput) -> ProviderFuture<'_, ()> {
         Box::pin(async move {
-            self.require_running_turn("steer")?;
             let message = input
                 .input
                 .lower("Copilot", MessageOptions::new, async |mut prompt, head| {
@@ -1289,34 +1313,30 @@ impl ProviderSession for CopilotSession {
             // running, where Copilot's default would hold it back and run it as a Turn of its own
             // once this one stopped.
             //
-            // Nothing here names the Turn being steered, because Copilot's send does not take one:
-            // a steer that reaches the CLI after its loop has stopped falls back to that default
-            // and begins a Turn Shaman is no longer expecting. Codex pins its steer to the Turn it
-            // meant and lets the Provider reject a stale one; the closest this wire comes is
-            // refusing to send once Shaman's own Turn has settled, which leaves the stretch between
-            // Copilot stopping and Shaman hearing about it.
-            //
-            // A Turn Copilot's compaction holds open past its loop's idle has not settled: the
-            // steer runs the loop again, and the Turn is the loop's to settle from here.
-            let idled = self
+            // Nothing here names the Turn being steered, because Copilot's send does not take one,
+            // and Copilot never refuses a steer: one that reaches it after its loop has stopped
+            // begins a run of its own a moment after the idle. Codex pins its steer to the Turn it
+            // meant and lets the Provider reject a stale one. Here the check that a Turn runs and
+            // the steer's joining it are one step, and from that step the Turn waits on the steer
+            // until Copilot takes it up, which it reports by the id its answer names, so that run
+            // is the Turn's. A steer refused at that step was never sent.
+            let admission = self
                 .correlation
                 .lock()
                 .expect("Copilot correlation lock is not poisoned")
-                .steer_delivering();
+                .admit_steer()?;
+            let mut unanswered = UnansweredSteer {
+                answers: &self.answers,
+                admission: Some(admission),
+            };
             let sent = until_crash(
                 &self.handle,
                 "Copilot Turn steering failed",
                 self.native.send(message.with_mode(DeliveryMode::Immediate)),
             )
-            .await
-            .map(|_message_id| ());
-            if sent.is_err() {
-                self.correlation
-                    .lock()
-                    .expect("Copilot correlation lock is not poisoned")
-                    .steer_undelivered(idled);
-            }
-            sent
+            .await;
+            unanswered.answer(sent.as_ref().ok().cloned());
+            sent.map(|_message_id| ())
         })
     }
 
