@@ -112,7 +112,9 @@ fn transcript(window: &Window, session: &SessionReference, kit: &Kit, version: u
     let (count, keys_version) = window
         .model
         .transcript_rows()
-        .map_or((0, 0), |rows| (rows.len(), rows.keys_version()));
+        .map_or((0, Default::default()), |rows| {
+            (rows.len(), rows.keys_version())
+        });
     let kit = Rc::new(kit.clone());
     let rows = col()
         .key("rows")

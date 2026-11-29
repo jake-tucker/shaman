@@ -89,7 +89,7 @@ fn rows(model: &ClientModel) -> Vec<TranscriptRow> {
         .to_vec()
 }
 
-fn keys_version(model: &ClientModel) -> u64 {
+fn keys_version(model: &ClientModel) -> crate::transcript::KeysVersion {
     model
         .transcript_rows()
         .expect("a Session is open")

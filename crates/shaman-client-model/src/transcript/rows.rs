@@ -30,21 +30,32 @@ pub struct TranscriptRow {
     /// The unit's identity across rebuilds, which is the row's: a unit that
     /// grows keeps it.
     pub key: UnitKey,
-    /// Moves whenever anything the unit draws from moves — an entry it holds
-    /// changed by the Session's stream, the step its Fold stands at, a Group
-    /// opening — and whenever what is drawn is replaced whole, so a drawing
-    /// kept by key and revision is never one of what the unit no longer is.
-    /// Nothing else moves it, so a drawing kept against it is drawn again
-    /// only when it must be.
-    pub revision: u64,
+    pub revision: RowRevision,
 }
+
+/// What a unit draws from, as one value: a digest of how far each entry it
+/// holds has moved, the step its Fold stands at, how a Group stands and the
+/// generation of what is drawn. It differs whenever any of those moves — an
+/// entry changed by the Session's stream, a Fold or a Group opened, what is
+/// drawn replaced whole — so a drawing kept by key and revision is never one
+/// of what the unit no longer is; and it stays equal while none moves, so a
+/// drawing kept against it is drawn again only when it must be. Being a
+/// digest it orders nothing: two revisions are only the same or not.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RowRevision(u64);
+
+/// Which keys the rows hold, as one value that moves whenever a key changes
+/// other than by rows appended at the foot (see
+/// [`TranscriptRows::keys_version`]).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct KeysVersion(u64);
 
 /// The rows of one Transcript, in reading order: the foot, where a Turn
 /// streams in, is the last.
 #[derive(Clone, Debug, Default)]
 pub struct TranscriptRows {
     rows: Vec<TranscriptRow>,
-    keys_version: u64,
+    keys_version: KeysVersion,
 }
 
 impl TranscriptRows {
@@ -73,7 +84,7 @@ impl TranscriptRows {
     /// folding away, a Group opening or a Prompt delivered as the Message it
     /// became do. A Client keeping its own bookkeeping by key reads every key
     /// again only when this moves, and only the rows appended otherwise.
-    pub fn keys_version(&self) -> u64 {
+    pub fn keys_version(&self) -> KeysVersion {
         self.keys_version
     }
 }
@@ -133,7 +144,7 @@ impl TranscriptPlanner {
                     .zip(&rows)
                     .all(|(was, is)| was.key == is.key);
             if !appended {
-                kept.rows.keys_version = kept.rows.keys_version.wrapping_add(1);
+                kept.rows.keys_version = KeysVersion(kept.rows.keys_version.0.wrapping_add(1));
             }
             kept.rows.rows = rows;
             kept.key = Some(key);
@@ -170,11 +181,11 @@ fn revision_of(
     generation: u64,
     revisions: &EntryRevisions,
     folds: &TranscriptFolds,
-) -> u64 {
+) -> RowRevision {
     let mut hasher = std::hash::DefaultHasher::new();
     generation.hash(&mut hasher);
     hash_unit(unit, revisions, folds, &mut hasher);
-    hasher.finish()
+    RowRevision(hasher.finish())
 }
 
 fn hash_unit(
@@ -236,8 +247,9 @@ fn provisional_digest(provisional: &[&PendingPrompt]) -> u64 {
     hasher.finish()
 }
 
-/// A unit's key as text, for a Client whose toolkit keys what it draws by a
-/// string: each kind names itself, so no two units ever share one.
+/// A unit's key as text: the one spelling of it, for a Client whose toolkit
+/// keys what it draws by a string and for whatever finds a row by its key. Each
+/// kind names itself, so no two units ever share one.
 impl fmt::Display for UnitKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

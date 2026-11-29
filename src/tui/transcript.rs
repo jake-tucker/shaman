@@ -116,13 +116,8 @@ const FOLDED_FILE_CHANGE_PATHS: usize = 4;
 /// What a Superseded Message is labelled with where it stands.
 const SUPERSEDED_LABEL: &str = "Passed over";
 
-/// What a Reasoning Activity's header calls the block in each of its states.
-/// Shaman's own word for the concept is Reasoning, but the Transcript speaks the
-/// reader's: an agent is thinking, and what it leaves behind is a thought.
-const REASONING_ACTIVE_LABEL: &str = "Thinking";
-const REASONING_COMPLETED_LABEL: &str = "Thought";
-const REASONING_FAILED_LABEL: &str = "Thinking interrupted";
-
+pub(super) use shaman_client_model::transcript::humanized_duration;
+use shaman_client_model::transcript::{reasoning_header, reasoning_label, work_counted};
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
 /// A kind of Provider stream Shaman stores under a cap. The kind decides what a
@@ -2825,21 +2820,6 @@ fn render_group(
     }
 }
 
-/// How a header counts `count` members of this kind. A File Change reads
-/// as an edit: the count is of Activities, so one covering several files
-/// is still one edit.
-fn work_counted(kind: WorkKind, count: usize) -> String {
-    let noun = match (kind, count) {
-        (WorkKind::ToolCall, 1) => "tool",
-        (WorkKind::ToolCall, _) => "tools",
-        (WorkKind::Command, 1) => "command",
-        (WorkKind::Command, _) => "commands",
-        (WorkKind::FileChange, 1) => "edit",
-        (WorkKind::FileChange, _) => "edits",
-    };
-    format!("{count} {noun}")
-}
-
 /// The member a work Group's header names while the run works: the latest
 /// one still running, which is where the run is now.
 fn running_member<'a>(members: &[&'a Activity]) -> Option<&'a Activity> {
@@ -3079,7 +3059,7 @@ fn render_reasoning_group(
     } else {
         latest_reasoning_heading(members)
     };
-    let header = reasoning_header_text(label, heading);
+    let header = reasoning_header(label, heading);
     push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
     if !live {
         let header_line = lines
@@ -3203,36 +3183,6 @@ fn summed_reasoning_duration(members: &[&Activity]) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-/// How the marker words this outcome: the word it states the outcome in,
-/// and the preposition that word takes when a duration follows it. The
-/// two live in one table because they are one phrase — a Turn that ran to
-/// completion worked *for* the span it took, while one that was cut short
-/// stopped or failed *after* it, the span being the run-up to an ending
-/// rather than the shape of the work.
-///
-/// The wording is status-true and permanent rather than recency-scoped,
-/// the way a Transcript says Thought for settled Reasoning, so a reader
-/// scrolling back through a session reads how each Turn ended however long
-/// ago it did.
-const fn settled_phrasing(outcome: SettledTurn) -> (&'static str, &'static str) {
-    match outcome {
-        SettledTurn::Completed => ("Worked", "for"),
-        SettledTurn::Interrupted => ("Stopped", "after"),
-        SettledTurn::Failed => ("Failed", "after"),
-    }
-}
-
-/// What the marker reads, which is the outcome word alone when the Turn
-/// carries no duration: a Turn stored before Shaman recorded Turn timing
-/// still says how it ended, just not how long it took.
-fn turn_marker_label(marker: TurnMarker) -> String {
-    let (word, preposition) = settled_phrasing(marker.outcome);
-    marker.duration_ms.map_or_else(
-        || word.to_owned(),
-        |duration_ms| format!("{word} {preposition} {}", humanized_duration(duration_ms)),
-    )
-}
-
 /// Projects a Turn Fold's marker: the row a settled Turn stands as, drawn in
 /// the settled Activity-header idiom with the outcome word styled as the toggle
 /// affordance it is. The marker only exists when its fold covers something, so
@@ -3246,7 +3196,7 @@ fn render_turn_fold(lines: &mut Vec<StyledLine>, marker: TurnMarker, theme: &The
     };
     lines.push(StyledLine::from(vec![
         StyledSpan::chrome(format!("  {glyph}"), style),
-        StyledSpan::text(turn_marker_label(marker), theme.action.primary),
+        StyledSpan::text(marker.label(), theme.action.primary),
     ]));
     UnitAnchor::binary(1, marker.folded)
 }
@@ -3966,28 +3916,15 @@ fn reasoning_marker(
     match status {
         ActivityStatus::Active => (
             spinner::MARKER,
-            REASONING_ACTIVE_LABEL,
+            reasoning_label(status),
             theme.accent.primary,
         ),
-        ActivityStatus::Completed => ("✓ ", REASONING_COMPLETED_LABEL, theme.text.subdued),
+        ActivityStatus::Completed => ("✓ ", reasoning_label(status), theme.text.subdued),
         ActivityStatus::Failed | ActivityStatus::Interrupted => {
-            ("× ", REASONING_FAILED_LABEL, theme.feedback.error)
+            ("× ", reasoning_label(status), theme.feedback.error)
         }
-        ActivityStatus::Unknown => ("? ", REASONING_COMPLETED_LABEL, theme.text.subdued),
+        ActivityStatus::Unknown => ("? ", reasoning_label(status), theme.text.subdued),
     }
-}
-
-/// What a Reasoning header states before any count or duration: the word for
-/// the state the block is in, and the heading the Provider led it with when
-/// there is one. A lone block's header and a Group's row both open with this,
-/// so the two cannot drift apart in wording.
-fn reasoning_header_text(label: &str, title: Option<&str>) -> String {
-    let mut header = label.to_owned();
-    if let Some(title) = reasoning_heading(title) {
-        header.push_str(": ");
-        header.push_str(title);
-    }
-    header
 }
 
 /// The lines a Reasoning block's stored content projects: the summary the
@@ -4089,7 +4026,7 @@ fn push_reasoning_activity(
     hyperlinks: bool,
 ) -> UnitAnchor {
     let (marker, label, style) = reasoning_marker(activity.status, theme);
-    let mut header = reasoning_header_text(label, activity.title);
+    let mut header = reasoning_header(label, activity.title);
     if let Some(duration_ms) = activity.duration_ms {
         header.push_str(" · ");
         header.push_str(&humanized_duration(duration_ms));
@@ -4505,26 +4442,6 @@ fn indented_reasoning_line(mut line: StyledLine, indent: &str, theme: &Theme) ->
             .insert(0, StyledSpan::chrome(indent, theme.text.subdued));
     }
     line
-}
-
-/// Renders a duration at the coarsest precision that still says something: a
-/// span of seconds is not reported to the millisecond, and one of minutes is not
-/// reported as hundreds of seconds. Every duration the Transcript states passes
-/// through here — a Reasoning header and a Turn Fold marker alike — so the same
-/// span never reads two ways.
-pub(super) fn humanized_duration(duration_ms: u64) -> String {
-    if duration_ms < 1_000 {
-        return format!("{duration_ms}ms");
-    }
-    let seconds = duration_ms / 1_000;
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    match seconds % 60 {
-        0 => format!("{minutes}m"),
-        remainder => format!("{minutes}m {remainder}s"),
-    }
 }
 
 /// Projects a user Message, or a Prompt drawn as the one it will become: its

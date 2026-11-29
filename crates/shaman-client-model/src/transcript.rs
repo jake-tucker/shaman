@@ -1552,5 +1552,7 @@ impl WorkKind {
 mod rows;
 #[cfg(test)]
 mod tests;
+mod words;
 
-pub use rows::{TranscriptRow, TranscriptRows};
+pub use rows::{KeysVersion, RowRevision, TranscriptRow, TranscriptRows};
+pub use words::{humanized_duration, reasoning_header, reasoning_label, work_counted, work_counts};

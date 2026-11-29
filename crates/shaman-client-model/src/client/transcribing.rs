@@ -3,10 +3,15 @@
 
 use std::cell::Ref;
 
+use shaman_protocol::SessionSnapshot;
+
 use super::ClientModel;
-use crate::transcript::{
-    ActivityVisibility, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptRows,
-    TranscriptUnit,
+use crate::{
+    session::EntryRevisions,
+    transcript::{
+        ActivityVisibility, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptRows,
+        TranscriptUnit,
+    },
 };
 
 impl ClientModel {
@@ -17,25 +22,15 @@ impl ClientModel {
     /// Prompts move. `None` until the Session the main view has open has
     /// landed.
     pub fn transcript_rows(&self) -> Option<Ref<'_, TranscriptRows>> {
-        let projection = self.open.projection()?;
-        let view = self.views.get(self.open.reference()?)?;
-        let provisional = self.pending_prompts(projection.session_id());
-        let provisional = provisional.iter().collect::<Vec<_>>();
-        Some(view.read(|folds, groups, turns| {
+        self.reading_transcript(|snapshot, revisions, provisional, disclosure| {
             self.transcript_plan.rows(
                 self.transcript_generation,
-                projection.snapshot(),
-                projection.revisions(),
-                &provisional,
-                TranscriptDisclosure {
-                    folds,
-                    groups,
-                    turns,
-                    visibility: ActivityVisibility::of(&self.settings.transcript),
-                    grouping: Grouping::of(&self.settings.transcript),
-                },
+                snapshot,
+                revisions,
+                provisional,
+                disclosure,
             )
-        }))
+        })
     }
 
     /// Reads the unit the row at `index` of [`Self::transcript_rows`] draws,
@@ -45,26 +40,51 @@ impl ClientModel {
         index: usize,
         read: impl FnOnce(&TranscriptUnit<'_>) -> T,
     ) -> Option<T> {
-        let projection = self.open.projection()?;
-        let view = self.views.get(self.open.reference()?)?;
-        let provisional: Vec<PendingPrompt> = self.pending_prompts(projection.session_id());
-        let provisional = provisional.iter().collect::<Vec<_>>();
-        view.read(|folds, groups, turns| {
+        self.reading_transcript(|snapshot, _, provisional, disclosure| {
             self.transcript_plan
                 .unit(
                     self.transcript_generation,
-                    projection.snapshot(),
-                    &provisional,
-                    TranscriptDisclosure {
-                        folds,
-                        groups,
-                        turns,
-                        visibility: ActivityVisibility::of(&self.settings.transcript),
-                        grouping: Grouping::of(&self.settings.transcript),
-                    },
+                    snapshot,
+                    provisional,
+                    disclosure,
                     index,
                 )
                 .map(|unit| read(&unit))
         })
+        .flatten()
+    }
+
+    /// Reads what the open Session's Transcript is drawn from: its snapshot,
+    /// how far each entry has moved, the Prompts not yet delivered, and the
+    /// reader's disclosure under the Settings in force. `None` until the
+    /// Session the main view has open has landed.
+    fn reading_transcript<'a, T>(
+        &'a self,
+        read: impl FnOnce(
+            &'a SessionSnapshot,
+            &'a EntryRevisions,
+            &[&PendingPrompt],
+            TranscriptDisclosure<'_>,
+        ) -> T,
+    ) -> Option<T> {
+        let projection = self.open.projection()?;
+        let view = self.views.get(self.open.reference()?)?;
+        let provisional: Vec<PendingPrompt> = self.pending_prompts(projection.session_id());
+        let provisional = provisional.iter().collect::<Vec<_>>();
+        let transcript = &self.settings.transcript;
+        Some(view.read(|folds, groups, turns| {
+            read(
+                projection.snapshot(),
+                projection.revisions(),
+                &provisional,
+                TranscriptDisclosure {
+                    folds,
+                    groups,
+                    turns,
+                    visibility: ActivityVisibility::of(transcript),
+                    grouping: Grouping::of(transcript),
+                },
+            )
+        }))
     }
 }
