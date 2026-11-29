@@ -2405,17 +2405,13 @@ impl ProviderOrchestrator {
     pub(crate) async fn interrupt_session(
         &self,
         session_id: SessionId,
-    ) -> Result<InterruptOutcome, InterruptSessionError> {
+    ) -> Result<SessionInterruption, InterruptSessionError> {
         Ok(match self.stop_session(session_id).await? {
-            // The steers a completed Turn left waiting to begin the next were
-            // withdrawn to their writers: what the interrupt stopped is that
-            // next Turn, and it names no Prompt for this client to take back
-            // (ADR 0087).
-            SessionStop::Turn
-            | SessionStop::Subagents
-            | SessionStop::Watches
-            | SessionStop::WithdrewSteers => InterruptOutcome::StoppedWork,
-            SessionStop::WithdrewPrompt(prompt) => InterruptOutcome::WithdrewPrompt { prompt },
+            SessionStop::Turn | SessionStop::Subagents | SessionStop::Watches => {
+                SessionInterruption::StoppedWork
+            }
+            SessionStop::WithdrewPrompt(prompt) => SessionInterruption::WithdrewPrompt(prompt),
+            SessionStop::WithdrewSteers => SessionInterruption::WithdrewSteers,
         })
     }
 
@@ -5768,6 +5764,35 @@ fn one_line(text: &str) -> String {
 
 /// What one interrupt of a Session stopped, as the reading it acted on gave
 /// it.
+/// What an interrupt of a Session did, as the Server reads it: what it
+/// answers whoever asked, [`Self::outcome`], says less.
+#[derive(Debug)]
+pub(crate) enum SessionInterruption {
+    /// It stopped work under way: a Turn, the Subagents outliving one, or
+    /// the Watches of a Session only Monitoring.
+    StoppedWork,
+    /// It withdrew the Prompt the Session was Working over, for whoever
+    /// interrupted to take back (ADR 0024).
+    WithdrewPrompt(Box<Prompt>),
+    /// It withdrew the steers a completed Turn left waiting to begin the
+    /// next, each to whoever wrote it (ADR 0087): no work was under way,
+    /// and no Watch was stopped.
+    WithdrewSteers,
+}
+
+impl SessionInterruption {
+    /// What the interrupt answers whoever asked. The steers a completed Turn
+    /// left waiting go back to their writers: what it stopped is the next
+    /// Turn they were owed, and it names no Prompt for this client to take
+    /// back.
+    pub(crate) fn outcome(self) -> InterruptOutcome {
+        match self {
+            Self::StoppedWork | Self::WithdrewSteers => InterruptOutcome::StoppedWork,
+            Self::WithdrewPrompt(prompt) => InterruptOutcome::WithdrewPrompt { prompt },
+        }
+    }
+}
+
 enum SessionStop {
     /// The Session's own work: its active Turn, or — for a native Subagent,
     /// stopped through the actor its conversation rides — the stretch of

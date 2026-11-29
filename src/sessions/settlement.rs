@@ -381,29 +381,22 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         let prompt = match state.interrupt_reading(session_id)? {
+            // Work under way ahead of the Turn a completed Turn's waiting
+            // steers were owed, a Continuation of the Provider's own loop or
+            // the Subagents still working after that Turn, is stopped with
+            // them: each goes back to whoever wrote it rather than beginning
+            // the Agent again after the stop (ADR 0087). Withdrawn as the
+            // interrupt is read, since an interrupt its Provider then fails
+            // fails the Turn and lets go of the connection all the same, so
+            // the work the reader stopped ends either way.
             InterruptReading::Turn(turn) => {
                 state.record_work_interrupted(session_id);
-                // A Turn begun ahead of the one a completed Turn's waiting
-                // steers were owed, a Continuation of the Provider's own
-                // loop say, is stopped with them: each goes back to whoever
-                // wrote it rather than beginning the Agent again after the
-                // stop (ADR 0087).
-                if let Some(withdrawals) = state.sessions.get(&session_id).and_then(|record| {
-                    record
-                        .carried_opener()
-                        .and_then(|opener| record.carried_withdrawals_at_interrupt(opener))
-                }) {
-                    state
-                        .commit(&self.storage, session_id, withdrawals)
-                        .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
-                    if let Some(record) = state.sessions.get_mut(&session_id) {
-                        record.forget_carried();
-                    }
-                }
+                state.withdraw_carried_steers(&self.storage, session_id, None)?;
                 return Ok(InterruptTarget::Turn(turn));
             }
             InterruptReading::Subagents => {
                 state.record_work_interrupted(session_id);
+                state.withdraw_carried_steers(&self.storage, session_id, None)?;
                 return Ok(InterruptTarget::Subagents);
             }
             InterruptReading::Subagent => return Ok(InterruptTarget::Subagent),
@@ -414,17 +407,7 @@ impl SessionStore {
         // The steer a completed Turn left owed the next Turn's start goes,
         // with the steers waiting behind it, to whoever wrote each, and is
         // handed to no one who interrupted (ADR 0087).
-        if let Some(withdrawals) = state
-            .sessions
-            .get(&session_id)
-            .and_then(|record| record.carried_withdrawals_at_interrupt(prompt_id))
-        {
-            state
-                .commit(&self.storage, session_id, withdrawals)
-                .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
-            if let Some(record) = state.sessions.get_mut(&session_id) {
-                record.forget_carried();
-            }
+        if state.withdraw_carried_steers(&self.storage, session_id, Some(prompt_id))? {
             return Ok(InterruptTarget::WithdrewSteers);
         }
         state
@@ -475,6 +458,34 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
+    /// Withdraws every steer a completed Turn of `session_id` left waiting,
+    /// each to whoever wrote it, as an interrupt stops the Session before
+    /// the Turn they were owed took them, answering whether there were any.
+    /// Where `opener` names a Prompt, only if it is the one they left owed
+    /// that Turn's start.
+    fn withdraw_carried_steers(
+        &mut self,
+        storage: &crate::storage::StorageSink,
+        session_id: SessionId,
+        opener: Option<crate::protocol::PromptId>,
+    ) -> Result<bool, InterruptSessionError> {
+        let Some(withdrawals) = self.sessions.get(&session_id).and_then(|record| {
+            let carried = record.carried_opener()?;
+            if opener.is_some_and(|opener| opener != carried) {
+                return None;
+            }
+            record.carried_withdrawals_at_interrupt(carried)
+        }) else {
+            return Ok(false);
+        };
+        self.commit(storage, session_id, withdrawals)
+            .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
+        if let Some(record) = self.sessions.get_mut(&session_id) {
+            record.forget_carried();
+        }
+        Ok(true)
+    }
+
     /// The reading itself, taken off a locked store so both the question that
     /// only looks and the one that acts ask it of the same state.
     fn interrupt_reading(

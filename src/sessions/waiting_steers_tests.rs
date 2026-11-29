@@ -627,3 +627,39 @@ fn agent() -> crate::protocol::AgentIdentity {
         },
     }
 }
+
+/// An interrupt that finds the Subagents of the completed Turn still working
+/// stops them, and withdraws the steers that Turn left waiting to their
+/// writers with them, rather than beginning the Agent again after the stop.
+#[tokio::test]
+async fn an_interrupt_reaching_subagents_in_the_gap_withdraws_the_carried_steers() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    store
+        .create_subagent(
+            session_id,
+            crate::sessions::StoredSubagentIdentity {
+                provider: crate::protocol::ProviderId::new("codex"),
+                subagent_id: crate::provider::ProviderSubagentId::new("explorer"),
+            },
+            "explorer",
+            "run the tests",
+            None,
+        )
+        .unwrap();
+    let opener = steer(&store, session_id, "B begins the next");
+    let behind = steer(&store, session_id, "C steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+
+    assert!(matches!(
+        store.interrupt_or_withdraw(session_id),
+        Ok(InterruptTarget::Subagents)
+    ));
+
+    let stopped = store.snapshot(session_id).unwrap();
+    withdrawn_because(&stopped, opener, first);
+    withdrawn_because(&stopped, behind, first);
+    assert_eq!(store.carried_steer_opener(session_id), None);
+    writer.shutdown().await.unwrap();
+}

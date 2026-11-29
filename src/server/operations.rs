@@ -64,7 +64,7 @@ use crate::protocol::{
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
     TurnStatus, Workspace,
 };
-use crate::provider::ProviderOrchestrator;
+use crate::provider::{ProviderOrchestrator, SessionInterruption};
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
@@ -1298,13 +1298,16 @@ impl SessionOperations {
             self.sessions.sidekick_stops_watches(sidekick, session_id);
         }
         let interrupted = self.providers.interrupt_session(session_id).await;
+        // Withdrawing a Prompt, or the steers a completed Turn left waiting,
+        // stops no Watch, though the second answers as stopping work does.
         if let Some(sidekick) = sidekick
-            && !matches!(interrupted, Ok(InterruptOutcome::StoppedWork))
+            && !matches!(interrupted, Ok(SessionInterruption::StoppedWork))
         {
             self.sessions
                 .sidekick_stopped_no_watches(sidekick, session_id);
         }
         interrupted
+            .map(SessionInterruption::outcome)
             .map_err(|error| match error {
                 InterruptSessionError::SessionNotFound => InterruptRefusal::SessionNotFound,
                 InterruptSessionError::NothingToInterrupt => InterruptRefusal::NothingToInterrupt,

@@ -49,7 +49,7 @@ pub(crate) use orchestration::{
     MOVE_CONTINUATION_GRACE, MoveSettlement, PROVIDER_IDLE_SHUTDOWN, PROVIDER_STOP_TIMEOUT,
     ProviderOrchestrator, ProviderUpdateGate, SCHEDULED_COMPACTION_LEAD,
     SCHEDULED_COMPACTION_MARGIN, SCHEDULED_COMPACTION_WAKE_AHEAD, ScheduledCompactionTimings,
-    skill_delivery_failure_message,
+    SessionInterruption, skill_delivery_failure_message,
 };
 pub use report::{
     FinalMessage, MoveNote, Report, SettledMessage, SidekickIntervention, SidekickOriginLoss,
