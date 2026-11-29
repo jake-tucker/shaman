@@ -4,6 +4,7 @@
 //! the model it draws from among it.
 
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{App, AppSpec, Cx, El, TextEdit, Titlebar, Tx, col, row, text};
@@ -21,7 +22,7 @@ use crate::run::Replier;
 use crate::start::StartRequests;
 use crate::theme::{self, Theme};
 use crate::whole_window::{self, ServerStanding, Timings};
-use crate::{aside, band, diff_sheet, icons, sessions, transcript};
+use crate::{aside, band, diff_sheet, icons, notice_strip, reconnect, sessions, transcript};
 
 /// The band's height, in points: the height of Rune's split view's bands, above the Sidebar and above the main view
 /// and the Aside, which a whole-window state's band keeps too. On macOS the traffic lights are centred in it.
@@ -101,6 +102,10 @@ pub(crate) struct Window {
     pub(crate) counted: Option<String>,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
     pub(crate) diffs: diff_sheet::DiffViews,
+    /// The notice strip standing across the top of the main view beneath the band.
+    pub(crate) notices: notice_strip::NoticeStrip,
+    /// Where this Channel's `server.log` lives, once the run reports it.
+    pub(crate) server_log: Option<PathBuf>,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -180,6 +185,8 @@ impl Window {
             session_clock: SessionClock::system(),
             counted: None,
             diffs: diff_sheet::DiffViews::default(),
+            notices: notice_strip::NoticeStrip::default(),
+            server_log: None,
         }
     }
 
@@ -279,9 +286,11 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         // The panes give way to a window short of room as it is laid out.
         .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]))
         // A command's chord, as the catalog declares it, wherever the keys are, the composer's field among them, which
-        // takes keys before the window would.
+        // takes keys before the window would. Under a whole-window state, the reconnect overlay, or a sheet, chords do
+        // nothing.
         .on_key_preview(|window: &mut Window, ev, _| {
             if !matches!(window.server, ServerStanding::Attached)
+                || window.reconnect_overlay_open()
                 || window.model.diff_sheet().is_some()
             {
                 return false;
@@ -294,7 +303,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             .child(whole_window::view(window, state, kit)),
         ServerStanding::Attached => {
             let version = styles_version(window.theme, form);
-            // What stands over the panes: the Sidebar's card and menus, and any open picker dialog.
+            // What stands over the panes: the Sidebar's card and menus, any open sheet or picker dialog, and — last,
+            // above everything else — the reconnect overlay when this machine's own Server is lost past its 1-second
+            // grace.
             let mut layer = Vec::new();
             let panes = panes(
                 window,
@@ -306,6 +317,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             );
             diff_sheet::view(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
+            reconnect::view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }
@@ -348,12 +360,20 @@ fn panes(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
-    let main = row()
+    let main = col()
         .key("main")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(transcript::view(window, styles, version));
+        .child(notice_strip::view(window, kit))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .child(transcript::view(window, styles, version)),
+        );
     SplitView::new(main)
         .sidebar(
             &window.panes.sidebar,

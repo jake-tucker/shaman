@@ -91,12 +91,14 @@ impl Window {
         }
     }
 
-    /// What the run is to keep as the window stands: the timer that ends the quiet time of a Session on its way open,
-    /// and ticks while a running command or Tool Call the reader can see is still owed its growth into its live tail,
-    /// which `transcript.commandAutoExpand` gives it on a tick past its delay; nothing else the window draws waits on
-    /// a grace or follows a Subagent tree, and what else moves of its own accord, Rune moves.
+    /// What the run is to keep as the window stands: the 1-second grace timers for recovering Origins (including this
+    /// machine's own Server, whose loss stands the reconnect overlay after its grace), the timer that ends the quiet
+    /// time of a Session on its way open, and ticks while a running command or Tool Call the reader can see is still
+    /// owed its growth into its live tail, which `transcript.commandAutoExpand` gives it on a tick past its delay;
+    /// what else moves of its own accord, Rune moves.
     fn wants(&self) -> Wants {
         Wants {
+            awaiting_grace: self.model.connection().origins_awaiting_grace(),
             opening_loading: self.model.open().loading_deadline(),
             ticking: self.model.owes_live_output_growth(),
             ..Wants::default()
@@ -201,6 +203,7 @@ impl Window {
             }));
         }
         self.sync_diffs();
+        self.sync_notices();
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -589,6 +592,7 @@ impl Window {
         if applied.released.is_some() {
             self.model.return_landing();
         }
+        self.sync_notices();
         applied
     }
 
@@ -711,7 +715,10 @@ impl Window {
         let replaced = self.composing.as_ref() != Some(&key);
         if replaced || self.model.drafts().text(&key) != self.composer.text {
             self.hand_draft_over(crate::composer::Caret::End);
-            if self.model.diff_sheet().is_none() && self.model.open_approval().is_none() {
+            if self.model.diff_sheet().is_none()
+                && self.model.open_approval().is_none()
+                && !self.reconnect_overlay_open()
+            {
                 self.composer.focused |= replaced;
             }
         }
@@ -737,6 +744,32 @@ impl Window {
         }));
         self.reply(owed::owed(applied));
         self.show_draft();
+    }
+
+    /// Handles a click on an OS Notification targeting `session`: always brings the window forward, and when attached
+    /// without the reconnect overlay standing closes any sheet and opens `session`. Under a whole-window state or the
+    /// reconnect overlay it does nothing else.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "OS Notification delivery arrives in E15; this seam enforces the overlay guard"
+        )
+    )]
+    pub(crate) fn notification_clicked(&mut self, session: SessionReference) {
+        self.services.window.bring_forward();
+        if !matches!(self.server, crate::whole_window::ServerStanding::Attached)
+            || self.reconnect_overlay_open()
+        {
+            return;
+        }
+        if self.model.diff_sheet().is_some() {
+            self.close_diff_sheet();
+        }
+        if self.has_picker_open() {
+            self.close_pickers_and_focus_composer();
+        }
+        self.open_session(session);
     }
 }
 

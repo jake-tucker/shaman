@@ -183,6 +183,11 @@ impl Window {
     pub(crate) fn land(&mut self, tx: &mut Tx, event: StartEvent) {
         let event = match event {
             StartEvent::Running(replier) => return self.begin_run(replier),
+            StartEvent::ServerLog(log) => {
+                self.server_log = Some(log);
+                self.sync_notices();
+                return;
+            }
             // What the Server says lands in the model however the window stands, and its first answer and Settings
             // attach a window that is starting.
             StartEvent::Handed(handed) => {
@@ -235,6 +240,7 @@ impl Window {
             | StartEvent::AnotherRelease(_)
             | StartEvent::Failed(_)
             | StartEvent::Running(_)
+            | StartEvent::ServerLog(_)
             | StartEvent::Handed(_) => {}
         }
     }
@@ -271,7 +277,7 @@ impl Window {
     }
 
     /// Quits the app, leaving the Server as it stands.
-    fn quit(&mut self, tx: &mut Tx) {
+    pub(crate) fn quit(&mut self, tx: &mut Tx) {
         self.services.quit.quit(tx);
     }
 
@@ -400,7 +406,7 @@ fn stated(key: &str, title: &str, says: Option<&str>, kit: &Kit) -> El {
 }
 
 /// `said` as it reads, its backticks taken out and what they held set in the mono face, as Markdown sets a code span.
-fn prose(said: &str) -> (String, Vec<Span>) {
+pub(crate) fn prose(said: &str) -> (String, Vec<Span>) {
     let mut read = String::with_capacity(said.len());
     let mut spans = Vec::new();
     for (i, part) in said.split('`').enumerate() {

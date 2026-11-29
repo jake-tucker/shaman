@@ -126,6 +126,7 @@ fn ran(said: Vec<ManagedEvent>, then: Then) -> (Vec<Landed>, bool) {
             StartEvent::Failed(failure) => Some(Failed(failure.cause, failure.error)),
             StartEvent::Stopped => Some(Stopped),
             StartEvent::AnotherRelease(release) => Some(Landed::AnotherRelease(release)),
+            StartEvent::ServerLog(_) => None,
             StartEvent::Stage(_) => unreachable!("a run reports no stage"),
         };
         kept.lock().unwrap().extend(read);

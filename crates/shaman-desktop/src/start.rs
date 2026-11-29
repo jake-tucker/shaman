@@ -87,6 +87,9 @@ pub enum StartEvent {
     /// model makes takes back to it, to every event the run hands the window and for every act of its reader. What the
     /// Server says from its first answer on follows, as [`StartEvent::Handed`].
     Running(Replier),
+    /// Where this Channel's `server.log` lives, for surfaces that offer "Show log" while attached (such as the
+    /// reconnect overlay once an attempt has failed outright, or a startup diagnostics Notice).
+    ServerLog(PathBuf),
     /// An event the run hands the window, to be taken and answered through the route [`StartEvent::Running`] brought.
     Handed(Box<Handed>),
 }
@@ -102,6 +105,7 @@ impl std::fmt::Debug for StartEvent {
                 .field(release)
                 .finish(),
             StartEvent::Running(_) => formatter.write_str("Running"),
+            StartEvent::ServerLog(log) => formatter.debug_tuple("ServerLog").field(log).finish(),
             StartEvent::Handed(handed) => formatter
                 .debug_tuple("Handed")
                 .field(&handed.event)

@@ -72,6 +72,7 @@ pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) 
 async fn drive(runtime: Runtime<Desktop>, config: StartConfig, land: Land) {
     let (replier, replies) = shaman_client_runtime::replies();
     land(StartEvent::Running(replier));
+    land(StartEvent::ServerLog(config.client.server_log_path()));
     let attached = AtomicBool::new(false);
     let mut attaching = Attaching::default();
     let lost = || StartEvent::Failed(StartFailure::new(Cause::Lost, None, Some(&config.client)));

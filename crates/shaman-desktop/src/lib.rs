@@ -40,9 +40,11 @@ mod lasting;
 mod launch;
 mod layout;
 mod model;
+mod notice_strip;
 mod os;
 mod pickers;
 mod platform;
+mod reconnect;
 #[doc(hidden)]
 pub mod run;
 #[cfg(any(debug_assertions, test))]
@@ -102,13 +104,18 @@ pub fn main() -> ExitCode {
     ) {
         eprintln!("shaman-desktop could not set its icon: {error}");
     }
-    let (mut window, start) = opening(channel, serves, os::Services::rune(), |channel| {
+    let (services, focus_slot) = os::Services::rune();
+    let (mut window, start) = opening(channel, serves, services, |channel| {
         start_config(channel, executable)
     });
     if let Some(why) = why {
         stand_where_it_does_not_last(&mut window, why);
     }
     let app = window::app(window);
+    {
+        let handle = app.handle();
+        focus_slot.bind(move || handle.focus());
+    }
     let _start = match start {
         None => None,
         Some((config, received)) => {

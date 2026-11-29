@@ -1,0 +1,603 @@
+//! The notice strip: a strip across the top of the main view, directly under
+//! the band and over neither the Sidebar nor the Aside, over the Landing and
+//! an open Session alike (spec E13; `CONTEXT.md`: **Notice**).
+//!
+//! It holds one sentence, at most one action button, and a close button. One
+//! Notice shows at a time and a newer Notice replaces an older one of its kind.
+//! It is a polite status region, takes no Esc, and its action and close buttons
+//! are reached by Tab, F6, or the pointer.
+
+use rune::{El, LiveRegion, Tx, col, el, rich, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::{
+    client::ClientModel,
+    notice::{NOT_ONBOARDED, NoticeIdentity, NoticeKind, NoticeSeverity},
+    status::StatusRole,
+};
+
+use crate::theme;
+use crate::whole_window::prose;
+use crate::window::Window;
+
+/// Accessible label for the notice strip's close button.
+pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
+
+/// The family a Notice in the strip belongs to: a newer Notice replaces an
+/// older active Notice of the same kind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StripNoticeKind {
+    Model(NoticeKind),
+    NotOnboarded,
+    #[cfg(test)]
+    Custom(&'static str),
+}
+
+/// The exact condition a Notice in the strip speaks for: once dismissed, it
+/// does not return during the run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StripNoticeId {
+    Model(NoticeIdentity),
+    NotOnboarded,
+    #[cfg(test)]
+    Custom(&'static str, u64),
+}
+
+/// The at-most-one action a Notice in the strip may offer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NoticeAction {
+    /// Reveals the Channel's `server.log` in the platform's file manager.
+    ShowLog,
+    /// A test action that records its press.
+    #[cfg(test)]
+    Custom {
+        label: &'static str,
+        id: &'static str,
+    },
+}
+
+impl NoticeAction {
+    fn label(&self) -> &'static str {
+        match self {
+            NoticeAction::ShowLog => "Show log",
+            #[cfg(test)]
+            NoticeAction::Custom { label, .. } => label,
+        }
+    }
+}
+
+/// One Notice standing in the desktop app's notice strip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StripNotice {
+    pub(crate) kind: StripNoticeKind,
+    pub(crate) id: StripNoticeId,
+    pub(crate) severity: NoticeSeverity,
+    pub(crate) text: String,
+    pub(crate) action: Option<NoticeAction>,
+}
+
+/// What the window holds of its notice strip: active Notices (newest last),
+/// dismissed identities that do not return, and any test action presses.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NoticeStrip {
+    stack: Vec<StripNotice>,
+    dismissed: Vec<StripNoticeId>,
+    #[cfg(test)]
+    pub(crate) triggered: Vec<&'static str>,
+}
+
+impl NoticeStrip {
+    /// The Notice currently showing in the strip, if any.
+    pub(crate) fn current(&self) -> Option<&StripNotice> {
+        self.stack.last()
+    }
+
+    /// Raises `notice`, unless its exact identity was already dismissed or is
+    /// already active; replaces any older active Notice of the same kind.
+    pub(crate) fn raise(&mut self, notice: StripNotice) {
+        if self.dismissed.contains(&notice.id) {
+            return;
+        }
+        if self
+            .stack
+            .iter()
+            .any(|existing| existing.id == notice.id && existing.action == notice.action)
+        {
+            return;
+        }
+        if let Some(existing) = self.stack.iter_mut().find(|e| e.id == notice.id) {
+            existing.action = notice.action;
+            existing.text = notice.text;
+            existing.severity = notice.severity;
+            return;
+        }
+        self.stack.retain(|existing| existing.kind != notice.kind);
+        self.stack.push(notice);
+    }
+
+    /// Withdraws any active Notice of `kind` without marking it dismissed.
+    pub(crate) fn withdraw_kind(&mut self, kind: &StripNoticeKind) {
+        self.stack.retain(|existing| &existing.kind != kind);
+    }
+
+    /// Dismisses the currently showing Notice, recording its identity so it
+    /// never returns, and answers that identity if one was showing.
+    pub(crate) fn dismiss_current(&mut self) -> Option<StripNoticeId> {
+        let notice = self.stack.pop()?;
+        if !self.dismissed.contains(&notice.id) {
+            self.dismissed.push(notice.id.clone());
+        }
+        Some(notice.id)
+    }
+
+    /// Synchronises the strip with the model's shared Notices and with whether
+    /// this machine's Server has been onboarded.
+    pub(crate) fn sync_from_model(&mut self, model: &ClientModel, has_log: bool) {
+        let active_model = model.notices().active();
+        // Withdraw any model-backed Notice that the model itself has withdrawn.
+        self.stack.retain(|entry| match &entry.kind {
+            StripNoticeKind::Model(kind) => active_model.iter().any(|notice| &notice.kind == kind),
+            _ => true,
+        });
+        // Keep onboarding standing beneath newer model Notices (such as an
+        // unasked Server restart) so the fresher Notice stands on top.
+        match model.local_onboarded() {
+            Some(false) => self.raise(StripNotice {
+                kind: StripNoticeKind::NotOnboarded,
+                id: StripNoticeId::NotOnboarded,
+                severity: NoticeSeverity::Info,
+                text: NOT_ONBOARDED.to_owned(),
+                action: None,
+            }),
+            Some(true) => self.withdraw_kind(&StripNoticeKind::NotOnboarded),
+            None => {}
+        }
+        for notice in active_model {
+            let action = match notice.kind {
+                NoticeKind::SettingsDiagnostics if has_log => Some(NoticeAction::ShowLog),
+                _ => None,
+            };
+            self.raise(StripNotice {
+                kind: StripNoticeKind::Model(notice.kind.clone()),
+                id: StripNoticeId::Model(notice.identity.clone()),
+                severity: notice.severity,
+                text: notice.text.clone(),
+                action,
+            });
+        }
+    }
+}
+
+impl Window {
+    /// Synchronises the notice strip with the model's Notices and onboarding
+    /// standing.
+    pub(crate) fn sync_notices(&mut self) {
+        let has_log = self.server_log.is_some();
+        self.notices.sync_from_model(&self.model, has_log);
+    }
+
+    /// Closes the Notice currently standing in the notice strip.
+    pub(crate) fn dismiss_notice(&mut self) {
+        if let Some(StripNoticeId::Model(model_id)) = self.notices.dismiss_current() {
+            self.model.notices_mut().dismiss(&model_id);
+        }
+    }
+
+    /// Runs the action of the Notice currently standing in the notice strip.
+    pub(crate) fn trigger_notice_action(&mut self, tx: &mut Tx) {
+        let Some(action) = self
+            .notices
+            .current()
+            .and_then(|notice| notice.action.clone())
+        else {
+            return;
+        };
+        match action {
+            NoticeAction::ShowLog => self.reveal_server_log(tx),
+            #[cfg(test)]
+            NoticeAction::Custom { id, .. } => self.notices.triggered.push(id),
+        }
+    }
+}
+
+/// Draws the notice strip across the top of the main view, directly beneath the
+/// band. Keeps a polite status region mounted even when no Notice is showing so
+/// assistive technology announces a Notice when it arrives, and gives the strip
+/// a labelled `region` landmark so F6 cycles into its action and close buttons
+/// whenever a Notice stands.
+pub(crate) fn view(window: &Window, kit: &Kit) -> El {
+    let c = &kit.c;
+    let Some(notice) = window.notices.current() else {
+        return col()
+            .key("notice-strip")
+            .role("region")
+            .label("Notice")
+            .w_full()
+            .min_w(0.0)
+            .child(
+                el().key("notice-strip-status")
+                    .role("status")
+                    .live_region(LiveRegion::Polite),
+            );
+    };
+
+    let (glyph, tint) = match notice.severity {
+        NoticeSeverity::Error => ("×", theme::role(kit, StatusRole::Error)),
+        NoticeSeverity::Warning => ("!", theme::role(kit, StatusRole::Warning)),
+        NoticeSeverity::Info => ("i", c.icon_muted),
+    };
+    let (said, spans) = prose(&notice.text);
+    let message = rich(said, spans)
+        .key("notice-strip-text")
+        .font(kit.ty.small)
+        .color(c.text_base)
+        .wrap()
+        .min_w(0.0)
+        .grow(1.0);
+
+    let status = row()
+        .key("notice-strip-status")
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(glyph)
+                .key("notice-strip-glyph")
+                .font(kit.ty.small_medium)
+                .color(tint)
+                .a11y_hidden(),
+        )
+        .child(message);
+
+    let mut strip = row()
+        .key("notice-strip-row")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(status);
+
+    if let Some(action) = &notice.action {
+        strip = strip.child(
+            Button::new(action.label())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(Window::trigger_notice_action)
+                .build(kit)
+                .key("notice-strip-action"),
+        );
+    }
+
+    strip = strip.child(
+        IconButton::new(kit.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(DISMISS_NOTICE)
+            .on_press(Window::dismiss_notice)
+            .build(kit)
+            .key("notice-strip-close"),
+    );
+
+    col()
+        .key("notice-strip")
+        .role("region")
+        .label("Notice")
+        .w_full()
+        .min_w(0.0)
+        .child(strip)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rune::{Key, KeyEvent, Mods, Runtime};
+    use shaman_client_model::events::ManagedEvent;
+    use shaman_client_runtime::RuntimeEvent;
+    use shaman_protocol::{
+        AppearanceMode, Outlook, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
+    };
+
+    use super::*;
+    use crate::testing::{
+        Opened, Opening, answered_with_onboarding, asked, element, find, hand, land, pose, press,
+        rect, running, server, settings, text_of,
+    };
+    use crate::window::Window;
+
+    fn key(rt: &mut Runtime<Window>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn focused(rt: &Runtime<Window>) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    }
+
+    fn status_region(
+        rt: &Runtime<Window>,
+    ) -> Option<(Option<rune::accesskit::Live>, rune::accesskit::Role)> {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("notice-strip-status"))
+            .map(|(_, node)| (node.live(), node.role()))
+    }
+
+    #[test]
+    fn notice_strip_stands_across_the_top_of_the_main_view_under_the_band_and_over_neither_side_pane()
+     {
+        for scene in [
+            "notice-strip",
+            "notice-strip-not-onboarded",
+            "notice-strip-action",
+        ] {
+            let Opened { mut rt, .. } = Opening::new().open();
+            pose(&mut rt, scene);
+            for _ in 0..8 {
+                rt.frame(0.25);
+            }
+            let strip = rect(&rt, "notice-strip");
+            let main = rect(&rt, "main-pane");
+            let band = rect(&rt, "toolbar");
+            let sidebar = rect(&rt, "sidebar-pane");
+            let aside = rect(&rt, "inspector-pane");
+            assert_eq!(strip.x, main.x, "{scene}: aligned with main view");
+            assert_eq!(strip.right(), main.right(), "{scene}: stops before Aside");
+            assert_eq!(strip.y, band.bottom(), "{scene}: directly beneath the band");
+            assert!(
+                strip.x >= sidebar.right(),
+                "{scene}: does not cover the Sidebar"
+            );
+            assert!(
+                strip.right() <= aside.x,
+                "{scene}: does not cover the Aside"
+            );
+        }
+    }
+
+    #[test]
+    fn notice_strip_is_a_polite_status_region_takes_no_esc_and_is_reached_by_tab_f6_and_pointer() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let _replies = running(&mut rt);
+
+        // Even with no Notice showing, the polite status region stands in the tree.
+        assert_eq!(
+            status_region(&rt),
+            Some((
+                Some(rune::accesskit::Live::Polite),
+                rune::accesskit::Role::Status
+            ))
+        );
+        assert!(find(&rt, "notice-strip-close").is_none());
+
+        // Raise a Notice with one action and a close button.
+        rt.update(|window, _| {
+            window.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("profile"),
+                id: StripNoticeId::Custom("profile", 1),
+                severity: NoticeSeverity::Warning,
+                text: "Your shell's profile didn't finish loading.".to_owned(),
+                action: Some(NoticeAction::Custom {
+                    label: "Restart server",
+                    id: "restart",
+                }),
+            });
+        });
+        rt.frame(0.0);
+
+        assert_eq!(
+            status_region(&rt),
+            Some((
+                Some(rune::accesskit::Live::Polite),
+                rune::accesskit::Role::Status
+            ))
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "Your shell's profile didn't finish loading."
+        );
+        let action = element(&rt, "notice-strip-action");
+        assert_eq!(action.role, "button");
+        assert_eq!(action.label.as_deref(), Some("Restart server"));
+        let close = element(&rt, "notice-strip-close");
+        assert_eq!(close.role, "button");
+        assert_eq!(close.label.as_deref(), Some(DISMISS_NOTICE));
+
+        // Esc does not dismiss the notice strip.
+        press(&mut rt, "composer");
+        key(&mut rt, Key::Escape);
+        assert!(find(&rt, "notice-strip-text").is_some());
+
+        // F6 from the composer reaches the Notice landmark's action button; Tab moves to close.
+        key(&mut rt, Key::Function(6));
+        assert_eq!(focused(&rt).as_deref(), Some("notice-strip-action"));
+        key(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("notice-strip-close"));
+
+        // Pressing Esc while focused on the notice strip still does not dismiss it.
+        key(&mut rt, Key::Escape);
+        assert!(find(&rt, "notice-strip-text").is_some());
+
+        // Pressing the action button runs the action.
+        press(&mut rt, "notice-strip-action");
+        assert_eq!(rt.state.notices.triggered, ["restart"]);
+
+        // Pressing the close button dismisses it, and the same identity does not return.
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+        assert!(find(&rt, "notice-strip-close").is_none());
+        rt.update(|window, _| {
+            window.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("profile"),
+                id: StripNoticeId::Custom("profile", 1),
+                severity: NoticeSeverity::Warning,
+                text: "Your shell's profile didn't finish loading.".to_owned(),
+                action: None,
+            });
+        });
+        rt.frame(0.0);
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
+    fn one_notice_shows_at_a_time_and_a_newer_one_replaces_an_older_one_of_its_kind() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let _replies = running(&mut rt);
+
+        rt.update(|window, _| {
+            window.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("kind-a"),
+                id: StripNoticeId::Custom("kind-a", 1),
+                severity: NoticeSeverity::Warning,
+                text: "First of kind A.".to_owned(),
+                action: None,
+            });
+            window.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("kind-a"),
+                id: StripNoticeId::Custom("kind-a", 2),
+                severity: NoticeSeverity::Warning,
+                text: "Second of kind A.".to_owned(),
+                action: None,
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(text_of(&rt, "notice-strip-text"), "Second of kind A.");
+
+        // Raise a different kind B: only one shows at a time (newest).
+        rt.update(|window, _| {
+            window.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("kind-b"),
+                id: StripNoticeId::Custom("kind-b", 1),
+                severity: NoticeSeverity::Info,
+                text: "First of kind B.".to_owned(),
+                action: None,
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(text_of(&rt, "notice-strip-text"), "First of kind B.");
+
+        // Closing kind B reveals the latest of kind A (not the replaced first of kind A).
+        press(&mut rt, "notice-strip-close");
+        assert_eq!(text_of(&rt, "notice-strip-text"), "Second of kind A.");
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
+    fn the_models_notices_stand_in_the_strip() {
+        let Opened {
+            mut rt, recorded, ..
+        } = Opening::new().open();
+        let _replies = running(&mut rt);
+
+        // 1. Settings diagnostics stand in the strip with "Show log".
+        let mut snapshot = SettingsSnapshot::default();
+        snapshot.diagnostics.push(SettingsDiagnostic {
+            severity: SettingsDiagnosticSeverity::Warning,
+            file: PathBuf::from("/etc/shaman/config.toml"),
+            key: Some("appearance.mode".to_owned()),
+            message: "ignored because unknown value: neon".to_owned(),
+        });
+        land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "1 key ignored in config.toml."
+        );
+        press(&mut rt, "notice-strip-action");
+        assert_eq!(recorded.revealed.borrow().len(), 1);
+        assert!(recorded.revealed.borrow()[0].ends_with("server.log"));
+
+        // Clean settings withdraw the diagnostics notice.
+        land(
+            &mut rt,
+            server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+        );
+        assert!(find(&rt, "notice-strip-text").is_none());
+
+        // 2. A newer Remote skipping an unknown change stands in the strip.
+        hand(
+            &mut rt,
+            RuntimeEvent::Catalog {
+                origin: Outlook::Remote("studio".to_owned()),
+                event: ManagedEvent::ChangeSkipped,
+            },
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "studio runs a newer Shaman; some things may not show."
+        );
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
+    fn on_a_server_never_onboarded_the_app_works_does_not_mark_onboarded_and_shows_the_notice() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let (replier, mut replies) = shaman_client_runtime::replies();
+        land(&mut rt, crate::start::StartEvent::Running(replier));
+        land(&mut rt, server(ManagedEvent::Connecting));
+        land(
+            &mut rt,
+            answered_with_onboarding(uuid::Uuid::new_v4(), false),
+        );
+        land(&mut rt, settings(AppearanceMode::System));
+        land(&mut rt, server(ManagedEvent::Onboarded(false)));
+
+        // The app is attached and works on the Settings as they stand.
+        assert!(find(&rt, "main").is_some());
+        assert!(find(&rt, "composer").is_some());
+        // The exact not-onboarded Notice stands in the strip (backticks rendered as mono span).
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "Finish setting up Shaman in a terminal: run shaman"
+        );
+        let (read, spans) = prose(NOT_ONBOARDED);
+        assert_eq!(read, "Finish setting up Shaman in a terminal: run shaman");
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].mono);
+        assert_eq!(
+            &read[spans[0].start as usize..spans[0].end as usize],
+            "shaman"
+        );
+        // Nothing asked the Server to mark itself onboarded.
+        let asks = asked(&mut replies);
+        assert!(
+            asks.iter()
+                .all(|ask| !format!("{ask:?}").contains("Onboard")),
+            "app never marks the Server onboarded: {asks:?}"
+        );
+
+        // An unasked Server restart stands on top of a standing NotOnboarded notice, and closing it reveals the
+        // NotOnboarded notice beneath.
+        land(
+            &mut rt,
+            answered_with_onboarding(uuid::Uuid::new_v4(), false),
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            shaman_client_model::notice::SERVER_RESTARTED
+        );
+        press(&mut rt, "notice-strip-close");
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "Finish setting up Shaman in a terminal: run shaman"
+        );
+
+        // When the user finishes onboarding in a terminal, Onboarded(true) withdraws the notice.
+        land(&mut rt, server(ManagedEvent::Onboarded(true)));
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+}

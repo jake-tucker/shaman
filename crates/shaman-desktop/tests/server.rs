@@ -13,25 +13,41 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shaman::{
     IdentityStoreChoice, LastStop,
     managed_client::{
-        ConnectStage, ManagedClientConfig, ManagedEvent, ServerStatus, ServerStop, StartupFailure,
-        server_status, stop_server,
+        ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, ServerStatus, ServerStop,
+        StartupFailure, server_status, stop_server,
     },
-    protocol::{AgentSelection, Health, ProviderId},
+    protocol::{
+        AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
+        Decision, ExecutionDirectory, Health, InitialPrompt, MessageRole, ModelId, PromptId,
+        ProviderId, QuestionnaireId, QuestionnaireSubmission, SessionReference, SkillCatalog,
+        Workspace,
+    },
     provider::{
-        ErrandFuture, ProviderErrand, ProviderError, ProviderFuture, ProviderModelDiscovery,
-        ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+        AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
+        ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture, ProviderInterruption,
+        ProviderModelDiscovery, ProviderPostureApplication, ProviderRuntime, ProviderSession,
+        ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
+        ProviderTurnInput,
     },
     server::{self, ServerConfig, ServerTimings, ShutdownSignals},
 };
-use shaman_client_runtime::{Event, Reply, RuntimeEvent, Whereabouts};
-use shaman_desktop::run::Replier;
+use shaman_client_model::{
+    client::ClientModel,
+    entrance::{ClientEvent, ReaderAct},
+    keys::Moment,
+    notice::SERVER_RESTARTED,
+};
+use shaman_client_runtime::{
+    Event, Reply, RuntimeEvent, RuntimeTimings, Wants, Whereabouts, owed, taking,
+};
+use shaman_desktop::run::{Ask, Desktop, Replier};
 use shaman_desktop::start::{
     Cause, ServerStart, StartConfig, StartEvent, StartRequest, StartRequests,
 };
@@ -70,6 +86,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running",
         a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running,
+    ),
+    (
+        "killing_the_server_under_an_open_session_recovers_and_stays_in_it",
+        killing_the_server_under_an_open_session_recovers_and_stays_in_it,
+    ),
+    (
+        "a_failed_recovery_attempt_reports_its_error_and_keeps_retrying",
+        a_failed_recovery_attempt_reports_its_error_and_keeps_retrying,
     ),
 ];
 
@@ -245,7 +269,7 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// A Provider that offers no Model and starts no Session, which is all a Server needs to serve.
+/// A Provider that accepts Sessions with no model output, so real Server processes can persist and reopen Sessions.
 struct Inert;
 
 impl ProviderRuntime for Inert {
@@ -261,11 +285,36 @@ impl ProviderRuntime for Inert {
         Box::pin(async { Err(ProviderError::new("No Model is offered.")) })
     }
 
+    fn skill_catalog(&self, _workspace: &Path) -> ProviderFuture<'_, SkillCatalog> {
+        Box::pin(async { Err(ProviderError::new("No Skills are offered.")) })
+    }
+
     fn start_session(
         &self,
         _request: ProviderSessionRequest,
     ) -> ProviderFuture<'_, ProviderSessionConnection> {
-        Box::pin(async { Err(ProviderError::new("No Session starts on this test Server.")) })
+        Box::pin(async {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
+                Result<AttributedProviderEvent, ProviderError>,
+            >();
+            let events: ProviderEventStream =
+                Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+                    rx.recv().await.map(|event| (event, rx))
+                }));
+            Ok(ProviderSessionConnection::new(
+                AgentIdentity {
+                    agent: AgentId::new("inert"),
+                    selection: AgentSelection {
+                        provider: ProviderId::new("none"),
+                        model: ModelId::new("inert"),
+                        options: Vec::new(),
+                    },
+                },
+                None,
+                Arc::new(InertSession { events: tx }),
+                events,
+            ))
+        })
     }
 
     fn run_errand(&self, _errand: ProviderErrand) -> ErrandFuture<'_> {
@@ -274,6 +323,70 @@ impl ProviderRuntime for Inert {
 
     fn errand_selection(&self) -> Option<AgentSelection> {
         None
+    }
+
+    fn shutdown(&self) -> ProviderFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct InertSession {
+    events: tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
+}
+
+impl ProviderSession for InertSession {
+    fn update_approval_posture(
+        &self,
+        _posture: ApprovalPosture,
+        _has_active_work: bool,
+    ) -> ProviderFuture<'_, ProviderPostureApplication> {
+        Box::pin(async { Ok(ProviderPostureApplication::NextTurn) })
+    }
+
+    fn submit_decision(
+        &self,
+        _id: ApprovalId,
+        _decision: Decision,
+    ) -> ProviderFuture<'_, ProviderDecisionDelivery> {
+        Box::pin(async { Ok(ProviderDecisionDelivery::complete()) })
+    }
+
+    fn submit_questionnaire(
+        &self,
+        _id: QuestionnaireId,
+        _submission: QuestionnaireSubmission,
+    ) -> ProviderFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn start_turn(&self, _input: ProviderTurnInput) -> ProviderFuture<'_, ()> {
+        for event in [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Ready.".to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ] {
+            let _ = self.events.send(Ok(event.into()));
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn steer_turn(&self, _input: ProviderSteerInput) -> ProviderFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt_turn(&self) -> ProviderFuture<'_, ProviderInterruption> {
+        Box::pin(async { Ok(ProviderInterruption::Stopped) })
+    }
+
+    fn stop_subagents(&self) -> ProviderFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn stop_subagent(&self, _subagent_id: ProviderSubagentId) -> ProviderFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     fn shutdown(&self) -> ProviderFuture<'_, ()> {
@@ -354,6 +467,7 @@ impl Started {
             received,
             Arc::new(move |event| match event {
                 StartEvent::Running(route) => *replier.lock().unwrap() = Some(route),
+                StartEvent::ServerLog(_) => {}
                 StartEvent::Handed(handed) => {
                     let mut replier = replier.lock().unwrap();
                     let replier = replier
@@ -585,5 +699,432 @@ fn a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running(
                 if health.identity.instance_id == attached.identity.instance_id
         ),
         "the Server the app started serves on after it: {status:?}"
+    );
+}
+
+/// A real Server OS process (`current_exe() __server`) owned by the test, killed on drop if still running.
+struct SpawnedServer {
+    child: Option<Child>,
+    pid: u32,
+}
+
+impl SpawnedServer {
+    fn spawn(channel: &Channel) -> Self {
+        let runtime_dir = channel.state.path().join(channel.name);
+        std::fs::create_dir_all(&runtime_dir).expect("create Channel runtime directory");
+        let carried = std::env::current_exe().expect("this executable");
+        let child = Command::new(carried)
+            .arg("__server")
+            .arg("--state-dir")
+            .arg(channel.state.path())
+            .arg("--data-dir")
+            .arg(channel.state.path())
+            .arg("--channel")
+            .arg(channel.name)
+            .arg("--config-dir")
+            .arg(channel.config_root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn a real Server process");
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+
+    fn wait_ready(&mut self, config: &ManagedClientConfig) -> Health {
+        let rt = runtime();
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        loop {
+            if let Some(child) = self.child.as_mut()
+                && let Some(status) = child.try_wait().expect("inspect spawned Server")
+            {
+                panic!("spawned Server exited early: {status}");
+            }
+            if let Ok(ServerStatus::Ready(health)) = rt.block_on(server_status(config)) {
+                return health;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "spawned Server did not become ready in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for SpawnedServer {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Drives a real [`ClientModel`] against a [`ServerStart`] over real Server processes, mirroring `Window`'s reply loop.
+struct DrivenModel {
+    _start: ServerStart,
+    _requests: StartRequests,
+    events: mpsc::Receiver<StartEvent>,
+    replier: Option<Replier>,
+    model: ClientModel,
+    snapshots_received: usize,
+    connected_healths: Vec<Health>,
+    trace: Vec<String>,
+}
+
+impl DrivenModel {
+    fn on(config: ManagedClientConfig, home: PathBuf) -> Self {
+        let carried = std::env::current_exe().expect("this executable");
+        let (requests, received) = StartRequests::channel();
+        let (tx, events) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let start_config = StartConfig::new(config, carried).with_runtime_timings(RuntimeTimings {
+            reconnect_grace: Duration::from_millis(5),
+            tick: Duration::from_millis(5),
+        });
+        let start = ServerStart::spawn(
+            Ok(start_config),
+            received,
+            Arc::new(move |event| {
+                let _ = tx.lock().unwrap().send(event);
+            }),
+        )
+        .expect("the start's thread");
+        Self {
+            _start: start,
+            _requests: requests,
+            events,
+            replier: None,
+            model: ClientModel::new(Workspace::directory(home)),
+            snapshots_received: 0,
+            connected_healths: Vec::new(),
+            trace: Vec::new(),
+        }
+    }
+
+    fn moment() -> Moment {
+        Moment {
+            now: Instant::now(),
+            sessions_beneath_working: false,
+        }
+    }
+
+    fn whereabouts(&self) -> Whereabouts {
+        Whereabouts {
+            outlook: self.model.outlook().clone(),
+            session: self.model.open().reference().cloned(),
+        }
+    }
+
+    fn wants(&self) -> Wants {
+        Wants {
+            awaiting_grace: self.model.connection().origins_awaiting_grace(),
+            opening_loading: self.model.open().loading_deadline(),
+            ticking: self.model.owes_live_output_growth(),
+            ..Wants::default()
+        }
+    }
+
+    fn reply(&mut self, asks: Vec<Ask>) {
+        let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
+        if let Some(replier) = self.replier.as_mut() {
+            replier.send(reply);
+        }
+    }
+
+    fn open_session(&mut self, reference: SessionReference) {
+        let applied = self
+            .model
+            .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+                reference.clone(),
+                Self::moment(),
+            )))
+            .unwrap_or_default();
+        let mut asks = owed::owed::<Desktop>(applied);
+        asks.push(owed::opening(reference));
+        self.reply(asks);
+    }
+
+    fn pump_one(&mut self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = self
+            .events
+            .recv_timeout(remaining.min(Duration::from_millis(50)));
+        let Ok(event) = event else {
+            return;
+        };
+        match event {
+            StartEvent::Running(replier) => {
+                self.replier = Some(replier);
+                self.reply(Vec::new());
+            }
+            StartEvent::Handed(handed) => {
+                let whereabouts = self.whereabouts();
+                let Some(replier) = self.replier.as_mut() else {
+                    return;
+                };
+                let Some((ticket, event)) = replier.take(*handed, whereabouts) else {
+                    return;
+                };
+                let asks = self.take(event);
+                let reply =
+                    Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
+                if let Some(replier) = self.replier.as_mut() {
+                    replier.send(reply);
+                }
+            }
+            StartEvent::Stage(_) | StartEvent::ServerLog(_) => {}
+            other => panic!("unexpected start event during recovery test: {other:?}"),
+        }
+    }
+
+    fn take(&mut self, event: Event<Desktop>) -> Vec<Ask> {
+        let Event::Runtime(event) = event else {
+            return Vec::new();
+        };
+        let label = match &event {
+            RuntimeEvent::Lifecycle(e) => format!("Lifecycle({e:?})"),
+            RuntimeEvent::Session(shaman_client::SessionEvent::Snapshot(_)) => {
+                self.snapshots_received += 1;
+                "Session(Snapshot)".to_owned()
+            }
+            RuntimeEvent::Session(_) => "Session(other)".to_owned(),
+            RuntimeEvent::SessionAttached { .. } => {
+                self.snapshots_received += 1;
+                "SessionAttached".to_owned()
+            }
+            RuntimeEvent::SessionAttachFailed { failure, .. } => {
+                format!("SessionAttachFailed({failure:?})")
+            }
+            RuntimeEvent::SessionStreamEnded => "SessionStreamEnded".to_owned(),
+            RuntimeEvent::GraceElapsed(o) => format!("GraceElapsed({o:?})"),
+            other => format!("Other({:?})", std::mem::discriminant(other)),
+        };
+        if let RuntimeEvent::Lifecycle(ManagedEvent::Connected(health)) = &event {
+            self.connected_healths.push(health.clone());
+        }
+        if matches!(event, RuntimeEvent::SessionStreamEnded) {
+            let asks: Vec<Ask> = owed::after_stream_ended(&self.whereabouts())
+                .into_iter()
+                .collect();
+            self.trace.push(format!("{label} -> asks={}", asks.len()));
+            return asks;
+        }
+        let is_lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
+        let Ok(model_event) = taking::model_event(event, Self::moment()) else {
+            self.trace.push(format!("{label} -> ignored"));
+            return Vec::new();
+        };
+        let applied = self.model.apply(model_event).unwrap_or_default();
+        let reattach = applied.reattach.is_some();
+        let ended = applied.ended.is_some();
+        let mut asks = owed::owed(applied);
+        if is_lifecycle {
+            asks.extend(owed::after_lifecycle(&self.whereabouts()));
+        }
+        self.trace.push(format!(
+            "{label} -> reattach={reattach} ended={ended} asks={} open={:?}",
+            asks.len(),
+            self.model.open().reference().map(|r| r.session_id)
+        ));
+        asks
+    }
+
+    fn until(&mut self, what: &str, mut predicate: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        while !predicate(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting until {what}; snapshots={}, open={:?}, error={:?}, trace={:#?}",
+                self.snapshots_received,
+                self.model.open().reference(),
+                self.model.open().opening_error(),
+                self.trace
+            );
+            self.pump_one(deadline);
+        }
+    }
+}
+
+/// Real OS Server process #1 is killed abruptly under an open Session with a draft: the client presents loss after
+/// grace, launches real OS Server process #2, reattaches, reopens the Session afresh with its draft intact, and raises
+/// the restart Notice.
+fn killing_the_server_under_an_open_session_recovers_and_stays_in_it() {
+    let channel = Channel::new("desktop-test-kill-recovers");
+    let config = channel
+        .client_config()
+        .with_recovery_backoff(Duration::from_millis(5), Duration::from_millis(50));
+    let mut server1 = SpawnedServer::spawn(&channel);
+    let first_health = server1.wait_ready(&config);
+    assert_eq!(first_health.identity.pid, server1.pid);
+
+    let workspace_holder = tempfile::tempdir().expect("a workspace directory");
+    let workspace = workspace_holder.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    let mut driven = DrivenModel::on(config.clone(), workspace.clone());
+    // Stops whichever Server #2 is launched during recovery when the test exits.
+    let _launched = Launched(config.clone());
+
+    driven.until("initial Server answers", |d| {
+        !d.connected_healths.is_empty() && d.model.settings_received()
+    });
+    assert_eq!(driven.connected_healths[0].identity.pid, server1.pid);
+
+    // Create a real persisted Session on Server #1 and open it in the model.
+    let session_id = runtime().block_on(async {
+        let client = ManagedClient::connect(config.clone())
+            .await
+            .expect("attach test client to Server #1");
+        client
+            .create_session(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.clone(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Survive a killed server".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            })
+            .await
+            .expect("create Session on Server #1")
+            .session
+            .id
+    });
+    let reference = SessionReference::new(Default::default(), session_id);
+    driven.open_session(reference.clone());
+    driven.until(
+        "open Session hydrates and completes its initial turn on Server #1",
+        |d| {
+            d.snapshots_received >= 1
+                && d.model.open().snapshot().is_some_and(|s| {
+                    s.session.id == session_id
+                        && s.turns
+                            .last()
+                            .is_some_and(|t| t.status == shaman::protocol::TurnStatus::Completed)
+                        && s.messages
+                            .iter()
+                            .any(|m| m.role == MessageRole::Agent && m.content == "Ready.")
+                })
+        },
+    );
+    let snapshots_before_kill = driven.snapshots_received;
+
+    // Leave an unsent draft in the open Session.
+    let draft_key = driven.model.draft_in_view();
+    driven
+        .model
+        .drafts_mut()
+        .draft_mut(draft_key.clone())
+        .replace(0..0, "draft kept across server kill");
+
+    // Kill Server #1 abruptly (real OS process termination, no graceful stop).
+    server1.kill();
+
+    // Loss is presented after the injected 5ms grace, then Server #2 launches and reattaches.
+    driven.until("loss is presented after grace", |d| {
+        d.model.connection().local_loss_presented()
+    });
+    driven.until("Server #2 attaches and clears loss", |d| {
+        d.connected_healths.len() >= 2 && !d.model.connection().local_loss_presented()
+    });
+    let second_health = driven
+        .connected_healths
+        .last()
+        .expect("second health recorded");
+    assert_ne!(
+        second_health.identity.instance_id, first_health.identity.instance_id,
+        "recovery attached to a fresh Server instance"
+    );
+    assert_ne!(
+        second_health.identity.pid, server1.pid,
+        "recovery launched a fresh Server OS process"
+    );
+
+    // The reader is still in the open Session, hydrated afresh from Server #2, with their draft and the restart Notice.
+    driven.until("open Session rehydrates afresh from Server #2", |d| {
+        d.snapshots_received > snapshots_before_kill
+            && d.model
+                .open()
+                .snapshot()
+                .is_some_and(|s| s.session.id == session_id)
+    });
+    assert_eq!(driven.model.open().reference(), Some(&reference));
+    assert_eq!(
+        driven.model.drafts().text(&draft_key),
+        "draft kept across server kill"
+    );
+    assert_eq!(
+        driven
+            .model
+            .notices()
+            .showing()
+            .map(|notice| notice.text.as_str()),
+        Some(SERVER_RESTARTED)
+    );
+}
+
+/// When recovery tries to launch a replacement Server that exits before becoming ready, it reports the failure in one
+/// sentence and keeps retrying on backoff.
+fn a_failed_recovery_attempt_reports_its_error_and_keeps_retrying() {
+    let channel = Channel::new("desktop-test-kill-fails-recovery");
+    let plain_config = channel.client_config();
+    let mut server1 = SpawnedServer::spawn(&channel);
+    let _first = server1.wait_ready(&plain_config);
+
+    // Attach to Server #1 already running, with EXIT_VARIABLE set for any subsequent launch attempt.
+    let failing_config = plain_config
+        .with_server_env(EXIT_VARIABLE, "1")
+        .with_startup_timeout(Duration::from_millis(200))
+        .with_recovery_backoff(Duration::from_millis(5), Duration::from_millis(20));
+    let started = Started::on(failing_config);
+    let _ = started.until_attached();
+
+    // Kill Server #1 abruptly; recovery tries to launch Server #2, which exits immediately, and keeps retrying.
+    server1.kill();
+
+    let mut saw_failure = None;
+    let mut max_attempt = 0u32;
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    while saw_failure.is_none() || max_attempt < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for failed recovery attempt and retry (saw_failure={saw_failure:?}, max_attempt={max_attempt})"
+        );
+        match started.next() {
+            Said::Server(event) => match *event {
+                ManagedEvent::Recovering(status) => {
+                    max_attempt = max_attempt.max(status.attempt);
+                }
+                ManagedEvent::RecoveryAttemptFailed(failure) => {
+                    saw_failure = Some(failure);
+                }
+                _ => {}
+            },
+            other => panic!("recovery should keep retrying, not end: {other:?}"),
+        }
+    }
+    let failure = saw_failure.expect("a recovery failure was reported");
+    assert!(
+        matches!(
+            failure,
+            shaman::managed_client::RecoveryFailure::Exited
+                | shaman::managed_client::RecoveryFailure::TimedOut
+        ),
+        "unexpected recovery failure: {failure:?}"
     );
 }

@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use rune::{ColorScheme, Env, Tx};
 
@@ -28,18 +29,36 @@ pub(crate) struct Services {
     pub(crate) links: Box<dyn OpenLink>,
     pub(crate) appearance: Box<dyn Appearance>,
     pub(crate) quit: Box<dyn Quit>,
+    pub(crate) window: Box<dyn BringForward>,
+}
+
+/// A callback bound to the Rune window handle that brings the window forward.
+type FocusCallback = Box<dyn Fn() + Send>;
+
+/// A slot the app binds to its Rune window handle once the window is built, so [`Services::window`] can bring it
+/// forward (for example when a Notification is clicked).
+#[derive(Clone, Default)]
+pub(crate) struct WindowFocusSlot(Arc<Mutex<Option<FocusCallback>>>);
+
+impl WindowFocusSlot {
+    pub(crate) fn bind(&self, focus: impl Fn() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(focus));
+    }
 }
 
 impl Services {
-    /// The services as Rune and the OS give them.
-    pub(crate) fn rune() -> Services {
-        Services {
+    /// The services as Rune and the OS give them, with a slot to bind the window handle once built.
+    pub(crate) fn rune() -> (Services, WindowFocusSlot) {
+        let slot = WindowFocusSlot::default();
+        let services = Services {
             files: Box::new(RuneFiles),
             clipboard: Box::new(RuneClipboard),
             links: Box::new(RuneLinks),
             appearance: Box::new(RuneAppearance),
             quit: Box::new(RuneQuit),
-        }
+            window: Box::new(RuneBringForward(slot.clone())),
+        };
+        (services, slot)
     }
 
     /// Recording stand-ins for every service, and what each records.
@@ -54,12 +73,14 @@ impl Services {
         let links = RecordingLinks::default();
         let appearance = RecordingAppearance::default();
         let quit = RecordingQuit::default();
+        let window = RecordingBringForward::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             copied: clipboard.copied.clone(),
             opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
+            brought_forward: window.brought_forward.clone(),
         };
         let services = Services {
             files: Box::new(files),
@@ -67,6 +88,7 @@ impl Services {
             links: Box::new(links),
             appearance: Box::new(appearance),
             quit: Box::new(quit),
+            window: Box::new(window),
         };
         (services, recorded)
     }
@@ -95,6 +117,11 @@ pub(crate) trait OpenLink {
 pub(crate) trait Quit {
     /// Asks for the app to quit once the handler is done. The Server runs on.
     fn quit(&mut self, tx: &mut Tx);
+}
+
+/// Bringing the app's window forward, restoring it if minimised, as clicking a Notification does.
+pub(crate) trait BringForward {
+    fn bring_forward(&mut self);
 }
 
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
@@ -152,6 +179,17 @@ impl Quit for RuneQuit {
     }
 }
 
+/// Bringing the window forward through Rune's `AppHandle::focus`, once bound after the app is constructed.
+struct RuneBringForward(WindowFocusSlot);
+
+impl BringForward for RuneBringForward {
+    fn bring_forward(&mut self) {
+        if let Some(focus) = self.0.0.lock().unwrap().as_ref() {
+            focus();
+        }
+    }
+}
+
 /// Links as Rune opens them, through the OS once the frame is done: `NSWorkspace` on macOS, `ShellExecuteW` on
 /// Windows and the desktop portal on Linux.
 struct RuneLinks;
@@ -188,6 +226,8 @@ pub(crate) struct Recorded {
     pub(crate) forced_or_read: Rc<RefCell<Vec<Asked>>>,
     /// How many times the app was asked to quit.
     pub(crate) quits: Rc<RefCell<usize>>,
+    /// How many times the window was asked to come forward.
+    pub(crate) brought_forward: Rc<RefCell<usize>>,
 }
 
 /// What the appearance's stand-in was asked.
@@ -272,6 +312,19 @@ struct RecordingQuit {
 impl Quit for RecordingQuit {
     fn quit(&mut self, _: &mut Tx) {
         *self.quits.borrow_mut() += 1;
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingBringForward {
+    brought_forward: Rc<RefCell<usize>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl BringForward for RecordingBringForward {
+    fn bring_forward(&mut self) {
+        *self.brought_forward.borrow_mut() += 1;
     }
 }
 

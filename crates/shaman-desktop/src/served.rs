@@ -68,6 +68,15 @@ impl TestServer {
         let state = tempfile::tempdir().expect("the Server's state directory");
         let config_root = tempfile::tempdir().expect("the Server's config root");
         let data_dir = tempfile::tempdir().expect("the Server's data directory");
+        TestServer::start_in(state, config_root, data_dir, channel).await
+    }
+
+    async fn start_in(
+        state: tempfile::TempDir,
+        config_root: tempfile::TempDir,
+        data_dir: tempfile::TempDir,
+        channel: &'static str,
+    ) -> TestServer {
         let provider = Arc::new(Scripted::default());
         let config = ServerConfig::new(state.path(), channel)
             .expect("a Channel")
@@ -206,6 +215,61 @@ impl TestServer {
             .await
             .expect("ask the Server to stop");
         assert!(stopping.status().is_success(), "{}", stopping.status());
+    }
+
+    /// Stops this Server as a replacement (not a Manual stop) and returns its directories so a second Server can
+    /// start on the exact same Channel and SQLite database.
+    async fn stop_for_replacement(
+        self,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        &'static str,
+    ) {
+        let descriptor = self.server.descriptor().clone();
+        let stopping = shaman::managed_client::loopback_http_client()
+            .post(format!("{}/v1/server/stop", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&ServerShutdown {
+                instance_id: descriptor.identity.instance_id,
+                reason: ShutdownReason::Replacement,
+            })
+            .send()
+            .await
+            .expect("ask the Server to stop for replacement");
+        assert!(stopping.status().is_success(), "{}", stopping.status());
+        let TestServer {
+            state,
+            config_root,
+            _data_dir: data_dir,
+            channel,
+            server,
+            user,
+            ..
+        } = self;
+        drop(user);
+        // Wait until the stopped Server has removed its descriptor and released the Channel.
+        let config = client_config(&state, &config_root, channel);
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        loop {
+            if !state.path().join(channel).join("runtime.json").exists()
+                && !matches!(
+                    shaman::managed_client::server_status(&config).await,
+                    Ok(shaman::managed_client::ServerStatus::Ready(_)
+                        | shaman::managed_client::ServerStatus::Starting(_))
+                )
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stopped Server did not release Channel"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(server);
+        (state, config_root, data_dir, channel)
     }
 }
 
@@ -1075,4 +1139,131 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     served.close();
     drop(local);
     drop(remote);
+}
+
+#[test]
+fn a_server_never_onboarded_works_and_shows_the_onboarding_notice_without_marking_it_onboarded() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-not-onboarded"));
+    let (mut served, _holder) = on_its_landing(&server);
+
+    // The notice strip tells the reader to finish setup in a terminal (backticks rendered as monospace).
+    served.until("the onboarding notice appears in the strip", |rt| {
+        (crate::testing::said_by(rt, "notice-strip-text").as_deref()
+            == Some("Finish setting up Shaman in a terminal: run shaman"))
+        .then_some(())
+    });
+    assert_eq!(
+        served
+            .rt
+            .state
+            .notices
+            .current()
+            .map(|notice| notice.text.as_str()),
+        Some(shaman_client_model::notice::NOT_ONBOARDED)
+    );
+
+    // The app works normally on the Settings as they stand.
+    sends_first_prompt(&mut served, "Work before onboarding");
+    served.until("the Session opens and delivers the prompt", |rt| {
+        rt.state.model.open().snapshot()?;
+        (server.prompts() == ["Work before onboarding"]).then_some(())
+    });
+
+    // The app did not mark the Server onboarded.
+    let status = tokio
+        .block_on(shaman::managed_client::server_status(
+            &server.client_config(),
+        ))
+        .expect("probe Server status");
+    assert!(
+        matches!(
+            &status,
+            shaman::managed_client::ServerStatus::Ready(health) if !health.onboarded
+        ),
+        "the desktop app must not mark the Server onboarded: {status:?}"
+    );
+    served.close();
+    drop(server);
+}
+
+#[test]
+fn reconnecting_after_server_loss_shows_overlay_keeps_open_session_and_draft_and_notices_restart() {
+    let tokio = runtime();
+    let server1 = tokio.block_on(TestServer::start("desktop-reconnect-served"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let session = tokio.block_on(server1.begin(&workspace(&holder), "Stay open across restart"));
+    let mut served = Served::on(&server1);
+
+    // Open the Session and finish Turn 1 so it is persisted to SQLite.
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+    let script = served.until("the Session's Provider starts", |_| server1.script());
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Still here.".to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+    );
+    let reply_row = served.until("the Turn completes", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        snapshot
+            .turns
+            .last()
+            .filter(|t| t.status == shaman::protocol::TurnStatus::Completed)?;
+        row_saying(rt, "Still here.")
+    });
+    assert_eq!(
+        row_text(&served.rt, &reply_row).as_deref(),
+        Some("Still here.")
+    );
+
+    // Leave an unsent draft in the composer.
+    served.rt.state.composer.text = "draft kept in rune window".to_owned();
+    served.rt.state.composed();
+    served.rt.frame(1.0 / 60.0);
+
+    // Stop Server #1 without a Manual stop so ManagedClient enters recovery.
+    let (state, config_root, data_dir, channel) = tokio.block_on(server1.stop_for_replacement());
+
+    // The reconnect overlay appears after the 5ms grace while waiting for Server #2.
+    served.until("the reconnect overlay stands after grace", |rt| {
+        find(rt, "reconnect-overlay")
+    });
+
+    // Start Server #2 on the exact same Channel and SQLite database.
+    let server2 = tokio.block_on(TestServer::start_in(state, config_root, data_dir, channel));
+
+    // Reattach clears the overlay, keeps the reader in the open Session with their draft, and shows the restart notice.
+    served.until("the overlay clears after reattaching to Server #2", |rt| {
+        find(rt, "reconnect-overlay").is_none().then_some(())
+    });
+    served.until(
+        "the open Session stays hydrated and restart notice stands",
+        |rt| {
+            let snapshot = rt.state.model.open().snapshot()?;
+            (snapshot.session.id == session
+                && crate::testing::said_by(rt, "notice-strip-text").as_deref()
+                    == Some(shaman_client_model::notice::SERVER_RESTARTED))
+            .then_some(())
+        },
+    );
+    assert_eq!(served.rt.state.composer.text, "draft kept in rune window");
+    let reply_after = row_saying(&served.rt, "Still here.").expect("Transcript kept");
+    assert_eq!(
+        row_text(&served.rt, &reply_after).as_deref(),
+        Some("Still here.")
+    );
+
+    served.close();
+    drop(server2);
 }

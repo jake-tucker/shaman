@@ -548,7 +548,106 @@ pub(crate) const SCENES: &[Scene] = &[
             WholeWindow::DoesNotLast(DoesNotLast::Temporary(temporary)),
         );
     }),
+    // The Server was lost past its 1-second grace: reconnect overlay over a scrim, panes inert beneath it.
+    ("reconnecting", |w| {
+        working(w, Platform::current());
+        lose_local_past_grace(w, None);
+    }),
+    // A recovery attempt failed outright: the overlay grows to show the last error, "Show log" and "Quit".
+    ("reconnecting-failed", |w| {
+        working(w, Platform::current());
+        w.server_log = Some(PathBuf::from("~/.local/state/shaman/debug/server.log"));
+        lose_local_past_grace(
+            w,
+            Some(shaman_client_model::events::RecoveryFailure::Exited),
+        );
+    }),
+    // The Diff Sheet open when the Server is lost: stays beneath the reconnect overlay's scrim, inert.
+    ("reconnecting-over-sheet", |w| {
+        let edit = worked_edit(w);
+        w.open_diff_sheet(edit);
+        fixtures::deliver_edit_diff(w, edit, "src/transcript.rs");
+        lose_local_past_grace(w, None);
+    }),
+    // The notice strip across the top of the main view after an unasked Server restart.
+    ("notice-strip", |w| {
+        working(w, Platform::current());
+        let first = shaman_protocol::SessionId::new();
+        let second = shaman_protocol::SessionId::new();
+        let identity = |id: shaman_protocol::SessionId| shaman_protocol::ServerIdentity {
+            instance_id: id.as_uuid(),
+            pid: 1,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        };
+        for id in [first, second] {
+            let health =
+                shaman_protocol::Health::new(identity(id), shaman_protocol::LifecycleState::Ready)
+                    .with_onboarded(true);
+            let _ = w.apply(ClientEvent::Lifecycle {
+                event: Box::new(shaman_client_model::events::ManagedEvent::Connected(health)),
+                moment: crate::model::moment(),
+            });
+        }
+    }),
+    // On a Server never onboarded: the notice strip points at the terminal while the app works as normal.
+    ("notice-strip-not-onboarded", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let _ = w.apply(ClientEvent::Lifecycle {
+            event: Box::new(shaman_client_model::events::ManagedEvent::Onboarded(false)),
+            moment: crate::model::moment(),
+        });
+    }),
+    // A Notice carrying an action button ("Show log") beside its close button.
+    ("notice-strip-action", |w| {
+        working(w, Platform::current());
+        w.server_log = Some(PathBuf::from("~/.local/state/shaman/debug/server.log"));
+        let mut snapshot = shaman_protocol::SettingsSnapshot::default();
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::Warning,
+                file: PathBuf::from("config.toml"),
+                key: Some("appearance.mode".to_owned()),
+                message: "ignored because unknown value: neon".to_owned(),
+            });
+        let _ = w.apply(ClientEvent::Lifecycle {
+            event: Box::new(shaman_client_model::events::ManagedEvent::SettingsSnapshot(
+                snapshot,
+            )),
+            moment: crate::model::moment(),
+        });
+    }),
 ];
+
+/// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
+/// recovery attempt when given.
+fn lose_local_past_grace(
+    window: &mut Window,
+    failure: Option<shaman_client_model::events::RecoveryFailure>,
+) {
+    let _ = window.apply(ClientEvent::Lifecycle {
+        event: Box::new(shaman_client_model::events::ManagedEvent::Recovering(
+            shaman_managed_client::RecoveryStatus {
+                attempt: if failure.is_some() { 2 } else { 1 },
+                retry_in: std::time::Duration::from_millis(50),
+                unreachable: None,
+            },
+        )),
+        moment: crate::model::moment(),
+    });
+    if let Some(failure) = failure {
+        let _ = window.apply(ClientEvent::Lifecycle {
+            event: Box::new(
+                shaman_client_model::events::ManagedEvent::RecoveryAttemptFailed(failure),
+            ),
+            moment: crate::model::moment(),
+        });
+    }
+    let _ = window.apply(ClientEvent::GraceElapsed(Outlook::Local));
+}
 
 /// Standing in the whole-window state `state`.
 fn stands(window: &mut Window, state: WholeWindow) {

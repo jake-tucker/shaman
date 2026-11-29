@@ -211,18 +211,22 @@ pub(crate) fn answered() -> StartEvent {
     answered_as(uuid::Uuid::nil())
 }
 
-/// The Server answering as `instance`, ready.
+/// The Server answering as `instance`, ready and already onboarded.
 pub(crate) fn answered_as(instance: uuid::Uuid) -> StartEvent {
+    answered_with_onboarding(instance, true)
+}
+
+/// The Server answering as `instance`, ready, with `onboarded` stating whether it has been onboarded.
+pub(crate) fn answered_with_onboarding(instance: uuid::Uuid, onboarded: bool) -> StartEvent {
     let identity = ServerIdentity {
         instance_id: instance,
         pid: 1,
         protocol_version: shaman_protocol::PROTOCOL_VERSION,
         build_identity: "shaman-build-v1:test".to_owned(),
     };
-    server(ManagedEvent::Connected(Health::new(
-        identity,
-        LifecycleState::Ready,
-    )))
+    server(ManagedEvent::Connected(
+        Health::new(identity, LifecycleState::Ready).with_onboarded(onboarded),
+    ))
 }
 
 /// The Settings a Server pushes, `appearance.mode` saying `mode`.
@@ -307,6 +311,17 @@ pub(crate) fn running_as(
 ) -> shaman_client_runtime::Replies<crate::run::Desktop> {
     let (replier, replies) = shaman_client_runtime::replies();
     land(rt, StartEvent::Running(replier));
+    land(
+        rt,
+        StartEvent::ServerLog(
+            absolute_root()
+                .join(".local")
+                .join("state")
+                .join("shaman")
+                .join("debug")
+                .join("server.log"),
+        ),
+    );
     land(rt, server(ManagedEvent::Connecting));
     land(rt, answered_as(instance));
     land(rt, settings(AppearanceMode::System));
