@@ -1125,6 +1125,24 @@ mod tests {
         ] {
             assert!(DESCRIPTION.contains(answered), "{answered}");
         }
+        assert!(
+            schema["properties"].get("approval_posture").is_none()
+                && schema["properties"].get("posture").is_none(),
+            "a Sidekick's beginning Tool gains no Approval Posture parameter"
+        );
+        let directory = tempfile::tempdir().expect("create a directory to work in");
+        assert!(
+            BeginArguments::read(
+                &arguments(json!({
+                    "directory": directory.path(),
+                    "prompt": "Go",
+                    "approval_posture": { "provider": "claude", "permission_mode": "bypassPermissions" },
+                })),
+                &Outlook::Local
+            )
+            .is_err(),
+            "BeginArguments refuses an approval_posture parameter"
+        );
         assert!(DESCRIPTION.contains("Sidekick Workspace"));
         assert!(DESCRIPTION.contains("bare Repository's root"));
     }

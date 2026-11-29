@@ -973,3 +973,600 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
         );
     }
 }
+
+#[tokio::test]
+async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_survives_restart_until_reset()
+ {
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let pinned = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::DangerFullAccess,
+    };
+
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        runtime,
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "begin-under-posture").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection("codex", "gpt-test")),
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().into(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "work under override".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        }),
+        "the Session holds the posture as a pinned override from its first moment"
+    );
+
+    let start = provider.next_start().await;
+    assert_eq!(
+        start.approval_posture(),
+        Some(&pinned),
+        "the Provider opens directly under the pinned posture"
+    );
+    let mut native = start.succeed(AgentIdentity {
+        agent: AgentId::new("codex"),
+        selection: hosted_selection("codex", "gpt-test"),
+    });
+    let first_turn = native.next_turn().await;
+    assert_eq!(
+        first_turn.approval_posture(),
+        Some(&pinned),
+        "the first Turn runs under the pinned posture"
+    );
+    first_turn.succeed();
+    native.emit(ProviderEvent::TurnCompleted);
+
+    // Changing the Server Setting does not overwrite the pinned posture.
+    client
+        .mutate_setting(SettingMutation::ProviderCodexApprovalPolicy {
+            value: Some(CodexApprovalPolicy::Untrusted),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .read_session(created.session.id)
+            .await
+            .unwrap()
+            .session
+            .approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    server.shutdown().await.unwrap();
+
+    // Restart the Server and verify the override survives restart and resume until reset.
+    let (restarted_runtime, mut restarted_provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let restarted = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        restarted_runtime,
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "begin-under-posture").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+
+    let restored = client.read_session(created.session.id).await.unwrap();
+    assert_eq!(
+        restored.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        }),
+        "the override survives Server restart"
+    );
+    client
+        .admit_prompt(
+            created.session.id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "continue after restart".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .unwrap();
+    let resumed_start = restarted_provider.next_start().await;
+    assert_eq!(
+        resumed_start.approval_posture(),
+        Some(&pinned),
+        "resuming after restart opens the Provider under the pinned posture"
+    );
+    let mut resumed_native = resumed_start.succeed(AgentIdentity {
+        agent: AgentId::new("codex"),
+        selection: hosted_selection("codex", "gpt-test"),
+    });
+    let second_turn = resumed_native.next_turn().await;
+    assert_eq!(second_turn.approval_posture(), Some(&pinned));
+    second_turn.succeed();
+    resumed_native.emit(ProviderEvent::TurnCompleted);
+
+    // Resetting returns the Session to following the Provider's Setting.
+    let reset = client
+        .update_approval_posture(
+            created.session.id,
+            UpdateApprovalPostureRequest { posture: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reset,
+        SessionApprovalPosture {
+            value: ApprovalPosture::Codex {
+                approval_policy: CodexApprovalPolicy::Untrusted,
+                sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_makes_no_session() {
+    use shaman::protocol::{
+        ClaudePermissionMode, SessionError, SessionErrorCode, TOO_OLD_FOR_THIS,
+    };
+
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (codex_runtime, _codex_provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let (claude_runtime, _claude_provider) = ControlledProvider::with_provider(
+        ProviderId::new("claude"),
+        vec![hosted_model("claude", "claude-test")],
+    );
+    let server = server::spawn_with_providers(
+        ServerConfig::new(state.path(), "begin-posture-refusals").unwrap(),
+        vec![codex_runtime, claude_runtime],
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "begin-posture-refusals").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+
+    // 1. Unknown posture provider & unknown inner value -> 400 ServerTooOld, no Session.
+    for unknown_posture in [
+        serde_json::json!({ "provider": "gemini" }),
+        serde_json::json!({ "provider": "claude", "permission_mode": "sometimes" }),
+        serde_json::json!({
+            "provider": "codex",
+            "approval_policy": "always",
+            "sandbox_mode": "workspace-write"
+        }),
+    ] {
+        let response = http
+            .post(format!("{}/v1/sessions", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&serde_json::json!({
+                "agent_selection": hosted_selection("codex", "gpt-test"),
+                "execution_directory": { "path": workspace.path() },
+                "prompt": {
+                    "id": PromptId::new(),
+                    "text": "unknown posture",
+                    "skill_invocations": [],
+                },
+                "approval_posture": unknown_posture,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let refused: SessionError = response.json().await.unwrap();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (SessionErrorCode::ServerTooOld, TOO_OLD_FOR_THIS)
+        );
+    }
+
+    // 2. Posture of another Provider with explicit Agent Selection -> 409 InvalidCommand.
+    let response = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection("codex", "gpt-test")),
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().into(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "wrong provider explicit".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            }),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::InvalidCommand
+    );
+
+    // 3. Posture of another Provider when request names NO Agent Selection (defaults to codex).
+    let response = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().into(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "wrong provider default".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            }),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::InvalidCommand
+    );
+
+    // None of the refused beginnings created a Session.
+    assert!(
+        client.list_sessions(None).await.unwrap().is_empty(),
+        "no Session is made on any refused posture"
+    );
+
+    // 4. Matching posture with NO Agent Selection (defaults to codex) succeeds and pins it.
+    let matching = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Untrusted,
+        sandbox_mode: CodexSandboxMode::ReadOnly,
+    };
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().into(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "matching default provider".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(matching),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: matching,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_session() {
+    use shaman::protocol::{SessionError, SessionErrorCode, SessionId, SessionSnapshot};
+
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "begin-posture-retry").unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "begin-posture-retry").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+
+    let session_id = SessionId::new();
+    let prompt_id = PromptId::new();
+    let initial_posture = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::DangerFullAccess,
+    };
+    let request = CreateSessionRequest {
+        session_id: Some(session_id),
+        preparation_id: None,
+        agent_selection: Some(hosted_selection("codex", "gpt-test")),
+        execution_directory: shaman::protocol::ExecutionDirectory {
+            path: workspace.path().into(),
+        },
+        prompt: InitialPrompt {
+            id: prompt_id,
+            text: "begin with retry".into(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: Some(initial_posture),
+    };
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+
+    let first = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::CREATED);
+    let created: SessionSnapshot = first.json().await.unwrap();
+    assert_eq!(created.session.id, session_id);
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: initial_posture,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    let mut native = provider.next_start().await.succeed(AgentIdentity {
+        agent: AgentId::new("codex"),
+        selection: hosted_selection("codex", "gpt-test"),
+    });
+    native.next_turn().await.succeed();
+    native.emit(ProviderEvent::TurnCompleted);
+
+    // Change the Session's posture, then retry the original creation request:
+    // it answers 200 OK with the existing Session as it stands.
+    let updated_posture = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Untrusted,
+        sandbox_mode: CodexSandboxMode::ReadOnly,
+    };
+    client
+        .update_approval_posture(
+            session_id,
+            UpdateApprovalPostureRequest {
+                posture: Some(updated_posture),
+            },
+        )
+        .await
+        .unwrap();
+    let expected = client.read_session(session_id).await.unwrap();
+
+    let retry = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    let retried: SessionSnapshot = retry.json().await.unwrap();
+    assert_eq!(retried, expected);
+    assert_eq!(client.list_sessions(None).await.unwrap().len(), 1);
+
+    // Reusing the same Prompt identity with a different posture is a PromptConflict.
+    let conflicting = CreateSessionRequest {
+        approval_posture: Some(updated_posture),
+        ..request
+    };
+    let conflict = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&conflicting)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        conflict.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::PromptConflict
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_posture() {
+    use shaman::protocol::{ClaudePermissionMode, CopilotPermissions};
+    use tokio::time::{Duration, timeout};
+
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let (codex_runtime, _codex_provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let (claude_runtime, _claude_provider) = ControlledProvider::with_provider(
+        ProviderId::new("claude"),
+        vec![hosted_model("claude", "claude-test")],
+    );
+    let (copilot_runtime, _copilot_provider) = ControlledProvider::with_provider(
+        ProviderId::new("copilot"),
+        vec![hosted_model("copilot", "copilot-test")],
+    );
+    let server = server::spawn_with_providers(
+        ServerConfig::new(state.path(), "model-catalog-posture-updates")
+            .unwrap()
+            .with_config_dir(config.path()),
+        vec![codex_runtime, claude_runtime, copilot_runtime],
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "model-catalog-posture-updates").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+    let initial_models = client.list_models().await.unwrap();
+    let posture_of = |catalog: &shaman::protocol::ModelCatalog, provider: &str| {
+        catalog
+            .providers
+            .iter()
+            .find(|entry| entry.provider.as_str() == provider)
+            .and_then(|entry| entry.approval_posture)
+    };
+    assert_eq!(
+        posture_of(&initial_models, "codex"),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        })
+    );
+    assert_eq!(
+        posture_of(&initial_models, "claude"),
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Auto,
+        })
+    );
+    assert_eq!(
+        posture_of(&initial_models, "copilot"),
+        Some(ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Auto,
+        })
+    );
+
+    let next_catalog_posture = async |client: &mut ManagedClient,
+                                      mutation: SettingMutation,
+                                      provider: &str,
+                                      expected: ApprovalPosture| {
+        client.mutate_setting(mutation).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(shaman::managed_client::ManagedEvent::ModelCatalog(catalog)) =
+                    crate::support::next_event(client).await
+                    && posture_of(&catalog, provider) == Some(expected)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ModelCatalog update for {provider} -> {expected:?}"));
+    };
+
+    next_catalog_posture(
+        &mut client,
+        SettingMutation::ProviderCodexApprovalPolicy {
+            value: Some(CodexApprovalPolicy::Never),
+        },
+        "codex",
+        ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        },
+    )
+    .await;
+    next_catalog_posture(
+        &mut client,
+        SettingMutation::ProviderCodexSandboxMode {
+            value: Some(CodexSandboxMode::DangerFullAccess),
+        },
+        "codex",
+        ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::DangerFullAccess,
+        },
+    )
+    .await;
+    next_catalog_posture(
+        &mut client,
+        SettingMutation::ProviderClaudePermissionMode {
+            value: Some(ClaudePermissionMode::BypassPermissions),
+        },
+        "claude",
+        ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::BypassPermissions,
+        },
+    )
+    .await;
+    next_catalog_posture(
+        &mut client,
+        SettingMutation::ProviderCopilotPermissions {
+            value: Some(CopilotPermissions::AllowAll),
+        },
+        "copilot",
+        ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::AllowAll,
+        },
+    )
+    .await;
+
+    server.shutdown().await.unwrap();
+}

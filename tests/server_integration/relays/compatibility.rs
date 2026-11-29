@@ -304,3 +304,286 @@ async fn the_pairing_ceremony_is_refused_naming_the_side_behind_in_both_directio
     assert_eq!(machines.probe().await.status, RemoteStatus::Available);
     machines.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_server_refuses_to_forward_a_new_session_approval_posture_to_an_older_remote() {
+    use shaman::protocol::{
+        ApprovalPosture, ApprovalPostureApplication, CodexApprovalPolicy, CodexSandboxMode,
+        CreateSessionRequest, ExecutionDirectory, InitialPrompt,
+        NEW_SESSION_APPROVAL_POSTURE_SINCE, PROTOCOL_FLOOR, PromptId, ProviderId,
+        SessionApprovalPosture, SessionSnapshot,
+    };
+
+    let workspace = tempfile::tempdir().expect("create Remote workspace");
+    let older_still_spoken = PairingProtocol {
+        version: NEW_SESSION_APPROVAL_POSTURE_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    let (codex_runtime, _codex_provider) =
+        crate::support::provider::ControlledProvider::with_provider(
+            ProviderId::new("codex"),
+            vec![shaman::protocol::ModelDescriptor {
+                provider: ProviderId::new("codex"),
+                id: shaman::protocol::ModelId::new("gpt-test"),
+                display_name: "GPT Test".to_owned(),
+                description: String::new(),
+                is_default: true,
+                availability: shaman::protocol::ModelAvailability::Available,
+                options: Vec::new(),
+                details: Default::default(),
+            }],
+        );
+    let workstation = TestServer::on_provider(
+        "posture-remote-workstation",
+        ServerTimings {
+            pairing_protocol: older_still_spoken,
+            ..relay_timings()
+        },
+        codex_runtime,
+    )
+    .await;
+    workstation.serve().await;
+    workstation
+        .client
+        .mutate_setting(SettingMutation::ServingPort {
+            value: Some(workstation.serving_address().port()),
+        })
+        .await
+        .expect("pin Serving port");
+    let laptop = speaking("posture-remote-laptop", PairingProtocol::CURRENT).await;
+    let mut machines = Machines {
+        workstation,
+        laptop,
+    };
+    machines.redeem().await.expect("pair laptop");
+
+    let laptop_descriptor = machines
+        .laptop
+        .server
+        .as_ref()
+        .unwrap()
+        .descriptor()
+        .clone();
+    let http = crate::support::loopback_client();
+    let pinned = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::DangerFullAccess,
+    };
+
+    // 1. Toward a Remote that does not know the field (126 < 127), the reader's
+    //    own Server refuses to forward a posture, names the Remote to update,
+    //    never says "version" or "floor", and leaves 0 Sessions on the Remote.
+    let refused = http
+        .post(format!(
+            "{}/v1/remotes/{REMOTE}/v1/sessions",
+            laptop_descriptor.base_url
+        ))
+        .bearer_auth(&laptop_descriptor.token)
+        .json(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "begin under posture on older remote".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .send()
+        .await
+        .expect("ask laptop to create Remote Session under posture");
+    assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error: SessionError = refused.json().await.expect("decode refusal");
+    assert_eq!(error.code, SessionErrorCode::ServerTooOld);
+    assert!(
+        error
+            .message
+            .contains(&format!("update Shaman on {REMOTE}")),
+        "refusal names the Remote to update: {}",
+        error.message
+    );
+    let lower = error.message.to_ascii_lowercase();
+    assert!(
+        !lower.contains("version") && !lower.contains("floor"),
+        "refusal never says version or floor: {}",
+        error.message
+    );
+    assert!(
+        machines
+            .workstation
+            .client
+            .list_sessions(None)
+            .await
+            .expect("list workstation Sessions")
+            .is_empty(),
+        "nothing was forwarded to the older Remote"
+    );
+
+    // 2. Beginning a Session with NO posture still works against the older Remote.
+    let plain = http
+        .post(format!(
+            "{}/v1/remotes/{REMOTE}/v1/sessions",
+            laptop_descriptor.base_url
+        ))
+        .bearer_auth(&laptop_descriptor.token)
+        .json(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "begin without posture on older remote".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .send()
+        .await
+        .expect("ask laptop to create Remote Session without posture");
+    assert_eq!(plain.status(), reqwest::StatusCode::CREATED);
+
+    // 3. Once the Remote updates to CURRENT (127), forwarding a posture succeeds
+    //    and pins it on the Remote Session from its first moment.
+    machines
+        .workstation_speaking(PairingProtocol::CURRENT)
+        .await;
+    let created = http
+        .post(format!(
+            "{}/v1/remotes/{REMOTE}/v1/sessions",
+            laptop_descriptor.base_url
+        ))
+        .bearer_auth(&laptop_descriptor.token)
+        .json(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "begin under posture after remote update".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .send()
+        .await
+        .expect("ask laptop to create Remote Session under posture after update");
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let snapshot: SessionSnapshot = created.json().await.expect("decode Remote Session");
+    assert_eq!(
+        snapshot.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+
+    // 4. A Sidekick-authored Session creation carrying an Approval Posture is
+    //    refused by the Serving Server (as Author::PeerSidekick) and makes no
+    //    Session.
+    {
+        use http_body_util::{BodyExt as _, Full};
+        use shaman::protocol::{Author, InviteText, RedeemInviteRequest, SessionId};
+        use shaman_pairing::{Carried, GivenIdentity, IdentityMaterial, Redeemer, RedeemerTimings};
+        use std::sync::Arc;
+
+        let redeemer_dir = tempfile::tempdir().expect("create redeemer dir");
+        let redeemer = Redeemer::new(
+            redeemer_dir.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            RedeemerTimings::default(),
+        )
+        .expect("create Redeemer");
+        let invite = machines
+            .workstation
+            .invite(vec![Way::Direct(machines.workstation.serving_address())])
+            .await;
+        redeemer
+            .redeem_invite(RedeemInviteRequest {
+                invite: InviteText(invite),
+                name: Some("sidekick-peer".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .unwrap_or_else(|failure| panic!("redeem Invite: {}", failure.message));
+
+        let sessions_before = machines
+            .workstation
+            .client
+            .list_sessions(None)
+            .await
+            .expect("list workstation Sessions")
+            .len();
+        let body = serde_json::to_vec(&CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "sidekick attempts posture".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .expect("encode CreateSessionRequest");
+        let request = axum::http::Request::post("/v1/sessions")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(axum::body::Bytes::from(body)))
+            .expect("build request");
+        let author = Author::Sidekick {
+            session_id: SessionId::new(),
+            title: "Sidekick".to_owned(),
+        };
+        let Carried::Answered(answer) = redeemer
+            .ask_remote("sidekick-peer", request, Some(&author), 1024 * 1024)
+            .await
+            .unwrap_or_else(|failure| {
+                panic!("ask workstation as Peer Sidekick: {}", failure.message)
+            })
+        else {
+            panic!("request was not too large");
+        };
+        assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
+        let bytes = answer
+            .into_body()
+            .collect()
+            .await
+            .expect("read refusal body")
+            .to_bytes();
+        let refusal: SessionError = serde_json::from_slice(&bytes).expect("decode refusal");
+        assert_eq!(refusal.code, SessionErrorCode::InvalidCommand);
+        assert_eq!(
+            machines
+                .workstation
+                .client
+                .list_sessions(None)
+                .await
+                .expect("list workstation Sessions after Sidekick refusal")
+                .len(),
+            sessions_before,
+            "a Sidekick-authored beginning carrying a posture makes no Session"
+        );
+        redeemer.shutdown().await;
+    }
+
+    machines.shutdown().await;
+}

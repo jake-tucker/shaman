@@ -619,3 +619,295 @@ async fn permission_interrupt_rejection_and_timeout_remain_visible_after_deliver
         server.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn beginning_a_codex_session_under_a_posture_starts_with_it_and_survives_restart_until_reset()
+{
+    use shaman::protocol::{SessionApprovalPosture, SettingMutation};
+
+    let script = r#"#!/bin/sh
+turns=0
+while IFS= read -r line; do
+  append_line "$CODEX_FIXTURE_LOG" "$line"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":'"$id"',"result":{}}' ;;
+    *'"method":"config/read"'*) printf '%s\n' '{"id":'"$id"',"result":{"config":{},"origins":{}}}' ;;
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
+      printf '%s\n' '{"id":'"$id"',"result":{"thread":{"id":"native-thread"},"model":"gpt-fixture"}}'
+      ;;
+    *'"method":"turn/start"'*)
+      turns=$((turns + 1))
+      current_turn="native-turn-$turns"
+      printf '%s\n' '{"id":'"$id"',"result":{"turn":{"id":"'"$current_turn"'"}}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"'"$current_turn"'","status":"completed","items":[]}}}'
+      ;;
+  esac
+done
+"#;
+    let fixture = ScriptedCodex::new(script);
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let pinned = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::DangerFullAccess,
+    };
+
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "codex-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(CodexRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "codex-begin-under-posture").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_initial_state(&mut client).await;
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "First under pinned posture".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    let session_id = created.session.id;
+    snapshot_until(&client, session_id, |snapshot| {
+        snapshot
+            .turns
+            .first()
+            .is_some_and(|turn| turn.status == TurnStatus::Completed)
+    })
+    .await;
+
+    let requests = fixture.requests();
+    let thread_start = requests
+        .iter()
+        .find(|request| request["method"] == "thread/start")
+        .expect("Codex received thread/start");
+    assert_eq!(thread_start["params"]["approvalPolicy"], "never");
+    assert_eq!(thread_start["params"]["sandbox"], "danger-full-access");
+    let first_turn = requests
+        .iter()
+        .find(|request| request["method"] == "turn/start")
+        .expect("Codex received turn/start");
+    assert_eq!(first_turn["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        first_turn["params"]["sandboxPolicy"]["type"],
+        "dangerFullAccess"
+    );
+
+    // Mutate Codex's Setting and restart; the resumed Session keeps its pin.
+    client
+        .mutate_setting(SettingMutation::ProviderCodexApprovalPolicy {
+            value: Some(CodexApprovalPolicy::Untrusted),
+        })
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    let restarted = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "codex-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(CodexRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "codex-begin-under-posture").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_initial_state(&mut client).await;
+    assert_eq!(
+        client
+            .read_session(session_id)
+            .await
+            .unwrap()
+            .session
+            .approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    client
+        .admit_prompt(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Second after restart".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .unwrap();
+    snapshot_until(&client, session_id, |snapshot| {
+        snapshot
+            .turns
+            .get(1)
+            .is_some_and(|turn| turn.status == TurnStatus::Completed)
+    })
+    .await;
+
+    let requests = fixture.requests();
+    let resumed_turn = requests
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .nth(1)
+        .expect("Codex received second turn/start");
+    assert_eq!(resumed_turn["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        resumed_turn["params"]["sandboxPolicy"]["type"],
+        "dangerFullAccess"
+    );
+
+    // Resetting returns the Session to following Codex's Setting.
+    let reset = client
+        .update_approval_posture(session_id, UpdateApprovalPostureRequest { posture: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        reset,
+        SessionApprovalPosture {
+            value: ApprovalPosture::Codex {
+                approval_policy: CodexApprovalPolicy::Untrusted,
+                sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_server_refuses_mismatched_or_unknown_posture_without_creating_a_session() {
+    use shaman::protocol::{
+        AgentSelection, ClaudePermissionMode, ModelId, ProviderId, SessionError, SessionErrorCode,
+        TOO_OLD_FOR_THIS,
+    };
+
+    let fixture = ScriptedCodex::new(TWO_TURN_POSTURE);
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "codex-begin-posture-refusal").unwrap(),
+        Arc::new(CodexRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "codex-begin-posture-refusal").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_initial_state(&mut client).await;
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+    let wrong = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+
+    for selection in [
+        Some(AgentSelection {
+            provider: ProviderId::new("codex"),
+            model: ModelId::new("gpt-fixture"),
+            options: Vec::new(),
+        }),
+        None,
+    ] {
+        let refused = http
+            .post(format!("{}/v1/sessions", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: selection,
+                execution_directory: shaman::protocol::ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Should be refused".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: Some(wrong),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            refused.json::<SessionError>().await.unwrap().code,
+            SessionErrorCode::InvalidCommand
+        );
+    }
+
+    let unknown = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&json!({
+            "execution_directory": { "path": workspace.path() },
+            "prompt": {
+                "id": PromptId::new(),
+                "text": "Unknown posture",
+                "skill_invocations": [],
+            },
+            "approval_posture": {
+                "provider": "codex",
+                "approval_policy": "always",
+                "sandbox_mode": "workspace-write"
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+    let refused: SessionError = unknown.json().await.unwrap();
+    assert_eq!(
+        (refused.code, refused.message.as_str()),
+        (SessionErrorCode::ServerTooOld, TOO_OLD_FOR_THIS)
+    );
+
+    assert!(client.list_sessions(None).await.unwrap().is_empty());
+    assert!(
+        fixture
+            .requests()
+            .into_iter()
+            .all(|request| request["method"] != "thread/start"),
+        "Codex never opened a thread"
+    );
+    server.shutdown().await.unwrap();
+}

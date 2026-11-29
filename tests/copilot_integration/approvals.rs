@@ -862,3 +862,261 @@ async fn an_already_resolved_native_callback_withdraws_instead_of_becoming_retry
     }).await;
     live.shutdown().await;
 }
+
+#[tokio::test]
+async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_and_survives_restart_until_reset()
+ {
+    use crate::copilot_integration::support::{connect, resume_session_arm, skills_reload_arm};
+    use shaman::{
+        protocol::{
+            ApprovalPostureApplication, ExecutionDirectory, SessionApprovalPosture, SettingMutation,
+        },
+        server::{self, ServerConfig},
+    };
+    use std::sync::Arc;
+
+    let timeline = r#"      sends=$(( ${sends:-0} + 1 ))
+      event "req-$sends" permission.requested '{"requestId":"req-'"$sends"'","permissionRequest":{"kind":"read","path":"file.txt","intention":"Read under posture"}}'
+"#;
+    let arms = format!(
+        "{}{}{}{}",
+        resume_session_arm(),
+        skills_reload_arm(),
+        conversation_arms().replace(
+            &permission_decision_arm(),
+            &permission_response_arm("      event \"idle-$sends\" session.idle '{}'\n"),
+        ),
+        send_arm(timeline),
+    );
+    let copilot = ScriptedCopilot::new(&arms);
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "copilot-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(CopilotRuntime::new(copilot.executable())),
+    )
+    .await
+    .unwrap();
+    let client = connect(state.path(), "copilot-begin-under-posture").await;
+
+    let pinned = ApprovalPosture::Copilot {
+        permissions: CopilotPermissions::AllowAll,
+    };
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Start under allowAll".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    let session_id = created.session.id;
+
+    // First turn auto-approves immediately under allowAll without waiting on a user decision.
+    let first_response = native_response(&copilot, "req-1").await;
+    assert_eq!(first_response["result"]["kind"], "approve-once");
+    let first_settled = settled_session(&client, session_id, 0).await;
+    assert!(first_settled.pending_approvals.is_empty());
+
+    // Change Copilot Setting to Ask and restart; the resumed Session keeps allowAll.
+    client
+        .mutate_setting(SettingMutation::ProviderCopilotPermissions {
+            value: Some(CopilotPermissions::Ask),
+        })
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    let restarted = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "copilot-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(CopilotRuntime::new(copilot.executable())),
+    )
+    .await
+    .unwrap();
+    let client = connect(state.path(), "copilot-begin-under-posture").await;
+    assert_eq!(
+        client
+            .read_session(session_id)
+            .await
+            .unwrap()
+            .session
+            .approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    client
+        .admit_prompt(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Second turn after restart".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .unwrap();
+    let resumed_settled = settled_session(&client, session_id, 1).await;
+    assert!(
+        resumed_settled.pending_approvals.is_empty(),
+        "second turn after restart still auto-approved under allowAll"
+    );
+
+    // Resetting drops the override and follows Copilot's Ask Setting again.
+    let reset = client
+        .update_approval_posture(session_id, UpdateApprovalPostureRequest { posture: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        reset,
+        SessionApprovalPosture {
+            value: ApprovalPosture::Copilot {
+                permissions: CopilotPermissions::Ask,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }
+    );
+    client
+        .admit_prompt(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Third turn after reset".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .unwrap();
+    let mut feed = client.subscribe_session(session_id).await.unwrap();
+    let pending = session_where(
+        &client,
+        &mut feed,
+        session_id,
+        "pending approval",
+        |snapshot| snapshot.pending_approvals.len() == 1,
+    )
+    .await;
+    assert_eq!(pending.pending_approvals.len(), 1);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn copilot_server_refuses_mismatched_or_unknown_posture_without_creating_a_session() {
+    use serde_json::json;
+    use shaman::protocol::{
+        AgentSelection, ClaudePermissionMode, ExecutionDirectory, ModelId, ProviderId,
+        SessionError, SessionErrorCode, TOO_OLD_FOR_THIS,
+    };
+
+    let copilot = ScriptedCopilot::new(&format!("{}{}", conversation_arms(), send_arm("")));
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (server, client) = hosting(&copilot, "copilot-begin-posture-refusal", state.path()).await;
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+    let wrong = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+
+    for selection in [
+        Some(AgentSelection {
+            provider: ProviderId::new("copilot"),
+            model: ModelId::new("gpt-5"),
+            options: Vec::new(),
+        }),
+        None,
+    ] {
+        let refused = http
+            .post(format!("{}/v1/sessions", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: selection,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Should be refused".into(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: Some(wrong),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            refused.json::<SessionError>().await.unwrap().code,
+            SessionErrorCode::InvalidCommand
+        );
+    }
+
+    let unknown = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&json!({
+            "execution_directory": { "path": workspace.path() },
+            "prompt": {
+                "id": PromptId::new(),
+                "text": "Unknown posture",
+                "skill_invocations": [],
+            },
+            "approval_posture": { "provider": "copilot", "permissions": "yolo" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+    let refused: SessionError = unknown.json().await.unwrap();
+    assert_eq!(
+        (refused.code, refused.message.as_str()),
+        (SessionErrorCode::ServerTooOld, TOO_OLD_FOR_THIS)
+    );
+
+    assert!(client.list_sessions(None).await.unwrap().is_empty());
+    assert!(
+        !copilot
+            .methods()
+            .iter()
+            .any(|method| method == "session.create"),
+        "Copilot never opened a Session"
+    );
+    server.shutdown().await.unwrap();
+}

@@ -1847,3 +1847,246 @@ async fn an_approval_of_a_claude_file_change_names_the_row_holding_its_proposed_
     );
     live.shutdown().await;
 }
+
+#[tokio::test]
+async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survives_restart_until_reset()
+ {
+    use crate::claude_integration::support::connect;
+    use shaman::{
+        protocol::{
+            ApprovalPostureApplication, CreateSessionRequest, ExecutionDirectory,
+            SessionApprovalPosture, SettingMutation,
+        },
+        server::{self, ServerConfig},
+    };
+    use std::sync::Arc;
+
+    let posture_arm = r#"    *'"subtype":"set_permission_mode"'*)
+      emit '{"type":"control_response","response":{"subtype":"success","request_id":"'"$request_id"'","response":{}}}'
+      ;;
+"#;
+    let fixture = ScriptedClaude::new(&format!(
+        "{}{}{}",
+        discovery_arms(CLAUDE_MODELS),
+        posture_arm,
+        user_turn_arm(
+            r#"      emit '{"type":"result","subtype":"success","is_error":false,"result":"Done","session_id":"prov-session"}'
+"#,
+        ),
+    ));
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "claude-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(ClaudeRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let client = connect(state.path(), "claude-begin-under-posture").await;
+
+    let pinned = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::BypassPermissions,
+    };
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Start under bypassPermissions".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: Some(pinned),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    let session_id = created.session.id;
+    let launch = fixture.wait_for_launch_carrying("--session-id").await;
+    assert_eq!(
+        launch.value("--permission-mode"),
+        "bypassPermissions",
+        "the very first Claude launch runs under bypassPermissions"
+    );
+    settled_session(&client, session_id, 0).await;
+
+    // Changing Claude's Setting and restarting keeps the pinned override across resume.
+    client
+        .mutate_setting(SettingMutation::ProviderClaudePermissionMode {
+            value: Some(ClaudePermissionMode::DontAsk),
+        })
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    let restarted = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "claude-begin-under-posture")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(ClaudeRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let client = connect(state.path(), "claude-begin-under-posture").await;
+    assert_eq!(
+        client
+            .read_session(session_id)
+            .await
+            .unwrap()
+            .session
+            .approval_posture,
+        Some(SessionApprovalPosture {
+            value: pinned,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        })
+    );
+    client
+        .admit_prompt(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Resume after restart".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .unwrap();
+    let resumed_launch = fixture.wait_for_launch_carrying("--resume").await;
+    assert_eq!(
+        resumed_launch.value("--permission-mode"),
+        "bypassPermissions",
+        "the resumed Claude launch still carries the pinned posture"
+    );
+    settled_session(&client, session_id, 1).await;
+
+    // Resetting drops the override and follows Claude's Setting again.
+    let reset = client
+        .update_approval_posture(session_id, UpdateApprovalPostureRequest { posture: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        reset,
+        SessionApprovalPosture {
+            value: ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::DontAsk,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_server_refuses_mismatched_or_unknown_posture_without_creating_a_session() {
+    use crate::claude_integration::support::hosting;
+    use shaman::protocol::{
+        AgentSelection, CodexApprovalPolicy, CodexSandboxMode, CreateSessionRequest,
+        ExecutionDirectory, ModelId, ProviderId, SessionError, SessionErrorCode, TOO_OLD_FOR_THIS,
+    };
+
+    let fixture = ScriptedClaude::new(&format!(
+        "{}{}",
+        discovery_arms(CLAUDE_MODELS),
+        user_turn_arm("      :\n"),
+    ));
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (server, client) = hosting(&fixture, "claude-begin-posture-refusal", state.path()).await;
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+    let wrong = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+    };
+
+    // Wrong Provider with explicit Claude Agent Selection and with no Agent Selection.
+    for selection in [
+        Some(AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("claude-sonnet-4-6"),
+            options: Vec::new(),
+        }),
+        None,
+    ] {
+        let refused = http
+            .post(format!("{}/v1/sessions", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: selection,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Should be refused".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: Some(wrong),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            refused.json::<SessionError>().await.unwrap().code,
+            SessionErrorCode::InvalidCommand
+        );
+    }
+
+    // Unknown Claude permission mode.
+    let unknown = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&json!({
+            "execution_directory": { "path": workspace.path() },
+            "prompt": {
+                "id": PromptId::new(),
+                "text": "Unknown posture",
+                "skill_invocations": [],
+            },
+            "approval_posture": { "provider": "claude", "permission_mode": "futureMode" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+    let refused: SessionError = unknown.json().await.unwrap();
+    assert_eq!(
+        (refused.code, refused.message.as_str()),
+        (SessionErrorCode::ServerTooOld, TOO_OLD_FOR_THIS)
+    );
+
+    assert!(client.list_sessions(None).await.unwrap().is_empty());
+    assert!(
+        fixture
+            .exact_launches()
+            .into_iter()
+            .all(|launch| !launch.carries("--session-id")),
+        "no Claude Session process was launched"
+    );
+    server.shutdown().await.unwrap();
+}

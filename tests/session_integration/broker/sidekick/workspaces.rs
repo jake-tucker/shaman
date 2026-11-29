@@ -975,3 +975,94 @@ async fn every_workspace_refusal_is_a_tool_error_in_words_the_sidekick_can_relay
 
     hosted.server.shutdown().await.expect("shut down server");
 }
+
+/// A Sidekick's beginning Tool takes no Approval Posture parameter, and a
+/// Subsession it begins follows its Provider's Setting even where the
+/// Sidekick's own Session holds a pinned override.
+#[tokio::test]
+async fn a_sidekick_subsession_begins_following_its_providers_setting_with_no_posture_parameter() {
+    use shaman::protocol::{
+        ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, SessionApprovalPosture,
+        SessionId, UpdateApprovalPostureRequest,
+    };
+
+    let workspace = tempfile::tempdir().expect("create a Workspace");
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut hosted = host_providers(state_dir.path(), "sidekick-subsession-posture", None).await;
+    let descriptor = hosted.server.descriptor().clone();
+    let (sidekick_id, mut sidekick, _provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+
+    // Pin the Sidekick's own Session to bypassPermissions while Claude's Setting stays default.
+    let http = crate::support::loopback_client();
+    let pinned = http
+        .post(format!(
+            "{}/v1/sessions/{sidekick_id}/approval-posture",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&UpdateApprovalPostureRequest {
+            posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::BypassPermissions,
+            }),
+        })
+        .send()
+        .await
+        .expect("pin Sidekick posture");
+    assert!(pinned.status().is_success(), "{}", pinned.status());
+
+    // Passing approval_posture to begin_session is refused by the Tool.
+    let refusal = refused(
+        &mut sidekick,
+        "begin_session",
+        json!({
+            "directory": workspace.path(),
+            "prompt": "Try to set a posture.",
+            "approval_posture": { "provider": "claude", "permission_mode": "bypassPermissions" },
+        }),
+    )
+    .await;
+    assert!(
+        refusal.contains("takes no argument `approval_posture`"),
+        "{refusal}"
+    );
+
+    // Beginning a Subsession without a posture begins it following its Provider's Setting.
+    let begun = acted(
+        &mut sidekick,
+        "begin_session",
+        json!({
+            "directory": workspace.path(),
+            "prompt": "Work under the Setting.",
+            "agent_selection": { "provider": "claude", "model": "opus" },
+        }),
+    )
+    .await;
+    let subsession_id: SessionId = serde_json::from_value(begun["session_id"].clone())
+        .expect("begin_session returns session_id");
+    let snapshot: shaman::protocol::SessionSnapshot = http
+        .get(format!(
+            "{}/v1/sessions/{subsession_id}",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("read Subsession")
+        .json()
+        .await
+        .expect("decode Subsession");
+    assert_eq!(
+        snapshot.session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Auto,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }),
+        "a Subsession begins following its Provider's Setting, unpinned"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
