@@ -18,7 +18,7 @@ use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey};
 use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
-use shaman_client_model::keys::{ComposerMode, KeySurface, QueuedPromptStep};
+use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface, QueuedPromptStep};
 use shaman_client_model::status::StatusRole;
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptId;
@@ -329,6 +329,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     if !want_focus && window.queue.focused {
         window.queue.focused = false;
         if !overlay_open
+            && window.model.focused_surface() == FocusedSurface::Main
             && !window.model.subagent_picker().is_open()
             && !window.aside_focused
             && !window.sidebar.search.focused

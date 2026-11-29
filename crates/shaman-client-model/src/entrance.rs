@@ -1068,6 +1068,7 @@ impl ClientModel {
                 Applied::default()
             }
             ReaderAct::OpenQueuedPrompts => {
+                self.subagent_picker.close();
                 self.keys.focus_surface(FocusedSurface::Main);
                 self.open_queued_prompts();
                 Applied::default()

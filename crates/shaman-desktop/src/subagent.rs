@@ -14,7 +14,7 @@
 use rune::{Chord, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
-use shaman_client_model::keys::{FocusedSurface, KeySurface};
+use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::{
     SubagentBarStanding, SubagentPickerRow, SubagentPickerRowKind,
@@ -635,7 +635,13 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             changed = true;
         } else if attached
             && !overlay_open
+            && window.model.focused_surface() == FocusedSurface::Main
             && !window.aside_focused
+            && !window.queue.focused
+            && !matches!(
+                window.model.composer_mode(),
+                ComposerMode::QueuedPrompts { .. }
+            )
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
@@ -652,7 +658,10 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     if bar_session != window.subagent_focus.bar_session {
         let was_subagent = window.subagent_focus.bar_session.is_some();
         window.subagent_focus.bar_session = bar_session.clone();
-        if bar_session.is_some() && !window.aside_focused {
+        if bar_session.is_some()
+            && window.model.focused_surface() == FocusedSurface::Main
+            && !window.aside_focused
+        {
             window.composer.focused = false;
             tx.focus_when_shown(SUBAGENT_BAR_KEY, false);
             changed = true;
@@ -660,7 +669,13 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && attached
             && !overlay_open
             && !picker_open
+            && window.model.focused_surface() == FocusedSurface::Main
             && !window.aside_focused
+            && !window.queue.focused
+            && !matches!(
+                window.model.composer_mode(),
+                ComposerMode::QueuedPrompts { .. }
+            )
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()

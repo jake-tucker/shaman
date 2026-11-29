@@ -1645,3 +1645,159 @@ fn restart_dialog_blocks_window_chords_and_formats_keys_through_the_one_formatte
         assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
     }
 }
+
+#[test]
+fn f6_out_of_open_subagent_picker_with_standing_notice_lands_and_stays_in_notice_strip() {
+    for platform in Platform::ALL {
+        let (mut rt, _replies, _recorded) = attached_window(platform);
+        let parent = fixtures::session();
+        let child_id = SessionId::new();
+        let parent_ref = open_and_attach(&mut rt, fixtures::snapshot(&parent, "Parent"));
+        let tree = tree_with_working_child(&parent, child_id);
+        let parent_ref_tree = parent_ref.clone();
+        rt.update(move |w, _| {
+            fixtures::subagent_tree(w, parent_ref_tree, tree);
+            w.notices.raise(StripNotice {
+                kind: StripNoticeKind::Custom("test"),
+                id: StripNoticeId::Custom("test", 1),
+                severity: NoticeSeverity::Warning,
+                text: "Check settings.".to_owned(),
+                action: Some(NoticeAction::Custom {
+                    label: "Inspect",
+                    id: "inspect",
+                }),
+            });
+        });
+        rt.frame(0.0);
+
+        // Open SubagentPicker over the composer, then press F6: picker closes and focus lands in NoticeStrip
+        // without subagent::poll yanking it back to composer on the same or following frames.
+        press(&mut rt, "composer");
+        send_key(&mut rt, RuneKey::Down, BARE);
+        assert!(rt.state.model.subagent_picker().is_open());
+        assert_eq!(rt.state.model.key_surface(), KeySurface::SubagentPicker);
+
+        send_key(&mut rt, RuneKey::Function(6), BARE);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.model.subagent_picker().is_open(),
+            "{platform:?}: F6 closes SubagentPicker"
+        );
+        assert_eq!(
+            rt.state.model.key_surface(),
+            KeySurface::NoticeStrip,
+            "{platform:?}: model surface is NoticeStrip after F6 from SubagentPicker"
+        );
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("notice-strip-action"),
+            "{platform:?}: subagent::poll does not yank focus away from NoticeStrip"
+        );
+    }
+}
+
+#[test]
+fn subagent_picker_to_queued_prompts_via_shift_tab_and_command_closes_picker_and_drives_queue() {
+    for platform in Platform::ALL {
+        let (mut rt, _replies, _recorded) = attached_window(platform);
+        let parent = fixtures::session();
+        let child_id = SessionId::new();
+        let mut snap = fixtures::snapshot(&parent, "Parent with queue");
+        let _ = fixtures::still_working(&mut snap);
+        let first_id = PromptId::new();
+        let second_id = PromptId::new();
+        snap.prompts = vec![
+            Prompt {
+                id: first_id,
+                text: "First queued".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                admission_order: PromptOrder(1),
+                status: PromptStatus::Pending,
+                withdrawal: None,
+                author: None,
+                taken: None,
+                refused_in: None,
+            },
+            Prompt {
+                id: second_id,
+                text: "Second queued".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                admission_order: PromptOrder(2),
+                status: PromptStatus::Pending,
+                withdrawal: None,
+                author: None,
+                taken: None,
+                refused_in: None,
+            },
+        ];
+        let parent_ref = open_and_attach(&mut rt, snap);
+        let tree = tree_with_working_child(&parent, child_id);
+        let parent_ref_tree = parent_ref.clone();
+        rt.update(move |w, _| fixtures::subagent_tree(w, parent_ref_tree, tree));
+        rt.frame(0.0);
+
+        // Path 1: SubagentPicker -> Shift+Tab into queued Prompts.
+        press(&mut rt, "composer");
+        send_key(&mut rt, RuneKey::Down, BARE);
+        assert!(rt.state.model.subagent_picker().is_open());
+        assert_eq!(rt.state.model.key_surface(), KeySurface::SubagentPicker);
+
+        send_key(
+            &mut rt,
+            RuneKey::Tab,
+            Mods {
+                shift: true,
+                ..BARE
+            },
+        );
+        rt.frame(0.0);
+        assert!(
+            !rt.state.model.subagent_picker().is_open(),
+            "{platform:?}: Shift+Tab from SubagentPicker closes picker"
+        );
+        assert_eq!(rt.state.model.key_surface(), KeySurface::QueuedPrompts);
+        assert_eq!(focused_key(&rt).as_deref(), Some(QUEUED_PROMPTS_KEY));
+        send_key(&mut rt, RuneKey::Down, BARE);
+        assert_eq!(
+            rt.state.model.composer_mode(),
+            ComposerMode::QueuedPrompts {
+                selected: second_id
+            },
+            "{platform:?}: queue list keys work after Shift+Tab from SubagentPicker"
+        );
+        send_key(&mut rt, RuneKey::Escape, BARE);
+        assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+        assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
+
+        // Path 2: SubagentPicker -> QueuedPromptsOpen command.
+        send_key(&mut rt, RuneKey::Down, BARE);
+        assert!(rt.state.model.subagent_picker().is_open());
+        assert_eq!(rt.state.model.key_surface(), KeySurface::SubagentPicker);
+
+        rt.update(|w, tx| {
+            assert!(w.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
+        });
+        rt.frame(0.0);
+        assert!(
+            !rt.state.model.subagent_picker().is_open(),
+            "{platform:?}: QueuedPromptsOpen from SubagentPicker closes picker"
+        );
+        assert_eq!(rt.state.model.key_surface(), KeySurface::QueuedPrompts);
+        assert_eq!(focused_key(&rt).as_deref(), Some(QUEUED_PROMPTS_KEY));
+        send_key(&mut rt, RuneKey::Down, BARE);
+        assert_eq!(
+            rt.state.model.composer_mode(),
+            ComposerMode::QueuedPrompts {
+                selected: second_id
+            },
+            "{platform:?}: queue list keys work after QueuedPromptsOpen from SubagentPicker"
+        );
+        send_key(&mut rt, RuneKey::Escape, BARE);
+        assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+        assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
+    }
+}

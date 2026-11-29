@@ -649,4 +649,23 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     );
     assert!(!sub_model.subagent_picker().is_open());
     assert_eq!(sub_model.key_surface(), KeySurface::Sidebar);
+
+    // Opening queued Prompts while a docked SubagentPicker is open closes the picker so queue keys answer.
+    let mut queued_snap = snapshot();
+    queued_snap.session.status = shaman_protocol::SessionStatus::Active;
+    let first_prompt = queued("first", 1);
+    let first = first_prompt.id;
+    queued_snap.prompts.push(first_prompt);
+    let mut queued_model = open_on(&queued_snap);
+    assert!(queued_model.subagent_picker_mut().open_over(&[
+        shaman_protocol::SessionReference::new(shaman_protocol::Outlook::Local, SessionId::new(),)
+    ]));
+    assert_eq!(queued_model.key_surface(), KeySurface::SubagentPicker);
+    act(&mut queued_model, ReaderAct::OpenQueuedPrompts);
+    assert!(!queued_model.subagent_picker().is_open());
+    assert_eq!(queued_model.key_surface(), KeySurface::QueuedPrompts);
+    assert_eq!(
+        queued_model.composer_mode(),
+        ComposerMode::QueuedPrompts { selected: first }
+    );
 }

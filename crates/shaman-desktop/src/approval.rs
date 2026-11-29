@@ -505,6 +505,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         } else if was.is_some()
             && !overlay_open
+            && window.model.focused_surface() == shaman_client_model::keys::FocusedSurface::Main
             && !window.model.subagent_picker().is_open()
             && !window.aside_focused
             && !window.queue.focused
