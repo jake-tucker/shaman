@@ -3,8 +3,11 @@
 //!
 //! The keys are taken in the field's own key hook ([`key`]), which Rune runs before its editor sees them. Return
 //! sends, or steers a working Turn; Alt+Return queues; Shift+Return, Ctrl+Return and Ctrl+J are a new line, and so is
-//! ⌘Return on a Mac. Esc never leaves the field and never clears a draft: once under a working Turn it arms the
-//! interrupt, a second stops, and any other key disarms. Nothing clears a draft by key. Prompt history hangs on the
+//! ⌘Return on a Mac. Esc never leaves the field and never clears a draft: once, where there is something to interrupt,
+//! it arms the interrupt, which the composer line then says in the model's words; a second stops, held Esc repeats
+//! nothing, and any other key disarms. An armed interrupt lapses when the model says, timed on Rune's frame clock
+//! ([`poll`]). Nothing clears a draft by key. ⌘C or Ctrl+C with nothing selected in the field copies what is
+//! selected in the Transcript. Prompt history hangs on the
 //! draft's ends: ↑ with the caret at the very start recalls the Prompt before, ↓ at the very end the one after, since a
 //! hook is told the caret's offset and not the wrapped row it stands on, and Rune's editor takes the caret to the
 //! start on ↑ from the first row and to the end on ↓ from the last. PageUp and PageDown page the Transcript, and ⌘↓
@@ -21,13 +24,13 @@
 //! queued Prompts' cards over the composer (#872); an Approval in the composer's place (#873); and the reading under
 //! the field beside the button (E7).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rune::{Chord, KeyPlatform};
 use rune::{El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, el, row, text, text_input};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
-use shaman_client_model::keys::{ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT};
+use shaman_client_model::keys::{ComposerAct, ComposerMode, Moment};
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
 
@@ -42,12 +45,13 @@ mod tests;
 /// What the composer says while it is empty.
 pub(crate) const PLACEHOLDER: &str = "Write a prompt";
 
-/// What the composer's button says: sending, steering the Turn at work, or stopping it.
+/// What the composer's button says: what Return does, sending or steering the Turn at work, or stopping what works.
 pub(crate) const SEND: &str = "Send";
 pub(crate) const STEER: &str = "Steer";
 pub(crate) const STOP: &str = "Stop";
 
-/// The key Stop is pressed by, printed on it, and what it reads once one press has armed the interrupt.
+/// The key Stop is pressed by, printed on it and said by the composer line, and what Stop reads once one press has
+/// armed the interrupt.
 pub(crate) const STOP_KEY: &str = "esc";
 pub(crate) const STOP_ARMED: &str = "esc again";
 
@@ -121,9 +125,14 @@ fn line(window: &Window, kit: &Kit) -> El {
         .min_w(0.0)
         .role("status")
         .live_region(LiveRegion::Polite);
-    match window.model.composer_line() {
+    // An armed interrupt says so, in the model's words, whatever the button stands for; otherwise the model's own line.
+    let said = window
+        .model
+        .interrupt_armed_said(STOP_KEY, false)
+        .or_else(|| window.model.composer_line().map(str::to_owned));
+    match said {
         Some(said) => region.child(
-            text(said.to_owned())
+            text(said)
                 .key("composer-line")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
@@ -133,12 +142,14 @@ fn line(window: &Window, kit: &Kit) -> El {
     }
 }
 
-/// The one button: Stop while a Turn works and nothing is typed, reading "esc again" once Esc has armed the
-/// interrupt; Steer while a Turn works and something is; Send otherwise, disabled while the Session in view is on its
-/// way or failed to open, as the model sends nothing to it then. A press leaves the keys where they were.
+/// The one button, as the model reads it: Stop with nothing typed where there is something to interrupt, reading
+/// "esc again" once Esc has armed it; otherwise what Return does, Steer where a Turn is at work and Send where none is,
+/// disabled where the model would send nothing, as while the Session in view is on its way or failed to open. A press
+/// leaves the keys where they were.
 fn button(window: &Window, kit: &Kit) -> El {
-    let button = match window.reads_as() {
-        Reads::Stop { armed } => {
+    let reading = window.model.composer_button(false);
+    let button = match reading.act {
+        ComposerAct::Stop { armed } => {
             let keys = if armed { STOP_ARMED } else { STOP_KEY };
             Button::new(STOP)
                 .variant(if armed {
@@ -162,33 +173,19 @@ fn button(window: &Window, kit: &Kit) -> El {
                 })
                 .on_press(Window::stop)
         }
-        Reads::Steer => Button::new(STEER)
+        ComposerAct::Steer => Button::new(STEER)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
-        Reads::Send => Button::new(SEND)
+        ComposerAct::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
-        Reads::Waiting => Button::new(SEND)
-            .variant(ButtonVariant::Contrast)
-            .disabled(true),
     };
     button
         .control_size(ControlSize::Small)
+        .disabled(!reading.enabled)
         .build(kit)
         .key("composer-button")
         .preserve_focus_on_press(true)
-}
-
-/// What the composer's button reads as.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Reads {
-    Send,
-    /// Send, disabled: the Session in view is on its way or failed to open, and nothing can be sent to it yet.
-    Waiting,
-    Steer,
-    Stop {
-        armed: bool,
-    },
 }
 
 /// The platform's keys, as Rune resolves a chord for it.
@@ -215,7 +212,10 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Esc never leaves the field and never clears the draft: the field takes it whether or not it has an interrupt to
     // arm or carry out.
     if ev.key == Key::Escape {
-        window.interrupt();
+        // Held, it arms or stops nothing more: only a press does.
+        if !tx.key_repeat() {
+            window.interrupt();
+        }
         return true;
     }
     // Any other key disarms the interrupt, and then does what it does.
@@ -237,6 +237,16 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let caret = window.composer.focus;
     let collapsed = window.composer.anchor == caret;
+    // The keys rest in the field while the reader selects in the Transcript, so with nothing selected in the field the
+    // copy chord copies what is selected there, which the field would otherwise take and copy nothing of.
+    if collapsed
+        && is(window, ev, "mod+c")
+        && let Some(selected) = tx.text_selection()
+    {
+        let selected = selected.text().to_owned();
+        window.services.clipboard.copy(tx, selected);
+        return true;
+    }
     let at_end = collapsed && caret == window.composer.text.len();
     match ev.key {
         Key::PageUp | Key::PageDown if bare(ev.mods) => {
@@ -265,50 +275,54 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// What the window does at the start of every frame for the composer: an interrupt armed too long ago lapses, as the
-/// model says, so Stop reads as it did before. Answers whether anything changed.
-pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
+/// An interrupt armed, as the window times its lapse on Rune's frame clock: when the model says it lapses, and the
+/// frame clock's reading as the window first saw it armed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Armed {
+    lapses_at: Instant,
+    seen_at: f64,
+}
+
+/// What the window does at the start of every frame for the composer, at `clock`, Rune's frame clock: an interrupt
+/// armed lapses as long after the window saw it armed as the model gives it, measured on that clock, when the model is
+/// handed a tick dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
+/// the wall. Answers whether anything changed.
+pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
+        window.armed = None;
         return false;
     };
-    let lapses = armed_at + INTERRUPT_CONFIRMATION_TIMEOUT;
-    let now = Instant::now();
-    if now < lapses {
-        tx.wake_after(lapses - now);
+    let Some(lapses_at) = window.model.interrupt_lapses_at() else {
+        return false;
+    };
+    let seen_at = match window.armed {
+        Some(armed) if armed.lapses_at == lapses_at => armed.seen_at,
+        _ => {
+            window.armed = Some(Armed {
+                lapses_at,
+                seen_at: clock,
+            });
+            clock
+        }
+    };
+    let stands = lapses_at.saturating_duration_since(armed_at).as_secs_f64();
+    let left = seen_at + stands - clock;
+    if left > 0.0 {
+        tx.wake_after(Duration::from_secs_f64(left));
         return false;
     }
-    window.apply(ClientEvent::Tick(moment()));
+    window.armed = None;
+    window.apply(ClientEvent::Tick(Moment {
+        now: lapses_at,
+        ..moment()
+    }));
     true
 }
 
 impl Window {
-    /// What the composer's button reads as now.
-    pub(crate) fn reads_as(&self) -> Reads {
-        if self.model.open().is_loading() {
-            return Reads::Waiting;
-        }
-        if self.model.interrupt_target(false).is_none() {
-            return Reads::Send;
-        }
-        if !self.composer.text.trim().is_empty() {
-            return Reads::Steer;
-        }
-        Reads::Stop {
-            armed: self.armed(),
-        }
-    }
-
-    /// Whether one Esc has armed the interrupt.
-    pub(crate) fn armed(&self) -> bool {
-        matches!(
-            self.model.composer_mode(),
-            ComposerMode::InterruptConfirmation { .. }
-        )
-    }
-
     /// Esc: the interrupt's first press arms it, where there is anything to stop, and its second carries it out.
     fn interrupt(&mut self) {
-        let act = if self.armed() {
+        let act = if self.model.interrupt_armed() {
             ReaderAct::ConfirmInterrupt(moment())
         } else {
             ReaderAct::RequestInterrupt(moment())
@@ -320,7 +334,7 @@ impl Window {
 
     /// Stop, pressed: the interrupt armed where it is not, and carried out, as Esc twice would.
     fn stop(&mut self) {
-        if !self.armed() {
+        if !self.model.interrupt_armed() {
             self.apply(ClientEvent::Reader(ReaderAct::RequestInterrupt(moment())));
         }
         self.interrupt();
@@ -328,7 +342,7 @@ impl Window {
 
     /// Gives the keys back to the draft from an armed interrupt.
     fn disarm(&mut self) {
-        if self.armed() {
+        if self.model.interrupt_armed() {
             self.apply(ClientEvent::Reader(ReaderAct::CloseComposerMode));
         }
     }

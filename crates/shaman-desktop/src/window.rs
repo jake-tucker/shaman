@@ -75,6 +75,8 @@ pub(crate) struct Window {
     pub(crate) composer: TextEdit,
     /// Whose draft the composer shows: the Session in view as the composer last showed or handed over its draft.
     pub(crate) composing: Option<DraftKey>,
+    /// An interrupt armed, as the window times its lapse on the frame clock.
+    pub(crate) armed: Option<crate::composer::Armed>,
 }
 
 impl Window {
@@ -122,6 +124,7 @@ impl Window {
             replier: None,
             composer: TextEdit::new(""),
             composing: None,
+            armed: None,
         }
     }
 
@@ -173,7 +176,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
 /// state waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.panes.settle();
-    let lapsed = crate::composer::poll(window, tx);
+    let lapsed = crate::composer::poll(window, clock, tx);
     whole_window::poll(window, clock, tx) || lapsed
 }
 

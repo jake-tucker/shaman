@@ -27,7 +27,7 @@ mod tests;
 
 /// How long an interrupt's confirmation stands before the next press is a
 /// first press again.
-pub const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which of the composer's modes holds the keys.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -34,7 +34,17 @@ fn reference(snapshot: &SessionSnapshot) -> SessionReference {
 /// A window whose run has listed `sessions`, with the first of them open and the keys in its composer, as the reader
 /// opening it from the list leaves them; what it asked so far read.
 fn reading(sessions: &[&SessionSnapshot]) -> (Runtime<Window>, Replies) {
-    let mut rt = opened().rt;
+    let (rt, replies, _) = reading_recorded(sessions);
+    (rt, replies)
+}
+
+/// As [`reading`], with what the OS's services were asked.
+fn reading_recorded(
+    sessions: &[&SessionSnapshot],
+) -> (Runtime<Window>, Replies, crate::os::Recorded) {
+    let crate::testing::Opened {
+        mut rt, recorded, ..
+    } = opened();
     let mut replies = running(&mut rt);
     let request = asked(&mut replies)
         .into_iter()
@@ -56,7 +66,7 @@ fn reading(sessions: &[&SessionSnapshot]) -> (Runtime<Window>, Replies) {
     );
     open(&mut rt, sessions[0]);
     asked(&mut replies);
-    (rt, replies)
+    (rt, replies, recorded)
 }
 
 /// Opens the listed Session `snapshot` from its row in the Sidebar, and lands it as its attach answers.
@@ -331,7 +341,7 @@ fn esc_arms_the_interrupt_a_second_stops_and_any_other_key_disarms() {
     tap(&mut rt, Key::Escape);
     typed(&mut rt, "x");
     assert!(
-        !rt.state.armed(),
+        !rt.state.model.interrupt_armed(),
         "as one that types does, typing as it does"
     );
     assert_eq!(draft(&rt), "x");
@@ -435,6 +445,9 @@ fn the_keys_stay_in_the_composer_as_its_view_is_replaced_and_after_any_press() {
     let (mut rt, _) = reading(&[&first, &second]);
     assert!(in_composer(&rt));
 
+    // The keys put on the button, the Session in view replaced puts them in its composer again.
+    tap(&mut rt, Key::Tab);
+    assert!(!in_composer(&rt));
     open(&mut rt, &second);
     assert!(in_composer(&rt), "the Session in view replaced");
 
@@ -656,4 +669,120 @@ fn a_session_on_its_way_or_failed_to_open_takes_a_draft_behind_a_disabled_send()
         element(&rt, "opening-error").rect[1] < element(&rt, "composer-box").rect[1],
         "the composer stands under what the pane says"
     );
+}
+
+#[test]
+fn an_armed_interrupt_lapses_on_the_frame_clock_and_esc_then_arms_it_again() {
+    let working = session("Working", 1, true);
+    let (mut rt, mut replies) = reading(&[&working]);
+    tap(&mut rt, Key::Escape);
+    assert_eq!(button(&rt).1.as_deref(), Some(STOP_ARMED));
+
+    rt.frame(4.0);
+    assert_eq!(
+        button(&rt).1.as_deref(),
+        Some(STOP_ARMED),
+        "it stands within the model's time"
+    );
+    rt.frame(1.5);
+    rt.frame(0.0);
+    assert!(!rt.state.model.interrupt_armed(), "and lapses past it");
+    assert_eq!(button(&rt).1.as_deref(), Some(STOP_KEY));
+
+    tap(&mut rt, Key::Escape);
+    assert!(!interrupted(&mut replies), "Esc after the lapse arms again");
+    assert_eq!(button(&rt).1.as_deref(), Some(STOP_ARMED));
+    tap(&mut rt, Key::Escape);
+    assert!(interrupted(&mut replies), "and a second stops");
+}
+
+#[test]
+fn a_held_esc_arms_the_interrupt_once_and_stops_nothing() {
+    let working = session("Working", 1, true);
+    let (mut rt, mut replies) = reading(&[&working]);
+    tap(&mut rt, Key::Escape);
+    for _ in 0..5 {
+        rt.repeat_key(KeyEvent::from(Key::Escape));
+        rt.frame(0.0);
+    }
+    assert!(!interrupted(&mut replies), "the repeats stop nothing");
+    assert!(rt.state.model.interrupt_armed(), "and leave it armed");
+}
+
+#[test]
+fn an_armed_interrupt_is_said_on_the_composer_line_whatever_is_typed() {
+    let working = session("Working", 1, true);
+    let (mut rt, _) = reading(&[&working]);
+    typed(&mut rt, "a steer");
+    tap(&mut rt, Key::Escape);
+    assert_eq!(
+        button(&rt).0,
+        STEER,
+        "the button stands for what Return does"
+    );
+    assert_eq!(text_of(&rt, "composer-line"), "esc again to interrupt");
+    assert_eq!(draft(&rt), "a steer");
+    tap(&mut rt, Key::Left);
+    assert!(
+        find(&rt, "composer-line").is_none(),
+        "disarmed, it says nothing"
+    );
+}
+
+#[test]
+fn the_button_steers_only_where_a_turn_is_at_work() {
+    // Working for a Prompt it has not delivered: something to stop, and no Turn to steer.
+    let mut waiting = session("Waiting", 1, false);
+    waiting.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let (mut rt, _) = reading(&[&waiting]);
+    assert_eq!(button(&rt).0, STOP);
+    typed(&mut rt, "next");
+    assert_eq!(button(&rt).0, SEND);
+}
+
+#[test]
+fn the_copy_chord_copies_a_transcript_selection_and_a_selection_in_the_field_wins() {
+    let idle = session("Copied", 1, false);
+    let (mut rt, _, recorded) = reading_recorded(&[&idle]);
+    let row = rt
+        .state
+        .model
+        .transcript_rows()
+        .unwrap()
+        .rows()
+        .first()
+        .copied()
+        .unwrap()
+        .key
+        .to_string();
+    let said = text_of(&rt, &crate::transcript::text_key(&row));
+    rt.update(|_, tx| tx.select_text(crate::transcript::text_key(&row), 0..8));
+    rt.frame(0.0);
+    assert!(in_composer(&rt), "the keys rest in the composer");
+
+    chord(&mut rt, Key::Command('c'), PRIMARY);
+    assert_eq!(
+        recorded.copied.borrow().as_slice(),
+        [said[..8].to_owned()],
+        "the copy chord copies the Transcript's selection"
+    );
+
+    typed(&mut rt, "mine");
+    rt.update(|window, tx| {
+        window.composer.set_selection(0, 4);
+        tx.select_text(crate::transcript::text_key(&row), 0..8);
+    });
+    rt.frame(0.0);
+    rt.copy_request = None;
+    chord(&mut rt, Key::Command('c'), PRIMARY);
+    assert_eq!(
+        recorded.copied.borrow().len(),
+        1,
+        "a selection in the field is the field's to copy"
+    );
+    let copied = rt
+        .copy_request
+        .take()
+        .map(|write| write.content().text().to_owned());
+    assert_eq!(copied.as_deref(), Some("mine"));
 }
