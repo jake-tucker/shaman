@@ -472,7 +472,8 @@ impl ClientModel {
     /// turns from is let go of by whoever turns it, which knows what else
     /// leaving that Session gives up.
     pub(crate) fn turn_to(&mut self, outlook: Outlook) {
-        self.outlook = outlook;
+        self.outlook = outlook.clone();
+        self.workspace_picker.adopt_outlook(outlook);
     }
 
     /// The effective value of every Setting, as the Server last pushed it.

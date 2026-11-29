@@ -41,6 +41,10 @@ impl CheckoutsAndPaths {
                 self.workspace_paths
                     .insert(origin.clone(), health.workspace_paths.clone());
             }
+            ManagedEvent::WorkspaceListing(listing) => {
+                self.workspace_paths
+                    .insert(origin.clone(), listing.workspace_paths.clone());
+            }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 self.workspace_paths
                     .insert(origin.clone(), snapshot.workspace_paths.clone());
