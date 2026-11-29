@@ -91,13 +91,15 @@ impl ClientModel {
     /// Notes that this Client lost its own Server, with whatever was in
     /// flight there: a loss, unless one already stands unanswered, and the
     /// Worktree preparation in progress, whose answer will not come, asked
-    /// again as a Server answers. A Server's streams say so as it is
+    /// again as a Server answers, and the Session a claim asked for, whose
+    /// answer will not come either, judged by that Server's catalog. A Server's streams say so as it is
     /// replaced; a desktop app's run that ends says so where none of them
     /// did. What this Client holds waiting there is judged as after a loss
     /// when next read, the Session open among them.
     pub fn note_own_server_lost(&mut self) {
         self.lose_own_server();
         self.submissions.interrupt_preparation(None);
+        self.submissions.cut_off_creation();
     }
 
     /// A Server answers again, as another instance than the one that went

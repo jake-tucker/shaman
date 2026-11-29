@@ -60,9 +60,26 @@ impl ClientModel {
         })
     }
 
+    /// Whether the reader's interrupt is held for the Session the Provisional
+    /// Session asked for: confirmed while there was nothing yet to send it to,
+    /// it travels with that Session's arrival.
+    fn interrupt_held_for_claim(&self) -> bool {
+        self.provisional()
+            .is_some_and(ProvisionalSession::interrupt_intent)
+    }
+
+    /// What the reader is told of an interrupt asked for and not yet carried
+    /// out, where one is: the one held for the Session the Provisional
+    /// Session asked for, said as the interrupt's last stage.
+    pub fn interrupt_requested_said(&self) -> Option<String> {
+        self.interrupt_held_for_claim()
+            .then(|| interrupt_guidance(InterruptStage::Requested, false, ""))
+    }
+
     /// What the composer's one button stands for and whether it can be
     /// pressed. With nothing typed it is Stop wherever there is something to
-    /// interrupt, as Esc is, and Retry where the Provisional Session was
+    /// interrupt, as Esc is, "interrupting" and not to be pressed once that
+    /// interrupt is held for a claim, and Retry where the Provisional Session was
     /// refused, since Return asks for it again with the same Prompt; otherwise
     /// it is what Return does with the draft: it steers where a Turn is at
     /// work, and is sent otherwise. It cannot be
@@ -71,6 +88,12 @@ impl ClientModel {
     /// on its way unanswered.
     pub fn composer_button(&self, sessions_beneath_working: bool) -> ComposerButton {
         let typed = !self.drafts.text(&self.draft_in_view()).trim().is_empty();
+        if !typed && self.interrupt_held_for_claim() {
+            return ComposerButton {
+                act: ComposerAct::Interrupting,
+                enabled: false,
+            };
+        }
         if !typed && self.interrupt_target(sessions_beneath_working).is_some() {
             return ComposerButton {
                 act: ComposerAct::Stop {

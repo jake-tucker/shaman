@@ -157,3 +157,136 @@ fn an_armed_interrupt_says_so_and_lapses_when_the_model_says() {
     assert!(!model.interrupt_armed(), "settled at the lapse, it is gone");
     assert_eq!(model.interrupt_lapses_at(), None);
 }
+
+/// A model whose first Prompt, `begin here`, was sent from the Landing: answers the creation asked.
+fn claiming() -> (
+    crate::client::ClientModel,
+    shaman_protocol::CreateSessionRequest,
+) {
+    let mut model = model();
+    write(&mut model, "begin here");
+    let applied = submit(&mut model, PromptDelivery::Steer);
+    let crate::entrance::ClientTransition::CreateSession(request) = applied.transition else {
+        panic!("expected a creation, got {:?}", applied.transition);
+    };
+    (model, request)
+}
+
+fn refuse(model: &mut crate::client::ClientModel, request: &shaman_protocol::CreateSessionRequest) {
+    crate::fixtures::apply(
+        model,
+        crate::entrance::ClientEvent::SessionCreationFailed {
+            prompt_id: request.prompt.id,
+            code: None,
+            error: "no room".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn the_refusals_own_try_again_asks_for_the_claims_prompt_and_leaves_the_draft_written_meanwhile() {
+    let (mut model, request) = claiming();
+    refuse(&mut model, &request);
+    write(&mut model, "something else");
+    let applied = act(
+        &mut model,
+        ReaderAct::RetryClaim {
+            landing: crate::fixtures::landing(),
+        },
+    );
+    let crate::entrance::ClientTransition::CreateSession(again) = applied.transition else {
+        panic!("expected a creation, got {:?}", applied.transition);
+    };
+    assert_eq!(again.prompt, request.prompt);
+    assert_eq!(again.session_id, request.session_id, "the same Session");
+    assert_eq!(
+        model.drafts().text(&DraftKey::Landing),
+        "something else",
+        "the draft stays"
+    );
+    assert!(model.provisional().is_some_and(|claim| !claim.refused()));
+}
+
+#[test]
+fn an_interrupt_held_for_the_claim_says_interrupting_and_offers_nothing_more_to_press() {
+    let (mut model, _) = claiming();
+    act(&mut model, ReaderAct::RequestInterrupt(moment()));
+    act(&mut model, ReaderAct::ConfirmInterrupt(moment()));
+    assert_eq!(
+        model.composer_button(false),
+        ComposerButton {
+            act: ComposerAct::Interrupting,
+            enabled: false
+        }
+    );
+    assert_eq!(
+        model.interrupt_requested_said().as_deref(),
+        Some("interrupting…")
+    );
+}
+
+#[test]
+fn a_creation_carries_the_claims_identity() {
+    let (model, request) = claiming();
+    assert_eq!(
+        request.session_id,
+        model
+            .provisional()
+            .map(crate::submission::ProvisionalSession::session_id)
+    );
+}
+
+/// This machine's Server's catalog, read again, holding `held`.
+fn reconciled(held: Vec<shaman_protocol::SessionId>) -> crate::events::ManagedEvent {
+    crate::events::ManagedEvent::SessionCatalogReconciled(shaman_protocol::SessionCatalogSnapshot {
+        workspace_paths: Default::default(),
+        revision: shaman_protocol::SessionCatalogRevision::INITIAL,
+        session_ids: held,
+        checkout_states: Vec::new(),
+    })
+}
+
+#[test]
+fn a_creation_its_server_went_before_answering_is_asked_again_where_that_server_began_it() {
+    let (mut model, request) = claiming();
+    model.note_own_server_lost();
+    let applied = crate::fixtures::own_lifecycle(
+        &mut model,
+        reconciled(vec![request.session_id.expect("an identity")]),
+    );
+    assert_eq!(
+        applied.transition,
+        crate::entrance::ClientTransition::CreateSession(request),
+        "the same creation, which answers with the Session begun"
+    );
+    assert!(model.provisional().is_some_and(|claim| !claim.refused()));
+}
+
+#[test]
+fn a_creation_its_server_went_before_answering_is_refused_where_that_server_did_not_begin_it() {
+    let (mut model, _) = claiming();
+    model.note_own_server_lost();
+    let applied = crate::fixtures::own_lifecycle(&mut model, reconciled(Vec::new()));
+    assert_eq!(
+        applied.transition,
+        crate::entrance::ClientTransition::Continue
+    );
+    assert!(matches!(
+        model.provisional().map(crate::submission::ProvisionalSession::state),
+        Some(crate::submission::ClaimState::Refused { error }) if error == super::super::server::CREATION_CUT_OFF
+    ));
+    assert_eq!(model.composer_button(false), button(ComposerAct::Retry));
+}
+
+#[test]
+fn a_catalog_read_with_no_creation_cut_off_asks_nothing_again() {
+    let (mut model, request) = claiming();
+    let applied = crate::fixtures::own_lifecycle(
+        &mut model,
+        reconciled(vec![request.session_id.expect("an identity")]),
+    );
+    assert_eq!(
+        applied.transition,
+        crate::entrance::ClientTransition::Continue
+    );
+}

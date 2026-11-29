@@ -142,10 +142,12 @@ fn line(window: &Window, kit: &Kit) -> El {
         .min_w(0.0)
         .role("status")
         .live_region(LiveRegion::Polite);
-    // An armed interrupt says so, in the model's words, whatever the button stands for; otherwise the model's own line.
+    // An interrupt armed, or held for the Session a claim asked for, says so in the model's words, whatever the button
+    // stands for; otherwise the model's own line.
     let said = window
         .model
         .interrupt_armed_said(STOP_KEY, false)
+        .or_else(|| window.model.interrupt_requested_said())
         .or_else(|| window.model.composer_line().map(str::to_owned));
     match said {
         Some(said) => region.child(
@@ -168,7 +170,7 @@ fn button(window: &Window, kit: &Kit) -> El {
     let reading = window.model.composer_button(false);
     let button = match reading.act {
         ComposerAct::Stop { armed } => {
-            let keys = if armed { STOP_ARMED } else { STOP_KEY };
+            let keys = if armed { STOP_ARMED } else { STOP_KEY }.to_owned();
             Button::new(STOP)
                 .variant(if armed {
                     ButtonVariant::Contrast
@@ -197,6 +199,26 @@ fn button(window: &Window, kit: &Kit) -> El {
         ComposerAct::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
+        // The interrupt is held for the Session a claim asked for: Stop, saying so in the model's words, with nothing
+        // more to press.
+        ComposerAct::Interrupting => {
+            let said = window.model.interrupt_requested_said().unwrap_or_default();
+            Button::new(STOP)
+                .variant(ButtonVariant::Outline)
+                .label_with(move |font, ink| {
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(STOP).font(font).color(ink))
+                        .child(
+                            text(said)
+                                .key("composer-button-keys")
+                                .font(font)
+                                .color(ink)
+                                .opacity(0.6),
+                        )
+                })
+        }
         ComposerAct::Retry => Button::new(crate::landing::TRY_AGAIN)
             .variant(ButtonVariant::Contrast)
             .on_press(Window::try_again),

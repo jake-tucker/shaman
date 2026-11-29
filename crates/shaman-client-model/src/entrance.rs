@@ -207,6 +207,13 @@ pub enum ReaderAct {
         delivery: PromptDelivery,
         landing: LandingPlace,
     },
+    /// Ask again for the Session the refused Provisional Session claims, with
+    /// the very Prompt it was refused for, whatever the composer holds, which
+    /// stays where it is; from a Landing standing as `landing` says, where a
+    /// Worktree not yet prepared for it would be made.
+    RetryClaim {
+        landing: LandingPlace,
+    },
     /// Choose the Agent Selection the composer in view goes to.
     ChooseAgentSelection(AgentSelection),
     BeginLeader,
@@ -725,6 +732,14 @@ impl ClientModel {
         match act {
             ReaderAct::Submit { delivery, landing } => {
                 let (transition, outcome) = self.submit(delivery, &landing);
+                Applied {
+                    transition,
+                    submitted: Some(outcome),
+                    ..Applied::default()
+                }
+            }
+            ReaderAct::RetryClaim { landing } => {
+                let (transition, outcome) = self.retry_claim(&landing);
                 Applied {
                     transition,
                     submitted: Some(outcome),

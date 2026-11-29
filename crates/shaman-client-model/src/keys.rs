@@ -79,6 +79,10 @@ pub enum ComposerAct {
     /// Nothing is typed and the Session the Landing's Prompt asked for was
     /// refused: Return asks for it again with the same Prompt.
     Retry,
+    /// Nothing is typed and the reader's interrupt is held for the Session the
+    /// Provisional Session asked for, which has not arrived to take it: there
+    /// is nothing more to press.
+    Interrupting,
 }
 
 /// The composer's one button: what it stands for, and whether it can be

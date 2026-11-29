@@ -241,6 +241,39 @@ impl ClientModel {
         )
     }
 
+    /// Asks again for the Session the refused claim stands for, with its own
+    /// Prompt, under the context the reader is in, the draft left as it is:
+    /// a retry pressed on the refusal itself, which the reader's typing
+    /// meanwhile does not change.
+    pub(crate) fn retry_claim(
+        &mut self,
+        landing: &LandingPlace,
+    ) -> (ClientTransition, SubmissionOutcome) {
+        let nothing = (ClientTransition::Continue, SubmissionOutcome::Nothing);
+        if self.submissions.pending_prompt_id().is_some() {
+            return nothing;
+        }
+        let Some(prompt) = self
+            .provisional()
+            .filter(|claim| claim.refused())
+            .map(|claim| claim.prompt().clone())
+        else {
+            return nothing;
+        };
+        self.submissions.reclaim(prompt.clone());
+        self.renew_transcript();
+        self.clear_composer_line();
+        self.submissions.send(
+            DraftKey::Landing,
+            SubmissionTarget::CreateSession,
+            prompt.clone(),
+        );
+        (
+            self.creation(prompt, landing),
+            SubmissionOutcome::Claimed { retried: true },
+        )
+    }
+
     /// Asks for the Session this Prompt is written for: the Worktree already
     /// prepared for it, a new one where that intent stands, or the Execution
     /// Directory the reader is working in.
@@ -259,13 +292,15 @@ impl ClientModel {
             .filter(|prepared| prepared.ready)
             .cloned();
         if let Some(prepared) = prepared {
-            return ClientTransition::CreateSession(CreateSessionRequest {
-                session_id: None,
-                preparation_id: Some(prepared.id),
-                agent_selection: self.landing_agent_selection().cloned(),
-                execution_directory: prepared.destination,
-                prompt,
-            });
+            return ClientTransition::CreateSession(self.submissions.ask_creation(
+                CreateSessionRequest {
+                    session_id: self.claimed_session_id(),
+                    preparation_id: Some(prepared.id),
+                    agent_selection: self.landing_agent_selection().cloned(),
+                    execution_directory: prepared.destination,
+                    prompt,
+                },
+            ));
         }
         if let Some(intent) = &landing.new_worktree {
             // The intent is asked as it stands with the Prompt written into
@@ -281,6 +316,8 @@ impl ClientModel {
             if let Some(selection) = self.landing_agent_selection() {
                 request.provider = selection.provider.clone();
             }
+            // The Session begun in the Worktree is the claim's, by its identity.
+            request.intended_session = self.claimed_session_id();
             let attempt = PreparationAttempt::fresh();
             self.submissions
                 .await_preparation(attempt, request.clone(), self.outlook.clone());
@@ -294,13 +331,21 @@ impl ClientModel {
             self.say("Choose a working copy before starting a session");
             return ClientTransition::Continue;
         };
-        ClientTransition::CreateSession(CreateSessionRequest {
-            session_id: None,
+        ClientTransition::CreateSession(self.submissions.ask_creation(CreateSessionRequest {
+            session_id: self.claimed_session_id(),
             preparation_id: None,
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
-        })
+        }))
+    }
+
+    /// The identity the Session a claim asks for is to have: the claim's own,
+    /// chosen before asking, so a creation whose answer a lost Server never
+    /// sent can be read after, and asked again, without beginning a second
+    /// Session.
+    fn claimed_session_id(&self) -> Option<SessionId> {
+        self.provisional().map(ProvisionalSession::session_id)
     }
 
     /// Whether the preparation `attempt` for `prompt_id` is the one the Prompt
@@ -337,13 +382,13 @@ impl ClientModel {
             .clone();
         self.submissions.begin_creating();
         (
-            ClientTransition::CreateSession(CreateSessionRequest {
-                session_id: None,
+            ClientTransition::CreateSession(self.submissions.ask_creation(CreateSessionRequest {
+                session_id: self.claimed_session_id(),
                 preparation_id: Some(id),
                 agent_selection: self.landing_agent_selection().cloned(),
                 execution_directory: destination,
                 prompt,
-            }),
+            })),
             None,
         )
     }
@@ -484,7 +529,7 @@ impl ClientModel {
     /// typed a newer replacement. A reader who has left is answered at the
     /// Landing instead, with the draft the refusal hands back. Answers the
     /// claim it let go of.
-    fn refuse_creation(
+    pub(crate) fn refuse_creation(
         &mut self,
         prompt_id: PromptId,
         error: String,

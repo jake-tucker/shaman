@@ -25,9 +25,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Outlook, PreparationId,
-    PrepareCheckoutRequest, Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal,
-    SessionId, SessionReference, SessionSnapshot,
+    CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Outlook,
+    PreparationId, PrepareCheckoutRequest, Prompt, PromptDelivery, PromptId, PromptStatus,
+    PromptWithdrawal, SessionId, SessionReference, SessionSnapshot,
 };
 
 use crate::draft::DraftKey;
@@ -211,6 +211,29 @@ pub(crate) struct PendingSubmission {
     pub(crate) target: SubmissionTarget,
     pub(crate) prompt: InitialPrompt,
     preparation: Option<PreparationAsked>,
+    creation: Option<CreationAsked>,
+}
+
+/// A Session a Prompt on its way asked for, as it was asked, so that a Server
+/// that went before it answered can be asked about it again: the request
+/// carries the identity the Session is to have, so asking again begins no
+/// second Session.
+#[derive(Clone, Debug)]
+struct CreationAsked {
+    request: CreateSessionRequest,
+    /// Whether this machine's Server went before it answered, so that the
+    /// next reading of its catalog says whether it began the Session.
+    cut_off: bool,
+}
+
+/// What a creation cut off by its Server's going came to, once that Server's
+/// catalog has been read again.
+#[derive(Clone, Debug)]
+pub(crate) enum CutOffCreation {
+    /// The Server holds the Session: asking again answers with it.
+    Held(CreateSessionRequest),
+    /// The Server does not: the Prompt that asked for it is refused.
+    NotBegun(PromptId),
 }
 
 /// A Worktree preparation a Prompt on its way waits on, as it was asked: the
@@ -473,7 +496,53 @@ impl Submissions {
             target,
             prompt,
             preparation: None,
+            creation: None,
         });
+    }
+
+    /// The Prompt on its way asks for the Session `request` asks for, and
+    /// answers that request to ask.
+    pub(crate) fn ask_creation(&mut self, request: CreateSessionRequest) -> CreateSessionRequest {
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.prompt.id == request.prompt.id)
+        {
+            pending.creation = Some(CreationAsked {
+                request: request.clone(),
+                cut_off: false,
+            });
+        }
+        request
+    }
+
+    /// This machine's Server went with the Session the Prompt on its way asked
+    /// for unanswered, where it did: whether it began the Session is read
+    /// from its catalog when it next answers.
+    pub(crate) fn cut_off_creation(&mut self) {
+        if let Some(asked) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.target == SubmissionTarget::CreateSession)
+            .and_then(|pending| pending.creation.as_mut())
+            .filter(|asked| asked.request.session_id.is_some())
+        {
+            asked.cut_off = true;
+        }
+    }
+
+    /// What the creation cut off came to, by the Sessions `held` this
+    /// machine's Server's catalog now lists, where one was cut off.
+    pub(crate) fn judge_cut_off_creation(&mut self, held: &[SessionId]) -> Option<CutOffCreation> {
+        let pending = self.pending.as_mut()?;
+        let asked = pending.creation.as_mut().filter(|asked| asked.cut_off)?;
+        asked.cut_off = false;
+        let session_id = asked.request.session_id?;
+        Some(if held.contains(&session_id) {
+            CutOffCreation::Held(asked.request.clone())
+        } else {
+            CutOffCreation::NotBegun(pending.prompt.id)
+        })
     }
 
     /// The Prompt on its way waits on the preparation `attempt`, asked of
