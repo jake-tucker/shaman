@@ -77,6 +77,7 @@ pub mod moves;
 pub mod notice;
 pub mod notifications;
 pub mod palette;
+pub mod pictures;
 pub mod promotion;
 pub mod remotes;
 pub mod session;
