@@ -126,7 +126,7 @@ fn settle(store: &SessionStore, session_id: SessionId, turn: TurnId, status: Tur
         .unwrap();
 }
 
-fn read<'a>(snapshot: &'a SessionSnapshot, prompt: PromptId) -> &'a Prompt {
+fn read(snapshot: &SessionSnapshot, prompt: PromptId) -> &Prompt {
     snapshot
         .prompts
         .iter()

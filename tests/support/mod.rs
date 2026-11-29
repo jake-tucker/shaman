@@ -17,6 +17,7 @@ pub mod relay_voice;
 pub mod scripted_binary;
 pub mod short_code_forms;
 pub mod usage;
+pub mod waiting_steer;
 
 pub use deadlines::PROGRESS_DEADLINE;
 

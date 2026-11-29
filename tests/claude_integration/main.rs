@@ -33,6 +33,7 @@ mod subagent_steers;
 mod subagents;
 mod support;
 mod turns;
+mod waiting_steer;
 
 mod questionnaires;
 mod queued_prompt_at_stop;
