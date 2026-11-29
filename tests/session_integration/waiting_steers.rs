@@ -289,3 +289,97 @@ async fn a_skill_steer_written_during_a_continuation_begins_its_own_turn_after_t
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
 }
+
+/// The Skill bound by `text` from the fixture's catalog, at its head.
+fn review(text: &str) -> Vec<SkillInvocation> {
+    assert!(text.starts_with("$review"));
+    vec![SkillInvocation {
+        skill_id: SkillId::new("safe-review-id"),
+        name: "review".to_owned(),
+        scope: Some("Workspace".to_owned()),
+        span: TextSpan { start: 0, end: 7 },
+    }]
+}
+
+/// Holds the gap a completed Turn leaves before the Turn its first waiting
+/// steer begins: the steer binds a Skill, refused as the Turn works, and the
+/// Skill Catalog it is checked against as its Turn starts is stale, its
+/// discovery held, so the start waits on it. Answers the release of that
+/// discovery and the steer.
+async fn held_in_the_gap(fixture: &mut WorkingTurn) -> (tokio::sync::oneshot::Sender<()>, Prompt) {
+    let text = "$review O, owed the next Turn";
+    let waiting = steer_binding(fixture, text, review(text)).await;
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("the steer is offered to the working Turn")
+        .fail("not now");
+    read_until(fixture, "the steer is refused", |s| {
+        s.prompts
+            .iter()
+            .any(|prompt| prompt.id == waiting.id && prompt.refused_in.is_some())
+    })
+    .await;
+    let release = fixture.runtime.block_next_skill_discovery();
+    fixture.runtime.invalidate_skill_catalog();
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_until(fixture, "the Session works on, owed the next Turn", |s| {
+        s.turns.len() == 1
+            && s.turns[0].status == TurnStatus::Completed
+            && s.session.working_since.is_some()
+    })
+    .await;
+    (release, waiting)
+}
+
+/// An interrupt between a completed Turn and the Turn its waiting steer was
+/// owed answers as stopping work, naming no Prompt for whoever interrupted,
+/// and withdraws the steer to its writer (ADR 0087).
+#[tokio::test]
+async fn an_interrupt_in_the_gap_answers_as_stopping_work_and_names_no_prompt() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "waiting-steers-gap-interrupt").await;
+    let (release, waiting) = held_in_the_gap(&mut fixture).await;
+
+    let descriptor = fixture.server.descriptor();
+    let answered = fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/interrupt",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("interrupt the Session");
+    assert_eq!(answered.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        answered.bytes().await.expect("read the answer").is_empty(),
+        "it names no Prompt"
+    );
+    let stopped = read_until(&fixture, "the steer is withdrawn", |s| {
+        s.session.working_since.is_none()
+    })
+    .await;
+    let read = stopped
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == waiting.id)
+        .expect("the Session holds the steer");
+    assert_eq!(
+        read.withdrawal,
+        Some(shaman::protocol::PromptWithdrawal::TurnEndedFirst {
+            turn_id: stopped.turns[0].id
+        })
+    );
+    let _ = release.send(());
+    tokio::time::sleep(crate::support::queued_at_stop::QUIET).await;
+    assert!(
+        fixture.provider_session.try_next_turn().is_none(),
+        "no Turn begins for it"
+    );
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}

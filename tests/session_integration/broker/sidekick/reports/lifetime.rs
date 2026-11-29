@@ -918,3 +918,127 @@ async fn a_subagent_a_sidekicks_turn_resumed_is_the_sidekicks_to_hear_of() {
         .await
         .expect("shut down server");
 }
+
+/// A Sidekick that interrupts a Session of its own between a completed Turn
+/// and the one a steer it left waiting was owed only withdraws that steer:
+/// the Watch its Turn left running is stopped by nothing, so when it ends of
+/// itself, waking no one, the Sidekick is told, as of any Watch it did not
+/// stop (ADR 0087).
+#[tokio::test]
+async fn a_sidekicks_interrupt_that_only_withdraws_carried_steers_leaves_it_owed_its_watchs_ending()
+{
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut sidekick = sidekick(state_dir.path(), "sidekick-lifetime-gap-interrupt").await;
+    let descriptor = sidekick.descriptor.clone();
+    let (begun, mut begun_provider) = sidekick.begin().await;
+    begun_provider
+        .emit_and_wait_until_observed(ProviderEvent::WatchStarted {
+            watch_id: shaman::provider::ProviderWatchId::new("tests"),
+            description: "cargo test".to_owned(),
+        })
+        .await;
+    // The user steers the Turn with a Skill, which its Provider refuses, so
+    // it waits for the Turn to end, and its start is held by a stale Skill
+    // Catalog once it does.
+    let steered = crate::support::loopback_client()
+        .post(format!(
+            "{}/v1/sessions/{begun}/prompts",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&shaman::protocol::AdmitPromptRequest {
+            prompt: shaman::protocol::InitialPrompt {
+                id: shaman::protocol::PromptId::new(),
+                text: "$review the login change".to_owned(),
+                skill_invocations: vec![shaman::protocol::SkillInvocation {
+                    skill_id: shaman::protocol::SkillId::new("safe-review-id"),
+                    name: "review".to_owned(),
+                    scope: Some("Workspace".to_owned()),
+                    span: shaman::protocol::TextSpan { start: 0, end: 7 },
+                }],
+                attachments: Vec::new(),
+            },
+            delivery: shaman::protocol::PromptDelivery::Steer,
+        })
+        .send()
+        .await
+        .expect("steer the Sidekick's Session");
+    assert!(steered.status().is_success(), "{}", steered.status());
+    timeout(PROGRESS_DEADLINE, begun_provider.next_steer())
+        .await
+        .expect("the user's steer is offered to the working Turn")
+        .fail("not now");
+    read_session_until(
+        &crate::support::loopback_client(),
+        &descriptor,
+        begun,
+        "the user's steer is refused",
+        |snapshot| {
+            snapshot
+                .prompts
+                .iter()
+                .any(|prompt| prompt.refused_in.is_some())
+        },
+    )
+    .await;
+    let codex = sidekick.hosted.runtimes[1].clone();
+    let release = codex.block_next_skill_discovery();
+    codex.invalidate_skill_catalog();
+    completes(&begun_provider, FIXED).await;
+    sidekick
+        .steered("the Sidekick's Turn is reported, its Watch running")
+        .await;
+    read_session_until(
+        &crate::support::loopback_client(),
+        &descriptor,
+        begun,
+        "the Session works on, owed the next Turn",
+        |snapshot| {
+            snapshot.turns.len() == 1
+                && snapshot.turns[0].status == TurnStatus::Completed
+                && snapshot.session.working_since.is_some()
+        },
+    )
+    .await;
+
+    let interrupted = acted(
+        &mut sidekick.client,
+        "interrupt_session",
+        json!({ "session_id": begun }),
+    )
+    .await;
+    assert_eq!(
+        interrupted["outcome"],
+        json!("stopped_work"),
+        "{interrupted}"
+    );
+    read_session_until(
+        &crate::support::loopback_client(),
+        &descriptor,
+        begun,
+        "the user's steer is withdrawn",
+        |snapshot| snapshot.session.working_since.is_none(),
+    )
+    .await;
+    let _ = release.send(());
+
+    begun_provider
+        .emit_and_wait_until_observed(ProviderEvent::WatchSettled {
+            watch_id: shaman::provider::ProviderWatchId::new("tests"),
+            outcome: shaman::provider::ProviderWatchOutcome::Completed,
+            summary: None,
+            woke_agent: false,
+        })
+        .await;
+    let ended = sidekick
+        .steered("the Watch's ending is told, the interrupt having stopped none")
+        .await;
+    assert!(ended.contains("ended without waking its Agent"), "{ended}");
+
+    sidekick
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
