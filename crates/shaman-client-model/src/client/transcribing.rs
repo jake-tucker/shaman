@@ -16,8 +16,9 @@ use crate::{
 
 impl ClientModel {
     /// The rows the open Session's Transcript is drawn as, in reading order,
-    /// with the Prompts not yet delivered at the foot: one a unit, each with
-    /// its key and revision (see [`TranscriptRows`]). They are kept, and read
+    /// with the Prompts not yet delivered at the foot: one a unit, but for a
+    /// Turn Fold standing open, which is one with the work it opens onto, each
+    /// with its key and revision (see [`TranscriptRows`]). They are kept, and read
     /// again only once the Transcript, the reader's disclosure of it or those
     /// Prompts move. `None` until the Session the main view has open has
     /// landed.
@@ -50,6 +51,33 @@ impl ClientModel {
                     index,
                 )
                 .map(|unit| read(&unit))
+        })
+        .flatten()
+    }
+
+    /// Reads the units the row at `index` of [`Self::transcript_rows`] draws,
+    /// in reading order, found by their places without walking the
+    /// Transcript again: one, or a Turn Fold standing open and the units it
+    /// opens onto.
+    pub fn read_transcript_row<T>(
+        &self,
+        index: usize,
+        read: impl FnOnce(&[TranscriptUnit<'_>]) -> T,
+    ) -> Option<T> {
+        let units = self.transcript_rows()?.get(index)?.units();
+        self.reading_transcript(|snapshot, _, provisional, disclosure| {
+            let units = units
+                .map(|at| {
+                    self.transcript_plan.unit(
+                        self.transcript_generation,
+                        snapshot,
+                        provisional,
+                        disclosure,
+                        at,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(read(&units))
         })
         .flatten()
     }

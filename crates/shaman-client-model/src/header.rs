@@ -42,6 +42,26 @@ impl ClientModel {
         Some(self.header_of(&open.reference()?.origin, open.snapshot()?))
     }
 
+    /// The Title the listing gives the Session the main view is carried
+    /// into, each run of whitespace in it one space, while it is on its way
+    /// or failed to open: what names it before anything of it has been read.
+    /// None once it has arrived, where its header names it, on the Landing,
+    /// and where the listing holds no Title for it.
+    pub fn listed_title(&self) -> Option<String> {
+        let open = self.open();
+        if open.snapshot().is_some() {
+            return None;
+        }
+        let title = self
+            .sidebar()
+            .listed_session(open.route()?)?
+            .title()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!title.is_empty()).then_some(title)
+    }
+
     /// The header of `snapshot`, a Session of `origin`'s: the open Session's,
     /// or the one a Provisional Session claims, drawn from its claim.
     pub fn header_of<'a>(
@@ -134,6 +154,59 @@ mod tests {
             crate::entrance::ReaderAct::OpenSession(on_its_way),
         );
         assert!(model.session_header().is_none());
+    }
+
+    #[test]
+    fn a_session_on_its_way_is_named_by_the_title_its_listing_gives_it_until_it_arrives() {
+        let session = snapshot();
+        let mut model = model();
+        let sidebar = model.sidebar_mut();
+        sidebar.ask_for_sessions();
+        let summary = shaman_protocol::SessionSummary {
+            checkout_state: None,
+            session: session.session.clone(),
+            title: "  Draw\tthe band ".to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: shaman_protocol::SessionTimestamp(1_000),
+            updated_at: shaman_protocol::SessionTimestamp(2_000),
+        };
+        for request in sidebar.take_listing_requests() {
+            sidebar.load(
+                &request,
+                vec![shaman_protocol::SessionListItem::Readable(Box::new(
+                    summary.clone(),
+                ))],
+            );
+        }
+        assert_eq!(model.listed_title(), None, "nothing is on its way");
+        let reference = model.in_outlook(session.session.id);
+        act(
+            &mut model,
+            crate::entrance::ReaderAct::OpenSession(reference),
+        );
+        assert_eq!(model.listed_title().as_deref(), Some("Draw the band"));
+        apply(
+            &mut model,
+            ClientEvent::SessionAttachFailed(crate::session::AttachFailure::other("gone")),
+        );
+        assert_eq!(
+            model.listed_title().as_deref(),
+            Some("Draw the band"),
+            "an open that failed is named still"
+        );
+        apply(
+            &mut model,
+            ClientEvent::SessionAttached {
+                snapshot: Box::new(session),
+                moment: moment(),
+            },
+        );
+        assert_eq!(model.listed_title(), None, "arrived, its header names it");
     }
 
     #[test]

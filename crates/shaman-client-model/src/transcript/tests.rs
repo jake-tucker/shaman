@@ -118,6 +118,9 @@ enum Entry {
     /// A Message a Sidekick sent on the user's behalf from its Session.
     SidekickMessage(SessionId),
     Command(&'static str, ActivityStatus),
+    ToolCall(&'static str),
+    /// A File Change editing each of the files named.
+    Edit(&'static [&'static str]),
     Reasoning(&'static str),
     Error(&'static str),
     /// A Subagent's row, leading into its child Session.
@@ -206,6 +209,32 @@ impl Entry {
                 output: format!("{command} printed this"),
                 output_truncated: false,
                 exit_status: None,
+            }),
+            Self::ToolCall(name) => Built::Activity(Activity::ToolCall {
+                id: ActivityId::new(),
+                turn_id,
+                status: ActivityStatus::Completed,
+                name: name.to_owned(),
+                server: None,
+                input: String::new(),
+                input_truncated: false,
+                output: String::new(),
+                output_truncated: false,
+                omitted_parts: 0,
+                pictures: Vec::new(),
+            }),
+            Self::Edit(paths) => Built::Activity(Activity::FileChange {
+                id: ActivityId::new(),
+                turn_id,
+                status: ActivityStatus::Completed,
+                changes: paths
+                    .iter()
+                    .map(|path| shaman_protocol::FileChange::Update {
+                        path: root().join(path),
+                        moved_to: None,
+                    })
+                    .collect(),
+                diff_summary: None,
             }),
             Self::Reasoning(title) => Built::Activity(Activity::Reasoning {
                 id: ActivityId::new(),
@@ -473,6 +502,61 @@ fn a_settled_turn_folds_its_work_behind_a_marker_between_question_and_answer() {
                 expanded: false
             })),
         ]
+    );
+}
+
+#[test]
+fn a_turn_folds_marker_counts_the_work_it_stands_for_open_or_shut() {
+    let snapshot = session(
+        TurnStatus::Completed,
+        vec![
+            Entry::User("Build it"),
+            Entry::ToolCall("read_file"),
+            Entry::Command("cargo build", ActivityStatus::Completed),
+            Entry::Reasoning("Which test?"),
+            Entry::Edit(&["src/main.rs", "src/lib.rs"]),
+            Entry::Command("cargo test", ActivityStatus::Failed),
+            Entry::Agent("It builds."),
+        ],
+    );
+    let mut view = View::opening_at(GroupPosture::Collapsed);
+    let turn_id = snapshot.turns[0].id;
+    let planner = TranscriptPlanner::default();
+    let marker = |view: &View| {
+        planner
+            .units(0, &snapshot, &[], view.disclosure())
+            .into_iter()
+            .find_map(|unit| match unit {
+                TranscriptUnit::TurnFold(marker) => Some(marker),
+                _ => None,
+            })
+            .expect("the settled Turn has its marker")
+    };
+
+    let shut = marker(&view);
+    assert_eq!(
+        shut.counted(),
+        "Worked for 3s · 1 tool · 2 commands · 1 edit",
+        "kind by kind, an edit of two files one edit, and Reasoning no work"
+    );
+    assert_eq!(
+        shut.spoken(),
+        "Worked for 3 seconds, 1 tool, 2 commands, 1 edit"
+    );
+    assert_eq!(
+        shut.label(),
+        "Worked for 3s",
+        "the TUI's marker counts nothing"
+    );
+
+    view.turns.toggle(turn_id);
+    assert_eq!(marker(&view).work, shut.work, "open, it counts the same");
+
+    view.settings.tool_call_visibility = shaman_protocol::ToolCallVisibility::Hidden;
+    assert_eq!(
+        marker(&view).counted(),
+        "Worked for 3s · 2 commands · 1 edit",
+        "a Tool Call the reader hides is not counted"
     );
 }
 

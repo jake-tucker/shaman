@@ -1,9 +1,11 @@
-//! The rows a Client draws a Transcript as: one a unit, in reading order,
-//! each with its unit's key and a revision that moves exactly when anything
-//! the unit holds does. They are kept in the model beside the plan they are
-//! read from, so a Client that builds only the rows in view (a virtual list)
-//! asks for a row by its place and finds its key, its revision and its unit
-//! without walking the Transcript again.
+//! The rows a Client draws a Transcript as, in reading order: one a unit, but
+//! for a Turn Fold standing open, whose one row holds its marker and the work
+//! it opens onto, so it opens and shuts as one row rather than as rows coming
+//! and going. Each has its first unit's key and a revision that moves exactly
+//! when anything its units hold does. They are kept in the model beside the
+//! plan they are read from, so a Client that builds only the rows in view (a
+//! virtual list) asks for a row by its place and finds its key, its revision
+//! and its units without walking the Transcript again.
 //!
 //! Which rows there are, what each is keyed by and when each must be drawn
 //! again are the model's to say; how tall a row is, where the reader is
@@ -13,9 +15,10 @@ use std::{
     cell::Ref,
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
 };
 
-use shaman_protocol::SessionSnapshot;
+use shaman_protocol::{SessionSnapshot, TurnId};
 
 use super::{
     PendingPrompt, PlanKey, TranscriptDisclosure, TranscriptFolds, TranscriptPlanner,
@@ -23,14 +26,28 @@ use super::{
 };
 use crate::session::EntryRevisions;
 
-/// One row of a Transcript as a Client draws it: the unit it draws, by key,
-/// and that unit's revision.
+/// One row of a Transcript as a Client draws it: the units it draws, by its
+/// first one's key, and their revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TranscriptRow {
-    /// The unit's identity across rebuilds, which is the row's: a unit that
-    /// grows keeps it.
+    /// The identity across rebuilds of the row's first unit, which is the
+    /// row's: a unit that grows keeps it, and a Turn Fold's row is its
+    /// marker's whether it stands open or shut.
     pub key: UnitKey,
     pub revision: RowRevision,
+    /// Where its units begin among the Transcript's units, and how many it
+    /// holds: one, or a Turn Fold standing open and what it opens onto.
+    first: usize,
+    count: usize,
+}
+
+impl TranscriptRow {
+    /// Where the row's units stand among the Transcript's units, in reading
+    /// order: the places [`crate::client::ClientModel::read_transcript_unit`]
+    /// finds each by.
+    pub fn units(&self) -> Range<usize> {
+        self.first..self.first + self.count
+    }
 }
 
 /// What a unit draws from, as one value: a digest of how far each entry it
@@ -126,12 +143,19 @@ impl TranscriptPlanner {
             provisional: provisional_digest(provisional),
         };
         if self.rows.borrow().key != Some(key) {
-            let rows = self
-                .units(generation, snapshot, provisional, disclosure)
-                .iter()
-                .map(|unit| TranscriptRow {
-                    key: unit.key(),
-                    revision: revision_of(unit, generation, revisions, disclosure.folds),
+            let units = self.units(generation, snapshot, provisional, disclosure);
+            let rows = spans(&units)
+                .into_iter()
+                .map(|span| TranscriptRow {
+                    key: units[span.start].key(),
+                    revision: revision_of(
+                        &units[span.clone()],
+                        generation,
+                        revisions,
+                        disclosure.folds,
+                    ),
+                    first: span.start,
+                    count: span.len(),
                 })
                 .collect::<Vec<_>>();
             let mut kept = self.rows.borrow_mut();
@@ -174,17 +198,63 @@ impl TranscriptPlanner {
     }
 }
 
-/// What a unit's revision is read from: everything it draws from, by how far
-/// it has moved.
+/// Which units each row holds, in reading order: each unit a row of its own,
+/// but for a Turn Fold standing open, whose row runs on from its marker to the
+/// last unit its fold disclosed. What stands between them that its fold kept
+/// outside it, a steer or a Route the Turn read on its way, is drawn in that
+/// row where it stands, so the Turn's work opens and shuts as one; a unit
+/// past the next Turn's marker never is.
+fn spans(units: &[TranscriptUnit<'_>]) -> Vec<Range<usize>> {
+    let mut spans = Vec::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        let mut end = at + 1;
+        if let TranscriptUnit::TurnFold(marker) = &units[at]
+            && !marker.folded
+        {
+            for (offset, unit) in units[at + 1..].iter().enumerate() {
+                match unit {
+                    TranscriptUnit::TurnFold(_) => break,
+                    TranscriptUnit::TurnMember(inner) if turn_of(inner) == Some(marker.turn_id) => {
+                        end = at + 1 + offset + 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        spans.push(at..end);
+        at = end;
+    }
+    spans
+}
+
+/// The Turn a unit an open Turn Fold disclosed belongs to.
+fn turn_of(unit: &TranscriptUnit<'_>) -> Option<TurnId> {
+    match unit {
+        TranscriptUnit::Message(message, _) => Some(message.turn_id),
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
+            activity.turn_id()
+        }
+        TranscriptUnit::Group { members, .. } => members.first()?.turn_id(),
+        TranscriptUnit::TurnMember(inner) => turn_of(inner),
+        TranscriptUnit::TurnFold(marker) => Some(marker.turn_id),
+        TranscriptUnit::Provisional(_) => None,
+    }
+}
+
+/// What a row's revision is read from: everything its units draw from, by how
+/// far it has moved.
 fn revision_of(
-    unit: &TranscriptUnit<'_>,
+    units: &[TranscriptUnit<'_>],
     generation: u64,
     revisions: &EntryRevisions,
     folds: &TranscriptFolds,
 ) -> RowRevision {
     let mut hasher = std::hash::DefaultHasher::new();
     generation.hash(&mut hasher);
-    hash_unit(unit, revisions, folds, &mut hasher);
+    for unit in units {
+        hash_unit(unit, revisions, folds, &mut hasher);
+    }
     RowRevision(hasher.finish())
 }
 

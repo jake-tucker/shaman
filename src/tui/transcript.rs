@@ -117,7 +117,9 @@ const FOLDED_FILE_CHANGE_PATHS: usize = 4;
 const SUPERSEDED_LABEL: &str = "Passed over";
 
 pub(super) use shaman_client_model::transcript::humanized_duration;
-use shaman_client_model::transcript::{reasoning_header, reasoning_label, work_counts};
+use shaman_client_model::transcript::{
+    CutShort, SettledTally, reasoning_header, reasoning_label, running_member, work_counts,
+};
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
 /// A kind of Provider stream Shaman stores under a cap. The kind decides what a
@@ -2820,16 +2822,6 @@ fn render_group(
     }
 }
 
-/// The member a work Group's header names while the run works: the latest
-/// one still running, which is where the run is now.
-fn running_member<'a>(members: &[&'a Activity]) -> Option<&'a Activity> {
-    members
-        .iter()
-        .rev()
-        .copied()
-        .find(|member| member.status() == Some(crate::protocol::ActivityStatus::Active))
-}
-
 /// The one-line account of a command or Tool Call a work Group's header gives
 /// for its running member: the command, or the Tool and its input, exactly as
 /// the member's own row leads with them, cut at the first line break. Empty
@@ -2872,56 +2864,38 @@ fn member_summary(member: &Activity, workspace: &Path) -> String {
     }
 }
 
-/// How many members of a Group settled short of success, told apart the way
-/// ADR 0039 tells them apart: the ones that went wrong, and the ones a stop cut
-/// off. A Group's Marker and the counts its header ends on both read this, so
-/// every sort of Group reports its members' outcomes alike.
-struct SettledTally {
-    failed: usize,
-    stopped: usize,
-}
-
-impl SettledTally {
-    fn of(members: &[&Activity]) -> Self {
-        use crate::protocol::ActivityStatus;
-
-        let count = |status| {
-            members
-                .iter()
-                .filter(|member| member.status() == Some(status))
-                .count()
-        };
-        Self {
-            failed: count(ActivityStatus::Failed),
-            stopped: count(ActivityStatus::Interrupted),
-        }
-    }
-
-    /// The Marker a settled Group wears for how its members settled: the
-    /// failure × if any failed, otherwise the warning × a stopped Subagent
-    /// wears if any was stopped, otherwise `None`, leaving the kind its own
-    /// success Marker.
-    fn cut_short_marker(&self, theme: &Theme) -> Option<(&'static str, Style)> {
-        if self.failed > 0 {
-            Some(("× ", theme.feedback.error))
-        } else if self.stopped > 0 {
-            Some(("× ", theme.feedback.warning))
-        } else {
-            None
-        }
-    }
+/// How the TUI draws a Group's members settling short of success: the
+/// Marker a settled Group wears for the worst of them, and each count its
+/// header ends on in the style of the outcome it counts. Which members those
+/// are, and the words, are the model's ([`SettledTally`]).
+trait CutShortStyle {
+    /// The failure × if any failed, otherwise the warning × a stopped
+    /// Subagent wears if any was stopped, otherwise `None`, leaving the kind
+    /// its own success Marker.
+    fn cut_short_marker(&self, theme: &Theme) -> Option<(&'static str, Style)>;
 
     /// The counts a settled Group's header reports, each in the style of the
     /// outcome it counts, leaving out any that are zero.
-    fn counts(&self, theme: &Theme) -> Vec<(String, Style)> {
-        [
-            (self.failed, "failed", theme.feedback.error),
-            (self.stopped, "stopped", theme.feedback.warning),
-        ]
-        .into_iter()
-        .filter(|(members, ..)| *members > 0)
-        .map(|(members, word, style)| (format!("{members} {word}"), style))
-        .collect()
+    fn styled_counts(&self, theme: &Theme) -> Vec<(String, Style)>;
+}
+
+fn cut_short_style(way: CutShort, theme: &Theme) -> Style {
+    match way {
+        CutShort::Failed => theme.feedback.error,
+        CutShort::Stopped => theme.feedback.warning,
+    }
+}
+
+impl CutShortStyle for SettledTally {
+    fn cut_short_marker(&self, theme: &Theme) -> Option<(&'static str, Style)> {
+        self.worst().map(|way| ("× ", cut_short_style(way, theme)))
+    }
+
+    fn styled_counts(&self, theme: &Theme) -> Vec<(String, Style)> {
+        self.counts()
+            .into_iter()
+            .map(|(way, count)| (count, cut_short_style(way, theme)))
+            .collect()
     }
 }
 
@@ -2971,7 +2945,7 @@ fn render_work_group(
             theme.text.subdued,
         ));
     } else {
-        for (count, style) in tally.counts(theme) {
+        for (count, style) in tally.styled_counts(theme) {
             row.push(SlotText::new(" · ", theme.text.subdued));
             row.push(SlotText::new(count, style));
         }
@@ -3063,7 +3037,7 @@ fn render_reasoning_group(
             format!("{} steps", members.len()),
             theme.action.primary,
         ));
-        for (count, count_style) in tally.counts(theme) {
+        for (count, count_style) in tally.styled_counts(theme) {
             header_line.spans.push(StyledSpan::text(" · ", style));
             header_line.spans.push(StyledSpan::text(count, count_style));
         }

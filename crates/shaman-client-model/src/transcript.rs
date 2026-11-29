@@ -637,10 +637,11 @@ impl SettledTurn {
 }
 
 /// The marker one settled Turn's fold stands as: which Turn it speaks for, how
-/// that Turn settled, how long it took to get there, and whether its fold is
-/// closed as drawn. The marker outlives the fold closing, because it is the row
-/// the reader clicks in both directions — folded it stands for the work, and
-/// expanded it heads the work it opened onto.
+/// that Turn settled, how long it took to get there, what work it stands for,
+/// and whether its fold is closed as drawn. The marker outlives the fold
+/// closing, because it is the row the reader clicks in both directions —
+/// folded it stands for the work, and expanded it heads the work it opened
+/// onto.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TurnMarker {
     pub turn_id: TurnId,
@@ -648,19 +649,65 @@ pub struct TurnMarker {
     /// How long the Turn ran, or `None` when it is missing either of its
     /// timestamps — which is every Turn stored before Shaman recorded them.
     pub duration_ms: Option<u64>,
+    /// The work the fold covers, kind by kind: what the reader is shown of
+    /// the Turn's commands, Tool Calls and File Changes, open or shut.
+    pub work: WorkTally,
     pub folded: bool,
 }
 
 impl TurnMarker {
     /// The marker a Turn would stand as, or `None` while it is still Active:
-    /// a marker only ever speaks for a Turn that has settled.
+    /// a marker only ever speaks for a Turn that has settled. What work it
+    /// covers is counted as its fold is decided.
     fn of(turn: &Turn, folded: bool) -> Option<Self> {
         SettledTurn::of(turn.status).map(|outcome| Self {
             turn_id: turn.id,
             outcome,
             duration_ms: turn_duration_ms(turn),
+            work: WorkTally::default(),
             folded,
         })
+    }
+}
+
+/// How many Activities of each kind a work Group or a Turn Fold counts, in
+/// the order its marker names them. Each count is of Activities, so a File
+/// Change over several files is one.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct WorkTally {
+    tool_calls: u32,
+    commands: u32,
+    file_changes: u32,
+}
+
+impl WorkTally {
+    /// The tally of `activities`, leaving out every one that is no work.
+    pub fn of<'a>(activities: impl IntoIterator<Item = &'a Activity>) -> Self {
+        let mut tally = Self::default();
+        for activity in activities {
+            tally.add(activity);
+        }
+        tally
+    }
+
+    /// Counts `activity`, where it is work.
+    fn add(&mut self, activity: &Activity) {
+        let count = match WorkKind::of(activity) {
+            Some(WorkKind::ToolCall) => &mut self.tool_calls,
+            Some(WorkKind::Command) => &mut self.commands,
+            Some(WorkKind::FileChange) => &mut self.file_changes,
+            None => return,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    /// How many of `kind` it counts.
+    pub const fn count(self, kind: WorkKind) -> usize {
+        (match kind {
+            WorkKind::ToolCall => self.tool_calls,
+            WorkKind::Command => self.commands,
+            WorkKind::FileChange => self.file_changes,
+        }) as usize
     }
 }
 
@@ -953,7 +1000,7 @@ impl TurnFolding {
         let mut disclosed = vec![false; snapshot.transcript.len()];
         let mut markers = HashMap::new();
         for (turn_id, positions) in positions {
-            let turn_marker = settled[&turn_id];
+            let mut turn_marker = settled[&turn_id];
             let role_at = |position: usize| entries[position].map(|entry| entry.role);
             let final_agent_message = positions
                 .iter()
@@ -995,6 +1042,11 @@ impl TurnFolding {
                 hidden[position] = turn_marker.folded;
                 disclosed[position] = !turn_marker.folded;
                 marker.get_or_insert(position);
+                if let Some(TranscriptEntry::Activity(_, activity)) =
+                    content.entry(&snapshot.transcript[position])
+                {
+                    turn_marker.work.add(activity);
+                }
             }
             if let Some(position) = marker {
                 // The marker stands where the hidden work happened, but never
@@ -1555,4 +1607,7 @@ mod tests;
 mod words;
 
 pub use rows::{KeysVersion, RowRevision, TranscriptRow, TranscriptRows};
-pub use words::{humanized_duration, reasoning_header, reasoning_label, work_counted, work_counts};
+pub use words::{
+    CutShort, SettledTally, humanized_duration, reasoning_header, reasoning_label, running_member,
+    spoken_duration, work_counted, work_counts,
+};
