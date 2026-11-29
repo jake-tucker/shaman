@@ -44,11 +44,14 @@ pub(crate) fn read_first(candidates: &[PathBuf]) -> Result<ReadPicture, PictureN
     })
 }
 
-/// Whether `path` names a device or a pipe as Windows reads one, which is
-/// never a regular file and which even looking at would open: anything in
-/// its namespace of devices, `\\.\…` or a `\\?\` that names no drive, and a
-/// file named as a legacy device is, `NUL.png` or `docs\COM1.png`, in any
-/// directory. So it is passed over unlooked at.
+/// Whether `path` names a device, a pipe or a stream as Windows reads one,
+/// none of them a regular file, and a device or a pipe one that even looking
+/// at would open: anything in its namespace of devices, `\\.\…` or a `\\?\`
+/// that names no drive; a file named as a legacy device is, `NUL.png`,
+/// `docs\COM1.png` or `COM1:a.png`, in any directory; and any file name
+/// holding a `:`, which no regular file's does: what follows it is a stream
+/// of the file before it, `chart.png:hidden`, or, before Windows 11, ends a
+/// device's name. So it is passed over unlooked at.
 #[cfg(windows)]
 fn names_a_device(path: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -61,15 +64,16 @@ fn names_a_device(path: &Path) -> bool {
         || path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(is_a_legacy_device_name)
+            .is_some_and(|name| name.contains(':') || is_a_legacy_device_name(name))
 }
 
 /// Whether a file named `name` is one of the devices Windows keeps a name
-/// for in every directory, whatever follows its first dot.
+/// for in every directory, whatever follows the first `.` or `:` that ends
+/// it.
 #[cfg(any(windows, test))]
 fn is_a_legacy_device_name(name: &str) -> bool {
     let stem = name
-        .split('.')
+        .split(['.', ':'])
         .next()
         .unwrap_or_default()
         .trim_end_matches(' ')
@@ -232,6 +236,9 @@ mod tests {
         }
         assert!(names_a_device(Path::new(r"C:\work\docs\COM1.png")));
         assert!(names_a_device(Path::new(r"C:\work\NUL.png")));
+        assert!(names_a_device(Path::new(r"C:\work\docs\COM1:a.png")));
+        assert!(names_a_device(Path::new(r"C:\work\docs\CON:a.png")));
+        assert!(names_a_device(Path::new(r"C:\work\chart.png:hidden")));
         assert!(!names_a_device(Path::new(r"\\?\C:\Users\a.png")));
         assert!(!names_a_device(Path::new(r"C:\Users\a.png")));
     }
@@ -245,6 +252,9 @@ mod tests {
             "lpt9.tar.png",
             "CON .png",
             "COM¹.png",
+            "COM1:a.png",
+            "NUL:x.png",
+            "con:",
         ] {
             assert!(is_a_legacy_device_name(name), "{name}");
         }

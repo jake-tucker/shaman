@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The most bytes one image may carry: the tightest limit any hosted Provider
-/// publishes. A Server refuses an upload past it, and a Client a fetched
-/// Attachment past it.
+/// publishes. A Server refuses an upload past it, and a Prompt binding stored
+/// bytes past it. A Client fetching by the Attachment's route reads up to
+/// [`crate::MAX_PICTURE_BYTES`], since a Picture comes by the same route.
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 
 /// The route an Attachment is uploaded to, relative to the Session API.

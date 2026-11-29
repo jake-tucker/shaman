@@ -80,14 +80,20 @@ pub(crate) fn create_dir_beneath(root: &Path, name: &str) -> io::Result<PathBuf>
 /// The path `path` names: beneath `home` where it begins with `~`, and as it
 /// is spelled otherwise. `None` for one beginning with `~` where no home is
 /// known, or naming another user's, which is never this Server's to read. A
-/// Workspace Root, a Clone's destination and a name a Message gives a
-/// picture are all read so.
+/// Workspace Root and a Clone's destination are read so.
 pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
-    match Path::new(path).strip_prefix("~") {
-        Ok(beneath_home) => Some(home?.join(beneath_home)),
-        Err(_) if path.starts_with('~') => None,
-        Err(_) => Some(PathBuf::from(path)),
+    if !path.starts_with('~') {
+        return Some(PathBuf::from(path));
     }
+    Some(home?.join(beneath_home(path)?))
+}
+
+/// What a path beginning with `~` names beneath the home: what follows the
+/// `~` and its separator. `None` for one naming another user's home, `~user`,
+/// or not beginning with `~` at all. A name a Message gives a picture is
+/// read from the home so.
+pub(crate) fn beneath_home(path: &str) -> Option<&Path> {
+    Path::new(path).strip_prefix("~").ok()
 }
 
 /// The bytes `text` spells with each `%` and two hex digits read as the byte

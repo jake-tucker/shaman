@@ -27,9 +27,10 @@
 //!   reading its files one after another, each read on a thread of its own
 //!   so that no read, however long it is held, holds up the runtime or the
 //!   process's exit. A read still running when its Message's time is out is
-//!   left to finish where it stands; while
-//!   [`MAX_PICTURE_READS_LEFT_RUNNING`] are, no new read begins, and an image
-//!   that would have been read could not be.
+//!   left to finish where it stands, and the Log is told. At most
+//!   [`MAX_PICTURE_READS_AT_ONCE`] reads run at once, stuck or not; while
+//!   that many do, no new read begins, an image that would have been read
+//!   could not be, and the Log is told once each time they fill.
 //!
 //! An image not kept says why, an image naming another user's home or a
 //! file on another host among them, which could not be read. A link or a
@@ -46,8 +47,8 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -77,10 +78,12 @@ pub(crate) const MESSAGE_PICTURE_READING: Duration = Duration::from_secs(5);
 /// How many Messages have their pictures read at once.
 pub(crate) const MESSAGE_PICTURE_READINGS_AT_ONCE: usize = 4;
 
-/// How many reads left running past their Message's time may be out before
-/// no new read begins: as many as Messages are read at once, so a mount gone
-/// quiet holds a bounded number of threads however many Messages name it.
-pub(crate) const MAX_PICTURE_READS_LEFT_RUNNING: usize = MESSAGE_PICTURE_READINGS_AT_ONCE;
+/// The most reads running on their own threads at once, stuck past their
+/// Message's time or not, so a mount gone quiet holds at most this many
+/// threads however many Messages name it. Twice as many as Messages are read
+/// at once, each reading one file at a time, so as many reads stuck as that
+/// still leave each Message read at once its own.
+pub(crate) const MAX_PICTURE_READS_AT_ONCE: usize = 2 * MESSAGE_PICTURE_READINGS_AT_ONCE;
 
 /// An Agent's Message that has just stopped being written, as the Session
 /// store hands it over to have its pictures read.
@@ -104,7 +107,7 @@ pub(crate) struct MessagePictureReader {
     home: Option<PathBuf>,
     within: Duration,
     at_once: Arc<Semaphore>,
-    left_running: ReadsLeftRunning,
+    reads: ReadThreads,
 }
 
 impl MessagePictureReader {
@@ -120,7 +123,7 @@ impl MessagePictureReader {
             home,
             within,
             at_once: Arc::new(Semaphore::new(MESSAGE_PICTURE_READINGS_AT_ONCE)),
-            left_running: ReadsLeftRunning::new(MAX_PICTURE_READS_LEFT_RUNNING),
+            reads: ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
         }
     }
 
@@ -151,7 +154,7 @@ impl MessagePictureReader {
             &message.content,
             &places,
             time_out_after(self.within),
-            &self.left_running,
+            &self.reads,
             files::read_first,
         )
         .await;
@@ -172,78 +175,97 @@ impl MessagePictureReader {
     }
 }
 
-/// The reads still running past their Message's time, and how many may be
-/// before no new read begins.
+/// The reads running on their own threads, and how many may be at once.
 #[derive(Clone, Debug)]
-struct ReadsLeftRunning {
+struct ReadThreads {
     limit: usize,
     running: Arc<AtomicUsize>,
+    /// Whether a read was refused for want of room since there was last
+    /// room, so the Log is told once each time the reads fill.
+    full: Arc<AtomicBool>,
 }
 
-impl ReadsLeftRunning {
+impl ReadThreads {
     fn new(limit: usize) -> Self {
         Self {
             limit,
             running: Arc::default(),
+            full: Arc::default(),
         }
     }
 
-    fn are_too_many(&self) -> bool {
-        self.running.load(Ordering::SeqCst) >= self.limit
+    /// Takes room for one more read, where there is any.
+    fn begin(&self) -> bool {
+        let began = self
+            .running
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |running| {
+                (running < self.limit).then_some(running + 1)
+            })
+            .is_ok();
+        if !began && !self.full.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                reads = self.limit,
+                "as many reads of a Message's pictures are running as may be, held past their \
+                 Messages' time; no other begins until one finishes, and each image that would \
+                 have been read until then could not be"
+            );
+        }
+        began
+    }
+
+    /// Gives back the room a finished read took.
+    fn finish(&self) {
+        let before = self.running.fetch_sub(1, Ordering::SeqCst);
+        if before <= self.limit {
+            self.full.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
     }
 }
 
-/// Where one read on its thread stands, as its Message's time running out
-/// and the read finishing each find it.
-#[derive(Default)]
-struct ReadStanding {
-    finished: bool,
-    left_running: bool,
-}
-
-/// Reads `candidates` with `read` on a thread of its own, until `time_out`
-/// says the Message's time is out; `None` where it was first, and a read
-/// still running then is left to finish, counted among `left_running` until
-/// it does.
+/// Reads `candidates` with `read` on a thread of its own, holding room among
+/// `reads` until it finishes, until `time_out` says the Message's time is
+/// out; `None` where the time ran out first, and the read is then left to
+/// finish where it stands. Could not be read where there is no room.
 async fn read_on_its_own_thread<R>(
     candidates: Vec<PathBuf>,
     read: R,
     time_out: std::pin::Pin<&mut impl Future<Output = ()>>,
-    left_running: &ReadsLeftRunning,
+    reads: &ReadThreads,
 ) -> Option<Result<files::ReadPicture, PictureNotKept>>
 where
     R: Fn(&[PathBuf]) -> Result<files::ReadPicture, PictureNotKept> + Send + 'static,
 {
-    let standing = Arc::new(Mutex::new(ReadStanding::default()));
+    if !reads.begin() {
+        return Some(Err(PictureNotKept::Unreadable));
+    }
     let (answer, answered) = oneshot::channel();
     let spawned = {
-        let standing = standing.clone();
-        let running = left_running.running.clone();
+        let reads = reads.clone();
         std::thread::Builder::new()
             .name("shaman-picture-read".to_owned())
             .spawn(move || {
                 let outcome = read(&candidates);
-                let mut standing = standing.lock().expect("a read's standing is not poisoned");
-                standing.finished = true;
-                if standing.left_running {
-                    running.fetch_sub(1, Ordering::SeqCst);
-                }
-                drop(standing);
+                reads.finish();
                 let _ = answer.send(outcome);
             })
     };
     if spawned.is_err() {
+        reads.finish();
         return Some(Err(PictureNotKept::Unreadable));
     }
     tokio::select! {
         // A read answering as the time runs out is past its time.
         biased;
         () = time_out => {
-            let mut standing = standing.lock().expect("a read's standing is not poisoned");
-            if !standing.finished {
-                standing.left_running = true;
-                left_running.running.fetch_add(1, Ordering::SeqCst);
-            }
+            tracing::warn!(
+                running = reads.running.load(Ordering::SeqCst),
+                "a read of a Message's picture is left running past the Message's time"
+            );
             None
         }
         outcome = answered => Some(outcome.unwrap_or(Err(PictureNotKept::Unreadable))),
@@ -279,12 +301,12 @@ struct ReadMessage {
 
 /// Reads the names `content` gives pictures from `places`, each with `read`,
 /// until `time_out` says the Message's time is out, under the limits on one
-/// Message, beginning no read while too many are `left_running`.
+/// Message, each read taking room among `reads`.
 async fn read_message<R>(
     content: &str,
     places: &Places,
     time_out: impl Future<Output = ()>,
-    left_running: &ReadsLeftRunning,
+    reads: &ReadThreads,
     read: R,
 ) -> ReadMessage
 where
@@ -310,9 +332,8 @@ where
                 timed_out = true;
                 Err(PictureNotKept::Unreadable)
             }
-            Some(_) if left_running.are_too_many() => Err(PictureNotKept::Unreadable),
             Some(candidates) => {
-                read_on_its_own_thread(candidates, read.clone(), time_out.as_mut(), left_running)
+                read_on_its_own_thread(candidates, read.clone(), time_out.as_mut(), reads)
                     .await
                     .unwrap_or_else(|| {
                         timed_out = true;

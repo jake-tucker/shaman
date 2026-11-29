@@ -20,9 +20,12 @@
 //! one climbing above that share's root. The Server alone interprets a name,
 //! by its own platform's paths: on Windows a `\` is a separator as `/` is,
 //! `~\…` is the home as `~/…` is, a `file:` URL's `/C:/…` is the drive's path
-//! `C:/…`, and a UNC path, `\\host\share\…`, `//host/share/…` or
-//! `\\?\UNC\…`, is on a host. Elsewhere a path opening `//` is the root's,
-//! as POSIX systems read it, and is on none.
+//! `C:/…`, a name opening with two separators, a UNC path such as
+//! `\\host\share\…` or `//host/share/…` or any verbatim or device path, is
+//! spelt as on a host, and a drive with no root, `C:docs\a.png`, names no
+//! file, since only the Server process's own current directory could give
+//! it a meaning. Elsewhere a path opening `//` is the root's, as POSIX
+//! systems read it, and is on none.
 
 use std::path::{Path, PathBuf, is_separator};
 
@@ -49,17 +52,20 @@ pub(crate) enum Reading {
     /// home where none is known, a file on a host it is spelt as being on,
     /// or one climbing off the host its place is on.
     Refused,
-    /// It names no file: an address on the web, another scheme, or a name
-    /// with no directory.
+    /// It names no file: an address on the web, another scheme, a name
+    /// with no directory, or on Windows a drive with no root.
     NoFile,
 }
 
 /// How `name` is read against `places`.
 pub(crate) fn reading(name: &str, places: &Places) -> Reading {
+    let bases = std::iter::once(places.execution_directory.as_path())
+        .chain(places.worktree_root.as_deref())
+        .collect::<Vec<_>>();
     if let Some(scheme) = scheme(name) {
         return if scheme.eq_ignore_ascii_case("file") {
             file_url_path(&name[scheme.len() + 1..])
-                .map_or(Reading::Refused, |path| places.paths_for(&[path]))
+                .map_or(Reading::Refused, |path| read_from(&bases, &[path]))
         } else {
             Reading::NoFile
         };
@@ -69,67 +75,114 @@ pub(crate) fn reading(name: &str, places: &Places) -> Reading {
         .chain(decoded(name).filter(|decoded| decoded != name))
         .collect::<Vec<_>>();
     if name.starts_with('~') {
-        let Some(paths) = written
-            .iter()
-            .map(|written| crate::paths::expand_home(written, places.home.as_deref()))
-            .collect::<Option<Vec<_>>>()
-        else {
+        // What follows `~` and its separator, read from the home; `~user`
+        // names another user's, which is never read.
+        let (Some(home), Some(beneath_home)) = (
+            places.home.as_deref(),
+            written
+                .iter()
+                .map(|written| {
+                    crate::paths::beneath_home(written)?
+                        .to_str()
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>(),
+        ) else {
             return Reading::Refused;
         };
-        return kept(
-            paths
-                .into_iter()
-                .filter(|path| !climbs_off_its_host(path))
-                .collect(),
-        );
+        return read_from(&[home], &beneath_home);
     }
     if !name.chars().any(is_separator) {
         return Reading::NoFile;
     }
-    places.paths_for(&written)
+    read_from(&bases, &written)
 }
 
-impl Places {
-    /// How `written` is read: each where it stands where it is absolute, but
-    /// for one spelt as a path on a host, and otherwise from the Execution
-    /// Directory and then from the Worktree's root, but for one climbing off
-    /// the host either stands on.
-    fn paths_for(&self, written: &[String]) -> Reading {
-        let mut paths = Vec::new();
-        let bases = std::iter::once(self.execution_directory.as_path())
-            .chain(self.worktree_root.as_deref())
-            .collect::<Vec<_>>();
-        for base in bases {
-            for written in written {
-                let path = Path::new(written);
-                let path = if path.is_absolute() {
-                    if is_on_a_host(path) {
-                        continue;
+/// How `written` is read from `bases`: each where it stands where it is
+/// absolute, and otherwise from each base in turn; refused where every way
+/// of reading it is, and naming no file where none names one.
+fn read_from(bases: &[&Path], written: &[String]) -> Reading {
+    let mut paths = Vec::new();
+    let mut refused = false;
+    for base in bases {
+        for written in written {
+            match joined(base, written) {
+                Joined::Read(path) => {
+                    if !paths.contains(&path) {
+                        paths.push(path);
                     }
-                    path.to_path_buf()
-                } else {
-                    let joined = base.join(path);
-                    if climbs_off_its_host(&joined) {
-                        continue;
-                    }
-                    joined
-                };
-                if !paths.contains(&path) {
-                    paths.push(path);
                 }
+                Joined::Refused => refused = true,
+                Joined::NoFile => {}
             }
         }
-        kept(paths)
+    }
+    match (paths.is_empty(), refused) {
+        (false, _) => Reading::From(paths),
+        (true, true) => Reading::Refused,
+        (true, false) => Reading::NoFile,
     }
 }
 
-/// `paths` read; refused where none is left to read.
-fn kept(paths: Vec<PathBuf>) -> Reading {
-    if paths.is_empty() {
-        Reading::Refused
-    } else {
-        Reading::From(paths)
+/// How one spelling of a name is read from one base.
+enum Joined {
+    Read(PathBuf),
+    /// It is spelt as a path on a host, or climbs off the host its base is
+    /// on.
+    Refused,
+    /// It names a drive and no root, which only a process's own current
+    /// directory on that drive could give a meaning to.
+    NoFile,
+}
+
+fn joined(base: &Path, written: &str) -> Joined {
+    if is_spelt_on_a_host(written) {
+        return Joined::Refused;
     }
+    let path = Path::new(written);
+    if is_drive_relative(path) {
+        return Joined::NoFile;
+    }
+    if path.is_absolute() {
+        return Joined::Read(path.to_path_buf());
+    }
+    let joined = base.join(path);
+    if climbs_off_its_host(&joined) {
+        Joined::Refused
+    } else {
+        Joined::Read(joined)
+    }
+}
+
+/// Whether `written` is spelt as a path on a host: on Windows, one opening
+/// with two separators, which is a UNC path, `\\host\share\…` or
+/// `//host/share/…`, or a verbatim or device path such as `\\?\UNC\…`,
+/// `\\.\UNC\…` or `\\?\GLOBALROOT\…`, any of which may reach one; told by
+/// its text, before Windows is asked to read a prefix, since `/\host\…`
+/// reads as none.
+#[cfg(windows)]
+fn is_spelt_on_a_host(written: &str) -> bool {
+    let mut characters = written.chars();
+    characters.next().is_some_and(is_separator) && characters.next().is_some_and(is_separator)
+}
+
+/// Off Windows no spelling names a host: `//host/…` is `/host/…`.
+#[cfg(not(windows))]
+fn is_spelt_on_a_host(_written: &str) -> bool {
+    false
+}
+
+/// Whether `path` names a drive and no root, as `C:docs\a.png` does: on
+/// Windows only.
+#[cfg(windows)]
+fn is_drive_relative(path: &Path) -> bool {
+    use std::path::Component;
+    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root()
+}
+
+#[cfg(not(windows))]
+fn is_drive_relative(_path: &Path) -> bool {
+    false
 }
 
 /// Whether `path` is on a host: on Windows, a UNC path, verbatim or not,
@@ -365,6 +418,11 @@ mod tests {
         );
         // A drive with no directory names no directory.
         assert_eq!(read("C:a.png"), Reading::NoFile);
+        // A drive and no root has a meaning only from the Server's own
+        // current directory on that drive, which is no place the Session
+        // stood.
+        assert_eq!(read(r"C:docs\a.png"), Reading::NoFile);
+        assert_eq!(read("file:///C:docs/a.png"), Reading::NoFile);
     }
 
     /// A name spelt as a path on a host is refused, however it came to be.
@@ -378,8 +436,17 @@ mod tests {
             r"\\localhost\pipe\a.png",
             "file:////server/share/a.png",
             "file://localhost//server/share/a.png",
+            // Its decoded path, `/\\server\share\a.png`, has no prefix to
+            // std, so its spelling is what refuses it.
             "file:///%5C%5Cserver%5Cshare%5Ca.png",
             r"\\server\share\a%20b.png",
+            // Verbatim and device spellings of a share, `Verbatim("unc")`,
+            // `DeviceNS("UNC")` and `Verbatim("GLOBALROOT")` to std, and any
+            // other verbatim path, a drive's among them.
+            r"\\?\unc\server\share\a.png",
+            r"\\.\UNC\server\share\a.png",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\a.png",
+            r"\\?\C:\a.png",
         ] {
             assert_eq!(read(name), Reading::Refused, "{name}");
         }
@@ -439,11 +506,8 @@ mod tests {
             read(r"\other\a.png"),
             from([PathBuf::from(r"\\server\share\other\a.png")])
         );
-        // A drive-relative name is on its drive, and on no host.
-        let Reading::From(on_its_drive) = read(r"C:docs\a.png") else {
-            panic!("a drive-relative name with a directory is read");
-        };
-        assert!(on_its_drive.iter().all(|path| !is_on_a_host(path)));
+        // A drive-relative name is joined to nothing, and names no file.
+        assert_eq!(read(r"C:docs\a.png"), Reading::NoFile);
         // Spelt as on a host, it is refused, even naming this very share.
         for name in [
             r"\\server\share\work\app\docs\a.png",

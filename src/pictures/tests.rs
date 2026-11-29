@@ -74,7 +74,7 @@ async fn read_in(directory: &Path, content: &str) -> ReadMessage {
         content,
         &places_in(directory),
         time_out_after(MESSAGE_PICTURE_READING),
-        &ReadsLeftRunning::new(MAX_PICTURE_READS_LEFT_RUNNING),
+        &ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
         files::read_first,
     )
     .await
@@ -371,7 +371,7 @@ async fn a_messages_files_are_given_their_time_together_and_an_image_unread_by_t
         async {
             let _ = timed_out.await;
         },
-        &ReadsLeftRunning::new(MAX_PICTURE_READS_LEFT_RUNNING),
+        &ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
         reader(&held),
     )
     .await;
@@ -394,22 +394,33 @@ async fn a_messages_files_are_given_their_time_together_and_an_image_unread_by_t
     );
 }
 
-/// A read left running past its Message's time holds a thread, so while as
-/// many as may be are, no Message begins another, and its image could not
-/// be read; once one finishes, reading goes on.
+/// A read left running past its Message's time holds its thread and its
+/// room, so while as many reads run as may, stuck or not, no Message begins
+/// another and its image could not be read; once one finishes, reading goes
+/// on. The Log is told as a read is left running, and once as the reads
+/// fill, however many images they refuse.
 #[tokio::test]
-async fn no_read_begins_while_as_many_reads_as_may_be_are_left_running() {
+async fn no_read_begins_while_as_many_reads_run_as_may_and_the_log_is_told_once() {
     let directory = workspace();
     let places = places_in(directory.path());
-    let left_running = ReadsLeftRunning::new(1);
+    let reads = ReadThreads::new(1);
     let (held, timed_out, open) = HeldRead::new(places.execution_directory.join("stuck/a.png"));
+    let log_path = directory.path().join("reading.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(Arc::new(
+            std::fs::File::create(&log_path).expect("create the Log"),
+        ))
+        .finish();
+    let log = tracing::subscriber::set_default(subscriber);
     let first = read_message(
         "![stuck](stuck/a.png)",
         &places,
         async {
             let _ = timed_out.await;
         },
-        &left_running,
+        &reads,
         reader(&held),
     )
     .await;
@@ -417,29 +428,47 @@ async fn no_read_begins_while_as_many_reads_as_may_be_are_left_running() {
         first.entries[0].reason_not_kept(),
         Some(PictureNotKept::Unreadable)
     );
-    assert!(left_running.are_too_many());
+    assert_eq!(reads.running(), 1, "the stuck read holds its room");
 
     let second = read_message(
-        "![next](next/a.png)",
+        "![next](next/a.png) ![again](again/a.png)",
         &places,
         std::future::pending(),
-        &left_running,
+        &reads,
         reader(&held),
     )
     .await;
     assert_eq!(
-        second.entries[0].reason_not_kept(),
-        Some(PictureNotKept::Unreadable)
+        second
+            .entries
+            .iter()
+            .map(MessagePicture::reason_not_kept)
+            .collect::<Vec<_>>(),
+        [Some(PictureNotKept::Unreadable); 2]
     );
     assert_eq!(
         held.asked.lock().unwrap().len(),
         1,
-        "the second Message's file is never asked for"
+        "the second Message's files are never asked for"
+    );
+    drop(log);
+    let told = std::fs::read_to_string(&log_path).expect("read the Log");
+    assert_eq!(
+        told.matches("is left running past the Message's time")
+            .count(),
+        1,
+        "{told}"
+    );
+    assert_eq!(
+        told.matches("as many reads of a Message's pictures are running as may be")
+            .count(),
+        1,
+        "told once as the reads fill, not for each image refused: {told}"
     );
 
     open.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while left_running.are_too_many() {
+        while reads.running() > 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -449,11 +478,16 @@ async fn no_read_begins_while_as_many_reads_as_may_be_are_left_running() {
         "![next](next/a.png)",
         &places,
         std::future::pending(),
-        &left_running,
+        &reads,
         reader(&held),
     )
     .await;
     assert!(third.entries[0].kept().is_some());
+    assert_eq!(
+        reads.running(),
+        0,
+        "a read that finishes gives its room back"
+    );
 }
 
 #[tokio::test]
@@ -547,8 +581,25 @@ async fn the_fixture_of_every_spelling_is_read_images_first_and_its_links_past_t
         "/tests/fixtures/message_pictures/spellings.md"
     ))
     .expect("read the fixture of Markdown");
-    let read = read_in(root, &markdown).await;
-    let image = |name: &str, outcome| (name.to_owned(), PictureNaming::Image, outcome);
+    // The fixture's absolute paths name the machine's own `/tmp/acme`, which
+    // anything may have left a file in: they are read here from a directory
+    // of the test's own that holds nothing, spelt with `/` and a leading one
+    // on every platform, its spaces percent-encoded, as a `file:` URL's path.
+    let absent = format!(
+        "/{}",
+        root.join("absent")
+            .to_str()
+            .expect("a temporary path is text")
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .replace(' ', "%20")
+    );
+    let rooted = |text: &str| {
+        text.replace("/private/tmp/acme", &absent)
+            .replace("/tmp/acme", &absent)
+    };
+    let read = read_in(root, &rooted(&markdown)).await;
+    let image = |name: &str, outcome| (rooted(name), PictureNaming::Image, outcome);
     let no_file = Err(PictureNotKept::NoFile);
     let mut expected = vec![
         image("design notes/login flow.png", no_file),
