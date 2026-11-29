@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shaman_client_model::checkouts_and_paths::CheckoutsAndPaths;
 use shaman_client_model::notifications::{NotificationCall, NotificationChange};
@@ -229,6 +229,15 @@ impl NotificationPoster {
         state.standing.get(session).map(|entry| entry.call.clone())
     }
 
+    /// The Notification call currently standing for top-level `session`, if any.
+    pub(crate) fn standing_by_session(
+        &self,
+        session: &SessionReference,
+    ) -> Option<NotificationCall> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.standing.get(session).map(|entry| entry.call.clone())
+    }
+
     /// Withdraws every standing Notification from the OS, returning how many posted notifications were removed.
     pub(crate) fn withdraw_all(&self) -> usize {
         let ids = {
@@ -250,19 +259,67 @@ impl NotificationPoster {
         count
     }
 
-    /// Returns a guard that withdraws every standing Notification when dropped, so quitting leaves none behind.
+    /// Returns a guard that withdraws every standing Notification when dropped (fallback for early returns or
+    /// non-fast-exit paths).
     pub(crate) fn withdraw_on_drop(self: &Arc<Self>) -> WithdrawOnDrop {
         WithdrawOnDrop(Arc::clone(self))
     }
 }
 
-/// Drops all standing Notifications when the process exits `main`.
+/// Drops all standing Notifications when the guard goes out of scope.
 pub(crate) struct WithdrawOnDrop(Arc<NotificationPoster>);
 
 impl Drop for WithdrawOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.withdraw_all();
+        let _ = withdraw_for_quit(&self.0);
     }
+}
+
+/// Process-wide slot holding the one [`NotificationPoster`] torn down by Rune's [`rune::fast_exit`] hook (seam 3:
+/// process-scoped Notification state, never window state).
+struct FastExitSlot(OnceLock<Arc<NotificationPoster>>);
+
+impl FastExitSlot {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn install(&self, poster: Arc<NotificationPoster>) {
+        let _ = self.0.set(poster);
+    }
+
+    fn withdraw(&self) -> usize {
+        self.0
+            .get()
+            .map_or(0, |poster| withdraw_for_quit(poster.as_ref()))
+    }
+}
+
+static PROCESS_POSTER: FastExitSlot = FastExitSlot::new();
+
+/// Installs `poster` as the process-wide Notification poster withdrawn by [`withdraw_for_fast_exit`] before Rune's
+/// fast exit terminates the process (`_exit` / `TerminateProcess`).
+pub(crate) fn install_fast_exit_poster(poster: Arc<NotificationPoster>) {
+    PROCESS_POSTER.install(poster);
+}
+
+/// Withdraws every standing Notification from `poster` as the app quits, giving Linux's background D-Bus worker thread
+/// a brief moment to transmit `CloseNotification` when anything was removed.
+pub(crate) fn withdraw_for_quit(poster: &NotificationPoster) -> usize {
+    let withdrawn = poster.withdraw_all();
+    #[cfg(target_os = "linux")]
+    if withdrawn > 0 {
+        // `rune-notify`'s Linux backend sends `CloseNotification` over D-Bus on its worker thread; give it a brief
+        // moment to flush before `_exit` terminates the thread.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    withdrawn
+}
+
+/// Callback handed to [`rune::fast_exit`] in `main`: withdraws every standing Notification right before Rune's fast
+/// exit terminates the process.
+pub(crate) fn withdraw_for_fast_exit() {
+    let _ = PROCESS_POSTER.withdraw();
 }
 
 #[cfg(test)]

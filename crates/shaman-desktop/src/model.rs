@@ -463,6 +463,7 @@ impl Window {
     fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
+        let before_origins = self.catalog_origins();
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
         }
@@ -492,7 +493,7 @@ impl Window {
         }
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {
-            self.finish_remotes_changed(changed, &mut asks);
+            self.finish_remotes_changed(changed, &before_origins, &mut asks);
         }
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
@@ -503,7 +504,12 @@ impl Window {
     /// reconciliation it owes: purges removed Remotes first, finishes returning to this machine's Landing if the
     /// current Outlook was removed, re-keys renamed Remotes atomically, re-subscribes an open Session on a renamed
     /// Remote, and joins newly gained Remotes into Everywhere.
-    fn finish_remotes_changed(&mut self, changed: RemotesChanged, asks: &mut Vec<Ask>) {
+    fn finish_remotes_changed(
+        &mut self,
+        changed: RemotesChanged,
+        before_origins: &HashSet<Outlook>,
+        asks: &mut Vec<Ask>,
+    ) {
         for name in &changed.removed {
             let origin = Outlook::Remote(name.clone());
             if self
@@ -582,7 +588,7 @@ impl Window {
         let listed = self.model.remotes().listed().to_vec();
         let requests = self.model.sidebar_mut().take_remotes(&listed);
         let catalog_origins = self.catalog_origins();
-        if !requests.is_empty() || !changed.is_empty() || !catalog_origins.is_empty() {
+        if !requests.is_empty() || !changed.is_empty() || catalog_origins != *before_origins {
             asks.push(Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins {
                 catalog_origins,
                 requests,
@@ -695,8 +701,25 @@ impl Window {
         applied
     }
 
-    /// Hands every Notification raise, replacement, or withdrawal decided by the model to the process's one poster.
-    pub(crate) fn deliver_notifications(&self, changes: &[NotificationChange]) {
+    /// Hands every Notification raise, replacement, or withdrawal decided by the model to the process's one poster,
+    /// clearing any focus-withdrawal cache entry superseded by an external change.
+    pub(crate) fn deliver_notifications(&mut self, changes: &[NotificationChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        if let Some((_, saved)) = &self.withdrawn_on_focus {
+            let superseded = changes.iter().any(|change| match change {
+                NotificationChange::Raise(call) => call.session == saved.session,
+                NotificationChange::Withdraw(session) => *session == saved.session,
+            });
+            if superseded {
+                self.withdrawn_on_focus = None;
+            }
+        }
+        self.post_notification_changes(changes);
+    }
+
+    fn post_notification_changes(&self, changes: &[NotificationChange]) {
         if changes.is_empty() {
             return;
         }
@@ -708,13 +731,33 @@ impl Window {
     /// Native window focus transition (`App::on_focus`): tells the model whether the window holds the reader's
     /// attention, withdrawing any standing Notification for the open Session when focus returns.
     pub(crate) fn focus_changed(&mut self, focused: bool, _tx: &mut Tx) {
-        self.apply_and_reply(ClientEvent::AttentionChanged(focused));
+        self.withdrawn_on_focus = None;
+        let applied = self
+            .model
+            .apply(ClientEvent::AttentionChanged(focused))
+            .unwrap_or_default();
+        if focused {
+            for change in &applied.notifications {
+                if let NotificationChange::Withdraw(session) = change
+                    && let Some(call) = self.services.notifications.standing_by_session(session)
+                {
+                    let id = crate::notifications::notification_id(&call.session);
+                    self.withdrawn_on_focus = Some((id, call));
+                    break;
+                }
+            }
+        }
+        self.post_notification_changes(&applied.notifications);
+        self.sync_notices();
+        self.sync_diffs();
+        self.reply(owed::owed(applied));
     }
 
     /// Turns the Outlook deliberately toward `outlook`, as the Sidebar's "Look into" menu asks: leaves the open
     /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
     /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
     pub(crate) fn turn_outlook(&mut self, outlook: Outlook) {
+        self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
         self.sidebar.choosing_scope = false;
@@ -766,6 +809,7 @@ impl Window {
         as_subagent: bool,
         fallback_workspace: Option<Workspace>,
     ) {
+        self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
         if self.model.open().settled_route() == Some(&session) {
@@ -857,6 +901,7 @@ impl Window {
     /// Leaves the Session the main view has open for the Landing, as the reader beginning anew does, the new-Session
     /// affordance among them; with no run, the next run begins with nothing open.
     pub(crate) fn leave_session(&mut self) {
+        self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();
@@ -924,7 +969,8 @@ impl Window {
         self.show_draft();
     }
 
-    /// Closes every sheet, picker, modal, and popover standing over the window as Esc would close it.
+    /// Closes every sheet, picker, modal, and popover standing over the window as Esc would close it, and reconciles
+    /// keyboard focus with the main view's foot surface.
     fn close_sheets_and_pickers(&mut self) {
         self.cancel_restart_dialog();
         if self.model.diff_sheet().is_some() {
@@ -939,16 +985,32 @@ impl Window {
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
         self.sidebar.resting_on = None;
+        self.sidebar.search.focused = false;
+        self.leave_aside();
+        self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
+        self.synced_surface = None;
     }
 
     /// Handles a press on a standing OS Notification (E15).
     ///
-    /// A press that races a withdrawal (no longer standing in the process poster) opens nothing. Otherwise brings the
+    /// A press that races an external withdrawal (no longer standing in the process poster) opens nothing. When a
+    /// press on macOS triggers `App::on_focus(true)` ahead of the click callback for the already-open Session, the
+    /// focus-withdrawal cache still allows the press to close any standing sheet or picker. Otherwise brings the
     /// window forward, restores it if minimised, and when attached without the reconnect overlay or a busy restart
     /// dialog standing, closes any sheet or picker as Esc would and opens the Session that owes the reader (a
     /// Subagent's own Session for its Intervention, the top-level Session otherwise, turning the Outlook for a Remote).
     pub(crate) fn notification_pressed(&mut self, press: NotificationPress) {
-        let Some(call) = self.services.notifications.standing_by_id(&press.id) else {
+        let call = if let Some(call) = self.services.notifications.standing_by_id(&press.id) {
+            self.withdrawn_on_focus = None;
+            call
+        } else if self.withdrawn_on_focus.as_ref().is_some_and(|(id, call)| {
+            id == &press.id && self.model.open().route() == Some(call.target())
+        }) {
+            self.withdrawn_on_focus
+                .take()
+                .expect("checked Some above")
+                .1
+        } else {
             return;
         };
         self.open_from_notification(

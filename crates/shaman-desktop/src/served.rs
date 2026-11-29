@@ -1544,30 +1544,43 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
         });
     }
 
-    // Wait until both models hold the initial baseline listing (raising nothing at start).
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
-    loop {
-        first.pump();
-        second.pump();
-        let ready = |served: &Served| {
-            served
-                .rt
-                .state
-                .model
-                .notifications()
-                .sessions_for(&Outlook::Local)
-                .iter()
-                .any(|item| item.id() == session)
-        };
-        if ready(&first) && ready(&second) && server.script().is_some() {
-            break;
+    fn until_both(
+        first: &mut Served,
+        second: &mut Served,
+        what: &str,
+        mut ready: impl FnMut(&Served, &Served) -> bool,
+    ) {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        loop {
+            first.pump();
+            second.pump();
+            if ready(first, second) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for both models to establish initial notification baseline"
-        );
-        std::thread::sleep(Duration::from_millis(5));
     }
+
+    // Wait until both models hold the initial baseline listing (raising nothing at start).
+    until_both(
+        &mut first,
+        &mut second,
+        "both models to establish initial notification baseline",
+        |first, second| {
+            let loaded = |served: &Served| {
+                served
+                    .rt
+                    .state
+                    .model
+                    .notifications()
+                    .sessions_for(&Outlook::Local)
+                    .iter()
+                    .any(|item| item.id() == session)
+            };
+            loaded(first) && loaded(second) && server.script().is_some()
+        },
+    );
     assert!(
         recorded.standing().is_empty(),
         "initial baseline raises nothing"
@@ -1578,33 +1591,27 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
     let script = server.script().expect("scripted Provider started");
     say(&script, [ProviderEvent::TurnCompleted]);
 
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
-    loop {
-        first.pump();
-        second.pump();
-        let first_standing = first
-            .rt
-            .state
-            .model
-            .notifications()
-            .standing_for(&session_ref)
-            .is_some();
-        let second_standing = second
-            .rt
-            .state
-            .model
-            .notifications()
-            .standing_for(&session_ref)
-            .is_some();
-        if first_standing && second_standing {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for both models to raise Notification for the finished Turn"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until_both(
+        &mut first,
+        &mut second,
+        "both models to raise Notification for the finished Turn",
+        |first, second| {
+            first
+                .rt
+                .state
+                .model
+                .notifications()
+                .standing_for(&session_ref)
+                .is_some()
+                && second
+                    .rt
+                    .state
+                    .model
+                    .notifications()
+                    .standing_for(&session_ref)
+                    .is_some()
+        },
+    );
 
     // The recording stand-in holds exactly ONE Notification for the Session.
     assert_eq!(
@@ -1620,19 +1627,12 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
     let row = crate::sessions::key_of(&session_ref);
     first.until("the Session row is drawn", |rt| find(rt, &row));
     press(&mut first.rt, &row);
-    let deadline = Instant::now() + PROGRESS_DEADLINE;
-    loop {
-        first.pump();
-        second.pump();
-        if recorded.standing().is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for Notification withdrawal after Viewing"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until_both(
+        &mut first,
+        &mut second,
+        "Notification withdrawal after Viewing",
+        |_, _| recorded.standing().is_empty(),
+    );
 
     first.close();
     second.close();

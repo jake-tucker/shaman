@@ -129,6 +129,11 @@ pub(crate) struct Window {
     pub(crate) restart: restart::RestartState,
     /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
     pub(crate) synced_surface: Option<KeySurface>,
+    /// A Notification withdrawn solely because this window regained focus (`App::on_focus(true)`) while its target
+    /// Session was already open, kept briefly so a macOS click whose `windowDidBecomeKey` landed ahead of
+    /// `didReceiveNotificationResponse` still closes standing sheets and pickers.
+    pub(crate) withdrawn_on_focus:
+        Option<(String, shaman_client_model::notifications::NotificationCall)>,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -218,6 +223,7 @@ impl Window {
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             synced_surface: None,
+            withdrawn_on_focus: None,
         }
     }
 

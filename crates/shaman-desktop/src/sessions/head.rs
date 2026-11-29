@@ -71,9 +71,8 @@ pub(crate) fn trigger_label(window: &Window) -> String {
     }
 }
 
-/// Whether `remote` should be marked unreachable in the "Look into" menu: live recovery state while its catalog stream
-/// is followed (plus the Server's remembered `Unavailable` status until a live answer clears it), or the Server's last
-/// remembered status otherwise.
+/// Whether `remote` should be marked unreachable in the "Look into" menu: the Server's remembered `Unavailable` status,
+/// plus live recovery state while its catalog stream is followed.
 fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
     let origin = Outlook::Remote(remote.name.clone());
     if window.catalog_origins().contains(&origin) {

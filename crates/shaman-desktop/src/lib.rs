@@ -113,6 +113,10 @@ pub fn main() -> ExitCode {
         Box::new(os::RuneNotifications),
         cfg!(target_os = "linux"),
     );
+    // Rune's default fast exit ends the process via `_exit` / `TerminateProcess` without returning from `app.run()` or
+    // running destructors, so register the process-wide teardown hook here; `_withdraw_on_quit` covers error/early exits.
+    notifications::install_fast_exit_poster(poster.clone());
+    rune::fast_exit(notifications::withdraw_for_fast_exit);
     let _withdraw_on_quit = poster.withdraw_on_drop();
     if serves {
         let identity = notifications::identity(
@@ -174,15 +178,7 @@ pub fn main() -> ExitCode {
         }
     };
     app.run();
-    let withdrawn = poster.withdraw_all();
-    #[cfg(target_os = "linux")]
-    if withdrawn > 0 {
-        // `rune-notify`'s Linux backend sends `CloseNotification` over D-Bus on its worker thread; give it a brief
-        // moment to flush before the process exits.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = withdrawn;
+    let _ = notifications::withdraw_for_quit(&poster);
     ExitCode::SUCCESS
 }
 

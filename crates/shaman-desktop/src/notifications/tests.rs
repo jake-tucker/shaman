@@ -1173,3 +1173,237 @@ fn two_models_sharing_one_poster_hold_one_notification_for_the_same_session() {
     );
     assert_eq!(recorded.events().len(), 1);
 }
+
+#[test]
+fn fast_exit_hook_withdraws_every_standing_notification() {
+    // Ensure `withdraw_for_fast_exit` matches the `fn()` signature `rune::fast_exit` requires.
+    let _hook: fn() = withdraw_for_fast_exit;
+
+    let (backend, recorded) = RecordingNotifications::new();
+    let poster = NotificationPoster::new(Box::new(backend), false);
+    let slot = FastExitSlot::new();
+    slot.install(poster.clone());
+
+    let first = SessionReference::new(Outlook::Local, SessionId::new());
+    let second = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
+    poster.apply_changes(
+        &[
+            NotificationChange::raise(NotificationCall {
+                session: first.clone(),
+                title: "First".to_owned(),
+                workspace: Workspace::directory(absolute_root().join("shaman")),
+                kind: NotificationKind::Failed,
+            }),
+            NotificationChange::raise(NotificationCall {
+                session: second.clone(),
+                title: "Second".to_owned(),
+                workspace: Workspace::directory(absolute_root().join("api")),
+                kind: NotificationKind::Finished,
+            }),
+        ],
+        |_| "shaman".to_owned(),
+    );
+    assert_eq!(recorded.standing().len(), 2);
+
+    // Invoking the fast-exit teardown withdraws every standing Notification before `_exit` / `TerminateProcess`.
+    assert_eq!(slot.withdraw(), 2);
+    assert!(recorded.standing().is_empty());
+    // A second invocation (e.g., if `WithdrawOnDrop` also ran on an orderly exit) is a no-op.
+    assert_eq!(slot.withdraw(), 0);
+}
+
+#[test]
+fn focus_regain_before_notification_press_still_closes_standing_sheet_and_picker() {
+    use shaman_client_model::keys::KeySurface;
+
+    let open_session = session_in("shaman");
+    let open_ref = SessionReference::new(Outlook::Local, open_session.id);
+    let notif_id = notification_id(&open_ref);
+
+    let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
+        &open_session,
+        "Open session",
+        SessionTimestamp(NOW),
+    )]);
+
+    // Open `open_session` with a Diff Sheet and Workspace Picker standing over it, then unfocus the window.
+    let mut snap = fixtures::snapshot(&open_session, "Open session");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let edit_id = fixtures::act(&mut snap, fixtures::edit(turn.id, "src/lib.rs"));
+    snap.turns.push(turn);
+    rt.update(move |window, _| {
+        fixtures::open(window, snap);
+        fixtures::deliver_edit_diff(window, edit_id, "src/lib.rs");
+        window.open_diff_sheet(edit_id);
+        window.open_workspace_picker();
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    rt.window_focus(false);
+    rt.frame(0.0);
+
+    // The open Session finishes while unfocused -> Notification stands.
+    land(
+        &mut rt,
+        server(standing_event(
+            open_session.id,
+            SessionStandingInputs {
+                latest_turn: Some(settled_turn(TurnStatus::Completed, NOW + 10)),
+                ..SessionStandingInputs::default()
+            },
+        )),
+    );
+    hand(&mut rt, RuntimeEvent::NotificationHoldElapsed);
+    assert!(recorded.notifications.standing_by_id(&notif_id).is_some());
+
+    // Simulate macOS delivering `windowDidBecomeKey` (`on_focus(true)`) BEFORE `didReceiveNotificationResponse`:
+    // the OS notification is withdrawn on focus, yet the arriving press still closes the Diff Sheet & Picker and
+    // reconciles keyboard focus cleanly back to the composer.
+    rt.window_focus(true);
+    rt.frame(0.0);
+    assert!(recorded.notifications.standing().is_empty());
+    assert!(rt.state.model.diff_sheet().is_some());
+    assert!(rt.state.has_picker_open());
+
+    let press_id = notif_id.clone();
+    rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id: press_id,
+            activation_token: None,
+        });
+    });
+    rt.frame(0.0);
+    assert_eq!(*recorded.brought_forward.borrow(), 1);
+    assert!(rt.state.model.diff_sheet().is_none());
+    assert!(!rt.state.has_picker_open());
+    assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
+    assert!(rt.state.composer.focused);
+
+    // A second press after the focus-withdrawal cache was consumed is ignored (does not close newly opened sheets).
+    rt.update(move |window, _| window.open_diff_sheet(edit_id));
+    rt.frame(0.0);
+    assert!(rt.state.model.diff_sheet().is_some());
+    let press_id_again = notif_id.clone();
+    rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id: press_id_again,
+            activation_token: None,
+        });
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.state.model.diff_sheet().is_some(),
+        "stale press after focus-withdrawal cache was consumed does nothing"
+    );
+
+    // An external withdrawal (e.g. Intervention answered) still prevents a racing press from closing sheets.
+    rt.window_focus(false);
+    rt.frame(0.0);
+    land(
+        &mut rt,
+        server(standing_event(
+            open_session.id,
+            SessionStandingInputs {
+                latest_turn: Some(settled_turn(TurnStatus::Completed, NOW + 10)),
+                pending_approvals: vec![ApprovalId::new()],
+                ..SessionStandingInputs::default()
+            },
+        )),
+    );
+    assert!(recorded.notifications.standing_by_id(&notif_id).is_some());
+    land(
+        &mut rt,
+        server(standing_event(
+            open_session.id,
+            SessionStandingInputs {
+                latest_turn: Some(settled_turn(TurnStatus::Completed, NOW + 10)),
+                ..SessionStandingInputs::default()
+            },
+        )),
+    );
+    assert!(recorded.notifications.standing().is_empty());
+    rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id: notif_id,
+            activation_token: None,
+        });
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.state.model.diff_sheet().is_some(),
+        "press racing an external withdrawal does not touch sheets"
+    );
+}
+
+#[test]
+fn revoking_the_last_paired_remote_emits_empty_reconcile_catalog_origins() {
+    let (mut rt, mut replies, recorded) = attached_window(Vec::new());
+    let studio = Outlook::Remote("studio".to_owned());
+
+    // Pair one Remote `studio` and establish its notification baseline.
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![fixtures::remote(
+            "studio",
+            "aa",
+            RemoteStatus::Available,
+        )])),
+    );
+    assert!(rt.state.catalog_origins().contains(&studio));
+    let (requests, _) = drain_notification_listings(&mut replies);
+    let studio_req = requests
+        .into_iter()
+        .find(|req| *req.outlook() == studio)
+        .expect("initial listing requested for studio");
+    let remote_session = session_in("api");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionsListed {
+            request: studio_req,
+            sessions: vec![fixtures::listed_at(
+                &remote_session,
+                "Studio task",
+                SessionTimestamp(NOW),
+            )],
+        },
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: standing_event(
+                remote_session.id,
+                SessionStandingInputs {
+                    pending_approvals: vec![ApprovalId::new()],
+                    ..SessionStandingInputs::default()
+                },
+            ),
+        },
+    );
+    assert_eq!(recorded.notifications.standing().len(), 1);
+    let _ = asked(&mut replies);
+
+    // Revoke the ONLY paired Remote (same name & fingerprint -> `RemotesChanged::is_empty()` is true):
+    // `catalog_origins` shrinks from `{studio}` to `{}` so `ReconcileCatalogOrigins` MUST be emitted with an empty
+    // set to close `studio`'s catalog stream, and `studio`'s standing Notification is withdrawn.
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![fixtures::remote(
+            "studio",
+            "aa",
+            RemoteStatus::Revoked,
+        )])),
+    );
+    assert!(rt.state.catalog_origins().is_empty());
+    assert!(recorded.notifications.standing().is_empty());
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins { catalog_origins, .. })
+                if catalog_origins.is_empty()
+        )),
+        "revoking the last paired Remote must reconcile catalog origins to empty: {asks:?}"
+    );
+}

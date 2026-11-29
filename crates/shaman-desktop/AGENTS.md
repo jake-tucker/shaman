@@ -279,8 +279,8 @@ macOS is named once, by [`macos/minimum-version.sh`](macos/minimum-version.sh).
 
 ## Rune's pin
 
-Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it, `rune`
-and `rune-kit` beside it (so a bump rewrites more lines than the spec counts), and so does every `[patch.crates-io]`
+Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it, `rune`,
+`rune-kit`, and `rune-notify` beside it (so a bump rewrites more lines than the spec counts), and so does every `[patch.crates-io]`
 entry in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a dependency's patches. The
 patches are exactly the list in Rune's root `Cargo.toml` at that revision. `ci/check-rune-pins.sh` checks all of this
 with `ci/check_rune_pins.py`, a copy of Rune's own `scripts/check_rune_pins.py`. Shaman never adds a `[patch]` entry of
