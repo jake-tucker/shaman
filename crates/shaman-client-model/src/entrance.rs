@@ -62,7 +62,7 @@ use crate::{
     compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
-    events::{ManagedEvent, SessionEvent},
+    events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::{DiffLayout, FileChangeDiffFailure, FileChangeDiffRequest},
     keys::{Interrupted, Moment, QueuedPromptStep},
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
@@ -101,6 +101,14 @@ pub enum ClientEvent {
     /// The quiet time of the Session on its way open may have ended at the
     /// moment given, as the runtime's timer says.
     OpeningLoadingDelayElapsed(Moment),
+    /// One event from the per-tree Subagent subscription asked through
+    /// `through`.
+    SubagentTree {
+        through: SessionReference,
+        event: SubagentTreeEvent,
+    },
+    /// The quiet time of the Subagent tree still arriving may have ended.
+    TreeLoadingDelayElapsed,
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -306,6 +314,9 @@ pub enum ReaderAct {
     /// Open the Diff Sheet on the standing Approval's gated File Change
     /// (`⌘Return` / `Ctrl+Return`).
     OpenApprovalDiffSheet,
+    /// Stop a working Subagent (or a working Session a Sidekick has a hand in)
+    /// immediately without asking first.
+    StopSubagent(SessionReference),
 }
 
 /// A Semantic Command that acts on a Session, as a key, a Slash Command, the
@@ -626,6 +637,7 @@ impl ClientModel {
                     self.notices_mut().receive_newer_remote(&name);
                 }
                 self.settle_landing(&taken, moment);
+                self.note_open_snapshot_for_subagents();
                 self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
@@ -642,6 +654,7 @@ impl ClientModel {
                 let released = self.provisional().cloned();
                 let taken = self.take_attached(*snapshot)?;
                 self.settle_landing(&taken, moment);
+                self.note_open_snapshot_for_subagents();
                 self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
@@ -663,6 +676,12 @@ impl ClientModel {
                 self.open_mut().loading_delay_elapsed(moment.now);
                 Applied::default()
             }
+            ClientEvent::SubagentTree { through, event } => {
+                let through = self.remotes().resolve_reference(&through);
+                self.receive_subagent_tree(through, event);
+                Applied::default()
+            }
+            ClientEvent::TreeLoadingDelayElapsed => Applied::default(),
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.
             ClientEvent::Lifecycle { event, moment } => {
@@ -772,6 +791,7 @@ impl ClientModel {
                 };
                 let taken = self.take_landing(SessionEvent::Snapshot(snapshot))?;
                 self.settle_landing(&taken, moment);
+                self.note_open_snapshot_for_subagents();
                 self.reconcile_approvals();
                 let transition = self.send_held_interrupt(claim.as_ref());
                 Applied {
@@ -952,9 +972,11 @@ impl ClientModel {
                 }
             }
             ReaderAct::OpenSession(target, moment) => {
+                self.note_subagent_tree_opened(&target, moment.now);
                 Applied::releasing(self.open_session(target, moment.now))
             }
             ReaderAct::TurnOutlook(outlook) => {
+                self.subagent_picker.close();
                 let applied = self.turn_outlook(outlook);
                 self.note_left_behind_attachments(&applied.left_behind.in_draft);
                 applied
@@ -1033,6 +1055,13 @@ impl ClientModel {
                 file_change_diffs: self.open_approval_diff_sheet().into_iter().collect(),
                 ..Applied::default()
             },
+            ReaderAct::StopSubagent(session) => {
+                if self.connection().is_unreachable(&session.origin) {
+                    Applied::default()
+                } else {
+                    Applied::asking(ClientTransition::InterruptSession { session })
+                }
+            }
         }
     }
 
@@ -1133,6 +1162,7 @@ impl ClientModel {
                 }
             }
             SessionCommandKind::New => {
+                self.subagent_picker.close();
                 let (left, released) = self.open_landing();
                 Applied {
                     left,

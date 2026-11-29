@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::Path,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use ratatui::{
@@ -25,11 +25,13 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::managed_client::SubagentTreeEvent;
 use crate::protocol::{
-    ActivityStatus, AsideVisibility, EffectiveSettings, Outlook, SessionId, SessionReference,
-    SessionTimestamp, SubagentTreeChange, SubagentTreeEntry, SubagentTreeSession,
-    SubagentTreeSnapshot, SubagentTreeTopLevel, WorkspacePaths,
+    AsideVisibility, EffectiveSettings, Outlook, SessionReference, SessionTimestamp,
+    SubagentTreeSession, WorkspacePaths,
 };
 use crate::theme::Theme;
+pub(super) use shaman_client_model::subagent_tree::{
+    SubagentTreeReading, TREE_LOADING_DELAY, TreeEntry, TreeNode,
+};
 
 use super::{
     commands::SemanticInvocation,
@@ -48,11 +50,6 @@ use section::{
     Section, SectionContext, SectionHeader, SectionRowKey, SectionView, SubagentTreeView,
     built_in_sections,
 };
-
-/// How long a tree not yet in hand is drawn blank before it says Loading: the
-/// quiet period a Session still opening keeps, so a fast arrival never
-/// flashes.
-const TREE_LOADING_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug)]
 pub(super) struct Aside {
@@ -660,26 +657,6 @@ impl Aside {
     /// Re-keys the Aside's followed tree, stand-in, and waiting target in one
     /// atomic pass when Remotes are renamed.
     pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
-        fn rename_reading(
-            reading: &mut SubagentTreeReading,
-            renames: &shaman_client_model::remotes::RemoteRenames,
-        ) {
-            renames.apply_origin(&mut reading.origin);
-            for session in &mut reading.tree.sessions {
-                if let Some(old_name) = session.origin.as_deref()
-                    && let Some(new_name) = renames.renamed_name(old_name)
-                {
-                    session.origin = Some(new_name.to_owned());
-                }
-            }
-            for entry in &mut reading.tree.subagents {
-                if let Some(old_name) = entry.origin.as_deref()
-                    && let Some(new_name) = renames.renamed_name(old_name)
-                {
-                    entry.origin = Some(new_name.to_owned());
-                }
-            }
-        }
         if renames.is_empty() {
             return;
         }
@@ -687,12 +664,12 @@ impl Aside {
             renames.apply_reference(through);
         }
         if let Some(reading) = &mut self.tree.reading {
-            rename_reading(reading, renames);
+            reading.rename_origins(renames);
         }
         if let Some(ended) = &mut self.tree.ended {
             renames.apply_reference(&mut ended.through);
             if let Some(reading) = &mut ended.tree {
-                rename_reading(reading, renames);
+                reading.rename_origins(renames);
             }
         }
         if let Some((waiting, _)) = &mut *self.waiting.borrow_mut() {
@@ -715,21 +692,21 @@ impl Aside {
     ) -> Option<Option<&Path>> {
         let reading = self.tree.reading.as_ref()?;
         let remote = reference.origin.remote_name()?;
-        if reading.origin != Outlook::Local {
+        if *reading.origin() != Outlook::Local {
             return None;
         }
+        let tree = reading.snapshot();
         // A Subagent beneath a Remote's Session works where that Session
         // does.
         let mut at = reference.session_id;
-        for _ in 0..=reading.tree.subagents.len() {
-            if let Some(session) = reading.tree.sessions.iter().find(|session| {
+        for _ in 0..=tree.subagents.len() {
+            if let Some(session) = tree.sessions.iter().find(|session| {
                 session.session_id == at && session.origin.as_deref() == Some(remote)
             }) {
                 let path = session.workspace_path.as_path();
                 return Some((!path.as_os_str().is_empty()).then_some(path));
             }
-            at = reading
-                .tree
+            at = tree
                 .subagents
                 .iter()
                 .find(|entry| entry.session_id == at && entry.origin.as_deref() == Some(remote))?
@@ -744,13 +721,12 @@ impl Aside {
         let Some(reading) = self.tree.reading.as_ref() else {
             return HashSet::new();
         };
-        let sessions = reading
-            .tree
+        let tree = reading.snapshot();
+        let sessions = tree
             .sessions
             .iter()
             .map(|session| (session.origin.as_deref(), session.session_id));
-        let subagents = reading
-            .tree
+        let subagents = tree
             .subagents
             .iter()
             .map(|entry| (entry.origin.as_deref(), entry.session_id));
@@ -1037,360 +1013,13 @@ impl TreeFollow {
     }
 }
 
-/// One tree as the per-tree subscription has described it: its snapshot with
-/// every change since applied. Its Subagents stand in the order the
-/// subscription announced them, the tree order read from each entry's
-/// parent, status, and spawn order; the Sessions a Sidekick heading it has a
-/// hand in, by each one's status and latest act.
-#[derive(Clone, Debug)]
-pub(super) struct SubagentTreeReading {
-    origin: Outlook,
-    tree: SubagentTreeSnapshot,
-}
-
-/// An entry of a tree as its Server knows it: the Remote it lives on, by
-/// that Server's name for it — none for that Server's own — and its
-/// identity there. Two entries are one only where both agree.
-type EntryKey<'a> = (Option<&'a str>, SessionId);
-
-/// One entry beneath the top-level Session in depth-first order, with what
-/// its tree guides need.
-pub(super) struct TreeEntry<'a> {
-    pub(super) node: TreeNode<'a>,
-    /// For each level above this entry's own, below the top-level Session:
-    /// whether a later sibling still follows at that level.
-    continues: Vec<bool>,
-    /// Whether this entry is the last beneath the Session above it.
-    last: bool,
-    /// Whether this entry spawned Subagents of its own, which hang beneath
-    /// its lines.
-    spawned: bool,
-}
-
-/// What an entry beneath the top-level Session stands for.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TreeNode<'a> {
-    /// A Subagent, beneath the Session that spawned it.
-    Subagent(&'a SubagentTreeEntry),
-    /// A Session a Sidekick has a hand in, beneath the Sidekick's Session.
-    Session(&'a SubagentTreeSession),
-}
-
-impl<'a> TreeNode<'a> {
-    pub(super) const fn session_id(&self) -> SessionId {
-        match self {
-            Self::Subagent(entry) => entry.session_id,
-            Self::Session(session) => session.session_id,
-        }
-    }
-
-    /// The Remote the entry's Session lives on, by the name the tree's Server
-    /// knows it by, and none for that Server's own.
-    pub(super) fn origin(&self) -> Option<&'a str> {
-        match self {
-            Self::Subagent(entry) => entry.origin.as_deref(),
-            Self::Session(session) => session.origin.as_deref(),
-        }
-    }
-
-    fn key(&self) -> EntryKey<'a> {
-        (self.origin(), self.session_id())
-    }
-}
-
-impl TreeEntry<'_> {
-    /// The guides leading this entry's first line: a rule for each level
-    /// above it with more to come, and its own branch.
-    pub(super) fn guides(&self) -> String {
-        let mut guides = String::new();
-        for continues in &self.continues {
-            guides.push_str(if *continues { "│ " } else { "  " });
-        }
-        guides.push_str(if self.last { "└ " } else { "├ " });
-        guides
-    }
-
-    /// The guides leading the lines beneath the entry's first: the rules
-    /// above it as its first line draws them, its own branch's rule carried
-    /// on to the sibling that follows it, and — in the column its Marker
-    /// took — the rule its own Subagents hang from, where it spawned any.
-    pub(super) fn continuation_guides(&self) -> String {
-        let mut guides = String::new();
-        for continues in &self.continues {
-            guides.push_str(if *continues { "│ " } else { "  " });
-        }
-        guides.push_str(if self.last { "  " } else { "│ " });
-        guides.push_str(if self.spawned { "│ " } else { "  " });
-        guides
-    }
-}
-
-impl SubagentTreeReading {
-    fn new(origin: Outlook, snapshot: SubagentTreeSnapshot) -> Self {
-        Self {
-            origin,
-            tree: snapshot,
-        }
-    }
-
-    pub(super) const fn origin(&self) -> &Outlook {
-        &self.origin
-    }
-
-    pub(super) const fn top_level(&self) -> &SubagentTreeTopLevel {
-        &self.tree.top_level
-    }
-
-    /// Whether a Sidekick's Session heads the tree, which then answers for
-    /// every Session that Sidekick has a hand in.
-    pub(super) const fn is_sidekicks(&self) -> bool {
-        self.tree.top_level.sidekick
-    }
-
-    /// The guides leading the lines beneath the top-level entry's first: in
-    /// the column its Marker took, the rule the entries beneath it hang from,
-    /// where any stand beneath it.
-    pub(super) fn top_level_continuation_guides(&self) -> String {
-        if self.entry_count() > 0 { "│ " } else { "  " }.to_owned()
-    }
-
-    /// How many entries stand beneath the top-level Session, at any depth.
-    pub(super) fn entry_count(&self) -> usize {
-        self.tree.subagents.len() + self.tree.sessions.len()
-    }
-
-    /// The Session an entry of this tree stands for, as this client reaches
-    /// it — `origin` being the Remote the tree's Server names, if any: on the
-    /// tree's own Server, or on that Remote, which opening it turns the
-    /// Outlook toward. A Session on a Remote of a Remote is nothing this
-    /// client can reach, since a Pairing is one-way and goes no further.
-    pub(super) fn reference_to(
-        &self,
-        origin: Option<&str>,
-        session_id: SessionId,
-    ) -> Option<SessionReference> {
-        match (origin, &self.origin) {
-            (None, outlook) => Some(SessionReference::new(outlook.clone(), session_id)),
-            (Some(remote), Outlook::Local) => Some(SessionReference::new(
-                Outlook::Remote(remote.to_owned()),
-                session_id,
-            )),
-            (Some(_), Outlook::Remote(_)) => None,
-        }
-    }
-
-    /// Whether `reference` names a Session whose tree this is: the top-level
-    /// Session, a Subagent beneath it, a Subsession — begun on this tree's
-    /// Server or on a Remote of it — or a Subagent beneath one. A Session a
-    /// Sidekick only acted on, and anything beneath it, heads a tree of its
-    /// own, so opening it asks for that one.
-    fn contains(&self, reference: &SessionReference) -> bool {
-        self.heading(reference).is_some()
-    }
-
-    /// Whether `reference` stands in a Subsession of this tree, or beneath
-    /// one, which the deletion of the Sidekick's Session heading the tree
-    /// leaves standing.
-    fn outlives_its_head(&self, reference: &SessionReference) -> bool {
-        self.heading(reference)
-            .is_some_and(|heading| heading != self.top_level_reference())
-    }
-
-    fn top_level_reference(&self) -> SessionReference {
-        SessionReference::new(self.origin.clone(), self.tree.top_level.session_id)
-    }
-
-    /// The Session heading the Subagents `reference` stands among, where
-    /// this is its tree: the top-level Session, or a Subsession beneath it.
-    /// A Subsession on a Remote is reached only from this client's own
-    /// Server's trees, as its entry is.
-    fn heading(&self, reference: &SessionReference) -> Option<SessionReference> {
-        let origin = if reference.origin == self.origin {
-            None
-        } else if self.origin == Outlook::Local {
-            Some(reference.origin.remote_name()?)
-        } else {
-            return None;
-        };
-        let mut at = reference.session_id;
-        // A Subagent cannot be its own ancestor, so a walk longer than the
-        // tree is one round a cycle, and ends there.
-        for _ in 0..=self.tree.subagents.len() {
-            if origin.is_none() && at == self.tree.top_level.session_id {
-                return Some(self.top_level_reference());
-            }
-            if let Some(session) = self
-                .tree
-                .sessions
-                .iter()
-                .find(|session| session.origin.as_deref() == origin && session.session_id == at)
-            {
-                return session
-                    .subsession
-                    .then(|| SessionReference::new(reference.origin.clone(), at));
-            }
-            at = self
-                .tree
-                .subagents
-                .iter()
-                .find(|entry| entry.origin.as_deref() == origin && entry.session_id == at)?
-                .parent_session_id;
-        }
-        None
-    }
-
-    fn apply(&mut self, change: SubagentTreeChange) {
-        self.tree.apply(change);
-    }
-
-    /// How many entries, at any depth, are working now.
-    pub(super) fn working_count(&self) -> usize {
-        self.tree
-            .subagents
-            .iter()
-            .filter(|entry| !entry.unanswered && entry.status == ActivityStatus::Active)
-            .count()
-            + self
-                .tree
-                .sessions
-                .iter()
-                .filter(|session| session.status == Some(ActivityStatus::Active))
-                .count()
-    }
-
-    /// The Sessions whose branch holds work still going: every working
-    /// Subagent and Session, and each Session above it — each known by its
-    /// Origin and identity, so one of a Remote's never lends its work to
-    /// one of this Server's sharing its identity.
-    fn live_branches(&self) -> HashSet<EntryKey<'_>> {
-        let parents = self
-            .tree
-            .subagents
-            .iter()
-            .map(|entry| {
-                let origin = entry.origin.as_deref();
-                (
-                    (origin, entry.session_id),
-                    (origin, entry.parent_session_id),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let mut live = self
-            .tree
-            .sessions
-            .iter()
-            .filter(|session| session.status == Some(ActivityStatus::Active))
-            .map(|session| (session.origin.as_deref(), session.session_id))
-            .collect::<HashSet<_>>();
-        for entry in &self.tree.subagents {
-            // What is not read now is no work going.
-            if entry.unanswered || entry.status != ActivityStatus::Active {
-                continue;
-            }
-            // A Session already marked had the Sessions above it marked with
-            // it, which also ends a walk that runs round a cycle.
-            let mut session = (entry.origin.as_deref(), entry.session_id);
-            while live.insert(session) {
-                let Some(parent) = parents.get(&session) else {
-                    break;
-                };
-                session = *parent;
-            }
-        }
-        live
-    }
-
-    /// The Sessions a Sidekick has a hand in with work going anywhere in
-    /// their branch, in the order its tree lists them.
-    fn working_sessions(&self) -> Vec<&SubagentTreeSession> {
-        let live = self.live_branches();
-        self.sessions_in_order()
-            .into_iter()
-            .filter(|session| live.contains(&(session.origin.as_deref(), session.session_id)))
-            .collect()
-    }
-
-    /// The Sessions a Sidekick has a hand in, in the order its tree lists
-    /// them: those with work going anywhere in their branch first, and
-    /// within each the one the Sidekick acted on most recently first.
-    pub(super) fn sessions_in_order(&self) -> Vec<&SubagentTreeSession> {
-        let live = self.live_branches();
-        let mut sessions = self.tree.sessions.iter().collect::<Vec<_>>();
-        sessions.sort_by_key(|session| {
-            (
-                std::cmp::Reverse(live.contains(&(session.origin.as_deref(), session.session_id))),
-                std::cmp::Reverse(session.acted_at),
-            )
-        });
-        sessions
-    }
-
-    /// Every entry beneath the top-level Session depth-first: each Subagent
-    /// after the Session that spawned it, its own descendants after it, and
-    /// beneath a Sidekick's Session the Sessions it has a hand in after its
-    /// own Subagents, each with its Subagents after it — a Remote's Session
-    /// with the Subagents beneath it there alone. Among sibling Subagents, a
-    /// branch with work still going anywhere in it comes before the settled
-    /// ones, and within each the most recently spawned comes first, so a
-    /// branch moves down when the last work in it settles and back up when
-    /// any of it works again; the Sessions keep the order
-    /// [`Self::sessions_in_order`] gives them.
-    pub(super) fn depth_first(&self) -> Vec<TreeEntry<'_>> {
-        let live = self.live_branches();
-        let mut children: HashMap<EntryKey<'_>, Vec<TreeNode<'_>>> = HashMap::new();
-        for entry in &self.tree.subagents {
-            children
-                .entry((entry.origin.as_deref(), entry.parent_session_id))
-                .or_default()
-                .push(TreeNode::Subagent(entry));
-        }
-        for siblings in children.values_mut() {
-            siblings.sort_by_key(|node| match node {
-                TreeNode::Subagent(entry) => (
-                    std::cmp::Reverse(live.contains(&node.key())),
-                    std::cmp::Reverse(entry.spawn_order),
-                ),
-                TreeNode::Session(_) => unreachable!("only subagents are gathered by spawner"),
-            });
-        }
-        let mut top = children
-            .remove(&(None, self.tree.top_level.session_id))
-            .unwrap_or_default();
-        top.extend(self.sessions_in_order().into_iter().map(TreeNode::Session));
-        let mut ordered = Vec::with_capacity(self.entry_count());
-        let mut visited = HashSet::new();
-        // Each frame: the siblings still to visit at one level, and the
-        // continuation guides above that level.
-        let mut stack: Vec<(std::vec::IntoIter<TreeNode<'_>>, Vec<bool>)> =
-            vec![(top.into_iter(), Vec::new())];
-        while let Some((siblings, continues)) = stack.last_mut() {
-            let Some(node) = siblings.next() else {
-                stack.pop();
-                continue;
-            };
-            let last = siblings.len() == 0;
-            let continues = continues.clone();
-            ordered.push(TreeEntry {
-                node,
-                continues: continues.clone(),
-                last,
-                spawned: children.contains_key(&node.key()),
-            });
-            if visited.insert(node.key())
-                && let Some(below) = children.remove(&node.key())
-            {
-                let mut deeper = continues;
-                deeper.push(!last);
-                stack.push((below.into_iter(), deeper));
-            }
-        }
-        ordered
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{
+        ActivityStatus, SessionId, SubagentTreeChange, SubagentTreeEntry, SubagentTreeSnapshot,
+        SubagentTreeTopLevel,
+    };
 
     fn entry(session_id: SessionId, parent: SessionId, spawn_order: u32) -> SubagentTreeEntry {
         SubagentTreeEntry {

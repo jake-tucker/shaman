@@ -1,0 +1,436 @@
+//! The Subagent Picker, Subagent bar reading, and unified Aside list focus:
+//! shared state and readings drawn by both Clients (ADR-0084).
+//!
+//! - [`SubagentPicker`] holds whether the docked picker over the composer (or
+//!   bar) is open and which entry stands selected, reconciling automatically as
+//!   Subagents settle and closing when none remain.
+//! - [`SubagentBarReading`] holds what stands in the composer's place while a
+//!   Subagent's Session is open: Marker, name, confirmed Model, standing,
+//!   whether any Subagents beneath it work, whether it may be stopped, and its
+//!   parent Session to return to.
+//! - [`AsideFocusState`] tracks row focus across the Aside as one flat list
+//!   spanning its Sections (Subagents and Changes).
+
+use std::path::PathBuf;
+
+use shaman_protocol::{
+    Activity, ActivityStatus, ModelId, ProviderId, SessionId, SessionReference, SessionSnapshot,
+    SessionTimestamp,
+};
+
+use crate::{remotes::RemoteRenames, status::WorkStanding};
+
+/// One working Subagent on offer directly from a Session's snapshot: the child
+/// Session its entry opens, the name and description its row is drawn from,
+/// pending Interventions beneath it, and whether Shaman spawned it through the
+/// Broker, which lets it be stopped whatever the open Session's Provider
+/// allows.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkingSubagent<'a> {
+    pub session_id: SessionId,
+    pub name: &'a str,
+    pub pending_questionnaires: usize,
+    pub pending_approvals: usize,
+    pub description: &'a str,
+    pub model: Option<&'a ModelId>,
+    pub brokered: bool,
+}
+
+/// The open Session's direct working Subagents, in the order they spawned.
+/// Settled Subagents are omitted; a resumed Subagent works through the row of
+/// its latest stretch, so it is offered once.
+pub fn working_subagents(snapshot: &SessionSnapshot) -> Vec<WorkingSubagent<'_>> {
+    snapshot
+        .activities
+        .iter()
+        .filter_map(|activity| match activity {
+            Activity::Subagent {
+                status: ActivityStatus::Active,
+                name,
+                description,
+                model,
+                session_id,
+                brokered,
+                ..
+            } => Some(WorkingSubagent {
+                pending_questionnaires: snapshot.pending_questionnaires_in_subagent(*session_id),
+                pending_approvals: snapshot.pending_approvals_in_subagent(*session_id),
+                session_id: *session_id,
+                name,
+                description,
+                model: model.as_ref(),
+                brokered: *brokered,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Pure selection state for the Subagent Picker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubagentPicker {
+    open: bool,
+    selected: Option<SessionReference>,
+}
+
+impl SubagentPicker {
+    /// Opens over the working entries on offer, standing on the first. With
+    /// nothing to browse the picker stays closed, keeping the key that asks
+    /// for it inert.
+    pub fn open_over(&mut self, working: &[SessionReference]) -> bool {
+        let Some(first) = working.first() else {
+            return false;
+        };
+        self.open = true;
+        self.selected = Some(first.clone());
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.selected = None;
+    }
+
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn selected(&self) -> Option<&SessionReference> {
+        self.selected.as_ref()
+    }
+
+    /// Selects `session` if it is currently open and not already selected.
+    pub fn select(&mut self, session: SessionReference) -> bool {
+        if !self.open || self.selected.as_ref() == Some(&session) {
+            return false;
+        }
+        self.selected = Some(session);
+        true
+    }
+
+    /// Re-keys the selected entry in one atomic pass when Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(selected) = &mut self.selected {
+            renames.apply_reference(selected);
+        }
+    }
+
+    /// Keeps the picker true to the working entries still on offer: the
+    /// selection moves off an entry that settled, and a picker with nothing
+    /// left to browse closes rather than standing over nothing.
+    pub fn reconcile(&mut self, working: &[SessionReference]) {
+        if !self.open {
+            return;
+        }
+        if working.is_empty() {
+            self.close();
+            return;
+        }
+        if !self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| working.contains(selected))
+        {
+            self.selected = working.first().cloned();
+        }
+    }
+
+    /// Moves selection by `distance`, wrapping at either end.
+    pub fn move_selection(&mut self, working: &[SessionReference], distance: isize) -> bool {
+        if working.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|selected| working.iter().position(|entry| entry == selected))
+            .unwrap_or(0);
+        let len = working.len() as isize;
+        let next = (current as isize + distance).rem_euclid(len) as usize;
+        self.selected = Some(working[next].clone());
+        true
+    }
+
+    /// Drops selection if the selected Session lived on a removed Remote.
+    pub fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+        if self.selected.as_ref().is_some_and(|r| r.origin == *origin) {
+            self.close();
+        }
+    }
+}
+
+/// One row offered by the Subagent Picker, preserving the spawn tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubagentPickerRow {
+    pub session: SessionReference,
+    /// Continuation guides for each ancestor level beneath the open Session.
+    pub continues: Vec<bool>,
+    /// Whether this row is the last sibling under its parent.
+    pub last: bool,
+    pub kind: SubagentPickerRowKind,
+}
+
+impl SubagentPickerRow {
+    /// How deep beneath the open Session this row stands (0 for direct
+    /// children).
+    pub fn depth(&self) -> usize {
+        self.continues.len()
+    }
+
+    /// Tree guides leading this row (`├ `, `└ `, with `│ ` / `  ` per ancestor).
+    pub fn guides(&self) -> String {
+        let mut guides = String::new();
+        for continues in &self.continues {
+            guides.push_str(if *continues { "│ " } else { "  " });
+        }
+        guides.push_str(if self.last { "└ " } else { "├ " });
+        guides
+    }
+
+    /// Whether this row may be stopped directly from the picker.
+    pub const fn stoppable(&self) -> bool {
+        match &self.kind {
+            SubagentPickerRowKind::Subagent { stoppable, .. }
+            | SubagentPickerRowKind::Session { stoppable, .. } => *stoppable,
+        }
+    }
+}
+
+/// What a row of the Subagent Picker represents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubagentPickerRowKind {
+    /// A working Subagent beneath the open Session (at any depth).
+    Subagent {
+        name: String,
+        title: String,
+        model: Option<String>,
+        needs_intervention: bool,
+        stoppable: bool,
+    },
+    /// A working Session a Sidekick has a hand in (a Subsession or an acted-on
+    /// Session).
+    Session {
+        title: String,
+        remote: Option<String>,
+        workspace_name: String,
+        workspace_icon: char,
+        provider: Option<ProviderId>,
+        model: Option<String>,
+        needs_intervention: bool,
+        subsession: bool,
+        stoppable: bool,
+    },
+}
+
+/// How the Subagent bar describes the open Subagent's standing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubagentBarStanding {
+    Working { since: Option<SessionTimestamp> },
+    Monitoring,
+    Completed,
+    Failed,
+    Stopped,
+    NeedsIntervention,
+}
+
+impl SubagentBarStanding {
+    /// The plain-English label the bar shows for this standing.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Working { .. } => "Working",
+            Self::Monitoring => "Monitoring",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::NeedsIntervention => "Needs intervention",
+        }
+    }
+}
+
+/// What stands in the composer's place while a Subagent's Session is open.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubagentBarReading {
+    /// The Marker drawn at the start of the bar.
+    pub marker: WorkStanding,
+    /// The Subagent's name (e.g. `"Explore"`).
+    pub name: String,
+    /// The Model confirmed for the Subagent, if any (never inherited from its
+    /// parent's Agent Selection).
+    pub model: Option<String>,
+    /// How the Subagent stands right now.
+    pub standing: SubagentBarStanding,
+    /// Whether any Subagents beneath this Subagent work right now, showing the
+    /// `"Subagents"` button on the bar.
+    pub has_working_subagents: bool,
+    /// Whether `"Stop"` stands on the bar (working, stoppable, and reachable).
+    pub can_stop: bool,
+    /// The Session that spawned this Subagent, which `"Back"` and `Esc` return
+    /// to.
+    pub parent: SessionReference,
+}
+
+/// One focusable entry across the Aside's Sections (Subagents and Changes).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum AsideItemKey {
+    /// An entry in the Subagents (or Sidekick Sessions) Section.
+    Session(SessionReference),
+    /// A file entry in the Changes Section.
+    ChangedFile(PathBuf),
+}
+
+/// Unified row focus across the Aside's Sections: follows the same entry by
+/// key as rows move around it, and falls back to the nearest surviving entry
+/// when its entry disappears.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AsideFocusState {
+    focused: Option<AsideItemKey>,
+    position: usize,
+}
+
+impl AsideFocusState {
+    pub fn focused(&self) -> Option<&AsideItemKey> {
+        self.focused.as_ref()
+    }
+
+    pub fn clear(&mut self) {
+        self.focused = None;
+        self.position = 0;
+    }
+
+    /// Seeds focus when the Aside takes the keys: stands on `current` (e.g.
+    /// the open Session's entry) when present, otherwise the first entry.
+    pub fn seed(&mut self, items: &[AsideItemKey], current: Option<&AsideItemKey>) {
+        if items.is_empty() {
+            self.focused = None;
+            self.position = 0;
+            return;
+        }
+        let index = current
+            .and_then(|target| items.iter().position(|item| item == target))
+            .unwrap_or(0);
+        self.focused = Some(items[index].clone());
+        self.position = index;
+    }
+
+    /// Resolves the focused entry against the current `items`, keeping focus
+    /// on the same key where it survives or moving to the nearest surviving
+    /// position where it does not.
+    pub fn resolve(&mut self, items: &[AsideItemKey]) -> Option<usize> {
+        let held = self.focused.as_ref()?;
+        if let Some(index) = items.iter().position(|item| item == held) {
+            self.position = index;
+            return Some(index);
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let index = self.position.min(items.len() - 1);
+        self.focused = Some(items[index].clone());
+        self.position = index;
+        Some(index)
+    }
+
+    /// Moves focus by `delta` across `items` as one list spanning all
+    /// Sections, wrapping past either end.
+    pub fn move_selection(
+        &mut self,
+        items: &[AsideItemKey],
+        delta: isize,
+        current: Option<&AsideItemKey>,
+    ) -> Option<&AsideItemKey> {
+        if items.is_empty() {
+            return None;
+        }
+        let next = match self.resolve(items) {
+            Some(index) => {
+                let len = items.len() as isize;
+                (index as isize + delta).rem_euclid(len) as usize
+            }
+            None => current
+                .and_then(|target| items.iter().position(|item| item == target))
+                .unwrap_or(0),
+        };
+        self.focused = Some(items[next].clone());
+        self.position = next;
+        self.focused.as_ref()
+    }
+
+    /// Re-keys focused Session entries when Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(AsideItemKey::Session(reference)) = &mut self.focused {
+            renames.apply_reference(reference);
+        }
+    }
+
+    /// Clears focus if the focused Session lived on a removed Remote.
+    pub fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+        if matches!(
+            self.focused,
+            Some(AsideItemKey::Session(ref reference)) if reference.origin == *origin
+        ) {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shaman_protocol::Outlook;
+
+    use super::*;
+
+    fn entry() -> SessionReference {
+        SessionReference::new(Outlook::Local, SessionId::new())
+    }
+
+    #[test]
+    fn subagent_picker_opens_moves_reconciles_and_closes_when_empty() {
+        let mut picker = SubagentPicker::default();
+        assert!(!picker.open_over(&[]));
+        assert!(!picker.is_open());
+
+        let working = [entry(), entry(), entry()];
+        assert!(picker.open_over(&working));
+        assert!(picker.is_open());
+        assert_eq!(picker.selected(), Some(&working[0]));
+
+        picker.move_selection(&working, -1);
+        assert_eq!(picker.selected(), Some(&working[2]));
+        picker.move_selection(&working, 1);
+        assert_eq!(picker.selected(), Some(&working[0]));
+
+        picker.move_selection(&working, 1);
+        picker.reconcile(&working[..1]);
+        assert_eq!(picker.selected(), Some(&working[0]));
+
+        picker.reconcile(&[]);
+        assert!(!picker.is_open());
+        assert_eq!(picker.selected(), None);
+    }
+
+    #[test]
+    fn aside_focus_walks_across_sections_as_one_list_and_wraps() {
+        let s1 = AsideItemKey::Session(entry());
+        let s2 = AsideItemKey::Session(entry());
+        let f1 = AsideItemKey::ChangedFile(PathBuf::from("src/a.rs"));
+        let f2 = AsideItemKey::ChangedFile(PathBuf::from("src/b.rs"));
+        let items = [s1.clone(), s2.clone(), f1.clone(), f2.clone()];
+
+        let mut focus = AsideFocusState::default();
+        focus.seed(&items, Some(&s2));
+        assert_eq!(focus.focused(), Some(&s2));
+
+        // Walks seamlessly from Subagents Section into Changes Section.
+        assert_eq!(focus.move_selection(&items, 1, None), Some(&f1));
+        assert_eq!(focus.move_selection(&items, 1, None), Some(&f2));
+        // Wraps from end of Changes Section back to top of Subagents Section.
+        assert_eq!(focus.move_selection(&items, 1, None), Some(&s1));
+        // Wraps backwards from top of Subagents Section to bottom of Changes Section.
+        assert_eq!(focus.move_selection(&items, -1, None), Some(&f2));
+
+        // If the focused item vanishes, falls back to the nearest surviving item.
+        let shorter = [s1.clone(), s2.clone(), f1.clone()];
+        assert_eq!(focus.resolve(&shorter), Some(2));
+        assert_eq!(focus.focused(), Some(&f1));
+    }
+}

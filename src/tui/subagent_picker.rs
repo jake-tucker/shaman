@@ -11,67 +11,17 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use ratatui::layout::Position;
+use shaman_client_model::subagent_picker::SubagentPicker as PickerState;
 
-use crate::protocol::{
-    Activity, ActivityStatus, ModelId, SessionId, SessionReference, SessionSnapshot,
-};
+pub(super) use shaman_client_model::subagent_picker::working_subagents;
+
+use crate::protocol::SessionReference;
 
 use super::list_window::ListWindow;
 
-/// One working Subagent on offer: the child Session its entry opens, the name
-/// and description its row is drawn from, and whether Shaman spawned it through
-/// the Broker, which lets it be stopped whatever the open Session's Provider
-/// allows.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct WorkingSubagent<'a> {
-    pub(super) session_id: SessionId,
-    pub(super) name: &'a str,
-    pub(super) pending_questionnaires: usize,
-    pub(super) pending_approvals: usize,
-    pub(super) description: &'a str,
-    pub(super) model: Option<&'a ModelId>,
-    pub(super) brokered: bool,
-}
-
-/// The open Session's working Subagents, in the order they spawned — the tree
-/// the picker draws. A settled Subagent is not the picker's concern: its row
-/// in the Transcript is the way back into it. A resumed Subagent works only
-/// through the row of its latest stretch — the rows before it have settled,
-/// and no resume begins while one is open — so it is offered once, by that
-/// row, and stopping it stops that stretch.
-pub(super) fn working_subagents(snapshot: &SessionSnapshot) -> Vec<WorkingSubagent<'_>> {
-    snapshot
-        .activities
-        .iter()
-        .filter_map(|activity| match activity {
-            Activity::Subagent {
-                status: ActivityStatus::Active,
-                name,
-                description,
-                model,
-                session_id,
-                brokered,
-                ..
-            } => Some(WorkingSubagent {
-                pending_questionnaires: snapshot.pending_questionnaires_in_subagent(*session_id),
-                pending_approvals: snapshot.pending_approvals_in_subagent(*session_id),
-                session_id: *session_id,
-                name,
-                description,
-                model: model.as_ref(),
-                brokered: *brokered,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct SubagentPicker {
-    open: bool,
-    /// The entry the reader stands on, by the Session it opens — on the open
-    /// Session's Server, or on a Remote of it.
-    selected: Option<SessionReference>,
+    state: PickerState,
     /// Where the frame in force drew each entry, recorded at draw time and
     /// resolved against a press, so the pointer answers the rows the reader
     /// can see rather than the entries the state would draw next.
@@ -91,70 +41,40 @@ impl SubagentPicker {
     /// nothing to browse the picker stays closed, which is what keeps the key
     /// that asks for it inert.
     pub(super) fn open_over(&mut self, working: &[SessionReference]) {
-        let Some(first) = working.first() else {
-            return;
-        };
-        self.open = true;
-        self.selected = Some(first.clone());
-        self.window.open();
+        if self.state.open_over(working) {
+            self.window.open();
+        }
     }
 
     pub(super) fn close(&mut self) {
-        self.open = false;
-        self.selected = None;
+        self.state.close();
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.open
+        self.state.is_open()
     }
 
     pub(super) fn selected(&self) -> Option<&SessionReference> {
-        self.selected.as_ref()
+        self.state.selected()
     }
 
     /// Re-keys the selected Subagent entry in one atomic pass when Remotes are
     /// renamed.
     pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
-        if let Some(selected) = &mut self.selected {
-            renames.apply_reference(selected);
-        }
+        self.state.rename_origins(renames);
     }
 
     /// Keeps the picker true to the working Subagents still on offer: the
     /// selection moves off an entry that settled, and a picker with nothing
     /// left to browse closes rather than standing over nothing.
     pub(super) fn reconcile(&mut self, working: &[SessionReference]) {
-        if !self.open {
-            return;
-        }
-        if working.is_empty() {
-            self.close();
-            return;
-        }
-        if !self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| working.contains(selected))
-        {
-            self.selected = working.first().cloned();
-        }
+        self.state.reconcile(working);
     }
 
     pub(super) fn move_selection(&mut self, working: &[SessionReference], distance: isize) {
-        // An open picker always has entries — reconciling closes it over
-        // none — so an empty offering leaves the selection alone.
-        if working.is_empty() {
-            return;
+        if self.state.move_selection(working, distance) {
+            self.window.reveal();
         }
-        let current = self
-            .selected
-            .as_ref()
-            .and_then(|selected| working.iter().position(|entry| entry == selected))
-            .unwrap_or(0);
-        let len = working.len() as isize;
-        let next = (current as isize + distance).rem_euclid(len) as usize;
-        self.selected = Some(working[next].clone());
-        self.window.reveal();
     }
 
     /// The window over the working Subagents as the frame draws them.
@@ -181,13 +101,13 @@ impl SubagentPicker {
     /// would, answering whether they moved. What was pointed at is in view
     /// already, so the window holds.
     pub(super) fn point_at(&mut self, position: Position) -> bool {
-        match self.hit(position) {
-            Some(session) if self.selected.as_ref() != Some(&session) => {
-                self.selected = Some(session);
-                self.window.hold();
-                true
-            }
-            _ => false,
+        if let Some(session) = self.hit(position)
+            && self.state.select(session)
+        {
+            self.window.hold();
+            true
+        } else {
+            false
         }
     }
 
@@ -205,7 +125,7 @@ impl SubagentPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Outlook;
+    use crate::protocol::{Outlook, SessionId};
 
     fn entry() -> SessionReference {
         SessionReference::new(Outlook::Local, SessionId::new())

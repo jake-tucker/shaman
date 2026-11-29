@@ -56,6 +56,12 @@ pub fn opening<C: Client>(session: SessionReference) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::ViewAndAttach(session))
 }
 
+/// What opening a Subagent's Session owes: its attach alone, since a
+/// Subagent's Session is never reported Viewed.
+pub fn opening_subagent<C: Client>(session: SessionReference) -> Ask<C> {
+    Ask::Runtime(RuntimeRequest::Attach(session))
+}
+
 /// What turning the Outlook owes, the catalogs of `catalog_origins` kept.
 pub fn turning<C: Client>(catalog_origins: HashSet<Outlook>) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })

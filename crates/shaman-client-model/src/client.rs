@@ -31,6 +31,8 @@ use crate::{
     },
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
+    subagent_picker::{AsideFocusState, SubagentPicker},
+    subagent_tree::SubagentTreeFollow,
     submission::Submissions,
     transcript::TranscriptPlanner,
     view::{LiveOutputs, SessionView},
@@ -48,6 +50,7 @@ mod losing;
 mod selecting;
 mod sequences;
 mod server;
+mod subagents;
 mod submitting;
 #[cfg(test)]
 mod tests;
@@ -169,6 +172,12 @@ pub struct ClientModel {
     /// Whether this machine's own Server has been onboarded, as its health and
     /// lifecycle stream last reported.
     local_onboarded: Option<bool>,
+    /// The per-tree Subagent subscription followed for the open Session.
+    pub(crate) subagent_tree: SubagentTreeFollow,
+    /// The Subagent Picker's selection state.
+    pub(crate) subagent_picker: SubagentPicker,
+    /// Unified row focus across the Aside's Sections.
+    pub(crate) aside_focus: AsideFocusState,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -185,6 +194,9 @@ impl ClientModel {
             workspace_picker: WorkspacePicker::new(current_workspace.clone()),
             worktree_picker: WorktreePicker::default(),
             directory_browser: DirectoryBrowser::default(),
+            subagent_tree: SubagentTreeFollow::default(),
+            subagent_picker: SubagentPicker::default(),
+            aside_focus: AsideFocusState::default(),
             outlook: Outlook::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
@@ -404,6 +416,10 @@ impl ClientModel {
         self.workspace_picker.forget_origin(origin);
         self.forget_own_loss_origin(origin);
         self.notices.forget_origin(origin);
+        self.subagent_tree.forget_origin(origin);
+        self.subagent_picker.forget_origin(origin);
+        self.aside_focus.forget_origin(origin);
+        self.reconcile_subagent_picker();
     }
 
     /// Re-keys every model state held under renamed Remotes in one atomic
@@ -432,6 +448,9 @@ impl ClientModel {
         self.worktree_picker.rename_origins(renames);
         self.directory_browser.rename_origins(renames);
         self.notices.rename_origins(renames);
+        self.subagent_tree.rename_origins(renames);
+        self.subagent_picker.rename_origins(renames);
+        self.aside_focus.rename_origins(renames);
     }
 
     /// The listing the Sidebar draws.

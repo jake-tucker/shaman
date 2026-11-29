@@ -122,6 +122,10 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
         RuntimeEvent::GraceElapsed(origin) => ClientEvent::GraceElapsed(origin),
         RuntimeEvent::Tick => ClientEvent::Tick(moment),
         RuntimeEvent::OpeningLoadingDelayElapsed => ClientEvent::OpeningLoadingDelayElapsed(moment),
+        RuntimeEvent::SubagentTree { through, event } => {
+            ClientEvent::SubagentTree { through, event }
+        }
+        RuntimeEvent::TreeLoadingDelayElapsed => ClientEvent::TreeLoadingDelayElapsed,
         other => return Err(other),
     })
 }

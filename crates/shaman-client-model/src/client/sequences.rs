@@ -93,6 +93,8 @@ impl ClientModel {
         self.submissions.forget_on_its_way();
         self.selections.resume_landing_for(&self.outlook);
         self.keys.close();
+        self.subagent_picker.close();
+        self.aside_focus.clear();
         self.clear_composer_line();
         Applied {
             released,
@@ -125,6 +127,8 @@ impl ClientModel {
             self.drafts.recover_session_to_landing(reference.clone());
             self.drop_view(reference);
         }
+        self.subagent_picker.close();
+        self.aside_focus.clear();
         (left, released)
     }
 
