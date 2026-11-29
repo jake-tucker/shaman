@@ -11,8 +11,8 @@ use std::{
 };
 
 use shaman_protocol::{
-    Activity, ActivityStatus, PromptDelivery, PromptId, PromptStatus, SessionId, SessionSnapshot,
-    SessionStatus, SessionTimestamp, WatchSummary,
+    Activity, ActivityStatus, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId,
+    SessionSnapshot, SessionStatus, SessionTimestamp, WatchSummary,
 };
 
 use crate::{
@@ -165,6 +165,10 @@ pub(crate) struct Local {
     /// The Prompts a stop whose answer was lost may have withdrawn, whose
     /// text is owed back to the composer once the Server shows one withdrawn.
     pub owed: Vec<(PromptId, String)>,
+    /// Every Prompt this screen sent, so a steer withdrawn because the Turn
+    /// it was to steer ended first is owed back here only where this screen
+    /// wrote it (ADR 0087).
+    pub sent: HashSet<PromptId>,
     /// The Session's own Interventions pending as it last read, which a
     /// dismissal takes in.
     pub pending: Vec<InterventionId>,
@@ -226,7 +230,13 @@ impl Local {
                     true
                 }
                 Some(prompt) => {
-                    if prompt.status == PromptStatus::Cancelled {
+                    // A steer the Turn it was to steer ended without taking
+                    // is its writer's, and not whoever stopped (ADR 0087).
+                    let anothers = matches!(
+                        prompt.withdrawal,
+                        Some(PromptWithdrawal::TurnEndedFirst { .. })
+                    ) && !self.sent.contains(id);
+                    if prompt.status == PromptStatus::Cancelled && !anothers {
                         withdrawn.push(text.clone());
                     }
                     false

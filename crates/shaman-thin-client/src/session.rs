@@ -1229,6 +1229,7 @@ impl Acting {
         let id = PromptId::new();
         self.local.send_modify(|local| {
             local.note = None;
+            local.sent.insert(id);
             local.outgoing.push(Outgoing {
                 id,
                 text: text.clone(),

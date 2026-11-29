@@ -995,3 +995,51 @@ fn a_beginning_never_answered_says_it_may_have_begun_and_never_that_it_was_refus
         ItemKind::UserMessage { sending: false, .. }
     ));
 }
+
+/// A stop whose answer was lost is owed back what it may have withdrawn, but
+/// a steer the Session withdrew because the Turn it was to steer ended first
+/// is its writer's (ADR 0087): another's is shown withdrawn and comes back
+/// to no one here, while one this screen sent comes back, as does any Prompt
+/// cancelled with no reason named.
+#[test]
+fn a_lost_stop_gives_back_a_steer_its_turn_ended_under_only_where_this_screen_sent_it() {
+    let turn_id = shaman_protocol::TurnId::new();
+    let withdrawn = |text: &str, withdrawal| Prompt {
+        id: shaman_protocol::PromptId::new(),
+        text: text.to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: shaman_protocol::PromptDelivery::Steer,
+        admission_order: PromptOrder(1),
+        status: shaman_protocol::PromptStatus::Cancelled,
+        withdrawal,
+        author: None,
+        taken: None,
+        refused_in: None,
+    };
+    let anothers = withdrawn(
+        "Another client's steer",
+        Some(shaman_protocol::PromptWithdrawal::TurnEndedFirst { turn_id }),
+    );
+    let ours = withdrawn(
+        "This screen's steer",
+        Some(shaman_protocol::PromptWithdrawal::TurnEndedFirst { turn_id }),
+    );
+    let plain = withdrawn("Withdrawn by the stop", None);
+    let mut session = snapshot();
+    session.prompts = vec![anothers.clone(), ours.clone(), plain.clone()];
+    let mut local = Local {
+        owed: [&anothers, &ours, &plain]
+            .iter()
+            .map(|prompt| (prompt.id, prompt.text.clone()))
+            .collect(),
+        sent: [ours.id].into_iter().collect(),
+        ..Local::default()
+    };
+
+    assert_eq!(
+        local.reconcile(&session),
+        vec![ours.text.clone(), plain.text.clone()]
+    );
+    assert!(local.owed.is_empty(), "every one settled is let go of");
+}
