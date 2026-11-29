@@ -16,7 +16,9 @@
 //! lands, each Session view's disclosure of its Transcript with the live
 //! outputs growing in it, and the listing the Sidebar draws with the asks
 //! that keep it true; the listing of Sessions; the plan of a Transcript with
-//! its units, their keys and each one's disclosure; the command catalog, with
+//! its units, their keys and each one's disclosure, and the rows a Client
+//! draws it as, one a unit, each with a revision that moves when what the
+//! unit draws from does; the command catalog, with
 //! the keys that reach each command in the model's own chord; each composer's
 //! draft, with the things bound to spans of its text and its Prompt history,
 //! which a Client edits key by key with a caret of its own; what the reader

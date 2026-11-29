@@ -616,7 +616,7 @@ impl TranscriptUnit<'_> {
 /// Folds only ever stand for settled Turns, so the Active status has no
 /// spelling here: an Active Turn cannot reach a marker because it cannot
 /// become one of these.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SettledTurn {
     Completed,
     Interrupted,
@@ -641,7 +641,7 @@ impl SettledTurn {
 /// closed as drawn. The marker outlives the fold closing, because it is the row
 /// the reader clicks in both directions — folded it stands for the work, and
 /// expanded it heads the work it opened onto.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TurnMarker {
     pub turn_id: TurnId,
     pub outcome: SettledTurn,
@@ -1287,6 +1287,9 @@ fn in_turn_gutter(unit: PlannedUnit, disclosed: bool) -> PlannedUnit {
 #[derive(Clone, Debug, Default)]
 pub struct TranscriptPlanner {
     planned: RefCell<Option<TranscriptPlan>>,
+    /// The rows a Client draws the plan as, kept beside it; see
+    /// [`TranscriptRows`].
+    rows: RefCell<rows::KeptRows>,
     /// How many times the Transcript was planned, so a test can tell a plan
     /// kept from one made again.
     #[cfg(any(test, feature = "test-support"))]
@@ -1546,5 +1549,8 @@ impl WorkKind {
     }
 }
 
+mod rows;
 #[cfg(test)]
 mod tests;
+
+pub use rows::{TranscriptRow, TranscriptRows};

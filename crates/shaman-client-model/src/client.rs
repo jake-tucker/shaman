@@ -34,6 +34,7 @@ mod server;
 mod submitting;
 #[cfg(test)]
 mod tests;
+mod transcribing;
 
 /// The Remote the Outlook is turned toward while the reader is shown its
 /// loss.

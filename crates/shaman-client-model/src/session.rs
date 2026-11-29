@@ -11,13 +11,18 @@ use shaman_protocol::{
 
 use crate::events::SessionEvent;
 
+mod revisions;
 #[cfg(test)]
 mod tests;
+
+pub use revisions::EntryRevisions;
 
 /// Client-side projection of one provider-neutral Session stream.
 #[derive(Clone, Debug)]
 pub struct SessionProjection {
     snapshot: SessionSnapshot,
+    /// How far each entry has moved since the snapshot landed.
+    revisions: EntryRevisions,
 }
 
 /// Why an update from a Session's stream could not land on the projection
@@ -35,11 +40,20 @@ impl std::error::Error for UpdateRefused {}
 
 impl SessionProjection {
     pub(crate) fn new(snapshot: SessionSnapshot) -> Self {
-        Self { snapshot }
+        Self {
+            snapshot,
+            revisions: EntryRevisions::default(),
+        }
     }
 
     pub fn snapshot(&self) -> &SessionSnapshot {
         &self.snapshot
+    }
+
+    /// How far each entry of the Transcript has moved since the snapshot
+    /// landed.
+    pub fn revisions(&self) -> &EntryRevisions {
+        &self.revisions
     }
 
     pub fn session_id(&self) -> SessionId {
@@ -61,6 +75,7 @@ impl SessionProjection {
         }
         apply_update(&mut self.snapshot, &update)
             .map_err(|error| UpdateRefused(format!("{error:#}")))?;
+        self.revisions.take(&update.changes, update.revision);
         Ok(true)
     }
 }
