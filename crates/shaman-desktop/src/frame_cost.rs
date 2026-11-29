@@ -4,10 +4,11 @@
 //! is for the TUI. What streams is shaped as an Agent writes, headings, prose, lists, code and tables, as the prototype
 //! that chose Rune streamed it (`prototype/rune-transcript`), so its numbers stand beside that one's.
 //!
-//! A streaming Message costs more a frame as it grows: each update moves its row's revision, and the first window draws
-//! a Message as one wrapped text that Rune shapes and breaks whole on every commit. Drawing a Message as Markdown,
-//! which the Transcript's own sub-issue does, is where that is answered; a later number lower than this one's is that
-//! work, and the same is no regression. Run it from a release build:
+//! A streaming Message costs more a frame as it grows: each update moves its row's revision, and Rune builds the row
+//! again. Drawn as one wrapped text, shaped and broken whole on every commit, a 6,000-word Message's last tenth cost a
+//! median of 11.7 ms a frame on an Apple silicon Mac; drawn as Markdown, one row, Rune keeping the blocks that did not
+//! move, it cost 2.65 ms there (p95 3.4 ms). A row a block stays in reserve, as the spec says. Run it from a release
+//! build:
 //!
 //! ```sh
 //! cargo nextest run --release -p shaman-desktop --run-ignored only frame_cost --no-capture
