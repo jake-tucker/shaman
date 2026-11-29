@@ -504,10 +504,9 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     }
 
     // Keep focus on the Approval panel while it stands (unless the reconnect overlay, Diff Sheet, or a picker dialog
-    // is open on top of it), and return focus to the composer when the Approval leaves.
-    let overlay_open = window.reconnect_overlay_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open();
+    // is open on top of it), and return focus to the composer when the Approval leaves unless the reader is already
+    // navigating queued Prompt cards.
+    let overlay_open = window.overlay_open();
     let shown = (!overlay_open)
         .then(|| window.model.open_approval().and_then(approval_id_of))
         .flatten();
@@ -522,6 +521,11 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             && !overlay_open
             && !window.model.subagent_picker().is_open()
             && !window.aside_focused
+            && !window.queue.focused
+            && !matches!(
+                window.model.composer_mode(),
+                shaman_client_model::keys::ComposerMode::QueuedPrompts { .. }
+            )
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
@@ -540,9 +544,7 @@ impl Window {
     /// and stealing focus.
     pub(crate) fn approval_presentation_blocked(&self) -> bool {
         !matches!(self.server, ServerStanding::Attached)
-            || self.reconnect_overlay_open()
-            || self.model.diff_sheet().is_some()
-            || self.has_picker_open()
+            || self.overlay_open()
             || self.model.subagent_picker().is_open()
             || self.aside_focused
             || self.sidebar.search.focused

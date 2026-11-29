@@ -8,9 +8,9 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AdmitPromptRequest, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
-    PromptWithdrawal, SessionChange, SessionReference, SessionRevision, SessionSnapshot,
-    SessionUpdate, TurnId, TurnStatus,
+    AdmitPromptRequest, ApprovalOutcome, ApprovalSubject, Decision, Outlook, Prompt,
+    PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, SessionChange,
+    SessionReference, SessionRevision, SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
 };
 
 use super::queue::{
@@ -285,6 +285,18 @@ fn edit_cancels_the_queued_prompt_puts_it_in_the_composer_and_saves_prior_draft_
         }),
         "Edit asks the Server to cancel the queued Prompt: {sent:?}"
     );
+    // Until the Server confirms cancellation, the reader's draft stays untouched.
+    assert_eq!(text_of(&rt, "composer"), "In-progress draft");
+
+    // Once the Server confirms cancellation, the Prompt moves into the composer and the prior draft goes to history.
+    updates(
+        &mut rt,
+        &mut snapshot,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: queued.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
     assert_eq!(text_of(&rt, "composer"), "Queued follow-up");
     assert!(in_composer(&rt));
 
@@ -293,6 +305,79 @@ fn edit_cancels_the_queued_prompt_puts_it_in_the_composer_and_saves_prior_draft_
     rt.frame(0.0);
     send_key(&mut rt, Key::Up, BARE);
     assert_eq!(text_of(&rt, "composer"), "In-progress draft");
+}
+
+#[test]
+fn failed_or_raced_edit_leaves_draft_history_and_card_intact() {
+    // 1. Server refuses CancelPrompt (e.g. PromptNotPending / unreachable Remote): draft, history, and card stay.
+    let (mut snapshot, _) = working_session("Edit refused");
+    let queued = queued_prompt("Already starting", 1);
+    snapshot.prompts.push(queued.clone());
+    let session_ref = reference(&snapshot);
+
+    let (mut rt, mut replies) = open_session(&snapshot);
+    send_key(&mut rt, Key::Text("Keep this draft".to_owned()), BARE);
+
+    hover_card(&mut rt, queued.id);
+    press(&mut rt, &card_edit_key(queued.id));
+    assert!(
+        transitions(&mut replies).contains(&ClientTransition::CancelPrompt {
+            session: session_ref.clone(),
+            prompt_id: queued.id,
+        })
+    );
+    assert_eq!(text_of(&rt, "composer"), "Keep this draft");
+
+    let reason = "Prompt is no longer pending";
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionOperationFailed {
+            asked_from: Some(session_ref),
+            error: reason.to_owned(),
+        },
+    );
+    assert_eq!(text_of(&rt, "composer"), "Keep this draft");
+    assert_eq!(text_of(&rt, "composer-line"), reason);
+    assert!(
+        find(&rt, &card_key(queued.id)).is_some(),
+        "card stays in the queue on refused cancel"
+    );
+    // Nothing was pushed into Prompt history.
+    rt.update(|window, _| window.composer.set_caret(0));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Up, BARE);
+    assert_eq!(text_of(&rt, "composer"), "Keep this draft");
+
+    // 2. Prompt is delivered before CancelPrompt takes effect: draft and history stay untouched.
+    let (mut snapshot2, _) = working_session("Edit raced with delivery");
+    let queued2 = queued_prompt("Delivered first", 1);
+    snapshot2.prompts.push(queued2.clone());
+    let session_ref2 = reference(&snapshot2);
+
+    let (mut rt2, mut replies2) = open_session(&snapshot2);
+    send_key(&mut rt2, Key::Text("Draft stays".to_owned()), BARE);
+
+    hover_card(&mut rt2, queued2.id);
+    press(&mut rt2, &card_edit_key(queued2.id));
+    assert!(
+        transitions(&mut replies2).contains(&ClientTransition::CancelPrompt {
+            session: session_ref2,
+            prompt_id: queued2.id,
+        })
+    );
+    updates(
+        &mut rt2,
+        &mut snapshot2,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: queued2.id,
+            status: PromptStatus::Delivered,
+        }],
+    );
+    assert_eq!(text_of(&rt2, "composer"), "Draft stays");
+    rt2.update(|window, _| window.composer.set_caret(0));
+    rt2.frame(0.0);
+    send_key(&mut rt2, Key::Up, BARE);
+    assert_eq!(text_of(&rt2, "composer"), "Draft stays");
 }
 
 #[test]
@@ -651,7 +736,7 @@ fn shift_tab_and_queued_prompts_command_drive_the_queue_list_on_every_platform()
             "{name}: focus returns to draft after Return"
         );
 
-        // Enter queue again, move to second_queued, press E -> Edit (CancelPrompt + restored in draft).
+        // Enter queue again, move to second_queued, press E -> Edit (CancelPrompt, restored once confirmed).
         send_key(&mut rt, Key::Text("Existing draft".to_owned()), BARE);
         send_key(&mut rt, Key::Tab, SHIFT);
         send_key(&mut rt, Key::Down, BARE);
@@ -663,6 +748,19 @@ fn shift_tab_and_queued_prompts_command_drive_the_queue_list_on_every_platform()
                 prompt_id: second_queued.id,
             }),
             "{name}: E cancels for edit"
+        );
+        assert_eq!(
+            text_of(&rt, "composer"),
+            "Existing draft",
+            "{name}: draft stays untouched until cancellation lands"
+        );
+        updates(
+            &mut rt,
+            &mut snapshot,
+            vec![SessionChange::PromptStatusChanged {
+                prompt_id: second_queued.id,
+                status: PromptStatus::Cancelled,
+            }],
         );
         assert_eq!(text_of(&rt, "composer"), "Queued third");
         assert!(in_composer(&rt), "{name}: focus returns to draft after E");
@@ -731,6 +829,64 @@ fn pre_b3_remote_shows_queued_card_on_idle_session_and_its_cross_cancels_it() {
             prompt_id: stranded.id,
         }),
         "its cross cancels the queued Prompt on that Remote"
+    );
+}
+
+#[test]
+fn approval_resolving_while_queue_is_focused_keeps_focus_on_queued_prompts() {
+    let (mut snapshot, turn_id) = working_session("Approval and queue");
+    let queued = queued_prompt("Queued over approval", 1);
+    snapshot.prompts.push(queued.clone());
+    let (_, activity_id) = fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        Some("Run tests"),
+    );
+
+    let (mut rt, _) = open_session(&snapshot);
+    assert!(
+        element(&rt, crate::approval::APPROVAL_PANEL_KEY).focused,
+        "Approval panel holds focus on arrival"
+    );
+    assert!(
+        rect(&rt, &card_key(queued.id)).bottom()
+            <= rect(&rt, crate::approval::APPROVAL_PANEL_KEY).y,
+        "queued card stands above the standing Approval panel"
+    );
+
+    // Reader opens the queued Prompts list while the Approval stands.
+    rt.update(|window, _| {
+        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen));
+    });
+    rt.frame(0.0);
+    assert!(in_queue(&rt), "focus moved to queued-prompts");
+
+    // Another client resolves the Approval: focus stays on queued-prompts rather than jumping to the composer.
+    updates(
+        &mut rt,
+        &mut snapshot,
+        vec![SessionChange::ApprovalSettled {
+            activity_id,
+            outcome: ApprovalOutcome::Decided,
+            decision: Some(Decision::Accept),
+        }],
+    );
+    rt.frame(0.0);
+    assert!(
+        in_queue(&rt),
+        "resolving an Approval while navigating queued-prompts keeps focus on queued-prompts"
+    );
+    assert_eq!(
+        rt.state.model.composer_mode(),
+        ComposerMode::QueuedPrompts {
+            selected: queued.id
+        }
     );
 }
 

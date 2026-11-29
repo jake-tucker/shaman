@@ -550,12 +550,12 @@ fn multiple_steers_withdrawn_together_say_once_and_mention_prompt_history() {
 }
 
 #[test]
-fn editing_a_refused_steer_cancels_it_restores_it_and_moves_prior_draft_to_history() {
+fn editing_a_refused_steer_restores_it_on_cancel_and_moves_prior_draft_to_history() {
     let session = working();
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
     let (steer, held) = admit(&mut model, &session, "Refused steer", PromptDelivery::Steer);
-    refuse(&mut model, &held, &steer);
+    let refused = refuse(&mut model, &held, &steer);
     write(&mut model, "Half-written draft");
 
     assert_eq!(
@@ -572,10 +572,98 @@ fn editing_a_refused_steer_cancels_it_restores_it_and_moves_prior_draft_to_histo
             prompt_id: steer.id,
         }
     );
+    // Until the Server confirms cancellation, the reader's draft stays untouched.
+    assert_eq!(model.drafts().text(&key), "Half-written draft");
+
+    // Once the Server reports the refused steer cancelled, it moves into the composer and the prior
+    // draft moves into Prompt history.
+    update(
+        &mut model,
+        &refused,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: steer.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
     assert_eq!(model.drafts().text(&key), "Refused steer");
     assert_eq!(
         recalled(&mut model, key).first().map(String::as_str),
         Some("Half-written draft"),
         "whatever was being typed goes into Prompt history"
     );
+}
+
+#[test]
+fn a_failed_edit_leaves_draft_history_card_and_followed_tracking_intact() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (queued, held) = admit(&mut model, &session, "Queued work", PromptDelivery::Queue);
+    write(&mut model, "Current draft");
+    let session_ref = model.in_outlook(session.session.id);
+
+    let applied = act(&mut model, ReaderAct::EditQueuedPrompt(queued.id));
+    assert_eq!(
+        applied.transition,
+        ClientTransition::CancelPrompt {
+            session: session_ref.clone(),
+            prompt_id: queued.id,
+        }
+    );
+    assert_eq!(model.drafts().text(&key), "Current draft");
+
+    // CancelPrompt fails (e.g. unreachable Remote or PromptNotPending): draft, history, card, and
+    // followed tracking remain intact.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionOperationFailed {
+            asked_from: Some(session_ref),
+            error: "Could not reach remote".to_owned(),
+        },
+    );
+    assert_eq!(model.drafts().text(&key), "Current draft");
+    assert_eq!(model.composer_line(), Some("Could not reach remote"));
+    assert_eq!(model.queued_prompts(session.session.id).len(), 1);
+
+    // If the Prompt is later cancelled by someone else, the dropped edit must NOT hijack the draft.
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: queued.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    assert_eq!(model.drafts().text(&key), "Current draft");
+    assert!(
+        !recalled(&mut model, key).contains(&"Current draft".to_owned()),
+        "failed edit must not displace the draft into history"
+    );
+}
+
+#[test]
+fn a_failed_edit_preserves_followed_tracking_across_a_later_server_stop() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (queued, held) = admit(&mut model, &session, "Still queued", PromptDelivery::Queue);
+    let session_ref = model.in_outlook(session.session.id);
+
+    act(&mut model, ReaderAct::EditQueuedPrompt(queued.id));
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionOperationFailed {
+            asked_from: Some(session_ref),
+            error: "Temporary failure".to_owned(),
+        },
+    );
+
+    // Server stops and restarts, withdrawing stranded prompts: because `followed` was NOT dropped
+    // on the failed edit, the Prompt still comes back to the empty composer.
+    model.note_run_ended();
+    let mut restored = held;
+    restored.revision = shaman_protocol::SessionRevision(restored.revision.0 + 1);
+    restored.prompts[0].status = PromptStatus::Cancelled;
+    land(&mut model, &restored);
+    assert_eq!(model.drafts().text(&key), "Still queued");
 }

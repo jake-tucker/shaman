@@ -262,9 +262,11 @@ fn a_monitoring_sessions_interrupt_stops_its_watches_and_says_so_until_that_fail
 }
 
 #[test]
-fn editing_a_queued_prompt_cancels_it_restores_bindings_and_pushes_prior_draft_to_history() {
+fn editing_a_queued_prompt_waits_for_cancel_then_restores_bindings_and_pushes_prior_draft_to_history()
+ {
     use shaman_protocol::{
-        AttachmentBinding, AttachmentId, PromptDelivery, SkillId, SkillInvocation, TextSpan,
+        AttachmentBinding, AttachmentId, PromptDelivery, SessionChange, SkillId, SkillInvocation,
+        TextSpan,
     };
 
     let mut session = snapshot();
@@ -297,6 +299,29 @@ fn editing_a_queued_prompt_cancels_it_restores_bindings_and_pushes_prior_draft_t
         }
     );
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
+    assert_eq!(
+        model.drafts().text(&key),
+        "In-progress thought",
+        "draft stays untouched until the Server confirms cancellation"
+    );
+
+    // Server confirms cancellation -> Prompt and its bindings move into the draft, prior draft goes
+    // into Prompt history, and `applied.edited_prompt` signals the Client to focus the composer.
+    let confirmed = apply(
+        &mut model,
+        ClientEvent::Session {
+            event: crate::events::SessionEvent::Updated(shaman_protocol::SessionUpdate {
+                session_id: session.session.id,
+                revision: SessionRevision(session.revision.0 + 1),
+                changes: vec![SessionChange::PromptStatusChanged {
+                    prompt_id: prompt.id,
+                    status: PromptStatus::Cancelled,
+                }],
+            }),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert!(confirmed.edited_prompt);
     assert_eq!(model.drafts().text(&key), "[Image 1] $review check this");
     assert_eq!(
         model.drafts().bound_attachments(&key),
@@ -324,6 +349,73 @@ fn editing_a_queued_prompt_cancels_it_restores_bindings_and_pushes_prior_draft_t
     let draft = model.drafts_mut().draft_mut(key);
     assert!(draft.recall_previous().is_some());
     assert_eq!(draft.text(), "In-progress thought");
+}
+
+#[test]
+fn editing_a_queued_prompt_that_gets_delivered_first_leaves_draft_and_history_untouched() {
+    let mut session = snapshot();
+    let prompt = queued("About to start", 1);
+    session.prompts = vec![prompt.clone()];
+    let mut model = open_on(&session);
+    let key = crate::draft::DraftKey::Session(model.in_outlook(session.session.id));
+    write(&mut model, "Keep my draft");
+
+    act(&mut model, ReaderAct::EditQueuedPrompt(prompt.id));
+    let mut delivered = session.clone();
+    delivered.revision = SessionRevision(session.revision.0 + 1);
+    delivered.prompts[0].status = PromptStatus::Delivered;
+    land(&mut model, &delivered);
+
+    assert_eq!(model.drafts().text(&key), "Keep my draft");
+    assert!(
+        model
+            .drafts_mut()
+            .draft_mut(key.clone())
+            .recall_previous()
+            .is_none(),
+        "nothing was pushed into history"
+    );
+    // The awaited edit was dropped on delivery, so a later fresh snapshot missing the prompt does
+    // not restore it either.
+    model.note_run_ended();
+    let mut without = delivered;
+    without.revision = SessionRevision(without.revision.0 + 1);
+    without.prompts.clear();
+    land(&mut model, &without);
+    assert_eq!(model.drafts().text(&key), "Keep my draft");
+}
+
+#[test]
+fn cancel_selected_prompt_clears_composer_line_and_skips_unadmitted_prompts() {
+    use shaman_protocol::PromptDelivery;
+
+    let mut session = snapshot();
+    let admitted = queued("Admitted", 1);
+    session.prompts = vec![admitted.clone()];
+    let mut model = open_on(&session);
+    model.say("Previous refusal");
+
+    act(&mut model, ReaderAct::OpenQueuedPrompts);
+    let applied = act(&mut model, ReaderAct::CancelSelectedPrompt);
+    assert_eq!(
+        applied.transition,
+        ClientTransition::CancelPrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: admitted.id,
+        }
+    );
+    assert_eq!(model.composer_line(), None);
+
+    // An in-flight (not yet admitted) queued prompt cannot be cancelled via CancelSelectedPrompt.
+    let session_empty = snapshot();
+    let mut model2 = open_on(&session_empty);
+    write(&mut model2, "Still queueing");
+    submit(&mut model2, PromptDelivery::Queue);
+    act(&mut model2, ReaderAct::OpenQueuedPrompts);
+    assert_eq!(
+        act(&mut model2, ReaderAct::CancelSelectedPrompt).transition,
+        ClientTransition::Continue
+    );
 }
 
 #[test]

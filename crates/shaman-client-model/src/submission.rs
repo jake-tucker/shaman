@@ -271,6 +271,15 @@ struct OwedWithdrawal {
     prompt: InitialPrompt,
 }
 
+/// A queued Prompt or refused steer the reader asked to edit, waiting for the
+/// Session to confirm it cancelled before putting it into the composer (and
+/// pushing whatever was being typed into Prompt history).
+#[derive(Clone, Debug)]
+struct OwedEdit {
+    session: SessionReference,
+    prompt: InitialPrompt,
+}
+
 /// A Prompt this Client admitted to a Session, followed until the Session
 /// delivers or withdraws it: a steer it draws from its own hand before the
 /// Session reports it, and any Prompt of its own a Session withdrew without
@@ -390,6 +399,13 @@ pub(crate) struct Submissions {
     /// text is this reader's to get back, which is why it is remembered here
     /// rather than derived from a Session every viewer reads the same.
     withdrawing: Vec<OwedWithdrawal>,
+    /// The queued Prompts or refused steers this client asked a Session to
+    /// cancel for editing, waiting for the Session to report them cancelled
+    /// before moving them into the composer.
+    editing: Vec<OwedEdit>,
+    /// Whether the most recent landing restored an awaited edit into the
+    /// composer, consumed once by the model's entrance.
+    edited_prompt: bool,
     /// Which Sessions' Servers have gone away since each was last read.
     losses: Losses,
     /// A refusal owed to the Landing rather than to whatever the reader has
@@ -834,6 +850,7 @@ impl Submissions {
     /// followed there, the Prompt on its way to it, and those it refused.
     pub(crate) fn forget_to(&mut self, session: &SessionReference) {
         self.forget_followed_to(session);
+        self.forget_edits_to(session);
         if self.pending.as_ref().is_some_and(|submission| {
             matches!(
                 &submission.target,
@@ -856,17 +873,10 @@ impl Submissions {
             .retain(|followed| &followed.session != session);
     }
 
-    /// Lets go of one Prompt followed or awaited for withdrawal in `session`,
-    /// such as one the reader just pulled back into the composer to edit.
-    pub(crate) fn forget_followed_prompt(
-        &mut self,
-        session: &SessionReference,
-        prompt_id: PromptId,
-    ) {
-        self.followed
-            .retain(|followed| !(&followed.session == session && followed.prompt.id == prompt_id));
-        self.withdrawing
-            .retain(|awaited| !(&awaited.session == session && awaited.prompt.id == prompt_id));
+    /// Lets go of every awaited edit in `session`, such as when its cancel
+    /// request failed or the Session ended.
+    pub(crate) fn forget_edits_to(&mut self, session: &SessionReference) {
+        self.editing.retain(|awaited| &awaited.session != session);
     }
 
     /// Lets go of the Prompt on its way. The Prompts followed are kept: each
@@ -882,6 +892,8 @@ impl Submissions {
         self.followed
             .retain(|followed| followed.session.origin != *origin);
         self.withdrawing
+            .retain(|awaited| awaited.session.origin != *origin);
+        self.editing
             .retain(|awaited| awaited.session.origin != *origin);
         self.losses.forget(origin);
     }
@@ -957,20 +969,21 @@ impl Submissions {
     }
 
     /// The Sessions of `origin` this Client follows a Prompt in or awaits a
-    /// withdrawal from.
+    /// withdrawal or edit from.
     pub(crate) fn sessions_waited_on(&self, origin: &Outlook) -> HashSet<SessionReference> {
         self.followed
             .iter()
             .map(|followed| &followed.session)
             .chain(self.withdrawing.iter().map(|awaited| &awaited.session))
+            .chain(self.editing.iter().map(|awaited| &awaited.session))
             .filter(|session| session.origin == *origin)
             .cloned()
             .collect()
     }
 
     /// Lets go of every Prompt followed to `session`, and of every withdrawal
-    /// owed from it, a Session the Server that came after the one it was
-    /// last read from does not hold, answering each once, those followed in
+    /// or edit owed from it, a Session the Server that came after the one it
+    /// was last read from does not hold, answering each once, those followed in
     /// the order admitted: none was delivered, since that Server never held
     /// it.
     pub(crate) fn give_back_waiting_in(
@@ -986,6 +999,15 @@ impl Submissions {
             false
         });
         self.withdrawing.retain(|awaited| {
+            if &awaited.session != session {
+                return true;
+            }
+            if !returned.iter().any(|prompt| prompt.id == awaited.prompt.id) {
+                returned.push(awaited.prompt.clone());
+            }
+            false
+        });
+        self.editing.retain(|awaited| {
             if &awaited.session != session {
                 return true;
             }
@@ -1011,6 +1033,27 @@ impl Submissions {
             session: session.clone(),
             prompt,
         });
+    }
+
+    /// Records that this client asked `session` to cancel `prompt` for editing,
+    /// so it will replace the draft (pushing any current draft to history) once
+    /// the Session confirms `PromptStatus::Cancelled`.
+    pub(crate) fn await_edit(&mut self, session: &SessionReference, prompt: InitialPrompt) {
+        if self.editing.iter().any(|held| held.prompt.id == prompt.id) {
+            return;
+        }
+        self.editing.push(OwedEdit {
+            session: session.clone(),
+            prompt,
+        });
+    }
+
+    pub(crate) fn mark_edited_prompt(&mut self) {
+        self.edited_prompt = true;
+    }
+
+    pub(crate) fn take_edited_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.edited_prompt)
     }
 
     /// Takes the Prompt on its way where `snapshot`, `session`, holds it, to
@@ -1102,6 +1145,7 @@ impl Submissions {
     ) -> Vec<ReturnedPrompt> {
         let stranded = fresh && self.losses.unread_since_loss(session);
         let withdrawing = &self.withdrawing;
+        let editing = &self.editing;
         settle_held(
             &mut self.followed,
             |followed| (&followed.session, &followed.prompt),
@@ -1121,8 +1165,41 @@ impl Submissions {
                     None => stranded,
                 };
                 owed && !awaits_withdrawal(withdrawing, followed.prompt.id)
+                    && !awaits_edit(editing, followed.prompt.id)
             },
         )
+    }
+
+    /// Lets go of each edit awaited from `session` its `snapshot` has settled,
+    /// answering those the Session confirmed cancelled (and not withdrawn
+    /// because their Turn ended first, which `settle_followed` returns with its
+    /// own notice) so each moves into the composer, pushing whatever was being
+    /// typed into Prompt history. One that was delivered instead is dropped
+    /// without touching the draft.
+    pub(crate) fn settle_edits(
+        &mut self,
+        session: &SessionReference,
+        snapshot: &SessionSnapshot,
+        fresh: bool,
+    ) -> Vec<InitialPrompt> {
+        let stranded = fresh && self.losses.unread_since_loss(session);
+        settle_held(
+            &mut self.editing,
+            |awaited| (&awaited.session, &awaited.prompt),
+            session,
+            snapshot,
+            |_, reading| match reading {
+                Some(Prompt {
+                    withdrawal: Some(PromptWithdrawal::TurnEndedFirst { .. }),
+                    ..
+                }) => false,
+                Some(prompt) => prompt.status == PromptStatus::Cancelled,
+                None => stranded,
+            },
+        )
+        .into_iter()
+        .map(|returned| returned.prompt)
+        .collect()
     }
 
     /// Lets go of each withdrawal owed from `session` its `snapshot` has
@@ -1139,19 +1216,23 @@ impl Submissions {
         fresh: bool,
     ) -> Vec<InitialPrompt> {
         let stranded = fresh && self.losses.unread_since_loss(session);
+        let editing = &self.editing;
         settle_held(
             &mut self.withdrawing,
             |awaited| (&awaited.session, &awaited.prompt),
             session,
             snapshot,
-            |_, reading| match reading {
-                Some(Prompt {
-                    withdrawal: Some(PromptWithdrawal::TurnEndedFirst { .. }),
-                    ..
-                }) => false,
-                Some(prompt) => prompt.status == PromptStatus::Cancelled,
-                // Gone from the Session, as a crash lost it from storage.
-                None => stranded,
+            |awaited, reading| {
+                let owed = match reading {
+                    Some(Prompt {
+                        withdrawal: Some(PromptWithdrawal::TurnEndedFirst { .. }),
+                        ..
+                    }) => false,
+                    Some(prompt) => prompt.status == PromptStatus::Cancelled,
+                    // Gone from the Session, as a crash lost it from storage.
+                    None => stranded,
+                };
+                owed && !awaits_edit(editing, awaited.prompt.id)
             },
         )
         .into_iter()
@@ -1217,6 +1298,9 @@ impl Submissions {
         for withdrawing in &mut self.withdrawing {
             renames.apply_reference(&mut withdrawing.session);
         }
+        for editing in &mut self.editing {
+            renames.apply_reference(&mut editing.session);
+        }
         renames.rekey_origin_set(&mut self.losses.gone);
         renames.rekey_reference_set(&mut self.losses.read_since);
     }
@@ -1258,6 +1342,11 @@ fn awaits_withdrawal(withdrawing: &[OwedWithdrawal], prompt_id: PromptId) -> boo
     withdrawing
         .iter()
         .any(|awaited| awaited.prompt.id == prompt_id)
+}
+
+/// Whether `prompt_id` is one of the edits `editing` holds owed.
+fn awaits_edit(editing: &[OwedEdit], prompt_id: PromptId) -> bool {
+    editing.iter().any(|awaited| awaited.prompt.id == prompt_id)
 }
 
 /// A Prompt as it was submitted, read off the Session holding it.

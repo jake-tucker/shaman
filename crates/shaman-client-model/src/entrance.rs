@@ -558,6 +558,9 @@ pub struct Applied {
     /// the event was one: each Remote gained, renamed or removed, for the
     /// Client to carry out ([`crate::remotes`]).
     pub remotes: Option<crate::remotes::RemotesChanged>,
+    /// Whether this event restored an awaited queued-Prompt edit into the
+    /// open Session's composer once the Server confirmed cancellation.
+    pub edited_prompt: bool,
 }
 
 /// What an event that may end the open Session came to: the Session it
@@ -648,6 +651,7 @@ impl ClientModel {
                 }
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
+                let edited_prompt = self.take_edited_prompt();
                 self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
@@ -657,6 +661,7 @@ impl ClientModel {
                 Applied {
                     released,
                     file_change_diffs,
+                    edited_prompt,
                     ..Applied::landed(taken)
                 }
             }
@@ -665,6 +670,7 @@ impl ClientModel {
                 let taken = self.take_attached(*snapshot)?;
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
+                let edited_prompt = self.take_edited_prompt();
                 self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
@@ -674,6 +680,7 @@ impl ClientModel {
                 Applied {
                     released: released.filter(|_| self.provisional().is_none()),
                     file_change_diffs,
+                    edited_prompt,
                     ..Applied::landed(taken)
                 }
             }
@@ -935,7 +942,7 @@ impl ClientModel {
                     }),
             ),
             ReaderAct::CancelSelectedPrompt => Applied::asking(
-                self.take_selected_prompt()
+                self.take_selected_to_cancel()
                     .map_or(ClientTransition::Continue, |(session, prompt_id)| {
                         ClientTransition::CancelPrompt { session, prompt_id }
                     }),

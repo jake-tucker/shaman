@@ -167,8 +167,17 @@ impl ClientModel {
     }
 
     /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
+    /// cancelling: checks that the selected Prompt has been admitted and
+    /// clears any stale refusal on the composer line.
+    pub(crate) fn take_selected_to_cancel(&mut self) -> Option<(SessionReference, PromptId)> {
+        let (_, selected) = self.take_selected_prompt()?;
+        self.cancel_queued_prompt(selected)
+    }
+
+    /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
     /// editing: cancels the selected Prompt and puts it back into the
-    /// composer, pushing whatever was being typed into Prompt history.
+    /// composer once cancelled, pushing whatever was being typed into Prompt
+    /// history.
     pub(crate) fn take_selected_to_edit(&mut self) -> Option<(SessionReference, PromptId)> {
         let (_, selected) = self.take_selected_prompt()?;
         self.edit_queued_prompt(selected)

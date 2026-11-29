@@ -225,6 +225,12 @@ impl Window {
             sidebar.ask_for_sessions();
         }
     }
+
+    /// Whether a modal overlay (the reconnect overlay, the Diff Sheet, or a picker dialog) currently stands over the
+    /// main view.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.reconnect_overlay_open() || self.model.diff_sheet().is_some() || self.has_picker_open()
+    }
 }
 
 /// The Rune app for a window opening as `window`, as the executable runs it and a test drives it headless.

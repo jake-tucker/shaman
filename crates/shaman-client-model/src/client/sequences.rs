@@ -293,13 +293,17 @@ impl ClientModel {
     }
 
     /// An operation asked of the Session open as `asked_from` failed, which
-    /// is said beneath its composer and no other's. A Watch stop that failed
-    /// stopped nothing, so the gesture is offered again.
+    /// is said beneath its composer and no other's. Any pending edit asked of
+    /// that Session is dropped without touching the draft, and a Watch stop
+    /// that failed stopped nothing, so the gesture is offered again.
     pub(crate) fn take_operation_failure(
         &mut self,
         asked_from: Option<&SessionReference>,
         error: String,
     ) {
+        if let Some(session) = asked_from {
+            self.submissions.forget_edits_to(session);
+        }
         if self.open.reference() != asked_from {
             return;
         }

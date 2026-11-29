@@ -380,7 +380,16 @@ impl Window {
         let Ok(event) = taking::model_event(event, self.window_moment()) else {
             return Vec::new();
         };
-        let mut asks = owed::owed(self.apply(event));
+        let applied = self.apply(event);
+        if applied.edited_prompt {
+            self.hand_draft_over(crate::composer::Caret::End);
+            if !self.overlay_open() && self.model.open_approval().is_none() {
+                self.queue.focused = false;
+                self.composer.focused = true;
+                tx.focus_when_shown("composer", false);
+            }
+        }
+        let mut asks = owed::owed(applied);
         asks.extend(self.listing_asks());
         let after_origins = self.catalog_origins();
         if after_origins != before_origins

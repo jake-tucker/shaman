@@ -261,10 +261,7 @@ fn queue_list_step(platform: Platform, ev: &KeyEvent) -> Option<QueuedPromptStep
 /// Keys while the queued Prompts list holds focus: list keys move, `Return` steers now, `E` edits, `⌘D` / `Ctrl+D`
 /// cancels, and `Esc` returns to the draft (or standing Approval panel).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.reconnect_overlay_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open()
-    {
+    if window.overlay_open() {
         return false;
     }
     let ComposerMode::QueuedPrompts { selected } = window.model.composer_mode() else {
@@ -303,7 +300,6 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !tx.key_repeat() {
             let applied = window.apply(ClientEvent::Reader(ReaderAct::EditSelectedPrompt));
             window.reply(owed::owed(applied));
-            window.show_draft();
             window.return_focus_from_queue(tx);
         }
         return true;
@@ -336,10 +332,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    let overlay_open = !matches!(window.server, ServerStanding::Attached)
-        || window.reconnect_overlay_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open();
+    let overlay_open = !matches!(window.server, ServerStanding::Attached) || window.overlay_open();
     let want_focus = !overlay_open
         && matches!(
             window.model.composer_mode(),
@@ -403,19 +396,11 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Cancels `prompt_id` and puts it back into the composer ("Edit" under the pointer), pushing whatever was being
-    /// typed into Prompt history.
+    /// Asks the Server to cancel `prompt_id` so that, once confirmed, its text and bindings replace the composer's
+    /// draft and whatever was being typed moves into Prompt history ("Edit" under the pointer).
     pub(crate) fn edit_queued_prompt(&mut self, prompt_id: PromptId) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::EditQueuedPrompt(prompt_id)));
         self.reply(owed::owed(applied));
-        self.show_draft();
-        if self.model.open_approval().is_none()
-            && !self.reconnect_overlay_open()
-            && self.model.diff_sheet().is_none()
-            && !self.has_picker_open()
-        {
-            self.composer.focused = true;
-        }
     }
 
     /// Returns keyboard focus from the queued Prompts list back to the draft (or standing Approval panel).

@@ -731,6 +731,7 @@ impl ClientModel {
         let fresh = taken.hydrated.is_some();
         self.reconcile_followed_prompts(fresh);
         self.reconcile_withdrawn_prompts(fresh);
+        self.reconcile_edits(fresh);
         if fresh && let Some(session) = self.open.reference().cloned() {
             self.submissions.read_afresh(&session);
             self.judged_since_loss(&session);
@@ -832,6 +833,34 @@ impl ClientModel {
             self.drafts
                 .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
         }
+    }
+
+    /// Settles the edits this Client asked of the open Session against what
+    /// just landed of it, moving each cancelled Prompt into the composer
+    /// (pushing whatever was being typed into Prompt history) only once the
+    /// Server confirms cancellation.
+    fn reconcile_edits(&mut self, fresh: bool) {
+        let (Some(snapshot), Some(session)) =
+            (self.open.snapshot(), self.open.reference().cloned())
+        else {
+            return;
+        };
+        let restored = self.submissions.settle_edits(&session, snapshot, fresh);
+        if restored.is_empty() {
+            return;
+        }
+        for prompt in restored {
+            self.drafts
+                .edit_queued_prompt(DraftKey::Session(session.clone()), &prompt);
+        }
+        self.keys.close();
+        self.submissions.mark_edited_prompt();
+    }
+
+    /// Whether the most recent landing restored an awaited edit into the
+    /// composer, consumed once.
+    pub(crate) fn take_edited_prompt(&mut self) -> bool {
+        self.submissions.take_edited_prompt()
     }
 
     /// Lets the open Session's composer go of the folded draft it keeps for
@@ -996,9 +1025,12 @@ impl ClientModel {
         Some((session, prompt_id))
     }
 
-    /// Cancels the admitted queued Prompt or refused steer `prompt_id` in the
-    /// open Session and puts its text and bindings back into that Session's
-    /// composer, pushing whatever was being typed into Prompt history.
+    /// Asks the open Session to cancel the admitted queued Prompt or refused
+    /// steer `prompt_id` so that, once the Server confirms cancellation, its
+    /// text and bindings replace the composer's draft (pushing whatever was
+    /// being typed into Prompt history). Leaving the draft untouched until
+    /// confirmation keeps a failed cancel or race with delivery from
+    /// displacing the reader's draft or breaking return-on-stop tracking.
     pub(crate) fn edit_queued_prompt(
         &mut self,
         prompt_id: PromptId,
@@ -1016,9 +1048,7 @@ impl ClientModel {
                 && (prompt.delivery == PromptDelivery::Queue || prompt.waits_refused(active))
         })?;
         let initial = initial_prompt(prompt);
-        self.drafts
-            .edit_queued_prompt(DraftKey::Session(session.clone()), &initial);
-        self.submissions.forget_followed_prompt(&session, prompt_id);
+        self.submissions.await_edit(&session, initial);
         self.keys.close();
         self.clear_composer_line();
         Some((session, prompt_id))
