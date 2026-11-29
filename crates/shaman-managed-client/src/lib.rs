@@ -7,7 +7,10 @@
 
 use std::{
     ffi::OsString,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -70,11 +73,34 @@ const INITIAL_RECOVERY_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
 const ATTACHMENT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Future answered by a [`ServerEnvironmentSource`].
+pub type ServerEnvironmentFuture = Pin<Box<dyn Future<Output = Vec<(OsString, OsString)>> + Send>>;
+
+/// A source of environment variables laid over this process's own environment
+/// before launching a Server: asked afresh before each launch or replacement,
+/// and never when attaching to a Server already running. By default a client
+/// holds none; the desktop app supplies one on macOS and Linux to read the
+/// user's shell environment, while the TUI and a Keeper never set it.
+pub trait ServerEnvironmentSource: Send + Sync {
+    /// Reads the environment overlay for a Server that is about to be launched.
+    fn read(&self) -> ServerEnvironmentFuture;
+}
+
+#[derive(Clone)]
+struct EnvSource(Arc<dyn ServerEnvironmentSource>);
+
+impl std::fmt::Debug for EnvSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ServerEnvironmentSource(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ManagedClientConfig {
     runtime: RuntimeConfig,
     server_executable: PathBuf,
     server_environment: Vec<(OsString, OsString)>,
+    server_environment_source: Option<EnvSource>,
     startup_timeout: Duration,
     stop_timeout: Duration,
     health_check_timeout: Duration,
@@ -94,6 +120,7 @@ impl ManagedClientConfig {
             runtime: RuntimeConfig::new(state_base_dir, channel)?,
             server_executable: std::env::current_exe().context("find current Shaman executable")?,
             server_environment: Vec::new(),
+            server_environment_source: None,
             startup_timeout: STARTUP_TIMEOUT,
             stop_timeout: STOP_TIMEOUT,
             health_check_timeout: HEALTH_CHECK_TIMEOUT,
@@ -165,6 +192,25 @@ impl ManagedClientConfig {
     pub fn with_server_env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.server_environment.push((key.into(), value.into()));
         self
+    }
+
+    /// Asks `source` for an environment overlay before each Server this client
+    /// launches or replaces, laying the answer over this process's own
+    /// environment (and beneath any fixed entries from [`Self::with_server_env`]).
+    /// Never called when attaching to a Server already running, and never
+    /// cached across starts. The startup timeout counts from after `source`
+    /// answers.
+    pub fn with_server_environment_source(
+        mut self,
+        source: Arc<dyn ServerEnvironmentSource>,
+    ) -> Self {
+        self.server_environment_source = Some(EnvSource(source));
+        self
+    }
+
+    /// Whether a dynamic [`ServerEnvironmentSource`] is configured.
+    pub fn has_server_environment_source(&self) -> bool {
+        self.server_environment_source.is_some()
     }
 
     /// Bounds how long connecting waits for a server to become ready; injectable
@@ -1358,8 +1404,8 @@ impl OutlookClient {
 
 pub async fn start_server(config: &ManagedClientConfig) -> Result<Health> {
     let baseline = launcher::StopBaseline::read(config);
-    let deadline = tokio::time::Instant::now() + config.startup_timeout;
-    launcher::ensure_server(config, deadline, baseline, &|_| {})
+    let mut deadline = tokio::time::Instant::now() + config.startup_timeout;
+    launcher::ensure_server(config, &mut deadline, baseline, &|_| {})
         .await
         .map(|registration| registration.health)
 }

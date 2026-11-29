@@ -466,9 +466,13 @@ pub(crate) fn does_not_last_words(platform: Platform, why: &DoesNotLast) -> (Str
 /// a stage still to come, will say otherwise.
 fn starting_line(stage: Option<ConnectStage>) -> &'static str {
     match stage {
-        None | Some(ConnectStage::Finding | ConnectStage::Starting | ConnectStage::Attaching) => {
-            STARTING
-        }
+        None
+        | Some(
+            ConnectStage::Finding
+            | ConnectStage::ReadingEnvironment
+            | ConnectStage::Starting
+            | ConnectStage::Attaching,
+        ) => STARTING,
     }
 }
 

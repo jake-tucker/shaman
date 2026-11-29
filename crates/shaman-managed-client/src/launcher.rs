@@ -1,6 +1,7 @@
 //! Detached process launching and authenticated readiness.
 
 use std::{
+    ffi::OsString,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -76,9 +77,29 @@ impl StopBaseline {
     }
 }
 
+/// Reads the configured [`crate::ServerEnvironmentSource`] once for a Server
+/// launch or replacement, reporting [`ConnectStage::ReadingEnvironment`] first,
+/// resetting `deadline` so the startup timeout counts from after the read, and
+/// re-checking `baseline` in case a Manual stop landed while the read ran.
+async fn read_environment_for_launch(
+    config: &ManagedClientConfig,
+    deadline: &mut tokio::time::Instant,
+    baseline: StopBaseline,
+    stages: Stages<'_>,
+) -> Result<Vec<(OsString, OsString)>> {
+    let Some(source) = &config.server_environment_source else {
+        return Ok(Vec::new());
+    };
+    stages(ConnectStage::ReadingEnvironment);
+    let environment = source.0.read().await;
+    *deadline = tokio::time::Instant::now() + config.startup_timeout;
+    baseline.ensure_not_stopped(config)?;
+    Ok(environment)
+}
+
 pub(super) async fn ensure_server(
     config: &ManagedClientConfig,
-    deadline: tokio::time::Instant,
+    deadline: &mut tokio::time::Instant,
     baseline: StopBaseline,
     stages: Stages<'_>,
 ) -> Result<Registration> {
@@ -98,11 +119,12 @@ pub(super) async fn ensure_server(
             stages(ConnectStage::Starting);
         }
     };
+    let mut resolved_environment: Option<Vec<(OsString, OsString)>> = None;
     let mut spawned = None;
     let mut registration_seen = false;
     let mut awaiting_election = false;
     let mut poll_interval = config.initial_readiness_interval;
-    if tokio::time::Instant::now() >= deadline {
+    if tokio::time::Instant::now() >= *deadline {
         return Err(startup_error(
             config,
             StartupFailure::TimedOut,
@@ -114,11 +136,11 @@ pub(super) async fn ensure_server(
     }
     loop {
         let probe_deadline =
-            (tokio::time::Instant::now() + config.health_check_timeout).min(deadline);
+            (tokio::time::Instant::now() + config.health_check_timeout).min(*deadline);
         let probe_result =
             match tokio::time::timeout_at(probe_deadline, lifecycle::probe(config)).await {
                 Ok(result) => result,
-                Err(_) if tokio::time::Instant::now() >= deadline => {
+                Err(_) if tokio::time::Instant::now() >= *deadline => {
                     return Err(startup_error(
                         config,
                         StartupFailure::TimedOut,
@@ -143,12 +165,20 @@ pub(super) async fn ensure_server(
                 {
                     spawned = None;
                     registration_seen = true;
+                    // Order: read, stop, launch — read the shell's environment while
+                    // the old Server still serves so the Channel is not left empty
+                    // while a profile runs.
+                    if resolved_environment.is_none() {
+                        resolved_environment = Some(
+                            read_environment_for_launch(config, deadline, baseline, stages).await?,
+                        );
+                    }
                     report_starting();
                     lifecycle::shutdown_registered_instance(
                         config,
                         &registration,
                         ShutdownReason::Replacement,
-                        deadline,
+                        *deadline,
                     )
                     .await?;
                     anyhow!("registered Shaman server is being replaced")
@@ -194,16 +224,28 @@ pub(super) async fn ensure_server(
             Err(error) => {
                 if spawned.is_none() && !awaiting_election {
                     registration_seen |= config.descriptor_path().exists();
+                    if resolved_environment.is_none() {
+                        resolved_environment = Some(
+                            read_environment_for_launch(config, deadline, baseline, stages).await?,
+                        );
+                    }
                     report_starting();
-                    spawned = Some(spawn_detached(config, baseline.0).map_err(|spawn_error| {
-                        startup_error(
+                    spawned = Some(
+                        spawn_detached(
                             config,
-                            StartupFailure::Unlaunchable,
-                            &format!(
-                                "could not launch the detached Shaman server: {spawn_error:#}"
-                            ),
+                            baseline.0,
+                            resolved_environment.as_deref().unwrap_or(&[]),
                         )
-                    })?);
+                        .map_err(|spawn_error| {
+                            startup_error(
+                                config,
+                                StartupFailure::Unlaunchable,
+                                &format!(
+                                    "could not launch the detached Shaman server: {spawn_error:#}"
+                                ),
+                            )
+                        })?,
+                    );
                 }
                 error
             }
@@ -239,8 +281,9 @@ pub(super) async fn ensure_server(
         }
         // Keep the brief fast cadence local to this startup attempt. A slow server
         // settles at the old probe rate, including across election/replacement races.
-        tokio::time::sleep_until((tokio::time::Instant::now() + poll_interval).min(deadline)).await;
-        if tokio::time::Instant::now() >= deadline {
+        tokio::time::sleep_until((tokio::time::Instant::now() + poll_interval).min(*deadline))
+            .await;
+        if tokio::time::Instant::now() >= *deadline {
             return Err(startup_error(
                 config,
                 StartupFailure::TimedOut,
@@ -314,6 +357,7 @@ impl Drop for LaunchedServer {
 pub(super) fn spawn_detached(
     config: &ManagedClientConfig,
     launched_after: Option<LastStop>,
+    resolved_environment: &[(OsString, OsString)],
 ) -> Result<LaunchedServer> {
     let runtime_dir = config.create_private_runtime_dir()?;
 
@@ -358,6 +402,9 @@ pub(super) fn spawn_detached(
             .arg("--election-handoff-ms")
             .arg(handoff.as_millis().to_string());
     }
+    for (key, value) in resolved_environment {
+        command.env(key, value);
+    }
     for (key, value) in &config.server_environment {
         command.env(key, value);
     }
@@ -398,6 +445,9 @@ fn describe_exit(status: ExitStatus) -> String {
 pub enum ConnectStage {
     /// Looking for the Channel's Server.
     Finding,
+    /// Asking the configured [`crate::ServerEnvironmentSource`] for a Server's environment before
+    /// launching or replacing one.
+    ReadingEnvironment,
     /// None was ready to attach to, or one of another build is being replaced: the configured
     /// executable is being launched and waited on.
     Starting,
@@ -593,5 +643,255 @@ impl Drop for StandardHandleInheritanceGuard {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use axum::{Json, Router, extract::State, routing};
+
+    use super::*;
+    use crate::{
+        ServerEnvironmentFuture, ServerEnvironmentSource,
+        protocol::{Health, RuntimeDescriptor, ServerIdentity},
+    };
+
+    struct DelayedSource {
+        delay: Duration,
+        calls: Arc<AtomicUsize>,
+        on_read: Option<Arc<dyn Fn() + Send + Sync>>,
+        entries: Vec<(OsString, OsString)>,
+    }
+
+    impl ServerEnvironmentSource for DelayedSource {
+        fn read(&self) -> ServerEnvironmentFuture {
+            let delay = self.delay;
+            let calls = Arc::clone(&self.calls);
+            let on_read = self.on_read.clone();
+            let entries = self.entries.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(on_read) = on_read {
+                    on_read();
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                entries
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_source_reading_environment_emits_no_stage_and_leaves_deadline_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-888-no-source")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(50));
+        assert!(!config.has_server_environment_source());
+        let baseline = StopBaseline::read(&config);
+        let original = tokio::time::Instant::now() + Duration::from_millis(20);
+        let mut deadline = original;
+        let stages = Mutex::new(Vec::new());
+        let env = read_environment_for_launch(&config, &mut deadline, baseline, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .unwrap();
+        assert!(env.is_empty());
+        assert!(stages.lock().unwrap().is_empty());
+        assert_eq!(deadline, original);
+    }
+
+    #[tokio::test]
+    async fn reading_environment_resets_the_startup_deadline_from_after_the_read() {
+        let state = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(DelayedSource {
+            delay: Duration::from_millis(60),
+            calls: Arc::clone(&calls),
+            on_read: None,
+            entries: vec![(OsString::from("FROM_SHELL"), OsString::from("yes"))],
+        });
+        let timeout = Duration::from_millis(40);
+        let config = ManagedClientConfig::new(state.path(), "issue-888-deadline")
+            .unwrap()
+            .with_startup_timeout(timeout)
+            .with_server_environment_source(source);
+        assert!(config.has_server_environment_source());
+        let baseline = StopBaseline::read(&config);
+        let before = tokio::time::Instant::now();
+        let mut deadline = before + timeout;
+        let stages = Mutex::new(Vec::new());
+        let env = read_environment_for_launch(&config, &mut deadline, baseline, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .unwrap();
+        let after = tokio::time::Instant::now();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*stages.lock().unwrap(), [ConnectStage::ReadingEnvironment]);
+        assert_eq!(env, [(OsString::from("FROM_SHELL"), OsString::from("yes"))]);
+        // The 60ms read outlasted the initial 40ms deadline, yet the reset deadline
+        // gives the full 40ms budget counting from after the read completed.
+        assert!(
+            deadline >= after + Duration::from_millis(25),
+            "deadline was not reset after the read: before={before:?}, after={after:?}, deadline={deadline:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manual_stop_recorded_during_the_environment_read_ends_the_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-888-stopped-mid-read").unwrap();
+        config.create_private_runtime_dir().unwrap();
+        let stop_path = config.runtime.last_stop_path();
+        let stopped_id = uuid::Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(DelayedSource {
+            delay: Duration::ZERO,
+            calls: Arc::clone(&calls),
+            on_read: Some(Arc::new(move || {
+                crate::channel::record_stop(&stop_path, stopped_id).unwrap();
+            })),
+            entries: Vec::new(),
+        });
+        let config = config.with_server_environment_source(source);
+        let baseline = StopBaseline::read(&config);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let error = read_environment_for_launch(&config, &mut deadline, baseline, &|_| {})
+            .await
+            .expect_err("manual stop during read must end the launch");
+        let stopped = error
+            .downcast_ref::<StoppedDuringLaunch>()
+            .expect("StoppedDuringLaunch");
+        assert_eq!(stopped.instance_id, stopped_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_server_of_another_build_reads_the_environment_before_stopping_it() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-888-replace-order")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(250));
+        config.create_private_runtime_dir().unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let old_instance = uuid::Uuid::new_v4();
+        let old_identity = ServerIdentity {
+            instance_id: old_instance,
+            pid: std::process::id(),
+            protocol_version: PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:older-test-build".to_owned(),
+        };
+        let health = Health::new(old_identity.clone(), LifecycleState::Ready);
+
+        #[derive(Clone)]
+        struct MockState {
+            health: Health,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            stopped: Arc<AtomicUsize>,
+            descriptor_path: PathBuf,
+        }
+
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let app_state = MockState {
+            health,
+            order: Arc::clone(&order),
+            stopped: Arc::clone(&stopped),
+            descriptor_path: config.descriptor_path(),
+        };
+        let app = Router::new()
+            .route(
+                "/health",
+                routing::get(|State(state): State<MockState>| async move {
+                    if state.stopped.load(Ordering::SeqCst) > 0 {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::to_value(&state.health).unwrap()),
+                    )
+                }),
+            )
+            .route(
+                "/v1/server/stop",
+                routing::post(|State(state): State<MockState>| async move {
+                    state.order.lock().unwrap().push("stop");
+                    state.stopped.fetch_add(1, Ordering::SeqCst);
+                    let _ = std::fs::remove_file(&state.descriptor_path);
+                    axum::http::StatusCode::OK
+                }),
+            )
+            .with_state(app_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let descriptor = RuntimeDescriptor::new(
+            format!("http://{addr}"),
+            "test-token".to_owned(),
+            old_identity,
+        );
+        crate::channel::publish_runtime_file(
+            &config.descriptor_path(),
+            "runtime descriptor",
+            &serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let order_for_read = Arc::clone(&order);
+        let source = Arc::new(DelayedSource {
+            delay: Duration::from_millis(10),
+            calls: Arc::clone(&calls),
+            on_read: Some(Arc::new(move || {
+                order_for_read.lock().unwrap().push("read");
+            })),
+            entries: Vec::new(),
+        });
+        // Point server_executable at a non-executable file whose build identity differs so
+        // spawning fails immediately after the replacement stop without launching a real server.
+        let fake_exe = state.path().join("fake-shaman");
+        std::fs::write(&fake_exe, b"not-a-real-binary").unwrap();
+        let config = config
+            .with_server_executable(&fake_exe)
+            .with_server_environment_source(source);
+        let baseline = StopBaseline::read(&config);
+        let mut deadline = tokio::time::Instant::now() + config.startup_timeout;
+        let stages = Mutex::new(Vec::new());
+        let _ = ensure_server(&config, &mut deadline, baseline, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await;
+        server_task.abort();
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["read", "stop"],
+            "environment must be read while the old Server still serves, then stopped"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "environment is read once for the replacement, not a second time before launch"
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [ConnectStage::ReadingEnvironment, ConnectStage::Starting]
+        );
     }
 }

@@ -176,11 +176,11 @@ pub async fn keep_server(
     no_longer_wanted: impl Fn() -> bool,
 ) -> Result<()> {
     let baseline = launcher::StopBaseline::read(config);
-    let startup = tokio::time::Instant::now() + config.startup_timeout;
+    let mut startup = tokio::time::Instant::now() + config.startup_timeout;
     // As `shaman server start` does, so a Server of another build still running
     // is replaced here as any Client replaces one. Only here: from now on, what
     // stands is what its user or their Clients have left standing.
-    match launcher::ensure_server(config, startup, baseline, &|_| {}).await {
+    match launcher::ensure_server(config, &mut startup, baseline, &|_| {}).await {
         Ok(registration) => tracing::info!(
             instance_id = %registration.health.instance_id,
             "keeping the channel's server"
@@ -215,7 +215,7 @@ pub async fn keep_server(
             return Ok(());
         }
         tracing::warn!("the channel's server is gone with no manual stop recorded: launching one");
-        if let Err(error) = launcher::spawn_detached(config, Some(followed)) {
+        if let Err(error) = launcher::spawn_detached(config, Some(followed), &[]) {
             tracing::warn!("could not launch the channel's server: {error:#}");
         }
         next_launch = now + backoff.next();

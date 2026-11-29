@@ -66,9 +66,9 @@ pub(super) async fn for_one_command(
 ) -> Result<(ManagedClient, Option<Health>)> {
     let baseline = launcher::StopBaseline::read(&config);
     let published = lifecycle::published_instance(&config);
-    let deadline = tokio::time::Instant::now() + config.startup_timeout;
+    let mut deadline = tokio::time::Instant::now() + config.startup_timeout;
     let Registration { descriptor, health } =
-        launcher::ensure_server(&config, deadline, baseline, &|_| {}).await?;
+        launcher::ensure_server(&config, &mut deadline, baseline, &|_| {}).await?;
     let brought_about = published != Some(descriptor.identity.instance_id);
     // Nothing reports events to it.
     let (_, events) = mpsc::channel(1);
@@ -108,12 +108,12 @@ fn client_of(
 async fn establish_connection(
     config: &ManagedClientConfig,
     http: &reqwest::Client,
-    deadline: tokio::time::Instant,
+    mut deadline: tokio::time::Instant,
     baseline: launcher::StopBaseline,
     stages: launcher::Stages<'_>,
 ) -> Result<ActiveConnection> {
     let Registration { descriptor, health } =
-        launcher::ensure_server(config, deadline, baseline, stages).await?;
+        launcher::ensure_server(config, &mut deadline, baseline, stages).await?;
     stages(ConnectStage::Attaching);
     // The server found ready may be stopped manually before its streams
     // open, and then that stop is why they did not.
