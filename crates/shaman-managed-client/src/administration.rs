@@ -165,6 +165,19 @@ impl Administration {
         .await
     }
 
+    /// Renames the Remote `name` to `new_name` on the Client's own Server,
+    /// keeping its Pairing: every Client of that Server hears it renamed.
+    pub async fn rename_remote(&self, name: &str, new_name: &str) -> Result<()> {
+        self.post_answering_nothing(
+            &["pairing", "remotes", name, "name"],
+            &crate::protocol::RenameRemoteRequest {
+                name: new_name.to_owned(),
+            },
+            "Remote rename",
+        )
+        .await
+    }
+
     pub async fn list_offers(&self) -> Result<crate::protocol::PairBackOffers> {
         self.get(&["pairing", "offers"], "Offer listing").await
     }

@@ -112,6 +112,14 @@ impl SubagentPicker {
         self.selected.as_ref()
     }
 
+    /// Re-keys the selected Subagent entry in one atomic pass when Remotes are
+    /// renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some(selected) = &mut self.selected {
+            renames.apply_reference(selected);
+        }
+    }
+
     /// Keeps the picker true to the working Subagents still on offer: the
     /// selection moves off an entry that settled, and a picker with nothing
     /// left to browse closes rather than standing over nothing.

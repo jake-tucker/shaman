@@ -408,6 +408,21 @@ impl MetricsView {
         self.insights.keep_only(outlook);
     }
 
+    /// Re-keys the view's held report, in-flight read, and Insights cache
+    /// in one atomic pass when Remotes are renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some((_, origin, _)) = &mut self.asked {
+            renames.apply_origin(origin);
+        }
+        if let Some((origin, _, _)) = &mut self.shown {
+            renames.apply_origin(origin);
+        }
+        self.insights.rename_origins(renames);
+    }
+
     pub(super) fn close(&mut self) {
         self.open = false;
         self.asked = None;

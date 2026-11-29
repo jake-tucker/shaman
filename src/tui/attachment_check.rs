@@ -83,4 +83,11 @@ impl AttachmentChecks {
     pub(super) fn forget(&mut self, draft: &DraftKey) {
         self.pending.retain(|_, pending| &pending.draft != draft);
     }
+
+    /// Re-keys pending checks targeting renamed Remotes in one atomic pass.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        for pending in self.pending.values_mut() {
+            renames.apply_draft_key(&mut pending.draft);
+        }
+    }
 }

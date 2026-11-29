@@ -755,6 +755,42 @@ impl SessionStore {
         state.announce_trees_listing(remote);
     }
 
+    /// Re-keys every Sidekick act, cached Remote reading, and owed Remote
+    /// Report from `from` to `to` when a paired Remote is renamed, persists
+    /// the renamed acts, and tells every watching Client about the moved
+    /// Sidekick trees and Remote Subsessions.
+    pub(crate) fn rename_remote(&self, from: &str, to: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let affected = state.sidekick_acts.rename_remote(from, to);
+        if let Some(reading) = state.remote_readings.by_remote.remove(from) {
+            state
+                .remote_readings
+                .by_remote
+                .insert(to.to_owned(), reading);
+        }
+        if let Some(trees) = state.remote_readings.trees.remove(from) {
+            state.remote_readings.trees.insert(to.to_owned(), trees);
+        }
+        if let Some(unfollowed) = state.remote_readings.unfollowed.remove(from) {
+            state
+                .remote_readings
+                .unfollowed
+                .insert(to.to_owned(), unfollowed);
+        }
+        state.remote_reports.rename_remote(from, to);
+        for sidekick in affected {
+            state.announce_tree_headed_by(sidekick);
+            if let Some(change) = state.note_remote_subsessions(sidekick) {
+                state.publish_catalog_change(change);
+            }
+        }
+        self.storage
+            .rename_remote_sidekick_acts(from.to_owned(), to.to_owned());
+    }
+
     /// Forgets what the Remote `remote` said, now it is kept in view no
     /// longer, so it is read afresh when it is again.
     pub(crate) fn remote_unwatched(&self, remote: &str) {

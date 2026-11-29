@@ -889,3 +889,164 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
         ]
     );
 }
+
+#[test]
+fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() {
+    let turn_id = TurnId::new();
+    let loaded_edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/loaded.rs",
+        Some(kept_summary("src/loaded.rs", 1)),
+    );
+    let in_flight_edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/in_flight.rs",
+        Some(kept_summary("src/in_flight.rs", 1)),
+    );
+    let waiting_edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/waiting.rs",
+        Some(kept_summary("src/waiting.rs", 1)),
+    );
+    let loaded_id = loaded_edit.id();
+    let in_flight_id = in_flight_edit.id();
+    let waiting_id = waiting_edit.id();
+    let snapshot = make_snapshot(vec![loaded_edit, in_flight_edit, waiting_edit], turn_id);
+    let studio = Outlook::Remote("studio".to_owned());
+    let desk = Outlook::Remote("desk".to_owned());
+    let (mut model, old_session) = model_with_snapshot(studio.clone(), snapshot);
+    let remote = |name: &str| shaman_protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: "fp-studio".to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![remote("studio")])),
+            moment: now(),
+        })
+        .unwrap();
+
+    // Load one diff and leave a second one in flight.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(loaded_id)))
+        .unwrap();
+    let loaded_patch = "--- a/src/loaded.rs\n+++ b/src/loaded.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: old_session.clone(),
+            activity_id: loaded_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/loaded.rs", 1, loaded_patch)),
+        })
+        .unwrap();
+    let in_flight_asks = model
+        .apply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            in_flight_id,
+        )))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(in_flight_asks.len(), 1);
+
+    // Mark studio unreachable and request a third diff so it waits on the Remote.
+    model
+        .apply(ClientEvent::Catalog {
+            origin: studio.clone(),
+            event: Box::new(ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(50),
+                unreachable: None,
+            })),
+            moment: now(),
+        })
+        .unwrap();
+    let waiting_asks = model
+        .apply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            waiting_id,
+        )))
+        .unwrap()
+        .file_change_diffs;
+    assert!(waiting_asks.is_empty());
+    let waiting_version_before = model.file_change_diff_version(waiting_id);
+
+    // Rename studio -> desk.
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![remote("desk")])),
+            moment: now(),
+        })
+        .unwrap();
+    let renamed_session = SessionReference {
+        origin: desk.clone(),
+        session_id: old_session.session_id,
+    };
+
+    // 1. The already-loaded diff stays cached without re-fetching.
+    let reselect_asks = model
+        .apply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            loaded_id,
+        )))
+        .unwrap()
+        .file_change_diffs;
+    assert!(
+        reselect_asks.is_empty(),
+        "already-loaded diff stays cached across rename"
+    );
+    assert!(matches!(
+        model.file_change_diff_reading(model.diff_sheet_selected().unwrap()),
+        FileChangeDiffReading::Ready(_)
+    ));
+
+    // 2. The in-flight diff stamped with the old Remote name is accepted under the new one.
+    let in_flight_patch = "--- a/src/in_flight.rs\n+++ b/src/in_flight.rs\n@@ -1 +1 @@\n-x\n+y\n";
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: old_session,
+            activity_id: in_flight_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/in_flight.rs", 1, in_flight_patch)),
+        })
+        .unwrap();
+    model
+        .apply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            in_flight_id,
+        )))
+        .unwrap();
+    assert!(matches!(
+        model.file_change_diff_reading(model.diff_sheet_selected().unwrap()),
+        FileChangeDiffReading::Ready(_)
+    ));
+
+    // 3. The waiting diff updates its displayed Remote name, bumps its version, and retries on recovery.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            waiting_id,
+        )))
+        .unwrap();
+    assert_eq!(
+        model.file_change_diff_reading(model.diff_sheet_selected().unwrap()),
+        FileChangeDiffReading::Unreachable { remote: "desk" }
+    );
+    assert!(model.file_change_diff_version(waiting_id) > waiting_version_before);
+    let recovered = model
+        .apply(ClientEvent::Catalog {
+            origin: desk,
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        recovered,
+        [FileChangeDiffRequest {
+            session: renamed_session,
+            activity_id: waiting_id,
+            revision: 1,
+        }]
+    );
+}

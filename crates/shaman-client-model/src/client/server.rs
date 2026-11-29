@@ -41,6 +41,12 @@ impl ClientModel {
 
     /// Takes an event of the Client's own Server's lifecycle stream.
     pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent) -> Applied {
+        // The Remotes are the Client's own Server's to say, whichever
+        // Outlook is turned to, and what they changed is the Client's to
+        // carry out.
+        if let ManagedEvent::Remotes(remotes) = event {
+            return self.hear_remotes(remotes.clone());
+        }
         self.take_departure(&Outlook::Local, event);
         self.take_server_loss(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
@@ -66,6 +72,14 @@ impl ClientModel {
                 };
             }
             ManagedEvent::ModelCatalog(_) | ManagedEvent::WorkspaceListing(_) => {
+                return Applied::default();
+            }
+            // A Remote the Client's own Server no longer holds recovers from
+            // nothing, so nothing waits on it as Unreachable; whether it was
+            // removed or renamed is that Server's listing of its Remotes to
+            // say.
+            ManagedEvent::RemoteRemoved => {
+                self.end_recovery(origin);
                 return Applied::default();
             }
             _ => {}

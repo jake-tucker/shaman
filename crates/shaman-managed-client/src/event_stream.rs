@@ -99,6 +99,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 serde_json::from_str(&event.data).context("decode offers to pair back")?;
             Ok(ManagedEvent::PairBack(offers))
         }
+        crate::protocol::REMOTES_EVENT => {
+            let remotes: Vec<crate::protocol::Remote> =
+                serde_json::from_str(&event.data).context("decode Remotes")?;
+            Ok(ManagedEvent::Remotes(remotes))
+        }
         ONBOARDED_EVENT => {
             let onboarded: bool = serde_json::from_str(&event.data)
                 .context("decode whether the server has been onboarded")?;

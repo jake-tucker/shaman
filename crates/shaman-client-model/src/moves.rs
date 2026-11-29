@@ -49,4 +49,14 @@ impl MovesInFlight {
     pub(crate) fn contains(&self, session: &SessionReference) -> bool {
         self.0.contains(session)
     }
+
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        for session in &mut self.0 {
+            renames.apply_reference(session);
+        }
+    }
+
+    pub(crate) fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+        self.0.retain(|session| session.origin != *origin);
+    }
 }

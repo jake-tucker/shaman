@@ -71,6 +71,13 @@ impl ClipboardPastes {
             .filter(|pending| pending.uploading && &pending.draft == draft)
             .count()
     }
+
+    /// Re-keys pending pastes targeting renamed Remotes in one atomic pass.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        for pending in self.pending.values_mut() {
+            renames.apply_draft_key(&mut pending.draft);
+        }
+    }
 }
 
 /// Why an image read from the clipboard may not be uploaded into a draft

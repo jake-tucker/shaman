@@ -17,8 +17,8 @@ use shaman_client_model::{
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_managed_client::{
-    Administration, NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
-    SessionStreamError, SessionSubscription,
+    NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands, SessionStreamError,
+    SessionSubscription,
 };
 use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, AttachmentId,
@@ -41,7 +41,12 @@ pub(crate) enum Arrival {
     Workspace(WorkspaceResolutionResult),
     Catalog {
         origin: Outlook,
+        id: u64,
         event: ManagedEvent,
+    },
+    CatalogEnded {
+        origin: Outlook,
+        id: u64,
     },
     Tree {
         through: SessionReference,
@@ -195,6 +200,7 @@ pub(crate) struct WorkspaceResolutionResult {
 pub(crate) fn spawn_origin_catalog_forwarder(
     mut subscription: SessionCatalogSubscription,
     origin: Outlook,
+    id: u64,
     arrivals: UnboundedSender<Arrival>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -202,6 +208,7 @@ pub(crate) fn spawn_origin_catalog_forwarder(
             if arrivals
                 .send(Arrival::Catalog {
                     origin: origin.clone(),
+                    id,
                     event,
                 })
                 .is_err()
@@ -209,6 +216,7 @@ pub(crate) fn spawn_origin_catalog_forwarder(
                 return;
             }
         }
+        let _ = arrivals.send(Arrival::CatalogEnded { origin, id });
     })
 }
 
@@ -228,20 +236,6 @@ pub(crate) fn spawn_workspace_resolution(
             result,
         }));
     })
-}
-
-/// Lists the Remotes the Client's own Server is paired with for what the
-/// Client draws beside their names. A listing that fails leaves the Remotes
-/// drawn as they were, beside the plain monitor where none was known.
-pub(crate) fn spawn_remotes_known(commands: Administration, arrivals: UnboundedSender<Arrival>) {
-    tokio::spawn(async move {
-        match commands.list_remotes().await {
-            Ok(remotes) => {
-                let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RemotesKnown(remotes)));
-            }
-            Err(error) => tracing::warn!("could not list remotes on connect: {error:#}"),
-        }
-    });
 }
 
 /// Uploads a pasted image and answers the paste with what the Server stored
@@ -1001,7 +995,9 @@ pub(crate) fn spawn_session_subscription(
                 Err(error)
                     if error
                         .downcast_ref::<SessionStreamError>()
-                        .is_some_and(|error| error.remote_status().is_some()) =>
+                        .is_some_and(|error| {
+                            error.remote_status().is_some() || error.is_remote_removed()
+                        }) =>
                 {
                     return;
                 }

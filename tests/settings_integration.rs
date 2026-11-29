@@ -56,6 +56,7 @@ async fn next_snapshot(client: &mut ManagedClient) -> SettingsSnapshot {
             | ManagedEvent::ShortCode(_)
             | ManagedEvent::InviteStanding(_)
             | ManagedEvent::Onboarded(_)
+            | ManagedEvent::Remotes(_)
             | ManagedEvent::WorkspaceListing(_) => continue,
             event => panic!("expected a settings snapshot event, got {event:?}"),
         }

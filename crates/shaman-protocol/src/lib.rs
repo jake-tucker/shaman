@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 125;
+pub const PROTOCOL_VERSION: u32 = 126;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -149,6 +149,12 @@ pub const SERVING_LISTENER_EVENT: &str = "serving_listener";
 /// after how its Serving listener stands on every connect, and again the
 /// moment a Client marks it so, so each closes the Onboarding it offered.
 pub const ONBOARDED_EVENT: &str = "onboarded";
+/// The Remotes the Server is paired with, as its `GET /v1/pairing/remotes`
+/// answers them but for a Pairing still being made: pushed to the Server's
+/// own Clients on every connect, and again whenever one is gained, renamed,
+/// removed or otherwise changes, so every Client hears of a change whichever
+/// Client or command made it.
+pub const REMOTES_EVENT: &str = "remotes";
 pub const SKILL_CATALOG_UPDATED_EVENT: &str = "skill_catalog_updated";
 pub const SESSION_CATALOG_SNAPSHOT_EVENT: &str = "session_catalog_snapshot";
 pub const SESSION_CATALOG_UPDATED_EVENT: &str = "session_catalog_updated";
@@ -3050,6 +3056,15 @@ pub enum RemoteStatus {
     /// stood as and asking it again finds what it stands as now.
     #[serde(other)]
     Unavailable,
+}
+
+/// A new name for one of the Remotes this Server is paired with, which the
+/// shared rule must allow and no other Remote may hold. Nothing is asked of
+/// the Remote, which never hears what this side calls it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RenameRemoteRequest {
+    pub name: String,
 }
 
 /// The outcome of removing a Remote. Removal always ends the Pairing on this

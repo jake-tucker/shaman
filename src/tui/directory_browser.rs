@@ -78,6 +78,15 @@ impl DirectoryBrowserProvenance {
             Self::FromListEditor | Self::FromOnboarding => None,
         }
     }
+
+    fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        match self {
+            Self::Standalone(purpose)
+            | Self::FromWorkspacePicker(purpose)
+            | Self::FromMovePicker(purpose) => purpose.rename_origins(renames),
+            Self::FromListEditor | Self::FromOnboarding => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -360,6 +369,13 @@ impl DirectoryBrowser {
     /// The Server whose directories the tree lists.
     pub(super) fn server(&self) -> &Outlook {
         &self.server
+    }
+
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        renames.apply_origin(&mut self.server);
+        if let Some(provenance) = &mut self.provenance {
+            provenance.rename_origins(renames);
+        }
     }
 
     pub(super) fn field(&self) -> &str {

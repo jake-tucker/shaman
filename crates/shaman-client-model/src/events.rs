@@ -121,6 +121,12 @@ pub enum ManagedEvent {
     /// its health too, but that is read before the stream opens; this is the
     /// word that holds from then on.
     Onboarded(bool),
+    /// The Remotes the Server is paired with: pushed after whether it has
+    /// been onboarded on every connect, and again whenever one is gained,
+    /// renamed, removed or otherwise changes, by whichever Client or command.
+    /// The lifecycle stream is the local Server's, so they are always its
+    /// own.
+    Remotes(Vec<shaman_protocol::Remote>),
     /// A Remote catalog stream resumed after a transient link failure.
     RemoteRecovered,
     /// A Remote rejected further use of its Pairing. Unlike a transient drop,
@@ -129,6 +135,12 @@ pub enum ManagedEvent {
         status: shaman_protocol::RemoteStatus,
         message: String,
     },
+    /// The local Server no longer holds the Remote whose catalog this is: one
+    /// removed, or renamed, by whichever Client or command. The stream ends
+    /// here and is not tried again, a Remote no longer held being reached by
+    /// no retry; what became of it is the Server's listing of its Remotes to
+    /// say ([`Self::Remotes`]).
+    RemoteRemoved,
     ServerShutdown(ServerShutdown),
     /// A Session joined the catalog. It carries an id and no more, so a
     /// surface listing Sessions answers it by asking for the listing the new

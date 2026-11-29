@@ -285,6 +285,33 @@ impl SidekickActs {
             })
     }
 
+    /// Re-keys every Sidekick act recorded against the Remote `from` to `to`,
+    /// answering the Sidekick Sessions whose records moved.
+    pub(super) fn rename_remote(&mut self, from: &str, to: &str) -> Vec<SessionId> {
+        let mut affected = Vec::new();
+        for (&sidekick, acted_on) in &mut self.by_sidekick {
+            let moving: Vec<(SessionReference, Act)> = acted_on
+                .extract_if(|reference, _| reference.origin.remote_name() == Some(from))
+                .collect();
+            if moving.is_empty() {
+                continue;
+            }
+            affected.push(sidekick);
+            for (mut reference, act) in moving {
+                reference.origin = Outlook::Remote(to.to_owned());
+                match acted_on.entry(reference) {
+                    std::collections::hash_map::Entry::Occupied(mut held) => {
+                        held.get_mut().take_up(act);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
+                        vacant.insert(act);
+                    }
+                }
+            }
+        }
+        affected
+    }
+
     /// The Sessions the Sidekick of `sidekick` began on Remotes, in a stable
     /// order.
     pub(super) fn remote_subsessions_of(&self, sidekick: SessionId) -> Vec<RemoteSession> {
@@ -1022,5 +1049,117 @@ mod tests {
             ActEvidence::Left(Vec::new()),
             "evidence no longer read is unavailable, so nothing confirms it"
         );
+    }
+
+    #[tokio::test]
+    async fn renaming_a_remote_rekeys_sidekick_acts_remote_readings_and_storage() {
+        let directory = tempfile::tempdir().expect("create a data root");
+        let sidekick_workspace =
+            SidekickWorkspace::beside(directory.path()).expect("open sidekick workspace");
+        let sidekick = persisted(&sidekick_workspace.directory(), None);
+        let sidekick_id = sidekick.summary.session.id;
+        let repository = StorageRepository::open(directory.path())
+            .await
+            .expect("open storage");
+        let (writer, sink) = StorageWriter::spawn(repository.clone());
+        sink.created(sidekick.clone(), Vec::new());
+        let store = SessionStore::new(
+            crate::storage::RestoredSessions {
+                readable: vec![sidekick],
+                ..Default::default()
+            },
+            sink,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_sidekicks(sidekick_workspace, Vec::new());
+
+        let remote_session = persisted(directory.path(), None);
+        let remote_id = remote_session.summary.session.id;
+        store.record_remote_sidekick_act(
+            sidekick_id,
+            "studio",
+            remote_id,
+            RemoteAct {
+                began: true,
+                resolved: true,
+                confirmed: true,
+                pairing: "SHA256:studio".to_owned(),
+                beginning: None,
+                evidence: None,
+            },
+        );
+        store.remote_read(
+            "studio",
+            &super::super::Pairing {
+                fingerprint: "SHA256:studio".to_owned(),
+                generation: 1,
+            },
+            vec![crate::protocol::SessionListItem::Readable(Box::new(
+                remote_session.summary,
+            ))],
+            store.moment(),
+        );
+        assert_eq!(store.remotes_listed_with(sidekick_id), ["studio"]);
+
+        store.rename_remote("studio", "desk");
+
+        assert_eq!(
+            store.remotes_listed_with(sidekick_id),
+            ["desk"],
+            "Sidekick acts and Remote readings follow the renamed Remote"
+        );
+        assert!(
+            store
+                .remote_sidekick_act(sidekick_id, "studio", remote_id)
+                .is_none()
+        );
+        assert!(
+            store
+                .remote_sidekick_act(sidekick_id, "desk", remote_id)
+                .is_some()
+        );
+        let tree = store
+            .subscribe_subagent_tree(sidekick_id)
+            .expect("Sidekick tree stands")
+            .snapshot;
+        assert!(
+            tree.sessions
+                .iter()
+                .any(|entry| entry.session_id == remote_id
+                    && entry.origin.as_deref() == Some("desk")),
+            "the Remote reading re-keyed so the Session still stands in the tree under `desk`: {tree:?}"
+        );
+        let summary = store
+            .list(None)
+            .into_iter()
+            .find_map(|item| match item {
+                crate::protocol::SessionListItem::Readable(summary)
+                    if summary.session.id == sidekick_id =>
+                {
+                    Some(summary)
+                }
+                _ => None,
+            })
+            .expect("Sidekick summary listed");
+        assert_eq!(
+            summary.remote_subsessions,
+            [RemoteSession {
+                origin: "desk".to_owned(),
+                session_id: remote_id,
+            }]
+        );
+
+        drop(store);
+        writer.shutdown().await.expect("flush storage writer");
+        let stored = StorageRepository::open(directory.path())
+            .await
+            .expect("reopen storage")
+            .sidekick_acts()
+            .await
+            .expect("read persisted sidekick acts");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].origin, Outlook::Remote("desk".to_owned()));
+        assert_eq!(stored[0].session_id, remote_id);
     }
 }

@@ -452,6 +452,7 @@ impl Schedule {
         self.log.push("the catalog speaks".to_owned());
         self.arrive(Arrival::Catalog {
             origin: Outlook::Local,
+            id: 0,
             event,
         });
         true

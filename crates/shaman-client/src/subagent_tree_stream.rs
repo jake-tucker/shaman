@@ -92,6 +92,7 @@ async fn run(
             Err(
                 RemoteConnectionFailure::Terminal { message, .. }
                 | RemoteConnectionFailure::Rejected(message)
+                | RemoteConnectionFailure::Removed(message)
                 | RemoteConnectionFailure::Missing(message),
             ) => {
                 let _ = events.send(SubagentTreeEvent::Failed(message)).await;

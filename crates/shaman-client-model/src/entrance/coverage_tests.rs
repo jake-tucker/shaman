@@ -291,6 +291,610 @@ fn a_remote_that_failed_for_good_says_why() {
 }
 
 #[test]
+fn a_remote_the_server_no_longer_holds_waits_on_nothing_as_unreachable() {
+    let mut model = model();
+    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::Recovering(recovering(1)),
+    );
+    apply(&mut model, ClientEvent::GraceElapsed(studio()));
+    assert!(model.unreachable_remote().is_some());
+
+    let applied = catalog(&mut model, &studio(), ManagedEvent::RemoteRemoved);
+
+    assert!(
+        model.unreachable_remote().is_none(),
+        "a Remote removed is not tried again as one out of reach"
+    );
+    assert_eq!(
+        applied.remotes, None,
+        "what became of it is the Server's listing of its Remotes to say"
+    );
+}
+
+#[test]
+fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_turned_to() {
+    let mut model = model();
+    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    let studio_remote = shaman_protocol::Remote {
+        name: "studio".to_owned(),
+        fingerprint: "studio's".to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![studio_remote.clone()]),
+        moment(),
+    );
+    assert_eq!(model.remotes().listed(), [studio_remote]);
+
+    let applied = lifecycle_at(&mut model, ManagedEvent::Remotes(Vec::new()), moment());
+
+    let changed = applied.remotes.expect("changed Remotes");
+    assert_eq!(changed.removed, vec!["studio".to_owned()]);
+    assert_eq!(
+        changed.outlook_removed,
+        Some(crate::remotes::OutlookRemoved {
+            name: "studio".to_owned(),
+            message: "studio was removed from this machine".to_owned(),
+        }),
+        "the model names the removed Outlook and the words to show on this machine's Landing"
+    );
+    assert!(model.remotes().listed().is_empty());
+    assert_eq!(
+        model.outlook(),
+        &Outlook::Local,
+        "removing the Outlook's Remote returns the model to Local"
+    );
+    assert_eq!(
+        model.composer_line(),
+        Some("studio was removed from this machine")
+    );
+}
+
+#[test]
+fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
+    let mut model = model();
+    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    let studio_remote = shaman_protocol::Remote {
+        name: "studio".to_owned(),
+        fingerprint: "studio's".to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![studio_remote.clone()]),
+        moment(),
+    );
+
+    let snap = snapshot();
+    let session_id = snap.session.id;
+    let studio_ref = SessionReference::new(studio(), session_id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(studio_ref.clone(), moment()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(snap),
+            moment: moment(),
+        },
+    );
+
+    // Submit a Prompt (now in flight), then type a follow-up draft while it is on its way.
+    model
+        .drafts_mut()
+        .draft_mut(DraftKey::Session(studio_ref.clone()))
+        .replace(0..0, "prompt in flight");
+    let submitted = act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Queue,
+            landing: crate::fixtures::landing(),
+        },
+    );
+    let ClientTransition::AdmitPrompt {
+        session: asked_session,
+        request,
+    } = submitted.transition
+    else {
+        panic!(
+            "expected AdmitPrompt transition, got {:?}",
+            submitted.transition
+        );
+    };
+    assert_eq!(asked_session, studio_ref);
+    model
+        .drafts_mut()
+        .draft_mut(DraftKey::Session(studio_ref.clone()))
+        .replace(0..0, "typed while renaming");
+
+    let mut desk_remote = studio_remote;
+    desk_remote.name = "desk".to_owned();
+    let desk = Outlook::Remote("desk".to_owned());
+    let desk_ref = SessionReference::new(desk.clone(), session_id);
+
+    let applied = lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![desk_remote]),
+        moment(),
+    );
+    let changed = applied.remotes.expect("rename reported");
+    assert_eq!(
+        changed.outlook_renamed,
+        Some(crate::remotes::OutlookRenamed {
+            from: studio(),
+            to: desk.clone(),
+            open_session: Some(desk_ref.clone()),
+            hydrated: true,
+        })
+    );
+    assert_eq!(model.outlook(), &desk);
+    assert_eq!(model.open().route(), Some(&desk_ref));
+    assert_eq!(model.open().reference(), Some(&desk_ref));
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(desk_ref.clone())),
+        "typed while renaming",
+        "the typed draft moves to the renamed Remote in place"
+    );
+    assert!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(studio_ref.clone()))
+            .is_empty(),
+        "nothing stays behind under the old name"
+    );
+    assert!(
+        model.submission_pending(),
+        "the Prompt in flight is kept under the new name"
+    );
+
+    // The in-flight admission settling with the pre-rename SessionReference still
+    // matches, and reconciles when the Session's fresh snapshot under the new name
+    // reports the Prompt.
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmitted {
+            session: studio_ref.clone(),
+            prompt_id: request.prompt.id,
+        },
+    );
+    let mut after_rename = snapshot();
+    after_rename.session.id = session_id;
+    after_rename.prompts.push(shaman_protocol::Prompt {
+        id: request.prompt.id,
+        text: request.prompt.text.clone(),
+        author: None,
+        delivery: PromptDelivery::Queue,
+        status: shaman_protocol::PromptStatus::Pending,
+        admission_order: shaman_protocol::PromptOrder(1),
+        withdrawal: None,
+        taken: None,
+        refused_in: None,
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+    });
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(after_rename),
+            moment: moment(),
+        },
+    );
+    assert!(
+        !model.submission_pending(),
+        "the admission stamped with the old Remote name settles the re-keyed submission"
+    );
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(desk_ref.clone())),
+        "typed while renaming",
+        "the follow-up draft remains intact after the in-flight Prompt settles"
+    );
+
+    // A refusal arriving with the pre-rename SessionReference returns the Prompt
+    // to the renamed Remote's composer rather than stranding it.
+    let second = act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Queue,
+            landing: crate::fixtures::landing(),
+        },
+    );
+    let ClientTransition::AdmitPrompt {
+        session: second_session,
+        request: second_request,
+    } = second.transition
+    else {
+        panic!(
+            "expected AdmitPrompt transition, got {:?}",
+            second.transition
+        );
+    };
+    assert_eq!(second_session, desk_ref);
+    let mut study_remote = shaman_protocol::Remote {
+        name: "study".to_owned(),
+        fingerprint: "studio's".to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    study_remote.icon = None;
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![study_remote]),
+        moment(),
+    );
+    let study_ref = SessionReference::new(Outlook::Remote("study".to_owned()), session_id);
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmissionFailed {
+            session: desk_ref,
+            prompt_id: second_request.prompt.id,
+            error: "refused after rename".to_owned(),
+        },
+    );
+    assert!(!model.submission_pending());
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(study_ref)),
+        "typed while renaming",
+        "the refused Prompt returns to the renamed Remote's composer"
+    );
+    assert_eq!(model.composer_line(), Some("refused after rename"));
+}
+
+#[test]
+fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering() {
+    let remote = |name: &str, fp: &str| shaman_protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: fp.to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    let a = Outlook::Remote("a".to_owned());
+    let b = Outlook::Remote("b".to_owned());
+    let c = Outlook::Remote("c".to_owned());
+    let mut model = model();
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("a", "fp-1"), remote("b", "fp-2")]),
+        moment(),
+    );
+
+    let session_a = SessionId::new();
+    let session_b = SessionId::new();
+    model
+        .drafts_mut()
+        .draft_mut(DraftKey::Session(SessionReference::new(
+            a.clone(),
+            session_a,
+        )))
+        .replace(0..0, "draft on fp-1");
+    model
+        .drafts_mut()
+        .draft_mut(DraftKey::Session(SessionReference::new(
+            b.clone(),
+            session_b,
+        )))
+        .replace(0..0, "draft on fp-2");
+    let fp1_path = std::env::temp_dir().join("fp1");
+    let fp2_path = std::env::temp_dir().join("fp2");
+    act(&mut model, ReaderAct::TurnOutlook(a.clone()));
+    model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
+        fp1_path.clone(),
+    ));
+    act(&mut model, ReaderAct::TurnOutlook(b.clone()));
+    model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(fp2_path));
+
+    // Coalesced chain: fp-1 moves `a -> c` while fp-2 moves `b -> a` in one push.
+    let chain = lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("c", "fp-1"), remote("a", "fp-2")]),
+        moment(),
+    );
+    assert_eq!(
+        chain
+            .remotes
+            .as_ref()
+            .and_then(|r| r.outlook_renamed.as_ref()),
+        Some(&crate::remotes::OutlookRenamed {
+            from: b.clone(),
+            to: a.clone(),
+            open_session: None,
+            hydrated: false,
+        })
+    );
+    assert_eq!(model.outlook(), &a, "Outlook followed fp-2 from `b` to `a`");
+    assert_eq!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(SessionReference::new(
+                c.clone(),
+                session_a
+            ))),
+        "draft on fp-1",
+        "fp-1's draft moved `a -> c` without being clobbered by `b -> a`"
+    );
+    assert_eq!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(SessionReference::new(
+                a.clone(),
+                session_b
+            ))),
+        "draft on fp-2",
+        "fp-2's draft moved `b -> a` without clobbering `a -> c`"
+    );
+    // Turning to `c` restores fp-1's Landing workspace from `ClientModel::landing`.
+    act(&mut model, ReaderAct::TurnOutlook(c.clone()));
+    model.landing_mut().turn_to(
+        &c,
+        (
+            shaman_protocol::Workspace::directory(std::path::PathBuf::from("fallback")),
+            None,
+        ),
+    );
+    assert_eq!(model.landing().workspace().path, fp1_path);
+
+    // Coalesced swap: fp-1 (`c`) and fp-2 (`a`) swap names in one push!
+    let swap = lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("a", "fp-1"), remote("c", "fp-2")]),
+        moment(),
+    );
+    assert_eq!(
+        swap.remotes
+            .as_ref()
+            .and_then(|r| r.outlook_renamed.as_ref()),
+        Some(&crate::remotes::OutlookRenamed {
+            from: c.clone(),
+            to: a.clone(),
+            open_session: None,
+            hydrated: false,
+        }),
+        "a swap does not flip Outlook back to its old name"
+    );
+    assert_eq!(model.outlook(), &a, "Outlook stayed on fp-1 under `a`");
+    assert_eq!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(SessionReference::new(
+                a.clone(),
+                session_a
+            ))),
+        "draft on fp-1"
+    );
+    assert_eq!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(SessionReference::new(
+                c.clone(),
+                session_b
+            ))),
+        "draft on fp-2"
+    );
+    // Active names after swap are never shadowed by stale aliases.
+    assert_eq!(model.remotes().resolve_origin(&a), a);
+    assert_eq!(model.remotes().resolve_origin(&c), c);
+}
+
+#[test]
+fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote() {
+    let remote = |name: &str, fp: &str| shaman_protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: fp.to_owned(),
+        ways: Vec::new(),
+        status: shaman_protocol::RemoteStatus::Available,
+        icon: None,
+    };
+    let studio_origin = Outlook::Remote("studio".to_owned());
+    let laptop_origin = Outlook::Remote("laptop".to_owned());
+    let fp1_path = std::env::temp_dir().join("shaman-coalesce-fp1");
+    let fp2_path = std::env::temp_dir().join("shaman-coalesce-fp2");
+    let session_studio = SessionId::new();
+    let session_laptop = SessionId::new();
+
+    // Case 1: Outlook is on `laptop` (fp-2) with an open Session & draft while
+    // `studio` (fp-1) is removed and `laptop` (fp-2) is renamed to `studio` in
+    // one coalesced push. `laptop` MUST survive under `studio` with nothing wiped.
+    {
+        let mut model = model();
+        lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![remote("studio", "fp-1"), remote("laptop", "fp-2")]),
+            moment(),
+        );
+        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
+            fp1_path.clone(),
+        ));
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(SessionReference::new(
+                studio_origin.clone(),
+                session_studio,
+            )))
+            .replace(0..0, "dead fp-1 draft");
+
+        act(&mut model, ReaderAct::TurnOutlook(laptop_origin.clone()));
+        model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
+            fp2_path.clone(),
+        ));
+        let laptop_ref = SessionReference::new(laptop_origin.clone(), session_laptop);
+        let mut laptop_snap = snapshot();
+        laptop_snap.session.id = session_laptop;
+        act(
+            &mut model,
+            ReaderAct::OpenSession(laptop_ref.clone(), moment()),
+        );
+        apply(
+            &mut model,
+            ClientEvent::SessionAttached {
+                snapshot: Box::new(laptop_snap),
+                moment: moment(),
+            },
+        );
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(laptop_ref))
+            .replace(0..0, "live fp-2 draft");
+
+        let applied = lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![remote("studio", "fp-2")]),
+            moment(),
+        );
+        let changed = applied.remotes.expect("changed Remotes");
+        assert_eq!(changed.removed, vec!["studio".to_owned()]);
+        assert_eq!(
+            changed.renamed,
+            vec![crate::remotes::RemoteRenamed {
+                from: "laptop".to_owned(),
+                to: "studio".to_owned(),
+            }]
+        );
+        assert!(changed.outlook_removed.is_none());
+        assert_eq!(
+            changed.outlook_renamed,
+            Some(crate::remotes::OutlookRenamed {
+                from: laptop_origin.clone(),
+                to: studio_origin.clone(),
+                open_session: Some(SessionReference::new(studio_origin.clone(), session_laptop)),
+                hydrated: true,
+            })
+        );
+        assert_eq!(model.outlook(), &studio_origin);
+        assert_eq!(
+            model.open().reference(),
+            Some(&SessionReference::new(
+                studio_origin.clone(),
+                session_laptop
+            ))
+        );
+        assert_eq!(
+            model
+                .drafts()
+                .text(&DraftKey::Session(SessionReference::new(
+                    studio_origin.clone(),
+                    session_laptop,
+                ))),
+            "live fp-2 draft"
+        );
+        assert_eq!(
+            model
+                .drafts()
+                .text(&DraftKey::Session(SessionReference::new(
+                    studio_origin.clone(),
+                    session_studio,
+                ))),
+            "",
+            "dead fp-1's Session draft was purged before fp-2 moved onto studio"
+        );
+        assert_eq!(model.composer_line(), None);
+        assert_eq!(model.landing().workspace().path, fp2_path);
+    }
+
+    // Case 2: Outlook is on `studio` (fp-1) while `studio` (fp-1) is removed
+    // and `laptop` (fp-2) is renamed to `studio` in one coalesced push.
+    // Outlook MUST return to Local with removal words, while fp-2 survives under `studio`.
+    {
+        let mut model = model();
+        lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![remote("studio", "fp-1"), remote("laptop", "fp-2")]),
+            moment(),
+        );
+        act(&mut model, ReaderAct::TurnOutlook(laptop_origin.clone()));
+        model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
+            fp2_path.clone(),
+        ));
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(SessionReference::new(
+                laptop_origin.clone(),
+                session_laptop,
+            )))
+            .replace(0..0, "live fp-2 draft");
+
+        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        let studio_ref = SessionReference::new(studio_origin.clone(), session_studio);
+        let mut studio_snap = snapshot();
+        studio_snap.session.id = session_studio;
+        act(
+            &mut model,
+            ReaderAct::OpenSession(studio_ref.clone(), moment()),
+        );
+        apply(
+            &mut model,
+            ClientEvent::SessionAttached {
+                snapshot: Box::new(studio_snap),
+                moment: moment(),
+            },
+        );
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(studio_ref))
+            .replace(0..0, "fp-1 draft coming home");
+
+        let applied = lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![remote("studio", "fp-2")]),
+            moment(),
+        );
+        let changed = applied.remotes.expect("changed Remotes");
+        assert_eq!(
+            changed.outlook_removed,
+            Some(crate::remotes::OutlookRemoved {
+                name: "studio".to_owned(),
+                message: "studio was removed from this machine".to_owned(),
+            })
+        );
+        assert!(changed.outlook_renamed.is_none());
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert!(model.open().reference().is_none());
+        assert_eq!(
+            model.composer_line(),
+            Some("studio was removed from this machine")
+        );
+        assert_eq!(
+            model.drafts().text(&DraftKey::Landing),
+            "fp-1 draft coming home",
+            "fp-1's open Session draft came home to Landing"
+        );
+        assert_eq!(
+            model
+                .drafts()
+                .text(&DraftKey::Session(SessionReference::new(
+                    studio_origin.clone(),
+                    session_laptop,
+                ))),
+            "live fp-2 draft",
+            "fp-2's Session draft survived under its new name `studio`"
+        );
+        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        model.landing_mut().turn_to(
+            &studio_origin,
+            (
+                shaman_protocol::Workspace::directory(std::path::PathBuf::from("fallback")),
+                None,
+            ),
+        );
+        assert_eq!(
+            model.landing().workspace().path,
+            fp2_path,
+            "fp-2's Landing workspace survived under its new name `studio`"
+        );
+    }
+}
+
+#[test]
 fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
     let mut model = model();
     act(&mut model, ReaderAct::TurnOutlook(studio()));

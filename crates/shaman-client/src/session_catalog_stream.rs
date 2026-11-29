@@ -56,6 +56,10 @@ pub enum SessionCatalogEvent {
         status: RemoteStatus,
         message: String,
     },
+    /// The local Server no longer holds the Remote: removed or renamed by
+    /// whichever Client or command. This ends the reading, which is not
+    /// tried again.
+    RemoteRemoved,
     /// A Session joined the catalog. It carries an id and no more.
     SessionCreated(SessionCreated),
     SessionCatalogInvalidated {
@@ -101,6 +105,7 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             SessionCatalogEvent::RemoteFailed { status, message } => {
                 ManagedEvent::RemoteFailed { status, message }
             }
+            SessionCatalogEvent::RemoteRemoved => ManagedEvent::RemoteRemoved,
             SessionCatalogEvent::SessionCreated(created) => ManagedEvent::SessionCreated(created),
             SessionCatalogEvent::SessionCatalogInvalidated { session_id } => {
                 ManagedEvent::SessionCatalogInvalidated { session_id }
@@ -274,6 +279,12 @@ async fn run_attached(
                 let _ = events
                     .send(SessionCatalogEvent::RemoteFailed { status, message })
                     .await;
+                return;
+            }
+            // A Remote no longer held is reached by no retry: once removed it
+            // is gone, and renamed it is read under its new name.
+            Err(RemoteConnectionFailure::Removed(_)) => {
+                let _ = events.send(SessionCatalogEvent::RemoteRemoved).await;
                 return;
             }
             Err(RemoteConnectionFailure::Transient(unreachable)) => {
@@ -1119,5 +1130,33 @@ mod tests {
             1,
             "nothing tries a revoked Pairing again"
         );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_whose_remote_is_not_found_ends_as_removed_without_recovering() {
+        let transport = Arc::new(ScriptedTransport::new(vec![Err(
+            crate::protocol::SessionError {
+                code: crate::protocol::SessionErrorCode::RemoteNotFound,
+                message: "Remote not found".to_owned(),
+                unreachable: None,
+            },
+        )]));
+        let backoff = Duration::from_millis(1);
+        let mut subscription =
+            SessionCatalogSubscription::open_attached(transport.clone(), backoff, backoff);
+        let deadline = Duration::from_secs(10);
+        let mut next = async || {
+            tokio::time::timeout(deadline, subscription.next())
+                .await
+                .expect("the subscription answers in time")
+        };
+
+        assert_eq!(
+            next().await,
+            Some(SessionCatalogEvent::RemoteRemoved),
+            "RemoteNotFound ends directly as removed with no transient Recovering"
+        );
+        assert_eq!(next().await, None, "the reading has ended");
+        assert_eq!(transport.asked(), 1, "nothing tries a removed Remote again");
     }
 }

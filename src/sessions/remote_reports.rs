@@ -142,6 +142,15 @@ pub(super) struct RemoteReports {
     by_remote: HashMap<String, OwedThere>,
 }
 
+impl RemoteReports {
+    /// Re-keys any Reports owed from `from` to `to` when a Remote is renamed.
+    pub(super) fn rename_remote(&mut self, from: &str, to: &str) {
+        if let Some(owed) = self.by_remote.remove(from) {
+            self.by_remote.insert(to.to_owned(), owed);
+        }
+    }
+}
+
 /// What Sidekicks are owed of one Remote's Sessions.
 struct OwedThere {
     /// The Pairing all of it was carried through.

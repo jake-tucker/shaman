@@ -241,6 +241,12 @@ impl Connection {
         self.recovering.remove(origin);
     }
 
+    /// Carries any recovery state held for renamed Remotes over in one atomic
+    /// pass.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        renames.rekey_origin_map(&mut self.recovering);
+    }
+
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see. A loss already served is left exactly as it stands: its grace was
     /// spent once and cannot put back what something else has since taken off

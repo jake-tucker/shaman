@@ -230,6 +230,46 @@ impl FileDiffStore {
         }
     }
 
+    /// Re-keys the cached Session reference and any unreachable-Remote label
+    /// in one atomic pass when Remotes are renamed, keeping fetched diffs
+    /// attached to the open Session instead of orphaning them.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            renames.apply_reference(session);
+        }
+        let mut renamed_waiting = false;
+        for entry in self.entries.values_mut() {
+            if let DiffState::WaitingForRemote { remote, .. } = &mut entry.state
+                && let Some(new_name) = renames.renamed_name(remote)
+            {
+                *remote = new_name.to_owned();
+                renamed_waiting = true;
+            }
+        }
+        if renamed_waiting {
+            let version = self.bump();
+            for entry in self.entries.values_mut() {
+                if matches!(entry.state, DiffState::WaitingForRemote { .. }) {
+                    entry.version = version;
+                }
+            }
+        }
+    }
+
+    /// Clears cached diffs if they belong to a removed Remote.
+    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.origin == *origin)
+        {
+            self.clear();
+        }
+    }
+
     pub(crate) fn answered_empty(&self, activity_id: ActivityId) -> bool {
         self.entries
             .get(&activity_id)

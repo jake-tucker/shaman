@@ -421,8 +421,58 @@ impl SidebarListing {
         self.listing.retain_origins(&origins);
         self.recovering_origins
             .retain(|outlook| origins.contains(outlook));
+        self.unrefreshed_origins
+            .retain(|outlook| origins.contains(outlook));
         self.everywhere_origins = origins;
         Some(self.listing.refresh_origins(&self.everywhere_origins))
+    }
+
+    /// Takes the Client's own Server's listing of its Remotes, pushed as one
+    /// is gained, renamed or removed: under Everywhere, each it lists that is
+    /// not yet taking part joins, and the listings to ask of them are
+    /// answered. Where Everywhere's initial read of the paired Remotes is
+    /// still on its way, this authoritative listing supersedes it so no
+    /// pushed update is lost behind a stale reply. One no longer listed leaves
+    /// by [`Self::end_origin`], as a Pairing ending takes it. Nothing is asked
+    /// outside Everywhere.
+    pub fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<SessionListRequest> {
+        if self.scope != SidebarListingScope::Everywhere {
+            return Vec::new();
+        }
+        let origins = everywhere_origins(remotes.to_vec());
+        if self.pending_everywhere_remotes.take().is_some() {
+            self.everywhere_remote_dispatch_pending = false;
+            self.listing.retain_origins(&origins);
+            self.recovering_origins
+                .retain(|outlook| origins.contains(outlook));
+            self.unrefreshed_origins
+                .retain(|outlook| origins.contains(outlook));
+            self.everywhere_origins = origins;
+            return self.listing.refresh_origins(&self.everywhere_origins);
+        }
+        let gained: Vec<Outlook> = origins
+            .into_iter()
+            .filter(|origin| !self.everywhere_origins.contains(origin))
+            .collect();
+        self.everywhere_origins.extend(gained.iter().cloned());
+        self.listing.refresh_origins(&gained)
+    }
+
+    /// Re-keys renamed Remotes in one atomic pass across the listing,
+    /// Everywhere membership, and recovery tracking, keeping their rows in
+    /// place.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        self.listing.rename_origins(renames);
+        for origin in &mut self.everywhere_origins {
+            renames.apply_origin(origin);
+        }
+        renames.rekey_origin_set(&mut self.recovering_origins);
+        renames.rekey_origin_set(&mut self.unrefreshed_origins);
+        self.awaiting_dispatch
+            .retain(|request| renames.renamed_origin(request.outlook()).is_none());
     }
 
     /// Takes the local Server's refusal to list the paired Remotes, where the
@@ -465,6 +515,13 @@ impl SidebarListing {
     /// the rows are current; a Client keeping the reader on a row reads where
     /// they stand between the two.
     pub fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
+        self.unrefreshed_origins.remove(outlook);
+    }
+
+    /// Clears recovery state for a Remote the local Server no longer holds,
+    /// without asking for a refresh that cannot succeed.
+    pub fn end_origin_recovery(&mut self, outlook: &Outlook) {
+        self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
     }
 

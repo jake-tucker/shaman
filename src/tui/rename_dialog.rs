@@ -139,6 +139,14 @@ impl RenameDialog {
         self.draft.as_ref().map(|draft| &draft.session)
     }
 
+    /// Re-keys the dialog's target Session in one atomic pass when Remotes are
+    /// renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some(draft) = &mut self.draft {
+            renames.apply_reference(&mut draft.session);
+        }
+    }
+
     /// The proposal still being derived, whose request a closing dialog
     /// abandons.
     pub(super) fn derivation(&self) -> Option<Uuid> {

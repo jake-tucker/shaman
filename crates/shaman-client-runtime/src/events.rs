@@ -15,7 +15,7 @@ use shaman_client_model::{
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, AttachmentDescriptor, AttachmentId,
     ContextBreakdown, FileChangeDiffs, InsightsReport, MoveOutcome, Outlook, PrepareCheckoutResult,
-    PromptId, Remote, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
+    PromptId, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
     SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceListing,
 };
 
@@ -221,9 +221,6 @@ pub enum RuntimeEvent {
         asked_from: Option<SessionReference>,
         error: String,
     },
-    /// The Remotes the Client's own Server is paired with, as it listed them
-    /// on connecting, for what a Client draws beside each Remote's name.
-    RemotesKnown(Vec<Remote>),
     ClipboardRead {
         paste: PasteId,
         read: ClipboardRead,

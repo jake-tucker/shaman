@@ -1161,6 +1161,38 @@ impl Submissions {
             })
             .map(|pending| &pending.prompt)
     }
+
+    /// Re-keys every in-flight, refused, followed, withdrawing, and lost
+    /// submission state in one atomic pass when Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        fn rekey_target(target: &mut SubmissionTarget, renames: &crate::remotes::RemoteRenames) {
+            if let SubmissionTarget::AdmitPrompt(session, _) = target {
+                renames.apply_reference(session);
+            }
+        }
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(pending) = &mut self.pending {
+            renames.apply_draft_key(&mut pending.source);
+            rekey_target(&mut pending.target, renames);
+            if let Some(preparation) = &mut pending.preparation {
+                renames.apply_origin(&mut preparation.origin);
+            }
+        }
+        for failed in self.failed.values_mut() {
+            renames.apply_draft_key(&mut failed.source);
+            rekey_target(&mut failed.target, renames);
+        }
+        for followed in &mut self.followed {
+            renames.apply_reference(&mut followed.session);
+        }
+        for withdrawing in &mut self.withdrawing {
+            renames.apply_reference(&mut withdrawing.session);
+        }
+        renames.rekey_origin_set(&mut self.losses.gone);
+        renames.rekey_reference_set(&mut self.losses.read_since);
+    }
 }
 
 /// Lets go of each of `held` waiting in `session`, as `waits_in` reads it,

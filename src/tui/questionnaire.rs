@@ -149,6 +149,58 @@ impl QuestionnairePanels {
         }
     }
 
+    /// Re-keys all open drafts, cached availability, descendant links, and
+    /// visibility in one atomic pass when Remotes are renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        self.drafts = std::mem::take(&mut self.drafts)
+            .into_iter()
+            .map(|((mut session, id), panel)| {
+                renames.apply_reference(&mut session);
+                ((session, id), panel)
+            })
+            .collect();
+        renames.rekey_reference_map(&mut self.availability);
+        self.descendants = std::mem::take(&mut self.descendants)
+            .into_iter()
+            .map(|(mut owner, mut children)| {
+                renames.apply_reference(&mut owner);
+                for child in &mut children {
+                    renames.apply_reference(child);
+                }
+                (owner, children)
+            })
+            .collect();
+        renames.rekey_reference_set(&mut self.unlisted_sessions);
+        if let Some((session, _)) = &mut self.visible {
+            renames.apply_reference(session);
+        }
+    }
+
+    /// Drops questionnaire drafts and catalog tracking held for a removed
+    /// Remote.
+    pub(super) fn forget_origin(&mut self, outlook: &crate::protocol::Outlook) {
+        self.drafts
+            .retain(|(session, _), _| session.origin != *outlook);
+        self.availability
+            .retain(|session, _| session.origin != *outlook);
+        self.descendants.retain(|owner, _| owner.origin != *outlook);
+        for children in self.descendants.values_mut() {
+            children.retain(|child| child.origin != *outlook);
+        }
+        self.unlisted_sessions
+            .retain(|session| session.origin != *outlook);
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|(session, _)| session.origin == *outlook)
+        {
+            self.visible = None;
+        }
+    }
+
     pub(super) fn retain_origin(
         &mut self,
         origin: &crate::protocol::Outlook,

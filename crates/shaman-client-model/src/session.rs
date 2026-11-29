@@ -432,4 +432,16 @@ impl OpenSession {
         };
         viewed.then(|| reference.clone())
     }
+
+    /// Re-keys the open route and hydrated projection in one atomic pass when
+    /// Remotes are renamed, keeping the Session and its Transcript intact in
+    /// place.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if let Some(route) = &mut self.route {
+            renames.apply_reference(route);
+        }
+        if let Some((reference, _)) = &mut self.hydrated {
+            renames.apply_reference(reference);
+        }
+    }
 }

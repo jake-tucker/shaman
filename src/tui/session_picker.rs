@@ -364,6 +364,62 @@ impl SessionPicker {
         Some(self.listing.refresh_origins(&self.everywhere_origins))
     }
 
+    /// Takes the Client's own Server's listing of its Remotes as the
+    /// Sidebar's listing does (`SidebarListing::take_remotes`): under
+    /// Everywhere, each Remote gained joins, and the listings to ask of them
+    /// are answered. Where Everywhere's initial read of paired Remotes is
+    /// still on its way, this listing supersedes it so no pushed update is
+    /// dropped behind a stale reply.
+    pub(super) fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<SessionListRequest> {
+        if self.scope != SessionPickerScope::Everywhere {
+            return Vec::new();
+        }
+        let origins = everywhere_origins(remotes.to_vec());
+        if self.pending_everywhere_remotes.take().is_some() {
+            self.listing.retain_origins(&origins);
+            self.recovering_origins
+                .retain(|outlook| origins.contains(outlook));
+            self.unrefreshed_origins
+                .retain(|outlook| origins.contains(outlook));
+            self.everywhere_origins = origins;
+            return self.listing.refresh_origins(&self.everywhere_origins);
+        }
+        let gained: Vec<Outlook> = origins
+            .into_iter()
+            .filter(|origin| !self.everywhere_origins.contains(origin))
+            .collect();
+        self.everywhere_origins.extend(gained.iter().cloned());
+        self.listing.refresh_origins(&gained)
+    }
+
+    /// Re-keys renamed Remotes in one atomic pass across the picker's listing,
+    /// Everywhere origins, recovery tracking, and selected/in-flight Session
+    /// references.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        self.listing.rename_origins(renames);
+        for origin in &mut self.everywhere_origins {
+            renames.apply_origin(origin);
+        }
+        renames.rekey_origin_set(&mut self.recovering_origins);
+        renames.rekey_origin_set(&mut self.unrefreshed_origins);
+        self.awaiting_dispatch
+            .retain(|request| renames.renamed_origin(request.outlook()).is_none());
+        for session in [
+            &mut self.selected,
+            &mut self.attaching,
+            &mut self.confirming_delete,
+            &mut self.deleting,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            renames.apply_reference(session);
+        }
+    }
+
     pub(super) fn fail_everywhere_remotes(
         &mut self,
         request: EverywhereListRequest,
@@ -443,6 +499,13 @@ impl SessionPicker {
     /// A fresh catalog snapshot makes what the picker holds of a Remote
     /// current again.
     pub(super) fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
+        self.recovering_origins.remove(outlook);
+        self.unrefreshed_origins.remove(outlook);
+    }
+
+    /// Clears recovery state for a Remote the local Server no longer holds,
+    /// without asking for a refresh that cannot succeed.
+    pub(super) fn end_origin_recovery(&mut self, outlook: &Outlook) {
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
     }

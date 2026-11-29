@@ -165,6 +165,19 @@ impl RemoteReach {
         }
     }
 
+    /// Whether the exact Pairing `asked` was followed under still stands under
+    /// another name (the Remote was renamed rather than unpaired).
+    pub(super) fn renamed_from(&self, asked: &Paired) -> bool {
+        self.redeemer
+            .remote_pairings()
+            .into_iter()
+            .any(|(remote, generation)| {
+                remote.name != asked.remote.name
+                    && remote.fingerprint == asked.remote.fingerprint
+                    && generation == asked.generation
+            })
+    }
+
     /// Whether `asked` is paired still as it was when it was asked — by the
     /// same name, with the same key — so what it said is still this Server's
     /// to give.

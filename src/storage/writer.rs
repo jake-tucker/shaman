@@ -202,6 +202,11 @@ enum WriterCommand {
         remote: String,
         session_id: SessionId,
     },
+    /// Re-keys every Sidekick act on `from` to `to` when a Remote is renamed.
+    RenameRemoteSidekickActs {
+        from: String,
+        to: String,
+    },
     Shutdown,
 }
 
@@ -554,6 +559,20 @@ impl Writer {
                     tracing::warn!(
                         %session_id,
                         "the acts on a Remote's Session found deleted were not forgotten: {error}"
+                    );
+                }
+            }
+            WriterCommand::RenameRemoteSidekickActs { from, to } => {
+                for act in &mut self.unwritten_acts {
+                    if act.origin.remote_name() == Some(from.as_str()) {
+                        act.origin = crate::protocol::Outlook::Remote(to.clone());
+                    }
+                }
+                if let Err(error) = repository.rename_remote_sidekick_acts(&from, &to) {
+                    tracing::warn!(
+                        %from,
+                        %to,
+                        "the acts on a renamed Remote were not re-keyed in storage: {error}"
                     );
                 }
             }
@@ -1004,6 +1023,14 @@ impl StorageSink {
             remote,
             session_id,
         });
+    }
+
+    /// Re-keys every stored Sidekick act on `from` to `to` when a Remote is
+    /// renamed.
+    pub(crate) fn rename_remote_sidekick_acts(&self, from: String, to: String) {
+        let _ = self
+            .commands
+            .send(WriterCommand::RenameRemoteSidekickActs { from, to });
     }
 
     /// Saves a Session's Resume State after `save`, what the Session owed

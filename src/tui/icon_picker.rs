@@ -141,6 +141,25 @@ impl IconPicker {
         &self.query
     }
 
+    /// Re-keys the picker's target in one atomic pass when Remotes are
+    /// renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        match &mut self.target {
+            Some(IconPickerTarget::Session(session)) => {
+                renames.apply_reference(session);
+            }
+            Some(IconPickerTarget::Workspace { origin, .. }) => {
+                renames.apply_origin(origin);
+            }
+            Some(IconPickerTarget::Remote(name)) => {
+                if let Some(new_name) = renames.renamed_name(name) {
+                    *name = new_name.to_owned();
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Takes typed text into the query and puts focus back on the grid's
     /// first surviving cell — never on wherever the reader happened to be,
     /// which a re-flowed grid may not even offer any more.

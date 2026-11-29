@@ -23,6 +23,9 @@ use crate::{
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::Keys,
     moves::MovesInFlight,
+    remotes::{
+        KnownRemotes, OutlookRemoved, OutlookRenamed, RemoteRenames, removed_from_this_machine,
+    },
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
     submission::Submissions,
@@ -117,6 +120,8 @@ pub struct ClientModel {
     /// The loss of this machine's own Server, where one stands, and what it
     /// cut off.
     own_loss: Option<losing::OwnServerLoss>,
+    /// The Remotes the Client's own Server last said it is paired with.
+    remotes: KnownRemotes,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
@@ -163,6 +168,7 @@ impl ClientModel {
             remotes_followed: HashSet::new(),
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
+            remotes: KnownRemotes::default(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
             diff_sheet: None,
@@ -184,6 +190,103 @@ impl ClientModel {
     /// Forgets where `origin`'s Sessions work, as its Pairing ends.
     pub(crate) fn forget_checkouts_and_paths(&mut self, origin: &Outlook) {
         self.checkouts_and_paths.forget(origin);
+    }
+
+    /// The Remotes the Client's own Server last said it is paired with.
+    pub fn remotes(&self) -> &KnownRemotes {
+        &self.remotes
+    }
+
+    /// Takes the Client's own Server's listing of its Remotes: settles and
+    /// purges every removed Remote FIRST (returning to this machine's Landing
+    /// with the removal message if the Outlook was turned toward one), and
+    /// THEN atomically re-keys every model state held under a renamed Remote
+    /// in place, so a coalesced `remove(X) + rename(Y -> X)` never collides or
+    /// overwrites live state.
+    pub(crate) fn hear_remotes(
+        &mut self,
+        remotes: Vec<shaman_protocol::Remote>,
+    ) -> crate::entrance::Applied {
+        let mut changed = self.remotes.hear(remotes);
+        let mut applied = crate::entrance::Applied::default();
+        if let Outlook::Remote(current) = &self.outlook
+            && changed.removed.iter().any(|removed| removed == current)
+        {
+            let origin = Outlook::Remote(current.clone());
+            let message = removed_from_this_machine(current);
+            changed.outlook_removed = Some(OutlookRemoved {
+                name: current.clone(),
+                message: message.clone(),
+            });
+            let (ended, released) = self.leave_remote(&origin, &message);
+            applied.ended = ended;
+            applied.left = applied.ended.is_some();
+            applied.released = released;
+            let turned = self.turn_outlook(Outlook::Local);
+            if applied.released.is_none() {
+                applied.released = turned.released;
+            }
+            applied.left_behind = turned.left_behind;
+            self.settle_remote_failure(message);
+        }
+        for name in &changed.removed {
+            self.purge_removed_origin(&Outlook::Remote(name.clone()));
+        }
+        let renames = RemoteRenames::from_renamed(&changed.renamed);
+        if !renames.is_empty() {
+            let previous_outlook = self.outlook.clone();
+            let outlook_moved = renames.renamed_origin(&previous_outlook).is_some();
+            self.rename_origins(&renames);
+            if outlook_moved {
+                changed.outlook_renamed = Some(OutlookRenamed {
+                    from: previous_outlook,
+                    to: self.outlook.clone(),
+                    open_session: self.open.route().cloned(),
+                    hydrated: self.open.projection().is_some(),
+                });
+            }
+        }
+        applied.remotes = Some(changed);
+        applied
+    }
+
+    /// Purges every model store entry belonging to a removed Remote.
+    fn purge_removed_origin(&mut self, origin: &Outlook) {
+        self.sidebar.end_origin(origin);
+        self.landing.forget(origin);
+        self.forget_checkouts_and_paths(origin);
+        self.end_pairing(origin);
+        self.drafts.forget_origin(origin);
+        self.views
+            .retain(|reference, _| reference.origin != *origin);
+        self.departed
+            .retain(|reference| reference.origin != *origin);
+        self.moves.forget_origin(origin);
+        self.remotes_followed.remove(origin);
+        self.file_diffs.forget_origin(origin);
+        self.forget_own_loss_origin(origin);
+    }
+
+    /// Re-keys every model state held under renamed Remotes in one atomic
+    /// pass, preserving the Outlook, Landing memories, open Session, drafts,
+    /// submissions, views, selections, moves, recovery state, Checkout States,
+    /// and Sidebar listing in place.
+    fn rename_origins(&mut self, renames: &RemoteRenames) {
+        renames.apply_origin(&mut self.outlook);
+        self.connection.rename_origins(renames);
+        self.open.rename_origins(renames);
+        renames.rekey_reference_set(&mut self.departed);
+        renames.rekey_reference_map(&mut self.views);
+        self.sidebar.rename_origins(renames);
+        self.drafts.rename_origins(renames);
+        self.submissions.rename_origins(renames);
+        self.selections.rename_origins(renames);
+        self.moves.rename_origins(renames);
+        renames.rekey_origin_set(&mut self.remotes_followed);
+        self.checkouts_and_paths.rename_origins(renames);
+        self.rename_own_loss_origins(renames);
+        self.landing.rename_origins(renames);
+        self.file_diffs.rename_origins(renames);
     }
 
     /// The listing the Sidebar draws.

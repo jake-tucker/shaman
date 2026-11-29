@@ -13,7 +13,7 @@ use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use shaman::{
-    managed_client::SessionEvent,
+    managed_client::{ManagedEvent, SessionEvent},
     protocol::{
         AgentSelection, AppearanceSettings, EffectiveSettings, ModelAvailability, ModelCatalog,
         ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
@@ -359,7 +359,7 @@ fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {
     let workspace = workspace_dir();
     let mut application = remote_session(workspace.path());
     application
-        .handle_event(ApplicationEvent::RemotesKnown(vec![
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
             shaman::protocol::Remote {
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
@@ -367,7 +367,7 @@ fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {
                 status: shaman::protocol::RemoteStatus::Available,
                 icon: Some("md-bug".to_owned()),
             },
-        ]))
+        ])))
         .expect("learn the remotes");
     let rows = rendered_application_rows_at(&application, SIZE.0, SIZE.1).join("\n");
     assert!(rows.contains(&format!("{BUG} studio")), "{rows}");

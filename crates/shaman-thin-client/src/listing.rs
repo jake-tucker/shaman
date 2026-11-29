@@ -2609,6 +2609,9 @@ async fn follow_catalog(
                     };
                     None
                 }
+                // The phone holds the Remote no longer, so the stream ends
+                // and is not opened again: its Pairing has ended here.
+                SessionCatalogEvent::RemoteRemoved => None,
                 // Something a newer Server sends: said once.
                 SessionCatalogEvent::ChangeSkipped => {
                     let Some(shared) = shared.upgrade() else {

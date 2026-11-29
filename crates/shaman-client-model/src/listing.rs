@@ -1018,6 +1018,29 @@ impl SessionListing {
         self.origins.remove(outlook);
     }
 
+    /// Re-keys the listing's Outlook and cached Origin catalogs in one atomic
+    /// pass when Remotes are renamed, keeping every row in place under the new
+    /// name while dropping any in-flight request stamped with an old one.
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.apply_origin(&mut self.outlook);
+        self.origins = std::mem::take(&mut self.origins)
+            .into_iter()
+            .map(|(mut outlook, mut origin)| {
+                if renames.apply_origin(&mut outlook) {
+                    origin.pending_request = None;
+                    origin.loading = false;
+                    for session in &mut origin.sessions {
+                        session.reference.origin = outlook.clone();
+                    }
+                }
+                (outlook, origin)
+            })
+            .collect();
+    }
+
     /// The Workspaces this listing puts on offer: every one its Sessions are
     /// rooted in, and the one this client works in — which stands whether or
     /// not there is work in it yet, being where the reader's next Session

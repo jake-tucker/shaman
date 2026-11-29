@@ -639,6 +639,31 @@ impl WorkspacePicker {
         self.close();
     }
 
+    /// Re-keys the picker's Outlook, purpose, cached Workspace listings, row
+    /// menu, and Description editor in one atomic pass when Remotes are
+    /// renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.apply_origin(&mut self.listing.outlook);
+        renames.rekey_origin_map(&mut self.listing.heard);
+        if let Some(purpose) = &mut self.purpose {
+            purpose.rename_origins(renames);
+        }
+        if let Some(menu) = &mut self.menu {
+            renames.apply_origin(&mut menu.origin);
+        }
+        if let Some(editor) = &mut self.description_editor {
+            renames.apply_origin(&mut editor.origin);
+        }
+    }
+
+    /// Drops cached Workspace listings held for a removed Remote.
+    pub(super) fn forget_origin(&mut self, outlook: &Outlook) {
+        self.listing.heard.remove(outlook);
+    }
+
     /// Takes the Workspaces the server answered with in place of those the
     /// picker drew, leaving the query as typed and the reader on the
     /// Workspace they were on where it is still offered, and on the first

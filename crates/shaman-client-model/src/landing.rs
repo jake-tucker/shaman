@@ -432,6 +432,27 @@ impl Landing {
         self.remembered.retain(|(origin, _), _| origin != outlook);
     }
 
+    /// Re-keys every per-Outlook Landing memory in one atomic pass when
+    /// Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(stood) = &mut self.returns {
+            renames.apply_origin(&mut stood.outlook);
+        }
+        renames.rekey_origin_map(&mut self.workspaces);
+        renames.rekey_origin_map(&mut self.directories);
+        renames.rekey_origin_map(&mut self.checkouts);
+        self.remembered = std::mem::take(&mut self.remembered)
+            .into_iter()
+            .map(|((mut origin, workspace), remembered)| {
+                renames.apply_origin(&mut origin);
+                ((origin, workspace), remembered)
+            })
+            .collect();
+    }
+
     /// Marks every location within the Worktree at `root`, of `workspace` on
     /// `outlook`, as `status` says: it was removed.
     pub fn mark_removed(

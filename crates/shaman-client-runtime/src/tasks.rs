@@ -55,7 +55,8 @@ pub(crate) struct SessionTasks {
     /// opening.
     listing_workspaces: Option<(WorkspaceListRequest, JoinHandle<()>)>,
     listing_skills: Option<((Outlook, SkillCatalogRequest), JoinHandle<()>)>,
-    catalog_origins: HashMap<Outlook, JoinHandle<()>>,
+    catalog_sequence: u64,
+    catalog_origins: HashMap<Outlook, (u64, JoinHandle<()>)>,
     /// The per-tree subscription a Client follows, named by the Session it
     /// was asked through.
     subagent_tree: Option<(SessionReference, JoinHandle<()>)>,
@@ -175,23 +176,42 @@ impl SessionTasks {
         wanted: HashSet<Outlook>,
         arrivals: &UnboundedSender<Arrival>,
     ) {
-        self.catalog_origins.retain(|outlook, task| {
-            let keep = wanted.contains(outlook);
+        self.catalog_origins.retain(|outlook, (_, task)| {
+            let keep = wanted.contains(outlook) && !task.is_finished();
             if !keep {
                 task.abort();
             }
             keep
         });
         for outlook in wanted {
-            self.catalog_origins
-                .entry(outlook.clone())
-                .or_insert_with(|| {
-                    spawn_origin_catalog_forwarder(
-                        client.outlook(outlook.clone()).subscribe_catalog(),
-                        outlook,
-                        arrivals.clone(),
-                    )
-                });
+            if self.catalog_origins.contains_key(&outlook) {
+                continue;
+            }
+            self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
+            let id = self.catalog_sequence;
+            let task = spawn_origin_catalog_forwarder(
+                client.outlook(outlook.clone()).subscribe_catalog(),
+                outlook.clone(),
+                id,
+                arrivals.clone(),
+            );
+            self.catalog_origins.insert(outlook, (id, task));
+        }
+    }
+
+    /// Whether `id` is still the live catalog stream task tracked for `origin`.
+    pub(crate) fn is_current_catalog_origin(&self, origin: &Outlook, id: u64) -> bool {
+        self.catalog_origins
+            .get(origin)
+            .is_some_and(|(current, _)| *current == id)
+    }
+
+    /// Drops the catalog stream entry for `origin` when its task `id` ends (as
+    /// on removal or terminal failure), so no finished task lingers or blocks
+    /// a future stream under the same name.
+    pub(crate) fn finish_catalog_origin(&mut self, origin: &Outlook, id: u64) {
+        if self.is_current_catalog_origin(origin, id) {
+            self.catalog_origins.remove(origin);
         }
     }
 
@@ -203,15 +223,18 @@ impl SessionTasks {
         outlook: Outlook,
         arrivals: &UnboundedSender<Arrival>,
     ) {
-        if let Some(task) = self.catalog_origins.remove(&outlook) {
+        if let Some((_, task)) = self.catalog_origins.remove(&outlook) {
             task.abort();
         }
+        self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
+        let id = self.catalog_sequence;
         let task = spawn_origin_catalog_forwarder(
             client.outlook(outlook.clone()).subscribe_catalog(),
             outlook.clone(),
+            id,
             arrivals.clone(),
         );
-        self.catalog_origins.insert(outlook, task);
+        self.catalog_origins.insert(outlook, (id, task));
     }
 
     pub(crate) fn resolve_workspace(
@@ -512,5 +535,26 @@ impl SessionTasks {
                 )
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn finish_catalog_origin_drops_only_matching_task_id() {
+        let mut tasks = SessionTasks::default();
+        let studio = Outlook::Remote("studio".to_owned());
+        let first = tokio::spawn(std::future::pending::<()>());
+        tasks.catalog_origins.insert(studio.clone(), (1, first));
+
+        // A stale id cannot drop a newer task.
+        tasks.finish_catalog_origin(&studio, 2);
+        assert!(tasks.is_current_catalog_origin(&studio, 1));
+
+        // The matching id drops the entry so nothing finished lingers.
+        tasks.finish_catalog_origin(&studio, 1);
+        assert!(!tasks.catalog_origins.contains_key(&studio));
     }
 }

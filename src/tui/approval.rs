@@ -42,6 +42,14 @@ impl ApprovalPanel {
         self.show(session, id, Some(0));
     }
 
+    /// Re-keys the visible Approval panel's Session in one atomic pass when
+    /// Remotes are renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some((session, _)) = &mut self.visible {
+            renames.apply_reference(session);
+        }
+    }
+
     /// Opens the panel the reader did not ask for, with nothing chosen.
     pub(super) fn present(&mut self, session: SessionReference, id: ApprovalId) {
         self.show(session, id, None);

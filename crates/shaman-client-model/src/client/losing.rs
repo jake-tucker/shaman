@@ -179,4 +179,44 @@ impl ClientModel {
             self.own_loss = None;
         }
     }
+
+    /// Re-keys any Session held across a loss in one atomic pass when Remotes
+    /// are renamed.
+    pub(crate) fn rename_own_loss_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        let Some(loss) = self.own_loss.as_mut() else {
+            return;
+        };
+        renames.rekey_reference_set(&mut loss.unjudged);
+        if let Some(missing) = &mut loss.missing {
+            renames.apply_reference(missing);
+        }
+        if let Some(reattach) = &mut loss.reattach {
+            renames.apply_reference(reattach);
+        }
+    }
+
+    /// Drops any Session held across a loss belonging to a removed Remote.
+    pub(crate) fn forget_own_loss_origin(&mut self, origin: &Outlook) {
+        let Some(loss) = self.own_loss.as_mut() else {
+            return;
+        };
+        loss.unjudged.retain(|session| session.origin != *origin);
+        if loss
+            .missing
+            .as_ref()
+            .is_some_and(|session| session.origin == *origin)
+        {
+            loss.missing = None;
+        }
+        if loss
+            .reattach
+            .as_ref()
+            .is_some_and(|session| session.origin == *origin)
+        {
+            loss.reattach = None;
+        }
+        if !loss.away && loss.unjudged.is_empty() {
+            self.own_loss = None;
+        }
+    }
 }

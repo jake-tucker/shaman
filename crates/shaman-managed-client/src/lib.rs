@@ -646,6 +646,10 @@ impl ManagedClient {
         self.administration().set_remote_icon(name, icon).await
     }
 
+    pub async fn rename_remote(&self, name: &str, new_name: &str) -> Result<()> {
+        self.administration().rename_remote(name, new_name).await
+    }
+
     /// The Relays the Client's own Server holds entries for, whichever way
     /// the Outlook is turned, as they stand at the listing's revision.
     pub async fn list_relays(&self) -> Result<RelayListing> {

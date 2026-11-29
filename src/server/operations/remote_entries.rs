@@ -172,6 +172,9 @@ enum Followed {
     /// Its name was paired anew, to another key, while it was followed, so
     /// nothing it said under the Pairing before is its to say any more.
     Repaired,
+    /// The very same Pairing was renamed to another name, so a watch under the
+    /// new name takes over without losing Reports or cached readings.
+    Renamed,
 }
 
 /// How following the tree a Remote's Session heads there ended.
@@ -259,19 +262,37 @@ impl SessionOperations {
         tokio::spawn(self.clone().keep_in_view(remote.to_owned(), asked));
     }
 
+    /// Wakes any old watch for `from` so it exits cleanly and keeps `to` in
+    /// view where watched, after `SessionStore::rename_remote` has already
+    /// re-keyed the Server's per-Remote state.
+    pub(crate) fn finish_rename_remote(&self, from: &str, to: &str) {
+        if let Some(old) = self
+            .remote_watches
+            .running
+            .lock()
+            .expect("Remote watch lock is not poisoned")
+            .get(from)
+            .cloned()
+        {
+            old.reread.notify_one();
+        }
+        self.keep_remote_in_view(to, true);
+    }
+
     /// Follows the Remote `remote` for as long as some Client watches a tree
     /// listing it, or a Sidekick is owed Reports there, trying it again after
     /// the retry interval while it does not answer. A Remote that stops
     /// answering, or is paired no longer, tells each Sidekick owed Reports
     /// there so, once, and owes them nothing more.
     async fn keep_in_view(self, remote: String, asked: Arc<Asked>) {
+        let mut last_paired = None;
         loop {
             // Only what was owed through the Pairing that was followed — or,
             // where none stood, through any made before it was looked for —
             // is lost with it: what was owed through a Pairing made anew by
             // the name meanwhile, even to the same key, is the next
             // following's.
-            let (followed, ended) = self.follow(&remote, &asked).await;
+            let (followed, ended) = self.follow(&remote, &asked, &mut last_paired).await;
             match followed {
                 // What it said under its old Pairing goes with that Pairing;
                 // where the name is paired anew, it is followed afresh under
@@ -313,6 +334,13 @@ impl SessionOperations {
                         return;
                     }
                 }
+                // The Pairing still stands under a new name: release the old
+                // watch slot without touching Reports or readings.
+                Followed::Renamed => {
+                    if self.let_go_if_renamed(&remote) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -339,6 +367,22 @@ impl SessionOperations {
         true
     }
 
+    /// Releases the old name's watch slot after a rename without clearing
+    /// `remote_readings` or `remote_reports` (which belong to the renamed
+    /// Remote), unless a new Pairing under `remote` is already watched.
+    fn let_go_if_renamed(&self, remote: &str) -> bool {
+        let mut running = self
+            .remote_watches
+            .running
+            .lock()
+            .expect("Remote watch lock is not poisoned");
+        if self.remotes.pairing(remote).is_ok() && self.sessions.is_remote_watched(remote) {
+            return false;
+        }
+        running.remove(remote);
+        true
+    }
+
     /// Why following the Remote `paired` should stop now, where it should: no
     /// Client watches a tree listing it and nothing is owed there, or its
     /// Pairing does not stand as it did when following began.
@@ -346,10 +390,13 @@ impl SessionOperations {
         if !self.sessions.is_remote_watched(&paired.remote.name) {
             return Some(Followed::Unwatched);
         }
-        self.remotes
-            .still_paired_by(paired)
-            .err()
-            .map(Followed::from)
+        match self.remotes.still_paired_by(paired) {
+            Ok(()) => None,
+            Err(OriginRefusal::UnknownRemote(_)) if self.remotes.renamed_from(paired) => {
+                Some(Followed::Renamed)
+            }
+            Err(refusal) => Some(Followed::from(refusal)),
+        }
     }
 
     /// Resolves once following the Remote `paired` should stop, looking each
@@ -387,10 +434,28 @@ impl SessionOperations {
     /// Answers how it ended, and the generation of the Pairing it followed
     /// — or, where none stood by that name, of the last made before it was
     /// looked for — every Pairing by the name up to which has ended.
-    async fn follow(&self, remote: &str, asked: &Arc<Asked>) -> (Followed, u64) {
+    async fn follow(
+        &self,
+        remote: &str,
+        asked: &Arc<Asked>,
+        last_paired: &mut Option<Paired>,
+    ) -> (Followed, u64) {
         let made = self.remotes.pairings_made();
         let paired = match self.remotes.pairing(remote) {
-            Ok(paired) => paired,
+            Ok(paired) => {
+                *last_paired = Some(paired.clone());
+                paired
+            }
+            Err(OriginRefusal::UnknownRemote(_))
+                if last_paired
+                    .as_ref()
+                    .is_some_and(|prior| self.remotes.renamed_from(prior)) =>
+            {
+                return (Followed::Renamed, made);
+            }
+            Err(OriginRefusal::UnknownRemote(_)) if !self.sessions.is_remote_watched(remote) => {
+                return (Followed::Unwatched, made);
+            }
             Err(refusal) => return (refusal.into(), made),
         };
         let mut trees = TreeFollows::default();
@@ -409,6 +474,10 @@ impl SessionOperations {
                 Ok(()) => Followed::Faltered,
                 Err(refusal) => refusal.into(),
             },
+            followed => followed,
+        };
+        let followed = match followed {
+            Followed::Unpaired if self.remotes.renamed_from(&paired) => Followed::Renamed,
             followed => followed,
         };
         (followed, paired.generation)

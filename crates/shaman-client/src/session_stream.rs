@@ -30,6 +30,9 @@ enum SessionStreamErrorKind {
     Transport,
     Protocol,
     Remote(RemoteStatus),
+    /// The local Server no longer holds the Remote this stream was opened
+    /// against (removed or renamed).
+    RemoteRemoved,
     /// The Server holds no such Session.
     Missing(SessionId),
 }
@@ -74,6 +77,14 @@ impl SessionStreamError {
         }
     }
 
+    /// A stream whose local Server no longer holds the Remote it asked for.
+    pub fn remote_removed(message: impl Into<String>) -> Self {
+        Self {
+            kind: SessionStreamErrorKind::RemoteRemoved,
+            message: message.into(),
+        }
+    }
+
     /// A stream that sent what this build cannot read, which no recovery
     /// mends, for a test of what a Client does with one.
     #[cfg(any(test, feature = "test-support"))]
@@ -95,11 +106,16 @@ impl SessionStreamError {
         self.kind == SessionStreamErrorKind::Transport
     }
 
+    pub fn is_remote_removed(&self) -> bool {
+        self.kind == SessionStreamErrorKind::RemoteRemoved
+    }
+
     pub fn remote_status(&self) -> Option<RemoteStatus> {
         match self.kind {
             SessionStreamErrorKind::Remote(status) => Some(status),
             SessionStreamErrorKind::Transport
             | SessionStreamErrorKind::Protocol
+            | SessionStreamErrorKind::RemoteRemoved
             | SessionStreamErrorKind::Missing(_) => None,
         }
     }
@@ -113,7 +129,8 @@ impl SessionStreamError {
             SessionStreamErrorKind::Missing(session_id) => Some(session_id),
             SessionStreamErrorKind::Transport
             | SessionStreamErrorKind::Protocol
-            | SessionStreamErrorKind::Remote(_) => None,
+            | SessionStreamErrorKind::Remote(_)
+            | SessionStreamErrorKind::RemoteRemoved => None,
         }
     }
 }
@@ -236,6 +253,9 @@ async fn open_response(
             }
             RemoteConnectionFailure::Missing(message) => {
                 Some(SessionStreamError::missing(session_id, message))
+            }
+            RemoteConnectionFailure::Removed(message) => {
+                Some(SessionStreamError::remote_removed(message))
             }
             // Whatever its code, a code this build does not know among
             // them, the refusal says why in its own words.
@@ -765,5 +785,43 @@ mod tests {
             panic!("what follows where it stands now is passed on");
         };
         assert_eq!(update.revision, SessionRevision(4));
+    }
+
+    #[tokio::test]
+    async fn a_session_stream_whose_remote_is_not_found_ends_as_remote_removed_without_retrying() {
+        let session_id = SessionId::new();
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(stream_of(&[(
+                SESSION_SNAPSHOT_EVENT,
+                Some(1),
+                serde_json::to_string(&snapshot(session_id, 1)).expect("encode"),
+            )])),
+            Ok(crate::testing::refusal(
+                http::StatusCode::NOT_FOUND,
+                &SessionError {
+                    code: SessionErrorCode::RemoteNotFound,
+                    message: "Remote not found".to_owned(),
+                    unreachable: None,
+                },
+            )),
+        ]));
+        let backoff = Duration::from_millis(1);
+        let mut subscription =
+            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
+                .await
+                .expect("the stream opens");
+
+        assert!(matches!(
+            next_event(&mut subscription).await,
+            Some(Ok(SessionEvent::Snapshot(_)))
+        ));
+        let Some(Err(error)) = next_event(&mut subscription).await else {
+            panic!("RemoteNotFound ends the session stream with RemoteRemoved");
+        };
+        assert!(error.is_remote_removed());
+        assert!(!error.is_recoverable());
+        assert_eq!(error.remote_status(), None);
+        assert_eq!(next_event(&mut subscription).await, None);
+        assert_eq!(transport.asked(), 2);
     }
 }

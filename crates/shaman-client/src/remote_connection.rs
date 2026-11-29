@@ -13,6 +13,9 @@ pub(crate) enum RemoteConnectionFailure {
         message: String,
     },
     Rejected(String),
+    /// The asking side holds no such Remote: one removed or renamed is never
+    /// reached by asking again.
+    Removed(String),
     /// The Server holds no Session the request named — never did, or no
     /// longer does. A subscription that has already heard from that Session
     /// reads it as the Session having been deleted.
@@ -80,7 +83,7 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
         // under another name is never reached by asking again, however the
         // failure came back — a local Server's proxy refusing it, or a
         // Pairing transport failing to reach it.
-        SessionErrorCode::RemoteNotFound => RemoteConnectionFailure::Rejected(error.message),
+        SessionErrorCode::RemoteNotFound => RemoteConnectionFailure::Removed(error.message),
         _ if server_error => RemoteConnectionFailure::Transient(error.unreachable),
         SessionErrorCode::SessionNotFound => RemoteConnectionFailure::Missing(error.message),
         _ => RemoteConnectionFailure::Rejected(error.message),
@@ -172,10 +175,10 @@ mod tests {
             assert!(
                 matches!(
                     failure,
-                    Err(RemoteConnectionFailure::Rejected(ref message))
+                    Err(RemoteConnectionFailure::Removed(ref message))
                         if message == "Remote not found"
                 ),
-                "{way}, the Remote's absence is a refusal, not a failure to reach"
+                "{way}, the Remote's absence is its removal, not a failure to reach"
             );
         }
     }

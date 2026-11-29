@@ -79,6 +79,14 @@ impl WorktreePicker {
     pub(super) fn purpose(&self) -> Option<&DestinationPurpose> {
         self.purpose.as_ref()
     }
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some(purpose) = &mut self.purpose {
+            purpose.rename_origins(renames);
+        }
+        if let Some(asked_over) = &mut self.asked_over {
+            asked_over.rename_origins(renames);
+        }
+    }
     pub(super) fn close(&mut self) {
         *self = Self::default();
     }

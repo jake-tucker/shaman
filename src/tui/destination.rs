@@ -30,6 +30,12 @@ impl DestinationPurpose {
     pub(super) const fn is_move(&self) -> bool {
         matches!(self, Self::Move { .. })
     }
+
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Self::Move { session } = self {
+            renames.apply_reference(session);
+        }
+    }
 }
 
 /// Where the reader chose to go, as the picker they chose it in names it.

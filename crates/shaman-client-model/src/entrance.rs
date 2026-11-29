@@ -501,6 +501,10 @@ pub struct Applied {
     pub opens_move_picker: Option<SessionReference>,
     /// File Change diffs the open Session now needs fetched from its Server.
     pub file_change_diffs: Vec<FileChangeDiffRequest>,
+    /// What the Client's own Server's listing of its Remotes changed, where
+    /// the event was one: each Remote gained, renamed or removed, for the
+    /// Client to carry out ([`crate::remotes`]).
+    pub remotes: Option<crate::remotes::RemotesChanged>,
 }
 
 /// What an event that may end the open Session came to: the Session it
@@ -670,6 +674,7 @@ impl ClientModel {
                 Applied::default()
             }
             ClientEvent::PromptAdmitted { session, prompt_id } => {
+                let session = self.remotes().resolve_reference(&session);
                 self.take_admission(&session, prompt_id);
                 Applied::default()
             }
@@ -677,7 +682,10 @@ impl ClientModel {
                 session,
                 prompt_id,
                 error,
-            } => self.take_admission_failure(&session, prompt_id, error),
+            } => {
+                let session = self.remotes().resolve_reference(&session);
+                self.take_admission_failure(&session, prompt_id, error)
+            }
             ClientEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -741,14 +749,17 @@ impl ClientModel {
                 error,
             } => Applied::selection(self.take_selection_update_failure(operation_id, error)),
             ClientEvent::SessionMoved { session, outcome } => {
+                let session = self.remotes().resolve_reference(&session);
                 self.take_move_outcome(&session, *outcome);
                 Applied::default()
             }
             ClientEvent::SessionMoveFailed { session, error } => {
+                let session = self.remotes().resolve_reference(&session);
                 self.take_move_refusal(&session, error);
                 Applied::default()
             }
             ClientEvent::SessionSettled { session } => {
+                let session = self.remotes().resolve_reference(&session);
                 if self.open().route() != Some(&session) {
                     return Ok(Applied::default());
                 }
@@ -760,6 +771,9 @@ impl ClientModel {
                 }
             }
             ClientEvent::SessionOperationFailed { asked_from, error } => {
+                let asked_from = asked_from
+                    .as_ref()
+                    .map(|session| self.remotes().resolve_reference(session));
                 self.take_operation_failure(asked_from.as_ref(), error);
                 Applied::default()
             }
@@ -768,13 +782,16 @@ impl ClientModel {
                 activity_id,
                 revision,
                 result,
-            } => Applied {
-                file_change_diffs: self
-                    .take_file_change_diffs_read(session, activity_id, revision, result)
-                    .into_iter()
-                    .collect(),
-                ..Applied::default()
-            },
+            } => {
+                let session = self.remotes().resolve_reference(&session);
+                Applied {
+                    file_change_diffs: self
+                        .take_file_change_diffs_read(session, activity_id, revision, result)
+                        .into_iter()
+                        .collect(),
+                    ..Applied::default()
+                }
+            }
         })
     }
 

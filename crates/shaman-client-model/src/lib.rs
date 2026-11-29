@@ -37,8 +37,9 @@
 //! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
 //! Beside them, new here rather than
 //! moved: which side to update where a Server is of another release, with the
-//! words each Client says it in ([`another_release`]), and why a promotion to steer was
-//! refused ([`promotion`]).
+//! words each Client says it in ([`another_release`]), why a promotion to steer was
+//! refused ([`promotion`]), and the Remotes the Client's own Server is paired
+//! with, with what each listing it pushes changed ([`remotes`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,
@@ -71,6 +72,7 @@ pub mod matching;
 pub mod metrics;
 pub mod moves;
 pub mod promotion;
+pub mod remotes;
 pub mod session;
 pub mod sidebar;
 pub mod status;

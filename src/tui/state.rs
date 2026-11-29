@@ -31,6 +31,7 @@ use shaman_client_model::{
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, Moment, QueuedPromptStep},
+    remotes::removed_from_this_machine,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure},
@@ -364,6 +365,15 @@ impl ModelListRequest {
 
     pub fn outlook(&self) -> &Outlook {
         &self.outlook
+    }
+
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        renames.apply_origin(&mut self.outlook);
+    }
+
+    pub(super) fn with_outlook(mut self, outlook: Outlook) -> Self {
+        self.outlook = outlook;
+        self
     }
 }
 
@@ -976,8 +986,49 @@ impl TuiState {
         self.clipboard_pastes.abandon_uploads_into(&landing);
         self.attachment_checks.forget(&landing);
         let turned = self.apply_reader(ReaderAct::TurnOutlook(outlook.clone()));
+        self.finish_turning_outlook_surfaces(
+            outlook,
+            fallback_workspace,
+            fallback_execution_directory,
+            adopt_sidebar,
+            turned.left_behind,
+        );
+    }
+
+    /// Finishes turning every TUI surface back to this machine's Landing after
+    /// `ClientModel::hear_remotes` already moved `model.outlook` to
+    /// [`Outlook::Local`] because the current Remote was removed.
+    fn finish_turning_to_local_after_removal(
+        &mut self,
+        left_behind: shaman_client_model::draft::LeftBehind,
+    ) {
+        self.cancel_worktree_intent();
+        self.forget_route_resolutions();
+        self.opening_led = None;
+        self.let_go_of_any_claim();
+        let landing = DraftKey::Landing;
+        self.clipboard_pastes.abandon_uploads_into(&landing);
+        self.attachment_checks.forget(&landing);
+        self.finish_turning_outlook_surfaces(
+            Outlook::Local,
+            Workspace::directory(PathBuf::from(".")),
+            Some(PathBuf::from(".")),
+            Sidebar::adopt_outlook,
+            left_behind,
+        );
+        self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+    }
+
+    fn finish_turning_outlook_surfaces(
+        &mut self,
+        outlook: Outlook,
+        fallback_workspace: Workspace,
+        fallback_execution_directory: Option<PathBuf>,
+        adopt_sidebar: AdoptOutlook,
+        left_behind: shaman_client_model::draft::LeftBehind,
+    ) {
         self.leave_route_surfaces();
-        self.report_attachments_left_behind(turned.left_behind);
+        self.report_attachments_left_behind(left_behind);
         // The Usage Metrics view stays open over the turn, reading anew what
         // it showed of the Server turned from.
         self.metrics_view.turn_toward(&outlook);
@@ -1671,6 +1722,12 @@ impl TuiState {
             self.session_picker.mark_origin_recovering(outlook.clone());
             return;
         }
+        if matches!(&event, ManagedEvent::RemoteRemoved) {
+            self.sidebar
+                .end_origin_recovery(self.model.sidebar_mut(), outlook);
+            self.session_picker.end_origin_recovery(outlook);
+            return;
+        }
         // Answering again says nothing of what the Remote holds now, so its
         // rows are read afresh before anything carries them; a reconciled
         // catalog is that reading.
@@ -1783,6 +1840,60 @@ impl TuiState {
         self.drop_origin_rows(outlook);
         self.model.landing_mut().forget(outlook);
         self.apply_event(ClientEvent::PairingEnded(outlook.clone()));
+    }
+
+    /// Drops TUI-only per-Origin memories for a removed Remote without
+    /// touching `ClientModel` (which already purged removed Remotes BEFORE
+    /// applying any coalesced renames), so a coalesced `remove(X) + rename(Y -> X)`
+    /// never wipes live Y's state.
+    fn purge_removed_tui_origin(&mut self, outlook: &Outlook) {
+        self.sidebar.forget_tui_origin(outlook);
+        self.session_picker.end_origin(outlook);
+        self.model_picker.forget_origin(outlook);
+        self.workspace_picker.forget_origin(outlook);
+        self.questionnaires.forget_origin(outlook);
+        self.session_interactions
+            .retain(|reference, _| reference.origin != *outlook);
+        self.rail_origins
+            .borrow_mut()
+            .retain(|reference, _| reference.origin != *outlook);
+        self.dismissed_interventions
+            .retain(|reference, _| reference.origin != *outlook);
+        self.relay_retries.retain(|origin| origin != outlook);
+    }
+
+    /// Everything this Client's TUI half remembered for renamed Remotes, kept
+    /// under their new names in one atomic pass: the Pairing stands, so every
+    /// overlay, picker, and per-Session interaction stays intact under the new
+    /// names without clobbering on coalesced chains or swaps.
+    fn rename_outlook_memories(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        self.clipboard_pastes.rename_origins(renames);
+        self.attachment_checks.rename_origins(renames);
+        self.approvals.rename_origins(renames);
+        self.questionnaires.rename_origins(renames);
+        renames.rekey_reference_map(&mut self.session_interactions);
+        renames.rekey_reference_map(&mut self.rail_origins.borrow_mut());
+        renames.rekey_reference_map(&mut self.dismissed_interventions);
+        for outlook in &mut self.relay_retries {
+            renames.apply_origin(outlook);
+        }
+        if let Some(opening) = &mut self.opening_led {
+            renames.apply_reference(&mut opening.session);
+        }
+        self.worktree_picker.rename_origins(renames);
+        self.directory_browser.rename_origins(renames);
+        self.sidebar.rename_origins(renames);
+        self.session_picker.rename_origins(renames);
+        self.workspace_picker.rename_origins(renames);
+        self.model_picker.rename_origins(renames);
+        self.icon_picker.rename_origins(renames);
+        self.metrics_view.rename_origins(renames);
+        self.rename_dialog.rename_origins(renames);
+        self.subagent_picker.rename_origins(renames);
+        self.aside.rename_origins(renames);
     }
 
     fn settle_remote_failure(&mut self, message: String) {
@@ -2182,6 +2293,10 @@ impl TuiState {
             }
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
             ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
+            // The Application carries out what the Remotes listed changed,
+            // whichever Outlook is turned to; and a Remote no longer held is
+            // the listing's to say what became of.
+            ManagedEvent::Remotes(_) | ManagedEvent::RemoteRemoved => {}
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
@@ -3864,10 +3979,6 @@ pub enum ApplicationEvent {
     PeerRemoved(String),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
-    /// The Remotes the Client's own Server is paired with, as it listed them
-    /// for no surface in particular: what the Client draws of each beside
-    /// its name, its Icon, is read from here.
-    RemotesKnown(Vec<crate::protocol::Remote>),
     /// The Client's own Server has kept the Icon a reader chose for the
     /// Remote `name`.
     RemoteIconSet {
@@ -4613,6 +4724,13 @@ pub enum ApplicationTransition {
     /// Turn to a foreign listed Session's Origin, report it Viewed, and attach
     /// it, while retaining the independent scopes of the listing surfaces.
     TurnOutlookAndViewAndAttach {
+        session: SessionReference,
+        catalog_origins: HashSet<Outlook>,
+    },
+    /// Re-establish the live retrying subscription of an already-hydrated open
+    /// Session under its Remote's new name, while reconciling Remote catalog
+    /// streams.
+    FollowRenamedSession {
         session: SessionReference,
         catalog_origins: HashSet<Outlook>,
     },
@@ -5437,10 +5555,6 @@ impl Application {
                     .load_remotes(remotes, self.state.model.outlook());
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::RemotesKnown(remotes) => {
-                self.state.know_remote_icons(&remotes);
-                Ok(ApplicationTransition::Continue)
-            }
             ApplicationEvent::RemoteIconSet { name, icon } => {
                 self.state.remote_icons.insert(name, icon);
                 Ok(ApplicationTransition::Continue)
@@ -5464,18 +5578,20 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::EverywhereRemotesListed { request, remotes } => {
-                self.state.know_remote_icons(&remotes);
                 let requests = match request.surface() {
                     SessionListSurface::SessionPicker => self
                         .state
                         .session_picker
-                        .load_everywhere_remotes(request, remotes),
+                        .load_everywhere_remotes(request, remotes.clone()),
                     SessionListSurface::Sidebar => self
                         .state
                         .model
                         .sidebar_mut()
-                        .load_everywhere_remotes(request, remotes),
+                        .load_everywhere_remotes(request, remotes.clone()),
                 };
+                if requests.is_some() {
+                    self.state.know_remote_icons(&remotes);
+                }
                 Ok(
                     requests.map_or(ApplicationTransition::Continue, |requests| {
                         ApplicationTransition::ReconcileCatalogOrigins {
@@ -5567,8 +5683,7 @@ impl Application {
                     self.state
                         .connect_overlay
                         .remote_removed(&removal.name, removal.acknowledged);
-                    let message = format!("{name} was removed");
-                    Ok(self.end_pairing(&Outlook::Remote(name), &message))
+                    Ok(self.remove_remote_pairing(name).0)
                 }
                 Err(error) => {
                     self.state.connect_overlay.removal_failed(error);
@@ -9090,6 +9205,7 @@ impl Application {
                 self.state.apply(event);
                 Ok(ApplicationTransition::Exit)
             }
+            ManagedEvent::Remotes(remotes) => Ok(self.follow_remotes(remotes)),
             event => {
                 let resolve_launch = matches!(&event, ManagedEvent::Connected(_))
                     && !self.state.initial_context_resolved
@@ -9128,6 +9244,90 @@ impl Application {
                 }
             }
         }
+    }
+
+    /// Carries out what the Client's own Server's listing of its Remotes
+    /// changed, whichever Client or command changed it. A Remote removed ends
+    /// as its Pairing does, and where the Outlook was turned toward it, the
+    /// reader is told so on this machine's Landing. A Remote renamed is
+    /// re-keyed in one atomic pass across the model and TUI — keeping open
+    /// Sessions, drafts, and in-flight Prompts intact — and one gained joins
+    /// whatever lists Everywhere; nothing is said of either.
+    fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
+        let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
+        self.state.know_remote_icons(&remotes);
+        let changed = applied.remotes.unwrap_or_default();
+        self.state
+            .connect_overlay
+            .take_remotes(remotes.clone(), &changed);
+        if let Some(reference) = &applied.ended {
+            self.state.session_interactions.remove(reference);
+        }
+        // Purge removed Remotes' TUI-only memories BEFORE re-keying renamed
+        // Remotes, matching the model's remove-before-rename order so a
+        // coalesced `remove(X) + rename(Y -> X)` never wipes live Y.
+        for name in &changed.removed {
+            self.state
+                .purge_removed_tui_origin(&Outlook::Remote(name.clone()));
+        }
+        let mut turned = if let Some(outlook_removed) = &changed.outlook_removed {
+            self.state
+                .finish_turning_to_local_after_removal(applied.left_behind);
+            self.state
+                .settle_remote_failure(outlook_removed.message.clone());
+            self.state.sync_composer_completion();
+            Some(ApplicationTransition::TurnOutlook {
+                outlook: Outlook::Local,
+                catalog_origins: self.state.catalog_origins(),
+            })
+        } else {
+            None
+        };
+        let renames = shaman_client_model::remotes::RemoteRenames::from_renamed(&changed.renamed);
+        self.state.rename_outlook_memories(&renames);
+        if let Some(outlook_renamed) = &changed.outlook_renamed
+            && let Some(session) = &outlook_renamed.open_session
+        {
+            let catalog_origins = self.state.catalog_origins();
+            turned = Some(if outlook_renamed.hydrated {
+                ApplicationTransition::FollowRenamedSession {
+                    catalog_origins,
+                    session: session.clone(),
+                }
+            } else {
+                ApplicationTransition::TurnOutlookAndViewAndAttach {
+                    catalog_origins,
+                    session: session.clone(),
+                }
+            });
+        }
+        let mut requests = self.state.model.sidebar_mut().take_remotes(&remotes);
+        requests.extend(self.state.session_picker.take_remotes(&remotes));
+        let reconciled = ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: self.state.catalog_origins(),
+            requests,
+        };
+        let Some(turned) = turned else {
+            return reconciled;
+        };
+        // The turn goes first, and the streams and listings what else the
+        // listing changed asks for go after it.
+        self.state.asked_again.push(reconciled);
+        turned
+    }
+
+    /// Settles one removed Remote, returning its transition and whether the
+    /// Outlook had been turned toward it (in which case this machine's Landing
+    /// now shows `"<name> was removed from this machine"`).
+    fn remove_remote_pairing(&mut self, name: String) -> (ApplicationTransition, bool) {
+        let message = removed_from_this_machine(&name);
+        let outlook = Outlook::Remote(name);
+        let was_current = outlook == *self.state.model.outlook();
+        let transition = self.end_pairing(&outlook, &message);
+        if was_current {
+            self.state.settle_remote_failure(message);
+        }
+        (transition, was_current)
     }
 
     /// The one path a Pairing's end takes, whether the Remote revoked it or
@@ -9236,7 +9436,9 @@ impl Application {
             || ((listed_by_sidebar || listed_by_picker)
                 && matches!(
                     event,
-                    ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
+                    ManagedEvent::Recovering(_)
+                        | ManagedEvent::RemoteRecovered
+                        | ManagedEvent::RemoteRemoved
                 ))
     }
 
@@ -12431,6 +12633,14 @@ impl Application {
 
     pub(super) fn outlook(&self) -> &Outlook {
         self.state.model.outlook()
+    }
+
+    pub(super) fn resolve_origin(&self, origin: &Outlook) -> Outlook {
+        self.state.model.remotes().resolve_origin(origin)
+    }
+
+    pub(super) fn resolve_reference(&self, reference: &SessionReference) -> SessionReference {
+        self.state.model.remotes().resolve_reference(reference)
     }
 
     /// The Session the per-tree subscription should be asked through, or

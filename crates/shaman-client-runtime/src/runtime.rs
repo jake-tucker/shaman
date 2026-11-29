@@ -4,7 +4,11 @@
 use std::{future::pending, ops::ControlFlow, pin::Pin, time::Duration, time::Instant};
 
 use anyhow::{Result, anyhow};
-use shaman_client_model::{entrance::ClientTransition, events::SessionEvent};
+use shaman_client_model::{
+    entrance::ClientTransition,
+    events::SessionEvent,
+    remotes::{KnownRemotes, RemoteRenames},
+};
 use shaman_managed_client::{
     ManagedClient, ManagedEvent, SessionCommands, SessionStreamError, SessionSubscription,
 };
@@ -23,9 +27,8 @@ use crate::{
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_file_change_diffs_read, spawn_insights_read,
-        spawn_landing_agent_selection_confirmation, spawn_prompt_admission, spawn_remotes_known,
-        spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
-        spawn_usage_metrics_read,
+        spawn_landing_agent_selection_confirmation, spawn_prompt_admission, spawn_session_creation,
+        spawn_session_operation, spawn_session_view, spawn_thumbnail, spawn_usage_metrics_read,
     },
     tasks::SessionTasks,
     timers::{
@@ -97,6 +100,10 @@ pub struct Runtime<C: Client> {
     carried: u64,
     /// Whether any reply has been carried out yet.
     replied: bool,
+    /// The paired Remotes last pushed by the Client's own Server, so in-flight
+    /// answers stamped with a pre-rename Remote name still match the renamed
+    /// Outlook and Session.
+    known_remotes: KnownRemotes,
 }
 
 /// Why an answer is still awaited, judged as it is taken against where the
@@ -219,6 +226,7 @@ impl<C: Client> Runtime<C> {
             handed: 0,
             carried: 0,
             replied: false,
+            known_remotes: KnownRemotes::default(),
         }
     }
 
@@ -643,6 +651,19 @@ impl<C: Client> Runtime<C> {
         if matches!(&event, ManagedEvent::Connecting) {
             self.tasks.reset_skill_listing();
         }
+        if let ManagedEvent::Remotes(remotes) = &event {
+            let changed = self.known_remotes.hear(remotes.clone());
+            for name in &changed.removed {
+                let removed = Outlook::Remote(name.clone());
+                self.grace.retain(|(outlook, _)| *outlook != removed);
+            }
+            let renames = RemoteRenames::from_renamed(&changed.renamed);
+            if !renames.is_empty() {
+                for (outlook, _) in &mut self.grace {
+                    renames.apply_origin(outlook);
+                }
+            }
+        }
         // A Client connecting is what asks the local server to discover the
         // Models it has not yet heard from this process; the answer lands as
         // Model Catalog events, so nothing waits on the request itself.
@@ -653,9 +674,6 @@ impl<C: Client> Runtime<C> {
                     tracing::warn!("could not warm the model catalog on connect: {error:#}");
                 }
             });
-            // What the Client draws beside each Remote's name, its Icon, is
-            // the local Server's to say, and it says so in its listing.
-            spawn_remotes_known(self.managed.administration(), self.arrivals.clone());
         }
         Event::Runtime(RuntimeEvent::Lifecycle(event))
     }
@@ -677,6 +695,17 @@ impl<C: Client> Runtime<C> {
                     RuntimeEvent::SessionStreamFailed {
                         origin: self.whereabouts.outlook.clone(),
                         event,
+                    }
+                } else if error.is_remote_removed() {
+                    // The local Server no longer holds the Remote this Session
+                    // stream was opened against (removed or renamed). End the
+                    // subscription cleanly without retrying or failing the
+                    // Client; the Server's Remotes listing says what became of
+                    // it.
+                    self.tasks.end_subscription();
+                    RuntimeEvent::SessionStreamFailed {
+                        origin: self.whereabouts.outlook.clone(),
+                        event: ManagedEvent::RemoteRemoved,
                     }
                 } else if let Some(session_id) = error.deleted_session() {
                     // The stream is finished, whichever Session is open by
@@ -718,6 +747,7 @@ impl<C: Client> Runtime<C> {
                 request,
                 catalog,
             }) => {
+                let outlook = self.known_remotes.resolve_origin(&outlook);
                 self.judge(Judgment::Outlook(outlook))?;
                 RuntimeEvent::SkillsListed { request, catalog }
             }
@@ -726,6 +756,7 @@ impl<C: Client> Runtime<C> {
                 request,
                 error,
             }) => {
+                let outlook = self.known_remotes.resolve_origin(&outlook);
                 self.judge(Judgment::Outlook(outlook))?;
                 RuntimeEvent::SkillListingFailed { request, error }
             }
@@ -733,13 +764,28 @@ impl<C: Client> Runtime<C> {
                 self.tasks
                     .finish_workspace_resolution(result.surface, result.request_id);
                 RuntimeEvent::WorkspaceResolved {
-                    outlook: result.outlook,
+                    outlook: self.known_remotes.resolve_origin(&result.outlook),
                     surface: result.surface,
                     request_id: result.request_id,
                     result: result.result,
                 }
             }
-            Arrival::Catalog { origin, event } => RuntimeEvent::Catalog { origin, event },
+            Arrival::Catalog { origin, id, event } => {
+                if id != 0 && !self.tasks.is_current_catalog_origin(&origin, id) {
+                    return None;
+                }
+                if matches!(
+                    event,
+                    ManagedEvent::RemoteRemoved | ManagedEvent::RemoteFailed { .. }
+                ) {
+                    self.tasks.finish_catalog_origin(&origin, id);
+                }
+                RuntimeEvent::Catalog { origin, event }
+            }
+            Arrival::CatalogEnded { origin, id } => {
+                self.tasks.finish_catalog_origin(&origin, id);
+                return None;
+            }
             Arrival::Tree { through, event } => RuntimeEvent::SubagentTree { through, event },
             // Adopting a subscription changes nothing a Client shows, so it
             // is the one arrival handed out as nothing at all.
@@ -769,7 +815,8 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 result,
             } => {
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                let answered = self.known_remotes.resolve_origin(&answered);
+                self.judge(Judgment::Outlook(answered))?;
                 RuntimeEvent::CheckoutPrepared {
                     attempt,
                     prompt_id,
@@ -782,7 +829,8 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 failure,
             } => {
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                let answered = self.known_remotes.resolve_origin(&answered);
+                self.judge(Judgment::Outlook(answered))?;
                 RuntimeEvent::CheckoutPreparationFailed {
                     attempt,
                     prompt_id,
@@ -793,6 +841,7 @@ impl<C: Client> Runtime<C> {
                 outlook: answered,
                 snapshot,
             } => {
+                let answered = self.known_remotes.resolve_origin(&answered);
                 self.judge(Judgment::Outlook(answered.clone()))?;
                 self.taking.settling = Some(Settling::Created {
                     outlook: answered,
@@ -801,6 +850,7 @@ impl<C: Client> Runtime<C> {
                 RuntimeEvent::SessionCreated(snapshot)
             }
             SubmissionResult::PromptAdmitted { session, prompt_id } => {
+                let session = self.known_remotes.resolve_reference(&session);
                 RuntimeEvent::PromptAdmitted { session, prompt_id }
             }
             SubmissionResult::PromptDeliveryFailed {
@@ -810,10 +860,11 @@ impl<C: Client> Runtime<C> {
                 code,
                 error,
             } => {
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                let answered = self.known_remotes.resolve_origin(&answered);
+                self.judge(Judgment::Outlook(answered))?;
                 match session {
                     Some(session) => RuntimeEvent::PromptAdmissionFailed {
-                        session,
+                        session: self.known_remotes.resolve_reference(&session),
                         prompt_id,
                         error,
                     },
@@ -826,36 +877,48 @@ impl<C: Client> Runtime<C> {
             }
             // What succeeded reaches every Client on the Session's stream.
             SubmissionResult::OperationSucceeded => return None,
-            SubmissionResult::SessionSettled(session) => RuntimeEvent::SessionSettled { session },
+            SubmissionResult::SessionSettled(session) => RuntimeEvent::SessionSettled {
+                session: self.known_remotes.resolve_reference(&session),
+            },
             SubmissionResult::OperationFailed {
                 session,
                 asked_from,
                 error,
             } => {
-                self.judge(Judgment::Outlook(session.origin))?;
+                let origin = self.known_remotes.resolve_origin(&session.origin);
+                self.judge(Judgment::Outlook(origin))?;
+                let asked_from = asked_from
+                    .as_ref()
+                    .map(|reference| self.known_remotes.resolve_reference(reference));
                 RuntimeEvent::SessionOperationFailed { asked_from, error }
             }
             // Heard whichever way the Outlook is turned: the answer is what
             // ends the Move's being in flight, and is said only beneath the
             // composer of the Session it was asked of.
-            SubmissionResult::SessionMoved { session, outcome } => {
-                RuntimeEvent::SessionMoved { session, outcome }
-            }
+            SubmissionResult::SessionMoved { session, outcome } => RuntimeEvent::SessionMoved {
+                session: self.known_remotes.resolve_reference(&session),
+                outcome,
+            },
             SubmissionResult::SessionMoveFailed { session, error } => {
-                RuntimeEvent::SessionMoveFailed { session, error }
+                RuntimeEvent::SessionMoveFailed {
+                    session: self.known_remotes.resolve_reference(&session),
+                    error,
+                }
             }
             SubmissionResult::LandingAgentSelectionConfirmed {
                 outlook: answered,
                 selection,
             } => {
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                let answered = self.known_remotes.resolve_origin(&answered);
+                self.judge(Judgment::Outlook(answered))?;
                 RuntimeEvent::LandingAgentSelectionConfirmed(selection)
             }
             SubmissionResult::LandingAgentSelectionConfirmationFailed {
                 outlook: answered,
                 error,
             } => {
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                let answered = self.known_remotes.resolve_origin(&answered);
+                self.judge(Judgment::Outlook(answered))?;
                 RuntimeEvent::LandingAgentSelectionConfirmationFailed(error)
             }
             SubmissionResult::AgentSelectionUpdated {
@@ -863,6 +926,7 @@ impl<C: Client> Runtime<C> {
                 operation_id,
                 selection,
             } => {
+                let session = self.known_remotes.resolve_reference(&session);
                 self.judge(Judgment::Session(session))?;
                 RuntimeEvent::AgentSelectionUpdated {
                     operation_id,
@@ -874,6 +938,7 @@ impl<C: Client> Runtime<C> {
                 operation_id,
                 error,
             } => {
+                let session = self.known_remotes.resolve_reference(&session);
                 self.judge(Judgment::Session(session))?;
                 RuntimeEvent::AgentSelectionUpdateFailed {
                     operation_id,

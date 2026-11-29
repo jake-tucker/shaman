@@ -657,6 +657,52 @@ impl Aside {
         });
     }
 
+    /// Re-keys the Aside's followed tree, stand-in, and waiting target in one
+    /// atomic pass when Remotes are renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        fn rename_reading(
+            reading: &mut SubagentTreeReading,
+            renames: &shaman_client_model::remotes::RemoteRenames,
+        ) {
+            renames.apply_origin(&mut reading.origin);
+            for session in &mut reading.tree.sessions {
+                if let Some(old_name) = session.origin.as_deref()
+                    && let Some(new_name) = renames.renamed_name(old_name)
+                {
+                    session.origin = Some(new_name.to_owned());
+                }
+            }
+            for entry in &mut reading.tree.subagents {
+                if let Some(old_name) = entry.origin.as_deref()
+                    && let Some(new_name) = renames.renamed_name(old_name)
+                {
+                    entry.origin = Some(new_name.to_owned());
+                }
+            }
+        }
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(through) = &mut self.tree.through {
+            renames.apply_reference(through);
+        }
+        if let Some(reading) = &mut self.tree.reading {
+            rename_reading(reading, renames);
+        }
+        if let Some(ended) = &mut self.tree.ended {
+            renames.apply_reference(&mut ended.through);
+            if let Some(reading) = &mut ended.tree {
+                rename_reading(reading, renames);
+            }
+        }
+        if let Some((waiting, _)) = &mut *self.waiting.borrow_mut() {
+            renames.apply_reference(waiting);
+        }
+        if let Some(stand_in) = &mut self.stand_in {
+            renames.apply_reference(&mut stand_in.session);
+        }
+    }
+
     /// Where the Session a Sidekick's tree in hand lists on a Remote works,
     /// for the entry standing for `reference` — that Session's, or a
     /// Subagent's beneath it: what opening that entry turns the Outlook

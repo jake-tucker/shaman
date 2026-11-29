@@ -1433,6 +1433,14 @@ impl Sidebar {
         self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
+    /// Clears recovery state for a Remote the local Server no longer holds,
+    /// without asking for a refresh that cannot succeed.
+    pub(super) fn end_origin_recovery(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+        let before = self.focus_order_before_change(listed);
+        listed.end_origin_recovery(outlook);
+        self.mark_unreachable_cleared(listed, outlook, &before);
+    }
+
     /// Draws a Remote that answers again as answering.
     fn mark_unreachable_cleared(
         &mut self,
@@ -1454,6 +1462,78 @@ impl Sidebar {
             self.menu = None;
         }
         self.forget_absent(listed, &before);
+    }
+
+    /// Drops Sidebar UI references (focus, menu, login hints, in-flight
+    /// attach/delete) for a removed Remote without modifying `SidebarListing`
+    /// (which the model already purged before re-keying renamed Remotes).
+    pub(super) fn forget_tui_origin(&mut self, outlook: &Outlook) {
+        self.logins_needed.remove(outlook);
+        if matches!(
+            &self.focus,
+            Some(SidebarFocus::Session(reference)) if reference.origin == *outlook
+        ) || matches!(
+            &self.focus,
+            Some(SidebarFocus::Unreachable(origin)) if origin == outlook
+        ) {
+            self.focus = None;
+        }
+        if self
+            .attaching
+            .as_ref()
+            .is_some_and(|reference| reference.origin == *outlook)
+        {
+            self.attaching = None;
+        }
+        if self
+            .deleting
+            .as_ref()
+            .is_some_and(|reference| reference.origin == *outlook)
+        {
+            self.deleting = None;
+        }
+        if self.menu.as_ref().is_some_and(|menu| match &menu.subject {
+            SidebarMenuSubject::Session { reference, .. } => reference.origin == *outlook,
+            SidebarMenuSubject::Unreachable(origin)
+            | SidebarMenuSubject::Workspace { origin, .. } => origin == outlook,
+        }) {
+            self.menu = None;
+        }
+    }
+
+    /// Re-keys the Sidebar's own UI references (focus, menu, login hints,
+    /// in-flight attach/delete) in one atomic pass when Remotes are renamed.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.rekey_origin_set(&mut self.logins_needed);
+        match &mut self.focus {
+            Some(SidebarFocus::Session(reference)) => {
+                renames.apply_reference(reference);
+            }
+            Some(SidebarFocus::Unreachable(origin)) => {
+                renames.apply_origin(origin);
+            }
+            _ => {}
+        }
+        if let Some(attaching) = &mut self.attaching {
+            renames.apply_reference(attaching);
+        }
+        if let Some(deleting) = &mut self.deleting {
+            renames.apply_reference(deleting);
+        }
+        if let Some(menu) = &mut self.menu {
+            match &mut menu.subject {
+                SidebarMenuSubject::Session { reference, .. } => {
+                    renames.apply_reference(reference);
+                }
+                SidebarMenuSubject::Unreachable(origin)
+                | SidebarMenuSubject::Workspace { origin, .. } => {
+                    renames.apply_origin(origin);
+                }
+            }
+        }
     }
 
     /// Takes the Sessions the server answered with, told which one the main

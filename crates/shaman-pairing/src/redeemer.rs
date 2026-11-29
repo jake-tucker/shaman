@@ -215,6 +215,10 @@ pub struct Redeemer {
     /// Moves on each time what a Remote told of the Relays it Serves through
     /// changes its ways, so what shows them shows them anew.
     told_changes: Arc<watch::Sender<u64>>,
+    /// Moves on with every change to what the Remotes' records hold — one
+    /// paired, renamed, removed, its Icon chosen, its status or its ways
+    /// changed — so what lists them to a reader lists them anew.
+    listing_changes: Arc<watch::Sender<u64>>,
     /// How many Pairings were made since the redeemer started: the last one
     /// made's generation.
     pairings_made: Arc<AtomicU64>,
@@ -261,6 +265,7 @@ impl Redeemer {
             remotes: Arc::new(RwLock::new(remotes)),
             pairing_changes: Arc::new(watch::channel(0).0),
             told_changes: Arc::new(watch::channel(0).0),
+            listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             remote_clients: Arc::default(),
             remote_tls: Arc::default(),
@@ -484,6 +489,20 @@ impl Redeemer {
             .collect()
     }
 
+    /// The Remotes this Server is paired with as a reader is told of them: as
+    /// [`Self::list_remotes`] lists them, but for one whose Pairing is still
+    /// being made, which a reader could not yet reach, and which may never
+    /// be made.
+    pub fn committed_remotes(&self) -> Vec<Remote> {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .filter(|stored| !stored.uncommitted)
+            .map(|stored| stored.remote.clone())
+            .collect()
+    }
+
     /// The Remotes this Server is paired with, in the order paired, each
     /// with the generation of its Pairing: which of those made since this
     /// Server started it is, none for one it started with.
@@ -693,7 +712,9 @@ impl Redeemer {
             Ok((way, response)) => self
                 .classify_remote_response(&remote, &client, way, response)
                 .await
-                .map(Carried::Answered),
+                .map(|answer| {
+                    Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote))))
+                }),
             Err(error) => {
                 if error.code == SessionErrorCode::PairingAuthenticationFailed {
                     self.record_remote_status(&remote, RemoteStatus::Revoked);
@@ -701,6 +722,34 @@ impl Redeemer {
                 Err(error)
             }
         }
+    }
+
+    /// What resolves once the Pairing `remote` was asked under no longer
+    /// stands here: removed, or replaced by another of its key. Renamed, it
+    /// stands. The changes are followed from now, so none is missed between
+    /// here and the first time it is awaited.
+    fn pairing_ended(&self, remote: &StoredRemote) -> PairingEnded {
+        let redeemer = self.clone();
+        let key = remote.public_key.clone();
+        let generation = remote.generation;
+        let mut changes = self.pairing_changes();
+        Box::pin(async move {
+            while redeemer.pairing_stands(&key, generation) {
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    }
+
+    /// Whether the Pairing of the key `key` made as `generation` still
+    /// stands, under whatever name.
+    fn pairing_stands(&self, key: &[u8], generation: u64) -> bool {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .any(|stored| stored.public_key == key && stored.generation == generation)
     }
 
     /// Ends a Pairing from the redeeming side. The Remote is asked to drop its
@@ -787,11 +836,24 @@ impl Redeemer {
         name: &str,
         new_name: &str,
     ) -> std::result::Result<(), PairingFailure> {
+        self.rename_remote_before_notify(name, new_name, || {})
+    }
+
+    /// [`Self::rename_remote`], running `before_notify` after the Pairing
+    /// record and cached transports have moved to `new_name` and before
+    /// `listing_changes` / `pairing_changes` wake watchers, so a Server can
+    /// re-key its own per-Remote state before any watch observes the new name.
+    pub fn rename_remote_before_notify(
+        &self,
+        name: &str,
+        new_name: &str,
+        before_notify: impl FnOnce(),
+    ) -> std::result::Result<(), PairingFailure> {
         validate_remote_name(new_name)?;
         if name == new_name {
             return self.stored_remote(name).map(|_| ());
         }
-        self.change_remotes(|remotes| {
+        let ((), changed) = self.persist_remotes(|remotes| {
             if remotes.iter().any(|stored| stored.remote.name == new_name) {
                 return Err(remote_name_conflict(new_name));
             }
@@ -807,7 +869,12 @@ impl Redeemer {
         rekey(&self.remote_clients, name, new_name);
         rekey(&self.remote_tls, name, new_name);
         rekey(&self.awaiting, name, new_name);
-        self.note_pairing_change();
+        before_notify();
+        if changed {
+            self.note_listing_change();
+            self.note_pairing_change();
+            self.hooked(|hooks| hooks.changed(self));
+        }
         Ok(())
     }
 
@@ -853,6 +920,21 @@ impl Redeemer {
         &self,
         change: impl FnOnce(&mut Vec<StoredRemote>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<T, PairingFailure> {
+        let (answer, changed) = self.persist_remotes(change)?;
+        if changed {
+            self.note_listing_change();
+            self.hooked(|hooks| hooks.changed(self));
+        }
+        Ok(answer)
+    }
+
+    /// Persists a change to the Remotes' records without firing listing
+    /// notifications or hooks yet, returning `(answer, changed)` with the
+    /// write lock already released.
+    fn persist_remotes<T>(
+        &self,
+        change: impl FnOnce(&mut Vec<StoredRemote>) -> std::result::Result<T, PairingFailure>,
+    ) -> std::result::Result<(T, bool), PairingFailure> {
         let mut held = self
             .remotes
             .write()
@@ -866,15 +948,14 @@ impl Redeemer {
             }
         };
         if *held == before {
-            return Ok(answer);
+            return Ok((answer, false));
         }
         if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &*held) {
             *held = before;
             return Err(internal_pairing_failure(error));
         }
         drop(held);
-        self.hooked(|hooks| hooks.changed(self));
-        Ok(answer)
+        Ok((answer, true))
     }
 
     /// Changes the Remotes' records as `change` says, as what they record has
@@ -898,6 +979,7 @@ impl Redeemer {
             );
         }
         drop(held);
+        self.note_listing_change();
         self.hooked(|hooks| hooks.changed(self));
         true
     }
@@ -905,6 +987,18 @@ impl Redeemer {
     /// Tells whatever follows a Remote that the Remotes paired have changed.
     fn note_pairing_change(&self) {
         self.pairing_changes.send_modify(|changes| *changes += 1);
+    }
+
+    /// Tells whatever lists the Remotes that what their records hold changed.
+    fn note_listing_change(&self) {
+        self.listing_changes
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// What moves on with every change to what the Remotes' records hold,
+    /// whatever changed it.
+    pub fn listing_changes(&self) -> watch::Receiver<u64> {
+        self.listing_changes.subscribe()
     }
 
     /// What moves on with every change to the Remotes this Server is paired
@@ -1219,6 +1313,7 @@ impl Redeemer {
         drop((remotes, clients));
         self.told_changes
             .send_modify(|changes| *changes = changes.wrapping_add(1));
+        self.note_listing_change();
         self.store_told_soon();
         true
     }
@@ -2106,23 +2201,43 @@ pub enum Carried {
 
 /// The body of what a Remote answered a request carried to it, as it came,
 /// holding the client it came through — and with it the Remote in view —
-/// until it ends; or, where it had to be read to be judged, as it was read.
+/// until it ends, or the Pairing it was asked under does; or, where it had
+/// to be read to be judged, as it was read.
 pub struct RemoteBody(RemoteBodyKind);
 
+/// What resolves once the Pairing an answer came under no longer stands.
+type PairingEnded = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 enum RemoteBodyKind {
-    Coming {
-        body: Gunzipped<AnswerBody>,
-        interest: Option<StrongClient>,
-    },
+    Coming(Box<Coming>),
     Whole(Full<Bytes>),
+}
+
+/// An answer's body still coming from its Remote.
+struct Coming {
+    body: Gunzipped<AnswerBody>,
+    interest: Option<StrongClient>,
+    /// Where it is given, what ends the body early: an answer still coming
+    /// from a Remote no longer held here, a stream of its catalog above all,
+    /// is nothing this side reads any longer.
+    until: Option<PairingEnded>,
 }
 
 impl RemoteBody {
     fn coming(body: Gunzipped<AnswerBody>, interest: StrongClient) -> Self {
-        Self(RemoteBodyKind::Coming {
+        Self(RemoteBodyKind::Coming(Box::new(Coming {
             body,
             interest: Some(interest),
-        })
+            until: None,
+        })))
+    }
+
+    /// This body, ended where it is still coming once `ended` resolves.
+    fn until(mut self, ended: PairingEnded) -> Self {
+        if let RemoteBodyKind::Coming(coming) = &mut self.0 {
+            coming.until = Some(ended);
+        }
+        self
     }
 
     fn whole(body: Bytes) -> Self {
@@ -2138,11 +2253,23 @@ impl http_body::Body for RemoteBody {
         self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, BoxError>>> {
-        match &mut self.get_mut().0 {
-            RemoteBodyKind::Coming { body, interest } => {
-                let frame = std::task::ready!(std::pin::Pin::new(body).poll_frame(context));
+        let this = self.get_mut();
+        // The Pairing it came under ended, so it ends here: what it held of
+        // the Remote, its client among them, is let go at once, and it reads
+        // as ended from then on.
+        if let RemoteBodyKind::Coming(coming) = &mut this.0
+            && let Some(ended) = &mut coming.until
+            && ended.as_mut().poll(context).is_ready()
+        {
+            this.0 = RemoteBodyKind::Whole(Full::default());
+            return std::task::Poll::Ready(None);
+        }
+        match &mut this.0 {
+            RemoteBodyKind::Coming(coming) => {
+                let frame =
+                    std::task::ready!(std::pin::Pin::new(&mut coming.body).poll_frame(context));
                 if frame.is_none() {
-                    interest.take();
+                    coming.interest.take();
                 }
                 std::task::Poll::Ready(frame)
             }
@@ -2154,14 +2281,14 @@ impl http_body::Body for RemoteBody {
 
     fn is_end_stream(&self) -> bool {
         match &self.0 {
-            RemoteBodyKind::Coming { body, .. } => body.is_end_stream(),
+            RemoteBodyKind::Coming(coming) => coming.body.is_end_stream(),
             RemoteBodyKind::Whole(body) => body.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
         match &self.0 {
-            RemoteBodyKind::Coming { body, .. } => body.size_hint(),
+            RemoteBodyKind::Coming(coming) => coming.body.size_hint(),
             RemoteBodyKind::Whole(body) => body.size_hint(),
         }
     }

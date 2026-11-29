@@ -77,6 +77,22 @@ impl CheckoutsAndPaths {
             .retain(|(checkout_origin, _), _| checkout_origin != origin);
     }
 
+    /// Re-keys every Checkout State and path fact in one atomic pass when
+    /// Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.rekey_origin_map(&mut self.workspace_paths);
+        self.checkout_states = std::mem::take(&mut self.checkout_states)
+            .into_iter()
+            .map(|((mut origin, checkout), summary)| {
+                renames.apply_origin(&mut origin);
+                ((origin, checkout), summary)
+            })
+            .collect();
+    }
+
     /// `origin`'s current reading of the Worktree `checkout_id` names, where
     /// its catalog has one.
     pub fn checkout_state(

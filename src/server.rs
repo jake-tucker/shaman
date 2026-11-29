@@ -2447,6 +2447,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             short_code: state.serving.short_code_standing(),
             invite: state.serving.invite_standing(),
             offers: state.serving.offers(),
+            remotes: state.serving.redeemer().clone(),
         },
         state.onboarded.subscribe(),
         state.timings.sse_keepalive_interval,
@@ -2460,6 +2461,9 @@ struct ServingEvents {
     short_code: watch::Receiver<ShortCodeStanding>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
+    /// The Remotes this Server is paired with, which its Clients are told of
+    /// as they stand and then as each changes.
+    remotes: crate::pairing::Redeemer,
 }
 
 struct EventStreamState {
@@ -2476,6 +2480,11 @@ struct EventStreamState {
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     onboarded: watch::Receiver<bool>,
+    remotes: crate::pairing::Redeemer,
+    remote_changes: watch::Receiver<u64>,
+    /// The Remotes this stream last pushed, so a change that leaves what a
+    /// Client is told as it already has it is not pushed again.
+    pushed_remotes: Vec<crate::protocol::Remote>,
     keepalive: tokio::time::Interval,
     finished: bool,
 }
@@ -2508,6 +2517,13 @@ fn offers_event(offers: &crate::protocol::PairBackOffers) -> Event {
         .expect("offers to pair back always serialize")
 }
 
+fn remotes_event(remotes: &[crate::protocol::Remote]) -> Event {
+    Event::default()
+        .event(crate::protocol::REMOTES_EVENT)
+        .json_data(remotes)
+        .expect("Remote listings always serialize")
+}
+
 fn onboarded_event(onboarded: bool) -> Event {
     Event::default()
         .event(ONBOARDED_EVENT)
@@ -2532,6 +2548,7 @@ fn event_stream(
         mut short_code,
         mut invite,
         mut offers,
+        remotes,
     }: ServingEvents,
     mut onboarded: watch::Receiver<bool>,
     keepalive_interval: Duration,
@@ -2578,6 +2595,14 @@ fn event_stream(
     // another Client may have marked the Server between the two: what the
     // stream says is what holds.
     let onboarding = onboarded_event(*onboarded.borrow_and_update());
+    // The Remotes it is paired with follow, and then each change of them,
+    // so a Remote gained, renamed or removed by any Client or command shows
+    // in every Client at once. The change watch is read first, so a change
+    // landing between here and the listing is pushed rather than lost.
+    let mut remote_changes = remotes.listing_changes();
+    remote_changes.mark_unchanged();
+    let pushed_remotes = remotes.committed_remotes();
+    let remote_listing = remotes_event(&pushed_remotes);
     let first = stream::once(async move {
         Ok::<_, std::convert::Infallible>(Event::default().comment("connected"))
     })
@@ -2604,6 +2629,9 @@ fn event_stream(
     ))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(onboarding)
+    }))
+    .chain(stream::once(async move {
+        Ok::<_, std::convert::Infallible>(remote_listing)
     }));
     let state = EventStreamState {
         shutdown,
@@ -2617,6 +2645,9 @@ fn event_stream(
         invite,
         offers,
         onboarded,
+        remotes,
+        remote_changes,
+        pushed_remotes,
         keepalive: tokio::time::interval_at(
             Instant::now() + keepalive_interval,
             keepalive_interval,
@@ -2704,6 +2735,18 @@ fn event_stream(
                         return None;
                     }
                     let event = onboarded_event(*state.onboarded.borrow_and_update());
+                    return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.remote_changes.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let remotes = state.remotes.committed_remotes();
+                    if remotes == state.pushed_remotes {
+                        continue;
+                    }
+                    let event = remotes_event(&remotes);
+                    state.pushed_remotes = remotes;
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 _ = state.keepalive.tick() => return Some((
@@ -2909,6 +2952,37 @@ async fn proxy_remote(
     *request.uri_mut() = uri;
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {
         Ok(response) => response,
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+/// Renames one of the Remotes this Server is paired with, keeping its
+/// Pairing; every Client of this Server hears it on its event stream.
+async fn rename_remote(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::RenameRemoteRequest>(
+        &state,
+        request,
+        "Remote rename",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .serving
+        .redeemer()
+        .rename_remote_before_notify(&name, &request.name, || {
+            state.sessions.rename_remote(&name, &request.name);
+        }) {
+        Ok(()) => {
+            state.operations.finish_rename_remote(&name, &request.name);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => pairing_error_response(error),
     }
 }
@@ -3288,6 +3362,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
+        .post("/v1/pairing/remotes/{name}/name", rename_remote)
         .delete("/v1/pairing/remotes/{name}", remove_remote)
         .any("/v1/remotes/{name}/{*path}", proxy_remote)
         .get("/v1/pairing/offers", list_offers)
@@ -5768,6 +5843,16 @@ mod tests {
         let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
+        let redeeming = tempfile::tempdir().expect("create the redeemer's directory");
+        let remotes = crate::pairing::Redeemer::new(
+            redeeming.path(),
+            crate::pairing::PairingProtocol::CURRENT,
+            Arc::new(crate::pairing::GivenIdentity(
+                crate::pairing::IdentityMaterial::fresh(),
+            )),
+            crate::pairing::RedeemerTimings::default(),
+        )
+        .expect("a redeemer with no Remotes");
         let first = event_stream(
             shutdown.subscribe(),
             settings.subscribe(),
@@ -5778,6 +5863,7 @@ mod tests {
                 short_code: short_code.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
+                remotes: remotes.clone(),
             },
             onboarded.subscribe(),
             Duration::from_secs(60),
@@ -5792,6 +5878,7 @@ mod tests {
                 short_code: short_code.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
+                remotes: remotes.clone(),
             },
             onboarded.subscribe(),
             Duration::from_secs(60),
@@ -5814,6 +5901,7 @@ mod tests {
             first.next().await.is_some(),
             "whether the Server has been onboarded arrives first"
         );
+        assert!(first.next().await.is_some(), "first Remotes arrive");
         assert!(
             second.next().await.is_some(),
             "second connected comment arrives"
@@ -5835,6 +5923,7 @@ mod tests {
             second.next().await.is_some(),
             "whether the Server has been onboarded arrives second"
         );
+        assert!(second.next().await.is_some(), "second Remotes arrive");
 
         let intent = ServerShutdown {
             instance_id: Uuid::new_v4(),

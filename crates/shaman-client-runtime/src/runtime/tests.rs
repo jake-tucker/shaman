@@ -321,3 +321,46 @@ async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
     assert!(runtime.subscription_for_tests().is_none());
     assert!(!runtime.tasks.awaits_attach(operation));
 }
+
+#[tokio::test]
+async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_the_runtime() {
+    let studio = Outlook::Remote("studio".to_owned());
+    let session = SessionReference::new(studio.clone(), SessionId::new());
+    let (_lifecycle, managed) = ManagedClient::fed_by(1);
+    let mut runtime = Runtime::new(
+        managed,
+        Nothing,
+        Whereabouts {
+            outlook: studio.clone(),
+            session: Some(session.clone()),
+        },
+        RuntimeTimings::default(),
+    );
+    let (feed, subscription) = SessionSubscription::fed_by(2);
+    runtime.tasks.subscription = Some(subscription);
+    feed.send(Err(
+        shaman_managed_client::SessionStreamError::remote_removed("Remote not found"),
+    ))
+    .await
+    .expect("send RemoteRemoved on open session stream");
+
+    let handed = runtime
+        .next()
+        .await
+        .expect("RemoteRemoved does not fail Runtime::next()");
+    assert!(
+        matches!(
+            handed.event,
+            Event::Runtime(RuntimeEvent::SessionStreamFailed {
+                ref origin,
+                event: shaman_client_model::events::ManagedEvent::RemoteRemoved,
+            }) if *origin == studio
+        ),
+        "expected SessionStreamFailed(RemoteRemoved), got {:?}",
+        handed.event
+    );
+    assert!(
+        runtime.subscription_for_tests().is_none(),
+        "subscription is ended once the Remote is no longer held"
+    );
+}

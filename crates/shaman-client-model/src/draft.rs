@@ -794,4 +794,28 @@ impl Drafts {
         self.drafts.insert(destination, draft);
         result
     }
+
+    /// Re-keys every Session draft for renamed Remotes in one atomic pass,
+    /// preserving typed text, bindings, and Prompt history.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() || self.drafts.is_empty() {
+            return;
+        }
+        self.drafts = std::mem::take(&mut self.drafts)
+            .into_iter()
+            .map(|(mut key, draft)| {
+                renames.apply_draft_key(&mut key);
+                (key, draft)
+            })
+            .collect();
+    }
+
+    /// Drops every Session draft belonging to `origin`, leaving the Landing
+    /// draft and other Origins intact.
+    pub(crate) fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+        self.drafts.retain(|key, _| match key {
+            DraftKey::Session(reference) => reference.origin != *origin,
+            DraftKey::Landing => true,
+        });
+    }
 }

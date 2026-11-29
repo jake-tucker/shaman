@@ -551,6 +551,91 @@ impl ConnectOverlay {
         };
     }
 
+    /// Refreshes the Remotes the overlay lists from a pushed listing, so an
+    /// open `/connect` picker never keeps a stale row for a Remote renamed or
+    /// removed elsewhere and never misses one gained elsewhere.
+    pub(super) fn take_remotes(
+        &mut self,
+        remotes: Vec<Remote>,
+        changed: &shaman_client_model::remotes::RemotesChanged,
+    ) {
+        let old_len = self.known_remotes.len();
+        let selected_fingerprint = match &self.state {
+            ConnectOverlayState::RemotePicker { selected, .. } => selected
+                .checked_sub(1)
+                .and_then(|index| self.known_remotes.get(index))
+                .map(|remote| (remote.fingerprint.clone(), remote.name.clone())),
+            _ => None,
+        };
+
+        // Drop removed Remotes' probe statuses BEFORE preserving renamed ones
+        // atomically, so a coalesced `remove(X) + rename(Y -> X)` keeps Y's
+        // status rather than dead X's.
+        let removed: std::collections::HashSet<&str> =
+            changed.removed.iter().map(String::as_str).collect();
+        let renames = shaman_client_model::remotes::RemoteRenames::from_renamed(&changed.renamed);
+        let mut previous_statuses: HashMap<String, RemoteProbeStatus> =
+            std::mem::take(&mut self.remote_statuses)
+                .into_iter()
+                .filter(|(name, _)| !removed.contains(name.as_str()))
+                .map(|(name, status)| {
+                    let name = renames.renamed_name(&name).map_or(name, str::to_owned);
+                    (name, status)
+                })
+                .collect();
+        self.remote_statuses = remotes
+            .iter()
+            .map(|remote| {
+                let status = if remote.status == RemoteStatus::Available {
+                    previous_statuses
+                        .remove(&remote.name)
+                        .unwrap_or_else(|| RemoteProbeStatus::remembered(remote.status))
+                } else {
+                    RemoteProbeStatus::remembered(remote.status)
+                };
+                (remote.name.clone(), status)
+            })
+            .collect();
+        self.known_names = remotes.iter().map(|remote| remote.name.clone()).collect();
+        self.known_remotes = remotes;
+
+        match &mut self.state {
+            ConnectOverlayState::RemotePicker {
+                selected, armed, ..
+            } => {
+                let last = self.offers.rows(&self.known_remotes).last();
+                if *selected == 0 {
+                    *armed = false;
+                } else if let Some((fingerprint, old_name)) = selected_fingerprint {
+                    if let Some(index) = self
+                        .known_remotes
+                        .iter()
+                        .position(|remote| remote.fingerprint == fingerprint)
+                    {
+                        let renamed = self.known_remotes[index].name != old_name;
+                        *selected = index + 1;
+                        if renamed {
+                            *armed = false;
+                        }
+                    } else {
+                        *selected = (*selected).min(last);
+                        *armed = false;
+                    }
+                } else {
+                    // Selection was on an offer row after the Remotes list.
+                    let offer_offset = selected.saturating_sub(old_len + 1);
+                    *selected = (self.known_remotes.len() + 1 + offer_offset).min(last);
+                    *armed = false;
+                }
+            }
+            ConnectOverlayState::Removing { selected } => {
+                let last = self.offers.rows(&self.known_remotes).last();
+                *selected = (*selected).min(last);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn input_mode(&self) -> ConnectInputMode {
         match &self.state {
             ConnectOverlayState::InviteEntry { .. } => ConnectInputMode::Invite,

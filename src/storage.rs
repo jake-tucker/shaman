@@ -883,6 +883,37 @@ impl StorageRepository {
         .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))
     }
 
+    /// Re-keys every stored Sidekick act on `from` to `to` when a Remote is
+    /// renamed. Any stale act already stored under `to` for the same
+    /// `(sidekick, session_id)` is replaced by the renamed Remote's act.
+    fn rename_remote_sidekick_acts(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        let mut connection = connect(&self.database_path)?;
+        connection
+            .immediate_transaction::<(), diesel::result::Error, _>(|connection| {
+                let moving: Vec<(String, String)> = sidekick_acts::table
+                    .filter(sidekick_acts::origin.eq(from))
+                    .select((
+                        sidekick_acts::sidekick_session_id,
+                        sidekick_acts::session_id,
+                    ))
+                    .load(connection)?;
+                for (sidekick_id, session_id) in moving {
+                    diesel::delete(
+                        sidekick_acts::table
+                            .filter(sidekick_acts::sidekick_session_id.eq(&sidekick_id))
+                            .filter(sidekick_acts::origin.eq(to))
+                            .filter(sidekick_acts::session_id.eq(&session_id)),
+                    )
+                    .execute(connection)?;
+                }
+                diesel::update(sidekick_acts::table.filter(sidekick_acts::origin.eq(from)))
+                    .set(sidekick_acts::origin.eq(to))
+                    .execute(connection)?;
+                Ok(())
+            })
+            .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))
+    }
+
     fn save_model_catalog(
         &self,
         remembered: RememberedProviderCatalog,

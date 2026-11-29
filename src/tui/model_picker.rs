@@ -210,6 +210,32 @@ impl ModelPicker {
         self.list.clear();
     }
 
+    /// Re-keys the picker's Outlook, active request, and cached catalogs in
+    /// one atomic pass when Remotes are renamed, keeping its cached Models and
+    /// presentation intact.
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.apply_origin(&mut self.outlook);
+        if let Some(active) = &mut self.active_request {
+            active.rename_origins(renames);
+        }
+        renames.rekey_origin_map(&mut self.cached_providers);
+        renames.rekey_origin_map(&mut self.catalog_revisions);
+        renames.rekey_origin_map(&mut self.pushes);
+        for presentation in &mut self.selection_presentations {
+            renames.apply_origin(&mut presentation.outlook);
+        }
+    }
+
+    /// Drops cached catalogs and push markers held for a removed Remote.
+    pub(super) fn forget_origin(&mut self, outlook: &Outlook) {
+        self.cached_providers.remove(outlook);
+        self.catalog_revisions.remove(outlook);
+        self.pushes.remove(outlook);
+    }
+
     /// The latest catalog heard for the current Outlook, or nothing yet.
     fn cache(&self) -> &[ProviderModels] {
         self.catalog_of(&self.outlook)

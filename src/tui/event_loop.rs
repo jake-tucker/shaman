@@ -688,6 +688,17 @@ impl RunLoop {
                 self.pending_listing_after_turn(asks);
                 asks.push(runtime(RuntimeRequest::ViewAndAttach(session)));
             }
+            Transition::FollowRenamedSession {
+                session,
+                catalog_origins,
+            } => {
+                asks.push(runtime(RuntimeRequest::LeaveSession));
+                asks.push(runtime(RuntimeRequest::ReconcileCatalogOrigins {
+                    catalog_origins,
+                    requests: Vec::new(),
+                }));
+                asks.push(runtime(RuntimeRequest::Subscribe(session)));
+            }
             Transition::ResolveWorkspace {
                 outlook,
                 surface,
@@ -1179,10 +1190,6 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
-            RuntimeEvent::RemotesKnown(remotes) => {
-                self.needs_redraw = true;
-                self.apply(ApplicationEvent::RemotesKnown(remotes), asks)?;
-            }
             RuntimeEvent::ClipboardRead { paste, read } => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::ClipboardRead { paste, read }, asks)?;
@@ -1284,7 +1291,14 @@ impl RunLoop {
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }
-            | ApplicationTransition::ListEverywhereRemotes(_)) => self.asks_for(transition, asks),
+            | ApplicationTransition::ListEverywhereRemotes(_)
+            // The Remotes listed anew may have taken away, or renamed, the
+            // one the Outlook was turned toward.
+            | ApplicationTransition::TurnOutlook { .. }
+            | ApplicationTransition::TurnOutlookAndViewAndAttach { .. }
+            | ApplicationTransition::FollowRenamedSession { .. }) => {
+                self.asks_for(transition, asks);
+            }
             ApplicationTransition::RetryCatalogOrigin(_) => {
                 unreachable!("managed events cannot explicitly retry a remote")
             }
@@ -1357,6 +1371,7 @@ impl RunLoop {
                 request_id,
                 result,
             } => {
+                let outlook = self.application.resolve_origin(&outlook);
                 if self.application.outlook() == &outlook {
                     self.application
                         .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
@@ -1368,6 +1383,7 @@ impl RunLoop {
                 snapshot,
                 error,
             } => {
+                let session = self.application.resolve_reference(&session);
                 self.application.handle_event(
                     ApplicationEvent::QuestionnaireSubmissionReconciled {
                         session,
@@ -1383,6 +1399,7 @@ impl RunLoop {
                 snapshot,
                 error,
             } => {
+                let session = self.application.resolve_reference(&session);
                 self.application
                     .handle_event(ApplicationEvent::ApprovalSubmissionReconciled {
                         session,
@@ -1397,13 +1414,18 @@ impl RunLoop {
                 asked_from,
                 error,
             } => {
+                let session = self.application.resolve_reference(&session);
                 if self.application.outlook() != &session.origin {
                     return Ok(());
                 }
+                let asked_from = asked_from
+                    .as_ref()
+                    .map(|reference| self.application.resolve_reference(reference));
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
             OwnSubmissionResult::SessionDeletionFailed { session, error } => {
+                let session = self.application.resolve_reference(&session);
                 if self.application.outlook() != &session.origin {
                     return Ok(());
                 }
@@ -1422,6 +1444,7 @@ impl RunLoop {
                     .handle_event(ApplicationEvent::SettingMutationFailed { request, error })?;
             }
             OwnSubmissionResult::WorkspaceIconSetFailed { origin, error } => {
+                let origin = self.application.resolve_origin(&origin);
                 if self.application.outlook() != &origin {
                     return Ok(());
                 }
@@ -1431,6 +1454,15 @@ impl RunLoop {
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
             }
             OwnSubmissionResult::RemoteIconSet { name, icon } => {
+                let name = match self
+                    .application
+                    .resolve_origin(&crate::protocol::Outlook::Remote(name))
+                {
+                    crate::protocol::Outlook::Remote(resolved) => resolved,
+                    crate::protocol::Outlook::Local => {
+                        unreachable!("resolving a Remote origin always stays Remote")
+                    }
+                };
                 self.application
                     .handle_event(ApplicationEvent::RemoteIconSet { name, icon })?;
             }
@@ -1446,6 +1478,7 @@ impl RunLoop {
                 origin,
                 workspace_id,
             } => {
+                let origin = self.application.resolve_origin(&origin);
                 self.application
                     .handle_event(ApplicationEvent::WorkspaceDescriptionSaved {
                         origin,
@@ -1457,6 +1490,7 @@ impl RunLoop {
                 workspace_id,
                 error,
             } => {
+                let origin = self.application.resolve_origin(&origin);
                 if self.application.outlook() != &origin {
                     return Ok(());
                 }
@@ -1473,24 +1507,30 @@ impl RunLoop {
 
     fn receive_model_listing(&mut self, result: ModelPickerResult) -> Result<()> {
         self.needs_redraw = true;
-        let request = match &result {
-            ModelPickerResult::Listed { request, .. }
-            | ModelPickerResult::Refreshed { request, .. }
-            | ModelPickerResult::Failed { request, .. } => request,
+        let resolved_outlook = {
+            let request = match &result {
+                ModelPickerResult::Listed { request, .. }
+                | ModelPickerResult::Refreshed { request, .. }
+                | ModelPickerResult::Failed { request, .. } => request,
+            };
+            self.application.resolve_origin(request.outlook())
         };
-        if request.outlook() != self.application.outlook() {
+        if &resolved_outlook != self.application.outlook() {
             return Ok(());
         }
         match result {
             ModelPickerResult::Listed { request, catalog } => {
+                let request = request.with_outlook(resolved_outlook);
                 self.application
                     .handle_event(ApplicationEvent::ModelsListed { request, catalog })?;
             }
             ModelPickerResult::Refreshed { request, catalog } => {
+                let request = request.with_outlook(resolved_outlook);
                 self.application
                     .handle_event(ApplicationEvent::ModelsRefreshed { request, catalog })?;
             }
             ModelPickerResult::Failed { request, error } => {
+                let request = request.with_outlook(resolved_outlook);
                 self.application
                     .handle_event(ApplicationEvent::ModelListingFailed { request, error })?;
             }
@@ -2290,6 +2330,7 @@ mod tests {
                 unreachable: None,
             }),
             ManagedEvent::RemoteRecovered,
+            ManagedEvent::RemoteRemoved,
         ] {
             assert!(
                 application.accepts_catalog_event(&studio, &event),

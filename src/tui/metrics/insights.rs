@@ -545,6 +545,18 @@ impl<T, C> RangeReads<T, C> {
             self.refused = None;
         }
     }
+
+    fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        for (origin, _) in self.kept.values_mut() {
+            renames.apply_origin(origin);
+        }
+        if let Some(asked) = &mut self.asked {
+            renames.apply_origin(&mut asked.origin);
+        }
+        if let Some((origin, _, _)) = &mut self.refused {
+            renames.apply_origin(origin);
+        }
+    }
 }
 
 /// Where the last frame drew each part of the tab a pointer can act on.
@@ -754,6 +766,14 @@ impl InsightsView {
     pub(in crate::tui) fn keep_only(&mut self, outlook: &Outlook) {
         self.reports.keep_only(outlook);
         self.workspaces.keep_only(outlook);
+    }
+
+    pub(in crate::tui) fn rename_origins(
+        &mut self,
+        renames: &shaman_client_model::remotes::RemoteRenames,
+    ) {
+        self.reports.rename_origins(renames);
+        self.workspaces.rename_origins(renames);
     }
 
     /// Takes the Server's answer, unless the tab has since closed or asked

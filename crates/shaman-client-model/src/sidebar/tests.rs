@@ -587,3 +587,69 @@ mod shelves {
         assert!(!title_carries("rly", "Migrate Relay storage"));
     }
 }
+
+#[test]
+fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sessions() {
+    let mut listed = SidebarListing::new(workspace("here"));
+    let laptop = Outlook::Remote("laptop".to_owned());
+    let mut gained = remote("laptop", RemoteStatus::Available);
+    gained.fingerprint = "laptop's".to_owned();
+
+    // Outside Everywhere a Remote gained is listed nowhere here.
+    assert!(
+        listed
+            .take_remotes(std::slice::from_ref(&gained))
+            .is_empty()
+    );
+    assert!(!listed.includes_origin(&laptop));
+
+    listed.choose_scope(SidebarListingScope::Everywhere);
+    listed.ask_for_sessions();
+    let discovery = listed.take_everywhere_remote_request().expect("asked");
+    let studio_listed = remote("studio", RemoteStatus::Available);
+    // A Remotes push landing while Everywhere's read is pending supersedes the
+    // stale discovery reply instead of being dropped.
+    let pushed = listed.take_remotes(&[studio_listed.clone(), gained.clone()]);
+    assert_eq!(
+        pushed
+            .iter()
+            .map(SessionListRequest::outlook)
+            .collect::<Vec<_>>(),
+        [
+            &Outlook::Local,
+            &Outlook::Remote("studio".to_owned()),
+            &laptop,
+        ],
+        "the pushed listing satisfies Everywhere immediately"
+    );
+    assert!(
+        listed
+            .load_everywhere_remotes(discovery, vec![studio_listed.clone()])
+            .is_none(),
+        "the stale discovery reply cannot overwrite the newer push"
+    );
+    assert!(listed.includes_origin(&laptop));
+    assert!(listed.catalog_origins().contains(&laptop));
+    assert!(
+        listed
+            .take_remotes(&[studio_listed.clone(), gained.clone()])
+            .is_empty(),
+        "a Remote taking part already is asked nothing again"
+    );
+
+    // A second Remote paired afterwards joins and is the only one asked.
+    let mut desk = remote("desk", RemoteStatus::Available);
+    desk.fingerprint = "desk's".to_owned();
+    let desk_origin = Outlook::Remote("desk".to_owned());
+    let asked = listed.take_remotes(&[studio_listed, gained, desk]);
+    assert_eq!(
+        asked
+            .iter()
+            .map(SessionListRequest::outlook)
+            .collect::<Vec<_>>(),
+        [&desk_origin],
+        "only the Remote gained is asked for its Sessions"
+    );
+    assert!(listed.includes_origin(&desk_origin));
+    assert!(listed.catalog_origins().contains(&desk_origin));
+}

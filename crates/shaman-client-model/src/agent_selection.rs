@@ -336,4 +336,22 @@ impl AgentSelections {
     pub(crate) fn session_selection_landed(&mut self) {
         self.confirmed = None;
     }
+
+    /// Re-keys every selection remembered or in flight in one atomic pass when
+    /// Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.rekey_origin_map(&mut self.by_outlook);
+        if let Some(pending) = &mut self.pending {
+            renames.apply_reference(&mut pending.session);
+        }
+        if let Some((session, _)) = &mut self.queued {
+            renames.apply_reference(session);
+        }
+        if let Some((session, _)) = &mut self.confirmed {
+            renames.apply_reference(session);
+        }
+    }
 }
