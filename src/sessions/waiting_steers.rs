@@ -177,6 +177,28 @@ impl SessionRecord {
         self.carried_steers = None;
     }
 
+    /// Whether a steer admitted now with no Turn working that takes a steer
+    /// joins the steers a completed Turn left waiting, behind the last of
+    /// them: it then steers the Turn the first begins, in the order written,
+    /// rather than waiting for a Turn of its own after that one, and is owed
+    /// nothing more (ADR 0087). One binding a Skill does not: its Skills were
+    /// judged as a Turn's start, which it begins as before.
+    pub(super) fn joins_carried_steers(&self, prompt: &Prompt) -> bool {
+        prompt.delivery == PromptDelivery::Steer
+            && prompt.skill_invocations.is_empty()
+            && self.carried_opener().is_some()
+    }
+
+    /// Carries `prompt_id`, just admitted, behind the steers a completed
+    /// Turn left waiting, as [`Self::joins_carried_steers`] judged it.
+    pub(super) fn carry_behind(&mut self, prompt_id: PromptId) {
+        if let Some(carried) = self.carried_steers.as_mut()
+            && !carried.steers.contains(&prompt_id)
+        {
+            carried.steers.push(prompt_id);
+        }
+    }
+
     /// Binds every steer carried behind `delivered` to `turn_id`, the Turn
     /// just delivered for it, which they now steer, answering how many were
     /// bound, and lets go of what was carried, where `delivered` is the

@@ -1059,7 +1059,8 @@ impl SessionOperations {
                 let admitted = AdmittedPrompt {
                     delivery: Some(match admission.disposition {
                         PromptAdmissionDisposition::StartImmediately => PromptAdmission::NewTurn,
-                        PromptAdmissionDisposition::SteerActive => PromptAdmission::Steer,
+                        PromptAdmissionDisposition::SteerActive
+                        | PromptAdmissionDisposition::SteerNext => PromptAdmission::Steer,
                         PromptAdmissionDisposition::RemainPending => PromptAdmission::Queued,
                     }),
                     prompt: admission.prompt,
@@ -1184,7 +1185,8 @@ impl SessionOperations {
                 .providers
                 .schedule_steer(session_id)
                 .expect("stored Sessions retain their Provider actor"),
-            PromptAdmissionDisposition::RemainPending => {}
+            // Steered once the Turn it waits to steer works, by the actor.
+            PromptAdmissionDisposition::SteerNext | PromptAdmissionDisposition::RemainPending => {}
         }
     }
 

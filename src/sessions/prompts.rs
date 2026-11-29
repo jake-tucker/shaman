@@ -99,6 +99,10 @@ pub(crate) struct PromptAdmission {
 pub(crate) enum PromptAdmissionDisposition {
     StartImmediately,
     SteerActive,
+    /// A steer that joins the steers a completed Turn left waiting, to steer
+    /// the Turn the first of them begins: nothing is asked of its Provider
+    /// until that Turn works (ADR 0087).
+    SteerNext,
     RemainPending,
 }
 
@@ -807,6 +811,15 @@ impl SessionStore {
             author: author.clone(),
             refused_in: None,
         };
+        // A steer with no Turn to steer, admitted while a completed Turn's
+        // steers wait to begin the next, joins them and steers that Turn
+        // in the order written, owed no Turn of its own (ADR 0087).
+        let carried = steer_target.is_none() && record.joins_carried_steers(&prompt);
+        let disposition = if carried {
+            PromptAdmissionDisposition::SteerNext
+        } else {
+            disposition
+        };
         // Work has arrived for this Session, so it is no longer set aside. The
         // marker goes before the commit, so the summary that commit persists is
         // the active one and the announcement follows the Prompt it belongs to.
@@ -872,6 +885,9 @@ impl SessionStore {
         record.next_prompt_order = next_prompt_order;
         if let Some(turn_id) = steer_target {
             record.steer_targets.insert(prompt.id, turn_id);
+        }
+        if carried {
+            record.carry_behind(prompt.id);
         }
         state.prompts.insert(
             request.prompt.id,
@@ -1300,13 +1316,24 @@ impl SessionStore {
         // the Prompt — behind a Move waiting, say — which this changes, and a
         // start for a Prompt delivered meanwhile begins nothing.
         let steer_target = steerable_turn(&record.snapshot);
+        // With no such Turn, while steers a completed Turn left wait to begin
+        // the next, it joins them as a steer admitted then would, and is owed
+        // a Turn of its own no longer (ADR 0087).
+        let carried = steer_target.is_none()
+            && record.joins_carried_steers(&Prompt {
+                delivery: PromptDelivery::Steer,
+                ..prompt.clone()
+            });
         let disposition = match steer_target {
             Some(_) => PromptAdmissionDisposition::SteerActive,
+            None if carried => PromptAdmissionDisposition::SteerNext,
             None => PromptAdmissionDisposition::StartImmediately,
         };
-        let owed_since = match steer_target {
-            Some(_) => record.turn_start_admissions.remove(&prompt_id),
-            None => None,
+        let owed_since = match disposition {
+            PromptAdmissionDisposition::SteerActive | PromptAdmissionDisposition::SteerNext => {
+                record.turn_start_admissions.remove(&prompt_id)
+            }
+            _ => None,
         };
         let turn_start = (disposition == PromptAdmissionDisposition::StartImmediately
             && !record.turn_start_admissions.contains_key(&prompt_id))
@@ -1329,13 +1356,15 @@ impl SessionStore {
             }
             return Err(PromptMutationError::Unrecorded(format!("{error:#}")));
         }
+        let record = state
+            .sessions
+            .get_mut(&session_id)
+            .expect("Session existence was checked while holding the store lock");
         if let Some(turn_id) = steer_target {
-            state
-                .sessions
-                .get_mut(&session_id)
-                .expect("Session existence was checked while holding the store lock")
-                .steer_targets
-                .insert(prompt_id, turn_id);
+            record.steer_targets.insert(prompt_id, turn_id);
+        }
+        if carried {
+            record.carry_behind(prompt_id);
         }
         if let Some(change) = reactivation {
             state.publish_catalog_change(change);

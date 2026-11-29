@@ -3820,7 +3820,8 @@ pub enum PromptAdmission {
     /// The Session was running no Turn it could take it into, so it begins a
     /// Turn of its own.
     NewTurn,
-    /// It steers the Turn the Session is working in.
+    /// It steers the Turn the Session is working in, or, where steers a
+    /// completed Turn left wait to begin the next, the Turn they begin.
     Steer,
     /// It waits behind the Turn the Session is working in, to begin the next.
     Queued,
@@ -6482,14 +6483,15 @@ pub enum PromptWithdrawal {
     /// before the Compaction completed does, or Shaman stopping with nothing
     /// left to deliver it (ADR 0073).
     CompactionUnfinished { turn_id: TurnId },
-    /// The Prompt was written to steer `turn_id`, which ended without its
-    /// Agent taking it: that Turn failed or was interrupted, a lost
-    /// connection among the ways, or it completed and an interrupt then
-    /// stopped the next Turn the steer was waiting to begin or steer.
-    /// Written for work that did not go on, it goes back to its writer, and
-    /// not to whoever interrupted, to choose again (ADR 0087). A client that
-    /// does not know this reason reads the Prompt cancelled and gives
-    /// nothing back.
+    /// The Prompt was a steer `turn_id` ended without taking: the Turn it
+    /// was written to steer failed or was interrupted, a lost connection
+    /// among the ways, or it completed, leaving the steer to begin or steer
+    /// the next Turn, and an interrupt stopped the Session before that Turn
+    /// took it. A steer written to join those a completed Turn left waiting
+    /// names that Turn too. Written for work that did not go on, it goes back
+    /// to its writer, and not to whoever interrupted, to choose again (ADR
+    /// 0087). A client that does not know this reason reads the Prompt
+    /// cancelled and gives nothing back.
     TurnEndedFirst { turn_id: TurnId },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]

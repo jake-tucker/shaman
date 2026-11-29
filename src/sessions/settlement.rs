@@ -383,6 +383,23 @@ impl SessionStore {
         let prompt = match state.interrupt_reading(session_id)? {
             InterruptReading::Turn(turn) => {
                 state.record_work_interrupted(session_id);
+                // A Turn begun ahead of the one a completed Turn's waiting
+                // steers were owed, a Continuation of the Provider's own
+                // loop say, is stopped with them: each goes back to whoever
+                // wrote it rather than beginning the Agent again after the
+                // stop (ADR 0087).
+                if let Some(withdrawals) = state.sessions.get(&session_id).and_then(|record| {
+                    record
+                        .carried_opener()
+                        .and_then(|opener| record.carried_withdrawals_at_interrupt(opener))
+                }) {
+                    state
+                        .commit(&self.storage, session_id, withdrawals)
+                        .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
+                    if let Some(record) = state.sessions.get_mut(&session_id) {
+                        record.forget_carried();
+                    }
+                }
                 return Ok(InterruptTarget::Turn(turn));
             }
             InterruptReading::Subagents => {

@@ -510,3 +510,120 @@ async fn another_prompts_turn_delivered_first_leaves_the_carried_steers_for_the_
     );
     writer.shutdown().await.unwrap();
 }
+
+/// A steer sent while a completed Turn's steers wait to begin the next, with
+/// no Turn to steer, joins them behind the last and steers the Turn the
+/// first begins; one binding a Skill keeps a Turn of its own, its Skills
+/// judged as that Turn's start; and a queued Prompt promoted then joins them
+/// as such a steer would.
+#[tokio::test]
+async fn a_steer_sent_while_carried_steers_wait_joins_them_in_the_order_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let opener = steer(&store, session_id, "B begins the next");
+    let behind = steer(&store, session_id, "C steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+    store.begin_continuation(session_id, agent()).unwrap();
+
+    let (joined, disposition) = send(
+        &store,
+        session_id,
+        "D written meanwhile",
+        PromptDelivery::Steer,
+    );
+    assert_eq!(disposition, PromptAdmissionDisposition::SteerNext);
+    let StoreOutcome::Created(skilled) = store
+        .admit(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    skill_invocations: vec![crate::protocol::SkillInvocation {
+                        skill_id: crate::protocol::SkillId::new("deploy"),
+                        name: "deploy".to_owned(),
+                        scope: None,
+                        span: crate::protocol::TextSpan { start: 0, end: 7 },
+                    }],
+                    ..asking("/deploy it")
+                },
+                delivery: PromptDelivery::Steer,
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("the Prompt is admitted");
+    };
+    assert_eq!(
+        skilled.disposition,
+        PromptAdmissionDisposition::StartImmediately,
+        "one binding a Skill begins a Turn of its own"
+    );
+    let (queued, _) = send(
+        &store,
+        session_id,
+        "E queued meanwhile",
+        PromptDelivery::Queue,
+    );
+    let promoted = store.promote(session_id, queued).unwrap();
+    assert_eq!(promoted.disposition, PromptAdmissionDisposition::SteerNext);
+    let continuation = store.snapshot(session_id).unwrap().turns[1].id;
+    settle(&store, session_id, continuation, TurnStatus::Completed);
+
+    let next = store
+        .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("the first waiting begins the next Turn");
+    assert_eq!(next.carried_steers_bound, 3);
+    let mut steered = Vec::new();
+    while let Some(prompt) = store.next_pending_steer(session_id, next.turn_id).unwrap() {
+        steered.push(prompt.id);
+        store
+            .deliver_steer(session_id, next.turn_id, prompt.id)
+            .unwrap()
+            .expect("the steer is taken");
+    }
+    assert_eq!(
+        steered,
+        vec![behind, joined, queued],
+        "in the order written"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// An interrupt of a Turn begun ahead of the one carried steers were owed, a
+/// Continuation here, withdraws them to their writers as one in the gap
+/// does, rather than leaving them to begin the Agent again after the stop.
+#[tokio::test]
+async fn an_interrupt_of_a_continuation_ahead_of_the_carried_steers_withdraws_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let opener = steer(&store, session_id, "B begins the next");
+    let behind = steer(&store, session_id, "C steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+    store.begin_continuation(session_id, agent()).unwrap();
+
+    assert!(matches!(
+        store.interrupt_or_withdraw(session_id),
+        Ok(InterruptTarget::Turn(_))
+    ));
+
+    let stopped = store.snapshot(session_id).unwrap();
+    withdrawn_because(&stopped, opener, first);
+    withdrawn_because(&stopped, behind, first);
+    assert_eq!(store.carried_steer_opener(session_id), None);
+    writer.shutdown().await.unwrap();
+}
+
+fn agent() -> crate::protocol::AgentIdentity {
+    crate::protocol::AgentIdentity {
+        agent: crate::protocol::AgentId::new("controlled-agent"),
+        selection: crate::protocol::AgentSelection {
+            provider: crate::protocol::ProviderId::new("controlled"),
+            model: crate::protocol::ModelId::new("test"),
+            options: Vec::new(),
+        },
+    }
+}

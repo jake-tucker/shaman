@@ -42,6 +42,7 @@ mod turns;
 mod usage;
 mod usage_metrics;
 mod viewed;
+mod waiting_steers;
 mod watch_outcomes;
 mod working;
 mod workspace_descriptions;
