@@ -1783,7 +1783,95 @@ fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
         ApplicationTransition::Continue
     );
     let landing = rendered_application_rows(&application).join("\n");
+    assert!(
+        landing.contains("studio was removed from this machine"),
+        "removing the current Remote says so on this machine's Landing: {landing}"
+    );
     assert!(!landing.contains("studio ·"), "{landing}");
+}
+
+/// Removing the Remote the Outlook is turned toward from `/connect` always
+/// returns to this machine's Landing showing "<name> was removed from this
+/// machine", whether the TUI's own removal response lands before or after the
+/// Server's pushed Remotes listing.
+#[test]
+fn removing_the_current_remote_shows_removal_words_regardless_of_arrival_order() {
+    for push_first in [false, true] {
+        let mut application = application_looking_at_studio();
+        hear_remotes(&mut application, vec![studio_remote()]);
+        open_connect(&mut application);
+        application
+            .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
+            .unwrap();
+        assert_eq!(
+            press(&mut application, KeyCode::Char('x')),
+            ApplicationTransition::Continue
+        );
+        assert_eq!(
+            press(&mut application, KeyCode::Char('x')),
+            ApplicationTransition::RemoveRemote("studio".to_owned())
+        );
+
+        let removal_event = || ApplicationEvent::RemoteRemoved {
+            name: "studio".to_owned(),
+            result: Ok(RemoteRemoval {
+                name: "studio".to_owned(),
+                acknowledged: true,
+            }),
+        };
+
+        if push_first {
+            assert_eq!(
+                hear_remotes(&mut application, Vec::new()),
+                ApplicationTransition::TurnOutlook {
+                    outlook: Outlook::Local,
+                    catalog_origins: HashSet::new(),
+                }
+            );
+            assert_eq!(
+                application
+                    .handle_event(removal_event())
+                    .expect("settle the removal response after the push"),
+                ApplicationTransition::ReconcileCatalogOrigins {
+                    catalog_origins: HashSet::new(),
+                    requests: Vec::new(),
+                }
+            );
+        } else {
+            assert_eq!(
+                application
+                    .handle_event(removal_event())
+                    .expect("settle the removal response before the push"),
+                ApplicationTransition::TurnOutlook {
+                    outlook: Outlook::Local,
+                    catalog_origins: HashSet::new(),
+                }
+            );
+            assert_eq!(
+                hear_remotes(&mut application, Vec::new()),
+                ApplicationTransition::ReconcileCatalogOrigins {
+                    catalog_origins: HashSet::new(),
+                    requests: Vec::new(),
+                }
+            );
+        }
+
+        let picker = rendered_application_rows(&application).join("\n");
+        assert!(
+            picker.contains("Removed studio"),
+            "push_first={push_first}: `/connect` settles with its note: {picker}"
+        );
+        assert_eq!(
+            press(&mut application, KeyCode::Esc),
+            ApplicationTransition::Continue
+        );
+        let landing = rendered_application_rows(&application).join("\n");
+        assert!(
+            landing.contains("studio was removed from this machine"),
+            "push_first={push_first}: Landing says which Remote was removed: {landing}"
+        );
+        assert!(!landing.contains("studio ·"), "{landing}");
+    }
 }
 
 #[test]
@@ -1937,4 +2025,461 @@ fn configure_remote_draft() -> Application {
 /// whole terminal because the overlay is centred in it.
 fn connect_text_on(application: &Application, background: Color) -> String {
     text_on(application, background, (80, 24), 0..80)
+}
+
+/// What the Client's own Server says of its Remotes, as any Client or
+/// command changes them.
+fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> ApplicationTransition {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(remotes)))
+        .expect("take the Server's Remotes")
+}
+
+/// Another Client, or a command, removing the Remote the Outlook is turned
+/// toward closes the Session open there and turns the Outlook to this
+/// machine's Landing, with the draft, saying which Remote was removed.
+#[test]
+fn a_remote_removed_by_another_hand_under_the_outlook_returns_to_the_landing_saying_so() {
+    let mut application = application_looking_at_studio();
+    hear_remotes(&mut application, vec![studio_remote()]);
+    let session_id = SessionId::new();
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
+        ))
+        .unwrap();
+    type_terminal_text(&mut application, "words worth keeping");
+
+    assert_eq!(
+        hear_remotes(&mut application, Vec::new()),
+        ApplicationTransition::TurnOutlook {
+            outlook: Outlook::Local,
+            catalog_origins: HashSet::new(),
+        }
+    );
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: HashSet::new(),
+            requests: Vec::new(),
+        }],
+        "no stream is kept for the Remote removed"
+    );
+
+    let landing = rendered_application_rows(&application).join("\n");
+    assert!(
+        landing.contains("studio was removed from this machine"),
+        "{landing}"
+    );
+    assert!(landing.contains("words worth keeping"), "{landing}");
+    assert!(!landing.contains("studio ·"), "{landing}");
+}
+
+/// A Remote renamed by another hand is followed under its new name: the
+/// Outlook and open Session stay in place under it — keeping typed draft text
+/// and any Prompt on its way — with nothing said.
+#[test]
+fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_name() {
+    let mut application = application_looking_at_studio();
+    hear_remotes(&mut application, vec![studio_remote()]);
+    let session_id = SessionId::new();
+    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_ref = SessionReference::new(studio_outlook, session_id);
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
+        ))
+        .unwrap();
+
+    // Submit a Prompt (leaving it in flight), then type a follow-up draft.
+    type_terminal_text(&mut application, "prompt in flight");
+    let ApplicationTransition::AdmitPrompt {
+        session: asked_session,
+        request,
+    } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("expected AdmitPrompt for the submitted Prompt");
+    };
+    assert_eq!(asked_session, studio_ref);
+    type_terminal_text(&mut application, "draft kept across rename");
+
+    let mut desk = studio_remote();
+    desk.name = "desk".to_owned();
+    let desk_outlook = Outlook::Remote("desk".to_owned());
+
+    assert_eq!(
+        hear_remotes(&mut application, vec![desk]),
+        ApplicationTransition::FollowRenamedSession {
+            session: SessionReference::new(desk_outlook.clone(), session_id),
+            catalog_origins: HashSet::from([desk_outlook.clone()]),
+        }
+    );
+    // Even before the fresh subscription delivers its snapshot, the open
+    // Session, new name, and typed draft remain intact in place.
+    let immediate = rendered_application_rows(&application).join("\n");
+    assert!(
+        immediate.contains("desk ·"),
+        "the new name stands where the old did immediately: {immediate}"
+    );
+    assert!(
+        immediate.contains("draft kept across rename"),
+        "typed draft text survives the rename: {immediate}"
+    );
+    assert!(!immediate.contains("studio"), "{immediate}");
+
+    // The re-established live subscription delivers a fresh snapshot carrying
+    // the Prompt admitted on the Remote, and the admission response stamped
+    // with the pre-rename reference still settles it.
+    let mut after_rename = navigable_session_snapshot(session_id, std::path::Path::new("."), 1);
+    after_rename.prompts.push(shaman::protocol::Prompt {
+        id: request.prompt.id,
+        text: request.prompt.text.clone(),
+        author: None,
+        delivery: request.delivery,
+        status: shaman::protocol::PromptStatus::Pending,
+        admission_order: shaman::protocol::PromptOrder(1),
+        withdrawal: None,
+        taken: None,
+        refused_in: None,
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+    });
+    application
+        .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
+            session: studio_ref,
+            prompt_id: request.prompt.id,
+        })
+        .expect("admission stamped with the old Remote name settles");
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::snapshot(after_rename),
+        ))
+        .expect("the Session's re-established subscription delivers under the new name");
+    let shown = rendered_application_rows(&application).join("\n");
+    assert!(
+        shown.contains("desk ·"),
+        "the new name stands where the old did: {shown}"
+    );
+    assert!(
+        shown.contains("draft kept across rename"),
+        "the typed draft survives the fresh attach too: {shown}"
+    );
+    assert!(!shown.contains("studio"), "{shown}");
+    assert!(!shown.contains("removed"), "{shown}");
+
+    // Submitting the preserved draft targets the renamed Remote.
+    let ApplicationTransition::AdmitPrompt {
+        session: next_session,
+        request: next_request,
+    } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("expected AdmitPrompt on the renamed Remote");
+    };
+    assert_eq!(
+        next_session,
+        SessionReference::new(desk_outlook, session_id)
+    );
+    assert_eq!(next_request.prompt.text, "draft kept across rename");
+}
+
+/// Renaming an Unreachable Remote while a hydrated Session is open on it
+/// re-establishes a retrying subscription (`FollowRenamedSession`) rather than
+/// a one-shot attach, keeps the Unreachable presentation under the new name,
+/// and resumes live updates once the Remote recovers.
+#[test]
+fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() {
+    let mut application = application_looking_at_studio();
+    hear_remotes(&mut application, vec![studio_remote()]);
+    let session_id = SessionId::new();
+    let studio_outlook = Outlook::Remote("studio".to_owned());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
+        ))
+        .unwrap();
+
+    // The Remote becomes Unreachable before the rename.
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio_outlook.clone(),
+            event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_millis(250),
+                unreachable: None,
+            }),
+        })
+        .unwrap();
+    application
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(studio_outlook))
+        .unwrap();
+    let unreachable_before = rendered_application_rows(&application).join("\n");
+    assert!(
+        unreachable_before.contains("studio"),
+        "Unreachable state names the Remote: {unreachable_before}"
+    );
+
+    // Rename `studio` -> `desk` while Unreachable: emits `FollowRenamedSession`
+    // (which spawns a retrying `RuntimeRequest::Subscribe` instead of a
+    // one-shot `ViewAndAttach`).
+    let mut desk = studio_remote();
+    desk.name = "desk".to_owned();
+    let desk_outlook = Outlook::Remote("desk".to_owned());
+    assert_eq!(
+        hear_remotes(&mut application, vec![desk]),
+        ApplicationTransition::FollowRenamedSession {
+            session: SessionReference::new(desk_outlook.clone(), session_id),
+            catalog_origins: HashSet::from([desk_outlook.clone()]),
+        }
+    );
+    let unreachable_after = rendered_application_rows(&application).join("\n");
+    assert!(
+        unreachable_after.contains("desk"),
+        "Unreachable banner follows under the renamed Remote: {unreachable_after}"
+    );
+    assert!(!unreachable_after.contains("studio"), "{unreachable_after}");
+
+    // When `desk` recovers, the catalog clears Unreachable and the retrying
+    // subscription delivers a fresh snapshot seamlessly.
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: desk_outlook,
+            event: ManagedEvent::RemoteRecovered,
+        })
+        .unwrap();
+    let mut recovered_snapshot =
+        navigable_session_snapshot(session_id, std::path::Path::new("."), 2);
+    recovered_snapshot.title = "Recovered after rename".to_owned();
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::snapshot(recovered_snapshot),
+        ))
+        .unwrap();
+    let recovered = rendered_application_rows(&application).join("\n");
+    assert!(
+        recovered.contains("Recovered after rename"),
+        "live snapshot lands under the renamed Remote after recovery: {recovered}"
+    );
+    assert!(recovered.contains("desk ·"), "{recovered}");
+    assert!(
+        !recovered.contains("unreachable") && !recovered.contains("Reconnecting"),
+        "recovery clears the Unreachable banner: {recovered}"
+    );
+}
+
+/// An open `/connect` overlay refreshes in place when the Server pushes a
+/// changed Remotes listing, so a renamed or removed row never strands the
+/// Outlook and a newly paired Remote appears immediately.
+#[test]
+fn an_open_connect_overlay_refreshes_when_remotes_change() {
+    let mut application = Application::default();
+    hear_remotes(&mut application, vec![studio_remote()]);
+    open_connect(&mut application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
+        .unwrap();
+    application
+        .handle_event(ApplicationEvent::RemoteProbed {
+            name: "studio".to_owned(),
+            result: Ok(RemoteHealth {
+                protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
+                status: RemoteStatus::Available,
+                unreachable: None,
+            }),
+        })
+        .unwrap();
+    // Move selection onto `studio`.
+    assert_eq!(
+        press(&mut application, KeyCode::Down),
+        ApplicationTransition::Continue
+    );
+
+    // Rename `studio` -> `desk` and pair `laptop` while `/connect` is open.
+    let mut desk = studio_remote();
+    desk.name = "desk".to_owned();
+    let laptop = Remote {
+        name: "laptop".to_owned(),
+        fingerprint: "laptop-fp".to_owned(),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+    };
+    hear_remotes(&mut application, vec![desk.clone(), laptop.clone()]);
+    let picker = rendered_application_rows(&application).join("\n");
+    assert!(picker.contains("desk"), "renamed Remote shows: {picker}");
+    assert!(picker.contains("laptop"), "gained Remote shows: {picker}");
+    assert!(
+        !picker.contains("studio"),
+        "stale name leaves `/connect`: {picker}"
+    );
+
+    // Selection followed the renamed Remote by fingerprint; Enter turns to `desk`.
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::TurnOutlook {
+            outlook: Outlook::Remote("desk".to_owned()),
+            catalog_origins: HashSet::from([Outlook::Remote("desk".to_owned())]),
+        }
+    );
+
+    // Reopen `/connect` and remove `desk` while open: its row leaves.
+    open_connect(&mut application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![desk, laptop.clone()]))
+        .unwrap();
+    hear_remotes(&mut application, vec![laptop]);
+    let after_removal = rendered_application_rows(&application).join("\n");
+    assert!(
+        !after_removal.contains("desk"),
+        "removed Remote leaves `/connect`: {after_removal}"
+    );
+    assert!(after_removal.contains("laptop"), "{after_removal}");
+}
+
+/// A Remote the Outlook is not turned toward goes with nothing said.
+#[test]
+fn a_remote_removed_by_another_hand_elsewhere_says_nothing() {
+    let mut application = Application::default();
+    hear_remotes(&mut application, vec![studio_remote()]);
+
+    assert_eq!(
+        hear_remotes(&mut application, Vec::new()),
+        ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: HashSet::new(),
+            requests: Vec::new(),
+        }
+    );
+    let landing = rendered_application_rows(&application).join("\n");
+    assert!(!landing.contains("removed"), "{landing}");
+}
+
+/// Coalesced `remove("studio", fp-1) + rename("laptop" -> "studio", fp-2)` in
+/// one pushed `ManagedEvent::Remotes` handles both Outlook positions cleanly:
+/// - Outlook on `"laptop"` stays on fp-2 under `"studio"` with its open
+///   Session, typed draft, and `/connect` probe status intact;
+/// - Outlook on `"studio"` returns to Local Landing saying `"studio was removed
+///   from this machine"`, while fp-2 survives under `"studio"`.
+#[test]
+fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_intact() {
+    let remote = |name: &str, fp: &str| Remote {
+        name: name.to_owned(),
+        fingerprint: fp.to_owned(),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+    };
+
+    // Case 1: Outlook on `laptop` (fp-2) with an open hydrated Session + draft.
+    {
+        let mut application = Application::default();
+        let studio = remote("studio", "fp-1");
+        let laptop = remote("laptop", "fp-2");
+        hear_remotes(&mut application, vec![studio.clone(), laptop.clone()]);
+
+        // Probe both in `/connect`: studio unreachable, laptop reachable.
+        open_connect(&mut application);
+        application
+            .handle_event(ApplicationEvent::RemotesListed(vec![studio, laptop]))
+            .unwrap();
+        application
+            .handle_event(ApplicationEvent::RemoteProbed {
+                name: "studio".to_owned(),
+                result: Err("timed out".to_owned()),
+            })
+            .unwrap();
+        application
+            .handle_event(ApplicationEvent::RemoteProbed {
+                name: "laptop".to_owned(),
+                result: Ok(RemoteHealth {
+                    protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
+                    status: RemoteStatus::Available,
+                    unreachable: None,
+                }),
+            })
+            .unwrap();
+        // Select laptop (row 2: 0=local, 1=studio, 2=laptop) and turn toward it.
+        press(&mut application, KeyCode::Down);
+        press(&mut application, KeyCode::Down);
+        press(&mut application, KeyCode::Enter);
+
+        let studio_outlook = Outlook::Remote("studio".to_owned());
+        let session_id = SessionId::new();
+        application
+            .handle_event(ApplicationEvent::SessionAttached(
+                navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
+            ))
+            .unwrap();
+        for ch in "keep my laptop draft".chars() {
+            press(&mut application, KeyCode::Char(ch));
+        }
+
+        let transition = hear_remotes(&mut application, vec![remote("studio", "fp-2")]);
+        assert_eq!(
+            transition,
+            ApplicationTransition::FollowRenamedSession {
+                catalog_origins: HashSet::from([studio_outlook.clone()]),
+                session: SessionReference::new(studio_outlook, session_id),
+            },
+            "Outlook on laptop follows fp-2 onto studio instead of being wiped by studio's removal"
+        );
+        let screen = rendered_application_rows(&application).join("\n");
+        assert!(screen.contains("keep my laptop draft"), "{screen}");
+        assert!(
+            !screen.contains("was removed from this machine"),
+            "{screen}"
+        );
+
+        // `/connect` kept laptop's reachable probe status under its new name `studio`,
+        // rather than dead fp-1's unreachable status.
+        open_connect(&mut application);
+        let picker = rendered_application_rows(&application).join("\n");
+        assert!(picker.contains("studio"), "{picker}");
+        assert!(!picker.contains("unreachable"), "{picker}");
+    }
+
+    // Case 2: Outlook on `studio` (fp-1) while `studio` (fp-1) is removed and
+    // `laptop` (fp-2) takes the name `studio`.
+    {
+        let mut application = Application::default();
+        let studio = remote("studio", "fp-1");
+        let laptop = remote("laptop", "fp-2");
+        hear_remotes(&mut application, vec![studio.clone(), laptop.clone()]);
+        open_connect(&mut application);
+        application
+            .handle_event(ApplicationEvent::RemotesListed(vec![studio, laptop]))
+            .unwrap();
+        application
+            .handle_event(ApplicationEvent::RemoteProbed {
+                name: "studio".to_owned(),
+                result: Ok(RemoteHealth {
+                    protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
+                    status: RemoteStatus::Available,
+                    unreachable: None,
+                }),
+            })
+            .unwrap();
+        // Turn toward `studio` (row 1).
+        press(&mut application, KeyCode::Down);
+        assert_eq!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::TurnOutlook {
+                outlook: Outlook::Remote("studio".to_owned()),
+                catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            }
+        );
+
+        let transition = hear_remotes(&mut application, vec![remote("studio", "fp-2")]);
+        assert_eq!(
+            transition,
+            ApplicationTransition::TurnOutlook {
+                outlook: Outlook::Local,
+                catalog_origins: HashSet::new(),
+            },
+            "Outlook on removed studio returns to Local Landing"
+        );
+        let landing = rendered_application_rows(&application).join("\n");
+        assert!(
+            landing.contains("studio was removed from this machine"),
+            "{landing}"
+        );
+    }
 }

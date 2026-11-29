@@ -1779,3 +1779,57 @@ async fn a_remote_is_asked_for_outlines_no_more_often_than_the_read_interval() {
     drop((watching, updates));
     owed.shutdown().await;
 }
+
+/// Renaming a Remote while `keep_in_view` is actively watching it with owed
+/// Sidekick Reports must not race into `Followed::Unpaired` and lose those
+/// Reports: the watch moves cleanly to the new name and the Sidekick still
+/// receives the completion Report naming the renamed Remote.
+#[tokio::test]
+async fn renaming_a_watched_remote_keeps_owed_reports_alive_without_marking_it_unpaired() {
+    let mut owed = owed("sidekick-remotes-renamed-report", timings()).await;
+    let remote = owed.remote();
+    let (session_id, remote_provider) = owed.begin().await;
+
+    // Wait until the Sidekick's tree actively reads the Remote under its
+    // original name so `keep_in_view(REMOTE)` is live and subscribed to
+    // `pairing_changes`.
+    let (tree, mut updates) = open_tree(&owed.own, owed.sidekick_id).await;
+    listed(tree, &mut updates, &[session_id]).await;
+
+    // Rename the Remote while `keep_in_view` is actively running with owed
+    // Reports.
+    let http = crate::support::loopback_client();
+    http.post(format!(
+        "{}/v1/pairing/remotes/{REMOTE}/name",
+        owed.own.base_url
+    ))
+    .bearer_auth(&owed.own.token)
+    .json(&shaman::protocol::RenameRemoteRequest {
+        name: "desk".to_owned(),
+    })
+    .send()
+    .await
+    .expect("rename the Remote")
+    .error_for_status()
+    .expect("rename succeeds");
+
+    // Settle the Remote Turn after the rename.
+    fixes(&remote, session_id, &remote_provider).await;
+
+    // The Sidekick receives the completion Report naming `desk` — never an
+    // Unpaired loss Report!
+    let rendered = owed
+        .steered("the Sidekick receives the completion Report after the rename")
+        .await;
+    assert!(
+        !rendered.contains("no longer paired"),
+        "renaming must never mark the Remote unpaired: {rendered}"
+    );
+    assert!(
+        rendered.contains("desk") && rendered.contains(FIXED),
+        "the completion Report names the renamed Remote and carries the result: {rendered}"
+    );
+
+    drop(updates);
+    owed.shutdown().await;
+}

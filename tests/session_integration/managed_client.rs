@@ -1361,6 +1361,14 @@ fn fixture_lifecycle_stream()
                     .expect("serialize whether the fixture has been onboarded"),
             )
         }))
+        .chain(stream::once(async move {
+            Ok::<_, Infallible>(
+                Event::default()
+                    .event(shaman::protocol::REMOTES_EVENT)
+                    .json_data(Vec::<shaman::protocol::Remote>::new())
+                    .expect("serialize the fixture's Remotes"),
+            )
+        }))
 }
 
 fn fixture_catalog_events_response(

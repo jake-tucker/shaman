@@ -4436,6 +4436,82 @@ async fn removing_a_remote_withdraws_its_peer_record_without_revoking_it() {
     pair.shutdown().await;
 }
 
+/// Every Client of a Server hears its Remotes change, whichever Client
+/// changes them and with nothing asked: one renamed, removed and paired
+/// again by another Client of the same Server is listed anew each time, and
+/// a removed Remote's catalog stream ends rather than being tried again as
+/// though the Remote were only out of reach.
+#[tokio::test]
+async fn a_remote_renamed_removed_and_paired_by_one_client_is_told_to_another() {
+    let pair = paired_servers("remotes-told").await;
+    let mut watching = ManagedClient::connect(pair.connecting_client_config.clone())
+        .await
+        .expect("attach a second Client to the connecting Server");
+    assert_eq!(
+        support::next_remote_names(&mut watching).await,
+        ["workstation"],
+        "a Client connecting is told the Remotes as they stand"
+    );
+
+    pair.connecting_client
+        .rename_remote("workstation", "studio")
+        .await
+        .expect("rename the Remote from the other Client");
+    assert_eq!(support::next_remote_names(&mut watching).await, ["studio"]);
+
+    let studio = watching.outlook(Outlook::Remote("studio".to_owned()));
+    let mut catalog = studio.subscribe_catalog();
+    assert!(matches!(
+        timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
+            .await
+            .expect("the renamed Remote's catalog is read under its new name"),
+        Some(ManagedEvent::SessionCatalogReconciled(_))
+    ));
+
+    pair.connecting_client
+        .remove_remote("studio")
+        .await
+        .expect("remove the Remote from the other Client");
+    assert!(
+        support::next_remote_names(&mut watching).await.is_empty(),
+        "the removal is told to every Client"
+    );
+    let ended = timeout(PROGRESS_DEADLINE, async {
+        let mut recovering = 0;
+        loop {
+            match next_session_catalog_event(&mut catalog).await {
+                Some(ManagedEvent::Recovering(_)) => recovering += 1,
+                Some(ManagedEvent::RemoteRemoved) => return recovering,
+                Some(event) => panic!("a removed Remote's catalog says {event:?}"),
+                None => panic!("the catalog ended without saying its Remote was removed"),
+            }
+        }
+    })
+    .await
+    .expect("the removed Remote's catalog ends rather than retrying");
+    assert!(
+        ended <= 1,
+        "the Remote is tried no more once the Server says it holds it no longer"
+    );
+    assert!(
+        timeout(PROGRESS_DEADLINE, catalog.next())
+            .await
+            .expect("the stream has ended")
+            .is_none(),
+        "nothing follows the removal"
+    );
+
+    pair_again(&pair, "workstation").await;
+    assert_eq!(
+        support::next_remote_names(&mut watching).await,
+        ["workstation"],
+        "a Remote paired from one Client shows in another"
+    );
+
+    drop((catalog, studio, watching));
+    pair.shutdown().await;
+}
+
 /// A Remote's Icon is the local Server's own word for it, kept beside its
 /// name: it is listed from then on and survives in the record, and a name
 /// the Catalog does not carry or a Remote never paired is refused.
@@ -6284,7 +6360,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6309,10 +6385,12 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::Relays(_),
                 ManagedEvent::ServingListener(ListenerState::Off),
                 ManagedEvent::Onboarded(true),
-            ]
+                ManagedEvent::Remotes(remotes),
+            ] if remotes.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
-         Serving listener stands, and whether it has been onboarded: {lifecycle:?}"
+         Serving listener stands, whether it has been onboarded, and the Remotes it is paired \
+         with: {lifecycle:?}"
     );
     assert!(
         timeout(Duration::from_millis(1_100), client.next())

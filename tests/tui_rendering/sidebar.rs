@@ -10909,3 +10909,165 @@ fn the_pointer_walks_the_menu_as_the_arrows_do() {
     let items = menu_items(&application, anchor);
     assert!(items[2].contains("confirm"), "{items:?}");
 }
+
+/// What the Client's own Server says of its Remotes, as any Client or
+/// command changes them.
+fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> ApplicationTransition {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(remotes)))
+        .expect("take the Server's Remotes")
+}
+
+/// A Remote another Client pairs joins Everywhere with no relaunch and is
+/// asked for its Sessions, and one another Client removes takes its rows and
+/// its catalog stream with it; nothing is said of either, the Outlook being
+/// this machine's own.
+#[test]
+fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsaid() {
+    let workspace = workspace_dir();
+    let foreign_workspace = workspace.path().join("studio-work");
+    let (mut application, _) = everywhere_with_studio(
+        workspace.path(),
+        Vec::new(),
+        vec![listed("Studio work", &foreign_workspace, 2, now())],
+    );
+    let studio = remote("studio", RemoteStatus::Available);
+    let laptop = remote("laptop", RemoteStatus::Available);
+    assert_eq!(
+        hear_remotes(&mut application, vec![studio.clone()]),
+        ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: std::collections::HashSet::from([Outlook::Remote(
+                "studio".to_owned()
+            )]),
+            requests: Vec::new(),
+        },
+        "a Remote listed already is asked nothing more"
+    );
+
+    let ApplicationTransition::ReconcileCatalogOrigins {
+        catalog_origins,
+        requests,
+    } = hear_remotes(&mut application, vec![studio, laptop.clone()])
+    else {
+        panic!("a Remote gained is followed and listed");
+    };
+    assert_eq!(
+        catalog_origins,
+        std::collections::HashSet::from([
+            Outlook::Remote("studio".to_owned()),
+            Outlook::Remote("laptop".to_owned()),
+        ])
+    );
+    let [request] = requests.as_slice() else {
+        panic!("only the Remote gained is asked for its Sessions: {requests:?}");
+    };
+    assert_eq!(request.outlook(), &Outlook::Remote("laptop".to_owned()));
+    application
+        .handle_event(ApplicationEvent::SessionsListed {
+            request: request.clone(),
+            sessions: vec![listed(
+                "Laptop work",
+                &workspace.path().join("laptop"),
+                3,
+                now(),
+            )],
+        })
+        .expect("take the laptop's Sessions");
+    let both = rendered_application_rows_at(&application, WIDE, 24).join("\n");
+    assert!(both.contains("Laptop work"), "{both}");
+    assert!(both.contains("Studio work"), "{both}");
+
+    assert_eq!(
+        hear_remotes(&mut application, vec![laptop]),
+        ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: std::collections::HashSet::from([Outlook::Remote(
+                "laptop".to_owned()
+            )]),
+            requests: Vec::new(),
+        },
+        "the removed Remote's catalog stream is let go"
+    );
+    let after = rendered_application_rows_at(&application, WIDE, 24).join("\n");
+    assert!(!after.contains("Studio work"), "its rows leave: {after}");
+    assert!(after.contains("Laptop work"), "{after}");
+    assert!(!after.contains("was removed"), "nothing is said: {after}");
+}
+
+/// A Remote renamed while Everywhere lists it keeps its Sidebar rows in place
+/// under its new name and switches its catalog stream to the new name.
+#[test]
+fn a_remote_renamed_in_everywhere_rekeys_its_sidebar_rows_in_place() {
+    let workspace = workspace_dir();
+    let foreign_workspace = workspace.path().join("studio-work");
+    let (mut application, _) = everywhere_with_studio(
+        workspace.path(),
+        Vec::new(),
+        vec![listed("Studio work", &foreign_workspace, 2, now())],
+    );
+    let studio = remote("studio", RemoteStatus::Available);
+    hear_remotes(&mut application, vec![studio.clone()]);
+
+    let mut desk = studio;
+    desk.name = "desk".to_owned();
+    assert_eq!(
+        hear_remotes(&mut application, vec![desk]),
+        ApplicationTransition::ReconcileCatalogOrigins {
+            catalog_origins: std::collections::HashSet::from([Outlook::Remote("desk".to_owned())]),
+            requests: Vec::new(),
+        },
+        "the catalog stream switches to the new name and the re-keyed rows stand"
+    );
+    let shown = rendered_application_rows_at(&application, WIDE, 24).join("\n");
+    assert!(shown.contains("Studio work"), "{shown}");
+    assert!(shown.contains("desk ·"), "{shown}");
+    assert!(!shown.contains("studio ·"), "{shown}");
+}
+
+/// A background Remote listed under Everywhere that emits `RemoteRemoved`
+/// before `ManagedEvent::Remotes` arrives has its event accepted and its
+/// Unreachable recovery state cleared immediately.
+#[test]
+fn a_background_everywhere_remote_removed_event_clears_recovery_before_remotes_push() {
+    let workspace = workspace_dir();
+    let foreign_workspace = workspace.path().join("studio-work");
+    let (mut application, _) = everywhere_with_studio(
+        workspace.path(),
+        Vec::new(),
+        vec![listed("Studio work", &foreign_workspace, 2, now())],
+    );
+    let studio_outlook = Outlook::Remote("studio".to_owned());
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio_outlook.clone(),
+            event: ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(250),
+                unreachable: None,
+            }),
+        })
+        .unwrap();
+    application
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(
+            studio_outlook.clone(),
+        ))
+        .unwrap();
+    assert!(
+        rendered_application_rows_at(&application, WIDE, 24)
+            .join("\n")
+            .contains("unreachable"),
+        "the recovering background Remote shows as unreachable"
+    );
+
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio_outlook,
+            event: ManagedEvent::RemoteRemoved,
+        })
+        .unwrap();
+    assert!(
+        !rendered_application_rows_at(&application, WIDE, 24)
+            .join("\n")
+            .contains("unreachable"),
+        "RemoteRemoved on a background Everywhere Remote clears recovery before Remotes arrives"
+    );
+}
