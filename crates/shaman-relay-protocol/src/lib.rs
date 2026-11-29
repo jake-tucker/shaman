@@ -6,6 +6,10 @@
 //! and names its identity key, the Relay chooses a version and challenges it
 //! to prove that key for that Relay alone, and from then on the Server is
 //! known by the key alone (ADR-0048). Every message is one JSON text frame.
+//! The Server names the [`fingerprint`] of that key in the
+//! [`SERVER_FINGERPRINT_HEADER`] of the request that opens the WebSocket, so
+//! a Relay spread over many processes can tell where the connection belongs
+//! before it is open (ADR-0090).
 //!
 //! A Server that Serves through the Relay waits on one connection to be
 //! reached there. Another Server under the same Account asks, on a connection
@@ -46,6 +50,14 @@ pub use shaman_relay_address::canonical_address;
 
 /// Where beneath a Relay's address a Server opens its WebSocket.
 pub const ENDPOINT_PATH: &str = "/connect";
+
+/// The request header a Server names the [`fingerprint`] of its identity key
+/// in as it opens a connection at [`ENDPOINT_PATH`], so that a Relay spread
+/// over Accounts can send the connection to its Account before it is open,
+/// since a WebSocket cannot be moved once it is (ADR-0090). It is unproven as
+/// it arrives: a Relay refuses a connection whose header is missing, or names
+/// any fingerprint but that of the key the Server says hello with.
+pub const SERVER_FINGERPRINT_HEADER: &str = "shaman-server-fingerprint";
 
 /// The most bytes one message of this protocol runs to, and so the most
 /// either side reads of one, or holds of what it has yet to send.

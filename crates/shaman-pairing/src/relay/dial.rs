@@ -8,8 +8,8 @@ use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use reqwest::header;
 use shaman_relay_protocol::{
-    self as relay_protocol, Bytes, ENDPOINT_PATH, MAX_MESSAGE_LEN, Refusal, RelayMessage, SPOKEN,
-    ServerMessage, Side,
+    self as relay_protocol, Bytes, ENDPOINT_PATH, MAX_MESSAGE_LEN, Refusal, RelayMessage,
+    SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, Side,
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -122,10 +122,12 @@ impl Dialer {
             Err(_) => return Err(unusable()),
         };
         let key = signer.public_key().to_vec();
-        let mut conversation =
-            tokio::time::timeout(answer_timeout, self.websocket(address, answer_timeout))
-                .await
-                .map_err(|_| unanswered())??;
+        let mut conversation = tokio::time::timeout(
+            answer_timeout,
+            self.websocket(address, &key, answer_timeout),
+        )
+        .await
+        .map_err(|_| unanswered())??;
         conversation
             .say(&ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
@@ -199,16 +201,22 @@ impl Dialer {
 
     /// Opens a WebSocket to the Relay at `address` by upgrading an HTTP
     /// request, so it goes wherever the HTTP client's proxy and trust send
-    /// it.
+    /// it, naming the fingerprint of `identity_key`, the key the Server says
+    /// hello with, for a Relay to tell by where the connection belongs.
     async fn websocket(
         &self,
         address: &str,
+        identity_key: &[u8],
         send_timeout: Duration,
     ) -> std::result::Result<Conversation, DialFailure> {
         let key = tungstenite::handshake::client::generate_key();
         let response = self
             .http(address)
             .get(format!("{address}{ENDPOINT_PATH}"))
+            .header(
+                SERVER_FINGERPRINT_HEADER,
+                relay_protocol::fingerprint(identity_key),
+            )
             .header(header::CONNECTION, "Upgrade")
             .header(header::UPGRADE, "websocket")
             .header(header::SEC_WEBSOCKET_VERSION, "13")

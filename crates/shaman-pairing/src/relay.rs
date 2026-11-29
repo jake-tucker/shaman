@@ -1319,7 +1319,10 @@ mod tests {
     use shaman_relay::{Admission, AdmissionRule, RelayConfig, ScriptedProvider};
     use shaman_relay_protocol::SPOKEN;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{self, Message},
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1621,6 +1624,36 @@ mod tests {
         );
     }
 
+    /// A connection to a Relay names the fingerprint of the key it proves
+    /// there as it opens, for a Relay spread over Accounts to tell by where
+    /// the connection belongs (ADR-0090).
+    #[tokio::test]
+    async fn a_connection_names_the_fingerprint_of_the_key_it_proves_as_it_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let material = IdentityMaterial::fresh();
+        let fingerprint = relay_protocol::fingerprint(material.signer.public_key());
+        let relays = RelayClient::new(
+            directory.path(),
+            Arc::new(GivenIdentity(material)),
+            RelayClientTimings {
+                answer_timeout: Duration::from_millis(200),
+            },
+            Unattached,
+        )
+        .unwrap();
+        let mut relay = proving_relay().await;
+        relays.add(&relay.address, |_| ()).unwrap();
+        relay.release.notify_one();
+        // The stand-in never answers the login, which fails once the answer
+        // timeout is out; how the connection opened is all this asks.
+        let _ = relays.log_in(&relay.address, false, |_| ()).await;
+        let named = tokio::time::timeout(STALLED, relay.named.recv())
+            .await
+            .expect("the client opened a connection to the stand-in")
+            .expect("the stand-in is still listening");
+        assert_eq!(named, Some(fingerprint));
+    }
+
     /// What a Server's Serving layer stores on an entry survives every write
     /// a client that knows nothing of it makes, as does whatever a later
     /// Shaman adds.
@@ -1723,10 +1756,11 @@ mod tests {
     /// Account, without looking at its proof — saying it has the proof, and
     /// holding its answer until it is released — and tells the test the
     /// first thing each Server says once proven, `None` where it says nothing
-    /// more.
+    /// more, and the fingerprint each connection named as it opened.
     struct ProvingRelay {
         address: String,
         heard: tokio::sync::mpsc::UnboundedReceiver<Option<ServerMessage>>,
+        named: tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
         /// Says the stand-in has a Server's proof, and holds its answer.
         proving: Arc<tokio::sync::Notify>,
         /// Releases the answer held.
@@ -1739,16 +1773,33 @@ mod tests {
             .unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (heard, hearing) = tokio::sync::mpsc::unbounded_channel();
+        let (naming, named) = tokio::sync::mpsc::unbounded_channel();
         let proving = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let relay = address.clone();
         let (proved, released) = (proving.clone(), release.clone());
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let (heard, relay) = (heard.clone(), relay.clone());
+                let (heard, naming, relay) = (heard.clone(), naming.clone(), relay.clone());
                 let (proved, released) = (proved.clone(), released.clone());
                 tokio::spawn(async move {
-                    let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+                    // The refusal tungstenite's callback may answer is the
+                    // HTTP response it sends as is; this one refuses nothing.
+                    #[allow(clippy::result_large_err)]
+                    let opened = tokio_tungstenite::accept_hdr_async(
+                        socket,
+                        |request: &tungstenite::handshake::server::Request,
+                         response: tungstenite::handshake::server::Response| {
+                            let fingerprint = request
+                                .headers()
+                                .get(relay_protocol::SERVER_FINGERPRINT_HEADER)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned);
+                            let _ = naming.send(fingerprint);
+                            Ok(response)
+                        },
+                    );
+                    let Ok(mut socket) = opened.await else {
                         return;
                     };
                     let said = |message: RelayMessage| {
@@ -1786,6 +1837,7 @@ mod tests {
         ProvingRelay {
             address,
             heard: hearing,
+            named,
             proving,
             release,
         }
