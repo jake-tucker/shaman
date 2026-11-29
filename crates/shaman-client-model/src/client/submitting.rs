@@ -292,15 +292,13 @@ impl ClientModel {
             .filter(|prepared| prepared.ready)
             .cloned();
         if let Some(prepared) = prepared {
-            return ClientTransition::CreateSession(self.submissions.ask_creation(
-                CreateSessionRequest {
-                    session_id: self.claimed_session_id(),
-                    preparation_id: Some(prepared.id),
-                    agent_selection: self.landing_agent_selection().cloned(),
-                    execution_directory: prepared.destination,
-                    prompt,
-                },
-            ));
+            return ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
+                session_id: self.claimed_session_id(),
+                preparation_id: Some(prepared.id),
+                agent_selection: self.landing_agent_selection().cloned(),
+                execution_directory: prepared.destination,
+                prompt,
+            }));
         }
         if let Some(intent) = &landing.new_worktree {
             // The intent is asked as it stands with the Prompt written into
@@ -331,13 +329,21 @@ impl ClientModel {
             self.say("Choose a working copy before starting a session");
             return ClientTransition::Continue;
         };
-        ClientTransition::CreateSession(self.submissions.ask_creation(CreateSessionRequest {
+        ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
             session_id: self.claimed_session_id(),
             preparation_id: None,
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
         }))
+    }
+
+    /// Asks for the Session `request` asks for, of the Server the Client is
+    /// turned toward, remembering it to ask again where the run asking it
+    /// ends before it is answered.
+    fn ask_creation(&mut self, request: CreateSessionRequest) -> CreateSessionRequest {
+        let outlook = self.outlook.clone();
+        self.submissions.ask_creation(request, &outlook)
     }
 
     /// The identity the Session a claim asks for is to have: the claim's own,
@@ -382,7 +388,7 @@ impl ClientModel {
             .clone();
         self.submissions.begin_creating();
         (
-            ClientTransition::CreateSession(self.submissions.ask_creation(CreateSessionRequest {
+            ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(id),
                 agent_selection: self.landing_agent_selection().cloned(),

@@ -221,19 +221,11 @@ pub(crate) struct PendingSubmission {
 #[derive(Clone, Debug)]
 struct CreationAsked {
     request: CreateSessionRequest,
-    /// Whether this machine's Server went before it answered, so that the
-    /// next reading of its catalog says whether it began the Session.
+    /// The Server asked.
+    origin: Outlook,
+    /// Whether the run that asked it ended before it was answered, so that it
+    /// is asked again of the Server that answers next.
     cut_off: bool,
-}
-
-/// What a creation cut off by its Server's going came to, once that Server's
-/// catalog has been read again.
-#[derive(Clone, Debug)]
-pub(crate) enum CutOffCreation {
-    /// The Server holds the Session: asking again answers with it.
-    Held(CreateSessionRequest),
-    /// The Server does not: the Prompt that asked for it is refused.
-    NotBegun(PromptId),
 }
 
 /// A Worktree preparation a Prompt on its way waits on, as it was asked: the
@@ -502,7 +494,11 @@ impl Submissions {
 
     /// The Prompt on its way asks for the Session `request` asks for, and
     /// answers that request to ask.
-    pub(crate) fn ask_creation(&mut self, request: CreateSessionRequest) -> CreateSessionRequest {
+    pub(crate) fn ask_creation(
+        &mut self,
+        request: CreateSessionRequest,
+        origin: &Outlook,
+    ) -> CreateSessionRequest {
         if let Some(pending) = self
             .pending
             .as_mut()
@@ -510,15 +506,18 @@ impl Submissions {
         {
             pending.creation = Some(CreationAsked {
                 request: request.clone(),
+                origin: origin.clone(),
                 cut_off: false,
             });
         }
         request
     }
 
-    /// This machine's Server went with the Session the Prompt on its way asked
-    /// for unanswered, where it did: whether it began the Session is read
-    /// from its catalog when it next answers.
+    /// The run that asked for the Session the Prompt on its way asked for
+    /// ended before it was answered, where it did: it is asked again of the
+    /// Server that answers next. The request carries the identity the Session
+    /// is to have, so asking again begins no second Session: a Server that
+    /// began it answers with it.
     pub(crate) fn cut_off_creation(&mut self) {
         if let Some(asked) = self
             .pending
@@ -531,18 +530,20 @@ impl Submissions {
         }
     }
 
-    /// What the creation cut off came to, by the Sessions `held` this
-    /// machine's Server's catalog now lists, where one was cut off.
-    pub(crate) fn judge_cut_off_creation(&mut self, held: &[SessionId]) -> Option<CutOffCreation> {
-        let pending = self.pending.as_mut()?;
-        let asked = pending.creation.as_mut().filter(|asked| asked.cut_off)?;
+    /// The Session the Prompt on its way asked for of `outlook`, cut off as
+    /// the run that asked it ended, to ask again now that its Server answers.
+    pub(crate) fn ask_cut_off_creation_again(
+        &mut self,
+        outlook: &Outlook,
+    ) -> Option<CreateSessionRequest> {
+        let asked = self
+            .pending
+            .as_mut()?
+            .creation
+            .as_mut()
+            .filter(|asked| asked.cut_off && asked.origin == *outlook)?;
         asked.cut_off = false;
-        let session_id = asked.request.session_id?;
-        Some(if held.contains(&session_id) {
-            CutOffCreation::Held(asked.request.clone())
-        } else {
-            CutOffCreation::NotBegun(pending.prompt.id)
-        })
+        Some(asked.request.clone())
     }
 
     /// The Prompt on its way waits on the preparation `attempt`, asked of

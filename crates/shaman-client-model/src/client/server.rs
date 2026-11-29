@@ -21,10 +21,6 @@ use crate::{
 /// now answering does not hold, the Server it was read from having gone.
 const NOT_HELD: &str = "Session ended because the server now running does not hold it";
 
-/// Why the Session a claim asked for of this machine's Server, which went before
-/// answering and did not begin it, was not created.
-pub(crate) const CREATION_CUT_OFF: &str = "Shaman's server stopped before it began the session";
-
 impl ClientModel {
     /// Notes that this Client asked for a new instance of its own Server, as
     /// a start after a Manual stop or a Restart asks: the next to answer is
@@ -187,35 +183,15 @@ impl ClientModel {
                 {
                     news.take_ending(self.session_missing(session_id));
                 }
-                if lifecycle_origin == &Outlook::Local {
-                    self.judge_cut_off_creation(&snapshot.session_ids, &mut news);
-                }
             }
             _ => {}
         }
         news
     }
 
-    /// The Session a claim asked for of this machine's Server, which went
-    /// before it answered, judged by that Server's catalog, `held`: where the
-    /// Server began it, the same creation is asked again, which its identity
-    /// makes an ask for the Session already begun, answered as any creation
-    /// is; where it did not, the claim is refused, its retry the reader's to
-    /// ask, so a Session that may have begun is never begun twice unasked.
-    fn judge_cut_off_creation(&mut self, held: &[shaman_protocol::SessionId], news: &mut Applied) {
-        match self.submissions.judge_cut_off_creation(held) {
-            Some(crate::submission::CutOffCreation::Held(request)) => {
-                news.transition = ClientTransition::CreateSession(request);
-            }
-            Some(crate::submission::CutOffCreation::NotBegun(prompt_id)) => {
-                news.released = self.refuse_creation(prompt_id, CREATION_CUT_OFF.to_owned(), false);
-            }
-            None => {}
-        }
-    }
-
     /// The Client's own Server answers, as `news` says it did. What was asked
-    /// of it and cut off as it went is asked again, and what was judged
+    /// of it and cut off as it went is asked again, a Worktree preparation or
+    /// the Session a claim asked for as a run ended, and what was judged
     /// while it was away is judged now that it is known whether it is the
     /// instance that went.
     fn take_own_server_answering(&mut self, news: &mut Applied) {
@@ -250,6 +226,11 @@ impl ClientModel {
                     request,
                 },
             );
+        if news.transition == ClientTransition::Continue
+            && let Some(request) = self.submissions.ask_cut_off_creation_again(&self.outlook)
+        {
+            news.transition = ClientTransition::CreateSession(request);
+        }
     }
 
     /// The Client's own Server answers as another instance than the one last

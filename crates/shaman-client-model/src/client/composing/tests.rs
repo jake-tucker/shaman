@@ -236,55 +236,30 @@ fn a_creation_carries_the_claims_identity() {
     );
 }
 
-/// This machine's Server's catalog, read again, holding `held`.
-fn reconciled(held: Vec<shaman_protocol::SessionId>) -> crate::events::ManagedEvent {
-    crate::events::ManagedEvent::SessionCatalogReconciled(shaman_protocol::SessionCatalogSnapshot {
-        workspace_paths: Default::default(),
-        revision: shaman_protocol::SessionCatalogRevision::INITIAL,
-        session_ids: held,
-        checkout_states: Vec::new(),
-    })
-}
-
 #[test]
-fn a_creation_its_server_went_before_answering_is_asked_again_where_that_server_began_it() {
+fn a_creation_the_run_ended_before_answering_is_asked_again_as_the_next_runs_server_answers() {
     let (mut model, request) = claiming();
-    model.note_own_server_lost();
-    let applied = crate::fixtures::own_lifecycle(
-        &mut model,
-        reconciled(vec![request.session_id.expect("an identity")]),
-    );
+    model.note_run_ended();
+    let applied =
+        crate::fixtures::own_server_answers(&mut model, shaman_protocol::SessionId::new());
     assert_eq!(
         applied.transition,
         crate::entrance::ClientTransition::CreateSession(request),
-        "the same creation, which answers with the Session begun"
+        "the same creation, by the claim's identity, so a Session already begun answers"
     );
-    assert!(model.provisional().is_some_and(|claim| !claim.refused()));
-}
-
-#[test]
-fn a_creation_its_server_went_before_answering_is_refused_where_that_server_did_not_begin_it() {
-    let (mut model, _) = claiming();
-    model.note_own_server_lost();
-    let applied = crate::fixtures::own_lifecycle(&mut model, reconciled(Vec::new()));
+    let again = crate::fixtures::own_server_answers(&mut model, shaman_protocol::SessionId::new());
     assert_eq!(
-        applied.transition,
-        crate::entrance::ClientTransition::Continue
+        again.transition,
+        crate::entrance::ClientTransition::Continue,
+        "asked once"
     );
-    assert!(matches!(
-        model.provisional().map(crate::submission::ProvisionalSession::state),
-        Some(crate::submission::ClaimState::Refused { error }) if error == super::super::server::CREATION_CUT_OFF
-    ));
-    assert_eq!(model.composer_button(false), button(ComposerAct::Retry));
 }
 
 #[test]
-fn a_catalog_read_with_no_creation_cut_off_asks_nothing_again() {
-    let (mut model, request) = claiming();
-    let applied = crate::fixtures::own_lifecycle(
-        &mut model,
-        reconciled(vec![request.session_id.expect("an identity")]),
-    );
+fn a_server_lost_with_its_client_still_running_asks_no_creation_again() {
+    // The TUI's requests outlive the loss and are answered, a refusal among the answers.
+    let (mut model, _) = claiming();
+    let applied = crate::fixtures::replace_own_server(&mut model);
     assert_eq!(
         applied.transition,
         crate::entrance::ClientTransition::Continue
