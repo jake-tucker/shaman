@@ -3109,7 +3109,7 @@ fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect,
         } else {
             Vec::new()
         },
-        current: &state.workspace.id,
+        current: &state.model.landing().workspace().id,
         show_icons: state.settings().appearance.show_icons,
     };
     // Each directory's row is recorded where it is drawn, so a press lands on
@@ -6705,86 +6705,87 @@ impl ExecutionReading {
 /// cannot be read wears, and the Spinner of a resolution still in flight are
 /// not choices.
 fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<ExecutionReading> {
-    // A Workspace whose Server has yet to answer for it is named with the
-    // Spinner a reading on its way carries, where its Checkout State will
-    // stand: the Worktree, Checkout State, and subdirectory the client holds
-    // are the Workspace being left's, and the chosen one's are not known yet.
-    if let Some(workspace) = state.resolving_workspace() {
-        let spinner = format!(" · {}", spinner::frame(state.spinner_frame / 3));
-        let mut readings =
-            workspace_readings(state, workspace, width.saturating_sub(spinner.width()));
-        readings.push(ExecutionReading::inert(spinner));
-        return readings;
-    }
-    let worktree_intent = || {
-        ExecutionReading::pressable(
-            icon_label(show_icons, shaman_icons::WORKTREE, "New worktree on submit"),
-            SemanticCommandId::WorktreeList,
-        )
-    };
+    use shaman_client_model::landing::LandingReading;
+    // Each reading after the Workspace is parted from the one before by a dot;
+    // what each says and which are ways in is the model's.
+    let mut remote = None;
+    let mut workspace = None;
     let mut trailing = Vec::new();
-    match state.execution_directory.as_deref() {
-        Some(_) => {
-            if matches!(
-                state.execution_status,
-                crate::protocol::ExecutionDirectoryStatus::Unavailable { .. }
-            ) {
-                trailing.push(ExecutionReading::inert(" · unavailable"));
+    for reading in state.model.landing_readings(state.resolving_workspace()) {
+        let press = reading.press();
+        let said = |text: String| match press {
+            Some(press) => ExecutionReading::pressable(text, press),
+            None => ExecutionReading::inert(text),
+        };
+        match reading {
+            LandingReading::Remote(name) => {
+                remote = Some(said(icon_label(
+                    show_icons,
+                    remote_glyph(state, name),
+                    name,
+                )));
             }
-            // What the next Session would begin on, said exactly as a
-            // Sidebar row says it, and live: the catalog's reading
-            // stands in front of the one the resolution carried. One that
-            // could not be read is only marked so, which is not a choice.
-            if let Some(checkout) = state
-                .execution_checkout_state()
-                .and_then(CheckoutStateReading::of)
-            {
-                let context = checkout.context(show_icons);
+            LandingReading::Workspace {
+                workspace: chosen,
+                label,
+            } => workspace = Some((chosen, label, press)),
+            // A Workspace whose Server has yet to answer for it is named with
+            // the Spinner a reading on its way carries, where its Checkout
+            // State will stand.
+            LandingReading::Resolving => trailing.push(ExecutionReading::inert(format!(
+                " · {}",
+                spinner::frame(state.spinner_frame / 3)
+            ))),
+            LandingReading::Unavailable => trailing.push(ExecutionReading::inert(" · unavailable")),
+            LandingReading::Checkout(checkout) => {
                 trailing.push(ExecutionReading::inert(" · "));
-                trailing.push(match checkout.revision {
-                    Some(_) => {
-                        ExecutionReading::pressable(context, SemanticCommandId::WorktreeList)
-                    }
-                    None => ExecutionReading::inert(context),
-                });
+                trailing.push(said(checkout.context(show_icons)));
             }
-            if let Some(path) = state.execution_subdirectory() {
+            LandingReading::Subdirectory(path) => {
                 trailing.push(ExecutionReading::inert(" · "));
-                trailing.push(ExecutionReading::pressable(
-                    icon_label(show_icons, NF_FA_FOLDER_TREE, &path),
-                    SemanticCommandId::WorkspaceBrowse,
-                ));
+                trailing.push(said(icon_label(show_icons, NF_FA_FOLDER_TREE, &path)));
             }
-            // A pending intent is only ever said where there is a
-            // Repository to make it in, and only until it has been carried
-            // out: a Worktree already made is said by the path above and the
-            // Checkout State beside it.
-            if state.new_worktree.is_some()
-                && state.workspace.repository.is_some()
-                && !state.intent_already_prepared()
-            {
+            LandingReading::WorktreeIntent => {
                 trailing.push(ExecutionReading::inert(" · "));
-                trailing.push(worktree_intent());
+                trailing.push(said(icon_label(
+                    show_icons,
+                    shaman_icons::WORKTREE,
+                    "New worktree on submit",
+                )));
             }
-        }
-        None => {
-            trailing.push(ExecutionReading::inert(" · "));
-            trailing.push(if state.new_worktree.is_some() {
-                worktree_intent()
-            } else {
-                ExecutionReading::inert("Choose a working copy to start a session")
-            });
+            LandingReading::ChooseWorkingCopy => {
+                trailing.push(ExecutionReading::inert(" · "));
+                trailing.push(said("Choose a working copy to start a session".to_owned()));
+            }
         }
     }
     let trailing_width = trailing
         .iter()
         .map(|reading| reading.text.width())
         .sum::<usize>();
-    let mut readings = workspace_readings(
-        state,
-        &state.workspace,
-        width.saturating_sub(trailing_width),
-    );
+    let mut readings = Vec::new();
+    let mut budget = width.saturating_sub(trailing_width);
+    if let Some(remote) = remote {
+        budget = budget.saturating_sub(remote.text.width() + " · ".width());
+        readings.push(remote);
+        readings.push(ExecutionReading::inert(" · "));
+    }
+    if let Some((workspace, label, press)) = workspace {
+        let icon = workspace
+            .icon
+            .as_deref()
+            .and_then(shaman_icons::glyph)
+            .unwrap_or(shaman_icons::FOLDER);
+        let path_budget = budget
+            .saturating_sub(icon_label(show_icons, icon, "").width())
+            .max(1);
+        let path = truncate_from_left_to_width(&label, path_budget);
+        let text = icon_label(show_icons, icon, &path);
+        readings.push(match press {
+            Some(press) => ExecutionReading::pressable(text, press),
+            None => ExecutionReading::inert(text),
+        });
+    }
     readings.extend(trailing);
     readings
 }
@@ -8785,52 +8786,6 @@ fn connection_status_text(state: &TuiState, detail: ResponsiveDetail) -> String 
 /// the plain monitor where none was.
 fn remote_glyph(state: &TuiState, name: &str) -> char {
     state.remote_icon(name).unwrap_or(shaman_icons::MONITOR)
-}
-
-/// The Workspace an execution context names: its Remote, when it has one, and
-/// its path, cut from the left to fit `width`. The path always keeps at least
-/// the marker saying it was cut. The Workspace is a way into the Workspace
-/// Picker, and the Remote beside it into `/connect`, which turns the Outlook
-/// toward another.
-fn workspace_readings(
-    state: &TuiState,
-    workspace: &crate::protocol::Workspace,
-    width: usize,
-) -> Vec<ExecutionReading> {
-    let show_icons = state.settings().appearance.show_icons;
-    let remote = state
-        .model
-        .outlook()
-        .remote_name()
-        .map(|remote| icon_label(show_icons, remote_glyph(state, remote), remote))
-        .unwrap_or_default();
-    let separator = if remote.is_empty() { "" } else { " · " };
-    let workspace_icon = workspace
-        .icon
-        .as_deref()
-        .and_then(shaman_icons::glyph)
-        .unwrap_or(shaman_icons::FOLDER);
-    let path_budget = width
-        .saturating_sub(remote.width() + separator.width())
-        .saturating_sub(icon_label(show_icons, workspace_icon, "").width())
-        .max(1);
-    let path = truncate_from_left_to_width(
-        &state.workspace_label(state.model.outlook(), &workspace.path),
-        path_budget,
-    );
-    let mut readings = Vec::new();
-    if !remote.is_empty() {
-        readings.push(ExecutionReading::pressable(
-            remote,
-            SemanticCommandId::ConnectOpen,
-        ));
-        readings.push(ExecutionReading::inert(separator));
-    }
-    readings.push(ExecutionReading::pressable(
-        icon_label(show_icons, workspace_icon, &path),
-        SemanticCommandId::WorkspaceList,
-    ));
-    readings
 }
 
 fn centered_rect(area: Rect, preferred_width: u16, preferred_height: u16) -> Rect {

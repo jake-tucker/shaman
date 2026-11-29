@@ -118,6 +118,8 @@ pub struct ClientModel {
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
+    /// Where the Landing stands, on each Server the Client is turned toward.
+    pub(crate) landing: crate::landing::Landing,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -128,7 +130,9 @@ impl ClientModel {
     /// The model of a Client turned toward its own Server and standing in
     /// `current_workspace`, which has heard nothing from it yet.
     pub fn new(current_workspace: impl Into<Workspace>) -> Self {
+        let current_workspace = current_workspace.into();
         Self {
+            landing: crate::landing::Landing::at(current_workspace.path.clone()),
             outlook: Outlook::default(),
             connection: Connection::default(),
             open: OpenSession::default(),

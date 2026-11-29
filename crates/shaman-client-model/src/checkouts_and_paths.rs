@@ -132,7 +132,7 @@ pub fn workspace_name(workspace: &Path) -> String {
 /// `None` where that could not be read and is then marked unavailable. A
 /// Session's reading and a Directory Browser row's both come to this, so they
 /// are drawn by one hand.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckoutStateReading<'a> {
     pub kind: CheckoutKind,
     pub revision: Option<&'a CheckoutRevision>,

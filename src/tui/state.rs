@@ -33,21 +33,20 @@ use shaman_client_model::{
     keys::{InterruptTarget, Moment, QueuedPromptStep},
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
-    submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared},
+    submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure},
     view::{PressedUnit, SessionView, UnitPress},
 };
 
 use crate::{
     protocol::{
-        Activity, ActivityId, AdmitPromptRequest, AfterWorktreeCreation, AgentSelection,
-        AgentSelectionOperationId, ApprovalId, AttachmentId, CreateSessionRequest,
-        EffectiveSettings, ListenerState, MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook,
-        PromptDelivery, PromptId, QuestionnaireId, RelayState, ResolveWorkspaceRequest,
-        SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
-        SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog, SkillCatalogRequest,
-        TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
-        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
-        settings::SettingChoiceSurface,
+        Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
+        ApprovalId, AttachmentId, CreateSessionRequest, EffectiveSettings, ListenerState,
+        MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId,
+        QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode, SessionId,
+        SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SettingsDiagnostic,
+        SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy, UnreachableReason,
+        UpdateAgentSelectionRequest, UsageMetricsBreakdown, UsageMetricsModelView, Workspace,
+        WorkspaceId, one_line_title, settings::SettingChoiceSurface,
     },
     provider::built_in_providers,
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
@@ -465,45 +464,6 @@ struct LedOpening {
 }
 
 #[derive(Clone, Debug)]
-struct RememberedExecutionContext {
-    directory: Option<PathBuf>,
-    status: crate::protocol::ExecutionDirectoryStatus,
-}
-
-/// What one Outlook's own Server last said about the Worktree the next Session
-/// would work in there: the association it named, and the reading its
-/// resolution carried for it.
-#[derive(Clone, Debug)]
-struct ResolvedCheckout {
-    association: Option<crate::protocol::CheckoutAssociation>,
-    reading: Option<crate::protocol::CheckoutSummary>,
-}
-
-impl ResolvedCheckout {
-    fn of(context: &crate::protocol::ResolvedWorkspace) -> Self {
-        Self {
-            reading: context.checkout.as_ref().and_then(|checkout| {
-                context
-                    .checkouts
-                    .iter()
-                    .find(|reading| reading.association.id == checkout.id)
-                    .cloned()
-            }),
-            association: context.checkout.clone(),
-        }
-    }
-}
-
-/// Where one Outlook's Landing stood: enough to stand it there again.
-#[derive(Clone, Debug)]
-struct LandingLocation {
-    outlook: Outlook,
-    workspace: WorkspaceId,
-    remembered: RememberedExecutionContext,
-    checkout: Option<ResolvedCheckout>,
-}
-
-#[derive(Clone, Debug)]
 pub struct TuiState {
     /// What this Client holds of the Servers it reads, which it shares with
     /// every Client that draws from the model (ADR-0084): the Outlook, how
@@ -521,18 +481,6 @@ pub struct TuiState {
     pub(super) text_selection: Cell<Option<TextSelection>>,
     pub(super) selection_frames: RefCell<Vec<SelectionFrame>>,
     pub(super) selection_overlay_area: Cell<Option<ratatui::layout::Rect>>,
-    outlook_workspaces: HashMap<Outlook, Workspace>,
-    outlook_execution_directories: HashMap<Outlook, Option<PathBuf>>,
-    remembered_execution_directories:
-        HashMap<(Outlook, crate::protocol::WorkspaceId), RememberedExecutionContext>,
-    pub(super) execution_status: crate::protocol::ExecutionDirectoryStatus,
-    pub(super) new_worktree: Option<crate::protocol::PrepareCheckoutRequest>,
-    /// Where the Landing stood before it moved into the Worktree prepared for
-    /// the Provisional Session, which draws its location from the Landing's.
-    /// The Landing returns here once that claim is let go, unless the Setting
-    /// in force then keeps it in the new Worktree; choosing a location outright
-    /// forgets it.
-    landing_return: Option<LandingLocation>,
     pub(super) worktree_picker: super::worktree_picker::WorktreePicker,
     initial_context_resolved: bool,
     workspace_resolution_sequence: u64,
@@ -548,18 +496,6 @@ pub struct TuiState {
     /// Whether the open Session has Moved since the Move picker last read it;
     /// taken by [`Application::take_move_picker_read`].
     move_picker_stale: bool,
-    pub(super) workspace: Workspace,
-    pub(super) execution_directory: Option<PathBuf>,
-    /// The Worktree the next Session would work in on each Outlook, as that
-    /// Server named it when it resolved a context there, with the reading that
-    /// resolution carried for it. The catalog's live reading stands in front of
-    /// the resolution's; keeping the resolution's is what leaves the Landing's
-    /// Checkout State never blank while the catalog is still on its way.
-    ///
-    /// It is held per Outlook because it answers for one Server: an Outlook
-    /// with nothing remembered here has no Checkout State to present, and must
-    /// never be given another Server's.
-    outlook_execution_checkouts: HashMap<Outlook, ResolvedCheckout>,
     /// The TUI's caret in each draft the model keeps.
     pub(super) composer_carets: ComposerCarets,
     /// The pastes from the clipboard still waiting on a read or an upload,
@@ -768,18 +704,6 @@ impl TuiState {
             text_selection: Cell::new(None),
             selection_frames: RefCell::new(Vec::new()),
             selection_overlay_area: Cell::new(None),
-            outlook_workspaces: HashMap::from([(
-                Outlook::Local,
-                Workspace::directory(workspace.clone()),
-            )]),
-            outlook_execution_directories: HashMap::from([(
-                Outlook::Local,
-                Some(workspace.clone()),
-            )]),
-            remembered_execution_directories: HashMap::new(),
-            execution_status: crate::protocol::ExecutionDirectoryStatus::Available,
-            new_worktree: None,
-            landing_return: None,
             worktree_picker: Default::default(),
             initial_context_resolved: false,
             workspace_resolution_sequence: 0,
@@ -787,9 +711,6 @@ impl TuiState {
             chosen_workspace: None,
             move_follow: None,
             move_picker_stale: false,
-            workspace: Workspace::directory(workspace.clone()),
-            execution_directory: Some(workspace.clone()),
-            outlook_execution_checkouts: HashMap::new(),
             composer_carets: ComposerCarets::default(),
             clipboard_pastes: ClipboardPastes::default(),
             attachment_checks: AttachmentChecks::default(),
@@ -862,62 +783,17 @@ impl TuiState {
     }
 
     fn cancel_worktree_intent(&mut self) {
-        if self.new_worktree.take().is_some() {
+        if self.model.landing_mut().take_new_worktree().is_some() {
             self.apply_letting_go(ClientEvent::Reader(ReaderAct::LeaveWorktreeIntent));
         }
     }
 
-    /// Whether the Landing goes on standing in a Worktree created for the
-    /// Session begun from it, rather than returning to where it stood.
-    fn landing_stays_in_new_worktrees(&self) -> bool {
-        self.model.settings().worktree.after_creation == AfterWorktreeCreation::Stay
-    }
-
-    fn landing_location(&self) -> LandingLocation {
-        LandingLocation {
-            outlook: self.model.outlook().clone(),
-            workspace: self.workspace.id.clone(),
-            remembered: RememberedExecutionContext {
-                directory: self.execution_directory.clone(),
-                status: self.execution_status.clone(),
-            },
-            checkout: self
-                .outlook_execution_checkouts
-                .get(self.model.outlook())
-                .cloned(),
-        }
-    }
-
     /// Stands the Landing back where it was before it moved into a Worktree
-    /// prepared for a claim now let go, and remembers that location for its
-    /// Workspace, so every way back to the Landing begins there. An Outlook
-    /// turned meanwhile has its own Landing left as it is, and the one the
-    /// claim was made on is put back for the reader's return.
+    /// prepared for a claim now let go, as the model says.
     fn return_landing(&mut self) {
-        let Some(stood) = self.landing_return.take() else {
-            return;
-        };
-        if self.landing_stays_in_new_worktrees() {
-            return;
-        }
-        self.outlook_execution_directories
-            .insert(stood.outlook.clone(), stood.remembered.directory.clone());
-        match stood.checkout {
-            Some(checkout) => {
-                self.outlook_execution_checkouts
-                    .insert(stood.outlook.clone(), checkout);
-            }
-            None => {
-                self.outlook_execution_checkouts.remove(&stood.outlook);
-            }
-        }
-        if *self.model.outlook() == stood.outlook && self.workspace.id == stood.workspace {
-            self.execution_directory = stood.remembered.directory.clone();
-            self.execution_status = stood.remembered.status.clone();
+        if self.model.return_landing() {
             self.sync_composer_completion();
         }
-        self.remembered_execution_directories
-            .insert((stood.outlook, stood.workspace), stood.remembered);
     }
 
     /// Takes the Workspace this client works in, which the reader moved by
@@ -932,45 +808,28 @@ impl TuiState {
     /// Adoption is all this is. The Sidebar's own scope is the reader's to
     /// choose, so nothing here rearranges a column they configured.
     fn adopt_context(&mut self, context: crate::protocol::ResolvedWorkspace) {
-        if self.workspace.id != context.workspace.id
-            || self.execution_directory.as_ref()
-                != context.execution_directory.as_ref().map(|d| &d.path)
-        {
-            self.cancel_worktree_intent();
+        let claim = self.model.provisional_reference();
+        if self.model.adopt_landing(context).is_some() {
+            self.forget_claim(claim);
         }
-        self.stand_in(context);
+        self.landing_moved();
     }
 
     /// Takes `context` as where the Client works, as [`Self::adopt_context`]
     /// does, leaving any new-Worktree intent standing: following a Session
     /// that Moved is not the reader choosing anywhere to work.
     fn stand_in(&mut self, context: crate::protocol::ResolvedWorkspace) {
-        self.execution_status = context.execution_status.clone();
-        self.outlook_execution_checkouts
-            .insert(self.model.outlook().clone(), ResolvedCheckout::of(&context));
-        self.remembered_execution_directories.insert(
-            (self.model.outlook().clone(), context.workspace.id.clone()),
-            RememberedExecutionContext {
-                directory: context
-                    .execution_directory
-                    .as_ref()
-                    .map(|directory| directory.path.clone()),
-                status: context.execution_status.clone(),
-            },
-        );
-        self.execution_directory = context.execution_directory.map(|directory| directory.path);
-        self.workspace = context.workspace.clone();
-        self.outlook_workspaces
-            .insert(self.model.outlook().clone(), context.workspace.clone());
-        self.outlook_execution_directories.insert(
-            self.model.outlook().clone(),
-            self.execution_directory.clone(),
-        );
-        self.session_picker
-            .adopt_workspace(context.workspace.clone());
-        self.workspace_picker
-            .adopt_workspace(context.workspace.clone());
-        self.model.sidebar_mut().adopt_workspace(context.workspace);
+        self.model.stand_landing_in(context);
+        self.landing_moved();
+    }
+
+    /// Gives every surface holding a reading of the Workspace the Landing
+    /// stands in the one it stands in now.
+    fn landing_moved(&mut self) {
+        let workspace = self.model.landing().workspace().clone();
+        self.session_picker.adopt_workspace(workspace.clone());
+        self.workspace_picker.adopt_workspace(workspace.clone());
+        self.model.sidebar_mut().adopt_workspace(workspace);
         self.sync_composer_completion();
     }
 
@@ -1062,8 +921,8 @@ impl TuiState {
         target: SessionReference,
         context: crate::protocol::ResolvedWorkspace,
     ) {
-        let remembers_workspace = self.outlook_workspaces.contains_key(&target.origin);
-        let checkout = ResolvedCheckout::of(&context);
+        let remembers_workspace = self.model.landing().remembers(&target.origin);
+        let checkout = shaman_client_model::landing::ResolvedCheckout::of(&context);
         self.turn_outlook_with(
             target.origin.clone(),
             OutlookTurn::SessionRow {
@@ -1074,12 +933,9 @@ impl TuiState {
             },
         );
         if !remembers_workspace {
-            self.outlook_workspaces
-                .insert(target.origin.clone(), self.workspace.clone());
-            self.outlook_execution_directories
-                .insert(target.origin.clone(), self.execution_directory.clone());
-            self.outlook_execution_checkouts
-                .insert(target.origin.clone(), checkout);
+            self.model
+                .landing_mut()
+                .remember_as(&target.origin, checkout);
         }
         self.open_session_route(target);
     }
@@ -1127,33 +983,17 @@ impl TuiState {
         self.metrics_view.turn_toward(&outlook);
         self.pending_workspace_resolutions.clear();
         self.worktree_picker.close();
-        self.workspace = self
-            .outlook_workspaces
-            .get(&outlook)
-            .cloned()
-            .unwrap_or(fallback_workspace);
-        self.execution_status = self
-            .remembered_execution_directories
-            .get(&(outlook.clone(), self.workspace.id.clone()))
-            .map_or(
-                crate::protocol::ExecutionDirectoryStatus::Available,
-                |remembered| remembered.status.clone(),
-            );
-        self.execution_directory = self
-            .outlook_execution_directories
-            .get(&outlook)
-            .cloned()
-            .unwrap_or(fallback_execution_directory);
+        self.model
+            .landing_mut()
+            .turn_to(&outlook, (fallback_workspace, fallback_execution_directory));
+        let workspace = self.model.landing().workspace().clone();
         self.skill_catalog = None;
         self.model_picker.adopt_outlook(outlook.clone());
         self.model_options = ModelOptions::default();
         self.pending_model_options = false;
-        self.session_picker.adopt_workspace(self.workspace.clone());
-        self.workspace_picker
-            .adopt_workspace(self.workspace.clone());
-        self.model
-            .sidebar_mut()
-            .adopt_workspace(self.workspace.clone());
+        self.session_picker.adopt_workspace(workspace.clone());
+        self.workspace_picker.adopt_workspace(workspace.clone());
+        self.model.sidebar_mut().adopt_workspace(workspace);
         self.session_picker.adopt_outlook(outlook.clone());
         self.workspace_picker.adopt_outlook(outlook.clone());
         // What it lists is another Server's, and nothing it awaits from the
@@ -1309,7 +1149,7 @@ impl TuiState {
     /// The copies of a Workspace the Landing may name: the client's current
     /// one, and the one chosen in the Workspace Picker while it is resolving.
     fn landing_workspaces_mut(&mut self) -> impl Iterator<Item = &mut Workspace> {
-        std::iter::once(&mut self.workspace).chain(
+        std::iter::once(self.model.landing_mut().workspace_mut()).chain(
             self.chosen_workspace
                 .as_mut()
                 .map(|(_, workspace)| workspace),
@@ -1415,7 +1255,12 @@ impl TuiState {
             .open()
             .projection()
             .map(|session| session.snapshot().session.execution_directory.path.clone())
-            .or_else(|| self.execution_directory.clone())?;
+            .or_else(|| {
+                self.model
+                    .landing()
+                    .execution_directory()
+                    .map(Path::to_path_buf)
+            })?;
         let execution_directory = match *self.model.outlook() {
             Outlook::Local => workspace_reading(&execution_directory),
             Outlook::Remote(_) => execution_directory,
@@ -1677,34 +1522,6 @@ impl TuiState {
         }
     }
 
-    pub(super) fn checkout_state(
-        &self,
-        origin: &Outlook,
-        checkout_id: &crate::protocol::CheckoutId,
-    ) -> Option<&crate::protocol::CheckoutSummary> {
-        self.model
-            .checkouts_and_paths()
-            .checkout_state(origin, checkout_id)
-    }
-
-    /// The Checkout State of the Worktree the next Session would work in. The
-    /// catalog's live reading answers wherever it has one, and the reading the
-    /// owning Server's resolution carried answers until then.
-    pub(super) fn execution_checkout_state(&self) -> Option<&crate::protocol::CheckoutSummary> {
-        let resolved = self.outlook_execution_checkouts.get(self.model.outlook())?;
-        let association = resolved.association.as_ref()?;
-        self.checkout_state(self.model.outlook(), &association.id)
-            .or(resolved.reading.as_ref())
-    }
-
-    pub(super) fn execution_subdirectory(&self) -> Option<String> {
-        let path = self.execution_directory.as_deref()?;
-        let checkout = self.outlook_execution_checkouts.get(self.model.outlook())?;
-        let root = &checkout.association.as_ref()?.root;
-        self.paths_for(self.model.outlook())?
-            .subdirectory(path, root)
-    }
-
     /// The Outlook's Workspaces as this client knows them, each once: every
     /// one a listing it holds there has heard of from the Server — the
     /// Sidebar's, and the Workspace listing the Workspace Picker last heard
@@ -1719,7 +1536,7 @@ impl TuiState {
             sidebar
                 .iter()
                 .chain(&picker)
-                .chain(std::iter::once(&self.workspace)),
+                .chain(std::iter::once(self.model.landing().workspace())),
         )
     }
 
@@ -1964,12 +1781,8 @@ impl TuiState {
     /// survives its Pairing.
     fn end_pairing_memories(&mut self, outlook: &Outlook) {
         self.drop_origin_rows(outlook);
-        self.outlook_workspaces.remove(outlook);
-        self.outlook_execution_directories.remove(outlook);
-        self.outlook_execution_checkouts.remove(outlook);
+        self.model.landing_mut().forget(outlook);
         self.apply_event(ClientEvent::PairingEnded(outlook.clone()));
-        self.remembered_execution_directories
-            .retain(|(origin, _), _| origin != outlook);
     }
 
     fn settle_remote_failure(&mut self, message: String) {
@@ -3386,22 +3199,9 @@ impl TuiState {
     /// Where the Directory Browser is rooted as it opens on `outlook`'s
     /// Server: the directory the Landing would begin a Session in there.
     fn browse_root(&self, outlook: &Outlook) -> PathBuf {
-        if *outlook == *self.model.outlook() {
-            return self
-                .execution_directory
-                .clone()
-                .unwrap_or_else(|| self.workspace.path.clone());
-        }
-        self.outlook_execution_directories
-            .get(outlook)
-            .cloned()
-            .flatten()
-            .or_else(|| {
-                self.outlook_workspaces
-                    .get(outlook)
-                    .map(|workspace| workspace.path.clone())
-            })
-            .unwrap_or_default()
+        self.model
+            .landing()
+            .browse_root(self.model.outlook(), outlook)
     }
 
     /// Whether choosing in the Directory Browser lands the reader in the
@@ -3631,22 +3431,10 @@ impl TuiState {
     /// Where the Landing stands, as the model is handed it for a Prompt
     /// submitted from it.
     fn landing_place(&self) -> LandingPlace {
-        LandingPlace {
-            execution_directory: self.execution_directory.clone(),
-            execution_status: self.execution_status.clone(),
-            new_worktree: self.new_worktree.clone(),
-            resolving: self
-                .resolving_workspace()
+        self.model.landing_place(
+            self.resolving_workspace()
                 .map(|workspace| self.workspace_name(self.model.outlook(), &workspace.path)),
-        }
-    }
-
-    /// Whether the Worktree the Landing intends has already been made for the
-    /// Session being created. The reader is standing in it, so the intent has
-    /// nothing left to say about what a submit would do.
-    pub(super) fn intent_already_prepared(&self) -> bool {
-        self.model
-            .intent_already_prepared(self.execution_directory.as_deref())
+        )
     }
 
     pub(super) fn provisional_interaction(&self) -> Option<&SessionInteraction> {
@@ -3657,10 +3445,17 @@ impl TuiState {
     /// ended: given up by the reader, or answered by the Session it was a
     /// claim on. Nothing keyed by its local identity outlives it.
     fn let_go_of_claim(&mut self, claim: Option<SessionReference>) {
+        self.return_landing();
+        self.forget_claim(claim);
+    }
+
+    /// Lets go of the view state the TUI kept for the claim `claim` names,
+    /// and of the Aside's stand-in for it, the Landing having already gone
+    /// where the claim's end leaves it.
+    fn forget_claim(&mut self, claim: Option<SessionReference>) {
         if let Some(reference) = claim {
             self.session_interactions.remove(&reference);
         }
-        self.return_landing();
         self.aside.drop_stand_in();
     }
 
@@ -3670,8 +3465,10 @@ impl TuiState {
     /// binds by what this client uploaded, as the Session will once it
     /// arrives.
     pub(super) fn provisional_snapshot(&self) -> Option<SessionSnapshot> {
-        self.model
-            .provisional_snapshot(&self.workspace, self.execution_directory.as_deref())
+        self.model.provisional_snapshot(
+            self.model.landing().workspace(),
+            self.model.landing().execution_directory(),
+        )
     }
 
     /// The Provisional Session's one row, projected exactly as the Transcript
@@ -6005,7 +5802,7 @@ impl Application {
                                 Ok(self.move_to_resolved_workspace(workspace))
                             }
                             WorkspaceResolutionSurface::WorktreeSelection => {
-                                self.state.landing_return = None;
+                                self.state.model.landing_mut().forget_return();
                                 self.state.adopt_context(workspace);
                                 self.state.worktree_picker.close();
                                 Ok(ApplicationTransition::Continue)
@@ -6122,37 +5919,14 @@ impl Application {
                                 reason: "Worktree removed; prompt a retained session to recover it"
                                     .into(),
                             };
-                            if self.state.workspace.id == checkout.repository.workspace_id()
-                                && self
-                                    .state
-                                    .execution_directory
-                                    .as_ref()
-                                    .is_some_and(|path| path.starts_with(&checkout.root))
-                            {
-                                self.state.execution_status = status.clone();
-                            }
-                            if let Some(remembered) =
-                                self.state.remembered_execution_directories.get_mut(&(
-                                    self.state.model.outlook().clone(),
-                                    checkout.repository.workspace_id(),
-                                ))
-                                && remembered
-                                    .directory
-                                    .as_ref()
-                                    .is_some_and(|path| path.starts_with(&checkout.root))
-                            {
-                                remembered.status = status.clone();
-                            }
-                            if let Some(stood) = &mut self.state.landing_return
-                                && stood.workspace == checkout.repository.workspace_id()
-                                && stood
-                                    .remembered
-                                    .directory
-                                    .as_ref()
-                                    .is_some_and(|path| path.starts_with(&checkout.root))
-                            {
-                                stood.remembered.status = status.clone();
-                            }
+                            let outlook = self.state.model.outlook().clone();
+                            self.state.model.landing_mut().mark_removed(
+                                &outlook,
+                                &outlook,
+                                &checkout.repository.workspace_id(),
+                                &checkout.root,
+                                &status,
+                            );
                             if let Some(context) = &mut picker.context {
                                 if context
                                     .checkout
@@ -6201,45 +5975,21 @@ impl Application {
                 let Some(attempt) = preparation_attempt(attempt_id) else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                if !self.state.model.awaits_preparation(attempt, prompt_id)
-                    || self
-                        .state
-                        .new_worktree
-                        .as_ref()
-                        .is_none_or(|p| p.id != result.preparation.id)
-                {
+                // The Landing moves into the Worktree made while the claim
+                // stands, or where it stays in new Worktrees.
+                let moves = result.location.is_some()
+                    && (self.state.model.provisional().is_some()
+                        || self.state.model.landing_stays_in_new_worktrees());
+                let Some(applied) = self
+                    .state
+                    .model
+                    .take_checkout_prepared(attempt, prompt_id, result)
+                else {
                     return Ok(ApplicationTransition::Continue);
+                };
+                if moves {
+                    self.state.landing_moved();
                 }
-                let intent = self.state.new_worktree.take();
-                if let Some(location) = result.location {
-                    // The claim draws its location from the Landing's, so the
-                    // Landing moves into the Worktree for as long as the claim
-                    // stands. A reader who has already left it is on a
-                    // Landing the new Worktree moves only if they keep to it.
-                    let claimed = self.state.model.provisional().is_some();
-                    if claimed && self.state.landing_return.is_none() {
-                        self.state.landing_return = Some(self.state.landing_location());
-                    }
-                    if claimed || self.state.landing_stays_in_new_worktrees() {
-                        self.state.adopt_context(location);
-                    }
-                }
-                self.state.new_worktree = intent.clone();
-                if result.preparation.checkout_created
-                    && let Some(intent) = &mut self.state.new_worktree
-                {
-                    intent.source = result.preparation.destination.clone();
-                }
-                let applied = self.state.apply_letting_go(ClientEvent::CheckoutPrepared {
-                    attempt,
-                    prompt_id,
-                    prepared: Prepared {
-                        id: result.preparation.id,
-                        destination: result.preparation.destination,
-                        ready: result.preparation.ready,
-                    },
-                    error: result.error,
-                });
                 if applied.transition == ClientTransition::Continue {
                     // Preparation refusals have the same retry affordance as
                     // creation refusals.
@@ -7514,27 +7264,10 @@ impl Application {
     }
 
     pub(super) fn current_workspace_request(&self) -> ResolveWorkspaceRequest {
-        let known = self.state.remembered_execution_directories.contains_key(&(
-            self.state.model.outlook().clone(),
-            self.state.workspace.id.clone(),
-        ));
-        ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: known
-                .then(|| self.state.execution_directory.clone())
-                .flatten()
-                .map(|path| crate::protocol::ExecutionDirectory { path }),
-            workspace_id: known.then(|| self.state.workspace.id.clone()),
-            base: None,
-            path: if known {
-                self.state.workspace.path.clone()
-            } else {
-                self.state
-                    .execution_directory
-                    .clone()
-                    .unwrap_or_else(|| self.state.workspace.path.clone())
-            },
-        }
+        self.state
+            .model
+            .landing()
+            .current_request(self.state.model.outlook())
     }
 
     fn handle_workspace_picker_command(
@@ -7756,18 +7489,10 @@ impl Application {
         origin: &Outlook,
         workspace: &Workspace,
     ) -> ResolveWorkspaceRequest {
-        ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: self
-                .state
-                .remembered_execution_directories
-                .get(&(origin.clone(), workspace.id.clone()))
-                .and_then(|remembered| remembered.directory.clone())
-                .map(|path| crate::protocol::ExecutionDirectory { path }),
-            workspace_id: Some(workspace.id.clone()),
-            base: None,
-            path: workspace.path.clone(),
-        }
+        self.state
+            .model
+            .landing()
+            .workspace_request(origin, workspace)
     }
 
     /// Opens the Landing where the reader chose, for the next Session to begin
@@ -7805,7 +7530,7 @@ impl Application {
         if let WorktreeChoice::Checkout(checkout) = &choice
             && self.state.worktree_picker.current_checkout() == Some(&checkout.association.id)
         {
-            self.state.landing_return = None;
+            self.state.model.landing_mut().forget_return();
             self.state.cancel_worktree_intent();
             self.state.worktree_picker.close();
             return ApplicationTransition::Continue;
@@ -7822,20 +7547,21 @@ impl Application {
                         .fail("Choose an agent first".to_owned());
                     return ApplicationTransition::Continue;
                 };
-                if self.state.new_worktree.is_none() {
-                    self.state.new_worktree = Some(crate::protocol::PrepareCheckoutRequest {
+                let landing = self.state.model.landing();
+                if landing.new_worktree().is_none() {
+                    let intent = crate::protocol::PrepareCheckoutRequest {
                         intended_session: None,
                         id: Default::default(),
                         source: crate::protocol::ExecutionDirectory {
-                            path: self
-                                .state
-                                .execution_directory
-                                .clone()
-                                .unwrap_or_else(|| self.state.workspace.path.clone()),
+                            path: landing.source_directory(),
                         },
                         prompt: Default::default(),
                         provider: selection.provider.clone(),
-                    });
+                    };
+                    self.state
+                        .model
+                        .landing_mut()
+                        .set_new_worktree(Some(intent));
                 }
                 self.state.worktree_picker.close();
                 ApplicationTransition::Continue
@@ -7844,9 +7570,9 @@ impl Application {
                 let request = ResolveWorkspaceRequest {
                     checkout_id: Some(checkout.association.id),
                     remembered_execution_directory: None,
-                    workspace_id: Some(self.state.workspace.id.clone()),
+                    workspace_id: Some(self.state.model.landing().workspace().id.clone()),
                     base: None,
-                    path: self.state.workspace.path.clone(),
+                    path: self.state.model.landing().workspace().path.clone(),
                 };
                 self.state.worktree_picker.loading = true;
                 self.resolve_worktree(WorkspaceResolutionSurface::WorktreeSelection, request)
@@ -8703,7 +8429,7 @@ impl Application {
         let claim = match self.state.model.take_created_session(&snapshot) {
             CreationTaken::AnswersAnotherClaim => return Ok(ApplicationTransition::Continue),
             CreationTaken::Detached => {
-                self.state.new_worktree = None;
+                self.state.model.landing_mut().set_new_worktree(None);
                 return Ok(ApplicationTransition::Continue);
             }
             CreationTaken::Open { released } => released,
@@ -8711,7 +8437,7 @@ impl Application {
         if claim.is_some() {
             self.state.let_go_of_claim(claimed);
         }
-        self.state.new_worktree = None;
+        self.state.model.landing_mut().set_new_worktree(None);
         let title = snapshot.title.clone();
         let answered = claim.is_some();
         self.state.apply_session(SessionEvent::snapshot(snapshot))?;
@@ -8796,7 +8522,10 @@ impl Application {
                 // The intent the Worktree is asked for is kept as it was asked,
                 // the Prompt and the Provider written into it.
                 if let ClientTransition::PrepareCheckout { request, .. } = &applied.transition {
-                    self.state.new_worktree = Some(request.clone());
+                    self.state
+                        .model
+                        .landing_mut()
+                        .set_new_worktree(Some(request.clone()));
                 }
                 self.state.sync_composer_completion();
                 if retried {
@@ -9393,17 +9122,7 @@ impl Application {
                         outlook: Outlook::Local,
                         surface: WorkspaceResolutionSurface::Outlook,
                         request_id,
-                        request: ResolveWorkspaceRequest {
-                            checkout_id: None,
-                            remembered_execution_directory: None,
-                            workspace_id: None,
-                            base: None,
-                            path: self
-                                .state
-                                .execution_directory
-                                .clone()
-                                .unwrap_or_else(|| self.state.workspace.path.clone()),
-                        },
+                        request: self.state.model.landing().launch_request(),
                     });
                 }
                 if had_session && self.state.model.open().projection().is_none() {

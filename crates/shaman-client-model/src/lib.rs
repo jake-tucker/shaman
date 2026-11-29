@@ -64,6 +64,7 @@ pub mod figures;
 mod fixtures;
 pub mod header;
 pub mod keys;
+pub mod landing;
 pub mod listing;
 pub mod matching;
 pub mod metrics;

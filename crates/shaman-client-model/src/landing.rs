@@ -1,0 +1,704 @@
+//! Where the Landing stands, on each Server a Client is turned toward, and
+//! what it reads as: the Workspace a Session begun from it works in, the
+//! Execution Directory and whether it can be worked in, the Worktree it is in
+//! with the reading its Server's resolution carried, and a pending Worktree
+//! intent. Both Clients keep it here and draw it from here, so the rules of
+//! where it moves are written once:
+//!
+//! - A Server's resolution of where the Client works stands the Landing there
+//!   ([`ClientModel::stand_landing_in`]); a location the reader chose outright
+//!   also leaves a Worktree intent made elsewhere behind
+//!   ([`ClientModel::adopt_landing`]).
+//! - A Worktree prepared for the Provisional Session moves the Landing into
+//!   it while the claim stands ([`ClientModel::take_checkout_prepared`]), and
+//!   once the claim is let go of the Landing goes back where it stood unless
+//!   `worktree.afterCreation` says to stay ([`ClientModel::return_landing`]).
+//! - Turning the Outlook stands the Landing where it last stood on the
+//!   Server turned toward ([`Landing::turn_to`]).
+//!
+//! Which resolution a Client is waiting on, and the pickers that choose where
+//! to go, are still each Client's own.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use shaman_protocol::{
+    AfterWorktreeCreation, CheckoutAssociation, CheckoutSummary, ExecutionDirectory,
+    ExecutionDirectoryStatus, Outlook, PrepareCheckoutRequest, PrepareCheckoutResult,
+    ResolveWorkspaceRequest, ResolvedWorkspace, Workspace, WorkspaceId,
+};
+
+use crate::{
+    checkouts_and_paths::{CheckoutStateReading, CheckoutsAndPaths},
+    client::ClientModel,
+    commands::SemanticCommandId,
+    entrance::Applied,
+    submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
+};
+
+#[cfg(test)]
+mod tests;
+
+/// An Execution Directory remembered for a Workspace, with whether it could
+/// be worked in as its Server last said.
+#[derive(Clone, Debug)]
+pub struct RememberedDirectory {
+    pub directory: Option<PathBuf>,
+    pub status: ExecutionDirectoryStatus,
+}
+
+/// What one Outlook's own Server last said about the Worktree the next
+/// Session would work in there: the association it named, and the reading its
+/// resolution carried for it.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedCheckout {
+    pub association: Option<CheckoutAssociation>,
+    pub reading: Option<CheckoutSummary>,
+}
+
+impl ResolvedCheckout {
+    /// What `context` says of the Worktree it stands in.
+    pub fn of(context: &ResolvedWorkspace) -> Self {
+        Self {
+            reading: context.checkout.as_ref().and_then(|checkout| {
+                context
+                    .checkouts
+                    .iter()
+                    .find(|reading| reading.association.id == checkout.id)
+                    .cloned()
+            }),
+            association: context.checkout.clone(),
+        }
+    }
+}
+
+/// Where one Outlook's Landing stood: enough to stand it there again.
+#[derive(Clone, Debug)]
+struct Stood {
+    outlook: Outlook,
+    workspace: WorkspaceId,
+    remembered: RememberedDirectory,
+    checkout: Option<ResolvedCheckout>,
+}
+
+/// Where the Landing stands, on the Outlook the Client is turned toward and
+/// as it last stood on each other.
+#[derive(Clone, Debug)]
+pub struct Landing {
+    workspace: Workspace,
+    execution_directory: Option<PathBuf>,
+    execution_status: ExecutionDirectoryStatus,
+    new_worktree: Option<PrepareCheckoutRequest>,
+    /// Where the Landing stood before it moved into the Worktree prepared for
+    /// the Provisional Session, which draws its location from the Landing's.
+    /// The Landing returns here once that claim is let go, unless the Setting
+    /// in force then keeps it in the new Worktree; choosing a location
+    /// outright forgets it.
+    returns: Option<Stood>,
+    /// The Workspace and Execution Directory the Landing last stood in on
+    /// each Outlook.
+    workspaces: HashMap<Outlook, Workspace>,
+    directories: HashMap<Outlook, Option<PathBuf>>,
+    /// The Execution Directory last stood in within each Workspace, on each
+    /// Outlook, which a Workspace chosen again resolves to.
+    remembered: HashMap<(Outlook, WorkspaceId), RememberedDirectory>,
+    /// The Worktree the next Session would work in on each Outlook, as that
+    /// Server named it when it resolved a context there, with the reading that
+    /// resolution carried for it. The catalog's live reading stands in front of
+    /// the resolution's; keeping the resolution's is what leaves the Landing's
+    /// Checkout State never blank while the catalog is still on its way. An
+    /// Outlook with nothing here has no Checkout State to present.
+    checkouts: HashMap<Outlook, ResolvedCheckout>,
+}
+
+impl Landing {
+    /// A Landing standing in the directory `path` on the Client's own Server,
+    /// which that Server has not resolved yet.
+    pub fn at(path: PathBuf) -> Self {
+        Self {
+            workspace: Workspace::directory(path.clone()),
+            execution_directory: Some(path.clone()),
+            execution_status: ExecutionDirectoryStatus::Available,
+            new_worktree: None,
+            returns: None,
+            workspaces: HashMap::from([(Outlook::Local, Workspace::directory(path.clone()))]),
+            directories: HashMap::from([(Outlook::Local, Some(path))]),
+            remembered: HashMap::new(),
+            checkouts: HashMap::new(),
+        }
+    }
+
+    /// The Workspace a Session begun here works in.
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    /// The Workspace, to take its Icon or Description as they change.
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
+        &mut self.workspace
+    }
+
+    /// The Execution Directory a Session begun here begins in, where the
+    /// Landing names one.
+    pub fn execution_directory(&self) -> Option<&Path> {
+        self.execution_directory.as_deref()
+    }
+
+    /// Whether that directory can be worked in, as its Server last said.
+    pub fn execution_status(&self) -> &ExecutionDirectoryStatus {
+        &self.execution_status
+    }
+
+    /// The Worktree the Landing intends a Session to begin in, where it
+    /// intends one.
+    pub fn new_worktree(&self) -> Option<&PrepareCheckoutRequest> {
+        self.new_worktree.as_ref()
+    }
+
+    /// Intends the next Session to begin in a Worktree made as `intent` asks,
+    /// or no longer does.
+    pub fn set_new_worktree(&mut self, intent: Option<PrepareCheckoutRequest>) {
+        self.new_worktree = intent;
+    }
+
+    /// Gives up the Worktree intent, answering it where there was one.
+    pub fn take_new_worktree(&mut self) -> Option<PrepareCheckoutRequest> {
+        self.new_worktree.take()
+    }
+
+    /// The directory a Session begun here would begin in: the Execution
+    /// Directory, or the Workspace's own where it names none.
+    pub fn source_directory(&self) -> PathBuf {
+        self.execution_directory
+            .clone()
+            .unwrap_or_else(|| self.workspace.path.clone())
+    }
+
+    /// Where the Landing stands, as the model is handed it for a Prompt
+    /// submitted from it, `resolving` the Workspace it waits on its Server to
+    /// resolve by the name a reader knows it by.
+    pub fn place(&self, resolving: Option<String>) -> LandingPlace {
+        LandingPlace {
+            execution_directory: self.execution_directory.clone(),
+            execution_status: self.execution_status.clone(),
+            new_worktree: self.new_worktree.clone(),
+            resolving,
+        }
+    }
+
+    /// The Execution Directory remembered for `workspace` on `outlook`.
+    pub fn remembered(
+        &self,
+        outlook: &Outlook,
+        workspace: &WorkspaceId,
+    ) -> Option<&RememberedDirectory> {
+        self.remembered.get(&(outlook.clone(), workspace.clone()))
+    }
+
+    /// What `outlook`'s Server last said of the Worktree the Landing stands in
+    /// there.
+    pub fn resolved_checkout(&self, outlook: &Outlook) -> Option<&ResolvedCheckout> {
+        self.checkouts.get(outlook)
+    }
+
+    /// Whether the Landing remembers where it stood on `outlook`.
+    pub fn remembers(&self, outlook: &Outlook) -> bool {
+        self.workspaces.contains_key(outlook)
+    }
+
+    /// The Checkout State of the Worktree the Landing stands in on `outlook`:
+    /// the catalog's live reading in `known`, in front of the one its
+    /// resolution carried.
+    pub fn checkout_state<'a>(
+        &'a self,
+        known: &'a CheckoutsAndPaths,
+        outlook: &Outlook,
+    ) -> Option<&'a CheckoutSummary> {
+        let resolved = self.checkouts.get(outlook)?;
+        let association = resolved.association.as_ref()?;
+        known
+            .checkout_state(outlook, &association.id)
+            .or(resolved.reading.as_ref())
+    }
+
+    /// The subdirectory of its Worktree the Landing stands in on `outlook`,
+    /// in that Server's own syntax, while it stands in one.
+    pub fn subdirectory(&self, known: &CheckoutsAndPaths, outlook: &Outlook) -> Option<String> {
+        let path = self.execution_directory.as_deref()?;
+        let root = &self.checkouts.get(outlook)?.association.as_ref()?.root;
+        known.paths_for(outlook)?.subdirectory(path, root)
+    }
+
+    /// Where the Directory Browser is rooted as it opens on `outlook`'s Server,
+    /// the Client being turned toward `current`: the directory the Landing
+    /// would begin a Session in there.
+    pub fn browse_root(&self, current: &Outlook, outlook: &Outlook) -> PathBuf {
+        if outlook == current {
+            return self.source_directory();
+        }
+        self.directories
+            .get(outlook)
+            .cloned()
+            .flatten()
+            .or_else(|| {
+                self.workspaces
+                    .get(outlook)
+                    .map(|workspace| workspace.path.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// What a Client asks its own Server as it first attaches: where the
+    /// directory the Landing stands in is.
+    pub fn launch_request(&self) -> ResolveWorkspaceRequest {
+        ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: None,
+            workspace_id: None,
+            base: None,
+            path: self.source_directory(),
+        }
+    }
+
+    /// What resolving where the Landing stands on `outlook` asks of its
+    /// Server: the Workspace and the directory remembered in it, where it
+    /// remembers one; otherwise the directory the Landing stands in.
+    pub fn current_request(&self, outlook: &Outlook) -> ResolveWorkspaceRequest {
+        let known = self
+            .remembered
+            .contains_key(&(outlook.clone(), self.workspace.id.clone()));
+        ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: known
+                .then(|| self.execution_directory.clone())
+                .flatten()
+                .map(|path| ExecutionDirectory { path }),
+            workspace_id: known.then(|| self.workspace.id.clone()),
+            base: None,
+            path: if known {
+                self.workspace.path.clone()
+            } else {
+                self.source_directory()
+            },
+        }
+    }
+
+    /// What a Workspace chosen on `outlook`'s Server resolves as: the
+    /// Landing's last Execution Directory there, or else its main Worktree.
+    pub fn workspace_request(
+        &self,
+        outlook: &Outlook,
+        workspace: &Workspace,
+    ) -> ResolveWorkspaceRequest {
+        ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: self
+                .remembered(outlook, &workspace.id)
+                .and_then(|remembered| remembered.directory.clone())
+                .map(|path| ExecutionDirectory { path }),
+            workspace_id: Some(workspace.id.clone()),
+            base: None,
+            path: workspace.path.clone(),
+        }
+    }
+
+    /// Whether standing in `context` leaves a Worktree intent behind: it was
+    /// made for another Workspace or directory than `context` names.
+    pub fn leaves_intent(&self, context: &ResolvedWorkspace) -> bool {
+        self.new_worktree.is_some()
+            && (self.workspace.id != context.workspace.id
+                || self.execution_directory.as_ref()
+                    != context
+                        .execution_directory
+                        .as_ref()
+                        .map(|directory| &directory.path))
+    }
+
+    /// Stands the Landing in `context` on `outlook`, as its Server resolved
+    /// it, remembering it there; a Worktree intent stands.
+    pub fn stand_in(&mut self, outlook: &Outlook, context: ResolvedWorkspace) {
+        self.execution_status = context.execution_status.clone();
+        self.checkouts
+            .insert(outlook.clone(), ResolvedCheckout::of(&context));
+        self.remembered.insert(
+            (outlook.clone(), context.workspace.id.clone()),
+            RememberedDirectory {
+                directory: context
+                    .execution_directory
+                    .as_ref()
+                    .map(|directory| directory.path.clone()),
+                status: context.execution_status.clone(),
+            },
+        );
+        self.execution_directory = context.execution_directory.map(|directory| directory.path);
+        self.workspace = context.workspace.clone();
+        self.workspaces.insert(outlook.clone(), context.workspace);
+        self.directories
+            .insert(outlook.clone(), self.execution_directory.clone());
+    }
+
+    /// Where the Landing stands on `outlook`, enough to stand it there again.
+    fn stood(&self, outlook: &Outlook) -> Stood {
+        Stood {
+            outlook: outlook.clone(),
+            workspace: self.workspace.id.clone(),
+            remembered: RememberedDirectory {
+                directory: self.execution_directory.clone(),
+                status: self.execution_status.clone(),
+            },
+            checkout: self.checkouts.get(outlook).cloned(),
+        }
+    }
+
+    /// Remembers where the Landing stands on `outlook` to return to, unless it
+    /// already remembers somewhere.
+    fn remember_return(&mut self, outlook: &Outlook) {
+        if self.returns.is_none() {
+            self.returns = Some(self.stood(outlook));
+        }
+    }
+
+    /// Forgets where the Landing would return to: the reader chose a location
+    /// outright.
+    pub fn forget_return(&mut self) {
+        self.returns = None;
+    }
+
+    /// Stands the Landing back where it was before it moved into a Worktree
+    /// prepared for a claim now let go, the Client turned toward `current`,
+    /// unless it `stays` in new Worktrees, and remembers that location for its
+    /// Workspace, so every way back to the Landing begins there. An Outlook
+    /// turned meanwhile has its own Landing left as it is, and the one the
+    /// claim was made on is put back for the reader's return. Answers whether
+    /// the Landing in view moved.
+    pub fn return_to(&mut self, current: &Outlook, stays: bool) -> bool {
+        let Some(stood) = self.returns.take() else {
+            return false;
+        };
+        if stays {
+            return false;
+        }
+        self.directories
+            .insert(stood.outlook.clone(), stood.remembered.directory.clone());
+        match stood.checkout {
+            Some(checkout) => {
+                self.checkouts.insert(stood.outlook.clone(), checkout);
+            }
+            None => {
+                self.checkouts.remove(&stood.outlook);
+            }
+        }
+        let moved = *current == stood.outlook && self.workspace.id == stood.workspace;
+        if moved {
+            self.execution_directory = stood.remembered.directory.clone();
+            self.execution_status = stood.remembered.status.clone();
+        }
+        self.remembered
+            .insert((stood.outlook, stood.workspace), stood.remembered);
+        moved
+    }
+
+    /// Stands the Landing where it last stood on `outlook`, now turned
+    /// toward, or, where it never stood there, in `fallback`.
+    pub fn turn_to(&mut self, outlook: &Outlook, fallback: (Workspace, Option<PathBuf>)) {
+        let (workspace, directory) = fallback;
+        self.workspace = self.workspaces.get(outlook).cloned().unwrap_or(workspace);
+        self.execution_status = self
+            .remembered(outlook, &self.workspace.id)
+            .map_or(ExecutionDirectoryStatus::Available, |remembered| {
+                remembered.status.clone()
+            });
+        self.execution_directory = self.directories.get(outlook).cloned().unwrap_or(directory);
+    }
+
+    /// Remembers where the Landing now stands as `outlook`'s, the Worktree it
+    /// is in as `checkout` says: a Session's row turned toward a Server never
+    /// stood on before stands for that Server's Landing.
+    pub fn remember_as(&mut self, outlook: &Outlook, checkout: ResolvedCheckout) {
+        self.workspaces
+            .insert(outlook.clone(), self.workspace.clone());
+        self.directories
+            .insert(outlook.clone(), self.execution_directory.clone());
+        self.checkouts.insert(outlook.clone(), checkout);
+    }
+
+    /// Forgets everything remembered of `outlook`, whose Pairing ended.
+    pub fn forget(&mut self, outlook: &Outlook) {
+        self.workspaces.remove(outlook);
+        self.directories.remove(outlook);
+        self.checkouts.remove(outlook);
+        self.remembered.retain(|(origin, _), _| origin != outlook);
+    }
+
+    /// Marks every location within the Worktree at `root`, of `workspace` on
+    /// `outlook`, as `status` says: it was removed.
+    pub fn mark_removed(
+        &mut self,
+        current: &Outlook,
+        outlook: &Outlook,
+        workspace: &WorkspaceId,
+        root: &Path,
+        status: &ExecutionDirectoryStatus,
+    ) {
+        let within = |directory: &Option<PathBuf>| {
+            directory
+                .as_ref()
+                .is_some_and(|path| path.starts_with(root))
+        };
+        if current == outlook
+            && self.workspace.id == *workspace
+            && within(&self.execution_directory)
+        {
+            self.execution_status = status.clone();
+        }
+        if let Some(remembered) = self
+            .remembered
+            .get_mut(&(outlook.clone(), workspace.clone()))
+            && within(&remembered.directory)
+        {
+            remembered.status = status.clone();
+        }
+        if let Some(stood) = &mut self.returns
+            && stood.workspace == *workspace
+            && within(&stood.remembered.directory)
+        {
+            stood.remembered.status = status.clone();
+        }
+    }
+}
+
+/// One reading of the line beneath the Landing's composer, in the order the
+/// Landing says them, which each Client draws in its own hand.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LandingReading<'a> {
+    /// The Remote the Outlook is turned toward.
+    Remote(&'a str),
+    /// The Workspace, by its presented root: the one the Landing stands in,
+    /// or the one chosen while its Server resolves it.
+    Workspace {
+        workspace: &'a Workspace,
+        label: String,
+    },
+    /// The Workspace chosen is still resolving.
+    Resolving,
+    /// The Execution Directory cannot be worked in.
+    Unavailable,
+    /// The Worktree's Checkout State, as a Sidebar row draws it.
+    Checkout(CheckoutStateReading<'a>),
+    /// The subdirectory of the Worktree the Landing stands in.
+    Subdirectory(String),
+    /// A Worktree to be made as the next Prompt is submitted.
+    WorktreeIntent,
+    /// Nowhere to begin a Session yet.
+    ChooseWorkingCopy,
+}
+
+impl LandingReading<'_> {
+    /// What a press on the reading opens, where it is a way in: the Remote
+    /// into `/connect`, the Workspace into the Workspace Picker, a Checkout
+    /// State read and a pending Worktree intent into the Worktree Selector,
+    /// and the subdirectory into the Directory Browser. The rest are not
+    /// choices.
+    pub fn press(&self) -> Option<SemanticCommandId> {
+        match self {
+            Self::Remote(_) => Some(SemanticCommandId::ConnectOpen),
+            Self::Workspace { .. } => Some(SemanticCommandId::WorkspaceList),
+            Self::Checkout(reading) => reading
+                .revision
+                .is_some()
+                .then_some(SemanticCommandId::WorktreeList),
+            Self::Subdirectory(_) => Some(SemanticCommandId::WorkspaceBrowse),
+            Self::WorktreeIntent => Some(SemanticCommandId::WorktreeList),
+            Self::Resolving | Self::Unavailable | Self::ChooseWorkingCopy => None,
+        }
+    }
+}
+
+impl ClientModel {
+    /// Where the Landing stands.
+    pub fn landing(&self) -> &Landing {
+        &self.landing
+    }
+
+    /// Where the Landing stands, to move it.
+    pub fn landing_mut(&mut self) -> &mut Landing {
+        &mut self.landing
+    }
+
+    /// Where the Landing stands, as the model is handed it for a Prompt
+    /// submitted from it, `resolving` the name of a Workspace it waits on.
+    pub fn landing_place(&self, resolving: Option<String>) -> LandingPlace {
+        self.landing.place(resolving)
+    }
+
+    /// Whether the Landing goes on standing in a Worktree created for the
+    /// Session begun from it, rather than returning to where it stood.
+    pub fn landing_stays_in_new_worktrees(&self) -> bool {
+        self.settings().worktree.after_creation == AfterWorktreeCreation::Stay
+    }
+
+    /// Stands the Landing in `context`, as the Outlook's Server resolved it;
+    /// a Worktree intent stands, as following a Session that Moved is not the
+    /// reader choosing anywhere to work.
+    pub fn stand_landing_in(&mut self, context: ResolvedWorkspace) {
+        let outlook = self.outlook().clone();
+        self.landing.stand_in(&outlook, context);
+    }
+
+    /// Stands the Landing in `context`, which the reader chose or the Client
+    /// launched in: a Worktree intent made for anywhere else is left behind,
+    /// which gives back the Prompt waiting on its preparation and lets go of
+    /// its claim, the Landing first going back where that claim moved it
+    /// from. Answers the claim let go of.
+    pub fn adopt_landing(&mut self, context: ResolvedWorkspace) -> Option<ProvisionalSession> {
+        let released = if self.landing.leaves_intent(&context) {
+            self.landing.take_new_worktree();
+            let released = self.leave_worktree_intent();
+            if released.is_some() {
+                self.return_landing();
+            }
+            released
+        } else {
+            None
+        };
+        self.stand_landing_in(context);
+        released
+    }
+
+    /// Stands the Landing back where it was before it moved into a Worktree
+    /// prepared for a claim now let go, as `worktree.afterCreation` says.
+    /// Answers whether the Landing in view moved.
+    pub fn return_landing(&mut self) -> bool {
+        let stays = self.landing_stays_in_new_worktrees();
+        let outlook = self.outlook().clone();
+        self.landing.return_to(&outlook, stays)
+    }
+
+    /// The Worktree the preparation `attempt` for `prompt_id` asked for, as
+    /// its Server answered, where it is the one the Prompt on its way awaits
+    /// and the Landing intends: the Landing moves into it while the claim
+    /// stands, or where it stays in new Worktrees, remembering where it stood
+    /// to return to; the intent is kept, its source the Worktree made where
+    /// one was; and the Session is asked for there, or the claim refused with
+    /// the Server's reason. `None` where it answers nothing awaited.
+    pub fn take_checkout_prepared(
+        &mut self,
+        attempt: PreparationAttempt,
+        prompt_id: shaman_protocol::PromptId,
+        result: PrepareCheckoutResult,
+    ) -> Option<Applied> {
+        if !self.awaits_preparation(attempt, prompt_id)
+            || self
+                .landing
+                .new_worktree
+                .as_ref()
+                .is_none_or(|intent| intent.id != result.preparation.id)
+        {
+            return None;
+        }
+        if let Some(location) = result.location {
+            // The claim draws its location from the Landing's, so the Landing
+            // moves into the Worktree for as long as the claim stands. A
+            // reader who has already left it is on a Landing the new Worktree
+            // moves only if they keep to it.
+            let claimed = self.provisional().is_some();
+            let outlook = self.outlook().clone();
+            if claimed {
+                self.landing.remember_return(&outlook);
+            }
+            if claimed || self.landing_stays_in_new_worktrees() {
+                self.landing.stand_in(&outlook, location);
+            }
+        }
+        if result.preparation.checkout_created
+            && let Some(intent) = &mut self.landing.new_worktree
+        {
+            intent.source = result.preparation.destination.clone();
+        }
+        Some(
+            self.apply(crate::entrance::ClientEvent::CheckoutPrepared {
+                attempt,
+                prompt_id,
+                prepared: Prepared {
+                    id: result.preparation.id,
+                    destination: result.preparation.destination,
+                    ready: result.preparation.ready,
+                },
+                error: result.error,
+            })
+            .unwrap_or_default(),
+        )
+    }
+
+    /// The readings beneath the Landing's composer, in order: the Remote the
+    /// Outlook is turned toward, then the Workspace by its presented root.
+    /// While `resolving` a Workspace chosen, they name it alone, its Server
+    /// yet to answer. Otherwise they go on: `unavailable` where the Execution
+    /// Directory cannot be worked in; the Worktree's Checkout State, where it
+    /// has one; the subdirectory, while the Landing stands in one; and a
+    /// pending Worktree intent, said only where there is a Repository to make
+    /// it in and until it has been carried out. With no directory to begin
+    /// in, the intent, or the way to choose a working copy.
+    pub fn landing_readings<'a>(
+        &'a self,
+        resolving: Option<&'a Workspace>,
+    ) -> Vec<LandingReading<'a>> {
+        let outlook = self.outlook();
+        let known = self.checkouts_and_paths();
+        let label = |workspace: &Workspace| {
+            known.paths_for(outlook).map_or_else(
+                || workspace.path.to_string_lossy().into_owned(),
+                |paths| paths.label(&workspace.path),
+            )
+        };
+        let mut readings = Vec::new();
+        if let Some(remote) = outlook.remote_name() {
+            readings.push(LandingReading::Remote(remote));
+        }
+        if let Some(workspace) = resolving {
+            readings.push(LandingReading::Workspace {
+                workspace,
+                label: label(workspace),
+            });
+            readings.push(LandingReading::Resolving);
+            return readings;
+        }
+        let landing = &self.landing;
+        readings.push(LandingReading::Workspace {
+            workspace: &landing.workspace,
+            label: label(&landing.workspace),
+        });
+        let Some(directory) = landing.execution_directory() else {
+            readings.push(if landing.new_worktree.is_some() {
+                LandingReading::WorktreeIntent
+            } else {
+                LandingReading::ChooseWorkingCopy
+            });
+            return readings;
+        };
+        if matches!(
+            landing.execution_status,
+            ExecutionDirectoryStatus::Unavailable { .. }
+        ) {
+            readings.push(LandingReading::Unavailable);
+        }
+        if let Some(reading) = landing
+            .checkout_state(known, outlook)
+            .and_then(CheckoutStateReading::of)
+        {
+            readings.push(LandingReading::Checkout(reading));
+        }
+        if let Some(subdirectory) = landing.subdirectory(known, outlook) {
+            readings.push(LandingReading::Subdirectory(subdirectory));
+        }
+        if landing.new_worktree.is_some()
+            && landing.workspace.repository.is_some()
+            && !self.intent_already_prepared(Some(directory))
+        {
+            readings.push(LandingReading::WorktreeIntent);
+        }
+        readings
+    }
+}
