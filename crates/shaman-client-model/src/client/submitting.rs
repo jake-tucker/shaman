@@ -6,12 +6,13 @@ use std::path::Path;
 use shaman_protocol::{
     AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
     InitialPrompt, Outlook, PreparationPrompt, Prompt, PromptDelivery, PromptId, PromptStatus,
-    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus, Workspace,
+    PromptWithdrawal, SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus,
+    Workspace,
 };
 
 use super::ClientModel;
 use crate::{
-    draft::DraftKey,
+    draft::{DraftKey, ReturnedTo},
     entrance::{Applied, ClientTransition, SubmissionOutcome},
     events::SessionEvent,
     session::SessionEventTaken,
@@ -780,9 +781,39 @@ impl ClientModel {
         else {
             return;
         };
-        for prompt in self.submissions.settle_followed(&session, snapshot, fresh) {
-            self.drafts
-                .return_withdrawn_prompt(DraftKey::Session(session.clone()), &prompt);
+        let returned = self.submissions.settle_followed(&session, snapshot, fresh);
+        if returned.is_empty() {
+            return;
+        }
+        let mut steer_turn_end: Option<TurnEndReason> = None;
+        let mut steers_to_draft = 0usize;
+        let mut steers_to_history = 0usize;
+        for entry in returned {
+            let destination = self
+                .drafts
+                .return_withdrawn_prompt(DraftKey::Session(session.clone()), &entry.prompt);
+            if let Some(PromptWithdrawal::TurnEndedFirst { turn_id }) = entry.withdrawal {
+                let status = self
+                    .open
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.turns.iter().find(|turn| turn.id == turn_id))
+                    .map(|turn| turn.status);
+                steer_turn_end = Some(TurnEndReason::merge(
+                    steer_turn_end,
+                    TurnEndReason::from_turn_status(status),
+                ));
+                match destination {
+                    ReturnedTo::Draft => steers_to_draft += 1,
+                    ReturnedTo::History => steers_to_history += 1,
+                }
+            }
+        }
+        if let Some(reason) = steer_turn_end {
+            self.say(returned_steers_composer_line(
+                reason,
+                steers_to_draft,
+                steers_to_history,
+            ));
         }
     }
 
@@ -905,6 +936,7 @@ impl ClientModel {
                         text: &prompt.text,
                         author: prompt.author.as_ref(),
                         refused: refused.iter().any(|steer| steer.id == prompt.id),
+                        admitted: true,
                     })
                     .collect::<Vec<_>>()
             })
@@ -919,9 +951,77 @@ impl ClientModel {
                 text: &pending.text,
                 author: None,
                 refused: false,
+                admitted: false,
             });
         }
         queued
+    }
+
+    /// Promotes the admitted queued Prompt `prompt_id` in the open Session to
+    /// steer the working Turn, answering nothing where it is not in the queue,
+    /// not yet admitted, or is a refused steer (which steers already).
+    pub(crate) fn promote_queued_prompt(
+        &mut self,
+        prompt_id: PromptId,
+    ) -> Option<(SessionReference, PromptId)> {
+        let session = self.open.reference().cloned()?;
+        let can_promote = self
+            .queued_prompts(session.session_id)
+            .iter()
+            .any(|prompt| prompt.id == prompt_id && prompt.admitted && !prompt.refused);
+        if !can_promote {
+            return None;
+        }
+        self.keys.close();
+        self.clear_composer_line();
+        Some((session, prompt_id))
+    }
+
+    /// Cancels the admitted queued Prompt or refused steer `prompt_id` in the
+    /// open Session, answering nothing where it is not admitted in the queue.
+    pub(crate) fn cancel_queued_prompt(
+        &mut self,
+        prompt_id: PromptId,
+    ) -> Option<(SessionReference, PromptId)> {
+        let session = self.open.reference().cloned()?;
+        let can_cancel = self
+            .queued_prompts(session.session_id)
+            .iter()
+            .any(|prompt| prompt.id == prompt_id && prompt.admitted);
+        if !can_cancel {
+            return None;
+        }
+        self.keys.close();
+        self.clear_composer_line();
+        Some((session, prompt_id))
+    }
+
+    /// Cancels the admitted queued Prompt or refused steer `prompt_id` in the
+    /// open Session and puts its text and bindings back into that Session's
+    /// composer, pushing whatever was being typed into Prompt history.
+    pub(crate) fn edit_queued_prompt(
+        &mut self,
+        prompt_id: PromptId,
+    ) -> Option<(SessionReference, PromptId)> {
+        let session = self.open.reference().cloned()?;
+        let snapshot = self.open.snapshot()?;
+        let active = snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.status == TurnStatus::Active)
+            .map(|turn| turn.id);
+        let prompt = snapshot.prompts.iter().find(|prompt| {
+            prompt.id == prompt_id
+                && prompt.status == PromptStatus::Pending
+                && (prompt.delivery == PromptDelivery::Queue || prompt.waits_refused(active))
+        })?;
+        let initial = initial_prompt(prompt);
+        self.drafts
+            .edit_queued_prompt(DraftKey::Session(session.clone()), &initial);
+        self.submissions.forget_followed_prompt(&session, prompt_id);
+        self.keys.close();
+        self.clear_composer_line();
+        Some((session, prompt_id))
     }
 
     /// The Session the Provisional Session draws as, built from what this
@@ -987,6 +1087,66 @@ impl ClientModel {
     /// The Prompt on its way, where one is.
     pub(crate) fn pending_prompt_id(&self) -> Option<PromptId> {
         self.submissions.pending_prompt_id()
+    }
+}
+
+/// How the Turn a withdrawn steer was written for settled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnEndReason {
+    Failed,
+    Stopped,
+    FailedOrStopped,
+}
+
+impl TurnEndReason {
+    fn from_turn_status(status: Option<TurnStatus>) -> Self {
+        match status {
+            Some(TurnStatus::Failed) => Self::Failed,
+            Some(TurnStatus::Interrupted | TurnStatus::Completed) => Self::Stopped,
+            Some(TurnStatus::Active | TurnStatus::Unknown) | None => Self::FailedOrStopped,
+        }
+    }
+
+    fn merge(existing: Option<Self>, next: Self) -> Self {
+        match existing {
+            None => next,
+            Some(prev) if prev == next => prev,
+            Some(_) => Self::FailedOrStopped,
+        }
+    }
+
+    const fn clause(self) -> &'static str {
+        match self {
+            Self::Failed => "the turn failed first",
+            Self::Stopped => "the turn was stopped first",
+            Self::FailedOrStopped => "the turn failed or was stopped first",
+        }
+    }
+}
+
+/// The one sentence the composer line says when one or more steers come back
+/// because the Turn they were written to steer failed or was stopped first.
+fn returned_steers_composer_line(
+    reason: TurnEndReason,
+    to_draft: usize,
+    to_history: usize,
+) -> String {
+    let clause = reason.clause();
+    let total = to_draft + to_history;
+    match (total, to_draft, to_history) {
+        (1, 1, 0) => format!("Your prompt was not sent because {clause}."),
+        (1, 0, 1) => {
+            format!("Your prompt was not sent because {clause}; it is in your prompt history.")
+        }
+        (_, 1, 1) => format!(
+            "Your prompts were not sent because {clause}; the other is in your prompt history."
+        ),
+        (_, 1, _) => format!(
+            "Your prompts were not sent because {clause}; the rest are in your prompt history."
+        ),
+        _ => {
+            format!("Your prompts were not sent because {clause}; they are in your prompt history.")
+        }
     }
 }
 

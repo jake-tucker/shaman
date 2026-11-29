@@ -252,6 +252,16 @@ pub enum ReaderAct {
     PromoteSelectedPrompt,
     /// Take the selected queued Prompt back.
     CancelSelectedPrompt,
+    /// Cancel the selected queued Prompt or refused steer and put it back in
+    /// the composer, pushing whatever was being typed into Prompt history.
+    EditSelectedPrompt,
+    /// Make the named queued Prompt a steer of the working Turn.
+    PromoteQueuedPrompt(PromptId),
+    /// Take the named queued Prompt or refused steer back.
+    CancelQueuedPrompt(PromptId),
+    /// Cancel the named queued Prompt or refused steer and put it back in the
+    /// composer, pushing whatever was being typed into Prompt history.
+    EditQueuedPrompt(PromptId),
     /// The interrupt's first press.
     RequestInterrupt(Moment),
     /// The interrupt's second press.
@@ -926,6 +936,30 @@ impl ClientModel {
             ),
             ReaderAct::CancelSelectedPrompt => Applied::asking(
                 self.take_selected_prompt()
+                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
+                        ClientTransition::CancelPrompt { session, prompt_id }
+                    }),
+            ),
+            ReaderAct::EditSelectedPrompt => Applied::asking(
+                self.take_selected_to_edit()
+                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
+                        ClientTransition::CancelPrompt { session, prompt_id }
+                    }),
+            ),
+            ReaderAct::PromoteQueuedPrompt(prompt_id) => Applied::asking(
+                self.promote_queued_prompt(prompt_id)
+                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
+                        ClientTransition::PromotePrompt { session, prompt_id }
+                    }),
+            ),
+            ReaderAct::CancelQueuedPrompt(prompt_id) => Applied::asking(
+                self.cancel_queued_prompt(prompt_id)
+                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
+                        ClientTransition::CancelPrompt { session, prompt_id }
+                    }),
+            ),
+            ReaderAct::EditQueuedPrompt(prompt_id) => Applied::asking(
+                self.edit_queued_prompt(prompt_id)
                     .map_or(ClientTransition::Continue, |(session, prompt_id)| {
                         ClientTransition::CancelPrompt { session, prompt_id }
                     }),

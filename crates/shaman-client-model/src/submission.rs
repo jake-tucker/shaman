@@ -349,6 +349,17 @@ pub struct QueuedPrompt<'a> {
     /// Whether it is a steer its Provider refused, which its writer may take
     /// back and not promote, being a steer already.
     pub refused: bool,
+    /// Whether the Server has reported this Prompt admitted in the Session
+    /// snapshot (`false` while it is still on its way to be queued).
+    pub admitted: bool,
+}
+
+/// A followed Prompt settled and handed back to the composer it was written in,
+/// with the withdrawal reason the Session reported where it reported one.
+#[derive(Clone, Debug)]
+pub(crate) struct ReturnedPrompt {
+    pub(crate) prompt: InitialPrompt,
+    pub(crate) withdrawal: Option<PromptWithdrawal>,
 }
 
 /// What the Server's answer to a Session this Client asked for came to.
@@ -845,6 +856,19 @@ impl Submissions {
             .retain(|followed| &followed.session != session);
     }
 
+    /// Lets go of one Prompt followed or awaited for withdrawal in `session`,
+    /// such as one the reader just pulled back into the composer to edit.
+    pub(crate) fn forget_followed_prompt(
+        &mut self,
+        session: &SessionReference,
+        prompt_id: PromptId,
+    ) {
+        self.followed
+            .retain(|followed| !(&followed.session == session && followed.prompt.id == prompt_id));
+        self.withdrawing
+            .retain(|awaited| !(&awaited.session == session && awaited.prompt.id == prompt_id));
+    }
+
     /// Lets go of the Prompt on its way. The Prompts followed are kept: each
     /// is keyed by the Session it waits in, Origin and all, and settles as
     /// that Session is next read, wherever the reader has been meanwhile.
@@ -1075,7 +1099,7 @@ impl Submissions {
         session: &SessionReference,
         snapshot: &SessionSnapshot,
         fresh: bool,
-    ) -> Vec<InitialPrompt> {
+    ) -> Vec<ReturnedPrompt> {
         let stranded = fresh && self.losses.unread_since_loss(session);
         let withdrawing = &self.withdrawing;
         settle_held(
@@ -1130,6 +1154,9 @@ impl Submissions {
                 None => stranded,
             },
         )
+        .into_iter()
+        .map(|returned| returned.prompt)
+        .collect()
     }
 
     /// The steers this Client sent `session` and follows, in the order sent,
@@ -1204,7 +1231,7 @@ fn settle_held<T>(
     session: &SessionReference,
     snapshot: &SessionSnapshot,
     owed: impl Fn(&T, Option<&Prompt>) -> bool,
-) -> Vec<InitialPrompt> {
+) -> Vec<ReturnedPrompt> {
     let mut returned = Vec::new();
     held.retain(|entry| {
         let (waiting_in, prompt) = waits_in(entry);
@@ -1216,7 +1243,10 @@ fn settle_held<T>(
             return true;
         }
         if owed(entry, reading) {
-            returned.push(prompt.clone());
+            returned.push(ReturnedPrompt {
+                prompt: prompt.clone(),
+                withdrawal: reading.and_then(|read| read.withdrawal),
+            });
         }
         false
     });

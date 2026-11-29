@@ -414,3 +414,168 @@ fn an_interrupter_who_did_not_write_the_carried_steer_is_handed_nothing() {
         "a steer no Turn took is its writer's, not the interrupter's"
     );
 }
+
+#[test]
+fn a_steer_withdrawn_because_its_turn_failed_or_was_stopped_says_so_once_on_the_composer_line() {
+    for (status, expected_clause) in [
+        (TurnStatus::Failed, "the turn failed first"),
+        (TurnStatus::Interrupted, "the turn was stopped first"),
+    ] {
+        // Into an empty draft: says why without mentioning prompt history.
+        let session = working();
+        let mut model = open_on(&session);
+        let key = draft_key(&model, &session);
+        let (steer, held) = admit(&mut model, &session, "Adjust plan", PromptDelivery::Steer);
+        let turn_id = held.turns[0].id;
+
+        update(
+            &mut model,
+            &held,
+            vec![
+                SessionChange::PromptWithdrawn {
+                    prompt_id: steer.id,
+                    withdrawal: PromptWithdrawal::TurnEndedFirst { turn_id },
+                },
+                SessionChange::TurnStatusChanged {
+                    turn_id,
+                    status,
+                    settled_at: None,
+                },
+            ],
+        );
+
+        assert_eq!(model.drafts().text(&key), "Adjust plan");
+        let line = model
+            .composer_line()
+            .expect("the composer line explains why the steer came back")
+            .to_owned();
+        assert!(
+            line.contains("was not sent") && line.contains(expected_clause),
+            "{status:?}: {line}"
+        );
+        assert!(
+            !line.contains("history"),
+            "{status:?}: went to the empty draft, not history: {line}"
+        );
+        assert!(
+            !["Turn", "Prompt", "Session", "Steer"]
+                .iter()
+                .any(|term| line.contains(term)),
+            "no capitalised domain terms: {line}"
+        );
+
+        // Clearing and re-hydrating the settled snapshot never says it a second time.
+        let settled = model.open().snapshot().expect("snapshot").clone();
+        model.clear_composer_line();
+        land(&mut model, &settled);
+        assert_eq!(model.composer_line(), None, "said once, never repeated");
+
+        // Into Prompt history when the composer already holds a draft: mentions history.
+        let session = working();
+        let mut model = open_on(&session);
+        let key = draft_key(&model, &session);
+        let (steer, held) = admit(&mut model, &session, "Second plan", PromptDelivery::Steer);
+        write(&mut model, "Typing something else");
+        let turn_id = held.turns[0].id;
+
+        update(
+            &mut model,
+            &held,
+            vec![
+                SessionChange::PromptWithdrawn {
+                    prompt_id: steer.id,
+                    withdrawal: PromptWithdrawal::TurnEndedFirst { turn_id },
+                },
+                SessionChange::TurnStatusChanged {
+                    turn_id,
+                    status,
+                    settled_at: None,
+                },
+            ],
+        );
+
+        assert_eq!(model.drafts().text(&key), "Typing something else");
+        assert!(recalled(&mut model, key).contains(&"Second plan".to_owned()));
+        let line = model
+            .composer_line()
+            .expect("the composer line says it went to history");
+        assert!(
+            line.contains("was not sent")
+                && line.contains(expected_clause)
+                && line.contains("prompt history"),
+            "{status:?}: {line}"
+        );
+    }
+}
+
+#[test]
+fn multiple_steers_withdrawn_together_say_once_and_mention_prompt_history() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (first, held) = admit(&mut model, &session, "First steer", PromptDelivery::Steer);
+    let (second, held) = admit(&mut model, &held, "Second steer", PromptDelivery::Steer);
+    let turn_id = held.turns[0].id;
+
+    update(
+        &mut model,
+        &held,
+        vec![
+            SessionChange::PromptWithdrawn {
+                prompt_id: first.id,
+                withdrawal: PromptWithdrawal::TurnEndedFirst { turn_id },
+            },
+            SessionChange::PromptWithdrawn {
+                prompt_id: second.id,
+                withdrawal: PromptWithdrawal::TurnEndedFirst { turn_id },
+            },
+            SessionChange::TurnStatusChanged {
+                turn_id,
+                status: TurnStatus::Failed,
+                settled_at: None,
+            },
+        ],
+    );
+
+    assert_eq!(model.drafts().text(&key), "First steer");
+    let line = model
+        .composer_line()
+        .expect("composer line says steers were not sent");
+    assert!(
+        line.contains("were not sent")
+            && line.contains("the turn failed first")
+            && line.contains("prompt history"),
+        "unexpected line: {line}"
+    );
+}
+
+#[test]
+fn editing_a_refused_steer_cancels_it_restores_it_and_moves_prior_draft_to_history() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (steer, held) = admit(&mut model, &session, "Refused steer", PromptDelivery::Steer);
+    refuse(&mut model, &held, &steer);
+    write(&mut model, "Half-written draft");
+
+    assert_eq!(
+        act(&mut model, ReaderAct::PromoteQueuedPrompt(steer.id)).transition,
+        ClientTransition::Continue,
+        "a refused steer cannot be promoted by id either"
+    );
+
+    let applied = act(&mut model, ReaderAct::EditQueuedPrompt(steer.id));
+    assert_eq!(
+        applied.transition,
+        ClientTransition::CancelPrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: steer.id,
+        }
+    );
+    assert_eq!(model.drafts().text(&key), "Refused steer");
+    assert_eq!(
+        recalled(&mut model, key).first().map(String::as_str),
+        Some("Half-written draft"),
+        "whatever was being typed goes into Prompt history"
+    );
+}

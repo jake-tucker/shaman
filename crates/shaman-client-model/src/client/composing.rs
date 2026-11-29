@@ -167,16 +167,29 @@ impl ClientModel {
     }
 
     /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
+    /// editing: cancels the selected Prompt and puts it back into the
+    /// composer, pushing whatever was being typed into Prompt history.
+    pub(crate) fn take_selected_to_edit(&mut self) -> Option<(SessionReference, PromptId)> {
+        let (_, selected) = self.take_selected_prompt()?;
+        self.edit_queued_prompt(selected)
+    }
+
+    /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
     /// a promotion to steer, answering nothing where the one selected is a
     /// steer its Provider refused: it steers already, and is asked again only
     /// by being taken back and sent anew (ADR 0087).
     pub(crate) fn take_selected_to_promote(&mut self) -> Option<(SessionReference, PromptId)> {
         let (session, selected) = self.take_selected_prompt()?;
-        let refused = self
+        let can_promote = self
             .queued_prompts(session.session_id)
             .iter()
-            .any(|prompt| prompt.id == selected && prompt.refused);
-        (!refused).then_some((session, selected))
+            .any(|prompt| prompt.id == selected && prompt.admitted && !prompt.refused);
+        if can_promote {
+            self.clear_composer_line();
+            Some((session, selected))
+        } else {
+            None
+        }
     }
 
     /// Whether Subagents keep the open Session going: the working Subagents

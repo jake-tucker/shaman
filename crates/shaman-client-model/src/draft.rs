@@ -52,6 +52,16 @@ impl DraftGeneration {
     }
 }
 
+/// Where a Prompt given back to a composer landed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReturnedTo {
+    /// Placed into the composer's empty draft.
+    Draft,
+    /// Placed into the composer's Prompt history because a draft was already
+    /// being written.
+    History,
+}
+
 /// What composer history keeps of a Prompt, or of a draft set aside for one:
 /// its text with everything bound to spans of it, so recalling it brings its
 /// Skill Invocations and Attachments back with its words.
@@ -453,13 +463,23 @@ impl Draft {
     /// does, but to be sent again as a new Prompt. The one it was is withdrawn
     /// for good, and a Session answers its identity with that withdrawal, so
     /// sending it under that identity again would ask for nothing (ADR 0024).
-    pub(crate) fn return_withdrawn_prompt(&mut self, prompt: &InitialPrompt) {
+    pub(crate) fn return_withdrawn_prompt(&mut self, prompt: &InitialPrompt) -> ReturnedTo {
         self.handed_back += 1;
         if self.text.is_empty() {
             self.restore_prompt(prompt);
+            ReturnedTo::Draft
         } else {
             self.push_returned_prompt(prompt);
+            ReturnedTo::History
         }
+    }
+
+    /// Puts a queued Prompt or refused steer the reader chose to edit back
+    /// into the draft, pushing whatever was being typed into Prompt history.
+    /// Sent again, it is a new Prompt because the old one is being cancelled.
+    pub(crate) fn edit_queued_prompt(&mut self, prompt: &InitialPrompt) {
+        self.handed_back += 1;
+        self.restore_prompt(prompt);
     }
 
     /// Puts `prompt`'s text and what is bound to it back as the draft,
@@ -721,8 +741,19 @@ impl Drafts {
     }
 
     /// Hands a Prompt its Session withdrew back to the draft under `key`.
-    pub(crate) fn return_withdrawn_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
-        self.draft_mut(key).return_withdrawn_prompt(prompt);
+    pub(crate) fn return_withdrawn_prompt(
+        &mut self,
+        key: DraftKey,
+        prompt: &InitialPrompt,
+    ) -> ReturnedTo {
+        self.draft_mut(key).return_withdrawn_prompt(prompt)
+    }
+
+    /// Puts a queued Prompt or refused steer the reader chose to edit back
+    /// into the draft under `key`, pushing any existing draft into Prompt
+    /// history.
+    pub(crate) fn edit_queued_prompt(&mut self, key: DraftKey, prompt: &InitialPrompt) {
+        self.draft_mut(key).edit_queued_prompt(prompt);
     }
 
     /// A Prompt sent from the draft under `source` was found admitted, and the

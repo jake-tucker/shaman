@@ -260,3 +260,125 @@ fn a_monitoring_sessions_interrupt_stops_its_watches_and_says_so_until_that_fail
     assert!(!model.watch_stop_requested(&reference, SessionTimestamp(7)));
     assert_eq!(model.composer_line(), Some("could not stop"));
 }
+
+#[test]
+fn editing_a_queued_prompt_cancels_it_restores_bindings_and_pushes_prior_draft_to_history() {
+    use shaman_protocol::{
+        AttachmentBinding, AttachmentId, PromptDelivery, SkillId, SkillInvocation, TextSpan,
+    };
+
+    let mut session = snapshot();
+    let attachment_id = AttachmentId::new("att-1");
+    let skill_id = SkillId::new("review");
+    let mut prompt = queued("[Image 1] $review check this", 1);
+    prompt.attachments = vec![AttachmentBinding {
+        label: "[Image 1]".to_owned(),
+        attachment_id: attachment_id.clone(),
+        span: TextSpan { start: 0, end: 9 },
+    }];
+    prompt.skill_invocations = vec![SkillInvocation {
+        skill_id: skill_id.clone(),
+        name: "review".to_owned(),
+        scope: None,
+        span: TextSpan { start: 10, end: 17 },
+    }];
+    session.prompts = vec![prompt.clone()];
+    let mut model = open_on(&session);
+    let key = crate::draft::DraftKey::Session(model.in_outlook(session.session.id));
+    write(&mut model, "In-progress thought");
+
+    act(&mut model, ReaderAct::OpenQueuedPrompts);
+    let applied = act(&mut model, ReaderAct::EditSelectedPrompt);
+    assert_eq!(
+        applied.transition,
+        ClientTransition::CancelPrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: prompt.id,
+        }
+    );
+    assert_eq!(model.composer_mode(), ComposerMode::Draft);
+    assert_eq!(model.drafts().text(&key), "[Image 1] $review check this");
+    assert_eq!(
+        model.drafts().bound_attachments(&key),
+        vec![attachment_id],
+        "attachments stay bound when editing a queued Prompt"
+    );
+    assert!(
+        model
+            .drafts()
+            .get(&key)
+            .expect("draft")
+            .valid_skill_ids()
+            .contains(&skill_id),
+        "skill invocations stay bound when editing a queued Prompt"
+    );
+
+    // Resubmitting sends a fresh PromptId because the old one is cancelled.
+    let resubmitted = match submit(&mut model, PromptDelivery::Queue).transition {
+        ClientTransition::AdmitPrompt { request, .. } => request.prompt.id,
+        other => panic!("expected admission, got {other:?}"),
+    };
+    assert_ne!(resubmitted, prompt.id);
+
+    // The draft that was being typed was saved into Prompt history.
+    let draft = model.drafts_mut().draft_mut(key);
+    assert!(draft.recall_previous().is_some());
+    assert_eq!(draft.text(), "In-progress thought");
+}
+
+#[test]
+fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_remote() {
+    use shaman_protocol::Outlook;
+
+    let mut session = snapshot();
+    let first = queued("first", 1);
+    let second = queued("second", 2);
+    session.prompts = vec![first.clone(), second.clone()];
+    let mut model = open_on(&session);
+
+    let promoted = act(&mut model, ReaderAct::PromoteQueuedPrompt(second.id));
+    assert_eq!(
+        promoted.transition,
+        ClientTransition::PromotePrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: second.id,
+        }
+    );
+    let cancelled = act(&mut model, ReaderAct::CancelQueuedPrompt(first.id));
+    assert_eq!(
+        cancelled.transition,
+        ClientTransition::CancelPrompt {
+            session: model.in_outlook(session.session.id),
+            prompt_id: first.id,
+        }
+    );
+
+    // Toward a pre-B3 Remote whose idle Session still reports a queued Prompt: shown as reported
+    // and its cancel asks that Remote to cancel it.
+    let remote = Outlook::Remote("legacy".to_owned());
+    act(&mut model, ReaderAct::TurnOutlook(remote.clone()));
+    let mut remote_session = snapshot();
+    let stranded = queued("left on idle remote", 1);
+    remote_session.prompts = vec![stranded.clone()];
+    let remote_ref = SessionReference::new(remote, remote_session.session.id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(remote_ref.clone(), crate::fixtures::moment()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(remote_session.clone()),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.queued_prompts(remote_session.session.id).len(), 1);
+    let cancelled = act(&mut model, ReaderAct::CancelQueuedPrompt(stranded.id));
+    assert_eq!(
+        cancelled.transition,
+        ClientTransition::CancelPrompt {
+            session: remote_ref,
+            prompt_id: stranded.id,
+        }
+    );
+}
