@@ -85,7 +85,7 @@ holds Sessions with no Server behind them and puts them in the model as their Se
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
 (`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
-(`sidebar-card`) and a row's menu (`sidebar-menu`), each state of beginning a Session is one (`landing`, `landing-remote`,
+(`sidebar-card`), a row's menu (`sidebar-menu`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), Approval states (`approval-file-change`,
 `approval-paths-only`, `approval-command`, `approval-dismissed`), and each layout of the panes is one (`landing`,
 `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session

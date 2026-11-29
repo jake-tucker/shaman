@@ -24,11 +24,20 @@ use shaman_client_model::sidebar::shelves::{
 use shaman_client_model::sidebar::words::{
     self, Liveness, RightSlot, RowSays, standing_presentation,
 };
-use shaman_protocol::{SessionReference, SessionStanding, SidebarRowDensity};
+use shaman_protocol::{Outlook, SessionReference, SessionStanding, SidebarRowDensity};
 
-use super::{Entry, key_of, place, row_key, title};
+use super::{
+    Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title, unreachable_key,
+    unreachable_retry_key,
+};
 use crate::icons;
 use crate::window::Window;
+
+/// The marker drawn on an Unreachable Remote's slim row.
+pub(crate) const UNREACHABLE_MARKER: &str = "[unreachable]";
+
+/// What the retry control on an Unreachable Remote's slim row reads.
+pub(crate) const TRY_AGAIN: &str = "Try again";
 
 /// The width of an active row's Rail, in points.
 const RAIL: f32 = 3.0;
@@ -47,19 +56,19 @@ pub(super) struct Drawing<'w> {
     now: u64,
     open: Option<&'w SessionReference>,
     ranges_past_one: bool,
+    everywhere: bool,
 }
 
 impl<'w> Drawing<'w> {
     pub(super) fn of(window: &'w Window, settlement: Settlement) -> Drawing<'w> {
+        let scope = window.model.sidebar().scope();
         Drawing {
             window,
             density: window.model.settings().sidebar.row_density,
             now: settlement.at().0,
             open: window.model.open().route(),
-            ranges_past_one: !matches!(
-                window.model.sidebar().scope(),
-                SidebarListingScope::Workspace(_)
-            ),
+            ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
+            everywhere: *scope == SidebarListingScope::Everywhere,
         }
     }
 }
@@ -71,6 +80,7 @@ struct Said {
     title: String,
     icon: Option<char>,
     unreadable: bool,
+    unreachable: bool,
     open: bool,
     place: String,
     workspace_icon: char,
@@ -125,6 +135,7 @@ impl Said {
             title: title(session),
             icon: session.icon().and_then(shaman_icons::glyph),
             unreadable: summary.is_none(),
+            unreachable: is_origin_unreachable(drawing.window, &session.reference().origin),
             open: drawing.open.is_some_and(|open| row.stands_for(open)),
             place: place(drawing.window, session),
             workspace_icon: session
@@ -213,6 +224,7 @@ fn placed(said: &Said, kit: &Kit) -> El {
         .child(icons::glyph(said.workspace_icon, 11.0, kit.c.icon_muted))
         .child(
             text(said.place.clone())
+                .key(format!("{}-place-text", said.key))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .truncate(),
@@ -392,10 +404,11 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     })
 }
 
-/// A settled row: one slim line, with no Rail, at every density.
+/// A settled row: one slim line, with no Rail, at every density. Under Everywhere, a Remote's settled row carries its
+/// Remote's name, while this machine's carries nothing.
 pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &Kit) -> El {
     let said = Said::of(drawing, row_, false);
-    let built = row()
+    let mut built = row()
         .w_full()
         .h(SLIM)
         .pl(13.0)
@@ -404,14 +417,91 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &
         .center_y()
         .radius(kit.radius.md)
         .child(icon_slot(&said, 13.0, kit.c.icon_faint))
-        .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit))
-        .child(slotted(&said, kit));
+        .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit));
+    if drawing.everywhere
+        && let Some(remote) = said.reference.origin.remote_name()
+    {
+        built = built.child(
+            text(remote.to_owned())
+                .key(format!("{}-remote", said.key))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
+    }
+    built = built.child(slotted(&said, kit));
     pressed(&said, built, kit)
 }
 
-/// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read, named
-/// for a screen reader with its Standing, opening its Session on a press and its menu on a secondary press. A row the
-/// Client could not read opens nothing.
+/// A slim subdued `[unreachable]` row at the foot of the active list for a Remote that stopped answering, with
+/// "Try again" to retry its catalog stream and listing at once.
+pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
+    let remote = outlook
+        .remote_name()
+        .expect("an Unreachable entry is always a Remote");
+    let key = unreachable_key(remote);
+    let retry_origin = outlook.clone();
+    let retry = kit
+        .interactive(
+            row()
+                .key(unreachable_retry_key(remote))
+                .px(6.0)
+                .py(2.0)
+                .radius(kit.radius.sm)
+                .center_y()
+                .child(
+                    text(TRY_AGAIN)
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_muted),
+                ),
+        )
+        .role("button")
+        .label(format!("{TRY_AGAIN} to reach {remote}"))
+        .preserve_focus_on_press(true)
+        .on_press(move |window: &mut Window| window.retry_unreachable_origin(retry_origin.clone()));
+    row()
+        .key(key.clone())
+        .role("group")
+        .label(format!("{remote}, unreachable"))
+        .w_full()
+        .h(SLIM)
+        .pl(13.0)
+        .pr(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .child(icons::glyph(
+            remote_icon(window, remote),
+            13.0,
+            kit.c.icon_faint,
+        ))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(
+                    row().shrink().min_w(0.0).child(
+                        text(remote.to_owned())
+                            .key(format!("{key}-name"))
+                            .font(kit.ty.ui)
+                            .color(kit.c.text_muted)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    text(UNREACHABLE_MARKER)
+                        .key(format!("{key}-marker"))
+                        .font(kit.ty.small)
+                        .color(kit.c.text_faint),
+                ),
+        )
+        .child(retry)
+}
+
+/// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read or its
+/// Remote is Unreachable, named for a screen reader with its Standing, opening its Session on a press and its menu on
+/// a secondary press. A row the Client could not read opens nothing.
 fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     let mut built = built.key(said.key.clone()).label(said.spoken());
     if said.open {
@@ -422,7 +512,8 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     }
     let opens = said.reference.clone();
     let menu = said.reference.clone();
-    kit.interactive(built)
+    let interactive = kit
+        .interactive(built)
         .role("button")
         .on_press(move |window: &mut Window| window.open_session(opens.clone()))
         // Opening it leaves the keys in the composer.
@@ -431,7 +522,12 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
             move |window: &mut Window, press: PointerPress, _: &mut Tx| {
                 window.open_row_menu(menu.clone(), press);
             },
-        )
+        );
+    if said.unreachable {
+        interactive.opacity(0.6)
+    } else {
+        interactive
+    }
 }
 
 /// The rule that closes the active rows and names the shelf beneath it.

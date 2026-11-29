@@ -21,8 +21,10 @@ use shaman_client_model::sidebar::shelves::{
     SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, title_carries,
 };
 use shaman_client_model::sidebar::{SidebarListingScope, words};
-use shaman_protocol::{SessionListItem, SessionReference, SessionTimestamp};
+use shaman_client_runtime::RuntimeRequest;
+use shaman_protocol::{Outlook, SessionListItem, SessionReference, SessionTimestamp};
 
+use crate::run::Ask;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
@@ -115,6 +117,34 @@ pub(crate) fn key_of(session: &SessionReference) -> String {
     format!("session-{}", session.session_id)
 }
 
+/// The key of the slim `[unreachable]` row for the Remote `remote`.
+pub(crate) fn unreachable_key(remote: &str) -> String {
+    format!("unreachable-{remote}")
+}
+
+/// The key of the "Try again" control on the `[unreachable]` row for the Remote `remote`.
+pub(crate) fn unreachable_retry_key(remote: &str) -> String {
+    format!("unreachable-{remote}-retry")
+}
+
+/// The glyph standing for the Remote `remote`: its chosen Icon, or the plain monitor glyph where it has none.
+pub(crate) fn remote_icon(window: &Window, remote: &str) -> char {
+    window
+        .model
+        .remotes()
+        .named(remote)
+        .and_then(|entry| entry.icon.as_deref())
+        .and_then(shaman_icons::glyph)
+        .unwrap_or(shaman_icons::MONITOR)
+}
+
+/// Whether `origin` is a paired Remote that has stopped answering as the Sidebar draws it.
+pub(crate) fn is_origin_unreachable(window: &Window, origin: &Outlook) -> bool {
+    origin.remote_name().is_some()
+        && (window.model.sidebar().is_recovering(origin)
+            || window.model.connection().is_unreachable(origin))
+}
+
 /// What a row says of its Session: its Title, or, where it has none yet, the Session's id, as it is known before its
 /// first Prompt titles it.
 pub(crate) fn title(session: &ListedSession) -> String {
@@ -133,6 +163,9 @@ pub(crate) fn title(session: &ListedSession) -> String {
 pub(crate) enum Entry<'a> {
     /// A Session still active, drawn at the row density the Settings choose.
     Active(PresentedSession<'a>),
+    /// A slim `[unreachable]` row at the foot of the active list for a Remote that stopped answering, offering
+    /// "Try again".
+    Unreachable(Outlook),
     /// The rule closing the active rows and opening the settled shelf, which stands only where something is settled.
     Divider,
     /// A Session set aside, drawn slim.
@@ -141,9 +174,10 @@ pub(crate) enum Entry<'a> {
     ShowMore(usize),
 }
 
-/// The Sidebar's body as the window stands: the active rows, then the divider, as much of the settled shelf as is on
-/// show and the affordance bringing up more; or, while the reader searches, the rows whose Titles carry the search, as
-/// one flat list keeping each row's shelf and the order the shelves would draw them in.
+/// The Sidebar's body as the window stands: the active rows, any Unreachable Remote's slim row at the foot of the
+/// active list, then the divider, as much of the settled shelf as is on show and the affordance bringing up more; or,
+/// while the reader searches, the rows whose Titles carry the search, as one flat list keeping each row's shelf and
+/// the order the shelves would draw them in.
 pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
     let listed = window.model.sidebar();
     let query = window.sidebar.search.text.trim();
@@ -159,6 +193,20 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
             .collect();
     }
     let mut body = active.into_iter().map(Entry::Active).collect::<Vec<_>>();
+    // An Unreachable Remote stands at the foot of the active list whichever scope is chosen: Everywhere has one row
+    // per Unreachable Remote it ranges over, and a narrower scope has the Outlook's own.
+    if *listed.scope() == SidebarListingScope::Everywhere {
+        for origin in listed.everywhere_origins() {
+            if is_origin_unreachable(window, origin) {
+                body.push(Entry::Unreachable(origin.clone()));
+            }
+        }
+    } else {
+        let outlook = listed.listing().outlook();
+        if is_origin_unreachable(window, outlook) {
+            body.push(Entry::Unreachable(outlook.clone()));
+        }
+    }
     if settled.is_empty() {
         return body;
     }
@@ -182,14 +230,18 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let settlement = window.settlement();
     let body = body(window, settlement);
     // What has the Sidebar drawn again as time passes, as the TUI's: a duration an active row draws, which it draws
-    // only where its Standing counts live work, in a Sidebar that shows.
+    // only where its Standing counts live work on a reachable Origin, in a Sidebar that shows.
     let open = window.model.open().route();
     let counts_live_work = body.iter().any(|entry| match entry {
-        Entry::Active(row) => row
+        Entry::Active(row) if !is_origin_unreachable(window, &row.reference().origin) => row
             .reading(open)
             .standing()
             .is_some_and(|standing| words::standing_presentation(standing).counts.is_some()),
-        Entry::Divider | Entry::Settled(_) | Entry::ShowMore(_) => false,
+        Entry::Active(_)
+        | Entry::Unreachable(_)
+        | Entry::Divider
+        | Entry::Settled(_)
+        | Entry::ShowMore(_) => false,
     });
     let pane = &window.panes.sidebar;
     let shows_live_work = counts_live_work && (pane.is_open() || pane.is_peeking());
@@ -225,6 +277,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     for entry in &body {
         list = list.child(match entry {
             Entry::Active(row) => rows::active(&drawing, row, kit),
+            Entry::Unreachable(outlook) => rows::unreachable(window, outlook, kit),
             Entry::Divider => rows::divider(kit),
             Entry::Settled(row) => rows::settled(&drawing, row, kit),
             Entry::ShowMore(count) => rows::show_more(*count, kit),
@@ -322,12 +375,14 @@ impl Window {
 
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
     /// how deep a reader walked into one Workspace's history says nothing about another's. Entering Everywhere lists
-    /// every Origin it ranges over afresh; any narrower scope draws from the listing already held.
+    /// every Origin it ranges over afresh and opens their catalog streams; leaving Everywhere reconciles catalog
+    /// origins so unused Remote streams close.
     pub(crate) fn choose_scope(&mut self, scope: SidebarListingScope) {
         self.sidebar.choosing_scope = false;
         let sidebar = self.model.sidebar_mut();
-        let entering_everywhere = scope == SidebarListingScope::Everywhere
-            && *sidebar.scope() != SidebarListingScope::Everywhere;
+        let was_everywhere = *sidebar.scope() == SidebarListingScope::Everywhere;
+        let entering_everywhere = scope == SidebarListingScope::Everywhere && !was_everywhere;
+        let leaving_everywhere = was_everywhere && scope != SidebarListingScope::Everywhere;
         if !sidebar.choose_scope(scope) {
             return;
         }
@@ -336,7 +391,24 @@ impl Window {
             self.model.sidebar_mut().ask_for_sessions();
             let asks = self.listing_asks();
             self.reply(asks);
+        } else if leaving_everywhere {
+            let catalog_origins = self.catalog_origins();
+            self.reply(vec![Ask::Runtime(
+                RuntimeRequest::ReconcileCatalogOrigins {
+                    catalog_origins,
+                    requests: Vec::new(),
+                },
+            )]);
         }
+    }
+
+    /// Retries an Unreachable Remote's catalog stream and listing immediately, as "Try again" on its `[unreachable]`
+    /// row asks.
+    pub(crate) fn retry_unreachable_origin(&mut self, outlook: Outlook) {
+        let request = self.model.sidebar_mut().retry_origin(outlook);
+        self.reply(vec![Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(
+            request,
+        ))]);
     }
 
     /// Brings up the next of the settled shelf, as "Show N more" asks.

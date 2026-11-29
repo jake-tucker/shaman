@@ -123,6 +123,24 @@ pub(crate) struct DiffViews {
     empty: DiffState,
 }
 
+impl DiffViews {
+    /// Re-keys cached diff states in place when paired Remotes are renamed so scroll positions survive.
+    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        for cached in self.inline.values_mut() {
+            renames.apply_reference(&mut cached.session);
+        }
+        if let Some(cached) = &mut self.approval {
+            renames.apply_reference(&mut cached.session);
+        }
+        if let Some(cached) = &mut self.sheet {
+            renames.apply_reference(&mut cached.session);
+        }
+    }
+}
+
 /// Converts the model's [`DiffLayout`] into Rune's [`DiffMode`].
 fn diff_mode(layout: DiffLayout) -> DiffMode {
     match layout {

@@ -55,6 +55,7 @@ type Script = tokio_mpsc::UnboundedSender<Result<AttributedProviderEvent, Provid
 pub(crate) struct TestServer {
     state: tempfile::TempDir,
     config_root: tempfile::TempDir,
+    _data_dir: tempfile::TempDir,
     channel: &'static str,
     pub(crate) server: RunningServer,
     provider: Arc<Scripted>,
@@ -66,10 +67,12 @@ impl TestServer {
     pub(crate) async fn start(channel: &'static str) -> TestServer {
         let state = tempfile::tempdir().expect("the Server's state directory");
         let config_root = tempfile::tempdir().expect("the Server's config root");
+        let data_dir = tempfile::tempdir().expect("the Server's data directory");
         let provider = Arc::new(Scripted::default());
         let config = ServerConfig::new(state.path(), channel)
             .expect("a Channel")
-            .with_config_dir(config_root.path());
+            .with_config_dir(config_root.path())
+            .with_data_dir(data_dir.path());
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()
@@ -83,10 +86,59 @@ impl TestServer {
                 .expect("attach the Server's own user"),
             state,
             config_root,
+            _data_dir: data_dir,
             channel,
             server,
             provider,
         }
+    }
+
+    /// Enables Serving on loopback with an OS-chosen port, returning the address a Peer dials.
+    async fn enable_serving(&self) -> std::net::SocketAddr {
+        use shaman::protocol::SettingMutation;
+        self.user
+            .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+            .await
+            .expect("request an ephemeral Serving port");
+        self.user
+            .mutate_setting(SettingMutation::ServingBindAddress {
+                value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            })
+            .await
+            .expect("bind Serving to loopback");
+        self.user
+            .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+            .await
+            .expect("turn Serving on");
+        self.server
+            .serving_address()
+            .expect("Serving listener is ready")
+    }
+
+    /// Pairs this Server with `serving` under `name`, as a user pairing from a TUI would.
+    async fn pair_with(
+        &self,
+        name: &str,
+        serving: &TestServer,
+        serving_address: std::net::SocketAddr,
+    ) {
+        use shaman::protocol::{IssueInviteRequest, RedeemInviteRequest, Way};
+        let invite = serving
+            .user
+            .issue_invite(IssueInviteRequest {
+                ways: vec![Way::Direct(serving_address)],
+            })
+            .await
+            .expect("issue Invite from serving Server");
+        self.user
+            .redeem_invite(RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some(name.to_owned()),
+                ways: vec![Way::Direct(serving_address)],
+                pair_back: false,
+            })
+            .await
+            .expect("redeem Invite on local Server");
     }
 
     /// What the window's start reaches this Server with.
@@ -844,4 +896,183 @@ fn a_real_servers_approval_presents_and_delivers_its_decision() {
     });
     served.close();
     drop(server);
+}
+
+#[test]
+fn two_servers_in_process_list_and_open_a_remotes_session_live() {
+    use shaman::protocol::Outlook;
+
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-two-server-local"));
+    let remote = tokio.block_on(TestServer::start("desktop-two-server-remote"));
+    let serving_address = tokio.block_on(remote.enable_serving());
+
+    let local_holder = tempfile::tempdir().expect("a directory for the local Workspace");
+    let remote_holder = tempfile::tempdir().expect("a directory for the remote Workspace");
+    let local_session = tokio.block_on(local.begin(&workspace(&local_holder), "Work on local"));
+    let remote_session =
+        tokio.block_on(remote.begin(&workspace(&remote_holder), "Work on remote studio"));
+
+    let mut served = Served::on(&local);
+    let local_row = crate::sessions::key_of(&SessionReference::new(Outlook::Local, local_session));
+    served.until("the local Session is listed", |rt| find(rt, &local_row));
+
+    // Pair the two Servers from another Client (as a TUI would) with no relaunch of the desktop window.
+    tokio.block_on(local.pair_with("studio", &remote, serving_address));
+    let studio = Outlook::Remote("studio".to_owned());
+    served.until("the newly paired Remote reaches the window", |rt| {
+        rt.state.model.remotes().named("studio").map(|_| ())
+    });
+
+    // Open the selector and turn the Outlook toward studio under "Look into".
+    press(&mut served.rt, "sidebar-scope");
+    served.until("studio appears under Look into", |rt| {
+        find(rt, "outlook-remote-studio")
+    });
+    press(&mut served.rt, "outlook-remote-studio");
+    assert_eq!(
+        text_of(&served.rt, "sidebar-scope-label"),
+        "studio › All workspaces"
+    );
+
+    // The Remote's Session is listed and opening it reads it live through this machine's Server.
+    let remote_row =
+        crate::sessions::key_of(&SessionReference::new(studio.clone(), remote_session));
+    served.until("the Remote's Session is listed", |rt| find(rt, &remote_row));
+    press(&mut served.rt, &remote_row);
+    let asked = served.until("the Remote's Session opens", |rt| {
+        rt.state.model.open().snapshot()?;
+        row_saying(rt, "Work on remote studio")
+    });
+    assert_eq!(
+        row_text(&served.rt, &asked).as_deref(),
+        Some("Work on remote studio")
+    );
+    assert_eq!(
+        text_of(&served.rt, "band-remote"),
+        "studio",
+        "the open Session's header names its Remote"
+    );
+
+    // Live work streams from the Remote's Provider through this machine's Server into the desktop Transcript.
+    let remote_script = served.until("the Remote Provider starts", |_| remote.script());
+    say(
+        &remote_script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Answered live from studio.".to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+    );
+    served.until("the Remote's answer streams into the Transcript", |rt| {
+        let row = row_saying(rt, "Answered live from studio.")?;
+        row_text(rt, &row)
+    });
+
+    // Sending a follow-up Prompt reaches the Remote's Provider.
+    press(&mut served.rt, "composer");
+    served.rt.key(KeyEvent {
+        key: Key::Text("Follow up on studio".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.until("the follow-up Prompt reaches the Remote Provider", |_| {
+        (remote.prompts().len() == 2).then_some(())
+    });
+    assert_eq!(
+        remote.prompts(),
+        ["Work on remote studio", "Follow up on studio"]
+    );
+
+    // Renaming the Remote from another Client updates the band and selector live with no relaunch.
+    tokio.block_on(async {
+        local
+            .user
+            .rename_remote("studio", "desk")
+            .await
+            .expect("rename studio to desk");
+    });
+    let desk = Outlook::Remote("desk".to_owned());
+    served.until("the band reflects the renamed Remote", |rt| {
+        (crate::testing::said_by(rt, "band-remote").as_deref() == Some("desk")).then_some(())
+    });
+    assert_eq!(
+        text_of(&served.rt, "sidebar-scope-label"),
+        "desk › All workspaces"
+    );
+
+    // Turning back to this machine and opening the local Session names no machine in the header.
+    press(&mut served.rt, "sidebar-scope");
+    served.until("This machine stands under Look into", |rt| {
+        find(rt, "outlook-local")
+    });
+    press(&mut served.rt, "outlook-local");
+    assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "All workspaces");
+    served.until("the local Session returns to the Sidebar", |rt| {
+        find(rt, &local_row)
+    });
+    press(&mut served.rt, &local_row);
+    served.until("the local Session opens", |rt| {
+        let open = rt.state.model.open().reference()?;
+        (open.origin == Outlook::Local && open.session_id == local_session).then_some(())
+    });
+    served.until("the local Session snapshot renders", |rt| {
+        row_saying(rt, "Work on local")
+    });
+    assert!(
+        find(&served.rt, "band-remote").is_none(),
+        "turned toward this machine nothing names a machine"
+    );
+
+    // Switching to Everywhere lists both machines' Sessions together, and opening the Remote's Session turns the
+    // Outlook toward its Origin.
+    press(&mut served.rt, "sidebar-scope");
+    served.until("Everywhere stands in the selector menu", |rt| {
+        find(rt, "scope-everywhere")
+    });
+    press(&mut served.rt, "scope-everywhere");
+    assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "Everywhere");
+    served.until(
+        "both local and Remote Sessions stand together under Everywhere",
+        |rt| (find(rt, &local_row).is_some() && find(rt, &remote_row).is_some()).then_some(()),
+    );
+    assert!(
+        text_of(&served.rt, &format!("{remote_row}-place-text")).starts_with("desk › "),
+        "Remote row names its Remote under Everywhere"
+    );
+    assert!(
+        !text_of(&served.rt, &format!("{local_row}-place-text")).contains('›'),
+        "local row names no machine under Everywhere"
+    );
+
+    // Open the Remote's Session directly from Everywhere while the Outlook is Local.
+    assert_eq!(served.rt.state.model.outlook(), &Outlook::Local);
+    press(&mut served.rt, &remote_row);
+    served.until(
+        "opening the Remote's Session from Everywhere turns the Outlook and reads it live",
+        |rt| {
+            let open = rt.state.model.open().reference()?;
+            if open.origin == desk && open.session_id == remote_session {
+                row_saying(rt, "Answered live from studio.")
+            } else {
+                None
+            }
+        },
+    );
+    assert_eq!(served.rt.state.model.outlook(), &desk);
+    assert_eq!(
+        served.rt.state.model.sidebar().scope(),
+        &shaman_client_model::sidebar::SidebarListingScope::Everywhere
+    );
+    assert_eq!(text_of(&served.rt, "band-remote"), "desk");
+
+    served.close();
+    drop(local);
+    drop(remote);
 }

@@ -184,6 +184,14 @@ impl Resolution {
         .filter(|surface| self.cancel(*surface))
         .collect()
     }
+
+    /// Drops every pending ask as the Outlook turns to another Server (the runtime's `TurnOutlook` aborts all
+    /// resolutions in flight).
+    pub(crate) fn reset_for_outlook_turn(&mut self) {
+        self.pending.clear();
+        self.chosen_workspace = None;
+        self.outlook_asked = false;
+    }
 }
 
 /// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with and the command a press
@@ -549,6 +557,17 @@ impl Window {
         }))
     }
 
+    /// Asks `outlook`'s Server where its Landing stands after the Outlook turned toward it.
+    pub(crate) fn resolve_outlook_landing(&mut self, outlook: Outlook) -> Ask {
+        let request = self.model.landing().current_request(&outlook);
+        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id: self.resolution.begin(WorkspaceResolutionSurface::Outlook),
+            request,
+        })
+    }
+
     /// Stands the Landing in `resolved` and updates the Sidebar's current Workspace to match.
     fn adopt_resolved_landing(&mut self, resolved: ResolvedWorkspace) {
         self.model.adopt_landing(resolved);
@@ -568,7 +587,17 @@ impl Window {
         }
         match surface {
             WorkspaceResolutionSurface::Outlook => match result {
-                Ok(resolved) => self.adopt_resolved_landing(resolved),
+                Ok(resolved) => {
+                    self.adopt_resolved_landing(resolved);
+                    // After turning toward a Remote, refresh the Sidebar once its canonical Workspace is known
+                    // (replacing the temporary `.` fallback), with rows already shown standing.
+                    if *self.model.outlook() != Outlook::Local
+                        && *self.model.sidebar().scope()
+                            != shaman_client_model::sidebar::SidebarListingScope::Everywhere
+                    {
+                        self.model.sidebar_mut().revisit_origin_on_show();
+                    }
+                }
                 Err(error) => self.model.say(error),
             },
             WorkspaceResolutionSurface::WorkspacePicker => {

@@ -72,7 +72,7 @@ fn header(window: &Window, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let line = session(line, &header, kit);
+            let line = session(window, line, &header, kit);
             let making = window
                 .model
                 .working_indicator()
@@ -114,7 +114,7 @@ fn header(window: &Window, kit: &Kit) -> El {
     // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
     // gives it, and nothing it cannot read yet.
     match window.model.session_header() {
-        Some(header) if open.opening_error().is_none() => session(line, &header, kit),
+        Some(header) if open.opening_error().is_none() => session(window, line, &header, kit),
         _ => match window.model.listed_title() {
             Some(listed) => line.child(title(listed, kit)),
             None => line,
@@ -133,7 +133,7 @@ fn title(said: String, kit: &Kit) -> El {
 }
 
 /// The header the model reads of the open Session, laid out along the band.
-fn session(mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
+fn session(window: &Window, mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
     let c = &kit.c;
     if !header.title.is_empty() {
         if let Some(icon) = header.icon {
@@ -149,8 +149,9 @@ fn session(mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
         .min_w(0.0)
         .shrink();
     if let Some(remote) = &header.remote {
+        let remote_icon = crate::sessions::remote_icon(window, remote);
         place = place
-            .child(icons::glyph(shaman_icons::MONITOR, 13.0, c.icon_muted))
+            .child(icons::glyph(remote_icon, 13.0, c.icon_muted))
             .child(
                 text(remote.clone())
                     .key("band-remote")

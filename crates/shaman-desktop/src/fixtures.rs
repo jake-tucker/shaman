@@ -643,8 +643,74 @@ pub(crate) fn reads_branch(
 /// The window's Outlook turned toward `outlook`, as the reader turning it does.
 pub(crate) fn turned(window: &mut Window, outlook: Outlook) {
     let _ = window.model.apply(ClientEvent::Reader(
-        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook),
+        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook.clone()),
     ));
+    window.model.sidebar_mut().turn_listing(outlook);
+}
+
+/// A paired Remote named `name`, keyed by `fingerprint`, standing at `status`.
+pub(crate) fn remote(
+    name: &str,
+    fingerprint: &str,
+    status: shaman_protocol::RemoteStatus,
+) -> shaman_protocol::Remote {
+    shaman_protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        ways: Vec::new(),
+        status,
+        icon: None,
+    }
+}
+
+/// Feeds `remotes` as the Server's pushed list of paired Remotes (`ManagedEvent::Remotes`).
+pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>) {
+    let _ = window.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::Remotes(remotes)),
+        moment: moment(),
+    });
+}
+
+/// Populates an Everywhere listing across `by_origin` (Local and paired Remotes) in `window`.
+pub(crate) fn everywhere_listing(
+    window: &mut Window,
+    remotes_list: Vec<shaman_protocol::Remote>,
+    by_origin: Vec<(Outlook, Vec<SessionListItem>)>,
+) {
+    remotes(window, remotes_list.clone());
+    let sidebar = window.model.sidebar_mut();
+    sidebar.choose_scope(shaman_client_model::sidebar::SidebarListingScope::Everywhere);
+    sidebar.ask_for_sessions();
+    let requests = sidebar
+        .take_everywhere_remote_request()
+        .and_then(|request| sidebar.load_everywhere_remotes(request, remotes_list))
+        .unwrap_or_default();
+    for request in requests {
+        let sessions = by_origin
+            .iter()
+            .find(|(origin, _)| origin == request.outlook())
+            .map(|(_, sessions)| sessions.clone())
+            .unwrap_or_default();
+        sidebar.load(&request, sessions);
+    }
+}
+
+/// Marks `origin` as Unreachable (recovering), as its catalog stream reporting recovery does.
+pub(crate) fn mark_unreachable(window: &mut Window, origin: Outlook) {
+    let recovering = ManagedEvent::Recovering(shaman_managed_client::RecoveryStatus {
+        attempt: 1,
+        retry_in: std::time::Duration::from_millis(50),
+        unreachable: None,
+    });
+    window
+        .model
+        .sidebar_mut()
+        .mark_origin_recovering(origin.clone());
+    let _ = window.model.apply(ClientEvent::Catalog {
+        origin,
+        event: Box::new(recovering),
+        moment: moment(),
+    });
 }
 
 /// A Repository's main Worktree at `root`, standing on `branch`, as a Server resolves the Landing's directory

@@ -212,6 +212,34 @@ pub(crate) const SCENES: &[Scene] = &[
             at: (140.0, 220.0),
         });
     }),
+    // The Sidebar turned toward a paired Remote: the selector reads "studio › All workspaces", the listing is
+    // studio's, and the open Session's band names studio.
+    ("sidebar-remote", |w| {
+        sidebar_remote(w);
+    }),
+    // The Sidebar's scope and Outlook selector open, ending in the "Look into" group with this machine, a reachable
+    // Remote, an Unreachable Remote marked, and the dimmed pairing hint.
+    ("sidebar-outlook-menu", |w| {
+        sidebar(w, SidebarRowDensity::Detailed);
+        fixtures::remotes(
+            w,
+            vec![
+                fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+                fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Unavailable),
+            ],
+        );
+        w.sidebar.choosing_scope = true;
+    }),
+    // Everywhere: this machine's Sessions standing beside a paired Remote's, Remote rows carrying their Remote's name
+    // and this machine's carrying nothing.
+    ("sidebar-everywhere", |w| {
+        sidebar_everywhere(w, false);
+    }),
+    // An Unreachable Remote under Everywhere: its rows dimmed beside this machine's, and a slim `[unreachable]` row
+    // with "Try again" at the foot of the active list.
+    ("sidebar-unreachable", |w| {
+        sidebar_everywhere(w, true);
+    }),
     // A Session open, a Turn of it streaming in at the foot.
     ("transcript", |w| {
         attached(w, Platform::current());
@@ -961,6 +989,116 @@ fn pose_directory_browser(window: &mut Window) {
         .model
         .directory_browser_mut()
         .load(ask.listing_id, Ok(listing));
+}
+
+/// Attached, turned toward `studio`, listing studio's Sessions with the first open.
+fn sidebar_remote(window: &mut Window) {
+    attached(window, Platform::current());
+    let studio = Outlook::Remote("studio".to_owned());
+    fixtures::remotes(
+        window,
+        vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+            fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Available),
+        ],
+    );
+    fixtures::turned(window, studio.clone());
+    let now = window.sidebar.clock.now();
+    let first = fixtures::session();
+    let second = fixtures::session();
+    let mut first_listed = fixtures::standing(
+        fixtures::on_branch(
+            fixtures::listed_at(&first, "Compile on studio GPU", now),
+            "remote-work",
+        ),
+        SessionStanding::Working,
+        now,
+    );
+    fixtures::summary_of(&mut first_listed).created_at =
+        fixtures::before(now, 10 * fixtures::MINUTE);
+    let mut second_listed = fixtures::on_branch(
+        fixtures::listed_at(&second, "Index remote repository", now),
+        "main",
+    );
+    fixtures::summary_of(&mut second_listed).created_at =
+        fixtures::before(now, 20 * fixtures::MINUTE);
+    fixtures::listing(window, vec![first_listed, second_listed]);
+    let mut snapshot = fixtures::snapshot(&first, "Compile on studio GPU");
+    let association = fixtures::worktree(fixtures::workspace(), CheckoutKind::Linked);
+    snapshot.session.checkout = Some(association.clone());
+    fixtures::open(window, snapshot);
+    fixtures::reads_branch(window, &studio, &association, "remote-work");
+}
+
+/// Attached under Everywhere, mixing this machine's Sessions with `studio`'s; when `studio_unreachable` is true,
+/// `studio` is recovering so its rows stand dimmed above its slim `[unreachable]` row.
+fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
+    attached(window, Platform::current());
+    let studio = Outlook::Remote("studio".to_owned());
+    let now = window.sidebar.clock.now();
+    let local_active = fixtures::session();
+    let local_settled = fixtures::session();
+    let remote_active = fixtures::session();
+    let remote_settled = fixtures::session();
+
+    let mut local_active_item = fixtures::standing(
+        fixtures::on_branch(
+            fixtures::listed_at(&local_active, "Local desktop polish", now),
+            "main",
+        ),
+        SessionStanding::Working,
+        now,
+    );
+    fixtures::summary_of(&mut local_active_item).created_at =
+        fixtures::before(now, 5 * fixtures::MINUTE);
+
+    let local_settled_item = fixtures::set_aside(
+        fixtures::listed_at(&local_settled, "Local archived session", now),
+        2,
+        now,
+    );
+
+    let mut remote_active_item = fixtures::standing(
+        fixtures::on_branch(
+            fixtures::listed_at(&remote_active, "Studio build pipeline", now),
+            "release",
+        ),
+        SessionStanding::Done,
+        now,
+    );
+    fixtures::summary_of(&mut remote_active_item).created_at =
+        fixtures::before(now, 10 * fixtures::MINUTE);
+
+    let remote_settled_item = fixtures::set_aside(
+        fixtures::listed_at(&remote_settled, "Studio old migration", now),
+        3,
+        now,
+    );
+
+    fixtures::everywhere_listing(
+        window,
+        vec![fixtures::remote(
+            "studio",
+            "aa",
+            if studio_unreachable {
+                shaman_protocol::RemoteStatus::Unavailable
+            } else {
+                shaman_protocol::RemoteStatus::Available
+            },
+        )],
+        vec![
+            (Outlook::Local, vec![local_active_item, local_settled_item]),
+            (
+                studio.clone(),
+                vec![remote_active_item, remote_settled_item],
+            ),
+        ],
+    );
+    if studio_unreachable {
+        fixtures::mark_unreachable(window, studio);
+    }
+    let snapshot = fixtures::snapshot(&local_active, "Local desktop polish");
+    fixtures::open(window, snapshot);
 }
 
 /// The scene named `name`.
