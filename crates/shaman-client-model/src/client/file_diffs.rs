@@ -48,14 +48,39 @@ impl ClientModel {
         true
     }
 
+    /// Whether `activity` (settled or gated by a live Approval) carries a
+    /// showable diff summary and was not answered empty by a Remote from
+    /// before the route.
+    pub(crate) fn file_change_has_showable_diff(&self, activity: &Activity) -> bool {
+        let Activity::FileChange {
+            id,
+            diff_summary: Some(summary),
+            ..
+        } = activity
+        else {
+            return false;
+        };
+        if !crate::file_diffs::summary_has_showable(summary) {
+            return false;
+        }
+        if self.file_diffs.answered_empty(*id) && !summary_has_too_large(summary) {
+            return false;
+        }
+        true
+    }
+
     /// What a view draws in `activity`'s diff place: under its row in the
-    /// Transcript, or in the Diff Sheet.
+    /// Transcript, inside an Approval panel, or in the Diff Sheet.
     pub fn file_change_diff_reading<'a>(
         &'a self,
         activity: &'a Activity,
     ) -> FileChangeDiffReading<'a> {
-        self.file_diffs
-            .reading(activity, self.open_session_unreachable_remote())
+        let allow_active = self.is_gated_by_live_approval(activity.id());
+        self.file_diffs.reading(
+            activity,
+            self.open_session_unreachable_remote(),
+            allow_active,
+        )
     }
 
     /// Monotonic version of the cached diff state for `activity_id` in the open
@@ -90,14 +115,15 @@ impl ClientModel {
     }
 
     /// Ensures the diffs for `activity_id` in the open Session are fetched if
-    /// it is a settled File Change with kept diffs and not already held for
-    /// its current revision.
+    /// it is a settled File Change (or an active File Change gated by a live
+    /// Approval) with kept diffs and not already held for its current revision.
     pub(crate) fn request_file_change_diffs(
         &mut self,
         activity_id: ActivityId,
         force_retry: bool,
     ) -> Option<FileChangeDiffRequest> {
         let session = self.open.reference()?.clone();
+        let allow_active = self.is_gated_by_live_approval(activity_id);
         let summary =
             self.open
                 .snapshot()?
@@ -109,7 +135,9 @@ impl ClientModel {
                         status,
                         diff_summary: Some(summary),
                         ..
-                    } if *id == activity_id && *status != ActivityStatus::Active => {
+                    } if *id == activity_id
+                        && (*status != ActivityStatus::Active || allow_active) =>
+                    {
                         Some(summary.clone())
                     }
                     _ => None,
@@ -243,8 +271,8 @@ impl ClientModel {
 
     /// Reconciles cached File Change diffs against the open Session's latest
     /// snapshot: drops any whose summary revision moved, and requests diffs
-    /// for every settled File Change that is currently displayed (open in
-    /// place or selected in the Diff Sheet).
+    /// for every File Change that is currently displayed (open in place,
+    /// selected in the Diff Sheet, or gated by the open Approval).
     pub(crate) fn reconcile_file_change_diffs(&mut self) -> Vec<FileChangeDiffRequest> {
         let (Some(session), Some(snapshot)) = (self.open.reference(), self.open.snapshot()) else {
             return Vec::new();
@@ -252,12 +280,13 @@ impl ClientModel {
         let session = session.clone();
         let unreachable = self.open_session_unreachable_remote().map(str::to_owned);
         let sheet_selected = self.diff_sheet.as_ref().map(|sheet| sheet.selected);
+        let approval_gated = self.open_approval_gated_file_change().map(Activity::id);
         let view = self.views.get(&session);
         let default_folds = crate::transcript::TranscriptFolds::opening_at(
             self.settings.transcript.default_fold_posture,
         );
         let is_displayed = |activity_id: ActivityId| {
-            if sheet_selected == Some(activity_id) {
+            if sheet_selected == Some(activity_id) || approval_gated == Some(activity_id) {
                 return true;
             }
             let Some(activity) = snapshot
@@ -275,10 +304,25 @@ impl ClientModel {
             };
             step == FoldStep::Expanded
         };
+        let allow_active = |activity_id: ActivityId| {
+            snapshot.activities.iter().any(|activity| {
+                matches!(
+                    activity,
+                    Activity::Approval {
+                        approval,
+                        tool_activity_id: Some(gated),
+                        ..
+                    } if *gated == activity_id
+                        && (snapshot.pending_approvals.contains(&approval.id)
+                            || snapshot.submitting_approvals.contains(&approval.id))
+                )
+            })
+        };
         self.file_diffs.reconcile_summaries(
             &session,
             snapshot,
             is_displayed,
+            allow_active,
             unreachable.as_deref(),
         )
     }
@@ -293,8 +337,22 @@ impl ClientModel {
             return Vec::new();
         };
         let session = session.clone();
+        let allow_active = |activity_id: ActivityId| {
+            snapshot.activities.iter().any(|activity| {
+                matches!(
+                    activity,
+                    Activity::Approval {
+                        approval,
+                        tool_activity_id: Some(gated),
+                        ..
+                    } if *gated == activity_id
+                        && (snapshot.pending_approvals.contains(&approval.id)
+                            || snapshot.submitting_approvals.contains(&approval.id))
+                )
+            })
+        };
         self.file_diffs
-            .retry_waiting_for_remote(&session, snapshot, origin)
+            .retry_waiting_for_remote(&session, snapshot, origin, allow_active)
     }
 
     /// Clears cached File Change diffs and closes the Diff Sheet when the

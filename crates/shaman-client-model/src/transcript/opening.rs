@@ -53,6 +53,8 @@ pub enum Opening<'a> {
     /// A File Change whose summary says a diff was kept (or was too large to
     /// show): opens in place onto its diff.
     FileChangeDiff,
+    /// An Approval row opened in place onto the details of what was asked.
+    ApprovalDetail,
 }
 
 impl<'a> Opening<'a> {
@@ -104,16 +106,17 @@ impl<'a> Opening<'a> {
             {
                 Self::FileChangeDiff
             }
+            Activity::Approval { .. } if step == FoldStep::Expanded => Self::ApprovalDetail,
             _ => Self::Shut,
         }
     }
 
     /// The Fold grammar `activity` offers at `step`, where it opens onto
     /// anything: a command's or a Tool Call's output as
-    /// [`output_disclosure`] says; a file read and a settled File Change with
-    /// a diff (or a file too large to show) at once. One that holds nothing
-    /// to open onto — a File Change with no diff, or one still working —
-    /// offers none.
+    /// [`output_disclosure`] says; a file read, a settled File Change with
+    /// a diff (or a file too large to show), and an Approval at once. One
+    /// that holds nothing to open onto — a File Change with no diff, or one
+    /// still working — offers none.
     pub fn disclosure(activity: &Activity, step: FoldStep) -> Option<FoldDisclosure> {
         let at_once = FoldDisclosure::Binary {
             folded: step != FoldStep::Expanded,
@@ -136,6 +139,7 @@ impl<'a> Opening<'a> {
                 output_disclosure(*status, step)
             }),
             Activity::FileChange { .. } if activity_can_open_diff(activity) => Some(at_once),
+            Activity::Approval { .. } => Some(at_once),
             _ => None,
         }
     }

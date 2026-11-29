@@ -48,6 +48,7 @@
 
 mod agent_selection;
 pub mod another_release;
+pub mod approval;
 pub mod attachments;
 pub mod checkouts_and_paths;
 pub mod chord;

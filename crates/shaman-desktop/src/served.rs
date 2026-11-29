@@ -122,6 +122,11 @@ impl TestServer {
         self.provider.prompts.lock().unwrap().clone()
     }
 
+    /// The Approval Decisions delivered to the scripted Provider so far.
+    fn decisions(&self) -> Vec<(ApprovalId, Decision)> {
+        self.provider.decisions.lock().unwrap().clone()
+    }
+
     /// What the Session the Server started first hears from its Provider.
     pub(crate) fn script(&self) -> Option<Script> {
         self.provider.scripts.lock().unwrap().first().cloned()
@@ -179,6 +184,7 @@ pub(crate) fn say(script: &Script, events: impl IntoIterator<Item = ProviderEven
 struct Scripted {
     scripts: Arc<Mutex<Vec<Script>>>,
     prompts: Arc<Mutex<Vec<String>>>,
+    decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
 }
 
 impl ProviderRuntime for Scripted {
@@ -204,6 +210,7 @@ impl ProviderRuntime for Scripted {
     ) -> ProviderFuture<'_, ProviderSessionConnection> {
         let scripts = self.scripts.clone();
         let prompts = self.prompts.clone();
+        let decisions = self.decisions.clone();
         Box::pin(async move {
             let (script, events) = tokio_mpsc::unbounded_channel();
             scripts.lock().unwrap().push(script.clone());
@@ -221,7 +228,11 @@ impl ProviderRuntime for Scripted {
                     },
                 },
                 None,
-                Arc::new(ScriptedSession { script, prompts }),
+                Arc::new(ScriptedSession {
+                    script,
+                    prompts,
+                    decisions,
+                }),
                 events,
             ))
         })
@@ -248,6 +259,7 @@ impl ProviderRuntime for Scripted {
 struct ScriptedSession {
     script: Script,
     prompts: Arc<Mutex<Vec<String>>>,
+    decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
 }
 
 impl ProviderSession for ScriptedSession {
@@ -261,9 +273,10 @@ impl ProviderSession for ScriptedSession {
 
     fn submit_decision(
         &self,
-        _id: ApprovalId,
-        _decision: Decision,
+        id: ApprovalId,
+        decision: Decision,
     ) -> ProviderFuture<'_, ProviderDecisionDelivery> {
+        self.decisions.lock().unwrap().push((id, decision));
         Box::pin(async { Ok(ProviderDecisionDelivery::complete()) })
     }
 
@@ -779,6 +792,56 @@ fn a_session_not_begun_as_the_run_ended_is_begun_by_the_next_run() {
     });
     assert!(served.rt.state.model.provisional().is_none());
     assert_eq!(server.provider.scripts.lock().unwrap().len(), 1);
+    served.close();
+    drop(server);
+}
+
+#[test]
+fn a_real_servers_approval_presents_and_delivers_its_decision() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-approval-served"));
+    let (mut served, _holder) = on_its_landing(&server);
+    sends_first_prompt(&mut served, "Run cargo test with approval");
+    served.until("the Session lands", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+    let script = served.until("the Provider starts", |_| server.script());
+    let approval_id = ApprovalId::new();
+    say(
+        &script,
+        [ProviderEvent::ApprovalRequested {
+            approval: shaman::protocol::Approval {
+                id: approval_id,
+                subject: shaman::protocol::ApprovalSubject::Command {
+                    command: "cargo test".to_owned(),
+                    cwd: None,
+                    actions: Vec::new(),
+                },
+                reason: Some("Verify tests".to_owned()),
+            },
+            tool_activity_id: None,
+        }],
+    );
+
+    served.until("the Approval presents itself", |rt| {
+        find(rt, crate::approval::APPROVAL_PANEL_KEY)
+    });
+    // Advance past the arming guard, then press '1' to Accept once.
+    served.rt.frame(0.3);
+    served.rt.key(KeyEvent {
+        key: Key::Text("1".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+
+    served.until("the Provider receives the Decision", |_| {
+        (server.decisions() == [(approval_id, Decision::Accept)]).then_some(())
+    });
+    served.until("the Approval panel closes once settled", |rt| {
+        find(rt, crate::approval::APPROVAL_PANEL_KEY)
+            .is_none()
+            .then_some(())
+    });
     served.close();
     drop(server);
 }

@@ -48,9 +48,9 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
-    CompactSessionRequest, CreateSessionRequest, FileChangeDiffs, MoveDestination, MoveOutcome,
-    MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
+    ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
+    CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, MoveDestination,
+    MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
     SessionErrorCode, SessionReference, SessionSnapshot, SettingsDiagnostic, TurnId,
     UpdateAgentSelectionRequest,
 };
@@ -206,6 +206,15 @@ pub enum ClientEvent {
         revision: u32,
         result: Result<FileChangeDiffs, FileChangeDiffFailure>,
     },
+    /// What submitting a Decision for Approval `id` in `session` came to, with
+    /// the authoritative Session snapshot read afterward where available.
+    ApprovalSubmissionReconciled {
+        session: SessionReference,
+        id: ApprovalId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
+        moment: Moment,
+    },
 }
 
 /// What a reader does to the composer, the open Session or where the main
@@ -280,6 +289,23 @@ pub enum ReaderAct {
     SetDiffSheetLayout(DiffLayout),
     /// Ask again for one File Change's diffs after a failed read.
     RetryFileChangeDiff(ActivityId),
+    /// Open the oldest pending Intervention, or cycle to the next pending one
+    /// while one stands (`⌘I` / `Ctrl+I`).
+    OpenIntervention,
+    /// Open a specific pending Approval (e.g. from its Transcript row).
+    OpenApproval(ApprovalId),
+    /// Dismiss the standing Approval (Esc), leaving a way back on the composer
+    /// line.
+    DismissApproval,
+    /// Apply an Approval navigation or decision command (`↑`, `↓`, `Return`,
+    /// `1`–`4`).
+    ApprovalCommand(SemanticCommandId),
+    /// Submit `0` directly for the standing Approval (e.g. pressing a Decision
+    /// button).
+    SubmitApprovalDecision(Decision),
+    /// Open the Diff Sheet on the standing Approval's gated File Change
+    /// (`⌘Return` / `Ctrl+Return`).
+    OpenApprovalDiffSheet,
 }
 
 /// A Semantic Command that acts on a Session, as a key, a Slash Command, the
@@ -439,6 +465,12 @@ pub enum ClientTransition {
         session: SessionReference,
         request: UpdateAgentSelectionRequest,
     },
+    /// Submit `decision` for Approval `id` in `session`.
+    SubmitDecision {
+        session: SessionReference,
+        id: ApprovalId,
+        decision: Decision,
+    },
 }
 
 /// What submitting the draft in view came to, beside what it asks.
@@ -586,6 +618,7 @@ impl ClientModel {
                     .flatten();
                 let taken = self.take_landing(event)?;
                 self.settle_landing(&taken, moment);
+                self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -601,6 +634,7 @@ impl ClientModel {
                 let released = self.provisional().cloned();
                 let taken = self.take_attached(*snapshot)?;
                 self.settle_landing(&taken, moment);
+                self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -631,6 +665,7 @@ impl ClientModel {
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event);
                 self.settle_composer_mode(moment);
+                self.reconcile_approvals();
                 news
             }
             ClientEvent::Catalog {
@@ -641,6 +676,7 @@ impl ClientModel {
                 self.take_checkouts_and_paths(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event);
                 self.settle_composer_mode(moment);
+                self.reconcile_approvals();
                 news
             }
             ClientEvent::SettingsReported(snapshot) => Applied {
@@ -721,6 +757,7 @@ impl ClientModel {
                 };
                 let taken = self.take_landing(SessionEvent::Snapshot(snapshot))?;
                 self.settle_landing(&taken, moment);
+                self.reconcile_approvals();
                 let transition = self.send_held_interrupt(claim.as_ref());
                 Applied {
                     transition,
@@ -789,6 +826,20 @@ impl ClientModel {
                         .take_file_change_diffs_read(session, activity_id, revision, result)
                         .into_iter()
                         .collect(),
+                    ..Applied::default()
+                }
+            }
+            ClientEvent::ApprovalSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+                moment,
+            } => {
+                let session = self.remotes().resolve_reference(&session);
+                Applied {
+                    file_change_diffs: self
+                        .reconcile_approval_submission(session, id, snapshot, error, moment)?,
                     ..Applied::default()
                 }
             }
@@ -925,6 +976,42 @@ impl ClientModel {
                     .request_file_change_diffs(activity_id, true)
                     .into_iter()
                     .collect(),
+                ..Applied::default()
+            },
+            ReaderAct::OpenIntervention => Applied {
+                file_change_diffs: self.open_or_cycle_intervention().into_iter().collect(),
+                ..Applied::default()
+            },
+            ReaderAct::OpenApproval(id) => Applied {
+                file_change_diffs: self.open_specific_approval(id).into_iter().collect(),
+                ..Applied::default()
+            },
+            ReaderAct::DismissApproval => {
+                self.dismiss_approval();
+                Applied::default()
+            }
+            ReaderAct::ApprovalCommand(command) => {
+                Applied::asking(self.approval_command(command).map_or(
+                    ClientTransition::Continue,
+                    |(session, id, decision)| ClientTransition::SubmitDecision {
+                        session,
+                        id,
+                        decision,
+                    },
+                ))
+            }
+            ReaderAct::SubmitApprovalDecision(decision) => {
+                Applied::asking(self.submit_approval_decision(decision).map_or(
+                    ClientTransition::Continue,
+                    |(session, id, decision)| ClientTransition::SubmitDecision {
+                        session,
+                        id,
+                        decision,
+                    },
+                ))
+            }
+            ReaderAct::OpenApprovalDiffSheet => Applied {
+                file_change_diffs: self.open_approval_diff_sheet().into_iter().collect(),
                 ..Applied::default()
             },
         }

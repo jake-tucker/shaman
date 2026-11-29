@@ -164,7 +164,11 @@ pub fn turn_side_list(snapshot: &SessionSnapshot, turn_id: TurnId) -> Vec<&Activ
 
 fn is_side_list_activity(activity: &Activity) -> bool {
     match activity {
-        Activity::FileChange { changes, .. } => !changes.is_empty(),
+        Activity::FileChange {
+            changes,
+            diff_summary,
+            ..
+        } => !changes.is_empty() || diff_summary.as_ref().is_some_and(summary_has_showable),
         _ => WorkKind::of(activity).is_some(),
     }
 }
@@ -423,14 +427,15 @@ impl FileDiffStore {
     }
 
     /// Drops cached entries whose Activity's summary revision moved (or
-    /// disappeared), and requests diffs for every settled File Change that is
-    /// currently displayed and has kept patches not yet held at its current
-    /// revision.
+    /// disappeared), and requests diffs for every File Change that is
+    /// currently displayed (settled, or active while gated by an Approval) and
+    /// has kept patches not yet held at its current revision.
     pub(crate) fn reconcile_summaries(
         &mut self,
         session: &SessionReference,
         snapshot: &SessionSnapshot,
         is_displayed: impl Fn(ActivityId) -> bool,
+        allow_active: impl Fn(ActivityId) -> bool,
         unreachable_remote: Option<&str>,
     ) -> Vec<FileChangeDiffRequest> {
         let same_session = self.session.as_ref() == Some(session);
@@ -455,7 +460,7 @@ impl FileDiffStore {
                     self.bump();
                 }
             }
-            if *status != ActivityStatus::Active
+            if (*status != ActivityStatus::Active || allow_active(*id))
                 && is_displayed(*id)
                 && let Some(summary) = diff_summary
                 && summary_has_kept(summary)
@@ -475,6 +480,7 @@ impl FileDiffStore {
         session: &SessionReference,
         snapshot: &SessionSnapshot,
         origin: &Outlook,
+        allow_active: impl Fn(ActivityId) -> bool,
     ) -> Vec<FileChangeDiffRequest> {
         if self.session.as_ref() != Some(session) || &session.origin != origin {
             return Vec::new();
@@ -497,7 +503,11 @@ impl FileDiffStore {
                         status,
                         diff_summary: Some(summary),
                         ..
-                    } if *id == activity_id && *status != ActivityStatus::Active => Some(summary),
+                    } if *id == activity_id
+                        && (*status != ActivityStatus::Active || allow_active(*id)) =>
+                    {
+                        Some(summary)
+                    }
                     _ => None,
                 });
             match summary {
@@ -523,11 +533,14 @@ impl FileDiffStore {
         requests
     }
 
-    /// What a view draws in `activity`'s diff place.
+    /// What a view draws in `activity`'s diff place. When `allow_active` is
+    /// true (a File Change gated by a live Approval), a proposed diff is read
+    /// even while the File Change is still `Active`.
     pub(crate) fn reading<'a>(
         &'a self,
         activity: &'a Activity,
         unreachable_remote: Option<&'a str>,
+        allow_active: bool,
     ) -> FileChangeDiffReading<'a> {
         let Activity::FileChange {
             id,
@@ -539,7 +552,7 @@ impl FileDiffStore {
         else {
             return FileChangeDiffReading::NoDiff;
         };
-        if *status == ActivityStatus::Active || !summary_has_showable(summary) {
+        if (*status == ActivityStatus::Active && !allow_active) || !summary_has_showable(summary) {
             return FileChangeDiffReading::NoDiff;
         }
         if !summary_has_kept(summary) {

@@ -46,6 +46,9 @@ pub(crate) const MAX_FILE_CHANGE_PATCH_BYTES: usize = 1024 * 1024;
 /// place rather than taking over the Transcript.
 const INLINE_DIFF_MAX_H: f32 = 360.0;
 
+/// Maximum height of a gated File Change's proposed diff inside an Approval panel, in points.
+const APPROVAL_DIFF_MAX_H: f32 = 240.0;
+
 /// Rune's `DiffView` structural row heights, in points, used to size an inline diff block snugly up to
 /// [`INLINE_DIFF_MAX_H`].
 const DIFF_HEADER_H: f32 = 44.0;
@@ -109,10 +112,12 @@ struct CachedSheet {
     prepared: PreparedDiff,
 }
 
-/// Rune diff states held on [`Window`] for open inline File Changes and the Diff Sheet modal.
+/// Rune diff states held on [`Window`] for open inline File Changes, an open Approval's gated File
+/// Change, and the Diff Sheet modal.
 #[derive(Default)]
 pub(crate) struct DiffViews {
     inline: HashMap<ActivityId, CachedInline>,
+    approval: Option<CachedSheet>,
     sheet: Option<CachedSheet>,
     /// Empty fallback state so `DiffView` accessors never panic if a view reads a transient key.
     empty: DiffState,
@@ -203,9 +208,9 @@ fn summary_revision(activity: &Activity) -> u32 {
     }
 }
 
-/// Natural height of `state` in unified mode, clamped to [`INLINE_DIFF_MAX_H`] so an inline diff grows
-/// to fit short edits and scrolls inside itself for long ones.
-fn inline_height(state: &DiffState) -> f32 {
+/// Natural height of `state` in unified mode, clamped to `max_h` so a diff grows to fit short edits
+/// and scrolls inside itself for long ones.
+fn inline_height(state: &DiffState, max_h: f32) -> f32 {
     let mut height = 2.0; // top + bottom 1 pt border
     for (idx, file) in state.files().iter().enumerate() {
         height += DIFF_HEADER_H;
@@ -228,21 +233,28 @@ fn inline_height(state: &DiffState) -> f32 {
             height += hunk.lines.len() as f32 * DIFF_LINE_H;
         }
     }
-    height.clamp(DIFF_HEADER_H + 2.0, INLINE_DIFF_MAX_H)
+    height.clamp(DIFF_HEADER_H + 2.0, max_h)
 }
 
-/// Synchronises [`Window::diffs`] with the open Session's loaded inline File Changes and Diff Sheet.
-/// Returns `true` if any cached `DiffState` was added, replaced, removed, or changed layout mode.
+/// Synchronises [`Window::diffs`] with the open Session's loaded inline File Changes, gated Approval
+/// File Change, and Diff Sheet. Returns `true` if any cached `DiffState` was added, replaced, removed,
+/// or changed layout mode.
 pub(crate) fn sync(window: &mut Window) -> bool {
     let Some(session) = window.model.open().reference().cloned() else {
-        let changed = !window.diffs.inline.is_empty() || window.diffs.sheet.is_some();
+        let changed = !window.diffs.inline.is_empty()
+            || window.diffs.approval.is_some()
+            || window.diffs.sheet.is_some();
         window.diffs.inline.clear();
+        window.diffs.approval = None;
         window.diffs.sheet = None;
         return changed;
     };
     let Some(snapshot) = window.model.open().snapshot() else {
-        let changed = !window.diffs.inline.is_empty() || window.diffs.sheet.is_some();
+        let changed = !window.diffs.inline.is_empty()
+            || window.diffs.approval.is_some()
+            || window.diffs.sheet.is_some();
         window.diffs.inline.clear();
+        window.diffs.approval = None;
         window.diffs.sheet = None;
         return changed;
     };
@@ -304,6 +316,46 @@ pub(crate) fn sync(window: &mut Window) -> bool {
             _ => {
                 if window.diffs.inline.remove(&activity_id).is_some() {
                     changed = true;
+                }
+            }
+        }
+    }
+
+    match window.model.open_approval_gated_file_change() {
+        None => {
+            if window.diffs.approval.take().is_some() {
+                changed = true;
+            }
+        }
+        Some(gated) => {
+            let activity_id = gated.id();
+            let summary_rev = summary_revision(gated);
+            let version = window.model.file_change_diff_version(activity_id);
+            let reading = window.model.file_change_diff_reading(gated);
+            match reading {
+                FileChangeDiffReading::Ready(slots) => {
+                    let fresh = window.diffs.approval.as_ref().is_some_and(|entry| {
+                        entry.session == session
+                            && entry.activity_id == activity_id
+                            && entry.summary_revision == summary_rev
+                            && entry.version == version
+                    });
+                    if !fresh {
+                        let prepared = prepare_slots(&slots, &workspace, DiffMode::Unified);
+                        window.diffs.approval = Some(CachedSheet {
+                            session: session.clone(),
+                            activity_id,
+                            summary_revision: summary_rev,
+                            version,
+                            prepared,
+                        });
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if window.diffs.approval.take().is_some() {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -389,7 +441,7 @@ pub(crate) fn inline_view(
             let mut body = col().w_full().min_w(0.0).gap(6.0);
             if let Some(entry) = window.diffs.inline.get(&activity_id) {
                 if !entry.prepared.state.files().is_empty() {
-                    let height = inline_height(&entry.prepared.state);
+                    let height = inline_height(&entry.prepared.state, INLINE_DIFF_MAX_H);
                     let diff_el = DiffView::new(
                         move |w: &Window| w.inline_diff_state(activity_id),
                         move |w: &mut Window| w.inline_diff_state_mut(activity_id),
@@ -422,6 +474,84 @@ pub(crate) fn inline_view(
                 let (too_large, paths_only) = fallback_non_diff_slots(&slots, workspace);
                 body =
                     append_non_diff_slots(body, key, &too_large, &paths_only, status, workspace, k);
+            }
+            Some(body)
+        }
+    }
+}
+
+/// Draws a gated File Change's proposed diff inside an Approval panel, unified and bounded in height.
+pub(crate) fn approval_diff_view(
+    window: &Window,
+    activity: &Activity,
+    workspace: &Path,
+    k: &Kit,
+) -> Option<El> {
+    use crate::approval::{
+        APPROVAL_DIFF_FAILED_KEY, APPROVAL_DIFF_KEY, APPROVAL_DIFF_LOADING_KEY,
+        APPROVAL_DIFF_RETRY_KEY, APPROVAL_DIFF_UNREACHABLE_KEY,
+    };
+    let activity_id = activity.id();
+    let reading = window.model.file_change_diff_reading(activity);
+    match reading {
+        FileChangeDiffReading::NoDiff => None,
+        FileChangeDiffReading::Loading => Some(loading_card(APPROVAL_DIFF_LOADING_KEY, k)),
+        FileChangeDiffReading::Unreachable { remote } => {
+            Some(unreachable_card(APPROVAL_DIFF_UNREACHABLE_KEY, remote, k))
+        }
+        FileChangeDiffReading::Failed => Some(failed_card(
+            APPROVAL_DIFF_FAILED_KEY,
+            APPROVAL_DIFF_RETRY_KEY,
+            activity_id,
+            k,
+        )),
+        FileChangeDiffReading::Ready(slots) => {
+            let status = activity.status().unwrap_or(ActivityStatus::Active);
+            let mut body = col().w_full().min_w(0.0).gap(6.0);
+            if let Some(entry) = window
+                .diffs
+                .approval
+                .as_ref()
+                .filter(|entry| entry.activity_id == activity_id)
+            {
+                if !entry.prepared.state.files().is_empty() {
+                    let height = inline_height(&entry.prepared.state, APPROVAL_DIFF_MAX_H);
+                    let diff_el =
+                        DiffView::new(Window::approval_diff_state, Window::approval_diff_state_mut)
+                            .key(APPROVAL_DIFF_KEY)
+                            .scroll_bar(true)
+                            .build(window, k);
+                    body = body.child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .h(height)
+                            .radius(k.radius.md)
+                            .fill(k.c.bg_base)
+                            .border(1.0, k.c.border_muted)
+                            .child(diff_el),
+                    );
+                }
+                body = append_non_diff_slots(
+                    body,
+                    APPROVAL_DIFF_KEY,
+                    &entry.prepared.too_large,
+                    &entry.prepared.paths_only,
+                    status,
+                    workspace,
+                    k,
+                );
+            } else {
+                let (too_large, paths_only) = fallback_non_diff_slots(&slots, workspace);
+                body = append_non_diff_slots(
+                    body,
+                    APPROVAL_DIFF_KEY,
+                    &too_large,
+                    &paths_only,
+                    status,
+                    workspace,
+                    k,
+                );
             }
             Some(body)
         }
@@ -1202,6 +1332,24 @@ impl Window {
     /// Mutable accessor for an inline [`DiffView`]'s state.
     pub(crate) fn inline_diff_state_mut(&mut self, activity_id: ActivityId) -> &mut DiffState {
         if let Some(entry) = self.diffs.inline.get_mut(&activity_id) {
+            &mut entry.prepared.state
+        } else {
+            &mut self.diffs.empty
+        }
+    }
+
+    /// Accessor for the Approval panel's gated File Change [`DiffView`] state.
+    pub(crate) fn approval_diff_state(&self) -> &DiffState {
+        self.diffs
+            .approval
+            .as_ref()
+            .map(|entry| &entry.prepared.state)
+            .unwrap_or(&self.diffs.empty)
+    }
+
+    /// Mutable accessor for the Approval panel's gated File Change [`DiffView`] state.
+    pub(crate) fn approval_diff_state_mut(&mut self) -> &mut DiffState {
+        if let Some(entry) = self.diffs.approval.as_mut() {
             &mut entry.prepared.state
         } else {
             &mut self.diffs.empty

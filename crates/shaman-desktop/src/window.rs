@@ -79,6 +79,10 @@ pub(crate) struct Window {
     pub(crate) composing: Option<DraftKey>,
     /// An interrupt armed, as the window times its lapse on the frame clock.
     pub(crate) armed: Option<crate::composer::Armed>,
+    /// A self-presented Approval's arming guard, timed on the frame clock.
+    pub(crate) approval_arming: Option<crate::approval::ApprovalArming>,
+    /// The Approval that last held focus, so focus moves cleanly into the Approval panel and back to the composer.
+    pub(crate) approval_focused: Option<shaman_protocol::ApprovalId>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -165,6 +169,8 @@ impl Window {
             composer: TextEdit::new(""),
             composing: None,
             armed: None,
+            approval_arming: None,
+            approval_focused: None,
             sidebar: sessions::Sidebar::default(),
             titled: false,
             resolution: Resolution::default(),
@@ -229,11 +235,12 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     }
     window.panes.settle();
     let lapsed = crate::composer::poll(window, clock, tx);
+    let approval = crate::approval::poll(window, clock, tx);
     let ticked = sessions::poll(window, clock, tx);
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
     let diffs = window.sync_diffs();
-    whole || lapsed || ticked || counted || diffs
+    whole || lapsed || approval || ticked || counted || diffs
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.
@@ -271,7 +278,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         // A command's chord, as the catalog declares it, wherever the keys are, the composer's field among them, which
         // takes keys before the window would.
         .on_key_preview(|window: &mut Window, ev, _| {
-            if !matches!(window.server, ServerStanding::Attached) {
+            if !matches!(window.server, ServerStanding::Attached)
+                || window.model.diff_sheet().is_some()
+            {
                 return false;
             }
             crate::chords::pressed(window.platform, ev).is_some_and(|id| window.run_command(id))

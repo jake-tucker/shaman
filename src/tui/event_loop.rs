@@ -588,6 +588,17 @@ impl RunLoop {
                     settled,
                 }));
             }
+            Transition::SubmitDecision {
+                session,
+                id,
+                decision,
+            } => {
+                asks.push(Ask::Model(ClientTransition::SubmitDecision {
+                    session,
+                    id,
+                    decision,
+                }));
+            }
             Transition::ReadContextBreakdown {
                 session,
                 request_id,
@@ -1221,6 +1232,22 @@ impl RunLoop {
             }
             // The TUI shows a File Change's paths alone and never asks for its diffs.
             RuntimeEvent::FileChangeDiffsRead { .. } => {}
+            RuntimeEvent::ApprovalSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            } => {
+                self.needs_redraw = true;
+                let session = self.application.resolve_reference(&session);
+                self.application
+                    .handle_event(ApplicationEvent::ApprovalSubmissionReconciled {
+                        session,
+                        id,
+                        snapshot: snapshot.map(|snapshot| *snapshot),
+                        error,
+                    })?;
+            }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
                 let result = result.map(|report| *report);
@@ -1374,7 +1401,10 @@ impl RunLoop {
                 let outlook = self.application.resolve_origin(&outlook);
                 if self.application.outlook() == &outlook {
                     self.application
-                        .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
+                        .handle_event(ApplicationEvent::CheckoutRemoval {
+                            request_id,
+                            result: *result,
+                        })?;
                 }
             }
             OwnSubmissionResult::QuestionnaireReconciled {
@@ -1388,25 +1418,10 @@ impl RunLoop {
                     ApplicationEvent::QuestionnaireSubmissionReconciled {
                         session,
                         id,
-                        snapshot,
+                        snapshot: snapshot.map(|snapshot| *snapshot),
                         error,
                     },
                 )?;
-            }
-            OwnSubmissionResult::ApprovalReconciled {
-                session,
-                id,
-                snapshot,
-                error,
-            } => {
-                let session = self.application.resolve_reference(&session);
-                self.application
-                    .handle_event(ApplicationEvent::ApprovalSubmissionReconciled {
-                        session,
-                        id,
-                        snapshot,
-                        error,
-                    })?;
             }
             OwnSubmissionResult::OperationSucceeded => {}
             OwnSubmissionResult::OperationFailed {

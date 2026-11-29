@@ -718,3 +718,53 @@ pub(crate) fn worktree_intent() -> shaman_protocol::PrepareCheckoutRequest {
         intended_session: None,
     }
 }
+
+/// An active (unwritten) File Change for `file`, carrying a proposed diff summary at revision 1.
+pub(crate) fn proposed_edit(turn_id: TurnId, file: &str) -> Activity {
+    let path = workspace().join(file);
+    Activity::FileChange {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Active,
+        changes: vec![FileChange::Update {
+            path: path.clone(),
+            moved_to: None,
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::kept(path, 2, 1)],
+        }),
+    }
+}
+
+/// Adds a pending Approval with `subject`, optional `tool_activity_id`, and optional `reason` to `snapshot`'s
+/// Transcript and `pending_approvals`. Returns `(approval_id, activity_id)`.
+pub(crate) fn pending_approval(
+    snapshot: &mut SessionSnapshot,
+    turn_id: TurnId,
+    subject: shaman_protocol::ApprovalSubject,
+    tool_activity_id: Option<ActivityId>,
+    reason: Option<&str>,
+) -> (ApprovalId, ActivityId) {
+    let id = ApprovalId::new();
+    let activity = Activity::Approval {
+        id: ActivityId::new(),
+        turn_id,
+        approval: shaman_protocol::Approval {
+            id,
+            subject,
+            reason: reason.map(str::to_owned),
+        },
+        tool_activity_id,
+        detail_truncated: false,
+        outcome: shaman_protocol::ApprovalOutcome::Pending,
+        decision: None,
+        follow_up_error: None,
+        asked_at: Some(SessionTimestamp(2_000)),
+    };
+    let activity_id = act(snapshot, activity);
+    snapshot.pending_approvals.push(id);
+    snapshot.pending_approvals_revision =
+        SessionRevision(snapshot.pending_approvals_revision.0 + 1);
+    (id, activity_id)
+}

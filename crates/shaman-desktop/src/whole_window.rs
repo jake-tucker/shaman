@@ -77,6 +77,8 @@ pub(crate) struct Timings {
     /// How often live work on show is drawn again so the durations it counts move: a Sidebar listing live work, and at
     /// most as long before the open Session's Working Indicator wakes to tick its elapsed time.
     pub(crate) live_work_tick: Duration,
+    /// How long a self-presented Intervention ignores keys and taps before arming.
+    pub(crate) intervention_arming: Duration,
 }
 
 impl Default for Timings {
@@ -84,6 +86,7 @@ impl Default for Timings {
         Timings {
             quiet_start: Duration::from_millis(500),
             live_work_tick: Duration::from_secs(1),
+            intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
         }
     }
 }

@@ -216,7 +216,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         workspace: snapshot.session.execution_directory.path.clone(),
     });
     pane.child(transcript(window, reference, drawing, version))
-        .child(crate::composer::view(window, kit))
+        .child(crate::composer::session_foot(window, styles))
 }
 
 /// The row a Session that failed to open stands as: why, as its Server said, and the way to ask for it again, or where
@@ -814,9 +814,26 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
     let c = &k.c;
     let status = activity.status();
     // A line done, or saying nothing of how it stands, is drawn quiet; any other standing in its mark's colour.
-    let tint = match WorkStanding::of_activity(activity) {
-        None | Some(WorkStanding::Done) => c.icon_muted,
-        Some(standing) => mark(standing, k).1,
+    let tint = match activity {
+        Activity::Approval {
+            outcome,
+            follow_up_error,
+            ..
+        } => {
+            if outcome.is_live() {
+                theme::role(k, StatusRole::Warning)
+            } else if *outcome == shaman_protocol::ApprovalOutcome::DeliveryUncertain
+                || follow_up_error.is_some()
+            {
+                theme::role(k, StatusRole::Error)
+            } else {
+                c.icon_muted
+            }
+        }
+        _ => match WorkStanding::of_activity(activity) {
+            None | Some(WorkStanding::Done) => c.icon_muted,
+            Some(standing) => mark(standing, k).1,
+        },
     };
     let what = activity_line(activity, &drawing.workspace);
     // An Activity of a kind this build does not know says what kind it was sent as in its line, which is all it says.
@@ -907,14 +924,33 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
     let opening = Opening::of(activity, step);
     let open = opening != Opening::Shut;
     let activity_id = activity.id();
-    let line_button = k
-        .interactive(line)
-        .role("button")
-        .label(spoken.join(", "))
-        .expanded(open)
-        .on_press(move |window: &mut Window| {
-            window.press_activity(activity_id, fold, fold.header_press());
-        });
+    let pending_approval_id = match activity {
+        Activity::Approval { approval, .. }
+            if model
+                .open()
+                .snapshot()
+                .is_some_and(|s| s.pending_approvals.contains(&approval.id)) =>
+        {
+            Some(approval.id)
+        }
+        _ => None,
+    };
+    let line_button = if let Some(approval_id) = pending_approval_id {
+        k.interactive(line)
+            .role("button")
+            .label(spoken.join(", "))
+            .on_press(move |window: &mut Window| {
+                window.open_specific_approval(approval_id);
+            })
+    } else {
+        k.interactive(line)
+            .role("button")
+            .label(spoken.join(", "))
+            .expanded(open)
+            .on_press(move |window: &mut Window| {
+                window.press_activity(activity_id, fold, fold.header_press());
+            })
+    };
     let head = if matches!(activity, Activity::FileChange { .. }) {
         let sheet_button = k
             .interactive(
@@ -1035,6 +1071,40 @@ fn opened(
         Opening::FileChangeDiff => {
             let body = diff_sheet::inline_view(window, key, activity, &drawing.workspace, k)?;
             opened.child(body)
+        }
+        Opening::ApprovalDetail => {
+            let Activity::Approval {
+                approval,
+                tool_activity_id,
+                detail_truncated,
+                ..
+            } = activity
+            else {
+                return None;
+            };
+            let mut detail_block = block();
+            for line in shaman_client_model::approval::desktop_detail_lines(
+                approval,
+                *tool_activity_id,
+                &drawing.workspace,
+            ) {
+                detail_block = detail_block.child(
+                    text(line)
+                        .font(k.ty.mono)
+                        .color(c.text_muted)
+                        .selectable(true)
+                        .wrap()
+                        .min_w(0.0),
+                );
+            }
+            if *detail_truncated {
+                detail_block = detail_block.child(
+                    text(shaman_client_model::approval::APPROVAL_DETAIL_TRUNCATED)
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                );
+            }
+            opened.child(detail_block)
         }
     })
 }
@@ -1236,6 +1306,7 @@ pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) ->
             reasoning_header(reasoning_label(*status), title.as_deref())
         }
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
+        Activity::Approval { .. } => crate::approval::transcript_row_text(activity, workspace),
         Activity::Subagent { name, .. } => name.clone(),
         Activity::Unknown { kind, .. } => unknown_activity(kind),
         _ => String::new(),

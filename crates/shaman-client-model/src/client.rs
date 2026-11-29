@@ -16,6 +16,7 @@ use shaman_protocol::{
 
 use crate::{
     agent_selection::AgentSelections,
+    approval::{ApprovalPanel, INTERVENTION_ARMING_DELAY, InterventionId},
     checkouts_and_paths::CheckoutsAndPaths,
     connection::{Connection, Lifecycle},
     draft::Drafts,
@@ -33,6 +34,7 @@ use crate::{
     view::{LiveOutputs, SessionView},
 };
 
+mod approvals;
 mod composing;
 mod disclosing;
 mod file_diffs;
@@ -135,6 +137,16 @@ pub struct ClientModel {
     /// The Diff Sheet's layout (unified or side by side), remembered across
     /// openings while the Client runs.
     diff_sheet_layout: DiffLayout,
+    /// Client-local Approval panel state for the open Session.
+    approvals: ApprovalPanel,
+    /// Interventions dismissed by Esc per Session, kept while the Client runs
+    /// and pruned as each Intervention settles.
+    dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
+    /// How long a self-presented Intervention ignores keys and taps.
+    intervention_arming_delay: Duration,
+    /// When a self-presented Intervention starts taking input, or `None` once
+    /// armed or when explicitly asked for.
+    intervention_armed_until: Option<Instant>,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -173,6 +185,10 @@ impl ClientModel {
             file_diffs: FileDiffStore::default(),
             diff_sheet: None,
             diff_sheet_layout: DiffLayout::default(),
+            approvals: ApprovalPanel::default(),
+            dismissed_interventions: HashMap::new(),
+            intervention_arming_delay: INTERVENTION_ARMING_DELAY,
+            intervention_armed_until: None,
         }
     }
 
@@ -264,6 +280,11 @@ impl ClientModel {
         self.moves.forget_origin(origin);
         self.remotes_followed.remove(origin);
         self.file_diffs.forget_origin(origin);
+        if self.approvals.forget_origin(origin) {
+            self.intervention_armed_until = None;
+        }
+        self.dismissed_interventions
+            .retain(|reference, _| reference.origin != *origin);
         self.forget_own_loss_origin(origin);
     }
 
@@ -287,6 +308,8 @@ impl ClientModel {
         self.rename_own_loss_origins(renames);
         self.landing.rename_origins(renames);
         self.file_diffs.rename_origins(renames);
+        self.approvals.rename_origins(renames);
+        renames.rekey_reference_map(&mut self.dismissed_interventions);
     }
 
     /// The listing the Sidebar draws.
@@ -408,8 +431,11 @@ impl ClientModel {
     /// disclosure with it.
     pub(crate) fn drop_view(&mut self, session: &SessionReference) {
         self.views.remove(session);
+        self.dismissed_interventions.remove(session);
         if self.open.reference() == Some(session) {
             self.clear_file_change_diffs();
+            self.approvals.close();
+            self.intervention_armed_until = None;
         }
     }
 
@@ -493,6 +519,8 @@ impl ClientModel {
     pub(crate) fn open_route(&mut self, target: SessionReference, now: Instant) {
         if self.open.route() != Some(&target) {
             self.clear_file_change_diffs();
+            self.approvals.close();
+            self.intervention_armed_until = None;
         }
         self.open
             .open_route(target, now + self.opening_loading_delay);
@@ -509,6 +537,8 @@ impl ClientModel {
     /// was one.
     pub(crate) fn leave_route(&mut self) -> bool {
         self.clear_file_change_diffs();
+        self.approvals.close();
+        self.intervention_armed_until = None;
         self.open.leave_route()
     }
 
@@ -547,6 +577,8 @@ impl ClientModel {
         if let Some(hydrated) = &taken.hydrated {
             if hydrated.replaced_another {
                 self.clear_file_change_diffs();
+                self.approvals.close();
+                self.intervention_armed_until = None;
             }
             self.hold_view(hydrated.reference.clone());
             self.renew_transcript();

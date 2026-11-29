@@ -86,7 +86,8 @@ holds Sessions with no Server behind them and puts them in the model as their Se
 (`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`) and a row's menu (`sidebar-menu`), each state of beginning a Session is one (`landing`, `landing-remote`,
-`provisional`, `provisional-worktree`, `provisional-refused`), and each layout of the panes is one (`landing`,
+`provisional`, `provisional-worktree`, `provisional-refused`), Approval states (`approval-file-change`,
+`approval-paths-only`, `approval-command`, `approval-dismissed`), and each layout of the panes is one (`landing`,
 `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
 open with its header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in

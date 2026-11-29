@@ -42,8 +42,10 @@ use shaman_client_model::keys::{ComposerAct, ComposerMode, Moment};
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
 
+use crate::approval::{APPROVAL_WAY_BACK_KEY, way_back_label, way_back_text};
 use crate::model::moment;
 use crate::platform::Platform;
+use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
 use crate::window::Window;
 
@@ -86,6 +88,75 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .pb(INSET)
         .items_center()
         .child(composer(window, kit).max_w(COLUMN))
+}
+
+/// The foot of an open Session's content column: queued Prompts stacked above either the standing Approval panel
+/// (when one takes the composer's place) or the composer itself.
+pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
+    let kit = &styles.kit;
+    let mut stack = col().key("session-foot").w_full().max_w(COLUMN).gap(6.0);
+    if let Some(queue) = queued_prompts(window, kit) {
+        stack = stack.child(queue);
+    }
+    let surface = if window.model.open_approval().is_some() {
+        crate::approval::view(window, styles)
+    } else {
+        composer(window, kit)
+    };
+    col()
+        .w_full()
+        .px(INSET)
+        .pb(INSET)
+        .items_center()
+        .child(stack.child(surface))
+}
+
+/// The open Session's queued Prompts, stacked directly above whichever foot surface stands (the composer or a
+/// standing Intervention).
+fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
+    let session_id = window.model.open().reference()?.session_id;
+    let queued = window.model.queued_prompts(session_id);
+    if queued.is_empty() {
+        return None;
+    }
+    let mut list = col()
+        .key("queued-prompts")
+        .role("list")
+        .label("Queued prompts")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    for prompt in queued {
+        let mut card = row()
+            .key(format!("queued-prompt-{}", prompt.id))
+            .role("listitem")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(kit.radius.md)
+            .fill(kit.c.layer_02)
+            .border(1.0, kit.c.border_muted)
+            .child(
+                text(prompt.text.to_owned())
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        if prompt.refused {
+            card = card.child(
+                text("Waiting for this turn to end")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            );
+        }
+        list = list.child(card);
+    }
+    Some(list)
 }
 
 /// The composer as it stands wherever it stands, at a Session's foot or on the Landing, as wide as it is given: the
@@ -133,13 +204,15 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .child(boxed)
 }
 
-/// The composer line, which says a refusal and what else the model has to say of the composer. It is a polite status
-/// region, standing whether or not it says anything so that what it comes to say is announced.
+/// The composer line, which says a refusal, a dismissed Intervention's way back, and what else the model has to say
+/// of the composer. It is a polite status region, standing whether or not it says anything so that what it comes to
+/// say is announced.
 fn line(window: &Window, kit: &Kit) -> El {
-    let region = col()
+    let mut region = col()
         .key("composer-status")
         .w_full()
         .min_w(0.0)
+        .gap(4.0)
         .role("status")
         .live_region(LiveRegion::Polite);
     // An interrupt armed, or held for the Session a claim asked for, says so in the model's words, whatever the button
@@ -149,16 +222,55 @@ fn line(window: &Window, kit: &Kit) -> El {
         .interrupt_armed_said(STOP_KEY, false)
         .or_else(|| window.model.interrupt_requested_said())
         .or_else(|| window.model.composer_line().map(str::to_owned));
-    match said {
-        Some(said) => region.child(
+    if let Some(said) = said {
+        region = region.child(
             text(said)
                 .key("composer-line")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
-        ),
-        None => region,
+        );
     }
+    let pending_approvals = if window.model.open_approval().is_none() {
+        window.model.pending_approval_count()
+    } else {
+        0
+    };
+    if pending_approvals > 0 {
+        let prompt = way_back_text(pending_approvals, window.platform);
+        let label = way_back_label(pending_approvals, window.platform);
+        let way_back = kit
+            .interactive(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(kit.radius.sm)
+                    .child(crate::icons::glyph(
+                        shaman_icons::activity::APPROVAL,
+                        12.0,
+                        theme::role(kit, shaman_client_model::status::StatusRole::Warning),
+                    ))
+                    .child(
+                        text(prompt)
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .min_w(0.0),
+                    ),
+            )
+            .key(APPROVAL_WAY_BACK_KEY)
+            .role("button")
+            .label(label)
+            .on_press(|window: &mut Window| {
+                window.open_or_cycle_intervention();
+            });
+        region = region.child(way_back);
+    }
+    region
 }
 
 /// The one button, as the model reads it: Stop with nothing typed where there is something to interrupt, reading

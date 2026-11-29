@@ -1851,6 +1851,7 @@ impl TuiState {
         self.session_picker.end_origin(outlook);
         self.model_picker.forget_origin(outlook);
         self.workspace_picker.forget_origin(outlook);
+        self.approvals.forget_origin(outlook);
         self.questionnaires.forget_origin(outlook);
         self.session_interactions
             .retain(|reference, _| reference.origin != *outlook);
@@ -12926,6 +12927,15 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
         ClientTransition::UpdateAgentSelection { session, request } => {
             ApplicationTransition::UpdateAgentSelection { session, request }
         }
+        ClientTransition::SubmitDecision {
+            session,
+            id,
+            decision,
+        } => ApplicationTransition::SubmitDecision {
+            session,
+            id,
+            decision,
+        },
     }
 }
 

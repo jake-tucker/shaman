@@ -145,7 +145,20 @@ impl Window {
         let Some((ticket, event)) = replier.take(handed, whereabouts) else {
             return;
         };
-        let asks = self.take(tx, event);
+        let mut asks = self.take(tx, event);
+        if !self.approval_presentation_blocked()
+            && self.model.open_approval().is_none()
+            && self.model.pending_approval_count() > 0
+            && let Some(request) = self
+                .model
+                .present_approval(false, std::time::Instant::now())
+        {
+            asks.push(Ask::Runtime(RuntimeRequest::ReadFileChangeDiffs {
+                session: request.session,
+                activity_id: request.activity_id,
+                revision: request.revision,
+            }));
+        }
         self.sync_diffs();
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -329,7 +342,7 @@ impl Window {
         let replaced = self.composing.as_ref() != Some(&key);
         if replaced || self.model.drafts().text(&key) != self.composer.text {
             self.hand_draft_over(crate::composer::Caret::End);
-            if self.model.diff_sheet().is_none() {
+            if self.model.diff_sheet().is_none() && self.model.open_approval().is_none() {
                 self.composer.focused |= replaced;
             }
         }

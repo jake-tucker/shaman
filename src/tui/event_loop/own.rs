@@ -255,7 +255,7 @@ impl TuiClient {
                     let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
                         outlook,
                         request_id,
-                        result,
+                        result: Box::new(result),
                     });
                 });
             }
@@ -274,7 +274,7 @@ impl TuiClient {
                     let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
                         outlook,
                         request_id,
-                        result,
+                        result: Box::new(result),
                     });
                 });
             }
@@ -290,21 +290,6 @@ impl TuiClient {
                         session_id,
                         id,
                         submission,
-                    },
-                );
-            }
-            ApplicationTransition::SubmitDecision {
-                session,
-                id,
-                decision,
-            } => {
-                let session_id = session.session_id;
-                operation(
-                    session,
-                    OwnSessionOperation::SubmitDecision {
-                        session_id,
-                        id,
-                        decision,
                     },
                 );
             }
@@ -536,18 +521,12 @@ pub(super) enum OwnSubmissionResult {
     CheckoutRemoval {
         outlook: Outlook,
         request_id: uuid::Uuid,
-        result: Result<crate::protocol::RemoveCheckoutResult, String>,
+        result: Box<Result<crate::protocol::RemoveCheckoutResult, String>>,
     },
     QuestionnaireReconciled {
         id: crate::protocol::QuestionnaireId,
         session: SessionReference,
-        snapshot: Option<SessionSnapshot>,
-        error: Option<String>,
-    },
-    ApprovalReconciled {
-        id: crate::protocol::ApprovalId,
-        session: SessionReference,
-        snapshot: Option<SessionSnapshot>,
+        snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
     },
     /// What succeeded reaches every Client on the Session's or the catalog's
@@ -1331,11 +1310,6 @@ fn spawn_approval_posture_update(
 /// the Sidebar's deleting and settling, an Icon chosen — apart from what the
 /// model asks, which the runtime carries out.
 enum OwnSessionOperation {
-    SubmitDecision {
-        session_id: SessionId,
-        id: crate::protocol::ApprovalId,
-        decision: crate::protocol::Decision,
-    },
     SubmitQuestionnaire {
         session_id: SessionId,
         id: crate::protocol::QuestionnaireId,
@@ -1357,54 +1331,6 @@ impl OwnSessionOperation {
         session: SessionReference,
     ) -> OwnSubmissionResult {
         match self {
-            Self::SubmitDecision {
-                session_id,
-                id,
-                decision,
-            } => {
-                let delivery = commands.submit_decision(session_id, id, decision).await;
-                // The request can fail after server arbitration. Read the
-                // authoritative lifecycle before enabling a retry so a stale
-                // local Pending snapshot never resends a Decision.
-                let snapshot = commands.read_session(session_id).await.ok();
-                let outcome = snapshot.as_ref().and_then(|snapshot| {
-                    snapshot
-                        .activities
-                        .iter()
-                        .rev()
-                        .find_map(|activity| match activity {
-                            crate::protocol::Activity::Approval {
-                                approval, outcome, ..
-                            } if approval.id == id => Some(*outcome),
-                            _ => None,
-                        })
-                });
-                let error = match outcome {
-                    Some(crate::protocol::ApprovalOutcome::Decided) => {
-                        delivery.err().map(|error| error.to_string())
-                    }
-                    Some(crate::protocol::ApprovalOutcome::DeliveryUncertain) => Some(
-                        "Provider delivery is uncertain. This decision will not be resent.".into(),
-                    ),
-                    Some(crate::protocol::ApprovalOutcome::SubmissionRejected) => {
-                        Some("Decision was not delivered. Review and retry.".into())
-                    }
-                    Some(crate::protocol::ApprovalOutcome::Withdrawn) => {
-                        Some("Approval was already resolved and is no longer available.".into())
-                    }
-                    _ if snapshot.is_none() => Some(
-                        "Decision status is unconfirmed. Reconnect to check before retrying."
-                            .into(),
-                    ),
-                    _ => delivery.err().map(|error| error.to_string()),
-                };
-                OwnSubmissionResult::ApprovalReconciled {
-                    session,
-                    id,
-                    snapshot,
-                    error,
-                }
-            }
             Self::DeleteSession { session_id } => match commands.delete_session(session_id).await {
                 Ok(()) => OwnSubmissionResult::OperationSucceeded,
                 Err(error) => OwnSubmissionResult::SessionDeletionFailed {
@@ -1467,7 +1393,7 @@ impl OwnSessionOperation {
                 OwnSubmissionResult::QuestionnaireReconciled {
                     session,
                     id,
-                    snapshot,
+                    snapshot: snapshot.map(Box::new),
                     error,
                 }
             }

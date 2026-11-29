@@ -311,6 +311,13 @@ fn a_window_reaches_new_session_by_the_primary_modifier_and_n_on_every_platform(
             )),
             "{platform:?}: {chords:?}"
         );
+        assert!(
+            chords.contains(&(
+                SemanticCommandId::ApprovalOpen,
+                Chord::new(Key::Char('i'), held)
+            )),
+            "{platform:?}: {chords:?}"
+        );
         let distinct: HashSet<_> = chords.iter().map(|(_, chord)| *chord).collect();
         assert_eq!(
             distinct.len(),

@@ -70,6 +70,7 @@ impl Window {
                 self.new_session();
                 true
             }
+            SemanticCommandId::ApprovalOpen => self.open_or_cycle_intervention(),
             _ => false,
         }
     }
@@ -111,6 +112,26 @@ mod tests {
                 mods: Mods::default(),
             };
             assert_eq!(pressed(platform, &bare), None, "{platform:?}: n alone");
+        }
+    }
+
+    #[test]
+    fn the_catalogs_chord_for_intervention_is_pressed_by_each_platforms_primary_modifier_and_i() {
+        for platform in Platform::ALL {
+            let ev = KeyEvent {
+                key: rune::Key::Command('i'),
+                mods: held(platform),
+            };
+            assert_eq!(
+                pressed(platform, &ev),
+                Some(SemanticCommandId::ApprovalOpen),
+                "{platform:?}"
+            );
+            let bare = KeyEvent {
+                key: rune::Key::Text("i".to_owned()),
+                mods: Mods::default(),
+            };
+            assert_eq!(pressed(platform, &bare), None, "{platform:?}: i alone");
         }
     }
 }

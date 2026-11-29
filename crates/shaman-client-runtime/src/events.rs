@@ -13,10 +13,11 @@ use shaman_client_model::{
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_protocol::{
-    ActivityId, AgentSelection, AgentSelectionOperationId, AttachmentDescriptor, AttachmentId,
-    ContextBreakdown, FileChangeDiffs, InsightsReport, MoveOutcome, Outlook, PrepareCheckoutResult,
-    PromptId, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
-    SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceListing,
+    ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
+    AttachmentId, ContextBreakdown, FileChangeDiffs, InsightsReport, MoveOutcome, Outlook,
+    PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionErrorCode, SessionListItem,
+    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport,
+    WorkspaceListing,
 };
 
 use crate::Client;
@@ -246,6 +247,14 @@ pub enum RuntimeEvent {
         activity_id: ActivityId,
         revision: u32,
         result: Result<FileChangeDiffs, FileChangeDiffFailure>,
+    },
+    /// What submitting a Decision for Approval `id` in `session` came to, with
+    /// the authoritative Session snapshot read afterward where available.
+    ApprovalSubmissionReconciled {
+        session: SessionReference,
+        id: ApprovalId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
     },
     UsageMetricsRead {
         request_id: uuid::Uuid,

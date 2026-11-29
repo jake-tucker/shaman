@@ -263,6 +263,96 @@ pub(crate) const SCENES: &[Scene] = &[
             w.sync_diffs();
         }
     }),
+    // A File Change Approval standing in the composer's place, drawing the gated row's proposed diff before anything is
+    // written.
+    ("approval-file-change", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        let edit_id = fixtures::act(
+            &mut snapshot,
+            fixtures::proposed_edit(working, "src/transcript.rs"),
+        );
+        fixtures::pending_approval(
+            &mut snapshot,
+            working,
+            shaman_protocol::ApprovalSubject::FileChange {
+                paths: vec![fixtures::workspace().join("src/transcript.rs")],
+                grant_root: None,
+            },
+            Some(edit_id),
+            Some("Widen the session content column to 760 points"),
+        );
+        fixtures::open(w, snapshot);
+        w.present_approval_if_unblocked();
+        fixtures::deliver_edit_diff(w, edit_id, "src/transcript.rs");
+    }),
+    // A File Change Approval naming no gated row: shows its paths alone.
+    ("approval-paths-only", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        fixtures::pending_approval(
+            &mut snapshot,
+            working,
+            shaman_protocol::ApprovalSubject::FileChange {
+                paths: vec![
+                    fixtures::workspace().join("src/approval.rs"),
+                    fixtures::workspace().join("src/composer.rs"),
+                ],
+                grant_root: Some(fixtures::workspace().join("src")),
+            },
+            None,
+            Some("Update approval and composer layout"),
+        );
+        fixtures::open(w, snapshot);
+        w.present_approval_if_unblocked();
+    }),
+    // A Command Approval standing in the composer's place, showing command, directory, actions, and reason.
+    ("approval-command", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        fixtures::pending_approval(
+            &mut snapshot,
+            working,
+            shaman_protocol::ApprovalSubject::Command {
+                command: "cargo nextest run -p shaman-desktop".to_owned(),
+                cwd: Some(fixtures::workspace().join("crates/shaman-desktop")),
+                actions: vec![shaman_protocol::CommandAction::Search {
+                    command: "rg Approval src".to_owned(),
+                    query: Some("Approval".to_owned()),
+                    path: Some(fixtures::workspace().join("src")),
+                }],
+            },
+            None,
+            Some("Run desktop tests after editing approval panel"),
+        );
+        fixtures::open(w, snapshot);
+        w.present_approval_if_unblocked();
+    }),
+    // A dismissed Approval: the composer is back in place, with the way back on the composer line.
+    ("approval-dismissed", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        fixtures::pending_approval(
+            &mut snapshot,
+            working,
+            shaman_protocol::ApprovalSubject::Network {
+                host_or_url: "https://api.example.test/v1".to_owned(),
+            },
+            None,
+            Some("Fetch release metadata"),
+        );
+        fixtures::open(w, snapshot);
+        w.present_approval_if_unblocked();
+        w.dismiss_approval();
+    }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
     ("command-colours", |w| {

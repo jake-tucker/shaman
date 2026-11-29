@@ -945,6 +945,17 @@ impl<C: Client> Runtime<C> {
                     error,
                 }
             }
+            SubmissionResult::ApprovalReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            } => RuntimeEvent::ApprovalSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            },
         })
     }
 
@@ -1124,6 +1135,21 @@ impl<C: Client> Runtime<C> {
                     session,
                     request,
                     self.arrivals.clone(),
+                );
+            }
+            ClientTransition::SubmitDecision {
+                session,
+                id,
+                decision,
+            } => {
+                let session_id = session.session_id;
+                self.operation(
+                    session,
+                    SessionOperation::SubmitDecision {
+                        session_id,
+                        id,
+                        decision,
+                    },
                 );
             }
         }

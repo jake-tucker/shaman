@@ -23,6 +23,7 @@ use std::sync::Arc;
 use anyhow::Context;
 
 mod app_icon;
+mod approval;
 mod aside;
 mod band;
 mod carried;

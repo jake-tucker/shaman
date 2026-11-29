@@ -21,12 +21,13 @@ use shaman_managed_client::{
     SessionSubscription,
 };
 use shaman_protocol::{
-    ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, AttachmentId,
-    CompactSessionRequest, CreateSessionRequest, InsightsQuery, MoveOutcome, MoveSessionRequest,
-    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionError, SessionErrorCode,
-    SessionId, SessionListItem, SessionReference, SessionSnapshot, SkillCatalog,
-    SkillCatalogRequest, UpdateAgentSelectionRequest, UsageMetricsQuery, ViewSessionOperationId,
-    ViewSessionRequest, WorkspaceListing,
+    Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
+    ApprovalId, ApprovalOutcome, AttachmentId, CompactSessionRequest, CreateSessionRequest,
+    Decision, InsightsQuery, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult,
+    PromptId, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem,
+    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest,
+    UpdateAgentSelectionRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
+    WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -137,6 +138,12 @@ pub(crate) enum SubmissionResult {
         session: SessionReference,
         operation_id: AgentSelectionOperationId,
         error: String,
+    },
+    ApprovalReconciled {
+        session: SessionReference,
+        id: ApprovalId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
     },
 }
 
@@ -788,6 +795,11 @@ pub(crate) enum SessionOperation {
         session_id: SessionId,
         settled: bool,
     },
+    SubmitDecision {
+        session_id: SessionId,
+        id: ApprovalId,
+        decision: Decision,
+    },
 }
 
 impl SessionOperation {
@@ -850,6 +862,52 @@ impl SessionOperation {
                 Ok(_) if settled => SubmissionResult::SessionSettled(session),
                 result => operation_result(session, result.map(|_| ())),
             },
+            Self::SubmitDecision {
+                session_id,
+                id,
+                decision,
+            } => {
+                let delivery = commands.submit_decision(session_id, id, decision).await;
+                // The request can fail after server arbitration. Read the
+                // authoritative lifecycle before enabling a retry so a stale
+                // local Pending snapshot never resends a Decision.
+                let snapshot = commands.read_session(session_id).await.ok().map(Box::new);
+                let outcome = snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .activities
+                        .iter()
+                        .rev()
+                        .find_map(|activity| match activity {
+                            Activity::Approval {
+                                approval, outcome, ..
+                            } if approval.id == id => Some(*outcome),
+                            _ => None,
+                        })
+                });
+                let error = match outcome {
+                    Some(ApprovalOutcome::Decided) => delivery.err().map(|error| error.to_string()),
+                    Some(ApprovalOutcome::DeliveryUncertain) => Some(
+                        "Provider delivery is uncertain. This decision will not be resent.".into(),
+                    ),
+                    Some(ApprovalOutcome::SubmissionRejected) => {
+                        Some("Decision was not delivered. Review and retry.".into())
+                    }
+                    Some(ApprovalOutcome::Withdrawn) => {
+                        Some("Approval was already resolved and is no longer available.".into())
+                    }
+                    _ if snapshot.is_none() => Some(
+                        "Decision status is unconfirmed. Reconnect to check before retrying."
+                            .into(),
+                    ),
+                    _ => delivery.err().map(|error| error.to_string()),
+                };
+                SubmissionResult::ApprovalReconciled {
+                    session,
+                    id,
+                    snapshot,
+                    error,
+                }
+            }
         }
     }
 }

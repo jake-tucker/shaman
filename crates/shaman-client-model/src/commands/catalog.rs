@@ -215,7 +215,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         description: "Focus a pending approval and choose a decision",
         slash: None,
         terminal: Some(TerminalBinding::direct(Chord::ctrl('y'), "Ctrl+Y")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('i'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalHide,
