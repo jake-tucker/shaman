@@ -563,7 +563,9 @@ fn the_check_says_on_which_line() {
 /// What would keep the app running once its window closes, or intercept the close, at Rune's pin: an app that runs
 /// on with no window (`keep_running`, and `windowless`, which implies it), a close asked first and deferred
 /// (`on_close_request`), a quit asked first and deferred (`on_quit_request`), work done as the window closes or the app
-/// quits (`on_close`, `on_quit`), and a window hidden rather than closed (`hide`).
+/// quits (`on_close`, `on_quit`), and a window hidden rather than closed (`hide`). A kit overlay's own dismissal, a
+/// menu put away by Escape or a press outside it, is named `on_close` too, so the app takes it through
+/// `on_close_tx`, which this does not name.
 const OUTLIVES_ITS_WINDOW: [&str; 7] = [
     "keep_running",
     "windowless",

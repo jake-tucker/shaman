@@ -10,6 +10,7 @@
 //! [`Sidebar`]: what the reader has typed into the search box, how much of the settled shelf is on show, which row the
 //! pointer rests on and the menu open on a row.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,11 +18,10 @@ use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, text};
 use rune_kit::Kit;
 use shaman_client_model::listing::{ListedSession, PresentedSession};
 use shaman_client_model::sidebar::shelves::{
-    SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, monitoring_since, title_carries,
-    working_since,
+    SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, title_carries,
 };
 use shaman_client_model::sidebar::{SidebarListingScope, words};
-use shaman_protocol::{SessionListItem, SessionReference};
+use shaman_protocol::{SessionListItem, SessionReference, SessionTimestamp};
 
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
@@ -49,11 +49,36 @@ pub(crate) struct Sidebar {
     pub(crate) resting_on: Option<SessionReference>,
     /// The menu a secondary press opened on a row, where one stands.
     pub(crate) menu: Option<RowMenu>,
-    /// When, on the clock Rune polls with, the Sidebar was last drawn again for the live work it lists, while it lists
+    /// When, on the clock Rune polls with, the Sidebar was last drawn again for the live work it shows, while it shows
     /// any.
     pub(crate) ticked_at: Option<f64>,
-    /// How many times it has been.
-    pub(crate) ticks: u64,
+    /// Whether the Sidebar as last drawn shows a duration that counts live work, which is what has it drawn again on
+    /// each tick. Drawing is what knows which rows stand where, so drawing notes it, as the TUI's Sidebar notes what
+    /// its frame drew, and the poll reads it rather than reading the listing again.
+    pub(crate) shows_live_work: Cell<bool>,
+    /// Where the Sidebar reads the moment its rows' ages and durations count to.
+    pub(crate) clock: Clock,
+}
+
+/// Where the Sidebar reads the moment its rows' ages and durations count to: the wall clock, or, in a test, one the
+/// test holds and moves.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Clock {
+    #[default]
+    Wall,
+    #[cfg(test)]
+    Held(std::rc::Rc<Cell<u64>>),
+}
+
+impl Clock {
+    /// The moment it reads now.
+    pub(crate) fn now(&self) -> SessionTimestamp {
+        match self {
+            Clock::Wall => SessionTimestamp::now(),
+            #[cfg(test)]
+            Clock::Held(at) => SessionTimestamp(at.get()),
+        }
+    }
 }
 
 impl Default for Sidebar {
@@ -65,7 +90,8 @@ impl Default for Sidebar {
             resting_on: None,
             menu: None,
             ticked_at: None,
-            ticks: 0,
+            shows_live_work: Cell::new(false),
+            clock: Clock::default(),
         }
     }
 }
@@ -150,33 +176,26 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
     body
 }
 
-/// What the Sidebar says in place of a list there is nothing to draw, as the TUI's says it; none where the listing's
-/// error stands in its place.
-fn empty_reading(window: &Window) -> Option<&'static str> {
-    let listed = window.model.sidebar();
-    if listed.is_loading() {
-        return Some(words::LOADING);
-    }
-    if listed.listing().error().is_some() {
-        return None;
-    }
-    Some(
-        match (
-            window.sidebar.search.text.trim().is_empty(),
-            listed.is_narrowed(),
-        ) {
-            (false, _) => words::NO_MATCH,
-            (true, true) => words::NONE_IN_WORKSPACE,
-            (true, false) => words::NONE_YET,
-        },
-    )
-}
-
 /// The Sidebar: its head, the list beneath it and the strip at its foot. What stands over the window, the card beside
 /// a row and the menus, goes on `layer`.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let settlement = Settlement::now(window.model.settings().sidebar.auto_settle);
+    let settlement = window.settlement();
     let body = body(window, settlement);
+    // What has the Sidebar drawn again as time passes, as the TUI's: a duration an active row draws, which it draws
+    // only where its Standing counts live work, in a Sidebar that shows.
+    let open = window.model.open().route();
+    let counts_live_work = body.iter().any(|entry| match entry {
+        Entry::Active(row) => row
+            .reading(open)
+            .standing()
+            .is_some_and(|standing| words::standing_presentation(standing).counts.is_some()),
+        Entry::Divider | Entry::Settled(_) | Entry::ShowMore(_) => false,
+    });
+    let pane = &window.panes.sidebar;
+    window
+        .sidebar
+        .shows_live_work
+        .set(counts_live_work && (pane.is_open() || pane.is_peeking()));
     let mut list = col().key("session-rows").w_full().px(6.0).pb(8.0).gap(1.0);
     if let Some(error) = window.model.sidebar().listing().error() {
         list = list.child(
@@ -189,13 +208,20 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     if body.is_empty() {
-        list = list.children(empty_reading(window).map(|reading| {
-            text(reading)
-                .key("sessions-empty")
-                .font(kit.ty.small)
-                .color(kit.c.text_faint)
-                .padding(8.0)
-        }));
+        let searching = !window.sidebar.search.text.trim().is_empty();
+        list = list.children(
+            window
+                .model
+                .sidebar()
+                .empty_reading(searching)
+                .map(|reading| {
+                    text(reading)
+                        .key("sessions-empty")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_faint)
+                        .padding(8.0)
+                }),
+        );
     }
     let drawing = rows::Drawing::of(window, settlement);
     for entry in &body {
@@ -252,39 +278,37 @@ pub(crate) fn scope_label(window: &Window, scope: &SidebarListingScope) -> Strin
     })
 }
 
-/// Draws the Sidebar again each `Timings::live_work_tick` while it lists work going on, a Session Working or Monitoring,
-/// so the durations its rows count move; true when it is time to. A Sidebar listing none asks for nothing.
+/// Draws the Sidebar again each `Timings::live_work_tick` while it shows live work, a duration counting how long a
+/// Session has been Working or Monitoring, so the durations move; true when it is time to. A Sidebar showing none
+/// asks for nothing.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let attached = matches!(window.server, ServerStanding::Attached);
-    if !attached || !lists_live_work(window) {
+    if !attached || !window.sidebar.shows_live_work.get() {
         window.sidebar.ticked_at = None;
         return false;
     }
     let tick = window.timings.live_work_tick.as_secs_f64();
     let since = *window.sidebar.ticked_at.get_or_insert(clock);
     let waited = clock - since;
-    if waited >= tick {
+    let ticks = waited >= tick;
+    if ticks {
         window.sidebar.ticked_at = Some(clock);
-        window.sidebar.ticks += 1;
-        tx.wake_after(window.timings.live_work_tick);
-        return true;
     }
-    tx.wake_after(Duration::from_secs_f64(tick - waited));
-    false
-}
-
-/// Whether an active row in scope counts how long its Session has been Working or Monitoring.
-fn lists_live_work(window: &Window) -> bool {
-    let settlement = Settlement::now(window.model.settings().sidebar.auto_settle);
-    window
-        .model
-        .sidebar()
-        .active(settlement)
-        .iter()
-        .any(|row| working_since(row).is_some() || monitoring_since(row).is_some())
+    // Woken for the next tick, a whole one away where this one ticked.
+    let left = if ticks { tick } else { tick - waited };
+    tx.wake_after(Duration::from_secs_f64(left));
+    ticks
 }
 
 impl Window {
+    /// What settles a Session as the Sidebar reads it now, by its clock and the auto-settle Setting.
+    pub(crate) fn settlement(&self) -> Settlement {
+        Settlement::new(
+            self.model.settings().sidebar.auto_settle,
+            self.sidebar.clock.now(),
+        )
+    }
+
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
     /// how deep a reader walked into one Workspace's history says nothing about another's. Entering Everywhere lists
     /// every Origin it ranges over afresh; any narrower scope draws from the listing already held.
@@ -321,7 +345,7 @@ impl Window {
         if listed.readable().is_none() {
             return;
         }
-        let settlement = Settlement::now(self.model.settings().sidebar.auto_settle);
+        let settlement = self.settlement();
         // The shelf item acts on the row's own Session, as the TUI's does.
         let settled = settlement.settles(listed);
         self.sidebar.menu = Some(RowMenu {

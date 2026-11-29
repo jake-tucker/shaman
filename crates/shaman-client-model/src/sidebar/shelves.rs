@@ -2,7 +2,7 @@
 //! the active Sessions newest created first, the settled ones by when their
 //! work ended, read against one [`Settlement`]; the scopes the selector
 //! offers; and what a search by Title keeps. Every Client lists Sessions the
-//! same way, so the TUI and the window read their shelves here; how a shelf
+//! same way, so the TUI and the desktop app read their shelves here; how a shelf
 //! is drawn, how much of it is on show and where the reader stands in it are
 //! each Client's.
 

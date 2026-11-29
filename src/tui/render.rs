@@ -18,7 +18,6 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::header::SessionHeader;
-use shaman_client_model::sidebar::SidebarListing;
 use shaman_client_model::sidebar::words::{self as sidebar_words, Feedback, standing_presentation};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -75,9 +74,9 @@ use super::{
     shimmer,
     side_column::{self, SideColumn},
     sidebar::{
-        self, NEW_SESSION, SessionStanding, Sidebar, SidebarEntry, SidebarMenuGeometry,
-        SidebarMenuItem, SidebarRow, SidebarScopeEntry, SidebarSelectorView, SidebarShelf,
-        SidebarShowMore, SidebarSpan, SidebarTarget, SidebarUnreachable,
+        self, NEW_SESSION, SessionStanding, SidebarEntry, SidebarMenuGeometry, SidebarMenuItem,
+        SidebarRow, SidebarScopeEntry, SidebarSelectorView, SidebarShelf, SidebarShowMore,
+        SidebarSpan, SidebarTarget, SidebarUnreachable,
     },
     slots::{
         ApplicationNoticeSlotContext, LandingFooterSlotContext, PromptContextSlotContext,
@@ -5124,7 +5123,7 @@ fn session_picker_row_text(
         }
     };
     let age = if compact {
-        relative_update_time_compact(row.updated_at, now)
+        sidebar_words::compact_age(row.updated_at, now).to_string()
     } else {
         relative_update_time(row.updated_at, now)
     };
@@ -5224,10 +5223,6 @@ fn relative_update_time(updated_at: SessionTimestamp, now: u64) -> String {
         3_600..=86_399 => format!("{}h ago", elapsed_seconds / 3_600),
         _ => format!("{}d ago", elapsed_seconds / 86_400),
     }
-}
-
-fn relative_update_time_compact(updated_at: SessionTimestamp, now: u64) -> String {
-    sidebar_words::compact_age(updated_at, now)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5987,7 +5982,10 @@ fn sidebar_lines(
     );
     if entries.is_empty() {
         lines.extend(
-            sidebar_empty_reading(&state.sidebar, state.model.sidebar())
+            state
+                .model
+                .sidebar()
+                .empty_reading(!state.sidebar.query().is_empty())
                 .map(|reading| Line::styled(reading, theme.text.subdued)),
         );
         return (lines, rows, Vec::new());
@@ -6076,28 +6074,6 @@ fn tail_to_width(text: &str, width: usize) -> String {
     tail
 }
 
-/// What the Sidebar says in place of a list there is nothing to draw: that it
-/// is still asking the server, that the reader's query matched nothing, or
-/// that there is no work yet. An error already drawn is its own account of an
-/// empty column, and it comes first: a listing that failed has told the reader
-/// nothing about whether their query matches anything.
-fn sidebar_empty_reading(sidebar: &Sidebar, listed: &SidebarListing) -> Option<&'static str> {
-    if listed.is_loading() {
-        return Some(sidebar_words::LOADING);
-    }
-    if listed.listing().error().is_some() {
-        return None;
-    }
-    Some(match (sidebar.query().is_empty(), listed.is_narrowed()) {
-        (false, _) => sidebar_words::NO_MATCH,
-        // A reader who narrowed to one Workspace is told that Workspace is
-        // empty rather than that they have no work, which would be a lie about
-        // the rest of it.
-        (true, true) => sidebar_words::NONE_IN_WORKSPACE,
-        (true, false) => sidebar_words::NONE_YET,
-    })
-}
-
 /// One entry of the Sidebar's body: a Session, recovering Remote, affordance,
 /// or the rule between the two shelves.
 fn sidebar_entry_lines(
@@ -6143,7 +6119,8 @@ fn sidebar_entry_lines(
                     },
                     updated_at,
                     now,
-                ),
+                )
+                .to_string(),
                 width,
                 driving,
                 theme,
@@ -6250,7 +6227,7 @@ fn sidebar_scope_line(
 /// The rule closing the active list and opening the settled shelf, named so a
 /// reader knows what the slim rows below it are.
 fn sidebar_divider_line(width: usize, theme: &Theme) -> Line<'static> {
-    const LABEL: &str = sidebar_words::SETTLED_DIVIDER;
+    const LABEL: &str = sidebar_words::SETTLED;
     let rule = "\u{2500}".repeat(width.saturating_sub(LABEL.width() + 1));
     Line::styled(
         truncate_to_width(&format!("{LABEL} {rule}"), width),
@@ -6407,7 +6384,7 @@ fn sidebar_checkout_label(shelf: SidebarShelf<'_>, width: usize, show_icons: boo
     let Some(destination) = pending_move else {
         return checkout;
     };
-    let bound_for = format!("→ {}", sidebar::workspace_name(destination));
+    let bound_for = sidebar_words::bound_for(destination);
     if checkout.is_empty() || checkout.width() + 1 + bound_for.width() > width {
         bound_for
     } else {
@@ -6508,7 +6485,7 @@ fn sidebar_settled_row_line(
     theme: &Theme,
 ) -> Line<'static> {
     let highlight = sidebar_row_style(row, driving, theme);
-    let slot = relative_update_time_compact(ended_at, now);
+    let slot = sidebar_words::compact_age(ended_at, now).to_string();
     sidebar_slotted_title_line(row, &slot, width, highlight, theme)
 }
 

@@ -280,13 +280,14 @@ fn worked(window: &mut Window) -> shaman_protocol::TurnId {
 
 /// Lists a Session for each of [`TITLES`], answering the first.
 fn listed(window: &mut Window) -> shaman_protocol::Session {
+    let now = window.sidebar.clock.now();
     let sessions = TITLES.map(|_| fixtures::session());
     fixtures::listing(
         window,
         sessions
             .iter()
             .zip(TITLES)
-            .map(|(session, title)| fixtures::listed(session, title))
+            .map(|(session, title)| fixtures::listed_at(session, title, now))
             .collect(),
     );
     sessions[0].clone()
@@ -299,7 +300,7 @@ pub(crate) const SIDEBAR_ACTIVE: [(&str, Option<SessionStanding>); 5] = [
         Some(SessionStanding::Working),
     ),
     (
-        "Migrate relay storage to SQLite",
+        "Migrate relay storage to SQLite, keeping every Login a Relay holds as it stood before the move",
         Some(SessionStanding::NeedsIntervention),
     ),
     (
@@ -324,18 +325,22 @@ fn sidebar(window: &mut Window, density: SidebarRowDensity) -> Vec<SessionRefere
     let _ = window.model.apply(fixtures::settings_event(|settings| {
         settings.sidebar.row_density = density;
     }));
+    // One moment, the Sidebar's own, the whole listing is stamped from.
+    let now = window.sidebar.clock.now();
     let sessions = (0..SIDEBAR_ACTIVE.len() + 1 + SIDEBAR_SETTLED)
         .map(|_| fixtures::session())
         .collect::<Vec<_>>();
     let mut items = Vec::new();
     for (at, (session, (title, standing))) in sessions.iter().zip(SIDEBAR_ACTIVE).enumerate() {
-        let mut item =
-            fixtures::on_branch(fixtures::listed(session, title), &format!("branch-{at}"));
+        let mut item = fixtures::on_branch(
+            fixtures::listed_at(session, title, now),
+            &format!("branch-{at}"),
+        );
         // Newest created first: the first is the newest.
         fixtures::summary_of(&mut item).created_at =
-            fixtures::ago((at as u64 + 1) * fixtures::MINUTE * 10);
+            fixtures::before(now, (at as u64 + 1) * fixtures::MINUTE * 10);
         if let Some(standing) = standing {
-            item = fixtures::standing(item, standing);
+            item = fixtures::standing(item, standing, now);
         }
         items.push(item);
     }
@@ -343,12 +348,14 @@ fn sidebar(window: &mut Window, density: SidebarRowDensity) -> Vec<SessionRefere
     items.push(fixtures::unreadable(
         unreadable,
         "Thread from an older Shaman that cannot be read",
+        now,
     ));
     for (day, session) in sessions[SIDEBAR_ACTIVE.len() + 1..].iter().enumerate() {
         let title = format!("Settled work {}", day + 1);
         items.push(fixtures::set_aside(
-            fixtures::listed(session, &title),
+            fixtures::listed_at(session, &title, now),
             day as u64 + 1,
+            now,
         ));
     }
     fixtures::listing(window, items);

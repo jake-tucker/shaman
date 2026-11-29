@@ -57,9 +57,10 @@ fn listing_under(
             _ => None,
         })
         .expect("the window asks for this machine's Sessions as its run begins");
+    let now = shaman_protocol::SessionTimestamp::now();
     let sessions = sessions
         .iter()
-        .map(|(session, title)| fixtures::listed(session, title))
+        .map(|(session, title)| fixtures::listed_at(session, title, now))
         .collect();
     hand(&mut rt, RuntimeEvent::SessionsListed { request, sessions });
     (rt, replies, recorded)

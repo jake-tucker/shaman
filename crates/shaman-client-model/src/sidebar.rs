@@ -567,6 +567,29 @@ impl SidebarListing {
         }
     }
 
+    /// What the Sidebar says in place of a list it has nothing to draw in,
+    /// where `searching` says whether the reader's search box holds a query:
+    /// that it is still asking, that the search matched nothing, or that there
+    /// is no work yet, in the one Workspace it is narrowed to where it is. An
+    /// error already said is its own account of an empty list, and says none:
+    /// a listing that failed has told nothing of whether a search matches.
+    pub fn empty_reading(&self, searching: bool) -> Option<&'static str> {
+        if self.is_loading() {
+            return Some(words::LOADING);
+        }
+        if self.listing.error().is_some() {
+            return None;
+        }
+        Some(match (searching, self.is_narrowed()) {
+            (true, _) => words::NO_MATCH,
+            // A reader who narrowed to one Workspace is told that Workspace is
+            // empty rather than that they have no work, which would be a lie
+            // about the rest of it.
+            (false, true) => words::NONE_IN_WORKSPACE,
+            (false, false) => words::NONE_YET,
+        })
+    }
+
     /// Takes the Workspace this client has moved to, however it moved. Only
     /// what "where I am" means moves with it; the scope the reader chose is
     /// left exactly where they put it.

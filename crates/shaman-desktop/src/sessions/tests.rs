@@ -1,6 +1,8 @@
 //! The Sidebar drawn headless from what its model lists, with no Server: each density's row as a reader sees it, the
 //! settled shelf, the card a one-line row shows, the selector and the search, the menu a secondary press opens and
-//! what its items ask of the run, the strip at the foot and the window's title. Time is the `dt` each frame passes.
+//! what its items ask of the run, the strip at the foot and the window's title. Rune's time is the `dt` each frame
+//! passes; the moment the rows' ages and durations count to is the Sidebar's clock, which each test holds at
+//! [`NOW`] and moves itself, and the scenes stamp their listings from.
 
 use rune::{ElementInfo, Runtime};
 use rune_kit::Kit;
@@ -15,12 +17,45 @@ use crate::scenes::{SIDEBAR_ACTIVE, SIDEBAR_SETTLED};
 use crate::testing::{Opening, asked, element, find, pose, press, rect, running, text_of};
 use crate::theme::{self, Form, Theme};
 
-/// The window posed in the scene `name`, framed until its motion has settled.
+/// The moment a test's Sidebar clock is held at as it opens, in the milliseconds a Session's timestamps count.
+const NOW: u64 = 100 * 24 * 60 * 60 * 1_000;
+
+/// The Sidebar's clock held at [`NOW`], answering what holds it, which a test moves without telling Rune.
+fn holding_time(rt: &mut Runtime<Window>) -> std::rc::Rc<Cell<u64>> {
+    let at = std::rc::Rc::new(Cell::new(NOW));
+    let held = at.clone();
+    rt.update(move |window, _| window.sidebar.clock = Clock::Held(held));
+    at
+}
+
+/// The window posed in the scene `name`, its clock held, framed until its motion has settled.
 fn posed(name: &str) -> Runtime<Window> {
+    posed_holding(name).0
+}
+
+/// [`posed`], and what holds its clock.
+fn posed_holding(name: &str) -> (Runtime<Window>, std::rc::Rc<Cell<u64>>) {
     let mut rt = Opening::new().open().rt;
+    let at = holding_time(&mut rt);
     pose(&mut rt, name);
     settle(&mut rt);
-    rt
+    (rt, at)
+}
+
+/// A window whose run has begun, its clock held, posed in the scene `name`; and what it has asked of its run since.
+fn running_posed(
+    name: &str,
+) -> (
+    Runtime<Window>,
+    shaman_client_runtime::Replies<crate::run::Desktop>,
+) {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    holding_time(&mut rt);
+    pose(&mut rt, name);
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+    (rt, replies)
 }
 
 fn settle(rt: &mut Runtime<Window>) {
@@ -35,7 +70,7 @@ fn kit() -> Kit {
 
 /// The Sessions the scene lists among the active, in the order they stand, the unreadable one last.
 fn active(rt: &Runtime<Window>) -> Vec<SessionReference> {
-    let settlement = Settlement::now(rt.state.model.settings().sidebar.auto_settle);
+    let settlement = rt.state.settlement();
     rt.state
         .model
         .sidebar()
@@ -68,7 +103,7 @@ fn middle(element: &ElementInfo) -> f32 {
 
 /// The rows the settled shelf shows, by their keys, top to bottom.
 fn settled_rows(rt: &Runtime<Window>) -> Vec<String> {
-    let settlement = Settlement::now(rt.state.model.settings().sidebar.auto_settle);
+    let settlement = rt.state.settlement();
     rt.state
         .model
         .sidebar()
@@ -211,11 +246,21 @@ fn a_compact_row_shows_a_card_while_the_pointer_rests_on_it() {
     let (x, y) = rt.find(&row).expect("the row");
     rt.pointer_move(x, y);
     settle(&mut rt);
-    assert_eq!(
-        text_of(&rt, "session-card-title"),
-        SIDEBAR_ACTIVE[1].0,
-        "the whole Title"
+    let title = element(&rt, "session-card-title");
+    assert_eq!(title.text.as_deref(), Some(SIDEBAR_ACTIVE[1].0));
+    let card = rect(&rt, "session-card");
+    assert!(
+        title.rect[0] + title.rect[2] <= card.right(),
+        "within the card: {:?} in {card:?}",
+        title.rect
     );
+    let one_line = element(&rt, &part(&rt, 1, "title")).rect[3];
+    assert!(
+        title.rect[3] >= 2.0 * one_line,
+        "a Title longer than the card is wide, which it wraps onto lines of their own: {:?}",
+        title.rect
+    );
+    assert!(!title.text_cut, "the whole Title");
     assert_eq!(text_of(&rt, "session-card-standing"), "Needs intervention");
     assert_eq!(text_of(&rt, "session-card-place"), "work");
     assert!(find(&rt, "session-card-checkout").is_some());
@@ -302,7 +347,8 @@ fn the_selector_offers_everywhere_all_workspaces_and_each_workspace_and_the_list
 fn narrowing_to_a_workspace_lists_only_its_sessions() {
     let mut rt = posed("sidebar-detailed");
     let elsewhere = crate::fixtures::session();
-    let mut elsewhere_listed = crate::fixtures::listed(&elsewhere, "Somewhere else");
+    let mut elsewhere_listed =
+        crate::fixtures::listed_at(&elsewhere, "Somewhere else", SessionTimestamp(NOW));
     let other = std::path::PathBuf::from(if cfg!(windows) {
         r"C:\Users\someone\other"
     } else {
@@ -415,11 +461,7 @@ fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
 
 #[test]
 fn a_secondary_press_on_a_row_offers_open_and_settle_and_each_does_what_it_says() {
-    let mut rt = Opening::new().open().rt;
-    let mut replies = running(&mut rt);
-    pose(&mut rt, "sidebar-detailed");
-    settle(&mut rt);
-    let _ = asked(&mut replies);
+    let (mut rt, mut replies) = running_posed("sidebar-detailed");
     let second = active(&rt)[1].clone();
     secondary_press(&mut rt, &key_of(&second));
     assert_eq!(said(&rt, "row-menu-open"), words::OPEN);
@@ -451,10 +493,7 @@ fn a_secondary_press_on_a_row_offers_open_and_settle_and_each_does_what_it_says(
 
 #[test]
 fn a_settled_row_offers_unsettle() {
-    let mut rt = Opening::new().open().rt;
-    let mut replies = running(&mut rt);
-    pose(&mut rt, "sidebar-detailed");
-    settle(&mut rt);
+    let (mut rt, mut replies) = running_posed("sidebar-detailed");
     let first = settled_rows(&rt)[0].clone();
     secondary_press(&mut rt, &first);
     assert_eq!(said(&rt, "row-menu-settle"), words::UNSETTLE);
@@ -485,7 +524,7 @@ fn a_rows_accessible_name_says_its_standing_in_words() {
     let label = |at: usize| element(&rt, &key_of(&active(&rt)[at])).label;
     assert_eq!(
         label(1).as_deref(),
-        Some("Migrate relay storage to SQLite, needs intervention")
+        Some(format!("{}, needs intervention", SIDEBAR_ACTIVE[1].0).as_str())
     );
     assert_eq!(
         label(2).as_deref(),
@@ -497,7 +536,7 @@ fn a_rows_accessible_name_says_its_standing_in_words() {
     );
     assert_eq!(label(4).as_deref(), Some("Port the keymap to chords"));
     assert!(
-        label(5).is_some_and(|label| label.ends_with(", unreadable")),
+        label(5).is_some_and(|label| label.ends_with(", cannot be read")),
         "{:?}",
         label(5)
     );
@@ -571,24 +610,113 @@ fn the_new_session_affordance_leaves_for_the_landing() {
 }
 
 #[test]
-fn a_sidebar_listing_live_work_is_drawn_again_each_tick_and_one_listing_none_is_not() {
-    let mut rt = posed("sidebar-detailed");
+fn a_sidebar_showing_live_work_draws_its_durations_again_as_time_passes() {
+    let (mut rt, at) = posed_holding("sidebar-detailed");
     let tick = rt.state.timings.live_work_tick.as_secs_f64();
-    let before = rt.state.sidebar.ticks;
-    for _ in 0..3 {
-        rt.frame(tick);
-    }
+    let slot = part(&rt, 0, "slot");
+    assert_eq!(text_of(&rt, &slot), "Working 4m");
     assert!(
-        rt.state.sidebar.ticks >= before + 2,
-        "a Working row's duration is drawn again: {} after {before}",
-        rt.state.sidebar.ticks
+        rt.wake_deadline().is_some(),
+        "the window asks to be woken for the next tick"
     );
-    let mut rt = posed("sessions");
+    // A minute passes, and Rune is told nothing of it but the frames it draws.
+    at.set(NOW + 60_000);
     for _ in 0..3 {
         rt.frame(tick);
     }
+    assert_eq!(text_of(&rt, &slot), "Working 5m", "drawn again on the tick");
+}
+
+#[test]
+fn live_work_arms_a_wake_at_once_and_each_tick_arms_the_next() {
+    let mut rt = Opening::new().open().rt;
+    holding_time(&mut rt);
+    // Posed and framed with no time passing: nothing has ticked yet, so the wake is the one the first poll arms.
+    pose(&mut rt, "sidebar-detailed");
+    let first = rt
+        .wake_deadline()
+        .expect("live work drawn arms a wake at once");
+    let tick = rt.state.timings.live_work_tick.as_secs_f64();
+    rt.frame(tick);
+    let next = rt.wake_deadline().expect("the tick arms the next wake");
+    assert!(next > first, "{next} after {first}");
+}
+
+#[test]
+fn a_sidebar_showing_no_live_work_is_not_drawn_again_as_time_passes() {
+    let (mut rt, at) = posed_holding("sessions");
+    let tick = rt.state.timings.live_work_tick.as_secs_f64();
+    let first = rt
+        .state
+        .model
+        .sidebar()
+        .listing()
+        .sessions()
+        .first()
+        .map(|session| key_of(session.reference()))
+        .expect("a Session is listed");
+    let slot = format!("{first}-slot");
+    assert_eq!(text_of(&rt, &slot), "2m");
+    at.set(NOW + 60 * 60_000);
+    for _ in 0..3 {
+        rt.frame(tick);
+    }
+    assert_eq!(text_of(&rt, &slot), "2m", "an age alone wakes nothing");
+    assert_eq!(rt.wake_deadline(), None, "nor asks to be woken");
+}
+
+#[test]
+fn a_sidebar_whose_pane_is_shut_is_not_drawn_again_for_its_live_work() {
+    let (mut rt, at) = posed_holding("sidebar-detailed");
+    let tick = rt.state.timings.live_work_tick.as_secs_f64();
+    rt.update(|window, _| window.panes.sidebar.set_open(false));
+    for _ in 0..8 {
+        rt.frame(0.25);
+    }
+    assert!(!rt.state.sidebar.shows_live_work.get());
+    assert_eq!(rt.wake_deadline(), None);
+    let slot = part(&rt, 0, "slot");
+    at.set(NOW + 60_000);
+    for _ in 0..3 {
+        rt.frame(tick);
+    }
+    assert_ne!(
+        find(&rt, &slot).and_then(|slot| slot.text),
+        Some("Working 5m".to_owned())
+    );
+}
+
+#[test]
+fn settling_the_open_session_from_its_rows_menu_leaves_it_for_the_landing_once_settled() {
+    let (mut rt, mut replies) = running_posed("sidebar-detailed");
+    let open = active(&rt)[0].clone();
+    assert_eq!(rt.state.model.open().route(), Some(&open));
+    secondary_press(&mut rt, &key_of(&open));
+    press(&mut rt, "row-menu-settle");
+    settle(&mut rt);
     assert_eq!(
-        rt.state.sidebar.ticks, 0,
-        "nothing goes on, so nothing ticks"
+        rt.state.model.open().route(),
+        Some(&open),
+        "asking moves nothing yet"
+    );
+    let _ = asked(&mut replies);
+    crate::testing::hand(
+        &mut rt,
+        shaman_client_runtime::RuntimeEvent::SessionSettled {
+            session: open.clone(),
+        },
+    );
+    settle(&mut rt);
+    assert!(rt.state.model.open().route().is_none(), "on the Landing");
+    assert_eq!(
+        crate::testing::text_of(&rt, "band-title"),
+        crate::band::NEW_SESSION
+    );
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(shaman_client_runtime::RuntimeRequest::LeaveSession)
+        )),
+        "the Session's stream is let go of"
     );
 }

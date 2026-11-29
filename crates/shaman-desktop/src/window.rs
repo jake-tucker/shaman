@@ -79,7 +79,9 @@ pub(crate) struct Window {
     pub(crate) armed: Option<crate::composer::Armed>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
-    /// Whether the window's title has been set to name its Channel.
+    /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
+    /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
+    /// the app is built would remove this and the poll's step.
     pub(crate) titled: bool,
 }
 
@@ -182,6 +184,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
 /// lapse, draws the Sidebar again where its live work's durations have moved, then waits on what a whole-window state
 /// waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    // Where Rune's `AppSpec::title` took a `String`, the title would be the spec's and this would go: see `titled`.
     if !window.titled {
         tx.set_title(sessions::window_title(&window.channel));
         window.titled = true;

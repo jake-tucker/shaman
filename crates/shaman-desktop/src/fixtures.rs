@@ -51,14 +51,21 @@ pub(crate) fn session() -> Session {
 /// A minute, in the milliseconds a Session's timestamps are measured in.
 pub(crate) const MINUTE: u64 = 60_000;
 
-/// The moment `ago` milliseconds before now.
-pub(crate) fn ago(ago: u64) -> SessionTimestamp {
-    SessionTimestamp(SessionTimestamp::now().0.saturating_sub(ago))
+/// The moment `ago` milliseconds before `now`.
+pub(crate) fn before(now: SessionTimestamp, ago: u64) -> SessionTimestamp {
+    SessionTimestamp(now.0.saturating_sub(ago))
 }
 
-/// `session` as a listing names it, titled `title`: begun an hour ago and last moving two minutes ago, so it stands
-/// among the active.
+/// `session` as a listing names it, titled `title`, as of the wall clock's now: see [`listed_at`].
+#[cfg(test)]
 pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
+    listed_at(session, title, SessionTimestamp::now())
+}
+
+/// `session` as a listing names it as of `now`, titled `title`: begun an hour before and last moving two minutes
+/// before, so it stands among the active. A listing of several is stamped from one `now`, so no two are told apart by
+/// the moments the clock was read at.
+pub(crate) fn listed_at(session: &Session, title: &str, now: SessionTimestamp) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         checkout_state: None,
         session: session.clone(),
@@ -69,8 +76,8 @@ pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
         total_usage: None,
         own_cost: None,
         remote_subsessions: Vec::new(),
-        created_at: ago(60 * MINUTE),
-        updated_at: ago(2 * MINUTE),
+        created_at: before(now, 60 * MINUTE),
+        updated_at: before(now, 2 * MINUTE),
     }))
 }
 
@@ -84,13 +91,17 @@ pub(crate) fn summary_of(item: &mut SessionListItem) -> &mut SessionSummary {
     }
 }
 
-/// `item` standing as `standing` says, as its listing would carry it.
-pub(crate) fn standing(mut item: SessionListItem, standing: SessionStanding) -> SessionListItem {
+/// `item` standing as `standing` says as of `now`, as its listing would carry it.
+pub(crate) fn standing(
+    mut item: SessionListItem,
+    standing: SessionStanding,
+    now: SessionTimestamp,
+) -> SessionListItem {
     let summary = summary_of(&mut item);
     let settled = |status| {
         Some(LatestTurnStatus {
             status,
-            settled_at: Some(ago(MINUTE)),
+            settled_at: Some(before(now, MINUTE)),
         })
     };
     match standing {
@@ -100,8 +111,12 @@ pub(crate) fn standing(mut item: SessionListItem, standing: SessionStanding) -> 
                 .pending_approvals
                 .push(ApprovalId::new());
         }
-        SessionStanding::Working => summary.session.working_since = Some(ago(4 * MINUTE + 12_000)),
-        SessionStanding::Monitoring => summary.session.monitoring_since = Some(ago(18 * MINUTE)),
+        SessionStanding::Working => {
+            summary.session.working_since = Some(before(now, 4 * MINUTE + 12_000))
+        }
+        SessionStanding::Monitoring => {
+            summary.session.monitoring_since = Some(before(now, 18 * MINUTE))
+        }
         SessionStanding::Failed => {
             summary.standing_inputs.latest_turn = settled(TurnStatus::Failed)
         }
@@ -112,10 +127,14 @@ pub(crate) fn standing(mut item: SessionListItem, standing: SessionStanding) -> 
     item
 }
 
-/// `item` set aside by its reader `days` days ago.
-pub(crate) fn set_aside(mut item: SessionListItem, days: u64) -> SessionListItem {
+/// `item` set aside by its reader `days` days before `now`.
+pub(crate) fn set_aside(
+    mut item: SessionListItem,
+    days: u64,
+    now: SessionTimestamp,
+) -> SessionListItem {
     let summary = summary_of(&mut item);
-    summary.settled_at = Some(ago(days * 24 * 60 * MINUTE));
+    summary.settled_at = Some(before(now, days * 24 * 60 * MINUTE));
     item
 }
 
@@ -134,8 +153,8 @@ pub(crate) fn on_branch(mut item: SessionListItem, branch: &str) -> SessionListI
 }
 
 /// A Session the Client could not read, titled `title`.
-pub(crate) fn unreadable(session: &Session, title: &str) -> SessionListItem {
-    let SessionListItem::Readable(summary) = listed(session, title) else {
+pub(crate) fn unreadable(session: &Session, title: &str, now: SessionTimestamp) -> SessionListItem {
+    let SessionListItem::Readable(summary) = listed_at(session, title, now) else {
         unreachable!("a listed Session is readable")
     };
     SessionListItem::Unreadable(UnreadableSessionSummary {

@@ -14,7 +14,7 @@
 use rune::{Align, Color, El, PointerPress, Side, Tx, col, el, row, text};
 use rune_kit::{Kit, Spinner};
 use shaman_client_model::checkouts_and_paths::{
-    CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading, workspace_name,
+    CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::listing::PresentedSession;
 use shaman_client_model::sidebar::SidebarListingScope;
@@ -22,7 +22,7 @@ use shaman_client_model::sidebar::shelves::{
     Settlement, ended_at, monitoring_since, working_since,
 };
 use shaman_client_model::sidebar::words::{
-    self, Feedback, Liveness, StandingSlot, standing_presentation,
+    self, Feedback, Liveness, RightSlot, RowSays, standing_presentation,
 };
 use shaman_protocol::{SessionReference, SessionStanding, SidebarRowDensity};
 
@@ -76,8 +76,11 @@ struct Said {
     workspace_icon: char,
     checkout: Option<(Option<char>, String)>,
     standing: Option<SessionStanding>,
-    slot: String,
-    updated_at: shaman_protocol::SessionTimestamp,
+    /// What the right slot says: an active row's, or when a settled row's work ended.
+    slot: RightSlot,
+    /// How long ago the Session last moved.
+    moved: words::Age,
+    settled: bool,
 }
 
 impl Said {
@@ -98,7 +101,7 @@ impl Said {
                 drawing.now,
             )
         } else {
-            words::compact_age(ended_at(session), drawing.now)
+            RightSlot::Age(words::compact_age(ended_at(session), drawing.now))
         };
         let mut checkout = summary
             .and_then(|summary| summary.checkout_state.as_ref())
@@ -110,7 +113,7 @@ impl Said {
         // Where a pending Move will take the Session once its Turn settles, as the TUI's row says beside it.
         if let Some(destination) = summary.and_then(|summary| summary.session.pending_move.as_ref())
         {
-            let bound_for = format!("→ {}", workspace_name(&destination.destination.path));
+            let bound_for = words::bound_for(&destination.destination.path);
             checkout = Some(match checkout {
                 Some((glyph, said)) => (glyph, format!("{said} {bound_for}")),
                 None => (None, bound_for),
@@ -132,7 +135,8 @@ impl Said {
             checkout,
             standing,
             slot,
-            updated_at: session.updated_at(),
+            moved: words::compact_age(session.updated_at(), drawing.now),
+            settled: !active,
         }
     }
 
@@ -142,28 +146,20 @@ impl Said {
             .map(|standing| tone(standing_presentation(standing).feedback, kit))
     }
 
-    /// What a screen reader is told of the row: its Title, then its Standing in words, or that it cannot be read.
-    fn spoken(&self, settled: bool) -> String {
-        let state = if self.unreadable {
-            Some("unreadable".to_owned())
-        } else if settled {
-            Some(words::SETTLED_DIVIDER.to_lowercase())
+    /// What a screen reader is told of the row: its Title, then its Standing in words, that it is settled, or that it
+    /// cannot be read.
+    fn spoken(&self) -> String {
+        let says = if self.unreadable {
+            RowSays::Unreadable
+        } else if self.settled {
+            RowSays::Settled
+        } else if self.standing.is_some() {
+            RowSays::Standing(&self.slot)
         } else {
-            self.standing.map(|_| lowercase_first(&self.slot))
+            RowSays::Nothing
         };
-        match state {
-            Some(state) => format!("{}, {state}", self.title),
-            None => self.title.clone(),
-        }
+        words::row_name(&self.title, says)
     }
-}
-
-/// `said` with its first letter lower-cased, as it reads after a comma.
-fn lowercase_first(said: &str) -> String {
-    let mut chars = said.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_lowercase().chain(chars).collect()
-    })
 }
 
 /// The colour a Standing's feedback is drawn in, from the kit's own roles.
@@ -255,7 +251,7 @@ fn checked_out(said: &Said, kit: &Kit) -> El {
 
 /// The right slot: the Standing's word in its colour, or how long ago the Session moved.
 fn slotted(said: &Said, kit: &Kit) -> El {
-    text(said.slot.clone())
+    text(said.slot.to_string())
         .key(format!("{}-slot", said.key))
         .font(kit.ty.small)
         .color(said.tone(kit).unwrap_or(kit.c.text_faint))
@@ -341,7 +337,7 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
         .radius(kit.radius.md)
         .child(rail)
         .child(lines);
-    pressed(said, built, false, kit)
+    pressed(said, built, kit)
 }
 
 /// One line: the Standing's mark, the Icon, the Title, the Workspace where the scope ranges past one, then a duration
@@ -354,23 +350,12 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
         (_, Some(color)) => el().size(8.0, 8.0).radius(4.0).fill(color),
         _ => el(),
     };
-    let live = said.standing.is_some_and(|standing| {
-        matches!(
-            standing_presentation(standing).slot,
-            StandingSlot::WorkingDuration | StandingSlot::MonitoringDuration
-        )
-    });
-    // The duration a live row counts, without the word the card says; otherwise the age.
-    let after = if live {
-        text(
-            said.slot
-                .split_once(' ')
-                .map_or(said.slot.as_str(), |(_, duration)| duration)
-                .to_owned(),
-        )
-        .color(said.tone(kit).unwrap_or(kit.c.text_faint))
-    } else {
-        text(words::compact_age(said.updated_at, drawing.now)).color(kit.c.text_faint)
+    // The duration live work counts, without the word the card says; otherwise the age.
+    let after = match said.slot.duration() {
+        Some(duration) => {
+            text(duration.to_owned()).color(said.tone(kit).unwrap_or(kit.c.text_faint))
+        }
+        None => text(said.moved.to_string()).color(kit.c.text_faint),
     };
     let title_color = if said.unreadable {
         kit.c.text_muted
@@ -404,16 +389,14 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     }
     built = built.child(after.key(format!("{}-slot", said.key)).font(kit.ty.small));
     let reference = said.reference.clone();
-    pressed(said, built, false, kit).on_hover_change(
-        move |window: &mut Window, over: bool, _: &mut Tx| {
-            let resting = &mut window.sidebar.resting_on;
-            if over {
-                *resting = Some(reference.clone());
-            } else if resting.as_ref() == Some(&reference) {
-                *resting = None;
-            }
-        },
-    )
+    pressed(said, built, kit).on_hover_change(move |window: &mut Window, over: bool, _: &mut Tx| {
+        let resting = &mut window.sidebar.resting_on;
+        if over {
+            *resting = Some(reference.clone());
+        } else if resting.as_ref() == Some(&reference) {
+            *resting = None;
+        }
+    })
 }
 
 /// A settled row: one slim line, with no Rail, at every density.
@@ -430,14 +413,14 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &
         .child(icon_slot(&said, 13.0, kit.c.icon_faint))
         .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit))
         .child(slotted(&said, kit));
-    pressed(&said, built, true, kit)
+    pressed(&said, built, kit)
 }
 
 /// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read, named
 /// for a screen reader with its Standing, opening its Session on a press and its menu on a secondary press. A row the
 /// Client could not read opens nothing.
-fn pressed(said: &Said, built: El, settled: bool, kit: &Kit) -> El {
-    let mut built = built.key(said.key.clone()).label(said.spoken(settled));
+fn pressed(said: &Said, built: El, kit: &Kit) -> El {
+    let mut built = built.key(said.key.clone()).label(said.spoken());
     if said.open {
         built = built.fill(kit.c.layer_03);
     }
@@ -470,7 +453,7 @@ pub(super) fn divider(kit: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(
-            text(words::SETTLED_DIVIDER)
+            text(words::SETTLED)
                 .font(kit.ty.small)
                 .color(kit.c.text_faint),
         )
@@ -513,17 +496,19 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     })?;
     let said = Said::of(drawing, resting_row, true);
     let c = &kit.c;
+    // The whole Title, wrapped to the card's width.
     let mut title = row()
+        .w_full()
         .gap(8.0)
         .children(said.icon.map(|icon| icons::glyph(icon, 15.0, c.icon_base)))
         .child(
-            row().grow(1.0).min_w(0.0).child(
-                text(said.title.clone())
-                    .key("session-card-title")
-                    .font(kit.ty.ui_medium)
-                    .color(c.text_base)
-                    .wrap(),
-            ),
+            text(said.title.clone())
+                .key("session-card-title")
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
         );
     if said.unreadable {
         title = title.child(
@@ -562,7 +547,7 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     }
     Some(
         card.child(
-            text(words::last_moved(said.updated_at, drawing.now))
+            text(said.moved.last_moved())
                 .key("session-card-moved")
                 .font(kit.ty.small)
                 .color(c.text_faint),
