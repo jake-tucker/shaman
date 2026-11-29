@@ -14,14 +14,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use shaman::{
     IdentityStoreChoice, LastStop,
     managed_client::{
-        ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, ServerStatus, ServerStop,
-        StartupFailure, server_status, stop_server,
+        ConnectStage, KeeperTimings, ManagedClient, ManagedClientConfig, ManagedEvent,
+        RestartStage, ServerStatus, ServerStop, StartupFailure, keep_server, server_status,
+        stop_server,
     },
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
@@ -114,6 +119,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "startup_timeout_counts_from_after_the_shell_environment_read",
         startup_timeout_counts_from_after_the_shell_environment_read,
+    ),
+    (
+        "restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_starts_none",
+        restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_starts_none,
     ),
 ];
 
@@ -823,22 +832,29 @@ impl Drop for SpawnedServer {
 /// Drives a real [`ClientModel`] against a [`ServerStart`] over real Server processes, mirroring `Window`'s reply loop.
 struct DrivenModel {
     _start: ServerStart,
-    _requests: StartRequests,
+    requests: StartRequests,
     events: mpsc::Receiver<StartEvent>,
     replier: Option<Replier>,
     model: ClientModel,
     snapshots_received: usize,
     connected_healths: Vec<Health>,
+    restart_stages: Vec<RestartStage>,
+    shell_env_outcomes: Vec<shaman_desktop::shell_env::ShellEnvOutcome>,
     trace: Vec<String>,
 }
 
 impl DrivenModel {
     fn on(config: ManagedClientConfig, home: PathBuf) -> Self {
         let carried = std::env::current_exe().expect("this executable");
+        let start_config = StartConfig::new(config, carried);
+        Self::with_start_config(start_config, home)
+    }
+
+    fn with_start_config(start_config: StartConfig, home: PathBuf) -> Self {
         let (requests, received) = StartRequests::channel();
         let (tx, events) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
-        let start_config = StartConfig::new(config, carried).with_runtime_timings(RuntimeTimings {
+        let start_config = start_config.with_runtime_timings(RuntimeTimings {
             reconnect_grace: Duration::from_millis(5),
             tick: Duration::from_millis(5),
         });
@@ -852,12 +868,14 @@ impl DrivenModel {
         .expect("the start's thread");
         Self {
             _start: start,
-            _requests: requests,
+            requests,
             events,
             replier: None,
             model: ClientModel::new(Workspace::directory(home)),
             snapshots_received: 0,
             connected_healths: Vec::new(),
+            restart_stages: Vec::new(),
+            shell_env_outcomes: Vec::new(),
             trace: Vec::new(),
         }
     }
@@ -934,6 +952,15 @@ impl DrivenModel {
                 }
             }
             StartEvent::Stage(_) | StartEvent::ServerLog(_) => {}
+            StartEvent::ShellEnvironment(outcome) => {
+                self.shell_env_outcomes.push(outcome);
+            }
+            StartEvent::RestartStage(stage) => {
+                self.restart_stages.push(stage);
+                if stage == RestartStage::Restarting {
+                    self.model.note_new_instance_asked();
+                }
+            }
             other => panic!("unexpected start event during recovery test: {other:?}"),
         }
     }
@@ -1414,5 +1441,297 @@ printf '%s' "$mark"
     assert_eq!(
         outcomes,
         [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
+    );
+}
+
+/// Real OS Server process #1 is running with an attached desktop Client, an attached TUI Client,
+/// and a running Keeper. Requesting a Restart from the desktop Client:
+/// - reads the shell's environment while Server #1 still serves (Unix),
+/// - stops Server #1 as a Replacement (recording no Manual stop),
+/// - launches real OS Server process #2 at once with the fresh environment,
+/// - keeps the desktop Client in its open Session with its draft and raises NO "server restarted"
+///   notice,
+/// - lets the attached TUI follow to Server #2 (not exiting) and DOES raise "server restarted",
+/// - causes the running Keeper to start NONE of its own.
+fn restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_starts_none() {
+    let channel = Channel::new("desktop-test-restart-tui-keeper");
+    let plain_config = channel
+        .client_config()
+        .with_recovery_backoff(Duration::from_millis(5), Duration::from_millis(50));
+    let mut server1 = SpawnedServer::spawn(&channel);
+    let first_health = server1.wait_ready(&plain_config);
+    assert_eq!(first_health.identity.pid, server1.pid);
+
+    let workspace_holder = tempfile::tempdir().expect("a workspace directory");
+    let workspace = workspace_holder.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    // Stop whichever Server #2 is running when the test exits.
+    let _launched = Launched(plain_config.clone());
+
+    // Start a real Keeper watching this Channel. `no_longer_wanted` is only called if the Keeper
+    // decides the Channel is unowned for two consecutive looks and tries to launch its own Server.
+    let keeper_rt = runtime();
+    let keeper_launches = Arc::new(AtomicUsize::new(0));
+    let keeper_launches_for_task = Arc::clone(&keeper_launches);
+    let keeper_config = plain_config
+        .clone()
+        .with_server_executable(std::env::current_exe().expect("this executable"))
+        .with_server_env("SHAMAN_LAUNCHED_BY", "keeper");
+    let keeper_task = keeper_rt.spawn(async move {
+        let _ = keep_server(
+            &keeper_config,
+            KeeperTimings {
+                look_interval: Duration::from_millis(250),
+                max_launch_backoff: Duration::from_secs(2),
+            },
+            move || {
+                keeper_launches_for_task.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+        )
+        .await;
+    });
+
+    struct AbortKeeper(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortKeeper {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let _keeper_guard = AbortKeeper(Some(keeper_task));
+
+    // Configure the desktop Client's start (with a stand-in shell on Unix that checks Server #1 is
+    // still registered and serving during the shell read, and injects a fresh env marker).
+    let carried = std::env::current_exe().expect("this executable");
+    #[cfg(unix)]
+    let scratch = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let dump_file = scratch.path().join("dumped-restart-env");
+    #[cfg(unix)]
+    let served_during_read_marker = scratch.path().join("old-server-still-registered");
+    #[cfg(unix)]
+    let desktop_start_config = {
+        let descriptor_path = plain_config.runtime().descriptor_path();
+        let shell = write_stand_in_shell(
+            scratch.path(),
+            "zsh",
+            &format!(
+                r#"cmd=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-c" ]; then shift; cmd="$1"; break; fi
+    shift
+done
+mark=$(printf '%s' "$cmd" | sed 's/^printf \([^;]*\);.*/\1/')
+if [ -f '{descriptor}' ]; then
+    touch '{marker}'
+fi
+printf '%s' "$mark"
+printf 'PATH=/after/restart/providers/bin:/usr/bin\0'
+printf 'SHELL_RESTART_MARKER=restarted-fresh\0'
+printf '%s' "$mark"
+"#,
+                descriptor = descriptor_path.display(),
+                marker = served_during_read_marker.display(),
+            ),
+        );
+        let shell_env = shaman_desktop::shell_env::ShellEnvConfig::system()
+            .with_shell_env(Some(shell))
+            .with_passwd_shell(None)
+            .with_home_dir(Some(scratch.path().to_owned()))
+            .with_is_terminal(false);
+        let client_config = plain_config
+            .clone()
+            .with_server_env(DUMP_ENV_VARIABLE, &dump_file)
+            .with_server_env("SHAMAN_LAUNCHED_BY", "desktop");
+        StartConfig::new(client_config, carried).with_shell_env(shell_env)
+    };
+    #[cfg(not(unix))]
+    let desktop_start_config = {
+        let client_config = plain_config
+            .clone()
+            .with_server_env("SHAMAN_LAUNCHED_BY", "desktop");
+        StartConfig::new(client_config, carried)
+    };
+
+    let mut desktop = DrivenModel::with_start_config(desktop_start_config, workspace.clone());
+    // A second attached Client representing a TUI on the same Channel (no shell env source, never
+    // calls `note_new_instance_asked`).
+    let mut tui = DrivenModel::on(plain_config.clone(), workspace.clone());
+
+    desktop.until("desktop attaches to Server #1", |d| {
+        !d.connected_healths.is_empty() && d.model.settings_received()
+    });
+    tui.until("TUI attaches to Server #1", |t| {
+        !t.connected_healths.is_empty() && t.model.settings_received()
+    });
+    assert_eq!(desktop.connected_healths[0].identity.pid, server1.pid);
+    assert_eq!(tui.connected_healths[0].identity.pid, server1.pid);
+
+    // Create a persisted Session on Server #1 and open it in both the desktop app and the TUI.
+    let session_id = runtime().block_on(async {
+        let client = ManagedClient::connect(plain_config.clone())
+            .await
+            .expect("attach test client to Server #1");
+        client
+            .create_session(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.clone(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Survive a server restart".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            })
+            .await
+            .expect("create Session on Server #1")
+            .session
+            .id
+    });
+    let reference = SessionReference::new(Default::default(), session_id);
+    desktop.open_session(reference.clone());
+    tui.open_session(reference.clone());
+    desktop.until("desktop hydrates open Session on Server #1", |d| {
+        d.snapshots_received >= 1
+            && d.model
+                .open()
+                .snapshot()
+                .is_some_and(|s| s.session.id == session_id)
+    });
+    tui.until("TUI hydrates open Session on Server #1", |t| {
+        t.snapshots_received >= 1
+            && t.model
+                .open()
+                .snapshot()
+                .is_some_and(|s| s.session.id == session_id)
+    });
+    let desktop_snaps_before = desktop.snapshots_received;
+    let tui_snaps_before = tui.snapshots_received;
+
+    // Leave an unsent draft in the desktop app's composer.
+    let draft_key = desktop.model.draft_in_view();
+    desktop
+        .model
+        .drafts_mut()
+        .draft_mut(draft_key.clone())
+        .replace(0..0, "draft kept across restart");
+
+    // Request Restart from the desktop app.
+    desktop.requests.ask(StartRequest::Restart);
+
+    // Wait for BOTH desktop and TUI to follow to Server #2 (pumping both in lockstep).
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    while !(desktop.connected_healths.len() >= 2
+        && desktop.snapshots_received > desktop_snaps_before
+        && tui.connected_healths.len() >= 2
+        && tui.snapshots_received > tui_snaps_before)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Restart handoff; desktop_healths={}, tui_healths={}, desktop_stages={:?}, desktop_trace={:#?}, tui_trace={:#?}",
+            desktop.connected_healths.len(),
+            tui.connected_healths.len(),
+            desktop.restart_stages,
+            desktop.trace,
+            tui.trace
+        );
+        desktop.pump_one(deadline);
+        tui.pump_one(deadline);
+    }
+
+    let desktop_second = desktop.connected_healths.last().expect("desktop Server #2");
+    let tui_second = tui.connected_healths.last().expect("TUI Server #2");
+    assert_eq!(
+        desktop_second.identity.instance_id, tui_second.identity.instance_id,
+        "desktop and TUI followed to the same replacement Server"
+    );
+    assert_ne!(
+        desktop_second.identity.instance_id, first_health.identity.instance_id,
+        "Restart launched a fresh Server instance"
+    );
+    assert_ne!(
+        desktop_second.identity.pid, server1.pid,
+        "Restart launched a fresh Server OS process"
+    );
+
+    // No Manual stop was recorded for the Channel.
+    assert_eq!(
+        plain_config
+            .runtime()
+            .last_stop()
+            .expect("read last stop")
+            .stopped_instance(),
+        None,
+        "Restart is a replacement and records no Manual stop"
+    );
+
+    // Stages and shell environment checks.
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            desktop.restart_stages,
+            [RestartStage::ReadingEnvironment, RestartStage::Restarting]
+        );
+        assert_eq!(
+            desktop.shell_env_outcomes,
+            [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
+        );
+        assert!(
+            served_during_read_marker.exists(),
+            "old Server was still registered and serving while the shell environment was read"
+        );
+        let env2 = read_dumped_env(&dump_file);
+        assert_eq!(
+            env2.get("SHELL_RESTART_MARKER").map(String::as_str),
+            Some("restarted-fresh"),
+            "Server #2 inherited the freshly read shell environment"
+        );
+        assert_eq!(
+            env2.get("SHAMAN_LAUNCHED_BY").map(String::as_str),
+            Some("desktop"),
+            "Server #2 was launched by the desktop app, not by the Keeper"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(desktop.restart_stages, [RestartStage::Restarting]);
+    }
+
+    // Desktop stays in its open Session with its draft and raises NO "server restarted" notice.
+    assert_eq!(desktop.model.open().reference(), Some(&reference));
+    assert_eq!(
+        desktop.model.drafts().text(&draft_key),
+        "draft kept across restart"
+    );
+    assert!(
+        desktop.model.notices().showing().is_none(),
+        "desktop raises no 'server restarted' notice for its own Restart: {:?}",
+        desktop.model.notices().showing()
+    );
+
+    // Attached TUI followed to Server #2, stays in the open Session, and DOES raise the notice.
+    assert_eq!(tui.model.open().reference(), Some(&reference));
+    assert_eq!(
+        tui.model
+            .notices()
+            .showing()
+            .map(|notice| notice.text.as_str()),
+        Some(SERVER_RESTARTED),
+        "another attached Client (TUI) raises the 'server restarted' notice"
+    );
+
+    // Let the Keeper take another look with Server #2 standing, then verify it started none of its own.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        keeper_launches.load(Ordering::SeqCst),
+        0,
+        "running Keeper must not launch a Server of its own during or after a Restart"
     );
 }
