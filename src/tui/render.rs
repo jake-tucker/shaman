@@ -14,6 +14,9 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
+use shaman_client_model::places::{
+    CheckoutMark, CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
+};
 use shaman_client_model::sidebar::SidebarListing;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -3291,7 +3294,7 @@ fn directory_browser_row_text(
         revision: revision.as_ref(),
     };
     let left = width.saturating_sub(text.width());
-    text.push_str(&reading.as_a_sidebar_row_draws_it(left, known.show_icons));
+    text.push_str(&reading.drawn_in_a_sidebar_row(left, known.show_icons));
     truncate_to_width(&text, width)
 }
 
@@ -6450,7 +6453,7 @@ fn sidebar_checkout_label(shelf: SidebarShelf<'_>, width: usize, show_icons: boo
     };
     let checkout = checkout_state
         .and_then(CheckoutStateReading::of)
-        .map(|reading| reading.as_a_sidebar_row_draws_it(width, show_icons))
+        .map(|reading| reading.drawn_in_a_sidebar_row(width, show_icons))
         .unwrap_or_default();
     let Some(destination) = pending_move else {
         return checkout;
@@ -6463,48 +6466,35 @@ fn sidebar_checkout_label(shelf: SidebarShelf<'_>, width: usize, show_icons: boo
     }
 }
 
-/// One Worktree's Checkout State as every surface reads it: whether it is
-/// the main Worktree or a linked one, and the revision its HEAD names, which
-/// is `None` where that could not be read and is then marked unavailable.
-/// A Session's reading and a Directory Browser row's both come to this, so
-/// they are drawn by one hand.
-#[derive(Clone, Copy)]
-struct CheckoutStateReading<'a> {
-    kind: crate::protocol::CheckoutKind,
-    revision: Option<&'a crate::protocol::CheckoutRevision>,
-}
-
-impl<'a> CheckoutStateReading<'a> {
-    /// Nothing at all where the Worktree's source control was never detected:
-    /// a directory outside source control has no Checkout State to present.
-    fn of(reading: &'a crate::protocol::CheckoutSummary) -> Option<Self> {
-        use crate::protocol::SourceControlAvailability;
-        let revision = match &reading.availability {
-            SourceControlAvailability::NotDetected => return None,
-            SourceControlAvailability::Unavailable { .. } => None,
-            SourceControlAvailability::Available => reading.revision.as_ref(),
-            SourceControlAvailability::Unknown => None,
-        };
-        Some(Self {
-            kind: reading.association.kind,
-            revision,
-        })
-    }
-
+/// How the TUI draws a Checkout State the model reads
+/// ([`CheckoutStateReading`]): cut to the columns a surface has, and led by
+/// the Icon Catalog's glyph for what HEAD stands on where Icons are shown.
+trait CheckoutStateDrawing {
     /// As a Sidebar row's line beneath its Title draws it, `width` columns
     /// wide: led by a glyph saying what HEAD stands on while Icons are shown,
     /// and otherwise in words alone, a linked Worktree's own label kept
     /// standing where a long branch name is cut.
-    fn as_a_sidebar_row_draws_it(self, width: usize, show_icons: bool) -> String {
+    fn drawn_in_a_sidebar_row(self, width: usize, show_icons: bool) -> String;
+
+    /// The reading led by the glyph for what HEAD stands on where Icons are
+    /// shown, which also tells a linked Worktree apart; an unreadable one is
+    /// said in words either way.
+    fn context(self, show_icons: bool) -> String;
+
+    /// `context`, cut from the middle of what HEAD stands on to fit `width`.
+    fn context_cut_to(self, show_icons: bool, width: usize) -> String;
+
+    fn icon(self) -> Option<char>;
+}
+
+impl CheckoutStateDrawing for CheckoutStateReading<'_> {
+    fn drawn_in_a_sidebar_row(self, width: usize, show_icons: bool) -> String {
         if show_icons {
             return self.context(true);
         }
         CheckoutStateLabel::spell(self, CheckoutStateForm::Standing).truncated(width)
     }
 
-    /// The reading led by the glyph for what HEAD stands on where Icons are
-    /// shown, which also tells a linked Worktree apart; an unreadable one is
-    /// said in words either way.
     fn context(self, show_icons: bool) -> String {
         let label = CheckoutStateLabel::spell(self, CheckoutStateForm::Standing);
         match self.icon().filter(|_| show_icons) {
@@ -6513,7 +6503,6 @@ impl<'a> CheckoutStateReading<'a> {
         }
     }
 
-    /// `context`, cut from the middle of what HEAD stands on to fit `width`.
     fn context_cut_to(self, show_icons: bool, width: usize) -> String {
         let label = CheckoutStateLabel::spell(self, CheckoutStateForm::Standing);
         match self.icon().filter(|_| show_icons) {
@@ -6528,94 +6517,27 @@ impl<'a> CheckoutStateReading<'a> {
     }
 
     fn icon(self) -> Option<char> {
-        use crate::protocol::{CheckoutKind, CheckoutRevision};
-        match self.revision? {
-            CheckoutRevision::Branch { .. } => Some(match self.kind {
-                CheckoutKind::Main => shaman_icons::GIT_BRANCH,
-                CheckoutKind::Linked => shaman_icons::WORKTREE,
-                CheckoutKind::Unknown => shaman_icons::GIT_BRANCH,
-            }),
-            CheckoutRevision::Detached { .. } => Some(shaman_icons::GIT_COMMIT),
-            CheckoutRevision::Unknown => None,
-        }
+        self.mark().map(checkout_mark_glyph)
     }
 }
 
-/// A Worktree's Checkout State as every surface presenting one spells it: the
-/// branch it stands on, the commit a detached head stands at, or the plain
-/// fact that the reading could not be taken. The Sidebar, the Landing, the
-/// Worktree Selector, a Session's header, and the Directory Browser all read
-/// the same Checkout States, so they say them in one voice.
-struct CheckoutStateLabel {
-    state: String,
-    /// Kept apart from the state so a long branch name is what truncation
-    /// takes, leaving a linked Worktree's own label standing.
-    suffix: &'static str,
+/// The Icon Catalog's glyph for what HEAD stands on.
+pub(super) const fn checkout_mark_glyph(mark: CheckoutMark) -> char {
+    match mark {
+        CheckoutMark::Branch => shaman_icons::GIT_BRANCH,
+        CheckoutMark::Worktree => shaman_icons::WORKTREE,
+        CheckoutMark::Commit => shaman_icons::GIT_COMMIT,
+    }
 }
 
-/// How fully a surface spells a Checkout State out.
-///
-/// The Sidebar, the Landing, and a Session header present the Worktree their
-/// reader is already standing in, where the branch is orientation and the rest
-/// is noise. The Worktree Selector presents Worktrees the reader is choosing
-/// between, where a branch with nothing committed to it yet and a head that is
-/// on no branch at all are exactly what tells two rows apart, so it says both
-/// in words and gives a detached commit a column more to be distinct by.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum CheckoutStateForm {
-    Standing,
-    Choosing,
+/// A Checkout State's words cut to the columns a surface has, the state
+/// giving way and a linked Worktree's own label kept standing.
+trait CheckoutStateCut {
+    fn truncated(&self, width: usize) -> String;
+    fn truncated_in_middle(&self, width: usize) -> String;
 }
 
-impl CheckoutStateLabel {
-    fn read_in(
-        reading: &crate::protocol::CheckoutSummary,
-        form: CheckoutStateForm,
-    ) -> Option<Self> {
-        CheckoutStateReading::of(reading).map(|reading| Self::spell(reading, form))
-    }
-
-    fn spell(reading: CheckoutStateReading<'_>, form: CheckoutStateForm) -> Self {
-        use crate::protocol::{CheckoutKind, CheckoutRevision};
-        match reading.revision {
-            // The main working copy needs no label of its own.
-            Some(CheckoutRevision::Branch { name, commit }) => Self {
-                state: match form {
-                    CheckoutStateForm::Choosing if commit.is_none() => {
-                        format!("{name} (unborn)")
-                    }
-                    _ => name.clone(),
-                },
-                suffix: match reading.kind {
-                    CheckoutKind::Main => "",
-                    CheckoutKind::Linked => " (worktree)",
-                    CheckoutKind::Unknown => "",
-                },
-            },
-            Some(CheckoutRevision::Detached { commit }) => Self {
-                state: match form {
-                    CheckoutStateForm::Standing => commit.chars().take(7).collect(),
-                    CheckoutStateForm::Choosing => {
-                        format!("detached {}", commit.chars().take(8).collect::<String>())
-                    }
-                },
-                suffix: "",
-            },
-            None => Self {
-                state: "[unavailable]".to_owned(),
-                suffix: "",
-            },
-            Some(CheckoutRevision::Unknown) => Self {
-                state: "[unknown]".to_owned(),
-                suffix: "",
-            },
-        }
-    }
-
-    fn text(&self) -> String {
-        format!("{}{}", self.state, self.suffix)
-    }
-
+impl CheckoutStateCut for CheckoutStateLabel {
     fn truncated(&self, width: usize) -> String {
         format!(
             "{}{}",

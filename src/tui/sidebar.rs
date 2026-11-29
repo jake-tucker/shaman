@@ -2589,18 +2589,9 @@ fn title_carries(query: &str, title: &str) -> bool {
     title.to_lowercase().contains(&query.to_lowercase())
 }
 
-/// The Workspace as a Sidebar row names it: its last path component, which is
-/// the directory a reader thinks of the work as being in. A root path has no
-/// such component, so it stands for itself.
-pub(super) fn workspace_name(workspace: &Path) -> String {
-    workspace
-        .file_name()
-        .map_or_else(
-            || workspace.as_os_str().to_string_lossy(),
-            |name| name.to_string_lossy(),
-        )
-        .into_owned()
-}
+/// The Workspace as a Sidebar row names it where its Server's path facts are
+/// not known, as the model names it.
+pub(super) use shaman_client_model::places::workspace_name;
 
 #[cfg(test)]
 mod tests {

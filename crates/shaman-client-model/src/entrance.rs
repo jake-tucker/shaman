@@ -531,6 +531,7 @@ impl ClientModel {
                 worktree_intended,
                 moment,
             } => {
+                self.take_places(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event, worktree_intended);
                 self.settle_composer_mode(moment);
                 news
@@ -540,6 +541,7 @@ impl ClientModel {
                 event,
                 moment,
             } => {
+                self.take_places(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event);
                 self.settle_composer_mode(moment);
                 news
@@ -557,6 +559,7 @@ impl ClientModel {
                 Applied::default()
             }
             ClientEvent::PairingEnded(origin) => {
+                self.forget_places(&origin);
                 self.end_pairing(&origin);
                 Applied::default()
             }

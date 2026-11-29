@@ -26,7 +26,9 @@
 //! Prompts given back, the Provisional Session, a Compaction, a Move — with
 //! the composer line that says what became of it; the Agent Selection; which
 //! of the composer's modes holds the keys, and the interrupt; completion
-//! filtering with the matching it ranks by; and what names the asks the
+//! filtering with the matching it ranks by; where Sessions work, the live
+//! Checkout State of each Worktree and how each Server names its paths, with
+//! the words a Checkout State is said in ([`places`]); and what names the asks the
 //! runtime carries out for a Client about Attachments ([`attachments`]),
 //! Workspaces ([`workspaces`]), a Session's context ([`context`]) and a
 //! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
@@ -61,6 +63,7 @@ pub mod listing;
 pub mod matching;
 pub mod metrics;
 pub mod moves;
+pub mod places;
 pub mod promotion;
 pub mod session;
 pub mod sidebar;

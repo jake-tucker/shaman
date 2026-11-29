@@ -571,8 +571,6 @@ pub struct TuiState {
     /// with nothing remembered here has no Checkout State to present, and must
     /// never be given another Server's.
     outlook_execution_checkouts: HashMap<Outlook, ResolvedCheckout>,
-    checkout_states:
-        HashMap<(Outlook, crate::protocol::CheckoutId), crate::protocol::CheckoutSummary>,
     /// The TUI's caret in each draft the model keeps.
     pub(super) composer_carets: ComposerCarets,
     /// The pastes from the clipboard still waiting on a read or an upload,
@@ -650,7 +648,6 @@ pub struct TuiState {
     /// reached deadline remains `WaitingUntil` until its wakeup wins selection,
     /// so another ready event cannot silently cancel the redraw it is owed.
     opening_loading: OpeningLoadingState,
-    workspace_paths: HashMap<Outlook, crate::protocol::WorkspacePaths>,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
     skill_catalog: Option<(SkillCatalogRequest, SkillCatalog)>,
@@ -804,7 +801,6 @@ impl TuiState {
             workspace: Workspace::directory(workspace.clone()),
             execution_directory: Some(workspace.clone()),
             outlook_execution_checkouts: HashMap::new(),
-            checkout_states: HashMap::new(),
             composer_carets: ComposerCarets::default(),
             clipboard_pastes: ClipboardPastes::default(),
             attachment_checks: AttachmentChecks::default(),
@@ -835,7 +831,6 @@ impl TuiState {
             intervention_armed_until: None,
             dismissed_interventions: HashMap::new(),
             opening_loading: OpeningLoadingState::Inactive,
-            workspace_paths: HashMap::new(),
             composer_completion: ComposerCompletion::default(),
             composer_menu: ComposerMenu::default(),
             skill_catalog: None,
@@ -1176,7 +1171,7 @@ impl TuiState {
         // What it lists is another Server's, and nothing it awaits from the
         // one turned away from is an answer any longer.
         self.directory_browser.close();
-        if let Some(paths) = self.workspace_paths.get(&outlook) {
+        if let Some(paths) = self.model.places().workspace_paths().get(&outlook) {
             self.workspace_picker.adopt_workspace_paths(paths.clone());
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
@@ -1678,42 +1673,14 @@ impl TuiState {
         self.composer_completion.dismiss_active();
     }
 
+    /// Hands the Workspace Picker the path facts a catalog's snapshot of the
+    /// Outlook's carries, which the model has taken for every Origin.
     fn adopt_workspace_paths(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        if let ManagedEvent::SessionCatalogReconciled(snapshot) = event {
-            if origin == self.model.outlook() {
-                self.workspace_picker
-                    .adopt_workspace_paths(snapshot.workspace_paths.clone());
-            }
-            self.workspace_paths
-                .insert(origin.clone(), snapshot.workspace_paths.clone());
-        }
-    }
-
-    fn adopt_checkout_state(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        match event {
-            ManagedEvent::CheckoutStateChanged(changed) => {
-                let reference = (origin.clone(), changed.checkout_id.clone());
-                match &changed.checkout_state {
-                    Some(checkout) => {
-                        self.checkout_states.insert(reference, checkout.clone());
-                    }
-                    None => {
-                        self.checkout_states.remove(&reference);
-                    }
-                }
-            }
-            ManagedEvent::SessionCatalogReconciled(snapshot) => {
-                self.checkout_states
-                    .retain(|(checkout_origin, _), _| checkout_origin != origin);
-                self.checkout_states
-                    .extend(snapshot.checkout_states.iter().map(|checkout| {
-                        (
-                            (origin.clone(), checkout.association.id.clone()),
-                            checkout.clone(),
-                        )
-                    }));
-            }
-            _ => {}
+        if let ManagedEvent::SessionCatalogReconciled(snapshot) = event
+            && origin == self.model.outlook()
+        {
+            self.workspace_picker
+                .adopt_workspace_paths(snapshot.workspace_paths.clone());
         }
     }
 
@@ -1722,8 +1689,7 @@ impl TuiState {
         origin: &Outlook,
         checkout_id: &crate::protocol::CheckoutId,
     ) -> Option<&crate::protocol::CheckoutSummary> {
-        self.checkout_states
-            .get(&(origin.clone(), checkout_id.clone()))
+        self.model.places().checkout_state(origin, checkout_id)
     }
 
     /// The Checkout State of the Worktree the next Session would work in. The
@@ -1771,14 +1737,11 @@ impl TuiState {
     pub(super) fn known_workspace_paths(
         &self,
     ) -> &HashMap<Outlook, crate::protocol::WorkspacePaths> {
-        &self.workspace_paths
+        self.model.places().workspace_paths()
     }
 
     pub(super) fn paths_for(&self, origin: &Outlook) -> Option<crate::protocol::WorkspacePaths> {
-        self.workspace_paths
-            .get(origin)
-            .cloned()
-            .or_else(|| (origin == &Outlook::Local).then(crate::protocol::WorkspacePaths::default))
+        self.model.places().paths_for(origin)
     }
 
     /// Where a Worktree stands, in the owning Server's own path syntax and as
@@ -1815,10 +1778,7 @@ impl TuiState {
     }
 
     pub(super) fn workspace_name(&self, origin: &Outlook, path: &Path) -> String {
-        self.paths_for(origin).map_or_else(
-            || super::sidebar::workspace_name(path),
-            |paths| paths.name(path),
-        )
+        self.model.places().workspace_name(origin, path)
     }
 
     pub(super) fn workspace_label(&self, origin: &Outlook, path: &Path) -> String {
@@ -1836,7 +1796,6 @@ impl TuiState {
             moment,
         });
         self.adopt_workspace_paths(&Outlook::Local, &event);
-        self.adopt_checkout_state(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
         // Outlook has its own main view and pickers, but Everywhere still
@@ -1883,7 +1842,6 @@ impl TuiState {
             return;
         }
         self.adopt_workspace_paths(outlook, &event);
-        self.adopt_checkout_state(outlook, &event);
         self.reconcile_questionnaire_catalog(outlook, &event);
         // The two events that say nothing but reachability, which the model
         // has taken, are answered here in full for the listings, so the local
@@ -2009,7 +1967,6 @@ impl TuiState {
         self.outlook_execution_directories.remove(outlook);
         self.outlook_execution_checkouts.remove(outlook);
         self.apply_event(ClientEvent::PairingEnded(outlook.clone()));
-        self.workspace_paths.remove(outlook);
         self.remembered_execution_directories
             .retain(|(origin, _), _| origin != outlook);
     }
@@ -2330,8 +2287,6 @@ impl TuiState {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
                 }
-                self.workspace_paths
-                    .insert(Outlook::Local, health.workspace_paths.clone());
                 if lifecycle == (Lifecycle::Connected { replaced: true }) {
                     self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();

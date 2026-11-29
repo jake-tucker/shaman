@@ -18,6 +18,7 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     keys::Keys,
     moves::MovesInFlight,
+    places::KnownPlaces,
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
     submission::Submissions,
@@ -103,6 +104,9 @@ pub struct ClientModel {
     /// event was taken, so one it stops following is known to have gone
     /// unheard from.
     remotes_followed: HashSet<Outlook>,
+    /// Where the Sessions of every Server the Client reads work: each
+    /// Worktree's Checkout State and each Server's path facts.
+    places: KnownPlaces,
 }
 
 impl ClientModel {
@@ -128,7 +132,24 @@ impl ClientModel {
             moves: MovesInFlight::default(),
             transcript_generation: 0,
             remotes_followed: HashSet::new(),
+            places: KnownPlaces::default(),
         }
+    }
+
+    /// Where the Sessions of every Server the Client reads work, as each
+    /// last said.
+    pub fn places(&self) -> &KnownPlaces {
+        &self.places
+    }
+
+    /// Takes what an event of `origin`'s says of where its Sessions work.
+    pub(crate) fn take_places(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        self.places.take(origin, event);
+    }
+
+    /// Forgets where `origin`'s Sessions work, as its Pairing ends.
+    pub(crate) fn forget_places(&mut self, origin: &Outlook) {
+        self.places.forget(origin);
     }
 
     /// The listing the Sidebar draws.
