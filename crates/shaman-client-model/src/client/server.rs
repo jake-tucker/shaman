@@ -263,7 +263,7 @@ impl ClientModel {
                 if lifecycle_origin == &Outlook::Local {
                     self.local_onboarded = Some(health.onboarded);
                     if matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })) {
-                        self.sidebar.clear_unlisted_working(&Outlook::Local);
+                        self.sidebar.clear_working(&Outlook::Local);
                     }
                     if matches!(news.lifecycle, Some(Lifecycle::Replaced { asked: false })) {
                         self.notices

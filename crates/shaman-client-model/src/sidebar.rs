@@ -202,10 +202,11 @@ impl SidebarListing {
         }
     }
 
-    /// Forgets unlisted working Sessions tracked for `origin` (for example,
-    /// once a replacement Server connects).
-    pub(crate) fn clear_unlisted_working(&mut self, origin: &Outlook) {
-        self.listing.clear_unlisted_working(origin);
+    /// Clears all working state tracked for `origin` (both unlisted working
+    /// Sessions and cached rows' `working_since`) once a replacement Server
+    /// connects.
+    pub(crate) fn clear_working(&mut self, origin: &Outlook) {
+        self.listing.clear_working(origin);
     }
 
     /// The Origins participating in Everywhere.

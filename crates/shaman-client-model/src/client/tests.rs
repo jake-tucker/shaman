@@ -1395,3 +1395,81 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
     );
     assert_eq!(model.local_working_sessions(), 0);
 }
+
+#[test]
+fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_server_is_replaced_under_remote_outlook()
+ {
+    use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary, SessionWorkingChanged};
+
+    let mut model = crate::fixtures::model();
+    // Establish initial local Server instance.
+    let first_instance = SessionId::new();
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(crate::fixtures::health(
+                first_instance,
+            ))),
+            moment: crate::fixtures::moment(),
+        },
+    );
+
+    // Load a listed working Session on Outlook::Local.
+    let mut listed_session = snapshot().session;
+    listed_session.status = SessionStatus::Active;
+    listed_session.working_since = Some(SessionTimestamp(1_000));
+    model.sidebar_mut().ask_for_sessions();
+    let requests = model.sidebar_mut().take_listing_requests();
+    model.sidebar_mut().load(
+        &requests[0],
+        vec![SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session: listed_session,
+            title: "Working before restart".to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(1_000),
+            updated_at: SessionTimestamp(1_000),
+        }))],
+    );
+
+    // Turn Outlook to a Remote and also have a brand-new unlisted local Session working.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    model.sidebar_mut().adopt_outlook(studio_origin(), true);
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+                session_id: SessionId::new(),
+                working_since: Some(SessionTimestamp(2_000)),
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.local_working_sessions(), 2);
+
+    // Local Server is replaced (restarted or crashed) while Outlook remains Remote:
+    // neither the cached listed row nor the unlisted working Session survives a Server stop.
+    let second_instance = SessionId::new();
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Connected(crate::fixtures::health(
+                second_instance,
+            ))),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.local_working_sessions(),
+        0,
+        "replacing the local Server under a Remote Outlook must clear both listed and unlisted local working Sessions"
+    );
+}

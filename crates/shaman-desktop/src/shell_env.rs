@@ -213,6 +213,15 @@ mod unix {
             self
         }
 
+        /// Whether any standard stream is a terminal (or injected as one), in which case no
+        /// shell environment read is run.
+        pub fn is_terminal(&self) -> bool {
+            match self.is_terminal {
+                Source::Live => any_std_stream_is_terminal(),
+                Source::Injected(value) => value,
+            }
+        }
+
         /// Injects the timeout for the login + interactive attempt.
         pub fn with_interactive_timeout(mut self, timeout: Duration) -> Self {
             self.interactive_timeout = timeout;
@@ -366,11 +375,7 @@ mod unix {
         observer: &mut dyn FnMut(&ReadLog),
     ) -> ShellEnvRead {
         let started = Instant::now();
-        let is_terminal = match config.is_terminal {
-            Source::Live => any_std_stream_is_terminal(),
-            Source::Injected(value) => value,
-        };
-        if is_terminal {
+        if config.is_terminal() {
             emit_log(
                 &ReadLog::new("skipped_terminal", started.elapsed()),
                 observer,

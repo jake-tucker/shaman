@@ -1024,12 +1024,18 @@ impl SessionListing {
         working
     }
 
-    /// Forgets unlisted working Sessions recorded for `origin` (for example,
-    /// once a replacement Server connects and nothing from the old Server is
-    /// still running).
-    pub(crate) fn clear_unlisted_working(&mut self, origin: &Outlook) {
+    /// Clears all working state tracked for `origin` — both unlisted working
+    /// Sessions and `working_since` on cached readable rows — once a
+    /// replacement Server connects and nothing from the old Server is still
+    /// working.
+    pub(crate) fn clear_working(&mut self, origin: &Outlook) {
         if let Some(origin) = self.origins.get_mut(origin) {
             origin.unlisted_working.clear();
+            for listed in &mut origin.sessions {
+                if let SessionListItem::Readable(summary) = &mut listed.item {
+                    summary.session.working_since = None;
+                }
+            }
         }
     }
 

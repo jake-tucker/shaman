@@ -424,7 +424,9 @@ fn client_for_launch(
     )]
     let mut client = config.client.clone();
     #[cfg(unix)]
-    if let Some(shell_env) = &config.shell_env {
+    if let Some(shell_env) = &config.shell_env
+        && !shell_env.is_terminal()
+    {
         let report_land = land.clone();
         client = client.with_server_environment_source(Arc::new(
             crate::shell_env::DesktopShellEnvironment::new(shell_env.clone(), move |outcome| {
