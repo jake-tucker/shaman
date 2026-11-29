@@ -255,7 +255,7 @@ async fn image_views_image_generations_and_sleeps_are_tool_calls() {
                 "path=/work/chart.png",
                 "",
                 ActivityStatus::Completed,
-                0,
+                1,
             ),
             (
                 None,
@@ -263,7 +263,7 @@ async fn image_views_image_generations_and_sleeps_are_tool_calls() {
                 "prompt=A flat fox logo",
                 "/home/me/.codex/generated_images/gen-logo.png",
                 ActivityStatus::Completed,
-                0,
+                1,
             ),
             (
                 None,
@@ -283,7 +283,9 @@ async fn image_views_image_generations_and_sleeps_are_tool_calls() {
             ),
         ],
         "an image view reads the path it viewed, an image generation the prompt it drew and the \
-         path it saved the image at — or, failed, why it failed — and a sleep how long it slept"
+         path it saved the image at — or, failed, why it failed — and a sleep how long it slept; \
+         the image viewed and the image drawn each count one part not shown, and a failed \
+         generation, which drew none, counts none"
     );
 
     worked.shutdown().await;
@@ -439,9 +441,10 @@ async fn a_tool_use_codex_reports_only_once_it_completed_is_still_recorded() {
             "path=/work/diagram.png",
             "",
             ActivityStatus::Completed,
-            0,
+            1,
         )],
-        "a completed item Shaman never saw start opens and settles its Tool Call at once"
+        "a completed item Shaman never saw start opens and settles its Tool Call at once, its \
+         image counted as one part not shown"
     );
 
     worked.shutdown().await;
