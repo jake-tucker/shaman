@@ -156,8 +156,11 @@ which may launch the carried `shaman` again for one that crashed, within that li
 limit fails, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a Server of another
 release (`StartEvent::AnotherRelease`) are not failures: either ends the run whenever it lands, starting or attached,
 lets go of the client, and stands the window in its own state. A run that fails once attached stands the window in a
-failure of its own words ("Shaman lost its connection to its server"), with "Try again", and the next run asks for
-the stream of the Session the model still has open. `run`'s tests drive it over a client whose lifecycle they feed
+failure of its own words, with "Try again": where its client stopped, "Shaman lost its connection to its server", and
+the next run attaches the Session the model still has open again; where the open Session's own stream sent what this
+app cannot read, "Shaman couldn't go on reading this session", and "Try again" leaves that Session for the list, from
+which the reader may open it again. When a start has attached is decided once, by `run::Attaching`, which the run and
+the window both ask. `run`'s tests drive it over a client whose lifecycle they feed
 (`ManagedClient::fed_by`). Every timing the window waits on is in its `Timings`, and a test passes time as the `dt` of
 its frames.
 
