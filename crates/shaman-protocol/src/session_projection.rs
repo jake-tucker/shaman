@@ -2155,6 +2155,60 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_calls_input_arriving_late_brings_the_file_it_reads() {
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        let tool_call = ActivityId::new();
+        let mut snapshot = empty_snapshot(session_id);
+        snapshot.turns.push(active_continuation(turn_id));
+        let read = crate::FileRead {
+            path: PathBuf::from("src/lib.rs"),
+            layout: crate::ReadLayout::Numbered,
+        };
+        let update = SessionUpdate {
+            session_id,
+            revision: SessionRevision(2),
+            changes: vec![
+                SessionChange::ActivityAdded {
+                    activity: Activity::ToolCall {
+                        id: tool_call,
+                        turn_id,
+                        status: crate::ActivityStatus::Active,
+                        name: "Read".to_owned(),
+                        server: None,
+                        input: String::new(),
+                        input_truncated: false,
+                        output: String::new(),
+                        output_truncated: false,
+                        omitted_parts: 0,
+                        pictures: Vec::new(),
+                        read: None,
+                    },
+                },
+                SessionChange::ToolCallInputChanged {
+                    activity_id: tool_call,
+                    input: "file_path=src/lib.rs".to_owned(),
+                    input_truncated: false,
+                    read: Some(read.clone()),
+                },
+            ],
+        };
+
+        apply_update(&mut snapshot, &update).expect("the update lands whole");
+
+        let Activity::ToolCall {
+            input, read: held, ..
+        } = &snapshot.activities[0]
+        else {
+            panic!("a Tool Call");
+        };
+        assert_eq!(
+            (input.as_str(), held.as_ref()),
+            ("file_path=src/lib.rs", Some(&read))
+        );
+    }
+
+    #[test]
     fn a_snapshot_from_a_newer_server_keeps_its_unknown_activity_in_order() {
         let session_id = SessionId::new();
         let turn_id = TurnId::new();
