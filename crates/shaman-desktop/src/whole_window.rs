@@ -1252,6 +1252,24 @@ mod tests {
         assert!(new_instance_asked(&rt));
     }
 
+    /// A start that launched a Server and then failed asked for an instance that never answered: the next "Try
+    /// again", finding a Server someone else started, did not ask for it.
+    #[test]
+    fn a_start_that_launches_and_fails_asks_for_nothing_after() {
+        let Opened { mut rt, .. } = attached();
+        land(&mut rt, failed(exited()));
+        press(&mut rt, "try-again");
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
+        assert!(new_instance_asked(&rt));
+
+        land(&mut rt, failed(exited()));
+        assert!(!new_instance_asked(&rt), "the start that asked has failed");
+        press(&mut rt, "try-again");
+        land(&mut rt, StartEvent::Stage(ConnectStage::Finding));
+        land(&mut rt, StartEvent::Stage(ConnectStage::Attaching));
+        assert!(!new_instance_asked(&rt));
+    }
+
     /// Someone else's replacement ended the run; "Try again" finds the Server that replaced it running, which this
     /// window did not start, so its answering tells the reader that work in progress was stopped.
     #[test]

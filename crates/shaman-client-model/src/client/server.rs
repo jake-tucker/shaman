@@ -33,6 +33,13 @@ impl ClientModel {
         self.connection.note_new_instance_asked();
     }
 
+    /// Notes that the new instance this Client asked for will not answer, as
+    /// a start that launched one and then failed says: the next to answer,
+    /// started by anyone, is no instance this Client asked for.
+    pub fn forget_new_instance_asked(&mut self) {
+        self.connection.forget_new_instance_asked();
+    }
+
     /// Takes an event of the Client's own Server's lifecycle stream.
     pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent) -> Applied {
         self.take_departure(&Outlook::Local, event);

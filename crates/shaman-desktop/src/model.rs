@@ -98,10 +98,13 @@ impl Window {
     /// The run ended, as its Server stopped or was of another release, or as it failed: nothing more crosses. The
     /// model stays as it stood, its Settings painting the window still and its open Session open, until the next
     /// run's Server says otherwise, and is told its Server was lost, which none of the run's streams said: what it
-    /// holds waiting there is judged as after a loss when next read.
+    /// holds waiting there is judged as after a loss when next read. An instance the start asked for and no Server
+    /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
         self.model.note_own_server_lost();
+        // A start that launched a Server and then failed asked for an instance that will not answer.
+        self.model.forget_new_instance_asked();
     }
 
     /// Notes that a start of this window's launched a Server, as "Start server" after a Manual stop and "Try again" may:

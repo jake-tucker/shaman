@@ -116,6 +116,12 @@ impl Connection {
         self.new_instance_asked = true;
     }
 
+    /// The new instance this Client asked for will not answer: what asked
+    /// for it ended before any Server did.
+    pub(crate) fn forget_new_instance_asked(&mut self) {
+        self.new_instance_asked = false;
+    }
+
     /// Whether this Client has asked for a new instance of its own Server
     /// that has not answered yet.
     pub fn new_instance_asked(&self) -> bool {
