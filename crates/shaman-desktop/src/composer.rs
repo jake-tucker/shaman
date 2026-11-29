@@ -93,6 +93,10 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .radius(10.0)
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_base)
+        // A press anywhere in the box puts the keys in the field: on its padding, beside the button, or on the button
+        // disabled, which takes no press of its own.
+        .preserve_focus_on_press(true)
+        .on_press(|window: &mut Window| window.composer.focused = true)
         .child(auto_grow(field, LINES.0, LINES.1))
         .child(foot);
     // It stands in the Session Content Column, no wider than its cap.
@@ -130,7 +134,8 @@ fn line(window: &Window, kit: &Kit) -> El {
 }
 
 /// The one button: Stop while a Turn works and nothing is typed, reading "esc again" once Esc has armed the
-/// interrupt; Steer while a Turn works and something is; Send otherwise. A press leaves the keys where they were.
+/// interrupt; Steer while a Turn works and something is; Send otherwise, disabled while the Session in view is on its
+/// way or failed to open, as the model sends nothing to it then. A press leaves the keys where they were.
 fn button(window: &Window, kit: &Kit) -> El {
     let button = match window.reads_as() {
         Reads::Stop { armed } => {
@@ -163,6 +168,9 @@ fn button(window: &Window, kit: &Kit) -> El {
         Reads::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
+        Reads::Waiting => Button::new(SEND)
+            .variant(ButtonVariant::Contrast)
+            .disabled(true),
     };
     button
         .control_size(ControlSize::Small)
@@ -175,8 +183,12 @@ fn button(window: &Window, kit: &Kit) -> El {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reads {
     Send,
+    /// Send, disabled: the Session in view is on its way or failed to open, and nothing can be sent to it yet.
+    Waiting,
     Steer,
-    Stop { armed: bool },
+    Stop {
+        armed: bool,
+    },
 }
 
 /// The platform's keys, as Rune resolves a chord for it.
@@ -272,6 +284,9 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
 impl Window {
     /// What the composer's button reads as now.
     pub(crate) fn reads_as(&self) -> Reads {
+        if self.model.open().is_loading() {
+            return Reads::Waiting;
+        }
         if self.model.interrupt_target(false).is_none() {
             return Reads::Send;
         }

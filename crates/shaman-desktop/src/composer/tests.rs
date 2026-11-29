@@ -593,3 +593,67 @@ fn the_box_grows_with_its_draft_and_the_button_stands_at_its_right() {
     );
     assert!(button[1] >= field[1] + field[3] - 0.5, "under the field");
 }
+
+/// Whether the reader is told the composer's button is disabled.
+fn button_disabled(rt: &Runtime<Window>) -> bool {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("composer-button"))
+        .is_some_and(|(_, node)| node.is_disabled())
+}
+
+#[test]
+fn a_session_on_its_way_or_failed_to_open_takes_a_draft_behind_a_disabled_send() {
+    let first = session("First", 1, false);
+    let second = session("Second", 1, false);
+    let (mut rt, mut replies) = reading(&[&first, &second]);
+    assert!(
+        !button_disabled(&rt),
+        "Send stands enabled in a Session open"
+    );
+
+    // On its way: its row pressed, its attach not yet answered.
+    press(&mut rt, &crate::sessions::key_of(&reference(&second)));
+    assert!(rt.state.model.open().is_loading());
+    assert!(in_composer(&rt), "the keys are in its composer");
+    typed(&mut rt, "while it opens");
+    assert_eq!(draft(&rt), "while it opens", "which takes a draft");
+    assert_eq!(button(&rt).0, SEND);
+    assert!(button_disabled(&rt), "behind a disabled Send");
+    tap(&mut rt, Key::Enter);
+    press(&mut rt, "composer-button");
+    assert!(
+        in_composer(&rt),
+        "a press on the disabled Send leaves the keys in the composer"
+    );
+    assert!(admitted(&mut replies).is_empty(), "Return sends nothing");
+    assert_eq!(draft(&rt), "while it opens", "and the draft stands");
+
+    // Failed to open.
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttachFailed {
+            reference: reference(&second),
+            failure: shaman_client_model::session::AttachFailure {
+                error: "the Session could not be read".to_owned(),
+                session_not_found: false,
+            },
+        },
+    );
+    assert!(find(&rt, "opening-error").is_some());
+    assert!(
+        in_composer(&rt),
+        "the keys stay in the composer as the pane says so"
+    );
+    assert_eq!(text_of(&rt, "composer"), "while it opens");
+    typed(&mut rt, " still");
+    assert_eq!(draft(&rt), "while it opens still");
+    assert!(button_disabled(&rt));
+    tap(&mut rt, Key::Enter);
+    assert!(admitted(&mut replies).is_empty(), "nothing is sent to it");
+    assert!(
+        element(&rt, "opening-error").rect[1] < element(&rt, "composer-box").rect[1],
+        "the composer stands under what the pane says"
+    );
+}

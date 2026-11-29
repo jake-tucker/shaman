@@ -133,24 +133,32 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
     if open.route().is_none() {
         return pane.child(none_open(window, kit));
     }
+    // On its way, and failed to open, the composer stands at the foot and takes a draft behind a disabled Send.
+    let waiting = |pane: El, above: El| {
+        pane.child(above.w_full().grow(1.0).min_h(0.0))
+            .child(crate::composer::view(window, kit))
+    };
     if let Some(error) = open.opening_error() {
         let departed = open
             .route()
             .is_some_and(|route| window.model.has_departed(route));
-        return pane.child(failed_to_open(error, departed, kit));
+        return waiting(pane, failed_to_open(error, departed, kit));
     }
     // Its Title is the band's, which heads the main view.
     let (Some(reference), Some(snapshot)) = (open.reference(), open.snapshot()) else {
         // On its way: blank for its quiet time, then saying so.
         if open.loading() == OpeningLoading::Said {
-            return pane.center().child(
-                text(LOADING)
-                    .key("opening-loading")
-                    .font(kit.ty.body)
-                    .color(kit.c.text_muted),
+            return waiting(
+                pane,
+                col().center().child(
+                    text(LOADING)
+                        .key("opening-loading")
+                        .font(kit.ty.body)
+                        .color(kit.c.text_muted),
+                ),
             );
         }
-        return pane;
+        return waiting(pane, el());
     };
     let drawing = Rc::new(Drawing {
         kit: kit.clone(),
@@ -203,12 +211,16 @@ fn failed_to_open(error: &str, departed: bool, kit: &Kit) -> El {
             .on_press(Window::leave_session)
             .build(kit)
             .key("opening-back")
+            // The composer stands beneath, and keeps the keys.
+            .preserve_focus_on_press(true)
     } else {
         Button::new(TRY_AGAIN)
             .variant(ButtonVariant::Contrast)
             .on_press(Window::open_again)
             .build(kit)
             .key("opening-retry")
+            // The composer stands beneath, and keeps the keys.
+            .preserve_focus_on_press(true)
     };
     col().w_full().grow(1.0).center().px(INSET).child(
         row()
