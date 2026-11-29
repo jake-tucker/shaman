@@ -6383,18 +6383,16 @@ fn next_queued_prompt(sessions: &SessionStore, session_id: SessionId) -> Option<
     })
 }
 
-/// Keeps the Prompt that begins the next Turn by the queue's path: a steer
-/// the Turn that completed left waiting, ahead of every queued Prompt, since
-/// its writer chose to steer and not to queue (ADR 0087), and otherwise the
-/// earliest queued.
+/// Keeps the earliest queued Prompt, to begin a Turn once nothing ahead of
+/// it does. A steer a completed Turn left owed the next Turn's start is
+/// never kept here: [`next_start`] reads it from the store ahead of
+/// everything the actor holds, wherever the actor chooses (ADR 0087).
 fn defer_next_queued_prompt(
     deferred_prompt_id: &mut Option<PromptId>,
     sessions: &SessionStore,
     session_id: SessionId,
 ) {
-    *deferred_prompt_id = sessions
-        .carried_steer_opener(session_id)
-        .or_else(|| next_queued_prompt(sessions, session_id));
+    *deferred_prompt_id = next_queued_prompt(sessions, session_id);
 }
 
 /// Forgets every Prompt start the actor keeps whose Prompt no longer waits to

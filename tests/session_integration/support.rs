@@ -227,6 +227,68 @@ pub async fn working_turn_on(
     runtime: std::sync::Arc<ControlledProviderRuntime>,
     provider: &mut ControlledProvider,
 ) -> WorkingTurn {
+    working_turn_hooked(
+        state_dir,
+        channel,
+        timings,
+        config_dir,
+        runtime,
+        provider,
+        |_, _, _| Box::pin(async {}),
+    )
+    .await
+}
+
+/// What a test does while a fixture's first Turn's Provider is starting.
+type WhileStarting = Box<
+    dyn FnOnce(
+        reqwest::Client,
+        shaman::protocol::RuntimeDescriptor,
+        SessionId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+>;
+
+/// [`working_turn_on`] at the default timings, doing `while_starting` before
+/// the first Turn's Provider has started.
+async fn working_turn_while_starting(
+    state_dir: &std::path::Path,
+    channel: &str,
+    runtime: std::sync::Arc<ControlledProviderRuntime>,
+    provider: &mut ControlledProvider,
+    while_starting: impl FnOnce(
+        reqwest::Client,
+        shaman::protocol::RuntimeDescriptor,
+        SessionId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    + 'static,
+) -> WorkingTurn {
+    working_turn_hooked(
+        state_dir,
+        channel,
+        ServerTimings::default(),
+        None,
+        runtime,
+        provider,
+        while_starting,
+    )
+    .await
+}
+
+async fn working_turn_hooked(
+    state_dir: &std::path::Path,
+    channel: &str,
+    timings: ServerTimings,
+    config_dir: Option<&std::path::Path>,
+    runtime: std::sync::Arc<ControlledProviderRuntime>,
+    provider: &mut ControlledProvider,
+    while_starting: impl FnOnce(
+        reqwest::Client,
+        shaman::protocol::RuntimeDescriptor,
+        SessionId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    + 'static,
+) -> WorkingTurn {
+    let while_starting: WhileStarting = Box::new(while_starting);
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let mut config = ServerConfig::new(state_dir, channel).expect("configure server");
     if let Some(config_dir) = config_dir {
@@ -265,6 +327,7 @@ pub async fn working_turn_on(
     let start = timeout(PROGRESS_DEADLINE, provider.next_start())
         .await
         .expect("Provider startup begins");
+    while_starting(client.clone(), descriptor.clone(), created.session.id).await;
     let mut provider_session = start.succeed(AgentIdentity {
         agent: AgentId::new("controlled-agent"),
         selection: controlled_selection("gpt-subagent", "high", "fast"),
@@ -281,6 +344,57 @@ pub async fn working_turn_on(
         session_id: created.session.id,
         client,
     }
+}
+
+/// [`working_turn`], with `text` sent to the Session while its first Turn's
+/// Provider is still starting: no Turn exists yet, so it is owed a Turn of
+/// its own, which it begins once the first has settled.
+pub async fn working_turn_owing(
+    state_dir: &std::path::Path,
+    channel: &str,
+    text: &str,
+) -> (WorkingTurn, shaman::protocol::Prompt) {
+    let (runtime, mut provider) = ControlledProvider::new();
+    let owed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept = owed.clone();
+    let text = text.to_owned();
+    let fixture = working_turn_while_starting(
+        state_dir,
+        channel,
+        runtime,
+        &mut provider,
+        move |client, descriptor, session_id| {
+            Box::pin(async move {
+                let admitted = client
+                    .post(format!(
+                        "{}/v1/sessions/{session_id}/prompts",
+                        descriptor.base_url
+                    ))
+                    .bearer_auth(&descriptor.token)
+                    .json(&shaman::protocol::AdmitPromptRequest {
+                        prompt: InitialPrompt {
+                            id: PromptId::new(),
+                            text,
+                            skill_invocations: Vec::new(),
+                            attachments: Vec::new(),
+                        },
+                        delivery: shaman::protocol::PromptDelivery::Steer,
+                    })
+                    .send()
+                    .await
+                    .expect("send a Prompt while the Provider starts")
+                    .error_for_status()
+                    .expect("the Prompt is admitted")
+                    .json::<shaman::protocol::Prompt>()
+                    .await
+                    .expect("decode the admitted Prompt");
+                *kept.lock().unwrap() = Some(admitted);
+            })
+        },
+    )
+    .await;
+    let owed = owed.lock().unwrap().take().expect("the Prompt was sent");
+    (fixture, owed)
 }
 
 /// The one Subagent Activity a snapshot holds, failing the test when the

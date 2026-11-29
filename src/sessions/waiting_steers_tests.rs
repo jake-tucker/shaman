@@ -1026,3 +1026,77 @@ impl Walk<'_> {
         }
     }
 }
+
+/// A Prompt owed a Turn of its own, older than the steers a completed Turn
+/// left waiting — sent while the Session's first Turn was still starting —
+/// does not shield them from an interrupt in the gap: the interrupt reads
+/// what the actor would begin next, the carried steer, and withdraws every
+/// carried steer to its writer, leaving the older Prompt owed and next to
+/// begin (ADR 0087).
+#[tokio::test]
+async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_ahead_of_an_older_prompt_owed_a_turn()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let repository = StorageRepository::open(&workspace).await.unwrap();
+    let (writer, sink) = StorageWriter::spawn(repository);
+    let store = SessionStore::new(
+        RestoredSessions::default(),
+        sink,
+        Vec::new(),
+        Default::default(),
+    );
+    let StoreOutcome::Created(created) = store
+        .create(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.clone(),
+            },
+            prompt: asking("A begins the Session"),
+        })
+        .unwrap()
+    else {
+        panic!("the Session is begun");
+    };
+    let session_id = created.session.id;
+    let (older, disposition) = send(
+        &store,
+        session_id,
+        "B sent as A starts",
+        PromptDelivery::Steer,
+    );
+    assert_eq!(disposition, PromptAdmissionDisposition::StartImmediately);
+    let first = store
+        .deliver_prompt(
+            session_id,
+            created.prompts[0].id,
+            None,
+            DeliveredTurnStatus::Active,
+        )
+        .unwrap()
+        .expect("A begins the first Turn")
+        .turn_id;
+    let opener = steer(&store, session_id, "S1 begins the next");
+    let behind = steer(&store, session_id, "S2 steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+
+    assert!(
+        matches!(
+            store.interrupt_or_withdraw(session_id),
+            Ok(InterruptTarget::WithdrewSteers)
+        ),
+        "the interrupt reads the carried steer the actor would begin next"
+    );
+
+    let stopped = store.snapshot(session_id).unwrap();
+    withdrawn_because(&stopped, opener, first);
+    withdrawn_because(&stopped, behind, first);
+    assert_eq!(read(&stopped, older).status, PromptStatus::Pending);
+    assert!(
+        store.owes_a_turn_start(session_id),
+        "the older Prompt is still owed its Turn, next to begin"
+    );
+    writer.shutdown().await.unwrap();
+}

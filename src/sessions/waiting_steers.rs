@@ -138,10 +138,33 @@ impl SessionRecord {
     }
 
     /// The steer a completed Turn left owed the next Turn's start, where it
-    /// still waits for it.
+    /// still waits for it. It begins the next Turn ahead of every other
+    /// Prompt owed one, whatever was admitted first: the one rule the actor
+    /// chooses its next start by and an interrupt reads what it would stop
+    /// by, through [`Self::next_owed_start`] and
+    /// [`super::SessionStore::carried_steer_opener`].
     pub(super) fn carried_opener(&self) -> Option<PromptId> {
         let opener = self.carried_steers.as_ref()?.opener;
         self.is_waiting(opener).then_some(opener)
+    }
+
+    /// The Prompt owed the Turn the Session would begin next: the carried
+    /// steer, ahead of all, and otherwise the earliest admitted owed one.
+    pub(super) fn next_owed_start(&self) -> Option<&Prompt> {
+        self.carried_opener()
+            .and_then(|opener| {
+                self.snapshot
+                    .prompts
+                    .iter()
+                    .find(|prompt| prompt.id == opener)
+            })
+            .or_else(|| {
+                super::projection::undelivered_turn_starts(
+                    &self.snapshot,
+                    &self.turn_start_admissions,
+                )
+                .next()
+            })
     }
 
     /// What a completed Turn carried, where `opener` is the steer it left

@@ -12,9 +12,7 @@ use crate::protocol::{
 };
 
 use super::{
-    SessionStore, SessionStoreState,
-    output::command_output_changes,
-    projection::{active_turn_id, undelivered_turn_starts},
+    SessionStore, SessionStoreState, output::command_output_changes, projection::active_turn_id,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -535,10 +533,10 @@ impl SessionStoreState {
                             .get(&descendant)
                             .is_some_and(|record| record.snapshot.session.working_since.is_some())
                     });
-            if !subagents_working
-                && let Some(prompt) =
-                    undelivered_turn_starts(&record.snapshot, &record.turn_start_admissions).next()
-            {
+            // What the actor would begin next, by the order it keeps: the
+            // steer a completed Turn left waiting ahead of an older Prompt
+            // owed a Turn of its own (ADR 0087).
+            if !subagents_working && let Some(prompt) = record.next_owed_start() {
                 return Ok(InterruptReading::UndeliveredPrompt(Box::new(
                     prompt.clone(),
                 )));

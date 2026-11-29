@@ -4,7 +4,9 @@
 //! written, a steer written while the Continuation runs among them. The
 //! cases under each scripted adapter are `crate::support::waiting_steer`'s.
 
-use crate::session_integration::support::{WorkingTurn, read_session_until, working_turn};
+use crate::session_integration::support::{
+    WorkingTurn, read_session_until, working_turn, working_turn_owing,
+};
 use crate::support::PROGRESS_DEADLINE;
 use shaman::{
     protocol::{
@@ -307,6 +309,14 @@ fn review(text: &str) -> Vec<SkillInvocation> {
 /// discovery held, so the start waits on it. Answers the release of that
 /// discovery and the steer.
 async fn held_in_the_gap(fixture: &mut WorkingTurn) -> (tokio::sync::oneshot::Sender<()>, Prompt) {
+    held_in_the_gap_after(fixture, 1).await
+}
+
+/// [`held_in_the_gap`] where the first Turn is the `turn`th the Session has.
+async fn held_in_the_gap_after(
+    fixture: &mut WorkingTurn,
+    turns: usize,
+) -> (tokio::sync::oneshot::Sender<()>, Prompt) {
     let text = "$review O, owed the next Turn";
     let waiting = steer_binding(fixture, text, review(text)).await;
     timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
@@ -326,8 +336,8 @@ async fn held_in_the_gap(fixture: &mut WorkingTurn) -> (tokio::sync::oneshot::Se
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
     read_until(fixture, "the Session works on, owed the next Turn", |s| {
-        s.turns.len() == 1
-            && s.turns[0].status == TurnStatus::Completed
+        s.turns.len() == turns
+            && s.turns[turns - 1].status == TurnStatus::Completed
             && s.session.working_since.is_some()
     })
     .await;
@@ -379,6 +389,148 @@ async fn an_interrupt_in_the_gap_answers_as_stopping_work_and_names_no_prompt() 
     assert!(
         fixture.provider_session.try_next_turn().is_none(),
         "no Turn begins for it"
+    );
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// A Prompt owed a Turn of its own that is older than the steers a completed
+/// Turn left waiting, sent while the Session's first Turn was starting, does
+/// not take the interrupt in the gap from them: the interrupt reads what the
+/// actor would begin next, the carried steer, withdraws every carried steer
+/// to its writer naming no Prompt, and the older Prompt then begins the next
+/// Turn (ADR 0087).
+#[tokio::test]
+async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_and_an_older_prompt_owed_a_turn_begins_next()
+ {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let (mut fixture, older) = working_turn_owing(
+        state_dir.path(),
+        "waiting-steers-gap-older-owed",
+        "B sent while the first Turn starts",
+    )
+    .await;
+    let (release, waiting) = held_in_the_gap(&mut fixture).await;
+
+    let descriptor = fixture.server.descriptor();
+    let answered = fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/interrupt",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("interrupt the Session");
+    assert_eq!(
+        answered.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "it names no Prompt, the older among them"
+    );
+    let stopped = read_until(&fixture, "the carried steer is withdrawn", |s| {
+        s.prompts
+            .iter()
+            .any(|prompt| prompt.id == waiting.id && prompt.status == PromptStatus::Cancelled)
+    })
+    .await;
+    let read = |id: PromptId| {
+        stopped
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == id)
+            .expect("the Session holds the Prompt")
+            .clone()
+    };
+    assert_eq!(
+        read(waiting.id).withdrawal,
+        Some(shaman::protocol::PromptWithdrawal::TurnEndedFirst {
+            turn_id: stopped.turns[0].id
+        })
+    );
+    assert_eq!(read(older.id).status, PromptStatus::Pending);
+    let _ = release.send(());
+    let next = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the older Prompt begins the next Turn");
+    assert_eq!(next.prompt(), older.text);
+    next.succeed();
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// Steers a completed Turn left waiting while a native Subagent's late
+/// output opens a Continuation: the actor settles that Continuation to make
+/// way, the first waiting begins the next Turn, and the second steers it.
+#[tokio::test]
+async fn steers_carried_past_a_late_output_continuation_begin_and_steer_the_next_turn() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "waiting-steers-late-output").await;
+    let s1 = steer(&fixture, "S1 refused, begins the next Turn").await;
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S1 is offered to the working Turn")
+        .fail("not now");
+    let s2 = steer(&fixture, "S2 refused, steers the next Turn").await;
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S2 is offered to the working Turn")
+        .fail("not now");
+    read_until(&fixture, "both are refused", |s| {
+        s.prompts
+            .iter()
+            .filter(|prompt| prompt.refused_in.is_some())
+            .count()
+            == 2
+    })
+    .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::SubagentStarted {
+            subagent_id: shaman::provider::ProviderSubagentId::new("task-1"),
+            name: "Explore".to_owned(),
+            description: "Map the provider seams".to_owned(),
+            delegation: None,
+        })
+        .await;
+    // The Turn completes, and output owed to its Subagent opens a
+    // Continuation before the waiting steer's Turn can begin.
+    fixture.provider_session.emit(ProviderEvent::TurnCompleted);
+    fixture
+        .provider_session
+        .emit(ProviderEvent::AgentMessageStarted);
+
+    let next = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the next Turn begins");
+    assert_eq!(next.prompt(), s1.text, "the first waiting begins it");
+    next.succeed();
+    let steered = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S2 steers it");
+    assert_eq!(steered.prompt(), s2.text);
+    steered.succeed();
+    let began = read_until(&fixture, "S2 is taken by S1's Turn", |s| {
+        s.prompts
+            .iter()
+            .any(|prompt| prompt.id == s2.id && prompt.taken.is_some())
+    })
+    .await;
+    assert_eq!(began.turns.len(), 3, "{:?}", began.turns);
+    assert_eq!(
+        began.turns[1].prompt_id, None,
+        "a Continuation came between"
+    );
+    assert_eq!(began.turns[1].status, TurnStatus::Completed);
+    assert_eq!(began.turns[2].prompt_id, Some(s1.id));
+    assert_eq!(
+        began
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == s2.id)
+            .and_then(|prompt| prompt.taken)
+            .map(|taken| taken.turn_id),
+        Some(began.turns[2].id)
     );
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
