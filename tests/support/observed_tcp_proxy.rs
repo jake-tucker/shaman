@@ -28,6 +28,11 @@ pub struct ObservedTcpProxy {
     /// How many bytes its target answered that the route lost on the way
     /// back, over every connection.
     lost: tokio::sync::watch::Receiver<u64>,
+    /// When set, forwards at most this many bytes from the next answer chunk
+    /// before closing the connection mid-answer.
+    cut_mid_answer: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Signalled once a connection was cut mid-answer.
+    mid_answer_cut: tokio::sync::watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -48,6 +53,9 @@ impl ObservedTcpProxy {
         let answered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counting = answered.clone();
         let (losses, lost) = tokio::sync::watch::channel(0_u64);
+        let cut_mid_answer = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cutting_mid = cut_mid_answer.clone();
+        let (mid_cut_tx, mid_answer_cut) = tokio::sync::watch::channel(false);
         let (target, target_rx) = tokio::sync::watch::channel(target);
         let task = tokio::spawn(async move {
             // A held connection is kept open and never forwarded, so a dialer
@@ -93,6 +101,8 @@ impl ObservedTcpProxy {
                 let losing = losing_rx.clone();
                 let counting = counting.clone();
                 let losses = losses.clone();
+                let cutting_mid = cutting_mid.clone();
+                let mid_cut_tx = mid_cut_tx.clone();
                 let mut cut = cut_rx.clone();
                 cut.borrow_and_update();
                 let mut delaying = delaying_rx.clone();
@@ -112,8 +122,15 @@ impl ObservedTcpProxy {
                     if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                         let mut stall = false;
                         {
-                            let transfer =
-                                carry(&mut inbound, &mut outbound, losing, &counting, &losses);
+                            let transfer = carry(
+                                &mut inbound,
+                                &mut outbound,
+                                losing,
+                                &counting,
+                                &losses,
+                                &cutting_mid,
+                                &mid_cut_tx,
+                            );
                             tokio::pin!(transfer);
                             loop {
                                 tokio::select! {
@@ -164,6 +181,8 @@ impl ObservedTcpProxy {
             cut,
             answered,
             lost,
+            cut_mid_answer,
+            mid_answer_cut,
             task,
         }
     }
@@ -263,6 +282,24 @@ impl ObservedTcpProxy {
             .expect("the route carries on");
     }
 
+    /// Arms a one-shot cut on the next answer carried back from the target:
+    /// forwards at most `bytes` of that answer so the connecting side receives
+    /// a partial response, then drops the connection mid-answer.
+    pub fn cut_mid_answer_after(&self, bytes: usize) {
+        assert!(bytes > 0, "mid-answer cut requires at least one byte");
+        self.cut_mid_answer
+            .store(bytes, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Waits until a connection armed with [`Self::cut_mid_answer_after`] has
+    /// been cut mid-answer.
+    pub async fn wait_for_mid_answer_cut(&mut self) {
+        timeout(PROGRESS_DEADLINE, self.mid_answer_cut.wait_for(|cut| *cut))
+            .await
+            .expect("the route cuts an answer mid-flight")
+            .expect("the route carries on");
+    }
+
     pub fn opened_connections(&self) -> usize {
         *self.opened_connections.borrow()
     }
@@ -309,6 +346,8 @@ async fn carry(
     losing: tokio::sync::watch::Receiver<bool>,
     answered: &std::sync::atomic::AtomicU64,
     lost: &tokio::sync::watch::Sender<u64>,
+    cut_mid_answer: &std::sync::atomic::AtomicUsize,
+    mid_cut_tx: &tokio::sync::watch::Sender<bool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut asked, mut answered_to) = inbound.split();
@@ -330,6 +369,14 @@ async fn carry(
             if *losing.borrow() {
                 lost.send_modify(|lost| *lost += read as u64);
             } else {
+                let limit = cut_mid_answer.swap(0, std::sync::atomic::Ordering::AcqRel);
+                if limit > 0 {
+                    let prefix = read.min(limit);
+                    let _ = answered_to.write_all(&buffer[..prefix]).await;
+                    answered.fetch_add(prefix as u64, std::sync::atomic::Ordering::AcqRel);
+                    let _ = mid_cut_tx.send(true);
+                    return Ok::<_, std::io::Error>(());
+                }
                 answered_to.write_all(&buffer[..read]).await?;
                 answered.fetch_add(read as u64, std::sync::atomic::Ordering::AcqRel);
             }
