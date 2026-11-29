@@ -364,3 +364,50 @@ async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_th
         "subscription is ended once the Remote is no longer held"
     );
 }
+
+#[tokio::test]
+async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_failure() {
+    let (_events, managed) = ManagedClient::fed_by(4);
+    let studio = Outlook::Remote("studio".to_owned());
+    let session = SessionReference::new(studio.clone(), SessionId::new());
+    let mut runtime = Runtime::new(
+        managed,
+        Nothing,
+        Whereabouts {
+            outlook: studio.clone(),
+            session: Some(session),
+        },
+        RuntimeTimings::default(),
+    );
+    let (feed, subscription) = SessionSubscription::fed_by(2);
+    runtime.tasks.subscription = Some(subscription);
+    feed.send(Err(shaman_managed_client::SessionStreamError::remote(
+        shaman_protocol::RemoteStatus::Revoked,
+        "Remote revoked this pairing",
+    )))
+    .await
+    .expect("send terminal Remote failure on open session stream");
+
+    let handed = runtime
+        .next()
+        .await
+        .expect("terminal Remote failure does not fail Runtime::next()");
+    assert!(
+        matches!(
+            handed.event,
+            Event::Runtime(RuntimeEvent::SessionStreamFailed {
+                ref origin,
+                event: shaman_client_model::events::ManagedEvent::RemoteFailed {
+                    status: shaman_protocol::RemoteStatus::Revoked,
+                    ..
+                },
+            }) if *origin == studio
+        ),
+        "expected SessionStreamFailed(RemoteFailed(Revoked)), got {:?}",
+        handed.event
+    );
+    assert!(
+        runtime.subscription_for_tests().is_none(),
+        "subscription is ended once the Remote's Pairing fails terminally"
+    );
+}

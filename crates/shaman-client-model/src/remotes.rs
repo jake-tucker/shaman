@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use shaman_protocol::{Outlook, Remote, SessionReference};
+use shaman_protocol::{Outlook, Remote, RemoteStatus, SessionReference};
 
 /// An atomic batch of Remote renames applied in a single pass so coalesced
 /// chains (e.g. `b -> a, a -> c`) and swaps (`a <-> b`) never clobber one
@@ -155,6 +155,10 @@ pub struct RemotesChanged {
     pub renamed: Vec<RemoteRenamed>,
     /// Each Remote removed since, by the name it was known by.
     pub removed: Vec<String>,
+    /// Each already-known Remote whose Pairing status newly became terminal
+    /// (`Revoked`, `Behind`, or `Ahead`) in this listing, keyed by the name it
+    /// was known by before any rename in the same listing.
+    pub status_failed: Vec<(String, RemoteStatus)>,
     /// Where the Remote the Outlook was turned toward was removed, its name
     /// and the words to show on this machine's Landing.
     pub outlook_removed: Option<OutlookRemoved>,
@@ -170,6 +174,58 @@ impl RemotesChanged {
     pub fn is_empty(&self) -> bool {
         self.gained.is_empty() && self.renamed.is_empty() && self.removed.is_empty()
     }
+}
+
+/// Why the Client left a Remote for this machine's Landing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteLeftReason {
+    /// Removed from this machine's Server (by whichever Client or command).
+    RemovedFromThisMachine,
+    /// The Remote itself revoked this machine's Pairing.
+    RemovedByRemote,
+    /// The Remote runs an older Shaman than this machine speaks with
+    /// (`RemoteStatus::Behind`); its Pairing still stands on the Server.
+    RemoteOlder,
+    /// This machine runs an older Shaman than the Remote speaks with
+    /// (`RemoteStatus::Ahead`); its Pairing still stands on the Server.
+    LocalOlder,
+}
+
+impl RemoteLeftReason {
+    /// Maps a terminal [`RemoteStatus`] to the reason for leaving the Remote,
+    /// or `None` for non-terminal statuses (`Available`, `Unavailable`).
+    pub const fn from_terminal_status(status: RemoteStatus) -> Option<Self> {
+        match status {
+            RemoteStatus::Revoked => Some(Self::RemovedByRemote),
+            RemoteStatus::Behind => Some(Self::RemoteOlder),
+            RemoteStatus::Ahead => Some(Self::LocalOlder),
+            RemoteStatus::Available | RemoteStatus::Unavailable => None,
+        }
+    }
+
+    /// The one-sentence Notice for the desktop app's notice strip, naming
+    /// which end removed the Pairing or which side to update (never saying
+    /// "version" or "floor", ADR-0078).
+    pub fn notice_text(self, name: &str) -> String {
+        match self {
+            Self::RemovedFromThisMachine => format!("{name} was removed from this machine."),
+            Self::RemovedByRemote => format!(
+                "{name} removed this machine. Pair with it again from `shaman` in a terminal."
+            ),
+            Self::RemoteOlder => {
+                format!("{name} runs an older Shaman. Update it there to reach it.")
+            }
+            Self::LocalOlder => format!("Update Shaman on this machine to reach {name}."),
+        }
+    }
+}
+
+/// Report that the model left the Remote the Outlook was turned toward and
+/// returned to this machine's Landing (`Outlook::Local`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutlookLeftRemote {
+    pub origin: Outlook,
+    pub reason: RemoteLeftReason,
 }
 
 /// The Remote the Outlook was turned toward having been removed from this
@@ -232,23 +288,56 @@ impl KnownRemotes {
         SessionReference::new(self.resolve_origin(&reference.origin), reference.session_id)
     }
 
+    /// Updates the remembered status of `name` in place where it is known and
+    /// differs, answering whether it changed. Used when a catalog or Session
+    /// stream reports a terminal failure ahead of the Server's pushed
+    /// `ManagedEvent::Remotes`.
+    pub(crate) fn record_status(&mut self, name: &str, status: RemoteStatus) -> bool {
+        let Some(remotes) = self.listed.as_mut() else {
+            return false;
+        };
+        let Some(remote) = remotes.iter_mut().find(|remote| remote.name == name) else {
+            return false;
+        };
+        if remote.status == status {
+            return false;
+        }
+        remote.status = status;
+        true
+    }
+
     /// Takes the Server's listing of its Remotes, answering what it changed
     /// of the last. The first a Client hears gains every Remote it lists.
     pub fn hear(&mut self, remotes: Vec<Remote>) -> RemotesChanged {
-        let before: HashMap<&str, &str> = self
+        let before: HashMap<&str, (&str, RemoteStatus)> = self
             .listed()
             .iter()
-            .map(|remote| (remote.fingerprint.as_str(), remote.name.as_str()))
+            .map(|remote| {
+                (
+                    remote.fingerprint.as_str(),
+                    (remote.name.as_str(), remote.status),
+                )
+            })
             .collect();
         let mut changed = RemotesChanged::default();
         for remote in &remotes {
             match before.get(remote.fingerprint.as_str()) {
                 None => changed.gained.push(remote.name.clone()),
-                Some(was) if *was != remote.name => changed.renamed.push(RemoteRenamed {
-                    from: (*was).to_owned(),
-                    to: remote.name.clone(),
-                }),
-                Some(_) => {}
+                Some((was, before_status)) => {
+                    if *before_status != remote.status
+                        && RemoteLeftReason::from_terminal_status(remote.status).is_some()
+                    {
+                        changed
+                            .status_failed
+                            .push(((*was).to_owned(), remote.status));
+                    }
+                    if *was != remote.name {
+                        changed.renamed.push(RemoteRenamed {
+                            from: (*was).to_owned(),
+                            to: remote.name.clone(),
+                        });
+                    }
+                }
             }
         }
         changed.removed = self
@@ -436,5 +525,68 @@ mod tests {
             known.resolve_origin(&Outlook::Remote("desk".to_owned())),
             Outlook::Remote("desk".to_owned())
         );
+    }
+
+    #[test]
+    fn pairing_ended_and_incompatible_notice_sentences_match_spec_without_version_or_floor() {
+        let cases = [
+            (
+                RemoteLeftReason::RemovedByRemote,
+                "studio removed this machine. Pair with it again from `shaman` in a terminal.",
+            ),
+            (
+                RemoteLeftReason::RemovedFromThisMachine,
+                "studio was removed from this machine.",
+            ),
+            (
+                RemoteLeftReason::RemoteOlder,
+                "studio runs an older Shaman. Update it there to reach it.",
+            ),
+            (
+                RemoteLeftReason::LocalOlder,
+                "Update Shaman on this machine to reach studio.",
+            ),
+        ];
+        for (reason, expected) in cases {
+            let text = reason.notice_text("studio");
+            assert_eq!(text, expected);
+            let lower = text.to_ascii_lowercase();
+            assert!(!lower.contains("version"), "{text} must not say 'version'");
+            assert!(!lower.contains("floor"), "{text} must not say 'floor'");
+        }
+    }
+
+    #[test]
+    fn hear_records_terminal_status_transitions_once_and_record_status_updates_in_place() {
+        let mut known = KnownRemotes::default();
+        known.hear(vec![remote("studio", "aa"), remote("older", "bb")]);
+
+        let mut revoked = remote("studio", "aa");
+        revoked.status = RemoteStatus::Revoked;
+        let mut behind = remote("older", "bb");
+        behind.status = RemoteStatus::Behind;
+
+        let changed = known.hear(vec![revoked.clone(), behind.clone()]);
+        assert!(changed.is_empty(), "status moves alone leave names intact");
+        assert_eq!(
+            changed.status_failed,
+            vec![
+                ("studio".to_owned(), RemoteStatus::Revoked),
+                ("older".to_owned(), RemoteStatus::Behind),
+            ]
+        );
+
+        // Hearing the same terminal status again does not re-report it as a new transition.
+        let again = known.hear(vec![revoked, behind]);
+        assert!(again.status_failed.is_empty());
+
+        // Recording a terminal status ahead of `hear` suppresses a duplicate transition.
+        let mut ahead_known = KnownRemotes::default();
+        ahead_known.hear(vec![remote("newer", "cc")]);
+        assert!(ahead_known.record_status("newer", RemoteStatus::Ahead));
+        assert!(!ahead_known.record_status("newer", RemoteStatus::Ahead));
+        let mut ahead = remote("newer", "cc");
+        ahead.status = RemoteStatus::Ahead;
+        assert!(ahead_known.hear(vec![ahead]).status_failed.is_empty());
     }
 }

@@ -10,7 +10,7 @@
 
 use shaman_protocol::{Outlook, SettingsDiagnostic, SettingsDiagnosticSeverity};
 
-use crate::remotes::RemoteRenames;
+use crate::remotes::{RemoteLeftReason, RemoteRenames};
 
 /// What a Client tells its reader where its own Server answers as a new
 /// instance this Client did not ask for.
@@ -45,6 +45,9 @@ pub enum NoticeKind {
     NewerRemote(String),
     /// Attachment labels in a draft were demoted to plain text.
     AttachmentsDemoted,
+    /// The Remote the Outlook was turned toward ended its Pairing or could not
+    /// be spoken with, turning the Outlook back to this machine's Landing.
+    RemoteEnded,
 }
 
 /// The exact condition a Notice speaks for: once dismissed, that identity
@@ -62,6 +65,9 @@ pub enum NoticeIdentity {
     NewerRemote(String),
     /// One demotion event, numbered monotonically.
     AttachmentsDemoted(u64),
+    /// One return to this machine's Landing from an ended or incompatible
+    /// Remote, numbered monotonically.
+    RemoteEnded(u64),
 }
 
 /// One Notice held by the model.
@@ -79,6 +85,7 @@ pub struct ModelNotices {
     active: Vec<ModelNotice>,
     dismissed: Vec<NoticeIdentity>,
     demotions: u64,
+    remote_endings: u64,
 }
 
 impl ModelNotices {
@@ -207,6 +214,18 @@ impl ModelNotices {
             identity: NoticeIdentity::AttachmentsDemoted(self.demotions),
             severity: NoticeSeverity::Warning,
             text: format!("{}.", demoted_left_behind_summary(&refs)),
+        });
+    }
+
+    /// Records that the Remote the Outlook was turned toward left for this
+    /// machine's Landing because its Pairing ended or one side must update.
+    pub(crate) fn receive_remote_ended(&mut self, remote: &str, reason: RemoteLeftReason) {
+        self.remote_endings += 1;
+        self.raise(ModelNotice {
+            kind: NoticeKind::RemoteEnded,
+            identity: NoticeIdentity::RemoteEnded(self.remote_endings),
+            severity: NoticeSeverity::Warning,
+            text: reason.notice_text(remote),
         });
     }
 
@@ -490,6 +509,34 @@ mod tests {
         assert_eq!(
             notices.showing().unwrap().kind,
             NoticeKind::NewerRemote("studio".to_owned())
+        );
+    }
+
+    #[test]
+    fn remote_ended_notices_replace_prior_kind_and_reraise_after_dismissal() {
+        let mut notices = ModelNotices::default();
+        notices.receive_remote_ended("studio", RemoteLeftReason::RemoteOlder);
+        assert_eq!(
+            notices.showing().unwrap().text,
+            "studio runs an older Shaman. Update it there to reach it."
+        );
+        assert_eq!(notices.showing().unwrap().kind, NoticeKind::RemoteEnded);
+
+        // A newer RemoteEnded replaces an active older one rather than stacking.
+        notices.receive_remote_ended("studio", RemoteLeftReason::RemovedByRemote);
+        assert_eq!(notices.active().len(), 1);
+        assert_eq!(
+            notices.showing().unwrap().text,
+            "studio removed this machine. Pair with it again from `shaman` in a terminal."
+        );
+
+        // Dismissing clears it, and a later return still shows with a fresh identity.
+        assert!(notices.dismiss_current());
+        assert!(notices.showing().is_none());
+        notices.receive_remote_ended("studio", RemoteLeftReason::LocalOlder);
+        assert_eq!(
+            notices.showing().unwrap().text,
+            "Update Shaman on this machine to reach studio."
         );
     }
 }

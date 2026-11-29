@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use shaman_protocol::{Outlook, SessionReference, SessionStatus};
+use shaman_protocol::{Outlook, RemoteStatus, SessionReference, SessionStatus};
 
 use super::ClientModel;
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
     draft::DraftKey,
     entrance::{Applied, ClientTransition, Ending},
     events::ManagedEvent,
+    remotes::RemoteLeftReason,
     session::AttachFailure,
     sidebar::SidebarListingScope,
     submission::{ClaimState, RemoteRetryAsk},
@@ -144,6 +145,14 @@ impl ClientModel {
                     notifications,
                     ..Applied::default()
                 };
+            }
+            // A Remote whose Pairing was revoked or whose Shaman cannot be
+            // spoken with ends its participation: if the Outlook was turned to
+            // it, close any open Session, move its draft to this machine's
+            // Landing, turn to Local, and raise the Notice; otherwise drop its
+            // rows and Notifications silently.
+            ManagedEvent::RemoteFailed { status, message } => {
+                return self.take_remote_failed(origin, *status, message);
             }
             _ => {}
         }
@@ -589,6 +598,37 @@ impl ClientModel {
         self.end_recovery(outlook);
         self.forget_landing_selection(outlook);
         self.submissions.forget_origin(outlook);
+    }
+
+    /// Takes a terminal Remote failure (`Revoked`, `Behind`, or `Ahead`) from
+    /// either that Remote's catalog stream or its open Session's stream.
+    fn take_remote_failed(
+        &mut self,
+        origin: &Outlook,
+        status: RemoteStatus,
+        message: &str,
+    ) -> Applied {
+        let Outlook::Remote(name) = origin else {
+            return Applied::default();
+        };
+        let Some(reason) = RemoteLeftReason::from_terminal_status(status) else {
+            return Applied::default();
+        };
+        self.remotes.record_status(name, status);
+        let mut applied = Applied::default();
+        if self.outlook == *origin {
+            self.leave_remote_to_local(origin, name, reason, message.to_owned(), &mut applied);
+        }
+        if status == RemoteStatus::Revoked {
+            applied
+                .notifications
+                .extend(self.purge_removed_origin(origin));
+        } else {
+            applied
+                .notifications
+                .extend(self.purge_incompatible_origin(origin));
+        }
+        applied
     }
 
     /// The Remote the Outlook is turned toward failed for good, which the

@@ -704,6 +704,7 @@ impl<C: Client> Runtime<C> {
             }
             Some(Err(error)) => {
                 if let Some(event) = remote_failure_from_session_error(&error) {
+                    self.tasks.end_subscription();
                     RuntimeEvent::SessionStreamFailed {
                         origin: self.whereabouts.outlook.clone(),
                         event,

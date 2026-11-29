@@ -453,8 +453,8 @@ impl SidebarListing {
         if self.scope != SidebarListingScope::Everywhere {
             return Vec::new();
         }
-        let origins = everywhere_origins(remotes.to_vec());
         if self.pending_everywhere_remotes.take().is_some() {
+            let origins = everywhere_origins(remotes.to_vec());
             self.everywhere_remote_dispatch_pending = false;
             self.listing.retain_origins(&origins);
             self.recovering_origins
@@ -464,8 +464,16 @@ impl SidebarListing {
             self.everywhere_origins = origins;
             return self.listing.refresh_origins(&self.everywhere_origins);
         }
-        let gained: Vec<Outlook> = origins
-            .into_iter()
+        let gained: Vec<Outlook> = remotes
+            .iter()
+            .filter(|remote| {
+                matches!(
+                    remote.status,
+                    shaman_protocol::RemoteStatus::Available
+                        | shaman_protocol::RemoteStatus::Unavailable
+                )
+            })
+            .map(|remote| Outlook::Remote(remote.name.clone()))
             .filter(|origin| !self.everywhere_origins.contains(origin))
             .collect();
         self.everywhere_origins.extend(gained.iter().cloned());

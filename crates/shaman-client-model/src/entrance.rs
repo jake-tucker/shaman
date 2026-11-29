@@ -599,6 +599,11 @@ pub struct Applied {
     /// the event was one: each Remote gained, renamed or removed, for the
     /// Client to carry out ([`crate::remotes`]).
     pub remotes: Option<crate::remotes::RemotesChanged>,
+    /// The Remote the Outlook was turned toward when its Pairing ended or it
+    /// could not be spoken with: the model has already closed any open
+    /// Session, moved its draft to the Landing, turned the Outlook to
+    /// `Outlook::Local`, and raised the Notice.
+    pub outlook_left_remote: Option<crate::remotes::OutlookLeftRemote>,
     /// Whether this event restored an awaited queued-Prompt edit into the
     /// open Session's composer once the Server confirmed cancellation.
     pub edited_prompt: bool,

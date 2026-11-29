@@ -1331,3 +1331,202 @@ fn a_command_that_is_not_the_models_moves_nothing() {
     assert_eq!(applied.transition, ClientTransition::Continue);
     assert_eq!(model.composer_mode(), ComposerMode::Leader);
 }
+
+#[test]
+fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_incompatible_pairing()
+{
+    use crate::remotes::{OutlookLeftRemote, RemoteLeftReason};
+    use shaman_protocol::{Remote, RemoteStatus};
+
+    for (status, reason, expected_notice, keeps_in_remotes) in [
+        (
+            RemoteStatus::Revoked,
+            RemoteLeftReason::RemovedByRemote,
+            "studio removed this machine. Pair with it again from `shaman` in a terminal.",
+            true,
+        ),
+        (
+            RemoteStatus::Behind,
+            RemoteLeftReason::RemoteOlder,
+            "studio runs an older Shaman. Update it there to reach it.",
+            true,
+        ),
+        (
+            RemoteStatus::Ahead,
+            RemoteLeftReason::LocalOlder,
+            "Update Shaman on this machine to reach studio.",
+            true,
+        ),
+    ] {
+        let mut model = model();
+        model.hold_paired_remote_catalogs(true);
+        let studio_remote = Remote {
+            name: "studio".to_owned(),
+            fingerprint: "studio-fp".to_owned(),
+            ways: Vec::new(),
+            status: RemoteStatus::Available,
+            icon: None,
+        };
+        lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![studio_remote]),
+            moment(),
+        );
+
+        // Seed a prior Landing draft so leaving pushes it into Prompt history.
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Landing)
+            .replace(0..0, "old landing draft");
+
+        // Turn to studio, open a Session, type a draft (and walk history so stale
+        // history_position is also cleared on recovery).
+        act(&mut model, ReaderAct::TurnOutlook(studio()));
+        let snap = snapshot();
+        let reference = SessionReference::new(studio(), snap.session.id);
+        act(
+            &mut model,
+            ReaderAct::OpenSession(reference.clone(), moment()),
+        );
+        apply(
+            &mut model,
+            ClientEvent::SessionAttached {
+                snapshot: Box::new(snap),
+                moment: moment(),
+            },
+        );
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(reference.clone()))
+            .replace(0..0, "session draft on studio");
+
+        let applied = catalog(
+            &mut model,
+            &studio(),
+            ManagedEvent::RemoteFailed {
+                status,
+                message: "terminal remote failure".to_owned(),
+            },
+        );
+
+        assert_eq!(
+            applied.outlook_left_remote,
+            Some(OutlookLeftRemote {
+                origin: studio(),
+                reason,
+            })
+        );
+        assert_eq!(applied.ended, Some(reference));
+        assert!(applied.left);
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert!(model.open().route().is_none());
+        assert_eq!(
+            model.notices().showing().map(|n| n.text.as_str()),
+            Some(expected_notice)
+        );
+        assert_eq!(
+            model.drafts().text(&DraftKey::Landing),
+            "session draft on studio"
+        );
+        assert!(
+            model
+                .drafts_mut()
+                .draft_mut(DraftKey::Landing)
+                .recall_previous()
+                .is_some()
+        );
+        assert_eq!(
+            model.drafts().text(&DraftKey::Landing),
+            "old landing draft",
+            "prior Landing draft was pushed into Prompt history"
+        );
+        assert_eq!(
+            model.remotes().named("studio").is_some(),
+            keeps_in_remotes,
+            "Pairing record remains on the Server with updated status"
+        );
+        assert_eq!(
+            model.remotes().named("studio").map(|r| r.status),
+            Some(status)
+        );
+        assert!(
+            !model.notification_catalog_origins().contains(&studio()),
+            "terminal Remote does not spin up a background catalog reconnect loop"
+        );
+
+        // A follow-up Server push of the same terminal status does not re-raise a second Notice.
+        let before_count = model.notices().active().len();
+        let follow_up = lifecycle_at(
+            &mut model,
+            ManagedEvent::Remotes(vec![Remote {
+                name: "studio".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status,
+                icon: None,
+            }]),
+            moment(),
+        );
+        assert!(follow_up.outlook_left_remote.is_none());
+        assert_eq!(model.notices().active().len(), before_count);
+    }
+}
+
+#[test]
+fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_update() {
+    use shaman_protocol::{Remote, RemoteStatus};
+
+    let mut model = model();
+    model.hold_paired_remote_catalogs(true);
+    let studio_remote = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "studio-fp".to_owned(),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+    };
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![studio_remote.clone()]),
+        moment(),
+    );
+
+    // Stay on Outlook::Local with a Local Session open.
+    let local_snap = snapshot();
+    let local_ref = SessionReference::new(Outlook::Local, local_snap.session.id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(local_ref.clone(), moment()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(local_snap),
+            moment: moment(),
+        },
+    );
+
+    // studio becomes Behind while Outlook is Local: nothing is said, Local stays open,
+    // and studio stops background polling until it heals.
+    let applied = catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::RemoteFailed {
+            status: RemoteStatus::Behind,
+            message: "older".to_owned(),
+        },
+    );
+    assert!(applied.outlook_left_remote.is_none());
+    assert!(model.notices().showing().is_none());
+    assert_eq!(model.open().reference(), Some(&local_ref));
+    assert_eq!(model.outlook(), &Outlook::Local);
+    assert!(!model.notification_catalog_origins().contains(&studio()));
+
+    // Once studio is updated and answers Available again, background notification tracking resumes.
+    lifecycle_at(
+        &mut model,
+        ManagedEvent::Remotes(vec![studio_remote]),
+        moment(),
+    );
+    assert!(model.notification_catalog_origins().contains(&studio()));
+}

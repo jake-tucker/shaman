@@ -10,8 +10,8 @@ use std::{
 };
 
 use shaman_protocol::{
-    EffectiveSettings, Outlook, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
-    Workspace,
+    EffectiveSettings, Outlook, RemoteStatus, SessionId, SessionReference, SettingsDiagnostic,
+    SettingsSnapshot, Workspace,
 };
 
 use crate::{
@@ -30,7 +30,8 @@ use crate::{
     notifications::{NotificationChange, Notifications},
     palette::CommandPalette,
     remotes::{
-        KnownRemotes, OutlookRemoved, OutlookRenamed, RemoteRenames, removed_from_this_machine,
+        KnownRemotes, OutlookLeftRemote, OutlookRemoved, OutlookRenamed, RemoteLeftReason,
+        RemoteRenames, removed_from_this_machine,
     },
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
@@ -408,31 +409,53 @@ impl ClientModel {
     ) -> crate::entrance::Applied {
         let mut changed = self.remotes.hear(remotes);
         let mut applied = crate::entrance::Applied::default();
-        if let Outlook::Remote(current) = &self.outlook
-            && changed.removed.iter().any(|removed| removed == current)
-        {
-            let origin = Outlook::Remote(current.clone());
-            let message = removed_from_this_machine(current);
-            changed.outlook_removed = Some(OutlookRemoved {
-                name: current.clone(),
-                message: message.clone(),
-            });
-            let (ended, released) = self.leave_remote(&origin, &message);
-            applied.ended = ended;
-            applied.left = applied.ended.is_some();
-            applied.released = released;
-            let turned = self.turn_outlook(Outlook::Local);
-            if applied.released.is_none() {
-                applied.released = turned.released;
+        if let Outlook::Remote(current) = self.outlook.clone() {
+            if changed.removed.iter().any(|removed| removed == &current) {
+                let origin = Outlook::Remote(current.clone());
+                let message = removed_from_this_machine(&current);
+                changed.outlook_removed = Some(OutlookRemoved {
+                    name: current.clone(),
+                    message: message.clone(),
+                });
+                self.leave_remote_to_local(
+                    &origin,
+                    &current,
+                    RemoteLeftReason::RemovedFromThisMachine,
+                    message,
+                    &mut applied,
+                );
+            } else if let Some((_, status)) = changed
+                .status_failed
+                .iter()
+                .find(|(failed, _)| failed == &current)
+                .cloned()
+                && let Some(reason) = RemoteLeftReason::from_terminal_status(status)
+            {
+                let origin = Outlook::Remote(current.clone());
+                let message = reason.notice_text(&current);
+                changed.outlook_removed = Some(OutlookRemoved {
+                    name: current.clone(),
+                    message: message.clone(),
+                });
+                self.leave_remote_to_local(&origin, &current, reason, message, &mut applied);
             }
-            applied.left_behind = turned.left_behind;
-            self.note_left_behind_attachments(&applied.left_behind.in_draft);
-            self.settle_remote_failure(message);
         }
         for name in &changed.removed {
             applied
                 .notifications
                 .extend(self.purge_removed_origin(&Outlook::Remote(name.clone())));
+        }
+        for (name, status) in &changed.status_failed {
+            let origin = Outlook::Remote(name.clone());
+            if *status == RemoteStatus::Revoked {
+                applied
+                    .notifications
+                    .extend(self.purge_removed_origin(&origin));
+            } else {
+                applied
+                    .notifications
+                    .extend(self.purge_incompatible_origin(&origin));
+            }
         }
         let renames = RemoteRenames::from_renamed(&changed.renamed);
         if !renames.is_empty() {
@@ -456,9 +479,40 @@ impl ClientModel {
         applied
     }
 
-    /// Purges every model store entry belonging to a removed Remote, returning
-    /// any Notification withdrawals owed for that Remote's Sessions.
-    fn purge_removed_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+    /// Leaves `origin` for this machine's Landing (`Outlook::Local`): closes
+    /// any open Session or Provisional Session, moves its draft to the Landing
+    /// (pushing any prior Landing draft into Prompt history), demotes
+    /// left-behind Attachments, raises the [`RemoteLeftReason`] Notice on top,
+    /// and sets `applied.outlook_left_remote`.
+    pub(crate) fn leave_remote_to_local(
+        &mut self,
+        origin: &Outlook,
+        name: &str,
+        reason: RemoteLeftReason,
+        composer_message: String,
+        applied: &mut crate::entrance::Applied,
+    ) {
+        let (ended, released) = self.leave_remote(origin, &composer_message);
+        applied.ended = ended;
+        applied.left = applied.ended.is_some();
+        applied.released = released;
+        let turned = self.turn_outlook(Outlook::Local);
+        if applied.released.is_none() {
+            applied.released = turned.released;
+        }
+        applied.left_behind = turned.left_behind;
+        self.note_left_behind_attachments(&applied.left_behind.in_draft);
+        self.settle_remote_failure(composer_message);
+        self.notices.receive_remote_ended(name, reason);
+        applied.outlook_left_remote = Some(OutlookLeftRemote {
+            origin: origin.clone(),
+            reason,
+        });
+    }
+
+    /// Purges every model store entry belonging to a removed or revoked Remote,
+    /// returning any Notification withdrawals owed for that Remote's Sessions.
+    pub(crate) fn purge_removed_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
         self.sidebar.end_origin(origin);
         self.landing.forget(origin);
         self.forget_checkouts_and_paths(origin);
@@ -484,6 +538,38 @@ impl ClientModel {
         self.aside_focus.forget_origin(origin);
         self.reconcile_subagent_picker();
         self.notifications.purge_origin(origin)
+    }
+
+    /// Purges live rows, cached views, overlays, and standing Notifications
+    /// for a Remote that cannot currently be spoken with (`Behind` or `Ahead`)
+    /// while leaving its Pairing standing in `self.remotes` so updating either
+    /// side heals it.
+    pub(crate) fn purge_incompatible_origin(
+        &mut self,
+        origin: &Outlook,
+    ) -> Vec<NotificationChange> {
+        self.sidebar.end_origin(origin);
+        self.end_recovery(origin);
+        self.submissions.forget_origin(origin);
+        self.views
+            .retain(|reference, _| reference.origin != *origin);
+        self.departed
+            .retain(|reference| reference.origin != *origin);
+        self.moves.forget_origin(origin);
+        self.remotes_followed.remove(origin);
+        self.file_diffs.forget_origin(origin);
+        if self.approvals.forget_origin(origin) {
+            self.intervention_armed_until = None;
+        }
+        self.dismissed_interventions
+            .retain(|reference, _| reference.origin != *origin);
+        self.forget_own_loss_origin(origin);
+        self.notices.forget_origin(origin);
+        self.subagent_tree.forget_origin(origin);
+        self.subagent_picker.forget_origin(origin);
+        self.aside_focus.forget_origin(origin);
+        self.reconcile_subagent_picker();
+        self.notifications.mark_incompatible(origin)
     }
 
     /// Re-keys every model state held under renamed Remotes in one atomic

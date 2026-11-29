@@ -122,7 +122,7 @@ impl ClientModel {
         let released = self
             .submission_pending_to(origin)
             .and_then(|prompt_id| self.fail_pending_submission(prompt_id, message.to_owned()));
-        let left = self.open.reference().cloned();
+        let left = self.open.route().cloned();
         if let Some(reference) = &left {
             self.drafts.recover_session_to_landing(reference.clone());
             self.drop_view(reference);

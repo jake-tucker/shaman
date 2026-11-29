@@ -795,6 +795,7 @@ impl Drafts {
             self.drafts.insert(DraftKey::Session(session), recovered);
             return;
         }
+        recovered.leave_history_navigation();
         if let Some(landing) = self.drafts.remove(&DraftKey::Landing) {
             for entry in landing.history {
                 recovered.push_history(entry);

@@ -230,6 +230,11 @@ pub struct Notifications {
     held: HashMap<SessionReference, HeldOutcome>,
     awaiting_dispatch: HashMap<Outlook, SessionListRequest>,
     own_unfocused_views: HashMap<SessionReference, u32>,
+    /// Remotes whose catalog stream or status failed as incompatible
+    /// (`Behind` or `Ahead`) in this run: excluded from background
+    /// notification polling until they heal or are removed, preventing
+    /// reconnect loops while keeping the Pairing standing on the Server.
+    incompatible_origins: HashSet<Outlook>,
 }
 
 impl Notifications {
@@ -254,6 +259,7 @@ impl Notifications {
             held: HashMap::new(),
             awaiting_dispatch: HashMap::new(),
             own_unfocused_views: HashMap::new(),
+            incompatible_origins: HashSet::new(),
         }
     }
 
@@ -356,14 +362,19 @@ impl Notifications {
 
     /// Remote catalog streams the runtime should keep open for notifications:
     /// empty unless `hold_paired_remote_catalogs` is enabled, in which case
-    /// every paired non-Revoked Remote.
+    /// every paired non-Revoked Remote not currently known to be incompatible.
     pub(crate) fn catalog_origins(&self, known_remotes: &[Remote]) -> HashSet<Outlook> {
         if !self.hold_paired_remote_catalogs {
             return HashSet::new();
         }
         known_remotes
             .iter()
-            .filter(|remote| remote.status != RemoteStatus::Revoked)
+            .filter(|remote| {
+                remote.status != RemoteStatus::Revoked
+                    && !self
+                        .incompatible_origins
+                        .contains(&Outlook::Remote(remote.name.clone()))
+            })
             .map(|remote| Outlook::Remote(remote.name.clone()))
             .collect()
     }
@@ -488,8 +499,12 @@ impl Notifications {
                     self.queue_listing(origin.clone());
                 }
             }
-            ManagedEvent::RemoteFailed { .. } => {
-                out.extend(self.purge_origin(origin));
+            ManagedEvent::RemoteFailed { status, .. } => {
+                if matches!(status, RemoteStatus::Behind | RemoteStatus::Ahead) {
+                    out.extend(self.mark_incompatible(origin));
+                } else {
+                    out.extend(self.purge_origin(origin));
+                }
             }
             ManagedEvent::RemoteRemoved => {
                 // `ManagedEvent::Remotes` carries whether it was removed or
@@ -711,9 +726,10 @@ impl Notifications {
     }
 
     /// Reconciles paired Remote membership after a pushed `ManagedEvent::Remotes`:
-    /// purges any Remote whose status became `Revoked` and, when holding all
-    /// paired Remote catalogs, queues initial listings for newly gained
-    /// non-Revoked Remotes.
+    /// purges any Remote whose status became `Revoked` or incompatible, clears
+    /// healed Remotes from `incompatible_origins`, and when holding all paired
+    /// Remote catalogs, queues initial listings for newly gained or healed
+    /// Remotes.
     pub(crate) fn reconcile_known_remotes(
         &mut self,
         remotes: &[Remote],
@@ -721,20 +737,48 @@ impl Notifications {
         let mut out = Vec::new();
         for remote in remotes {
             let origin = Outlook::Remote(remote.name.clone());
-            if remote.status == RemoteStatus::Revoked {
-                out.extend(self.purge_origin(&origin));
-            } else if self.hold_paired_remote_catalogs && !self.origin_sync.contains_key(&origin) {
-                self.origin_sync
-                    .insert(origin.clone(), OriginSync::AwaitingInitial);
-                self.queue_listing(origin);
+            match remote.status {
+                RemoteStatus::Revoked => {
+                    out.extend(self.purge_origin(&origin));
+                }
+                RemoteStatus::Behind | RemoteStatus::Ahead => {
+                    if self.incompatible_origins.contains(&origin) {
+                        out.extend(self.purge_origin(&origin));
+                        self.incompatible_origins.insert(origin);
+                    } else if self.hold_paired_remote_catalogs
+                        && !self.origin_sync.contains_key(&origin)
+                    {
+                        self.origin_sync
+                            .insert(origin.clone(), OriginSync::AwaitingInitial);
+                        self.queue_listing(origin);
+                    }
+                }
+                RemoteStatus::Available | RemoteStatus::Unavailable => {
+                    self.incompatible_origins.remove(&origin);
+                    if self.hold_paired_remote_catalogs && !self.origin_sync.contains_key(&origin) {
+                        self.origin_sync
+                            .insert(origin.clone(), OriginSync::AwaitingInitial);
+                        self.queue_listing(origin);
+                    }
+                }
             }
         }
+        out
+    }
+
+    /// Marks `origin` as incompatible (`Behind` or `Ahead`) for this run,
+    /// purging its cached catalog and standing Notifications without dropping
+    /// the Pairing itself.
+    pub(crate) fn mark_incompatible(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+        let out = self.purge_origin(origin);
+        self.incompatible_origins.insert(origin.clone());
         out
     }
 
     /// Purges every listing, baseline, held outcome, and standing Notification
     /// for a removed or failed Remote, withdrawing each standing Notification.
     pub(crate) fn purge_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+        self.incompatible_origins.remove(origin);
         self.listing.remove_origin_catalog(origin);
         self.origin_sync.remove(origin);
         self.awaiting_dispatch.remove(origin);
@@ -784,6 +828,7 @@ impl Notifications {
 
         self.listing.rename_origins(renames);
         renames.rekey_origin_map(&mut self.origin_sync);
+        renames.rekey_origin_set(&mut self.incompatible_origins);
         renames.rekey_reference_map(&mut self.tracked);
         renames.rekey_reference_map(&mut self.held);
         renames.rekey_reference_map(&mut self.own_unfocused_views);
