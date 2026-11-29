@@ -52,6 +52,8 @@ mod tests;
 mod transcribing;
 mod working;
 
+pub use working::SubagentInterventionCounts;
+
 /// The Remote the Outlook is turned toward while the reader is shown its
 /// loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -625,16 +627,18 @@ impl ClientModel {
     }
 
     /// Carries the main view into `target` at once, before anything of it
-    /// has loaded, at `now`: it says it is loading once it has been on its
-    /// way for its quiet time.
+    /// has loaded, at `now`: while `target`'s Remote is Unreachable it waits
+    /// for that Remote to answer instead of showing Loading; otherwise it
+    /// says it is loading once it has been on its way for its quiet time.
     pub(crate) fn open_route(&mut self, target: SessionReference, now: Instant) {
         if self.open.route() != Some(&target) {
             self.clear_file_change_diffs();
             self.approvals.close();
             self.intervention_armed_until = None;
         }
+        let remote_unreachable = self.connection.is_unreachable(&target.origin);
         self.open
-            .open_route(target, now + self.opening_loading_delay);
+            .open_route(target, now + self.opening_loading_delay, remote_unreachable);
     }
 
     /// Has a Session on its way open say nothing for `delay` before it says

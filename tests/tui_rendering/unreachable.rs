@@ -1361,3 +1361,388 @@ fn a_refused_semantic_command_says_so_exactly_once() {
         "the refusal is decided at one choke point and said once: {screen}"
     );
 }
+
+#[test]
+fn a_working_turn_is_stilled_with_no_interrupt_while_keeping_the_tui_banner_and_refusal_on_press() {
+    let workspace = crate::tui_rendering::support::workspace_dir();
+    let mut application = application_looking_at_studio();
+    crate::tui_rendering::support::enter_active_session(&mut application, workspace.path());
+
+    let live = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        live.contains("Working") && live.contains("Esc to interrupt"),
+        "while studio answers the Working Indicator counts and offers interrupt guidance: {live}"
+    );
+    assert!(
+        application.wants_spinner(),
+        "a live Working Indicator animates"
+    );
+
+    studio_stops_answering(&mut application, 2, Duration::from_secs(7));
+    grace_elapses(&mut application, studio());
+    let stilled = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        stilled.contains("Working when studio last answered"),
+        "the stilled Working Indicator names the Remote that stopped answering: {stilled}"
+    );
+    assert!(
+        !stilled.contains("Esc to interrupt") && !stilled.contains("Esc again to interrupt"),
+        "a stilled Working Indicator offers no interrupt guidance: {stilled}"
+    );
+    assert!(
+        !stilled.contains("Working when studio last answered ("),
+        "a stilled Working Indicator stops counting elapsed time: {stilled}"
+    );
+    assert!(
+        stilled.contains("studio is unreachable · retrying in 7s (attempt 2) · Try again"),
+        "the TUI keeps its own banner with the attempt and countdown: {stilled}"
+    );
+    assert!(
+        !application.wants_spinner(),
+        "a stilled Working Indicator stops shimmering"
+    );
+
+    // The TUI keeps refusing on a press (Esc).
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::RequestInterrupt))
+            .expect("refuse Esc on press while studio is unreachable"),
+        ApplicationTransition::Continue
+    );
+    let refused = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        refused.contains("studio is unreachable; this waits until it answers"),
+        "the TUI still refuses on a press: {refused}"
+    );
+
+    // When studio answers again, counting and interrupt guidance return and the banner leaves.
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: ManagedEvent::RemoteRecovered,
+        })
+        .expect("take studio answering again");
+    let recovered = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        recovered.contains("Working") && recovered.contains("Esc to interrupt"),
+        "live Working Indicator returns when studio answers: {recovered}"
+    );
+    assert!(
+        !recovered.contains("Working when studio last answered"),
+        "stilled wording leaves when studio answers: {recovered}"
+    );
+}
+
+#[test]
+fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_returns_on_recovery()
+{
+    let workspace = crate::tui_rendering::support::workspace_dir();
+    let mut application = application_looking_at_studio();
+    let (_, mut snapshot, _) =
+        crate::tui_rendering::support::enter_active_session(&mut application, workspace.path());
+    let child_id = SessionId::new();
+    snapshot.subagent_interventions = vec![shaman::protocol::SubagentInterventions {
+        session_id: child_id,
+        via_session_id: child_id,
+        revision: snapshot.revision,
+        pending_questionnaires: vec![shaman::protocol::QuestionnaireId::new()],
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: vec![
+            shaman::protocol::ApprovalId::new(),
+            shaman::protocol::ApprovalId::new(),
+        ],
+        submitting_approvals: Vec::new(),
+    }];
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::snapshot(snapshot),
+        ))
+        .expect("deliver snapshot with subagent interventions");
+
+    let live = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        live.contains("1 subagent questionnaire · 2 approvals pending · ↓ browse subagents"),
+        "the subagent intervention notice shows while studio answers: {live}"
+    );
+
+    studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+    let held = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        !held.contains("subagent questionnaire") && !held.contains("browse subagents"),
+        "the subagent intervention notice is held while studio is unreachable: {held}"
+    );
+
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: ManagedEvent::RemoteRecovered,
+        })
+        .expect("take studio answering again");
+    let returned = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        returned.contains("1 subagent questionnaire · 2 approvals pending · ↓ browse subagents"),
+        "the subagent intervention notice returns when studio answers: {returned}"
+    );
+}
+
+#[test]
+fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_it_answers() {
+    let mut application = application_looking_at_studio();
+    let ApplicationTransition::ListSessions(request) = application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::SidebarToggle,
+        )))
+        .expect("reveal the sidebar")
+    else {
+        panic!("revealing the sidebar asks its origin for sessions");
+    };
+    let row = listed("Studio work");
+    let target = shaman::protocol::SessionReference::new(studio(), row.id());
+    application
+        .handle_event(ApplicationEvent::SessionsListed {
+            request,
+            sessions: vec![row],
+        })
+        .expect("hydrate the sidebar");
+    studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+
+    // Open the unheld Session from the Sidebar while studio is Unreachable.
+    crate::tui_rendering::support::key(&mut application, KeyCode::Down);
+    crate::tui_rendering::support::key(&mut application, KeyCode::Down);
+    let opened = crate::tui_rendering::support::key(&mut application, KeyCode::Enter);
+    assert_eq!(
+        opened,
+        ApplicationTransition::ViewAndAttachSession(target.clone())
+    );
+    let waiting = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        waiting.contains("studio is unreachable. This session opens when it answers."),
+        "opening an unheld Session of an unreachable Remote waits and says so: {waiting}"
+    );
+    assert!(
+        !waiting.contains("Could not load session") && !waiting.contains("Loading"),
+        "a waiting Session neither fails nor shimmers Loading: {waiting}"
+    );
+
+    // The initial attach failing because studio is unreachable keeps waiting cleanly.
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttachFailed {
+            reference: target.clone(),
+            failure: shaman::tui::AttachFailure::remote_unreachable(
+                "Session stream is unavailable",
+            ),
+        })
+        .expect("take unreachable attach failure");
+    let still_waiting = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        still_waiting.contains("studio is unreachable. This session opens when it answers."),
+        "an unreachable attach failure keeps the waiting message: {still_waiting}"
+    );
+    assert!(
+        !still_waiting.contains("Could not load session"),
+        "an unreachable attach failure does not show Could not load session: {still_waiting}"
+    );
+
+    // When studio answers, the TUI queues AttachSession to open the Session automatically.
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: ManagedEvent::SessionCatalogReconciled(
+                shaman::protocol::SessionCatalogSnapshot {
+                    session_ids: vec![target.session_id],
+                    workspace_paths: shaman::protocol::WorkspacePaths::default(),
+                    revision: shaman::protocol::SessionCatalogRevision(1),
+                    checkout_states: Vec::new(),
+                },
+            ),
+        })
+        .expect("take reconciled catalog on recovery");
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::AttachSession(target.clone())],
+        "recovering studio reattaches the waiting Session automatically"
+    );
+
+    // If the reader leaves (turns Outlook back to Local) before studio answers,
+    // recovery does not pull them back.
+    studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttachFailed {
+            reference: target,
+            failure: shaman::tui::AttachFailure::remote_unreachable(
+                "Session stream is unavailable",
+            ),
+        })
+        .expect("wait again after a second drop");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectOpen,
+        )))
+        .expect("open Connect picker to leave studio");
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![
+            shaman::protocol::Remote {
+                name: "studio".to_owned(),
+                fingerprint: "studio-fingerprint".to_owned(),
+                ways: vec![shaman::protocol::Way::Direct(
+                    "10.0.0.8:7777".parse().expect("parse the address"),
+                )],
+                status: shaman::protocol::RemoteStatus::Available,
+                icon: None,
+            },
+        ]))
+        .expect("list paired remotes");
+    crate::tui_rendering::support::key(&mut application, KeyCode::Up);
+    let turned = crate::tui_rendering::support::key(&mut application, KeyCode::Enter);
+    assert!(
+        matches!(
+            turned,
+            ApplicationTransition::TurnOutlook {
+                outlook: Outlook::Local,
+                ..
+            }
+        ),
+        "reader turns Outlook back to Local: {turned:?}"
+    );
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: ManagedEvent::RemoteRecovered,
+        })
+        .expect("take studio answering after reader left");
+    assert!(
+        application.take_asked_again().is_empty(),
+        "leaving a waiting Session cancels automatic reopen on recovery"
+    );
+}
+
+#[test]
+fn a_monitoring_session_with_watches_weaves_them_into_its_stilled_indicator() {
+    let workspace = crate::tui_rendering::support::workspace_dir();
+    let mut application = application_looking_at_studio();
+    let (_, mut snapshot, _) =
+        crate::tui_rendering::support::enter_active_session(&mut application, workspace.path());
+    snapshot.session.status = shaman::protocol::SessionStatus::Idle;
+    snapshot.session.working_since = None;
+    snapshot.session.monitoring_since = Some(shaman::protocol::SessionTimestamp(5_000));
+    snapshot.turns[0].status = shaman::protocol::TurnStatus::Completed;
+    snapshot.watches = (1..=3)
+        .map(|index| shaman::protocol::WatchSummary {
+            description: format!("watch {index}"),
+            started_at: shaman::protocol::SessionTimestamp(5_000),
+        })
+        .collect();
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::snapshot(snapshot),
+        ))
+        .expect("deliver monitoring snapshot");
+
+    let live = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        live.contains("Monitoring 3 watches") && live.contains("Esc to stop"),
+        "while studio answers Monitoring shows watches and stop guidance: {live}"
+    );
+
+    studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+    let stilled = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        stilled.contains("Monitoring 3 watches when studio last answered"),
+        "stilled Monitoring weaves its watches before the Remote clause: {stilled}"
+    );
+    assert!(
+        !stilled.contains("Esc to stop") && !stilled.contains("last answered 3 watches"),
+        "stilled Monitoring drops stop guidance and does not repeat watches after the clause: {stilled}"
+    );
+}
+
+#[test]
+fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unreachable() {
+    let workspace = crate::tui_rendering::support::workspace_dir();
+    let mut application = application_looking_at_studio();
+    let (_, mut snapshot, turn_id) =
+        crate::tui_rendering::support::enter_active_session(&mut application, workspace.path());
+    let child_id = SessionId::new();
+    let subagent_activity = shaman::protocol::Activity::Subagent {
+        id: shaman::protocol::ActivityId::new(),
+        turn_id,
+        session_id: child_id,
+        name: "Explore".to_owned(),
+        description: "Map the remote seams".to_owned(),
+        status: shaman::protocol::ActivityStatus::Active,
+        duration_ms: None,
+        brokered: false,
+        delegated_at: None,
+        model: None,
+    };
+    crate::tui_rendering::support::add_activity(&mut snapshot, subagent_activity);
+    snapshot.subagent_interventions = vec![shaman::protocol::SubagentInterventions {
+        session_id: child_id,
+        via_session_id: child_id,
+        revision: snapshot.revision,
+        pending_questionnaires: vec![shaman::protocol::QuestionnaireId::new()],
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: vec![shaman::protocol::ApprovalId::new()],
+        submitting_approvals: Vec::new(),
+    }];
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::snapshot(snapshot),
+        ))
+        .expect("deliver snapshot with working subagent and pending interventions");
+
+    // Open the Subagent Picker while studio answers: pending suffixes show.
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::SubagentBrowse,
+        )))
+        .expect("open subagent picker");
+    let live_picker = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        live_picker.contains("1 pending questions") && live_picker.contains("1 pending approvals"),
+        "subagent picker shows pending intervention suffixes while studio answers: {live_picker}"
+    );
+
+    // While studio is Unreachable, pending suffixes are held out of the picker.
+    studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+    let held_picker = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        held_picker.contains("Explore")
+            && !held_picker.contains("pending questions")
+            && !held_picker.contains("pending approvals"),
+        "subagent picker holds pending intervention suffixes while studio is unreachable: {held_picker}"
+    );
+
+    // Opening the unheld Subagent Session while Unreachable waits and reattaches when studio answers.
+    let child_ref = shaman::protocol::SessionReference::new(studio(), child_id);
+    let opened = crate::tui_rendering::support::key(&mut application, KeyCode::Enter);
+    assert_eq!(
+        opened,
+        ApplicationTransition::AttachSession(child_ref.clone())
+    );
+    let waiting = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        waiting.contains("studio is unreachable. This session opens when it answers."),
+        "opening an unheld Subagent Session of an unreachable Remote waits and says so: {waiting}"
+    );
+
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttachFailed {
+            reference: child_ref.clone(),
+            failure: shaman::tui::AttachFailure::remote_unreachable(
+                "Session stream is unavailable",
+            ),
+        })
+        .expect("take unreachable attach failure on subagent");
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: ManagedEvent::RemoteRecovered,
+        })
+        .expect("take studio answering again");
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::AttachSession(child_ref)],
+        "recovering studio automatically reattaches the waiting Subagent Session"
+    );
+}

@@ -3,6 +3,8 @@
 //! working, each in the words every Client says them in. Where it stands, how
 //! its label shimmers and what it offers to stop the work are each Client's.
 
+use std::borrow::Cow;
+
 use shaman_protocol::{
     Activity, ModelId, ProviderId, SessionSnapshot, SessionStatus, SessionTimestamp, TurnStatus,
     WatchSummary,
@@ -51,13 +53,19 @@ impl WorkingState {
 pub struct WorkingIndicator {
     pub state: WorkingState,
     /// When the time it counts began: when Working began, or, Monitoring,
-    /// when Monitoring did. None where it counts no time.
+    /// when Monitoring did. None where it counts no time — including while
+    /// stilled because its Remote stopped answering.
     pub since: Option<SessionTimestamp>,
     /// What a Monitoring Session waits on, already worded.
     pub watching: Option<String>,
     /// The Model it names working in the Turn under way, while it says
     /// Working, with the Provider whose it is: see [`Self::of`].
     pub model: Option<(ProviderId, ModelId)>,
+    /// The Unreachable Remote whose silence has stilled this indicator, if
+    /// any. While stilled, elapsed time stops counting, [`Self::label`] reads
+    /// e.g. `"Working when <remote> last answered"`, and no interrupt is
+    /// offered.
+    pub stilled_remote: Option<String>,
 }
 
 impl WorkingIndicator {
@@ -98,6 +106,7 @@ impl WorkingIndicator {
                 .then(|| watching_subject(&snapshot.watches))
                 .flatten(),
             model,
+            stilled_remote: None,
         })
     }
 
@@ -119,12 +128,48 @@ impl WorkingIndicator {
             since: None,
             watching: None,
             model: None,
+            stilled_remote: None,
         })
+    }
+
+    /// Stills this indicator because its Session's Remote `remote` has
+    /// stopped answering: elapsed time stops counting and the label says the
+    /// work was in progress when `remote` last answered.
+    pub fn still(mut self, remote: impl Into<String>) -> Self {
+        self.since = None;
+        self.stilled_remote = Some(remote.into());
+        self
+    }
+
+    /// Whether this indicator is stilled because its Session's Remote is
+    /// Unreachable.
+    pub fn is_stilled(&self) -> bool {
+        self.stilled_remote.is_some()
+    }
+
+    /// What the indicator says first: its state's label while live, or
+    /// `"<label> when <remote> last answered"` (with any Monitoring subject
+    /// woven before `"when <remote> last answered"`) while stilled.
+    pub fn label(&self) -> Cow<'static, str> {
+        match &self.stilled_remote {
+            None => Cow::Borrowed(self.state.label()),
+            Some(remote) => Cow::Owned(stilled_label(self.state, self.watching.as_deref(), remote)),
+        }
     }
 
     /// The Model it names working.
     pub fn working_model(&self) -> Option<&ModelId> {
         self.model.as_ref().map(|(_, model)| model)
+    }
+}
+
+/// What a stilled Working Indicator says first when its Remote `remote` has
+/// stopped answering, weaving `watching` (for a Monitoring Session) before
+/// `"when <remote> last answered"`.
+pub fn stilled_label(state: WorkingState, watching: Option<&str>, remote: &str) -> String {
+    match watching {
+        Some(watching) => format!("{} {watching} when {remote} last answered", state.label()),
+        None => format!("{} when {remote} last answered", state.label()),
     }
 }
 
@@ -359,6 +404,26 @@ mod tests {
         assert_eq!(
             model_named(&ModelId::new("claude-fable-5-2")),
             "claude-fable-5-2"
+        );
+    }
+
+    #[test]
+    fn a_stilled_monitoring_indicator_weaves_its_watches_before_the_remote_clause() {
+        let mut snapshot = fixtures::snapshot();
+        snapshot.session.monitoring_since = Some(SessionTimestamp(5_000));
+        snapshot.watches = (1..=3)
+            .map(|index| WatchSummary {
+                description: format!("watch {index}"),
+                started_at: SessionTimestamp(5_000),
+            })
+            .collect();
+        let stilled = WorkingIndicator::of(&snapshot, false)
+            .expect("monitoring")
+            .still("studio");
+        assert_eq!(stilled.since, None);
+        assert_eq!(
+            stilled.label(),
+            "Monitoring 3 watches when studio last answered"
         );
     }
 }

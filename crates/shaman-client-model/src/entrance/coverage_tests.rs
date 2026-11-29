@@ -928,6 +928,7 @@ fn an_attach_that_failed_keeps_the_route_and_says_why() {
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "no such session".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         }),
     );
 

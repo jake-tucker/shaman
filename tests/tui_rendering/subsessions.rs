@@ -269,6 +269,7 @@ fn a_subsession_that_cannot_be_opened_leaves_the_reader_on_the_sidekick_saying_w
             failure: shaman::tui::AttachFailure {
                 error: "The session does not exist on this Shaman server.".to_owned(),
                 session_not_found: true,
+                remote_unreachable: false,
             },
         })
         .expect("deliver the failed attach");

@@ -538,6 +538,33 @@ impl SessionTasks {
     }
 }
 
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        self.leave_session();
+        for (_, (_, task)) in self.listing_sessions.drain() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.listing_workspaces.take() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.listing_skills.take() {
+            task.abort();
+        }
+        for (_, (_, task)) in self.catalog_origins.drain() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.subagent_tree.take() {
+            task.abort();
+        }
+        for (_, (_, task)) in self.resolving_workspaces.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_thumbnails.drain() {
+            task.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

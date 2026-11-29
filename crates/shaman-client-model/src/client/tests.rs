@@ -818,3 +818,387 @@ fn a_session_that_fails_to_open_is_left_or_whose_server_shuts_down_says_nothing_
         Some(crate::fixtures::start())
     );
 }
+
+fn studio_origin() -> Outlook {
+    Outlook::Remote("studio".to_owned())
+}
+
+fn studio_catalog(model: &mut ClientModel, event: ManagedEvent) -> crate::entrance::Applied {
+    crate::fixtures::apply(
+        model,
+        crate::entrance::ClientEvent::Catalog {
+            origin: studio_origin(),
+            event: Box::new(event),
+            moment: crate::fixtures::moment(),
+        },
+    )
+}
+
+fn studio_recovering(model: &mut ClientModel) {
+    studio_catalog(
+        model,
+        ManagedEvent::Recovering(crate::events::RecoveryStatus {
+            attempt: 1,
+            retry_in: std::time::Duration::from_secs(5),
+            unreachable: None,
+        }),
+    );
+}
+
+#[test]
+fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreachable() {
+    use crate::keys::InterruptStage;
+    use crate::working::WorkingState;
+    use shaman_protocol::{Remote, RemoteStatus, SessionStatus, SessionTimestamp};
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                name: "studio".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    let mut session = snapshot();
+    session.session.status = SessionStatus::Active;
+    session.session.working_since = Some(SessionTimestamp(5_000));
+    session.turns.push(turn(TurnStatus::Active));
+    let reference = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(session),
+            moment: crate::fixtures::moment(),
+        },
+    );
+
+    // Live while studio answers: counts elapsed time and offers Esc to interrupt.
+    let live = model.working_indicator().expect("live working indicator");
+    assert_eq!(live.state, WorkingState::Working);
+    assert_eq!(live.since, Some(SessionTimestamp(5_000)));
+    assert!(!live.is_stilled());
+    assert_eq!(live.label(), "Working");
+    assert_eq!(
+        model.working_indicator_interrupt(),
+        Some(InterruptStage::Ready)
+    );
+
+    // Arm Esc before studio stops answering so we also prove the arming disarms on loss.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::RequestInterrupt(crate::fixtures::moment()),
+    );
+    assert!(model.interrupt_armed());
+    assert_eq!(
+        model.working_indicator_interrupt(),
+        Some(InterruptStage::Armed)
+    );
+
+    // studio stops answering: stilled, stops counting, disarms and offers no interrupt.
+    studio_recovering(&mut model);
+    let stilled = model
+        .working_indicator()
+        .expect("stilled working indicator");
+    assert_eq!(stilled.state, WorkingState::Working);
+    assert_eq!(stilled.since, None);
+    assert!(stilled.is_stilled());
+    assert_eq!(stilled.label(), "Working when studio last answered");
+    assert_eq!(model.working_indicator_interrupt(), None);
+    assert!(!model.interrupt_armed());
+    assert_eq!(model.interrupt_target(false), None);
+
+    // RequestInterrupt arms nothing while stilled.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::RequestInterrupt(crate::fixtures::moment()),
+    );
+    assert!(!model.interrupt_armed());
+    assert_eq!(model.working_indicator_interrupt(), None);
+
+    // Renaming the Remote while Unreachable updates the stilled label in place.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                name: "desk".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model
+            .working_indicator()
+            .expect("stilled under new name")
+            .label(),
+        "Working when desk last answered"
+    );
+
+    // Answering again restores elapsed counting and interrupt guidance.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Catalog {
+            origin: Outlook::Remote("desk".to_owned()),
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    let restored = model.working_indicator().expect("restored indicator");
+    assert!(!restored.is_stilled());
+    assert_eq!(restored.since, Some(SessionTimestamp(5_000)));
+    assert_eq!(restored.label(), "Working");
+    assert_eq!(
+        model.working_indicator_interrupt(),
+        Some(InterruptStage::Ready)
+    );
+}
+
+#[test]
+fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_returns_on_recovery()
+{
+    use crate::client::SubagentInterventionCounts;
+    use shaman_protocol::{ApprovalId, QuestionnaireId, SubagentInterventions};
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    let mut session = snapshot();
+    let child_id = SessionId::new();
+    session.subagent_interventions = vec![SubagentInterventions {
+        session_id: child_id,
+        via_session_id: child_id,
+        revision: SessionRevision(1),
+        pending_questionnaires: vec![QuestionnaireId::new()],
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: vec![ApprovalId::new(), ApprovalId::new()],
+        submitting_approvals: Vec::new(),
+    }];
+    let reference = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(session),
+            moment: crate::fixtures::moment(),
+        },
+    );
+
+    assert!(!model.interventions_are_held());
+    assert_eq!(
+        model.subagent_intervention_counts(),
+        Some(SubagentInterventionCounts {
+            questionnaires: 1,
+            approvals: 2,
+        })
+    );
+
+    studio_recovering(&mut model);
+    assert!(model.interventions_are_held());
+    assert_eq!(model.subagent_intervention_counts(), None);
+
+    studio_catalog(&mut model, ManagedEvent::RemoteRecovered);
+    assert!(!model.interventions_are_held());
+    assert_eq!(
+        model.subagent_intervention_counts(),
+        Some(SubagentInterventionCounts {
+            questionnaires: 1,
+            approvals: 2,
+        })
+    );
+}
+
+#[test]
+fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_opens_on_recovery() {
+    use crate::session::{AttachFailure, OpeningLoading};
+    use shaman_protocol::SessionCatalogSnapshot;
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    studio_recovering(&mut model);
+
+    // Opening a Session we do not hold while studio is Unreachable waits instead of showing Loading.
+    let session = snapshot();
+    let target = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
+    assert_eq!(model.open().route(), Some(&target));
+    assert_eq!(model.open().opening_error(), None);
+    assert_eq!(model.open().loading(), OpeningLoading::Quiet);
+    assert_eq!(model.open().loading_deadline(), None);
+    assert_eq!(model.open().waiting_for_remote(), Some("studio"));
+    assert_eq!(
+        model.open().waiting_for_remote_message().as_deref(),
+        Some("studio is unreachable. This session opens when it answers.")
+    );
+
+    // The in-flight attach failing because studio is unreachable keeps waiting without an error.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttachFailed(AttachFailure::remote_unreachable(
+            "Session stream is unavailable",
+        )),
+    );
+    assert_eq!(model.open().opening_error(), None);
+    assert_eq!(model.open().waiting_for_remote(), Some("studio"));
+
+    // When studio answers (reconciled catalog followed by RemoteRecovered), reattach is asked once.
+    let reconciled = studio_catalog(
+        &mut model,
+        ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
+            session_ids: vec![session.session.id],
+            workspace_paths: shaman_protocol::WorkspacePaths::default(),
+            revision: shaman_protocol::SessionCatalogRevision(1),
+            checkout_states: Vec::new(),
+        }),
+    );
+    assert_eq!(reconciled.reattach, Some(target.clone()));
+    assert_eq!(model.open().waiting_for_remote(), None);
+    let recovered = studio_catalog(&mut model, ManagedEvent::RemoteRecovered);
+    assert_eq!(
+        recovered.reattach, None,
+        "a back-to-back RemoteRecovered does not restart the attach already triggered"
+    );
+
+    // The reattach succeeds and hydrates the Session.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(session),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.open().reference(), Some(&target));
+    assert_eq!(model.open().waiting_for_remote(), None);
+    assert_eq!(model.open().opening_error(), None);
+}
+
+#[test]
+fn leaving_a_waiting_session_before_its_remote_answers_does_not_open_it_on_recovery() {
+    use crate::session::AttachFailure;
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    let target = model.in_outlook(SessionId::new());
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target, crate::fixtures::moment()),
+    );
+    // Attach fails as unreachable even before the catalog stream notices.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttachFailed(AttachFailure::remote_unreachable(
+            "Session stream is unavailable",
+        )),
+    );
+    assert_eq!(model.open().waiting_for_remote(), Some("studio"));
+
+    // The reader leaves for the Landing before studio answers.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::Command(crate::entrance::SemanticSessionCommand::on_view(
+            crate::commands::SemanticCommandId::SessionNew,
+        )),
+    );
+    assert_eq!(model.open().route(), None);
+    assert_eq!(model.open().waiting_for_remote(), None);
+
+    // studio answering does not pull the reader back.
+    let recovered = studio_catalog(&mut model, ManagedEvent::RemoteRecovered);
+    assert_eq!(recovered.reattach, None);
+    assert_eq!(model.open().route(), None);
+}
+
+#[test]
+fn a_waiting_session_that_the_remote_reports_missing_fails_normally_instead_of_waiting() {
+    use crate::session::AttachFailure;
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    let target = model.in_outlook(SessionId::new());
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttachFailed(AttachFailure {
+            error: "Session not found".to_owned(),
+            session_not_found: true,
+            remote_unreachable: false,
+        }),
+    );
+
+    assert_eq!(model.open().route(), Some(&target));
+    assert_eq!(model.open().waiting_for_remote(), None);
+    assert_eq!(
+        model.open().opening_error(),
+        Some("Could not load session: Session not found")
+    );
+}
+
+#[test]
+fn a_non_recoverable_attach_failure_while_remote_is_unreachable_fails_instead_of_waiting() {
+    use crate::session::AttachFailure;
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    studio_recovering(&mut model);
+    let target = model.in_outlook(SessionId::new());
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
+    assert_eq!(model.open().waiting_for_remote(), Some("studio"));
+
+    // A non-recoverable refusal (e.g. revoked Pairing) arriving while studio is still marked
+    // Unreachable must fail opening rather than being swallowed into waiting.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttachFailed(AttachFailure::other(
+            "Remote revoked this pairing",
+        )),
+    );
+
+    assert_eq!(model.open().route(), Some(&target));
+    assert_eq!(model.open().waiting_for_remote(), None);
+    assert_eq!(
+        model.open().opening_error(),
+        Some("Could not load session: Remote revoked this pairing")
+    );
+}

@@ -969,10 +969,15 @@ impl RunLoop {
         })
     }
 
-    /// Hands the Application `event`, and asks what its transition asks.
+    /// Hands the Application `event`, and asks what its transition asks,
+    /// along with anything the model queued to ask again (such as reattaching
+    /// a waiting Remote Session once its Remote answers).
     fn apply(&mut self, event: ApplicationEvent, asks: &mut Vec<TuiAsk>) -> Result<()> {
         let transition = self.application.handle_event(event)?;
         self.asks_for(transition, asks);
+        for again in self.application.take_asked_again() {
+            self.asks_for(again, asks);
+        }
         Ok(())
     }
 

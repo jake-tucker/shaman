@@ -752,6 +752,7 @@ fn a_sidekicks_session_that_cannot_be_opened_leaves_the_reader_where_they_were_s
             failure: shaman::tui::AttachFailure {
                 error: "The session does not exist on this Shaman server.".to_owned(),
                 session_not_found: true,
+                remote_unreachable: false,
             },
         })
         .expect("deliver the failed attach");

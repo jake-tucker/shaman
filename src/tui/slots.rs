@@ -142,6 +142,21 @@ pub(super) struct WorkingIndicatorSlotContext {
     pub(super) watching: Option<String>,
     /// What the owning Server's catalog calls the currently executing Model.
     pub(super) current_model: Option<String>,
+    /// The Unreachable Remote whose silence has stilled this indicator, if any.
+    pub(super) stilled_remote: Option<String>,
+}
+
+impl WorkingIndicatorSlotContext {
+    pub(super) fn label(&self) -> std::borrow::Cow<'static, str> {
+        match &self.stilled_remote {
+            None => std::borrow::Cow::Borrowed(self.state.label()),
+            Some(remote) => std::borrow::Cow::Owned(shaman_client_model::working::stilled_label(
+                self.state,
+                self.watching.as_deref(),
+                remote,
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

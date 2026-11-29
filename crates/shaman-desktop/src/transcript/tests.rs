@@ -802,6 +802,7 @@ fn start_server_after_a_stop_sends_the_reader_to_the_list_where_the_session_is_n
             failure: shaman_client_model::session::AttachFailure {
                 error: "Session not found".to_owned(),
                 session_not_found: true,
+                remote_unreachable: false,
             },
         },
     );
@@ -835,6 +836,7 @@ fn a_reopening_that_fails_before_the_server_answers_is_asked_again_and_judged_th
         failure: shaman_client_model::session::AttachFailure {
             error: "Session not found".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         },
     };
 

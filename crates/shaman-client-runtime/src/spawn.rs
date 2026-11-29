@@ -766,7 +766,7 @@ pub(crate) fn spawn_session_attach(
         }
         .await
         .unwrap_or_else(|error| ListingOrAttach::AttachFailed {
-            reference,
+            reference: reference.clone(),
             operation,
             failure: AttachFailure {
                 // The Server says it holds no Session by this id.
@@ -774,6 +774,14 @@ pub(crate) fn spawn_session_attach(
                     .chain()
                     .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
                     .any(|cause| cause.deleted_session().is_some()),
+                // The Remote could not be reached to open the Session stream,
+                // so the model waits for that Remote to answer again instead
+                // of failing to open.
+                remote_unreachable: reference.origin.remote_name().is_some()
+                    && error
+                        .chain()
+                        .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
+                        .any(SessionStreamError::is_recoverable),
                 error: error.to_string(),
             },
         });

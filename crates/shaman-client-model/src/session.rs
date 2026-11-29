@@ -112,6 +112,10 @@ pub struct OpenSession {
     opening_error: Option<String>,
     /// Whether the route still on its way says so yet.
     loading: OpeningLoading,
+    /// Whether the unhydrated open route is waiting for its Unreachable
+    /// Remote to answer again, so it opens automatically once the Remote
+    /// answers if the reader is still here.
+    waiting_for_remote: bool,
 }
 
 /// Whether a Session the main view is carried into, and has not read yet,
@@ -179,17 +183,38 @@ pub struct AttachFailure {
     pub error: String,
     /// Whether the Server said it holds no Session by that id.
     pub session_not_found: bool,
+    /// Whether the Session's Remote could not be reached to answer the
+    /// attach, so the route waits for that Remote to answer again instead of
+    /// failing to open.
+    pub remote_unreachable: bool,
 }
 
 impl AttachFailure {
     /// An attach that failed for `error`, where the Server did not say it
-    /// holds no such Session.
+    /// holds no such Session and the failure was not an Unreachable Remote.
     pub fn other(error: impl Into<String>) -> Self {
         Self {
             error: error.into(),
             session_not_found: false,
+            remote_unreachable: false,
         }
     }
+
+    /// An attach to a Remote's Session that failed because that Remote could
+    /// not be reached.
+    pub fn remote_unreachable(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            session_not_found: false,
+            remote_unreachable: true,
+        }
+    }
+}
+
+/// What a Client shows in the main view while opening a Session of `remote`
+/// that it does not hold and `remote` is Unreachable.
+pub fn waiting_for_remote_text(remote: &str) -> String {
+    format!("{remote} is unreachable. This session opens when it answers.")
 }
 
 /// A snapshot landed as the open Session.
@@ -235,6 +260,20 @@ impl OpenSession {
         self.opening_error.as_deref()
     }
 
+    /// The Unreachable Remote this unhydrated open route is waiting on to
+    /// answer, if any.
+    pub fn waiting_for_remote(&self) -> Option<&str> {
+        (self.waiting_for_remote && self.hydrated.is_none())
+            .then(|| self.route.as_ref()?.origin.remote_name())
+            .flatten()
+    }
+
+    /// What the main view reads while this unhydrated open route waits for
+    /// its Unreachable Remote to answer, if it is waiting on one.
+    pub fn waiting_for_remote_message(&self) -> Option<String> {
+        self.waiting_for_remote().map(waiting_for_remote_text)
+    }
+
     /// Whether what the Session's stream sends is passed over for now, so a
     /// Client can tell before an event whether it will land at all.
     pub fn events_blocked(&self) -> bool {
@@ -252,14 +291,62 @@ impl OpenSession {
     /// loaded. The projection the reader was reading is let go of rather than
     /// redrawn under a Session it is not, and what the stream left behind
     /// sends is passed over until the target attaches.
-    /// It says it is loading from `loading_from` on, should it still be on
-    /// its way then.
-    pub(crate) fn open_route(&mut self, target: SessionReference, loading_from: Instant) {
+    /// When `remote_unreachable` is true on a Remote route, the route waits
+    /// for that Remote to answer instead of showing Loading; otherwise it
+    /// says it is loading from `loading_from` on, should it still be on its
+    /// way then.
+    pub(crate) fn open_route(
+        &mut self,
+        target: SessionReference,
+        loading_from: Instant,
+        remote_unreachable: bool,
+    ) {
+        let waiting = remote_unreachable && target.origin.remote_name().is_some();
         self.hydrated = None;
         self.route = Some(target);
         self.opening_error = None;
         self.events_blocked = true;
+        self.waiting_for_remote = waiting;
+        self.loading = if waiting {
+            OpeningLoading::Quiet
+        } else {
+            OpeningLoading::QuietUntil(loading_from)
+        };
+    }
+
+    /// Marks the unhydrated Remote route as waiting for its Unreachable
+    /// Remote to answer, clearing any loading indicator or error.
+    pub(crate) fn wait_for_remote(&mut self) {
+        if self.hydrated.is_none()
+            && self
+                .route
+                .as_ref()
+                .is_some_and(|route| route.origin.remote_name().is_some())
+        {
+            self.waiting_for_remote = true;
+            self.opening_error = None;
+            self.loading = OpeningLoading::Quiet;
+        }
+    }
+
+    /// If this unhydrated route was waiting on `origin`, resumes opening it
+    /// now that `origin` answers again, returning the route to attach.
+    pub(crate) fn resume_waiting_for_remote(
+        &mut self,
+        origin: &Outlook,
+        loading_from: Instant,
+    ) -> Option<SessionReference> {
+        if !self.waiting_for_remote || self.hydrated.is_some() {
+            return None;
+        }
+        let route = self
+            .route
+            .as_ref()
+            .filter(|route| route.origin == *origin)?;
+        self.waiting_for_remote = false;
+        self.opening_error = None;
         self.loading = OpeningLoading::QuietUntil(loading_from);
+        Some(route.clone())
     }
 
     /// Whether the route still on its way says so yet.
@@ -307,6 +394,7 @@ impl OpenSession {
         self.hydrated = None;
         self.opening_error = None;
         self.loading = OpeningLoading::Quiet;
+        self.waiting_for_remote = false;
         self.route.take().is_some()
     }
 
@@ -325,6 +413,7 @@ impl OpenSession {
     pub(crate) fn fail_opening(&mut self, error: &str) {
         self.opening_error = Some(format!("Could not load session: {error}"));
         self.loading = OpeningLoading::Quiet;
+        self.waiting_for_remote = false;
     }
 
     /// Takes `event` from the open Session's stream, whose Server the Outlook
@@ -360,6 +449,7 @@ impl OpenSession {
                 self.route = Some(reference.clone());
                 self.opening_error = None;
                 self.loading = OpeningLoading::Quiet;
+                self.waiting_for_remote = false;
                 self.hydrated = Some((reference.clone(), SessionProjection::new(*snapshot)));
                 taken.hydrated = Some(Hydrated {
                     reference,

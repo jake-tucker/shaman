@@ -654,6 +654,7 @@ fn a_session_on_its_way_or_failed_to_open_takes_a_draft_behind_a_disabled_send()
             failure: shaman_client_model::session::AttachFailure {
                 error: "the Session could not be read".to_owned(),
                 session_not_found: false,
+                remote_unreachable: false,
             },
         },
     );

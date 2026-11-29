@@ -3,7 +3,7 @@
 //! Session. The share of a catalog event for the Sidebar's listing is the
 //! Client's Sidebar's to take, through the listing's own acts.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use shaman_protocol::{Outlook, SessionReference};
 
@@ -61,7 +61,12 @@ impl ClientModel {
     }
 
     /// Takes an event of `origin`'s catalog stream.
-    pub(crate) fn take_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) -> Applied {
+    pub(crate) fn take_catalog_event(
+        &mut self,
+        origin: &Outlook,
+        event: &ManagedEvent,
+        now: Instant,
+    ) -> Applied {
         match event {
             // A change passed over is the Origin's own news, whichever Outlook
             // the reader is turned toward.
@@ -101,22 +106,47 @@ impl ClientModel {
         } else {
             Vec::new()
         };
+        let reattach = if recovered {
+            self.open
+                .resume_waiting_for_remote(origin, now + self.opening_loading_delay)
+        } else {
+            None
+        };
         if matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
         ) {
+            // An unhydrated Remote Session whose attach is still in flight
+            // when its Remote stops answering waits on that Remote at once
+            // rather than hanging on Loading.
+            if matches!(event, ManagedEvent::Recovering(_))
+                && origin.remote_name().is_some()
+                && self.open.is_loading()
+                && self.open.opening_error().is_none()
+                && self
+                    .open
+                    .route()
+                    .is_some_and(|route| route.origin == *origin)
+            {
+                self.open.wait_for_remote();
+            }
             return Applied {
+                reattach,
                 file_change_diffs,
                 ..Applied::default()
             };
         }
         if origin != &self.outlook {
             return Applied {
+                reattach,
                 file_change_diffs,
                 ..Applied::default()
             };
         }
         let mut applied = self.take_news(origin, event);
+        if applied.reattach.is_none() {
+            applied.reattach = reattach;
+        }
         applied.file_change_diffs.extend(file_change_diffs);
         applied
     }
@@ -305,7 +335,9 @@ impl ClientModel {
     /// own Server, which every request goes through, is away, the attach is
     /// asked again as it answers; where the Session is one the Server now
     /// answering does not hold, its reader goes to the Landing with their
-    /// draft; and otherwise the route stands, saying why it could not load.
+    /// draft; where the route's Remote could not be reached, the route waits
+    /// and opens automatically when that Remote answers; and otherwise the
+    /// route stands, saying why it could not load.
     pub(crate) fn take_attach_failure(&mut self, failure: &AttachFailure) -> Ending {
         let Some(route) = self.open.route().cloned() else {
             return Ending::default();
@@ -315,6 +347,12 @@ impl ClientModel {
         } else if failure.session_not_found && self.not_held(&route) {
             self.judged_since_loss(&route);
             return self.session_not_held(route);
+        } else if route.origin.remote_name().is_some()
+            && !failure.session_not_found
+            && failure.remote_unreachable
+        {
+            self.open.wait_for_remote();
+            return Ending::default();
         }
         self.fail_opening(&failure.error);
         Ending::default()

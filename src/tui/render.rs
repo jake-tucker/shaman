@@ -20,7 +20,7 @@ use shaman_client_model::checkouts_and_paths::{
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
-use shaman_client_model::working::{WorkingIndicator, WorkingState, working_elapsed};
+use shaman_client_model::working::{WorkingState, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -342,17 +342,9 @@ pub(super) fn render_with_slots(
     } else {
         // Allocate every intervention notice as one stack so a descendant
         // notice cannot paint over the owning Session's controls.
-        let subagent_questions = state.model.open().projection().map_or(0, |session| {
-            session.snapshot().subagent_questionnaire_count()
-        });
-        let subagent_approvals = state
-            .model
-            .open()
-            .projection()
-            .map_or(0, |session| session.snapshot().subagent_approval_count());
         let mut intervention_notices = Vec::new();
-        if subagent_questions > 0 || subagent_approvals > 0 {
-            let pending = match (subagent_questions, subagent_approvals) {
+        if let Some(counts) = state.model.subagent_intervention_counts() {
+            let pending = match (counts.questionnaires, counts.approvals) {
                 (questions, 0) => format!("{questions} subagent questionnaires pending"),
                 (0, approvals) => format!("{approvals} subagent approvals pending"),
                 (questions, approvals) => {
@@ -5612,14 +5604,16 @@ fn subagent_picker_entries(
                 .map(|model| format!(" · {model}"))
                 .unwrap_or_default();
             let mut interventions = Vec::new();
-            if entry.pending_questionnaires > 0 {
-                interventions.push(format!(
-                    "{} pending questions",
-                    entry.pending_questionnaires
-                ));
-            }
-            if entry.pending_approvals > 0 {
-                interventions.push(format!("{} pending approvals", entry.pending_approvals));
+            if !state.interventions_are_held() {
+                if entry.pending_questionnaires > 0 {
+                    interventions.push(format!(
+                        "{} pending questions",
+                        entry.pending_questionnaires
+                    ));
+                }
+                if entry.pending_approvals > 0 {
+                    interventions.push(format!("{} pending approvals", entry.pending_approvals));
+                }
             }
             let interventions = if interventions.is_empty() {
                 String::new()
@@ -5644,11 +5638,12 @@ fn subagent_picker_entries(
                     .as_ref()
                     .map(|model| format!(" · {model}"))
                     .unwrap_or_default();
-                let intervention = if session.needs_intervention {
-                    " · Needs intervention"
-                } else {
-                    ""
-                };
+                let intervention =
+                    if session.needs_intervention && !state.is_unreachable(&reference.origin) {
+                        " · Needs intervention"
+                    } else {
+                        ""
+                    };
                 let remote = reference
                     .origin
                     .remote_name()
@@ -6993,6 +6988,11 @@ fn render_opening_session(
             Paragraph::new(client_error_lines(error, theme)).wrap(Wrap { trim: false }),
             transcript_area,
         );
+    } else if let Some(waiting) = state.model.open().waiting_for_remote_message() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(waiting, theme.text.subdued)).wrap(Wrap { trim: false }),
+            transcript_area,
+        );
     } else if state.opening_loading_is_visible() {
         frame.render_widget(
             Paragraph::new(Line::from(shimmered_label_spans(
@@ -7070,7 +7070,8 @@ enum SessionTail {
     Working {
         state: WorkingState,
         /// Absent in a claim, whose Working began at a moment only the Server
-        /// knows. For a Session that is Monitoring, when Monitoring began.
+        /// knows, and while stilled because its Remote stopped answering. For
+        /// a Session that is Monitoring, when Monitoring began.
         working_since: Option<SessionTimestamp>,
         interrupt: Option<WorkingIndicatorInterrupt>,
         /// What a Monitoring Session waits on, already worded.
@@ -7078,21 +7079,12 @@ enum SessionTail {
         /// The Model working in the Turn under way, with its Provider, as the
         /// model names it; absent in a claim.
         model: Option<(crate::protocol::ProviderId, crate::protocol::ModelId)>,
+        /// The Unreachable Remote whose silence has stilled this indicator, if any.
+        stilled_remote: Option<String>,
     },
     /// A refusal this client draws itself: transcript-shaped, and never part of
     /// the Transcript.
     Refused(String),
-}
-
-/// What the Working Indicator says about interrupting while nothing has been
-/// confirmed: armed for as long as the reader's first Escape stands, and ready
-/// to take one otherwise.
-fn interrupt_guidance(state: &TuiState) -> WorkingIndicatorInterrupt {
-    if state.model.interrupt_armed() {
-        WorkingIndicatorInterrupt::Armed
-    } else {
-        WorkingIndicatorInterrupt::Ready
-    }
 }
 
 /// The Session view a client draws for its own claim on a Session it has asked
@@ -7131,21 +7123,18 @@ fn render_provisional_session(
             "{} · Enter to retry, or type a new prompt",
             shaman_client_model::submission::creation_refused(error)
         )),
-        ClaimState::Claimed { interrupt_intent } => {
-            let indicator = WorkingIndicator::provisional(claim)
+        ClaimState::Claimed { .. } => {
+            let indicator = state
+                .model
+                .working_indicator()
                 .expect("a claimed Provisional Session carries a Working Indicator");
             SessionTail::Working {
                 state: indicator.state,
                 working_since: indicator.since,
                 model: indicator.model,
-                // An interrupt the reader has already confirmed says so until the
-                // Session it is waiting for arrives to take it.
-                interrupt: Some(if *interrupt_intent {
-                    WorkingIndicatorInterrupt::Requested
-                } else {
-                    interrupt_guidance(state)
-                }),
+                interrupt: state.model.working_indicator_interrupt(),
                 watching: indicator.watching,
+                stilled_remote: indicator.stilled_remote,
             }
         }
     };
@@ -7193,34 +7182,17 @@ fn render_session(
     let transcript = state
         .transcript_view(theme, content_width)
         .expect("the rendered session has its projection and interaction");
-    // A Subagent's Session is read rather than conversed with: Escape leaves it
-    // instead of interrupting, so its indicator carries elapsed work but no
-    // false gesture — until only its Watches are left, which Escape there
-    // stops as it does anywhere (ADR 0030).
-    let subagent_view = snapshot.session.parent.is_some();
-    // What the indicator says is the model's; what it offers to stop the work
-    // is the TUI's. Working and waiting on Subagents offer one interrupt, as
-    // the time they count is one; a stop of the Watches the reader has
-    // confirmed says so until they settle, since that is when the Session
-    // stops Monitoring; and a Move the Server has and has not answered offers
-    // nothing, since the ask is already the Server's.
-    let tail = match WorkingIndicator::of(snapshot, state.is_moving(session_reference)) {
+    // What the indicator says, whether it is stilled by an Unreachable
+    // Remote, and what interrupt guidance it offers are all the model's.
+    let tail = match state.model.working_indicator() {
         None => SessionTail::Quiet,
         Some(indicator) => SessionTail::Working {
             state: indicator.state,
             working_since: indicator.since,
-            interrupt: match (indicator.state, indicator.since) {
-                (WorkingState::Monitoring, Some(since))
-                    if state.watch_stop_requested(session_reference, since) =>
-                {
-                    Some(WorkingIndicatorInterrupt::Requested)
-                }
-                (WorkingState::Monitoring, _) => Some(interrupt_guidance(state)),
-                (WorkingState::Moving, _) => None,
-                _ => (!subagent_view).then(|| interrupt_guidance(state)),
-            },
+            interrupt: state.model.working_indicator_interrupt(),
             watching: indicator.watching,
             model: indicator.model,
+            stilled_remote: indicator.stilled_remote,
         },
     };
     render_session_surface(
@@ -7301,6 +7273,7 @@ fn render_session_surface(
             interrupt,
             watching,
             model,
+            stilled_remote,
         } => {
             let context = WorkingIndicatorSlotContext {
                 session_id,
@@ -7320,6 +7293,7 @@ fn render_session_surface(
                     };
                     Some(model_display_name(Some(names), provider, model))
                 }),
+                stilled_remote: stilled_remote.clone(),
             };
             let default = working_indicator_line(
                 &context,
@@ -7508,7 +7482,15 @@ fn render_session_surface(
     );
     let spinner_visible = window.spinner_rows.iter().any(|row| *row < visible_rows);
     let tail_start = transcript_view.row_count();
+    let tail_is_stilled = matches!(
+        &tail,
+        SessionTail::Working {
+            stilled_remote: Some(_),
+            ..
+        }
+    );
     let tail_visible = !working_indicator_lines.is_empty()
+        && !tail_is_stilled
         && scroll_position < transcript_rows
         && tail_start < scroll_position.saturating_add(viewport_height);
     state
@@ -7831,10 +7813,11 @@ fn working_indicator_line(
     theme: &Theme,
     truecolor: bool,
 ) -> Line<'static> {
-    let label = context.state.label();
+    let label = context.label();
     // A Provisional Session carries no elapsed time: only the Server knows when
-    // Working began, and it has not said so yet. The guidance stands either way,
-    // so elapsed time is a prefix to it rather than a case of its own.
+    // Working began, and it has not said so yet. A stilled indicator carries
+    // none either. The guidance stands either way when offered, so elapsed time
+    // is a prefix to it rather than a case of its own.
     let elapsed = context
         .working_since
         .map(|since| working_elapsed(since, SessionTimestamp(now)));
@@ -7849,33 +7832,44 @@ fn working_indicator_line(
         (Some(said), None) | (None, Some(said)) => format!(" ({said})"),
         (Some(elapsed), Some(guidance)) => format!(" ({elapsed} • {guidance})"),
     };
-    let model = context.current_model.as_ref().and_then(|model| {
-        let text = format!(" · {model}");
-        let watching_width = context
+    // Only the live label shimmers; what it names stays readable beside it.
+    // While stilled, `context.label()` already weaves `watching` before
+    // `"when <remote> last answered"`, so do not repeat it after the label.
+    let watching = if context.stilled_remote.is_some() {
+        None
+    } else {
+        context
             .watching
             .as_ref()
-            .map_or(0, |watching| watching.width() + 1);
+            .map(|watching| SlotText::new(format!(" {watching}"), theme.text.subdued))
+    };
+    let model = context.current_model.as_ref().and_then(|model| {
+        let text = format!(" · {model}");
+        let watching_width = watching
+            .as_ref()
+            .map_or(0, |watching| watching.text.width());
         (label.width() + watching_width + text.width() + metadata.width()
             <= usize::from(context.width))
         .then(|| SlotText::new(text, theme.text.subdued))
     });
-    let label = shimmered_label_spans(
-        label,
-        animation_frame,
-        theme.text.primary,
-        theme.text.subdued,
-        truecolor,
-    )
-    .into_iter()
-    .map(|span| SlotText::new(span.content.into_owned(), span.style));
-    // Only the label is live; what it names stays readable beside it.
-    let watching = context
-        .watching
-        .as_ref()
-        .map(|watching| SlotText::new(format!(" {watching}"), theme.text.subdued));
+    let label_spans: Vec<SlotText> = if context.stilled_remote.is_some() {
+        vec![SlotText::new(label.into_owned(), theme.text.subdued)]
+    } else {
+        shimmered_label_spans(
+            &label,
+            animation_frame,
+            theme.text.primary,
+            theme.text.subdued,
+            truecolor,
+        )
+        .into_iter()
+        .map(|span| SlotText::new(span.content.into_owned(), span.style))
+        .collect()
+    };
     Line::from(
         truncate_slot_text(
-            label
+            label_spans
+                .into_iter()
                 .chain(watching)
                 .chain(model)
                 .chain(std::iter::once(SlotText::new(metadata, theme.text.subdued)))

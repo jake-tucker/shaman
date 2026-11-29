@@ -1701,6 +1701,10 @@ impl TuiState {
             event: Box::new(event.clone()),
             moment,
         });
+        if let Some(route) = applied.reattach.clone() {
+            self.asked_again
+                .push(ApplicationTransition::AttachSession(route));
+        }
         // A change passed over is the Origin's own news, whichever Outlook
         // the reader is turned toward.
         if let Some(newer) = &applied.newer {
@@ -2580,14 +2584,6 @@ impl TuiState {
         }
         self.reconcile_subagent_picker();
         Ok(taken)
-    }
-
-    /// Whether this Client has asked `session`'s Server to Move it and not
-    /// heard back. Making a Worktree and resuming the Agent in it can take a
-    /// while, and until the Server answers nothing else on screen says the
-    /// Move was heard.
-    pub(super) fn is_moving(&self, session: &SessionReference) -> bool {
-        self.model.is_moving(session)
     }
 
     /// Takes the Client's current Workspace to where the open Session now
@@ -3623,17 +3619,6 @@ impl TuiState {
             sessions_beneath_working: self.working_sessions_beneath().next().is_some(),
             now: self.presentation_clock.now(),
         }
-    }
-
-    /// Whether the reader has confirmed stopping the Watches of the Monitoring
-    /// `session` has been doing since `since`, so its Working Indicator says
-    /// the stop is under way rather than offering it again.
-    pub(super) fn watch_stop_requested(
-        &self,
-        session: &SessionReference,
-        since: crate::protocol::SessionTimestamp,
-    ) -> bool {
-        self.model.watch_stop_requested(session, since)
     }
 }
 
@@ -10826,7 +10811,12 @@ impl Application {
                 {
                     self.open_across_outlook(session)
                 }
-                SemanticSubject::Session(session) => ApplicationTransition::AttachSession(session),
+                SemanticSubject::Session(session) => {
+                    if self.state.is_unreachable(&session.origin) {
+                        self.state.open_session_route(session.clone());
+                    }
+                    ApplicationTransition::AttachSession(session)
+                }
                 SemanticSubject::View
                 | SemanticSubject::ScreenPosition(_)
                 | SemanticSubject::ComposerCursor(_)
@@ -10883,10 +10873,11 @@ impl Application {
                 .open_subagent_parent()
                 .zip(self.session_reference())
                 .map_or(ApplicationTransition::Continue, |(parent, session)| {
-                    ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-                        session.origin,
-                        parent,
-                    ))
+                    let target = SessionReference::new(session.origin, parent);
+                    if self.state.is_unreachable(&target.origin) {
+                        self.state.open_session_route(target.clone());
+                    }
+                    ApplicationTransition::ViewAndAttachSession(target)
                 })),
             SemanticCommandId::SessionContext => {
                 self.state.close_composer_mode();
@@ -13220,10 +13211,7 @@ impl TuiState {
     /// nowhere, so neither the panels nor the notices that name their keys
     /// have anything to say until the Remote answers.
     pub(super) fn interventions_are_held(&self) -> bool {
-        self.model
-            .open()
-            .reference()
-            .is_some_and(|session| self.is_unreachable(&session.origin))
+        self.model.interventions_are_held()
     }
 
     pub(super) fn pending_approvals(&self) -> impl Iterator<Item = &Activity> {

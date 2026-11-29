@@ -210,7 +210,9 @@ impl ClientModel {
     }
 
     /// What an interrupt would reach here, and `None` where the gesture has
-    /// nothing to stop and the key stays inert.
+    /// nothing to stop and the key stays inert — including while the open
+    /// Session's Remote is Unreachable, since nothing of its work is known to
+    /// be current and no stop can reach it.
     ///
     /// A Session Working for a Prompt it has not delivered is one of them: the
     /// interrupt withdraws that Prompt rather than stopping a Turn that does not
@@ -220,6 +222,9 @@ impl ClientModel {
     /// keep the Session going: the Sessions it lists beneath the open one,
     /// which count only while a Session is open.
     pub fn interrupt_target(&self, sessions_beneath_working: bool) -> Option<InterruptTarget> {
+        if self.open_session_unreachable_remote().is_some() {
+            return None;
+        }
         if let Some(turn_id) = self.active_turn_id() {
             return Some(InterruptTarget::Turn(turn_id));
         }
@@ -371,14 +376,13 @@ impl ClientModel {
                 .collect::<Vec<_>>()
         });
         self.keys.settle_queue(queued.as_deref());
-        let active = self.active_turn_id();
         let target = self.interrupt_target(moment.sessions_beneath_working);
         // The confirmation stands only while what it would stop is still
-        // running: the Turn it named, or — for the interrupt owed to
-        // Subagents alone — any Subagent still working.
+        // running and reachable: the Turn it named, or — for the interrupt
+        // owed to Subagents alone — any Subagent still working.
         self.keys.settle_interrupt(
             |turn_id| match turn_id {
-                Some(turn_id) => active == Some(turn_id),
+                Some(turn_id) => target == Some(InterruptTarget::Turn(turn_id)),
                 None => matches!(
                     target,
                     Some(

@@ -455,6 +455,7 @@ fn a_reopening_the_new_server_does_not_hold_sends_its_reader_to_the_landing() {
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         }),
     );
 
@@ -488,6 +489,7 @@ fn a_session_on_its_way_that_the_new_server_does_not_hold_ends_saying_nothing_of
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         }),
     );
 
@@ -515,6 +517,7 @@ fn a_reopening_the_same_server_does_not_hold_says_it_could_not_load() {
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         }),
     );
 
@@ -543,6 +546,7 @@ fn an_attach_cut_off_with_its_server_is_asked_again_as_a_server_answers() {
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "connection reset".to_owned(),
             session_not_found: false,
+            remote_unreachable: false,
         }),
     );
     let applied = own_server_answers(&mut model, SessionId::new());
@@ -574,6 +578,7 @@ fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left()
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "connection reset".to_owned(),
             session_not_found: false,
+            remote_unreachable: false,
         }),
     );
     act(
@@ -648,6 +653,7 @@ fn open_not_found(model: &mut ClientModel, reference: &SessionReference) -> Appl
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
             session_not_found: true,
+            remote_unreachable: false,
         }),
     )
 }
