@@ -140,6 +140,17 @@ pub(crate) enum PromptRefusal {
     /// The Agent Selection a Session was asked to begin with cannot be run
     /// here.
     AgentSelection(AgentSelectionRefusal),
+    /// The Approval Posture a Session was asked to begin under names a kind or
+    /// value this Server does not know.
+    UnknownApprovalPosture,
+    /// A Sidekick asked to begin a Session under an Approval Posture.
+    SidekickApprovalPosture,
+    /// The Approval Posture a Session was asked to begin under belongs to a
+    /// different Provider than the Session's.
+    ApprovalPostureProviderConflict,
+    /// The Session has no enabled Provider to hold the Approval Posture it was
+    /// asked to begin under.
+    ApprovalPostureProviderUnavailable,
     /// The Execution Directory, its Worktree, or the Worktree's preparation
     /// cannot take the Prompt now, for the reason given.
     InvalidWorkspace(String),
@@ -180,6 +191,15 @@ impl std::fmt::Display for PromptRefusal {
             Self::Attachment(refusal) => formatter.write_str(&refusal.message()),
             Self::Skill(error) => write!(formatter, "{error}"),
             Self::AgentSelection(refusal) => write!(formatter, "{refusal}"),
+            Self::UnknownApprovalPosture => formatter.write_str(crate::protocol::TOO_OLD_FOR_THIS),
+            Self::SidekickApprovalPosture => formatter
+                .write_str("A sidekick cannot choose an approval posture for a new session"),
+            Self::ApprovalPostureProviderConflict => {
+                formatter.write_str("Approval posture belongs to another provider")
+            }
+            Self::ApprovalPostureProviderUnavailable => {
+                formatter.write_str("Session has no provider for this approval posture")
+            }
             Self::InvalidWorkspace(reason) | Self::RepositoryLabels(reason) => {
                 formatter.write_str(reason)
             }
@@ -537,6 +557,15 @@ impl SessionOperations {
         mut request: CreateSessionRequest,
         author: Option<Author>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
+        if request
+            .approval_posture
+            .is_some_and(|posture| !posture.is_known())
+        {
+            return Err(PromptRefusal::UnknownApprovalPosture);
+        }
+        if request.approval_posture.is_some() && author.is_some() {
+            return Err(PromptRefusal::SidekickApprovalPosture);
+        }
         self.check_prompt_attachments(&request.prompt).await?;
 
         let _preparation_serial = if request.preparation_id.is_some() {
@@ -603,6 +632,14 @@ impl SessionOperations {
             );
         } else {
             request.agent_selection = self.landing_selection();
+        }
+        if let Some(posture) = request.approval_posture {
+            let Some(provider) = self.beginning_provider(request.agent_selection.as_ref()) else {
+                return Err(PromptRefusal::ApprovalPostureProviderUnavailable);
+            };
+            if posture.provider() != provider {
+                return Err(PromptRefusal::ApprovalPostureProviderConflict);
+            }
         }
 
         let mut location = self
@@ -1599,6 +1636,22 @@ impl SessionOperations {
     fn is_selectable_provider(&self, provider: &ProviderId) -> bool {
         self.hosted_providers.contains(provider)
             && self.settings.borrow().settings.provider_enabled(provider)
+    }
+
+    /// The Provider a new Session beginning with `selection` will open on:
+    /// `selection`'s own Provider, or the first enabled hosted Provider where
+    /// no Selection was resolved yet (matching
+    /// [`ProviderOrchestrator::resolve_runtime`]).
+    fn beginning_provider(&self, selection: Option<&AgentSelection>) -> Option<ProviderId> {
+        selection
+            .map(|selection| selection.provider.clone())
+            .or_else(|| {
+                let settings = self.settings.borrow();
+                self.hosted_providers
+                    .iter()
+                    .find(|provider| settings.settings.provider_enabled(provider))
+                    .cloned()
+            })
     }
 
     /// The Provider whose Skill Catalog a Prompt's Skills are judged against:

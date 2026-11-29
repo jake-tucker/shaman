@@ -10,11 +10,11 @@ use tokio::sync::broadcast;
 
 use crate::protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection,
-    AttachmentBinding, AttachmentDescriptor, Author, CreateSessionRequest, Message, MessageId,
-    MessageRole, MessageStatus, ModelAvailability, Prompt, PromptDelivery, PromptId, PromptOrder,
-    PromptStatus, Session, SessionCatalogChange, SessionChange, SessionId, SessionRevision,
-    SessionSnapshot, SessionStatus, SessionSummary, SessionUpdate, SkillInvocation, Turn, TurnId,
-    TurnStatus,
+    ApprovalPosture, ApprovalPostureApplication, AttachmentBinding, AttachmentDescriptor, Author,
+    CreateSessionRequest, Message, MessageId, MessageRole, MessageStatus, ModelAvailability,
+    Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, Session, SessionApprovalPosture,
+    SessionCatalogChange, SessionChange, SessionId, SessionRevision, SessionSnapshot,
+    SessionStatus, SessionSummary, SessionUpdate, SkillInvocation, Turn, TurnId, TurnStatus,
 };
 
 use crate::storage::StorageSink;
@@ -143,6 +143,7 @@ pub(super) struct PromptOwner {
     pub(super) skill_invocations: Vec<SkillInvocation>,
     pub(super) attachments: Vec<AttachmentBinding>,
     pub(super) agent_selection: Option<AgentSelection>,
+    pub(super) approval_posture: Option<ApprovalPosture>,
     /// Who sent the Prompt on the user's behalf, which a retry must name
     /// alike to be the same Prompt.
     pub(super) author: Option<Author>,
@@ -381,8 +382,12 @@ impl SessionStore {
             if owner.text != request.prompt.text
                 || owner.skill_invocations != request.prompt.skill_invocations
                 || owner.attachments != request.prompt.attachments
+                || request
+                    .session_id
+                    .is_some_and(|chosen| chosen != owner.session_id)
                 || matches!(retry, CreationRetry::Ordinary)
-                    && owner.agent_selection != request.agent_selection
+                    && (owner.agent_selection != request.agent_selection
+                        || owner.approval_posture != request.approval_posture)
             {
                 return Err(CreateSessionError::PromptConflict);
             }
@@ -585,7 +590,13 @@ impl SessionStore {
                 workspace: location.workspace,
                 agent_selection: request.agent_selection.clone(),
                 agent_selection_availability: ModelAvailability::Available,
-                approval_posture: None,
+                approval_posture: request
+                    .approval_posture
+                    .map(|value| SessionApprovalPosture {
+                        value,
+                        pinned: true,
+                        application: ApprovalPostureApplication::Applied,
+                    }),
                 status: SessionStatus::Active,
                 working_since: Some(timestamp),
                 monitoring_since: None,
@@ -637,6 +648,7 @@ impl SessionStore {
                 skill_invocations: request.prompt.skill_invocations,
                 attachments: request.prompt.attachments,
                 agent_selection: request.agent_selection,
+                approval_posture: request.approval_posture,
                 author,
                 origin: PromptOrigin::SessionCreation {
                     requested_execution_directory: request.execution_directory.path,
@@ -898,6 +910,7 @@ impl SessionStore {
                 skill_invocations: request.prompt.skill_invocations,
                 attachments: request.prompt.attachments,
                 agent_selection: None,
+                approval_posture: None,
                 author,
                 origin: PromptOrigin::Admission(request.delivery),
             },
@@ -1645,7 +1658,11 @@ impl PromptOwner {
         if self.text != request.prompt.text
             || self.skill_invocations != request.prompt.skill_invocations
             || self.attachments != request.prompt.attachments
+            || request
+                .session_id
+                .is_some_and(|chosen| chosen != self.session_id)
             || self.agent_selection != request.agent_selection
+            || self.approval_posture != request.approval_posture
         {
             return None;
         }

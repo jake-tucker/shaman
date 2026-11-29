@@ -4005,6 +4005,12 @@ fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
                 landing_agent_selection_provider_conflict_response,
             );
         }
+        PromptRefusal::UnknownApprovalPosture => return too_old_for_this(),
+        PromptRefusal::SidekickApprovalPosture
+        | PromptRefusal::ApprovalPostureProviderConflict
+        | PromptRefusal::ApprovalPostureProviderUnavailable => {
+            (StatusCode::CONFLICT, SessionErrorCode::InvalidCommand)
+        }
         PromptRefusal::InvalidWorkspace(reason) => return preparation_error(reason),
         PromptRefusal::RepositoryMetadata => (
             StatusCode::UNPROCESSABLE_ENTITY,

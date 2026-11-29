@@ -2245,14 +2245,19 @@ pub(crate) fn failure_response(failure: PairingFailure) -> Response {
 /// Session API through `redeemer`, as the local Server's own proxy of it
 /// does: its body read no further than the route it names reads one, and
 /// answered as that route would answer a body too large.
+///
+/// A Session creation naming an Approval Posture is refused here before
+/// anything is sent to a Remote too old to read that field, so an older Remote
+/// never ignores it and begins the Session under its Setting instead.
 pub(crate) async fn proxy_remote(
     redeemer: &Redeemer,
     name: &str,
-    request: Request<Body>,
+    mut request: Request<Body>,
     author: Option<&Author>,
 ) -> std::result::Result<Response, PairingFailure> {
-    let upload = *request.method() == Method::POST
-        && canonical_forward_path(request.uri()).as_deref() == Some(ATTACHMENTS_PATH);
+    let forward_path = canonical_forward_path(request.uri());
+    let upload =
+        *request.method() == Method::POST && forward_path.as_deref() == Some(ATTACHMENTS_PATH);
     let (limit, too_large): (usize, fn() -> Response) = if upload {
         (
             crate::attachments::UPLOAD_BODY_LIMIT,
@@ -2263,6 +2268,41 @@ pub(crate) async fn proxy_remote(
             StatusCode::PAYLOAD_TOO_LARGE.into_response()
         })
     };
+    if *request.method() == Method::POST && forward_path.as_deref() == Some("/v1/sessions") {
+        use http_body_util::{BodyExt as _, Limited};
+
+        let (parts, body) = request.into_parts();
+        let bytes = match Limited::new(body, limit).collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+                return Ok(too_large());
+            }
+            Err(_) => {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Remote API request body could not be read",
+                ));
+            }
+        };
+        let names_posture = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("approval_posture").cloned())
+            .is_some_and(|value| !value.is_null());
+        if names_posture {
+            let remote_version = redeemer.remote_protocol_version(name).await?;
+            if remote_version < crate::protocol::NEW_SESSION_APPROVAL_POSTURE_SINCE {
+                return Ok(crate::server::session_error_response(
+                    StatusCode::BAD_REQUEST,
+                    SessionErrorCode::ServerTooOld,
+                    format!(
+                        "{name} cannot begin a session under an approval posture yet; \
+                         update Shaman on {name}"
+                    ),
+                ));
+            }
+        }
+        request = Request::from_parts(parts, Body::from(bytes));
+    }
     Ok(
         match redeemer.ask_remote(name, request, author, limit).await? {
             Carried::Answered(answer) => answer.map(Body::new),

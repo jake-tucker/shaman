@@ -559,6 +559,43 @@ impl Redeemer {
         Ok(health)
     }
 
+    /// Asks the Remote `name` what protocol version it speaks right now,
+    /// refusing a Remote that is behind or ahead of this Server's floor or
+    /// cannot be reached.
+    pub async fn remote_protocol_version(
+        &self,
+        name: &str,
+    ) -> std::result::Result<u32, PairingFailure> {
+        let remote = self.stored_remote(name)?;
+        let _awaiting = self.await_answer(name, 0)?;
+        let health = self
+            .probe_remote_connection(&remote)
+            .await
+            .inspect_err(|error| {
+                if error.code == SessionErrorCode::PairingAuthenticationFailed {
+                    self.record_remote_status(&remote, RemoteStatus::Revoked);
+                }
+            })?;
+        match health.status {
+            RemoteStatus::Available => health.protocol_version.ok_or_else(|| {
+                PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Remote returned an invalid health response",
+                )
+            }),
+            RemoteStatus::Behind => Err(Behind::Server.refusal()),
+            RemoteStatus::Ahead => Err(Behind::Peer.refusal()),
+            RemoteStatus::Revoked => Err(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Remote refused this Server's key",
+            )),
+            RemoteStatus::Unavailable => Err(PairingFailure::new(
+                SessionErrorCode::PairingConnectionFailed,
+                "Remote could not be reached",
+            )),
+        }
+    }
+
     /// Asks the Remote `name` whether it answers by each of its ways alone,
     /// all at once: how each stood, in the order the ways are dialled in.
     /// Nothing is recorded of what answered.

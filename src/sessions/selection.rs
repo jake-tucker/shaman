@@ -321,6 +321,7 @@ impl SessionStore {
                 skill_invocations: restored.skill_invocations,
                 attachments: restored.attachments,
                 agent_selection: None,
+                approval_posture: None,
                 author: restored.author,
                 origin: PromptOrigin::Admission(restored.delivery),
             },
