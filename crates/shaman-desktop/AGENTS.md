@@ -91,7 +91,8 @@ Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`,
 `approval-paths-only`, `approval-command`, `approval-dismissed`), reconnect and notice strip states
 (`reconnecting`, `reconnecting-failed`, `reconnecting-over-sheet`, `notice-strip`,
 `notice-strip-not-onboarded`, `notice-strip-action`, `notice-strip-shell-fallback`,
-`notice-strip-shell-failed`, `starting-reading-environment`), and each layout of the panes is one (`landing`,
+`notice-strip-shell-failed`, `starting-reading-environment`, `restart-confirm`,
+`restart-confirm-remote`, `restart-reading`, `restarting`), and each layout of the panes is one (`landing`,
 `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
 open with its header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in

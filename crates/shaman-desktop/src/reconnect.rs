@@ -18,6 +18,10 @@ use crate::window::Window;
 /// What the reconnect overlay reads while this machine's Server is lost.
 pub(crate) const RECONNECTING: &str = "Reconnecting to Shaman…";
 
+/// What the reconnect overlay reads while this machine's Server is being
+/// restarted at the reader's request, with no grace.
+pub(crate) const RESTARTING: &str = "Restarting Shaman…";
+
 /// Maximum width of the reconnect card, in points.
 const CARD_WIDTH: f32 = 440.0;
 
@@ -40,11 +44,11 @@ pub(crate) fn failure_sentence(failure: RecoveryFailure, development: bool) -> S
 
 impl Window {
     /// Whether the reconnect overlay stands over the window: attached to its
-    /// Server's panes, with this machine's own Server lost past its 1-second
-    /// grace.
+    /// Server's panes, either restarting this machine's Server (with no grace)
+    /// or with this machine's own Server lost past its 1-second grace.
     pub(crate) fn reconnect_overlay_open(&self) -> bool {
         matches!(self.server, ServerStanding::Attached)
-            && self.model.connection().local_loss_presented()
+            && (self.restarting_server || self.model.connection().local_loss_presented())
     }
 
     /// Reveals the Channel's `server.log` in the platform's file manager, when
@@ -65,6 +69,11 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let c = &kit.c;
+    let (title, dialog_label) = if window.restarting_server {
+        (RESTARTING, "Restarting Shaman")
+    } else {
+        (RECONNECTING, "Reconnecting to Shaman")
+    };
     let heading = row()
         .key("reconnect-heading")
         .w_full()
@@ -73,7 +82,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .center_y()
         .child(Spinner::new().size(14.0).color(c.icon_muted).build(kit))
         .child(
-            text(RECONNECTING)
+            text(title)
                 .key("reconnect-title")
                 .font(kit.ty.body_medium)
                 .color(c.text_base),
@@ -82,7 +91,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let mut content = col()
         .key("reconnect-overlay")
         .role("alertdialog")
-        .label("Reconnecting to Shaman")
+        .label(dialog_label)
         .w_full()
         .max_w(CARD_WIDTH)
         .min_w(0.0)
@@ -94,8 +103,18 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .token_motion(kit.motion.overlay)
         .child(heading);
 
-    if let Some(failure) = window.model.connection().local_recovery_error() {
-        let sentence = failure_sentence(failure, window.development);
+    let error_sentence = window
+        .model
+        .connection()
+        .local_recovery_error()
+        .map(|failure| failure_sentence(failure, window.development))
+        .or_else(|| {
+            window
+                .restart_overlay_error
+                .as_ref()
+                .map(|failure| whole_window::cause(&failure.cause, window.development))
+        });
+    if let Some(sentence) = error_sentence {
         let (said, spans) = whole_window::prose(&sentence);
         content = content.child(
             rich(said, spans)

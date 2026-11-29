@@ -95,6 +95,10 @@ impl Window {
                 self.open_queued_prompts();
                 true
             }
+            SemanticCommandId::ServerRestart => {
+                self.open_restart_dialog();
+                true
+            }
             _ => false,
         }
     }

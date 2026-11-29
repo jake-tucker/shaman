@@ -45,6 +45,7 @@ mod os;
 mod pickers;
 mod platform;
 mod reconnect;
+mod restart;
 #[doc(hidden)]
 pub mod run;
 #[cfg(any(debug_assertions, test))]

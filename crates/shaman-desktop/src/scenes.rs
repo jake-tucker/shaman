@@ -740,6 +740,63 @@ pub(crate) const SCENES: &[Scene] = &[
             cause: crate::shell_env::ShellEnvCause::ShellNotSupported(Some("nushell".to_owned())),
         });
     }),
+    // "Restart server" confirmation dialog (idle) with working Sessions that will be interrupted.
+    ("restart-confirm", |w| {
+        working(w, Platform::current());
+        let first = fixtures::session();
+        let second = fixtures::session();
+        let now = w.session_clock.now();
+        fixtures::listing(
+            w,
+            vec![
+                fixtures::standing(
+                    fixtures::listed_at(&first, "Refactor transport", now),
+                    shaman_protocol::SessionStanding::Working,
+                    now,
+                ),
+                fixtures::standing(
+                    fixtures::listed_at(&second, "Write integration tests", now),
+                    shaman_protocol::SessionStanding::Working,
+                    now,
+                ),
+            ],
+        );
+        w.open_restart_dialog();
+    }),
+    // "Restart server" confirmation dialog while the Outlook is turned to a Remote.
+    ("restart-confirm-remote", |w| {
+        attached(w, Platform::current());
+        let local = fixtures::session();
+        let now = w.session_clock.now();
+        fixtures::listing(
+            w,
+            vec![fixtures::standing(
+                fixtures::listed_at(&local, "Local task", now),
+                shaman_protocol::SessionStanding::Working,
+                now,
+            )],
+        );
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        w.turn_outlook(Outlook::Remote("studio".to_owned()));
+        w.open_restart_dialog();
+    }),
+    // "Restart server" confirmation dialog with its button busy while reading the shell's environment.
+    ("restart-reading", |w| {
+        working(w, Platform::current());
+        w.land_restart_stage(shaman_managed_client::RestartStage::ReadingEnvironment);
+    }),
+    // Reconnect overlay reading "Restarting Shaman…" with no grace while replacing the Server.
+    ("restarting", |w| {
+        working(w, Platform::current());
+        w.land_restart_stage(shaman_managed_client::RestartStage::Restarting);
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed

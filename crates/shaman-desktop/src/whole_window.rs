@@ -214,6 +214,14 @@ impl Window {
                 self.land_shell_environment(outcome);
                 return;
             }
+            StartEvent::RestartStage(stage) => {
+                self.land_restart_stage(stage);
+                return;
+            }
+            StartEvent::RestartFailed(failure) => {
+                self.land_restart_failed(failure);
+                return;
+            }
             // What the Server says lands in the model however the window stands, and its first answer and Settings
             // attach a window that is starting.
             StartEvent::Handed(handed) => {
@@ -275,6 +283,8 @@ impl Window {
             | StartEvent::Running(_)
             | StartEvent::ServerLog(_)
             | StartEvent::ShellEnvironment(_)
+            | StartEvent::RestartStage(_)
+            | StartEvent::RestartFailed(_)
             | StartEvent::Handed(_) => {}
         }
     }

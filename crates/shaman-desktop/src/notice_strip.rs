@@ -49,6 +49,9 @@ pub(crate) enum StripNoticeId {
 pub(crate) enum NoticeAction {
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
+    /// Opens the "Restart server" confirmation dialog (offered on the
+    /// shell-environment notice once the reader has fixed their profile).
+    RestartServer,
     /// A test action that records its press.
     #[cfg(test)]
     Custom {
@@ -61,6 +64,7 @@ impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
             NoticeAction::ShowLog => "Show log",
+            NoticeAction::RestartServer => crate::restart::TITLE,
             #[cfg(test)]
             NoticeAction::Custom { label, .. } => label,
         }
@@ -179,10 +183,10 @@ impl Window {
 
     /// Updates the notice strip for the outcome of a shell environment read.
     ///
-    /// A read that fell short raises one warning notice in the strip, replacing any earlier
-    /// shell-environment notice; a clean or skipped read raises nothing and withdraws any prior
-    /// shell-environment notice. Issue #889 wires the "Restart server" action onto this notice
-    /// once the Restart command exists.
+    /// A read that fell short raises one warning notice in the strip carrying
+    /// "Restart server", replacing any earlier shell-environment notice; a clean
+    /// or skipped read raises nothing and withdraws any prior shell-environment
+    /// notice.
     pub(crate) fn land_shell_environment(&mut self, outcome: crate::shell_env::ShellEnvOutcome) {
         match outcome.notice_text() {
             Some(text) => {
@@ -193,7 +197,7 @@ impl Window {
                     id: StripNoticeId::ShellEnvironment(id),
                     severity: NoticeSeverity::Warning,
                     text,
-                    action: None,
+                    action: Some(NoticeAction::RestartServer),
                 });
             }
             None => {
@@ -221,6 +225,7 @@ impl Window {
         };
         match action {
             NoticeAction::ShowLog => self.reveal_server_log(tx),
+            NoticeAction::RestartServer => self.open_restart_dialog(),
             #[cfg(test)]
             NoticeAction::Custom { id, .. } => self.notices.triggered.push(id),
         }

@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use shaman_client_runtime::RuntimeTimings;
 use shaman_managed_client::{
-    AnotherRelease, ConnectStage, ManagedClient, ManagedClientConfig, StartupError, StartupFailure,
-    StoppedDuringLaunch,
+    AnotherRelease, ConnectStage, ManagedClient, ManagedClientConfig, RestartStage, StartupError,
+    StartupFailure, StoppedDuringLaunch,
 };
 use tokio::sync::mpsc;
 
@@ -105,6 +105,11 @@ pub enum StartEvent {
     ServerLog(PathBuf),
     /// Outcome of reading the user's shell environment before launching or replacing a Server.
     ShellEnvironment(ShellEnvOutcome),
+    /// How far a requested Restart has come: reading the shell's environment (dialog button busy) or stopping and
+    /// launching the replacement ("Restarting Shaman…" overlay standing with no grace).
+    RestartStage(RestartStage),
+    /// A requested Restart did not finish before a successor became ready.
+    RestartFailed(StartFailure),
     /// An event the run hands the window, to be taken and answered through the route [`StartEvent::Running`] brought.
     Handed(Box<Handed>),
 }
@@ -124,6 +129,13 @@ impl std::fmt::Debug for StartEvent {
             StartEvent::ShellEnvironment(outcome) => formatter
                 .debug_tuple("ShellEnvironment")
                 .field(outcome)
+                .finish(),
+            StartEvent::RestartStage(stage) => {
+                formatter.debug_tuple("RestartStage").field(stage).finish()
+            }
+            StartEvent::RestartFailed(failure) => formatter
+                .debug_tuple("RestartFailed")
+                .field(failure)
                 .finish(),
             StartEvent::Handed(handed) => formatter
                 .debug_tuple("Handed")
@@ -231,6 +243,9 @@ pub(crate) fn of_connect(error: &anyhow::Error, client: &ManagedClientConfig) ->
 pub enum StartRequest {
     /// Start afresh, as "Try again" and "Start server" ask. One already attached is not started again.
     Start,
+    /// Restart this machine's Server as a replacement: read the shell's environment while the old Server still serves,
+    /// stop it as a replacement, and launch the carried `shaman` at once.
+    Restart,
 }
 
 /// Where a window asks the process's start for a start: the sender Rune's state keeps.
@@ -302,40 +317,75 @@ impl ServerStart {
     }
 }
 
-/// Starts at once, and again at each request while none is attached, until the window's requests end.
+/// Starts at once, and again at each `Start` request while none is attached, and carries out each `Restart` request
+/// while attached, until the window's requests end.
 async fn serve(
     config: Result<StartConfig, anyhow::Error>,
     mut requests: ReceivedRequests,
     land: Land,
 ) {
-    let mut attached: Option<tokio::task::JoinHandle<()>> = None;
-    loop {
-        if attached.as_ref().is_none_or(|task| task.is_finished()) {
-            attached = match &config {
-                Ok(config) => match attach(config, land.clone()).await {
-                    // The client that has just attached is the run's, which lasts until the window ends it, the
-                    // start fails, or the Server leaves it nothing to draw from.
-                    Ok(client) => Some(tokio::spawn(crate::run::run(
-                        client,
-                        config.clone(),
-                        land.clone(),
-                    ))),
-                    Err(ended) => {
-                        land(ended);
-                        None
-                    }
-                },
-                Err(error) => {
-                    land(StartEvent::Failed(StartFailure::unconfigured(error)));
-                    None
+    let mut attached = start_once(&config, &land).await;
+    while let Some(request) = requests.0.recv().await {
+        match request {
+            StartRequest::Start => {
+                if attached.as_ref().is_none_or(|task| task.is_finished()) {
+                    attached = start_once(&config, &land).await;
                 }
-            };
-        }
-        match requests.0.recv().await {
-            Some(StartRequest::Start) => {}
-            None => return,
+            }
+            StartRequest::Restart => {
+                if attached.as_ref().is_some_and(|task| !task.is_finished())
+                    && let Ok(config) = &config
+                    && let Err(ended) = restart(config, land.clone()).await
+                {
+                    land(ended);
+                }
+            }
         }
     }
+}
+
+async fn start_once(
+    config: &Result<StartConfig, anyhow::Error>,
+    land: &Land,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match config {
+        Ok(config) => match attach(config, land.clone()).await {
+            // The client that has just attached is the run's, which lasts until the window ends it, the
+            // start fails, or the Server leaves it nothing to draw from.
+            Ok(client) => Some(tokio::spawn(crate::run::run(
+                client,
+                config.clone(),
+                land.clone(),
+            ))),
+            Err(ended) => {
+                land(ended);
+                None
+            }
+        },
+        Err(error) => {
+            land(StartEvent::Failed(StartFailure::unconfigured(error)));
+            None
+        }
+    }
+}
+
+/// Builds the [`ManagedClientConfig`] used for a launch or replacement, attaching the shell-environment reader on Unix.
+fn client_for_launch(config: &StartConfig, land: &Land) -> ManagedClientConfig {
+    #[cfg_attr(
+        not(unix),
+        allow(unused_mut, reason = "only Unix attaches a shell environment source")
+    )]
+    let mut client = config.client.clone();
+    #[cfg(unix)]
+    if let Some(shell_env) = &config.shell_env {
+        let report_land = land.clone();
+        client = client.with_server_environment_source(Arc::new(
+            crate::shell_env::DesktopShellEnvironment::new(shell_env.clone(), move |outcome| {
+                report_land(StartEvent::ShellEnvironment(outcome));
+            }),
+        ));
+    }
+    client
 }
 
 /// One start: the Channel's Server attached to, started first where none is ready, its stages landed as the connect
@@ -352,25 +402,37 @@ pub async fn attach(config: &StartConfig, land: Land) -> Result<ManagedClient, S
             Some(&config.client),
         )));
     }
-    #[cfg_attr(
-        not(unix),
-        allow(unused_mut, reason = "only Unix attaches a shell environment source")
-    )]
-    let mut client = config.client.clone();
-    #[cfg(unix)]
-    if let Some(shell_env) = &config.shell_env {
-        let report_land = land.clone();
-        client = client.with_server_environment_source(Arc::new(
-            crate::shell_env::DesktopShellEnvironment::new(shell_env.clone(), move |outcome| {
-                report_land(StartEvent::ShellEnvironment(outcome));
-            }),
-        ));
-    }
+    let client = client_for_launch(config, &land);
     ManagedClient::connect_reporting(client, |stage| {
         land(StartEvent::Stage(stage));
     })
     .await
     .map_err(|error| of_connect(&error, &config.client))
+}
+
+/// One Restart: reads the shell's environment while the old Server still serves, stops it as a replacement, and
+/// launches the carried `shaman` at once, landing each [`RestartStage`] as it is reached.
+pub async fn restart(config: &StartConfig, land: Land) -> Result<(), StartEvent> {
+    if !config.carried.is_file() {
+        let cause = Cause::Missing {
+            carried: config.carried.clone(),
+        };
+        return Err(StartEvent::RestartFailed(StartFailure::new(
+            cause,
+            None,
+            Some(&config.client),
+        )));
+    }
+    let client = client_for_launch(config, &land);
+    shaman_managed_client::restart_server(&client, |stage| {
+        land(StartEvent::RestartStage(stage));
+    })
+    .await
+    .map(|_| ())
+    .map_err(|error| match of_connect(&error, &config.client) {
+        StartEvent::Failed(failure) => StartEvent::RestartFailed(failure),
+        other => other,
+    })
 }
 
 #[cfg(test)]
@@ -473,5 +535,33 @@ mod tests {
         let failure = StartFailure::new(Cause::Unexplained, None, Some(&client));
         assert_eq!(failure.log, Some(client.server_log_path()));
         assert_eq!(failure.log_tail.as_deref(), Some("the server said this"));
+    }
+
+    #[test]
+    fn a_restart_with_a_missing_carried_shaman_fails_without_reporting_stages() {
+        let state = tempfile::tempdir().unwrap();
+        let client = ManagedClientConfig::new(state.path(), "issue-889-missing").unwrap();
+        let carried = state.path().join("no-shaman-here");
+        let config = StartConfig::new(client, &carried);
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stages_for_land = Arc::clone(&stages);
+        let ended = runtime
+            .block_on(restart(
+                &config,
+                Arc::new(move |event| {
+                    stages_for_land.lock().unwrap().push(format!("{event:?}"));
+                }),
+            ))
+            .err()
+            .expect("nothing to restart");
+        let StartEvent::RestartFailed(failure) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(failure.cause, Cause::Missing { carried });
+        assert!(stages.lock().unwrap().is_empty());
     }
 }

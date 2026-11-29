@@ -22,7 +22,9 @@ use crate::run::Replier;
 use crate::start::StartRequests;
 use crate::theme::{self, Theme};
 use crate::whole_window::{self, ServerStanding, Timings};
-use crate::{aside, band, diff_sheet, icons, notice_strip, reconnect, sessions, transcript};
+use crate::{
+    aside, band, diff_sheet, icons, notice_strip, reconnect, restart, sessions, transcript,
+};
 
 /// The band's height, in points: the height of Rune's split view's bands, above the Sidebar and above the main view
 /// and the Aside, which a whole-window state's band keeps too. On macOS the traffic lights are centred in it.
@@ -116,6 +118,13 @@ pub(crate) struct Window {
     pub(crate) aside_state: aside::AsideState,
     /// Focus tracking for the Subagent Picker and Subagent bar.
     pub(crate) subagent_focus: crate::subagent::SubagentFocus,
+    /// The "Restart server" confirmation dialog, when open.
+    pub(crate) restart_dialog: Option<restart::RestartDialog>,
+    /// True once a Restart has moved past reading the shell and is replacing this machine's Server: stands the
+    /// reconnect overlay immediately with no grace, reading "Restarting Shaman…".
+    pub(crate) restarting_server: bool,
+    /// Failure from a Restart that failed after stopping the old Server while the overlay stands.
+    pub(crate) restart_overlay_error: Option<crate::start::StartFailure>,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -202,6 +211,9 @@ impl Window {
             aside_focused: false,
             aside_state: aside::AsideState::default(),
             subagent_focus: crate::subagent::SubagentFocus::default(),
+            restart_dialog: None,
+            restarting_server: false,
+            restart_overlay_error: None,
         }
     }
 
@@ -317,6 +329,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .on_key_preview(|window: &mut Window, ev, _| {
             if !matches!(window.server, ServerStanding::Attached)
                 || window.reconnect_overlay_open()
+                || window.restart_dialog.is_some()
                 || window.model.diff_sheet().is_some()
             {
                 return false;
@@ -343,6 +356,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             );
             diff_sheet::view(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
+            restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
