@@ -13,9 +13,10 @@
 //! What the model's entrance takes as the runtime hands it is translated once, by
 //! [`shaman_client_runtime::taking::model_event`]. The rest is the window's, as it is any Client's that drives the
 //! model's entrance: a listing into the Sidebar's listing the model holds, a stream that ended into a new subscription,
-//! a lifecycle event's Session catalog into that listing. What the model does not hold yet the window leaves: the
-//! opening's loading state, the Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows
-//! on are the TUI's still, and the first window draws none of them.
+//! a lifecycle event's Session catalog into that listing. When a Session on its way open says it is loading is a
+//! presentation clock's, which each Client keeps: the window's is `transcript::poll`. What the model does not hold yet
+//! the window leaves: the Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows on are
+//! the TUI's still, and the window draws none of them.
 //!
 //! The composer's text, caret and selection are the window's own; the draft it edits is the model's, kept under the
 //! Session in view. Each edit is handed to that draft as it is made, and the composer shows that draft afresh whenever
@@ -277,6 +278,13 @@ impl Window {
             self.composer = TextEdit::new(text);
             self.composing = Some(key);
         }
+    }
+
+    /// Applies `event`, one of the reader's acts, to the model and replies with what it owes, at once, as any act is
+    /// replied to.
+    pub(crate) fn apply_and_reply(&mut self, event: ClientEvent) {
+        let applied = self.apply(event);
+        self.reply(owed::owed(applied));
     }
 
     /// Sends the draft of the Session in view to it as a Prompt, as Return asks. The model takes the draft as it sends

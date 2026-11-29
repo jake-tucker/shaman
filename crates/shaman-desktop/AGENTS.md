@@ -82,9 +82,10 @@ Server on any Channel is attached to, started or replaced.
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. What a scene's Server would
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
-`open`); `sessions` and `transcript` are the first window's scenes, and each layout of the panes is one (`landing`,
-`band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
-open with its header in the band. The OS's form (light or dark) is
+`open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
+(`fold-shut`, `fold-open`, `group-open`, `opening-loading`, `opening-failed`), and each layout of the panes is one
+(`landing`, `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing
+a Session open with its header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
@@ -175,8 +176,9 @@ its frames.
 [`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act
 asks; its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window
 draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
-Transcript as the rows the model keeps, one a unit with a key and a revision, and the composer over the model's draft
-for the Session in view ([`src/transcript.rs`](src/transcript.rs)). They stand in the window's three panes
+Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn Fold standing open, which is
+one row with the work it opens onto, and the composer over the model's draft for the Session in view
+([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). They stand in the window's three panes
 ([`src/layout.rs`](src/layout.rs)), on Rune's `SplitView`: the Sidebar, the main view under the band, which holds the
 open Session's header from the model ([`src/band.rs`](src/band.rs)), and the Aside ([`src/aside.rs`](src/aside.rs)).
 What the window opens with, its frame, both panes' widths, which show and the form it paints in, is one value made by
@@ -214,9 +216,11 @@ it does not take, so a run it cannot honour fails rather than passing by running
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
-  revealing a file, the clipboard, the OS's light or dark appearance (read for "system", and forced on the native
-  frame for a pinned form), quitting, and what the OS says of the path the app runs from are there (`Services` holds
-  the ones a window reaches); Notifications, files dropped in and opening a link join them. What the OS says of a
+  revealing a file, the clipboard, opening a link in the system's browser, the OS's light or dark appearance (read for
+  "system", and forced on the native frame for a pinned form), quitting, and what the OS says of the path the app runs
+  from are there (`Services` holds the ones a window reaches); Notifications and files dropped in join them. A menu a
+  secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
+  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`). What the OS says of a
   path is only read, so its stand-in, `PosedPaths`, answers as a test poses it and records nothing.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window, its
   model among it. The process holds only what there is one of however many windows are open, such as the Server's

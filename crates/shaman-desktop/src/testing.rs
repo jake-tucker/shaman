@@ -118,10 +118,36 @@ pub(crate) fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
     find(rt, key).unwrap_or_else(|| panic!("no element keyed {key:?}"))
 }
 
+/// What the element keyed `key` says: its own text, or where it holds none of its own, as a Message's Markdown does,
+/// the texts drawn within it, in the order drawn, a line apart.
 pub(crate) fn text_of(rt: &Runtime<Window>, key: &str) -> String {
-    element(rt, key)
-        .text
-        .unwrap_or_else(|| panic!("{key:?} holds no text"))
+    find(rt, key).unwrap_or_else(|| panic!("no element keyed {key:?}"));
+    said_by(rt, key).unwrap_or_else(|| panic!("{key:?} holds no text"))
+}
+
+/// What the element keyed `key` says, as [`text_of`] reads it, where it is drawn and says anything.
+pub(crate) fn said_by(rt: &Runtime<Window>, key: &str) -> Option<String> {
+    let elements = rt.elements();
+    let at = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key) && !e.exiting)?;
+    if let Some(text) = &elements[at].text {
+        return Some(text.clone());
+    }
+    let within = |mut index: usize| {
+        while let Some(parent) = elements[index].parent {
+            if parent == at {
+                return true;
+            }
+            index = parent;
+        }
+        false
+    };
+    let texts = (0..elements.len())
+        .filter(|&index| within(index) && !elements[index].exiting)
+        .filter_map(|index| elements[index].text.clone())
+        .collect::<Vec<_>>();
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 pub(crate) fn press(rt: &mut Runtime<Window>, key: &str) {

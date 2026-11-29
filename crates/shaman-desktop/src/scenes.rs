@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SidebarVisibility};
 
@@ -78,6 +79,41 @@ pub(crate) const SCENES: &[Scene] = &[
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
         fixtures::conversation(&mut snapshot, 3);
         fixtures::open(w, snapshot);
+    }),
+    // A settled Turn's work behind its fold, between its Prompt and its answer.
+    ("fold-shut", |w| {
+        worked(w);
+    }),
+    // That fold open onto its work, a Group of a Tool Call, a command and an edit.
+    ("fold-open", |w| {
+        let turn = worked(w);
+        w.toggle_turn(turn);
+    }),
+    // A Turn still working, its work unfolded, its Group open onto a command done and one running.
+    ("group-open", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::worked(&mut snapshot);
+        let (_, [built, _]) = fixtures::still_working(&mut snapshot);
+        fixtures::open(w, snapshot);
+        w.press_group(built, true);
+    }),
+    // A Session on its way open past its quiet time: the band names it from the listing, the main view says so.
+    ("opening-loading", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let route = on_its_way(w, &open);
+        w.on_its_way = Some(crate::transcript::OnItsWay::shown(route));
+    }),
+    // A Session that failed to open: an error row with "Try again".
+    ("opening-failed", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        on_its_way(w, &open);
+        let _ = w.model.apply(ClientEvent::SessionAttachFailed(
+            shaman_client_model::session::AttachFailure::other("The session could not be read"),
+        ));
     }),
     // The first half second of a start: the band alone.
     ("opening", |w| {
@@ -198,6 +234,38 @@ pub(crate) const TITLES: [&str; 4] = [
     "Hand the start's client to the runtime",
     "Measure a frame",
 ];
+
+/// Attached, laid out for this build's platform, with the first listed Session open holding a Turn that worked for 48
+/// seconds and settled, after a Turn of conversation; answers that Turn.
+fn worked(window: &mut Window) -> shaman_protocol::TurnId {
+    attached(window, Platform::current());
+    let open = listed(window);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    fixtures::conversation(&mut snapshot, 1);
+    // The conversation's last Turn still streams; it settles before the Turn that worked begins.
+    let streaming = snapshot.turns.last_mut().expect("a Turn stands");
+    streaming.status = shaman_protocol::TurnStatus::Completed;
+    streaming.settled_at = streaming.started_at;
+    for message in &mut snapshot.messages {
+        message.status = shaman_protocol::MessageStatus::Completed;
+    }
+    let (turn, _) = fixtures::worked(&mut snapshot);
+    snapshot.session.status = shaman_protocol::SessionStatus::Idle;
+    fixtures::open(window, snapshot);
+    turn
+}
+
+/// The window carried into `session`, as the reader pressing its row does, and nothing of it read yet; answers where.
+fn on_its_way(
+    window: &mut Window,
+    session: &shaman_protocol::Session,
+) -> shaman_protocol::SessionReference {
+    let route = window.model.in_outlook(session.id);
+    let _ = window
+        .model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(route.clone())));
+    route
+}
 
 /// Lists a Session for each of [`TITLES`], answering the first.
 fn listed(window: &mut Window) -> shaman_protocol::Session {

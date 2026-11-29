@@ -5,12 +5,12 @@ use std::path::PathBuf;
 
 use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
 use shaman_protocol::{
-    AppearanceMode, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision,
-    CheckoutStateChanged, CheckoutSummary, EffectiveSettings, ExecutionDirectory, Message,
-    MessageId, MessageRole, MessageStatus, ModelAvailability, Outlook, RepositoryId, Session,
-    SessionId, SessionListItem, SessionRevision, SessionSnapshot, SessionStatus, SessionSummary,
-    SessionTimestamp, SettingsSnapshot, SourceControlAvailability, TranscriptItem, Turn, TurnId,
-    TurnStatus, Workspace,
+    Activity, ActivityId, ActivityStatus, AppearanceMode, CheckoutAssociation, CheckoutId,
+    CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, EffectiveSettings,
+    ExecutionDirectory, FileChange, Message, MessageId, MessageRole, MessageStatus,
+    ModelAvailability, Outlook, RepositoryId, Session, SessionId, SessionListItem, SessionRevision,
+    SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot,
+    SourceControlAvailability, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
 
 use crate::model::moment;
@@ -135,6 +135,127 @@ pub(crate) fn say(
         .transcript
         .push(TranscriptItem::Message { message_id: id });
     id
+}
+
+/// Puts `activity` at the foot of `snapshot`'s Transcript.
+pub(crate) fn act(snapshot: &mut SessionSnapshot, activity: Activity) -> ActivityId {
+    let id = activity.id();
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id: id });
+    snapshot.activities.push(activity);
+    id
+}
+
+/// A command of `turn_id`'s that ran `command` and stands at `status`.
+pub(crate) fn command(turn_id: TurnId, command: &str, status: ActivityStatus) -> Activity {
+    Activity::Command {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        command: command.to_owned(),
+        cwd: None,
+        output: format!("{command}\n   Compiling shaman-desktop\n    Finished in 1.2s"),
+        output_truncated: false,
+        exit_status: (status != ActivityStatus::Active).then_some(0),
+    }
+}
+
+/// A Tool Call of `turn_id`'s, of the Tool `name` given `input`, settled.
+pub(crate) fn tool_call(turn_id: TurnId, name: &str, input: &str) -> Activity {
+    Activity::ToolCall {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        name: name.to_owned(),
+        server: None,
+        input: input.to_owned(),
+        input_truncated: false,
+        output: "Read 120 lines".to_owned(),
+        output_truncated: false,
+        omitted_parts: 0,
+        pictures: Vec::new(),
+    }
+}
+
+/// A File Change of `turn_id`'s editing the file `file` in the fixtures' Workspace, settled.
+pub(crate) fn edit(turn_id: TurnId, file: &str) -> Activity {
+    Activity::FileChange {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: workspace().join(file),
+            moved_to: None,
+        }],
+        diff_summary: None,
+    }
+}
+
+/// A Turn that settled after 48 seconds of work, put at the foot of `snapshot`: its Prompt, a Tool Call, a command
+/// and an edit, then its answer in Markdown with a link. Answers the Turn and its work, in the order done.
+pub(crate) fn worked(snapshot: &mut SessionSnapshot) -> (TurnId, [ActivityId; 3]) {
+    let mut settled = turn(TurnStatus::Completed);
+    settled.started_at = Some(SessionTimestamp(1_000));
+    settled.settled_at = Some(SessionTimestamp(49_000));
+    say(
+        snapshot,
+        settled.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Fold the Turn's work away",
+    );
+    let work = [
+        act(
+            snapshot,
+            tool_call(settled.id, "read_file", "src/transcript.rs"),
+        ),
+        act(
+            snapshot,
+            command(settled.id, "cargo test", ActivityStatus::Completed),
+        ),
+        act(snapshot, edit(settled.id, "src/transcript.rs")),
+    ];
+    say(
+        snapshot,
+        settled.id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "The work now stands behind its **fold**. Its spring glides.\n\n[Rune](https://example.com/rune)",
+    );
+    snapshot.turns.push(settled);
+    (settled_id(snapshot), work)
+}
+
+/// The latest Turn of `snapshot`.
+fn settled_id(snapshot: &SessionSnapshot) -> TurnId {
+    snapshot.turns.last().expect("a Turn stands").id
+}
+
+/// A Turn still working, put at the foot of `snapshot`: its Prompt, then a Group of a command done and one running.
+/// Answers the Turn and its two commands.
+pub(crate) fn still_working(snapshot: &mut SessionSnapshot) -> (TurnId, [ActivityId; 2]) {
+    let working = turn(TurnStatus::Active);
+    say(
+        snapshot,
+        working.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Build it and test it",
+    );
+    let work = [
+        act(
+            snapshot,
+            command(working.id, "cargo build", ActivityStatus::Completed),
+        ),
+        act(
+            snapshot,
+            command(working.id, "cargo test", ActivityStatus::Active),
+        ),
+    ];
+    snapshot.turns.push(working);
+    snapshot.session.status = SessionStatus::Active;
+    (settled_id(snapshot), work)
 }
 
 /// A conversation of `turns` settled Turns, each a question and its answer, and one more whose answer is still

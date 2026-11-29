@@ -76,10 +76,6 @@ pub(crate) struct Styles {
     )]
     pub(crate) syntax: SyntaxTheme,
     /// How a Message's Markdown is drawn, derived from the kit.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Transcript, still to come, draws Markdown")
-    )]
     pub(crate) markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
     #[cfg_attr(

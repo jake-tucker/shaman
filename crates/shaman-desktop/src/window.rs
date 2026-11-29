@@ -75,6 +75,9 @@ pub(crate) struct Window {
     pub(crate) composer: TextEdit,
     /// Whose draft the composer shows: the Session in view as the composer last showed or handed over its draft.
     pub(crate) composing: Option<DraftKey>,
+    /// The Session the main view is carried into while it is on its way open, and whether it has been for long
+    /// enough to say so.
+    pub(crate) on_its_way: Option<transcript::OnItsWay>,
 }
 
 impl Window {
@@ -122,6 +125,7 @@ impl Window {
             replier: None,
             composer: TextEdit::new(""),
             composing: None,
+            on_its_way: None,
         }
     }
 
@@ -169,10 +173,12 @@ pub(crate) fn app(window: Window) -> App<Window> {
 }
 
 /// What the window does at the start of every frame, and again after any handler that changed its state: takes note of
-/// what the reader did to the panes, then waits on what a whole-window state waits on.
+/// what the reader did to the panes, then waits on what a whole-window state waits on and on a Session on its way open.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.panes.settle();
-    whole_window::poll(window, clock, tx)
+    let whole = whole_window::poll(window, clock, tx);
+    let opening = transcript::poll(window, clock, tx);
+    whole || opening
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.
@@ -215,7 +221,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             let version = styles_version(window.theme, form);
             root.child(panes(
                 window,
-                kit,
+                &styles,
                 controls,
                 version,
                 cx.is_reduced_motion(),
@@ -254,17 +260,18 @@ fn whole_window_band(kit: &rune_kit::Kit, controls: Controls) -> El {
 /// drawn in.
 fn panes(
     window: &Window,
-    kit: &rune_kit::Kit,
+    styles: &theme::Styles,
     controls: Controls,
     version: u64,
     reduced_motion: bool,
 ) -> El {
+    let kit = &styles.kit;
     let main = row()
         .key("main")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(transcript::view(window, kit, version));
+        .child(transcript::view(window, styles, version));
     SplitView::new(main)
         .sidebar(
             &window.panes.sidebar,

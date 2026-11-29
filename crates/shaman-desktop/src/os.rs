@@ -3,9 +3,9 @@
 //! A headless test cannot reach what an OS does with a request, so each service the app calls is a trait here with
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
-//! the App icon handed to Rune, revealing a file, writing to the clipboard, the OS's light or dark appearance,
-//! quitting, and what the OS says of the path the app runs from are here; posting and withdrawing a Notification, a
-//! file dropped in and opening a link follow them as the app reaches them. What the OS says of a path is only read,
+//! the App icon handed to Rune, revealing a file, writing to the clipboard, opening a link, the OS's light or dark
+//! appearance, quitting, and what the OS says of the path the app runs from are here; posting and withdrawing a
+//! Notification and a file dropped in follow them as the app reaches them. What the OS says of a path is only read,
 //! never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and records nothing.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
@@ -25,6 +25,7 @@ use crate::theme::Form;
 pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
     pub(crate) clipboard: Box<dyn Clipboard>,
+    pub(crate) links: Box<dyn OpenLink>,
     pub(crate) appearance: Box<dyn Appearance>,
     pub(crate) quit: Box<dyn Quit>,
 }
@@ -35,6 +36,7 @@ impl Services {
         Services {
             files: Box::new(RuneFiles),
             clipboard: Box::new(RuneClipboard),
+            links: Box::new(RuneLinks),
             appearance: Box::new(RuneAppearance),
             quit: Box::new(RuneQuit),
         }
@@ -49,17 +51,20 @@ impl Services {
     pub(crate) fn recording() -> (Services, Recorded) {
         let files = RecordingFiles::default();
         let clipboard = RecordingClipboard::default();
+        let links = RecordingLinks::default();
         let appearance = RecordingAppearance::default();
         let quit = RecordingQuit::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             copied: clipboard.copied.clone(),
+            opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
         };
         let services = Services {
             files: Box::new(files),
             clipboard: Box::new(clipboard),
+            links: Box::new(links),
             appearance: Box::new(appearance),
             quit: Box::new(quit),
         };
@@ -77,6 +82,13 @@ pub(crate) trait RevealFile {
 /// Writing text to the system's clipboard, as "Copy details" does.
 pub(crate) trait Clipboard {
     fn copy(&mut self, tx: &mut Tx, text: String);
+}
+
+/// Opening a link in the system's browser, as one followed in a Message does.
+pub(crate) trait OpenLink {
+    /// Asks for `url` to be opened by the system's own handler for it once the handler's frame is done: the browser
+    /// for `http:` and `https:`, the mail app for `mailto:`. A link of any other scheme opens nothing.
+    fn open(&mut self, tx: &mut Tx, url: &str);
 }
 
 /// Quitting the app, as a whole-window state's "Quit" does.
@@ -140,6 +152,18 @@ impl Quit for RuneQuit {
     }
 }
 
+/// Links as Rune opens them, through the OS once the frame is done: `NSWorkspace` on macOS, `ShellExecuteW` on
+/// Windows and the desktop portal on Linux.
+struct RuneLinks;
+
+impl OpenLink for RuneLinks {
+    fn open(&mut self, tx: &mut Tx, url: &str) {
+        // Rune refuses a link of any scheme but `http:`, `https:` and `mailto:` here, and opens nothing for it: an
+        // Agent's link to anything else is not the browser's to follow.
+        let _ = tx.open_url(url);
+    }
+}
+
 /// The clipboard as Rune writes it, once the handler is done.
 struct RuneClipboard;
 
@@ -158,6 +182,8 @@ impl Clipboard for RuneClipboard {
 pub(crate) struct Recorded {
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
+    /// Every link asked to be opened, in order.
+    pub(crate) opened: Rc<RefCell<Vec<String>>>,
     /// Every form forced on the native frame and every read of the OS's appearance, in order.
     pub(crate) forced_or_read: Rc<RefCell<Vec<Asked>>>,
     /// How many times the app was asked to quit.
@@ -220,6 +246,19 @@ struct RecordingClipboard {
 impl Clipboard for RecordingClipboard {
     fn copy(&mut self, _: &mut Tx, text: String) {
         self.copied.borrow_mut().push(text);
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingLinks {
+    opened: Rc<RefCell<Vec<String>>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl OpenLink for RecordingLinks {
+    fn open(&mut self, _: &mut Tx, url: &str) {
+        self.opened.borrow_mut().push(url.to_owned());
     }
 }
 

@@ -393,7 +393,7 @@ fn workspace(holder: &tempfile::TempDir) -> PathBuf {
 
 /// The text drawn in the row keyed `row`, if it is drawn.
 fn row_text(rt: &Runtime<Window>, row: &str) -> Option<String> {
-    find(rt, &crate::transcript::text_key(row)).and_then(|element| element.text)
+    crate::testing::said_by(rt, &crate::transcript::text_key(row))
 }
 
 /// The key of the row of the open Session's Transcript whose unit is a Message saying `said`, as the model holds it.

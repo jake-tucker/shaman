@@ -66,11 +66,21 @@ fn header(window: &Window, kit: &Kit) -> El {
                 .color(kit.c.text_base),
         );
     }
-    // On its way, or failed to open, as the main view beneath says: the band names nothing it cannot read now, and
-    // is not named itself.
+    // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
+    // gives it, and nothing it cannot read yet.
     match window.model.session_header() {
         Some(header) if open.opening_error().is_none() => session(line, &header, kit),
-        _ => line,
+        _ => match window.model.listed_title() {
+            Some(title) => line.child(
+                text(title)
+                    .key("band-title")
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .min_w(0.0),
+            ),
+            None => line,
+        },
     }
 }
 

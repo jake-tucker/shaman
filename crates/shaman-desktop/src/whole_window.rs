@@ -74,12 +74,16 @@ pub(crate) struct Timings {
     /// How long a start draws nothing but the band before saying it is starting, since attaching to a running
     /// Server takes milliseconds.
     pub(crate) quiet_start: Duration,
+    /// How long a Session on its way open leaves the main view blank before saying it is loading, since one read
+    /// from this machine's Server lands in milliseconds.
+    pub(crate) quiet_opening: Duration,
 }
 
 impl Default for Timings {
     fn default() -> Timings {
         Timings {
             quiet_start: Duration::from_millis(500),
+            quiet_opening: Duration::from_millis(300),
         }
     }
 }
