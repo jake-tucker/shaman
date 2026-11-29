@@ -8,6 +8,7 @@ use shaman_client_model::worktree_picker::{
 
 use super::{DialogFrame, badge, bare, chord, dialog, list_step};
 use crate::icons;
+use crate::platform::Platform;
 use crate::window::Window;
 
 /// What the Worktree Selector dialog is titled.
@@ -142,9 +143,6 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             );
         }
 
-        let can_remove = !reading.removing && reading.blocked.is_none() && !reading.requires_force;
-        let can_force = !reading.removing && reading.blocked.is_none();
-
         let footer = row()
             .key("worktree-removal-footer")
             .w_full()
@@ -171,7 +169,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .disabled(!can_force)
+                    .disabled(!reading.can_force_remove)
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(true))
                     .build(kit)
                     .key("worktree-removal-force"),
@@ -180,7 +178,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 Button::new(REMOVE)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .disabled(!can_remove)
+                    .disabled(!reading.can_remove)
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(false))
                     .build(kit)
                     .key("worktree-removal-remove"),
@@ -447,15 +445,7 @@ fn removal_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     if chord(window, ev, "mod+d") || (ev.key == Key::Enter && bare(ev.mods)) {
-        let requires_force = window
-            .model
-            .worktree_picker()
-            .removal
-            .as_ref()
-            .is_some_and(|preview| preview.inspection.requires_force());
-        if !requires_force {
-            window.confirm_worktree_removal(false);
-        }
+        window.confirm_worktree_removal(false);
         return true;
     }
     false
@@ -483,10 +473,14 @@ impl Window {
 
     /// Confirms removal of the previewed linked Worktree (ordinary or forced).
     pub(crate) fn confirm_worktree_removal(&mut self, force: bool) {
+        let force_hint = match self.platform {
+            Platform::Mac => " (⇧⌘D)",
+            Platform::Windows | Platform::Linux => " (Ctrl+Shift+D)",
+        };
         if let Some(ask) = self
             .model
             .worktree_picker_mut()
-            .request_removal(force, FORCE_REMOVE)
+            .request_removal(force, force_hint)
         {
             self.dispatch_worktree_removal(ask);
         }

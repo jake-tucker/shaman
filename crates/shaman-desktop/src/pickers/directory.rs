@@ -34,7 +34,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .disabled(!browser.can_go_up())
         .on_press(Window::directory_browser_up)
         .build(kit)
-        .key("directory-browser-up");
+        .key("directory-browser-up")
+        .preserve_focus_on_press(true);
 
     let path_field = text_input(&window.pickers.browser_path, kit.ty.body)
         .key("directory-browser-path")
@@ -469,6 +470,7 @@ impl Window {
     /// Single press on a tree row: focuses it and toggles it open or closed.
     pub(super) fn directory_browser_press_row(&mut self, key: RowKey) {
         let ask = self.model.directory_browser_mut().toggle_row(key);
+        self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
     }
 
@@ -482,18 +484,21 @@ impl Window {
     /// Steps into the focused directory (`→` in tree).
     pub(super) fn directory_browser_enter_focused(&mut self) {
         let ask = self.model.directory_browser_mut().enter_focused();
+        self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
     }
 
     /// Moves focus to the parent directory or closes an open focused directory (`←` in tree).
     pub(super) fn directory_browser_focus_parent(&mut self) {
         let ask = self.model.directory_browser_mut().focus_parent();
+        self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
     }
 
     /// Toggles the focused directory open or closed (`Space` in tree).
     pub(super) fn directory_browser_toggle_focused(&mut self) {
         let ask = self.model.directory_browser_mut().toggle_focused();
+        self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
     }
 

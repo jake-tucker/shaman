@@ -512,12 +512,21 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 /// Keys while the Description editor stands inside the Workspace Picker dialog.
 fn description_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    let saving = window
+        .model
+        .workspace_picker()
+        .description_editor()
+        .is_some_and(|editor| editor.saving);
     if ev.key == Key::Escape {
-        window.cancel_workspace_description();
+        if !saving {
+            window.cancel_workspace_description();
+        }
         return true;
     }
     if ev.key == Key::Enter && bare(ev.mods) {
-        window.save_workspace_description();
+        if !saving {
+            window.save_workspace_description();
+        }
         return true;
     }
     false
@@ -572,6 +581,14 @@ impl Window {
 
     /// Cancels the Description editor unless a save is in flight, returning keys to the search field.
     pub(crate) fn cancel_workspace_description(&mut self) {
+        if self
+            .model
+            .workspace_picker()
+            .description_editor()
+            .is_some_and(|editor| editor.saving)
+        {
+            return;
+        }
         self.model.workspace_picker_mut().cancel_description();
         if !self.model.workspace_picker().description_editor_is_open() {
             let query = self.model.workspace_picker().query().to_owned();

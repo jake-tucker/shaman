@@ -20,8 +20,7 @@ use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ExecutionDirectory, PrepareCheckoutRequest, ProviderId, ResolveWorkspaceRequest, Workspace,
-    WorkspaceId,
+    ExecutionDirectory, PrepareCheckoutRequest, ResolveWorkspaceRequest, Workspace, WorkspaceId,
 };
 
 use crate::composer::keys_of;
@@ -206,7 +205,7 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
 }
 
 /// Replaces `edit`'s text with `text` while keeping its focus flag intact.
-pub(super) fn sync_edit(edit: &mut TextEdit, text: &str) {
+pub(crate) fn sync_edit(edit: &mut TextEdit, text: &str) {
     let focused = edit.focused;
     *edit = TextEdit::new(text);
     edit.focused = focused;
@@ -375,6 +374,14 @@ impl Window {
         if self.refuse_if_unreachable() {
             return;
         }
+        if self.model.open().reference().is_some() {
+            self.model
+                .say("Start a new session before choosing a worktree".to_owned());
+            return;
+        }
+        if self.resolution.resolving_workspace().is_some() {
+            return;
+        }
         self.pickers.workspace_menu = None;
         self.model.workspace_picker_mut().close();
         self.model.directory_browser_mut().close();
@@ -474,11 +481,12 @@ impl Window {
         }
         match choice {
             WorktreeChoice::New => {
-                let provider = self
-                    .model
-                    .landing_agent_selection()
-                    .map(|selection| selection.provider.clone())
-                    .unwrap_or_else(|| ProviderId::new("none"));
+                let Some(provider) = self.model.worktree_provider() else {
+                    self.model
+                        .worktree_picker_mut()
+                        .fail("Choose an agent first".to_owned());
+                    return;
+                };
                 if self.model.landing().new_worktree().is_none() {
                     let source = ExecutionDirectory {
                         path: self.model.landing().source_directory(),
@@ -539,37 +547,13 @@ impl Window {
         self.reply(vec![Ask::Runtime(request)]);
     }
 
-    /// Takes a completed Worktree removal result from the runtime, refreshing the Worktree Selector list when a
-    /// Worktree was removed.
+    /// Takes a completed Worktree removal preview or removal result from the runtime.
     pub(crate) fn take_checkout_removal(
         &mut self,
         request_id: shaman_client_model::worktree_picker::CheckoutRemovalId,
         result: Result<shaman_protocol::RemoveCheckoutResult, String>,
     ) -> Vec<Ask> {
-        let removed = self.model.take_checkout_removal_result(request_id, result);
-        if !removed {
-            return Vec::new();
-        }
-        // Re-resolve the Repository so the Worktree Selector list reflects the removed Worktree.
-        let landing = self.model.landing();
-        let request = ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: None,
-            workspace_id: Some(landing.workspace().id.clone()),
-            base: None,
-            path: landing
-                .execution_directory()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| landing.workspace().path.clone()),
-        };
-        let resolve_id = self
-            .resolution
-            .begin(WorkspaceResolutionSurface::WorktreeList);
-        vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: self.model.outlook().clone(),
-            surface: WorkspaceResolutionSurface::WorktreeList,
-            request_id: resolve_id,
-            request,
-        })]
+        let _ = self.model.take_checkout_removal_result(request_id, result);
+        Vec::new()
     }
 }

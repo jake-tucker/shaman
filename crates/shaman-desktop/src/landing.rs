@@ -549,6 +549,13 @@ impl Window {
         }))
     }
 
+    /// Stands the Landing in `resolved` and updates the Sidebar's current Workspace to match.
+    fn adopt_resolved_landing(&mut self, resolved: ResolvedWorkspace) {
+        self.model.adopt_landing(resolved);
+        let workspace = self.model.landing().workspace().clone();
+        self.model.sidebar_mut().adopt_workspace(workspace);
+    }
+
     /// What a resolution of a Workspace came to, across every surface the desktop window asks for.
     pub(crate) fn take_resolution(
         &mut self,
@@ -561,21 +568,13 @@ impl Window {
         }
         match surface {
             WorkspaceResolutionSurface::Outlook => match result {
-                Ok(resolved) => {
-                    self.model.adopt_landing(resolved);
-                    let workspace = self.model.landing().workspace().clone();
-                    self.model.sidebar_mut().adopt_workspace(workspace);
-                }
+                Ok(resolved) => self.adopt_resolved_landing(resolved),
                 Err(error) => self.model.say(error),
             },
             WorkspaceResolutionSurface::WorkspacePicker => {
                 let chosen = self.resolution.take_chosen_workspace(request_id);
                 match result {
-                    Ok(resolved) => {
-                        self.model.adopt_landing(resolved);
-                        let workspace = self.model.landing().workspace().clone();
-                        self.model.sidebar_mut().adopt_workspace(workspace);
-                    }
+                    Ok(resolved) => self.adopt_resolved_landing(resolved),
                     Err(error) => {
                         let name = chosen.map(|workspace| {
                             self.model
@@ -593,9 +592,7 @@ impl Window {
             }
             WorkspaceResolutionSurface::WorktreeList => match result {
                 Ok(resolved) => {
-                    self.model.adopt_landing(resolved.clone());
-                    let workspace = self.model.landing().workspace().clone();
-                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.adopt_resolved_landing(resolved.clone());
                     self.model.worktree_picker_mut().load(resolved);
                 }
                 Err(error) => self.model.worktree_picker_mut().fail(error),
@@ -603,18 +600,14 @@ impl Window {
             WorkspaceResolutionSurface::WorktreeSelection => match result {
                 Ok(resolved) => {
                     self.model.landing_mut().forget_return();
-                    self.model.adopt_landing(resolved);
-                    let workspace = self.model.landing().workspace().clone();
-                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.adopt_resolved_landing(resolved);
                     self.close_pickers_and_focus_composer();
                 }
                 Err(error) => self.model.worktree_picker_mut().fail(error),
             },
             WorkspaceResolutionSurface::Sidekick => match result {
                 Ok(resolved) => {
-                    self.model.adopt_landing(resolved);
-                    let workspace = self.model.landing().workspace().clone();
-                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.adopt_resolved_landing(resolved);
                     self.show_draft();
                     self.composer.focused = true;
                 }

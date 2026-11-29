@@ -9,10 +9,11 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    CheckoutBranchOutcome, CheckoutKind, CheckoutRemovalInspection, CheckoutRemovalPreview,
-    CheckoutRemovalTarget, CheckoutRevision, CheckoutSummary, ChildDirectory, DirectoryListing,
-    DirectorySourceControl, ExecutionDirectoryStatus, Outlook, RemoveCheckoutResult, Repository,
-    RepositoryId, RepositoryLocation, ResolvedWorkspace, SourceControlAvailability,
+    AgentSelection, CheckoutBranchOutcome, CheckoutKind, CheckoutRemovalInspection,
+    CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutRevision, CheckoutSummary,
+    ChildDirectory, DirectoryListing, DirectorySourceControl, ExecutionDirectoryStatus, Health,
+    LifecycleState, Outlook, PathStyle, ProviderId, RemoveCheckoutResult, Repository, RepositoryId,
+    RepositoryLocation, ResolvedWorkspace, ServerIdentity, SourceControlAvailability,
     SourceControlCapabilities, SourceControlCapability, Workspace, WorkspaceListing,
     WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
 };
@@ -97,6 +98,30 @@ fn workspace_paths() -> WorkspacePaths {
         ),
         ..WorkspacePaths::default()
     }
+}
+
+/// Announces `health` on the Local lifecycle stream with `provider` as the Server's new-session agent (or no agent
+/// when `None`).
+fn announce_server_agent(rt: &mut Runtime<Window>, provider: Option<&str>) {
+    let health = Health::new(
+        ServerIdentity {
+            instance_id: uuid::Uuid::nil(),
+            pid: 1,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        },
+        LifecycleState::Ready,
+    )
+    .with_workspace_paths(workspace_paths())
+    .with_new_session_agent_selection(provider.map(|name| AgentSelection {
+        provider: ProviderId::new(name),
+        model: shaman_protocol::ModelId::new("default"),
+        options: Default::default(),
+    }));
+    hand(
+        rt,
+        RuntimeEvent::Lifecycle(shaman_managed_client::ManagedEvent::Connected(health)),
+    );
 }
 
 fn landed_in(resolved: ResolvedWorkspace) -> (Runtime<Window>, Replies) {
@@ -240,9 +265,10 @@ fn workspace_picker_opens_via_chord_shows_rows_marks_description_and_refuses_una
 
         // Browse row stands first while no query is typed.
         assert!(find(&rt, "workspace-picker-browse").is_some());
-        // Current Workspace stands first among Workspaces, with its presented root and current mark.
+        // Current Workspace stands first among Workspaces, with its presented root (`~/work` / `~\work`) and current mark.
         assert_eq!(text_of(&rt, "workspace-picker-row-1-name"), "work");
-        assert!(find(&rt, "workspace-picker-row-1-root").is_some());
+        let expected_root = if cfg!(windows) { r"~\work" } else { "~/work" };
+        assert_eq!(text_of(&rt, "workspace-picker-row-1-root"), expected_root);
         assert!(find(&rt, "workspace-picker-row-1-current").is_some());
         // Bare and unavailable Workspaces are marked.
         let bare_present =
@@ -341,7 +367,21 @@ fn workspace_picker_description_editor_saves_handles_failure_and_cancels() {
     assert_eq!(saved_ask.1, current.id);
     assert_eq!(saved_ask.2, "Main desktop repository updated");
 
-    // Server refusal keeps editor open and shows the error.
+    // Pressing Esc while a save is in flight must NOT dismiss the editor.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(
+        find(&rt, "workspace-description-input").is_some(),
+        "Esc does not cancel an in-flight Description save"
+    );
+    assert!(
+        rt.state
+            .model
+            .workspace_picker()
+            .description_editor()
+            .is_some_and(|editor| editor.saving)
+    );
+
+    // Server refusal keeps editor open, re-syncs/focuses the field, and shows the error.
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceDescriptionSetFailed {
@@ -351,6 +391,11 @@ fn workspace_picker_description_editor_saves_handles_failure_and_cancels() {
         },
     );
     assert_eq!(text_of(&rt, "workspace-description-status"), "disk full");
+    assert_eq!(
+        rt.state.pickers.description_edit.text,
+        "Main desktop repository updated"
+    );
+    assert_eq!(focused(&rt).as_deref(), Some("workspace-description-input"));
 
     // Saving again and succeeding returns to the Workspace Picker search field.
     send_key(&mut rt, Key::Enter, Mods::default());
@@ -540,6 +585,8 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
 #[test]
 fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     let (mut rt, mut replies) = on_repository_landing();
+    announce_server_agent(&mut rt, Some("codex"));
+    asked(&mut replies);
     // Open via clicking the Checkout State reading on Landing.
     press(&mut rt, "reading-checkout");
     assert_eq!(text_of(&rt, "worktree-picker-title"), worktree::TITLE);
@@ -587,10 +634,19 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     );
     assert_eq!(focused(&rt).as_deref(), Some("worktree-picker-list"));
 
-    // Choosing "New worktree" (first row, already highlighted) via Return arms the pending Worktree intent.
+    // Choosing "New worktree" (first row, already highlighted) via Return arms the pending Worktree intent using the
+    // Server's announced agent provider.
     send_key(&mut rt, Key::Enter, Mods::default());
     assert!(find(&rt, "worktree-picker-dialog").is_none());
     assert_eq!(focused(&rt).as_deref(), Some("composer"));
+    assert_eq!(
+        rt.state
+            .model
+            .landing()
+            .new_worktree()
+            .map(|intent| intent.provider.as_str()),
+        Some("codex")
+    );
     assert_eq!(
         said_by(&rt, "reading-worktree-intent-text").as_deref(),
         Some(crate::landing::NEW_WORKTREE_ON_SUBMIT)
@@ -707,6 +763,12 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
         },
     );
 
+    // Preview landing must NOT trigger any follow-up ResolveWorkspace ask.
+    assert!(
+        asked(&mut replies).is_empty(),
+        "preview response must not fire spurious ResolveWorkspace"
+    );
+
     // All preview facts and the three buttons are drawn in the same dialog.
     assert!(text_of(&rt, "worktree-removal-sessions").contains("2 affected sessions"));
     let files = text_of(&rt, "worktree-removal-files");
@@ -726,10 +788,50 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     );
     assert_eq!(text_of(&rt, "worktree-removal-cancel"), worktree::CANCEL);
 
+    // Pressing Return on a force-required preview shows the cleanly formatted force-remove refusal and sends nothing.
+    send_key(&mut rt, Key::Enter, Mods::default());
+    let expected_hint = match platform {
+        Platform::Mac => "action (⇧⌘D)",
+        Platform::Windows | Platform::Linux => "action (Ctrl+Shift+D)",
+    };
+    assert!(
+        text_of(&rt, "worktree-picker-error").contains(expected_hint),
+        "unexpected refusal wording: {}",
+        text_of(&rt, "worktree-picker-error")
+    );
+    assert!(asked(&mut replies).is_empty());
+
     // Cancel returns to the Worktree list without removing.
     press(&mut rt, "worktree-removal-cancel");
     assert!(find(&rt, "worktree-removal-preview").is_none());
     assert!(find(&rt, "worktree-picker-list").is_some());
+
+    // A failed preview shows its error and fires NO follow-up ResolveWorkspace ask.
+    press(&mut rt, "worktree-picker-row-2-remove");
+    let failed_preview_id = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::PreviewCheckoutRemoval { request_id, .. }) => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    hand(
+        &mut rt,
+        RuntimeEvent::CheckoutRemoval {
+            request_id: failed_preview_id,
+            result: Err("worktree metadata unreadable".to_owned()),
+        },
+    );
+    assert_eq!(
+        text_of(&rt, "worktree-picker-error"),
+        "worktree metadata unreadable"
+    );
+    assert!(
+        asked(&mut replies).is_empty(),
+        "failed removal response must not fire spurious ResolveWorkspace"
+    );
 
     // Open preview again via row Remove button, then force remove via ⇧⌘D / Ctrl+Shift+D.
     press(&mut rt, "worktree-picker-row-2-remove");
@@ -753,6 +855,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
             })),
         },
     );
+    assert!(asked(&mut replies).is_empty());
     let mut force_mods = primary(platform);
     force_mods.shift = true;
     send_key(&mut rt, Key::Command('d'), force_mods);
@@ -769,7 +872,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
         .expect("⇧⌘D confirms force removal");
     assert!(force, "force remove sets force=true");
 
-    // Completing removal refreshes the Worktree list.
+    // Completing removal marks the Worktree removed in place, preserves its outcome line, and asks nothing further.
     hand(
         &mut rt,
         RuntimeEvent::CheckoutRemoval {
@@ -781,16 +884,84 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
             })),
         },
     );
+    assert!(asked(&mut replies).is_empty());
     assert!(
-        asked(&mut replies).iter().any(|ask| matches!(
-            ask,
+        text_of(&rt, "worktree-picker-error").contains("Worktree removed. Branch retained"),
+        "outcome line preserved: {}",
+        text_of(&rt, "worktree-picker-error")
+    );
+}
+
+#[test]
+fn new_worktree_refuses_inside_selector_when_server_names_no_agent() {
+    let (mut rt, mut replies) = on_repository_landing();
+    announce_server_agent(&mut rt, None);
+    asked(&mut replies);
+
+    press(&mut rt, "reading-checkout");
+    let resolve_id = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
             Ask::Runtime(RuntimeRequest::ResolveWorkspace {
                 surface: WorkspaceResolutionSurface::WorktreeList,
+                request_id,
                 ..
-            })
-        )),
-        "removing a Worktree refreshes the Worktree Selector"
+            }) => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    let (resolved, _) = sample_repository_with_linked();
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::WorktreeList,
+            request_id: resolve_id,
+            result: Ok(resolved),
+        },
     );
+
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(
+        find(&rt, "worktree-picker-dialog").is_some(),
+        "selector stays open on refusal"
+    );
+    assert_eq!(
+        text_of(&rt, "worktree-picker-error"),
+        "Choose an agent first"
+    );
+    assert!(rt.state.model.landing().new_worktree().is_none());
+}
+
+#[test]
+fn worktree_selector_refuses_when_session_open_and_ignores_while_workspace_resolving() {
+    let (mut rt, mut replies) = on_repository_landing();
+    // Open a Session: Choose worktree must refuse on the composer line and open nothing.
+    let session = fixtures::session();
+    let snapshot = fixtures::snapshot(&session, "In progress");
+    rt.update(move |w, _| fixtures::open(w, snapshot));
+    rt.frame(0.0);
+    rt.update(|w, _| {
+        let _ = w.run_command(SemanticCommandId::WorktreeList);
+    });
+    rt.frame(0.0);
+    assert!(find(&rt, "worktree-picker-dialog").is_none());
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "Start a new session before choosing a worktree"
+    );
+    assert!(asked(&mut replies).is_empty());
+
+    // On Landing while a chosen Workspace is resolving: Choose worktree opens nothing.
+    let (mut rt, mut replies) = on_repository_landing();
+    rt.update(|w, _| {
+        w.resolution
+            .begin_workspace_choice(Workspace::directory(home_dir().join("pending")));
+        let _ = w.run_command(SemanticCommandId::WorktreeList);
+    });
+    rt.frame(0.0);
+    assert!(find(&rt, "worktree-picker-dialog").is_none());
+    assert!(asked(&mut replies).is_empty());
 }
 
 // ---- Directory Browser ----
@@ -890,56 +1061,82 @@ fn directory_browser_path_up_tree_keys_hidden_toggle_and_esc_back_to_workspace_p
     assert!(rt.state.model.directory_browser().shows_hidden());
     assert_eq!(text_of(&rt, "directory-browser-row-1-name"), ".secret");
 
-    // Way-up button moves to parent directory and lists it.
+    // Way-up button moves to parent directory, lists it, and keeps focus in the path field.
     press(&mut rt, "directory-browser-up");
-    let up_dir = asked(&mut replies)
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("directory-browser-path"),
+        "Up button preserves focus in the path field"
+    );
+    let parent_listing_id = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ListDirectory { request, .. }) => Some(request.path),
+            Ask::Runtime(RuntimeRequest::ListDirectory {
+                listing_id,
+                request,
+                ..
+            }) => {
+                assert_eq!(request.path, parent);
+                Some(listing_id)
+            }
             _ => None,
         })
         .expect("Up button lists parent directory");
-    assert_eq!(up_dir, parent);
+    hand(
+        &mut rt,
+        RuntimeEvent::DirectoryListed {
+            listing_id: parent_listing_id,
+            result: Ok(DirectoryListing {
+                root: parent.clone(),
+                parent: parent.parent().map(PathBuf::from),
+                source_control: DirectorySourceControl::Plain,
+                children: vec![ChildDirectory {
+                    name: "work".to_owned(),
+                    path: root.clone(),
+                    source_control: DirectorySourceControl::Plain,
+                    hidden: false,
+                }],
+            }),
+        },
+    );
 
-    // Tab with nothing partial typed moves focus from path field to the tree, where →, ←, Space act on the tree.
-    rt.update(|_, tx| tx.focus("directory-browser-path", false));
-    rt.frame(0.0);
+    // Tab with nothing partial typed moves focus directly from path field to the tree (no manual refocus!).
     send_key(&mut rt, Key::Tab, Mods::default());
     assert_eq!(focused(&rt).as_deref(), Some("directory-browser-tree"));
-    // Load parent directory so the tree has children, then exercise Space and → / ←.
-    let parent_listing_id = asked(&mut replies).into_iter().find_map(|ask| match ask {
-        Ask::Runtime(RuntimeRequest::ListDirectory { listing_id, .. }) => Some(listing_id),
-        _ => None,
-    });
-    if let Some(id) = parent_listing_id {
-        hand(
-            &mut rt,
-            RuntimeEvent::DirectoryListed {
-                listing_id: id,
-                result: Ok(DirectoryListing {
-                    root: parent.clone(),
-                    parent: parent.parent().map(PathBuf::from),
-                    source_control: DirectorySourceControl::Plain,
-                    children: vec![ChildDirectory {
-                        name: "work".to_owned(),
-                        path: root.clone(),
-                        source_control: DirectorySourceControl::Plain,
-                        hidden: false,
-                    }],
-                }),
-            },
-        );
-    }
+    // Step down onto `work` (which stayed open beneath `parent` after Up): Space collapses it, then Space expands it
+    // back using its cached listing.
+    let rows_open = rt.state.model.directory_browser().rows().len();
     send_key(&mut rt, Key::Down, Mods::default());
-    send_key(&mut rt, Key::Right, Mods::default());
-    assert!(
-        asked(&mut replies)
-            .iter()
-            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListDirectory { .. })))
-            || !rt.state.model.directory_browser().rows().is_empty()
-    );
-    send_key(&mut rt, Key::Left, Mods::default());
     send_text(&mut rt, " ");
+    let rows_collapsed = rt.state.model.directory_browser().rows().len();
+    assert!(
+        rows_collapsed < rows_open,
+        "Space collapses the focused open directory row ({rows_collapsed} < {rows_open})"
+    );
+    send_text(&mut rt, " ");
+    assert_eq!(
+        rt.state.model.directory_browser().rows().len(),
+        rows_open,
+        "Space expands the focused cached directory row again"
+    );
+    // → steps into `work`'s first child, ← walks back up to root `parent`, and ← on root re-roots to `parent`'s parent
+    // and immediately syncs `browser_path.text` before any listing arrives (or when cached).
+    send_key(&mut rt, Key::Right, Mods::default());
+    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in .secret");
+    send_key(&mut rt, Key::Left, Mods::default());
+    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in work");
+    send_key(&mut rt, Key::Left, Mods::default());
+    let path_before_up = rt.state.pickers.browser_path.text.clone();
+    send_key(&mut rt, Key::Left, Mods::default());
+    assert_ne!(
+        rt.state.pickers.browser_path.text, path_before_up,
+        "← on root re-roots upward and updates browser_path immediately"
+    );
+    assert_eq!(
+        rt.state.pickers.browser_path.text,
+        rt.state.model.directory_browser().field(),
+        "← keeps browser_path synced with model"
+    );
 
     // Esc returns to the Workspace Picker because Directory Browser was opened from it!
     send_key(&mut rt, Key::Escape, Mods::default());
@@ -1195,16 +1392,49 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     rt.update(|w, _| fixtures::turned(w, studio.clone()));
     rt.frame(0.0);
 
-    // Workspace Picker toward Remote.
+    // Workspace Picker toward Remote: header names Remote, lists Remote's Server, and uses cross-OS workspace_paths.
     rt.update(|w, _| {
         let _ = w.run_command(SemanticCommandId::WorkspaceList);
     });
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "workspace-picker-outlook"), "on studio");
-    assert!(asked(&mut replies).iter().any(|ask| matches!(
-        ask,
-        Ask::Runtime(RuntimeRequest::ListWorkspaces(req)) if *req.outlook() == Outlook::Remote("studio".to_owned())
-    )));
+    let ws_req = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListWorkspaces(req))
+                if *req.outlook() == Outlook::Remote("studio".to_owned()) =>
+            {
+                Some(req)
+            }
+            _ => None,
+        })
+        .expect("Workspace Picker lists the Remote's Server");
+    let win_project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspacesListed {
+            request: ws_req,
+            listing: WorkspaceListing {
+                revision: WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: WorkspacePaths {
+                    home: Some(r"C:\Users\jake".to_owned()),
+                    style: PathStyle::Windows,
+                    sidekick_workspace: Some(r"C:\Users\jake\.shaman\sidekick".to_owned()),
+                },
+                workspaces: vec![win_project],
+            },
+        },
+    );
+    let has_win_root = (0..4).any(|i| {
+        said_by(&rt, &format!("workspace-picker-row-{i}-root")).as_deref() == Some(r"~\work\shaman")
+    });
+    assert!(
+        has_win_root,
+        "Windows Remote presents root with Windows path syntax"
+    );
 
     // Directory Browser toward Remote.
     rt.update(|w, _| {

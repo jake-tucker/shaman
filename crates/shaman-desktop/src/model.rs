@@ -221,9 +221,7 @@ impl Window {
                 let ask = self.model.directory_browser_mut().load(listing_id, result);
                 let field = self.model.directory_browser().field().to_owned();
                 if self.pickers.browser_path.text != field {
-                    let focused = self.pickers.browser_path.focused;
-                    self.pickers.browser_path = rune::TextEdit::new(field);
-                    self.pickers.browser_path.focused = focused;
+                    crate::pickers::sync_edit(&mut self.pickers.browser_path, &field);
                 }
                 let outlook = self.model.directory_browser().server().clone();
                 return ask
@@ -247,7 +245,7 @@ impl Window {
                     .description_saved(&origin, &workspace_id);
                 if was_open && !self.model.workspace_picker().description_editor_is_open() {
                     let query = self.model.workspace_picker().query().to_owned();
-                    self.pickers.workspace_search = rune::TextEdit::new(query);
+                    crate::pickers::sync_edit(&mut self.pickers.workspace_search, &query);
                     self.pickers.workspace_search.focused = true;
                 }
                 return Vec::new();
@@ -258,11 +256,21 @@ impl Window {
                 error,
             } => {
                 if origin == *self.model.outlook() {
-                    self.model.workspace_picker_mut().description_save_failed(
+                    let reopened = self.model.workspace_picker_mut().description_save_failed(
                         &origin,
                         &workspace_id,
                         error,
                     );
+                    if reopened
+                        && let Some(draft) = self
+                            .model
+                            .workspace_picker()
+                            .description_editor()
+                            .map(|editor| editor.text.to_owned())
+                    {
+                        crate::pickers::sync_edit(&mut self.pickers.description_edit, &draft);
+                        self.pickers.description_edit.focused = true;
+                    }
                 }
                 return Vec::new();
             }
