@@ -30,7 +30,7 @@ use shaman::{
     },
     server::{self, ServerConfig, ServerTimings, ShutdownSignals},
 };
-use shaman_client_runtime::{Reply, Whereabouts};
+use shaman_client_runtime::{Event, Reply, RuntimeEvent, Whereabouts};
 use shaman_desktop::run::Replier;
 use shaman_desktop::start::{
     Cause, ServerStart, StartConfig, StartEvent, StartRequest, StartRequests,
@@ -327,12 +327,19 @@ impl Drop for Launched {
     }
 }
 
-/// The process's start on `config`, carrying this executable, and what it lands but for what the run hands a window
-/// once attached, which it answers as a window with nothing open would, asking nothing.
+/// What the start lands, as this test reads it: what it says of itself, and what the Server says through its run.
+#[derive(Debug)]
+enum Said {
+    Start(StartEvent),
+    Server(Box<ManagedEvent>),
+}
+
+/// The process's start on `config`, carrying this executable, and what it lands. What its run hands a window it answers
+/// as a window with nothing open would, asking nothing, and passes on what the Server said of its own life.
 struct Started {
     _start: ServerStart,
     requests: StartRequests,
-    events: mpsc::Receiver<StartEvent>,
+    events: mpsc::Receiver<Said>,
 }
 
 impl Started {
@@ -352,12 +359,15 @@ impl Started {
                     let replier = replier
                         .as_mut()
                         .expect("the run began before it handed anything");
-                    if let Some((ticket, _)) = replier.take(*handed, Whereabouts::default()) {
+                    if let Some((ticket, event)) = replier.take(*handed, Whereabouts::default()) {
                         replier.send(Reply::answering(ticket, Whereabouts::default(), []));
+                        if let Event::Runtime(RuntimeEvent::Lifecycle(event)) = event {
+                            let _ = landed.lock().unwrap().send(Said::Server(Box::new(event)));
+                        }
                     }
                 }
                 event => {
-                    let _ = landed.lock().unwrap().send(event);
+                    let _ = landed.lock().unwrap().send(Said::Start(event));
                 }
             }),
         )
@@ -369,7 +379,7 @@ impl Started {
         }
     }
 
-    fn next(&self) -> StartEvent {
+    fn next(&self) -> Said {
         self.events
             .recv_timeout(PROGRESS_DEADLINE)
             .expect("the start says something in time")
@@ -381,12 +391,8 @@ impl Started {
         let mut answered = None;
         loop {
             match self.next() {
-                StartEvent::Stage(stage) => stages.push(stage),
-                StartEvent::Failed(failure) => panic!("the start failed: {failure:#?}"),
-                ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_)) => {
-                    panic!("the start ended: {ended:?}")
-                }
-                StartEvent::Server(event) => match *event {
+                Said::Start(StartEvent::Stage(stage)) => stages.push(stage),
+                Said::Server(event) => match *event {
                     ManagedEvent::Connected(health) => answered = Some(health),
                     ManagedEvent::SettingsSnapshot(_) => {
                         let health = answered.expect("the Server answered before its Settings");
@@ -394,9 +400,7 @@ impl Started {
                     }
                     _ => {}
                 },
-                StartEvent::Running(_) | StartEvent::Handed(_) => {
-                    unreachable!("answered as it lands")
-                }
+                ended @ Said::Start(_) => panic!("the start failed or ended: {ended:?}"),
             }
         }
     }
@@ -406,15 +410,9 @@ impl Started {
         let mut stages = Vec::new();
         loop {
             match self.next() {
-                StartEvent::Stage(stage) => stages.push(stage),
-                StartEvent::Failed(failure) => return (stages, failure),
-                StartEvent::Server(event) => panic!("the start attached: {event:?}"),
-                ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_)) => {
-                    panic!("the start ended: {ended:?}")
-                }
-                StartEvent::Running(_) | StartEvent::Handed(_) => {
-                    unreachable!("answered as it lands")
-                }
+                Said::Start(StartEvent::Stage(stage)) => stages.push(stage),
+                Said::Start(StartEvent::Failed(failure)) => return (stages, failure),
+                other => panic!("the start attached or ended: {other:?}"),
             }
         }
     }
@@ -511,8 +509,8 @@ fn a_manual_stop_stands_stopped_until_start_server_launches_another() {
     );
     loop {
         match started.next() {
-            StartEvent::Stopped => break,
-            StartEvent::Server(_) => {}
+            Said::Start(StartEvent::Stopped) => break,
+            Said::Server(_) => {}
             other => panic!("the start did not end as stopped: {other:?}"),
         }
     }

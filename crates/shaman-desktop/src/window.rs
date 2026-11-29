@@ -4,17 +4,16 @@
 //! the model it draws from among it.
 
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 
 use rune::{App, AppSpec, Cx, El, TextEdit, Titlebar, col, row, text};
 
-use shaman_client_model::client::ClientModel;
+use shaman_client_model::{client::ClientModel, draft::DraftKey};
 use shaman_managed_client::channel::Channel;
 use shaman_protocol::Workspace;
 
-use crate::os::Services;
+use crate::os::{Paths, Services};
 use crate::platform::{Controls, Platform};
-use crate::run::{Ask, Replier};
+use crate::run::Replier;
 use crate::start::StartRequests;
 use crate::theme::{self, Theme};
 use crate::whole_window::{self, ServerStanding, Timings};
@@ -66,17 +65,23 @@ pub(crate) struct Window {
     pub(crate) model: ClientModel,
     /// The one route every reply the model makes takes back to the run, while one runs.
     pub(crate) replier: Option<Replier>,
-    /// What the model's outcomes owed before a run was there to carry it out, asked as one begins.
-    pub(crate) unsent: Vec<Ask>,
     /// The composer's text as the reader edits it, with its caret and selection, which are the window's own: the
-    /// model holds the draft it is sent from.
+    /// model holds the draft, each edit handed to it as it is made.
     pub(crate) composer: TextEdit,
+    /// Whose draft the composer shows: the Session in view as the composer last showed or handed over its draft.
+    pub(crate) composing: Option<DraftKey>,
 }
 
 impl Window {
     /// The window as it opens on `channel`, laid out for this build's platform and starting its Server, which it asks
-    /// for again through `start`: the one place its opening state is made, which nothing else sets at start.
-    pub(crate) fn opening(channel: Channel, start: StartRequests, services: Services) -> Window {
+    /// for again through `start`, standing where `paths` says its user's home is: the one place its opening state is
+    /// made, which nothing else sets at start.
+    pub(crate) fn opening(
+        channel: Channel,
+        start: StartRequests,
+        services: Services,
+        paths: &dyn Paths,
+    ) -> Window {
         Window {
             size: OPENING_SIZE,
             platform: Platform::current(),
@@ -88,20 +93,14 @@ impl Window {
             timings: Timings::default(),
             development: cfg!(debug_assertions),
             theme: Theme::NEUTRAL,
-            model: ClientModel::new(Workspace::directory(home())),
+            // Where the window stands, which nothing it draws yet narrows to: its user's home, as a window opened from
+            // the OS has no other place of its own.
+            model: ClientModel::new(Workspace::directory(paths.home().unwrap_or_default())),
             replier: None,
-            unsent: Vec::new(),
             composer: TextEdit::new(""),
+            composing: None,
         }
     }
-}
-
-/// Where the window stands as its Workspace, which nothing it draws yet narrows to: its user's home, as a window
-/// opened from the OS has no other place of its own.
-fn home() -> PathBuf {
-    std::env::home_dir()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default()
 }
 
 /// The Rune app for a window opening as `window`, as the executable runs it and a test drives it headless.

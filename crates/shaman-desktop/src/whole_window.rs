@@ -1,8 +1,9 @@
 //! Where the window stands with its Server, and the whole-window states it draws where there is no Server to draw
 //! from: the band, and the state alone.
 //!
-//! These are the desktop's own, over `shaman-managed-client`, since they stand before any model exists: starting, a
-//! start that failed, stopped after a Manual stop, another release, and a path that does not last. Only a state's own
+//! These are the desktop's own, over `shaman-managed-client`, since they stand where the window has no Server for its
+//! model to draw from: starting, a start that failed (or a run that ended once attached), stopped after a Manual stop,
+//! another release, and a path that does not last. Only a state's own
 //! buttons answer. Its main button holds the keys as it stands: it is the window's default button, which Return
 //! presses wherever focus is, as AppKit's is, and it has focus, so Space presses it too and Tab goes on to the rest.
 
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use rune::{El, Span, Tx, col, rich, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, Kit};
+use shaman_client_runtime::{Event, RuntimeEvent};
 use shaman_managed_client::{AnotherRelease, ConnectStage, ManagedEvent, StartupFailure};
 
 use crate::lasting::DoesNotLast;
@@ -19,6 +21,17 @@ use crate::window::Window;
 
 /// What a start that failed says first.
 pub(crate) const START_FAILED: &str = "Shaman couldn't start its server";
+
+/// What a run that ended once attached says first: the server started, and what was lost is the app's hold on it.
+pub(crate) const RUN_ENDED: &str = "Shaman lost its connection to its server";
+
+/// What a failure says first, by its cause.
+fn failure_title(cause: &Cause) -> &'static str {
+    match cause {
+        Cause::Ended => RUN_ENDED,
+        _ => START_FAILED,
+    }
+}
 
 /// What the window says once a start has run for longer than [`Timings::quiet_start`].
 pub(crate) const STARTING: &str = "Starting Shaman…";
@@ -103,6 +116,13 @@ impl WholeWindow {
     }
 }
 
+/// What a start under way hears of its Server that moves it toward attaching.
+#[derive(Clone, Copy)]
+enum Heard {
+    Answered,
+    Settings,
+}
+
 /// A start under way.
 #[derive(Debug, Default)]
 pub(crate) struct Starting {
@@ -158,63 +178,64 @@ impl Window {
     /// `AppHandle::update` in the executable and directly in a test.
     pub(crate) fn land(&mut self, tx: &mut Tx, event: StartEvent) {
         let event = match event {
-            // Once attached, the run hands the window what its Server says, which lands in the model.
             StartEvent::Running(replier) => return self.begin_run(replier),
-            StartEvent::Handed(handed) => return self.answer(tx, *handed),
+            // What the Server says lands in the model however the window stands, and its first answer and Settings
+            // attach a window that is starting.
+            StartEvent::Handed(handed) => {
+                let heard = match &handed.event {
+                    Event::Runtime(RuntimeEvent::Lifecycle(event)) => match event {
+                        ManagedEvent::Connected(_) => Some(Heard::Answered),
+                        ManagedEvent::SettingsSnapshot(_) => Some(Heard::Settings),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.answer(tx, *handed);
+                if let (Some(heard), ServerStanding::WholeWindow(WholeWindow::Starting(starting))) =
+                    (heard, &mut self.server)
+                {
+                    match heard {
+                        Heard::Answered => starting.answered = true,
+                        Heard::Settings => starting.settings_arrived = true,
+                    }
+                    if starting.answered && starting.settings_arrived {
+                        self.server = ServerStanding::Attached;
+                    }
+                }
+                return;
+            }
             event => event,
         };
-        // What the Server says before the run is the model's however the window stands: its Settings first.
-        if let StartEvent::Server(event) = &event {
-            let owed = self.take_lifecycle(tx, (**event).clone());
-            self.unsent.extend(owed);
-        }
-        let event = match event {
+        match event {
             StartEvent::Stopped if self.server.has_a_start() => {
                 self.end_run();
                 self.server = ServerStanding::WholeWindow(WholeWindow::Stopped);
-                return;
             }
             StartEvent::AnotherRelease(release) if self.server.has_a_start() => {
                 self.end_run();
                 self.server = ServerStanding::WholeWindow(self.another_release(release));
-                return;
             }
-            // A run that failed once attached leaves the window with no Server to draw from, as a start that failed.
-            StartEvent::Failed(failure) if matches!(self.server, ServerStanding::Attached) => {
+            // A start that failed, or a run that ended once attached, leaves the window with no Server to draw from:
+            // either stands until "Try again". One that failed while the window stands in any other state is no news.
+            StartEvent::Failed(failure) if self.server.has_a_start() => {
                 self.end_run();
                 self.server = ServerStanding::WholeWindow(WholeWindow::StartFailed(StartFailed {
                     failure,
                     log_open: false,
                 }));
-                return;
             }
-            event => event,
-        };
-        let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) = &mut self.server else {
-            // Once attached, what the Server says belongs to the model; and a failure stands until "Try again".
-            return;
-        };
-        match event {
-            StartEvent::Stage(stage) => starting.stage = Some(stage),
-            StartEvent::Failed(failure) => {
-                self.server = ServerStanding::WholeWindow(WholeWindow::StartFailed(StartFailed {
-                    failure,
-                    log_open: false,
-                }));
-                return;
+            StartEvent::Stage(stage) => {
+                if let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) =
+                    &mut self.server
+                {
+                    starting.stage = Some(stage);
+                }
             }
-            StartEvent::Server(event) => match *event {
-                ManagedEvent::Connected(_) => starting.answered = true,
-                ManagedEvent::SettingsSnapshot(_) => starting.settings_arrived = true,
-                _ => {}
-            },
             StartEvent::Stopped
             | StartEvent::AnotherRelease(_)
+            | StartEvent::Failed(_)
             | StartEvent::Running(_)
             | StartEvent::Handed(_) => {}
-        }
-        if starting.answered && starting.settings_arrived {
-            self.server = ServerStanding::Attached;
         }
     }
 
@@ -449,7 +470,7 @@ fn failure(window: &Window, failed: &StartFailed, main: Option<&str>, kit: &Kit)
         // A failure's text can be selected and copied, all of it at once.
         .selection_group(true)
         .child(
-            text(START_FAILED)
+            text(failure_title(&failed.failure.cause))
                 .key("failure-title")
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base)
@@ -579,6 +600,7 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
         }
         Cause::Unconfigured => "Shaman couldn't work out how to start its server here.".to_owned(),
         Cause::Lost => "The server stopped answering before it was ready.".to_owned(),
+        Cause::Ended => "Something unexpected ended it: the details say what.".to_owned(),
         Cause::Unexplained => "Something unexpected stopped it: the details say what.".to_owned(),
     }
 }
@@ -597,7 +619,11 @@ fn looked_for(cause: &Cause) -> Option<String> {
 /// What "Copy details" copies: what the window says, where the app looked for a `shaman` it did not find, where the
 /// log is, what the start said where the window has no words of its own for it, and the log's tail.
 fn details(failure: &StartFailure, development: bool) -> String {
-    let mut details = format!("{START_FAILED}\n{}\n", cause(&failure.cause, development));
+    let mut details = format!(
+        "{}\n{}\n",
+        failure_title(&failure.cause),
+        cause(&failure.cause, development)
+    );
     if let Some(looked) = looked_for(&failure.cause) {
         details.push_str(&format!("{looked}\n"));
     }

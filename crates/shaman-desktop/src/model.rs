@@ -1,24 +1,30 @@
 //! What the window holds of its Server: the shared model (`shaman-client-model`'s [`ClientModel`], the TUI's too),
-//! living in Rune's state for the window, and how what the run hands the window lands in it.
+//! living in Rune's state for the window, how what the run hands over lands in it, and what the reader's acts ask.
 //!
-//! The window is a Client of `shaman-client-runtime` whose model lives on another thread than the runtime, so it keeps
-//! the contract [`shaman_client_runtime::Runtime::run`] states for one: every reply goes back through the one
-//! [`Replier`] the run handed it ([`StartEvent::Running`](crate::start::StartEvent::Running)); each handed event is
-//! taken through [`Replier::take`], which refuses it for the window where its model has moved past it; a reader's act
-//! is replied to as it is applied, before the model takes anything else, which Rune's handlers, running one at a time
-//! on the window's thread, give for nothing; the asks each of the model's outcomes owes are asked by
-//! [`shaman_client_runtime::owed`]; and what the window wants kept rides on every reply, the one that answers an
-//! event among them.
+//! The model lives on another thread than the runtime, which drives it through the app's Client of the runtime
+//! ([`crate::run::Desktop`]). So the window keeps the contract [`shaman_client_runtime::Runtime::run`] states for a
+//! model held so: every reply goes back through the one [`Replier`] the run handed over
+//! ([`StartEvent::Running`](crate::start::StartEvent::Running)); each handed event is taken through [`Replier::take`],
+//! which refuses it where the model has moved past it; a reader's act is replied to as it is applied, before the model
+//! takes anything else, which Rune's handlers, running one at a time on the window's thread, give for nothing; the asks
+//! each of the model's outcomes owes are asked by [`shaman_client_runtime::owed`]; and what the window wants kept rides
+//! on every reply, the one that answers an event among them.
 //!
-//! A few of the runtime's events the window translates itself, as any Client driving the model's entrance does: a
-//! listing into the Sidebar's listing the model holds, a stream that ended into a new subscription, a lifecycle event
-//! with no Session open into a detach. What the model does not hold yet the window leaves: the opening's loading state,
-//! the Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows on are the TUI's still,
-//! and the first window draws none of them.
+//! What the model's entrance takes as the runtime hands it is translated once, by
+//! [`shaman_client_runtime::taking::model_event`]. The rest is the window's, as it is any Client's that drives the
+//! model's entrance: a listing into the Sidebar's listing the model holds, a stream that ended into a new subscription,
+//! a lifecycle event's Session catalog into that listing. What the model does not hold yet the window leaves: the
+//! opening's loading state, the Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows
+//! on are the TUI's still, and the first window draws none of them.
+//!
+//! The composer's text, caret and selection are the window's own; the draft it edits is the model's, kept under the
+//! Session in view. Each edit is handed to that draft as it is made, and the composer shows that draft afresh whenever
+//! the Session in view changes or the model changes the draft itself, as it does when it sends it or gives a Prompt
+//! back.
 
 use std::time::Instant;
 
-use rune::Tx;
+use rune::{TextEdit, Tx};
 use shaman_client_model::{
     entrance::{Applied, ClientEvent, ReaderAct},
     events::ManagedEvent,
@@ -26,7 +32,9 @@ use shaman_client_model::{
     listing::SessionListSurface,
     submission::LandingPlace,
 };
-use shaman_client_runtime::{Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed};
+use shaman_client_runtime::{
+    Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
+};
 use shaman_protocol::{
     AppearanceMode, ExecutionDirectoryStatus, Outlook, PromptDelivery, SessionReference,
 };
@@ -37,7 +45,7 @@ use crate::window::Window;
 
 /// The moment the model is handed with what it takes: now, with nothing listed beneath the open Session at work,
 /// since the window lists nothing beneath it.
-fn moment() -> Moment {
+pub(crate) fn moment() -> Moment {
     Moment {
         now: Instant::now(),
         sessions_beneath_working: false,
@@ -68,33 +76,36 @@ impl Window {
         Wants::default()
     }
 
-    /// The run's route began: the window lists this machine's Sessions, and asks with it what its model owed before
-    /// there was a run to carry it out.
+    /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
+    /// had open, if any, as a run that ended left it, asking the new run for its stream. Should this run's Server be
+    /// another than the one that Session was read from, the model ends the Session as that Server answers, as it ends
+    /// any Session a replaced Server held.
     pub(crate) fn begin_run(&mut self, replier: Replier) {
         self.replier = Some(replier);
         self.model.sidebar_mut().ask_for_sessions();
-        let mut asks = std::mem::take(&mut self.unsent);
-        asks.extend(self.listing_asks());
+        let mut asks = self.listing_asks();
+        let open = self.model.open();
+        if let Some(session) = open.reference() {
+            asks.push(Ask::Runtime(RuntimeRequest::Subscribe(session.clone())));
+        } else if let Some(route) = open.route() {
+            asks.push(owed::opening(route.clone()));
+        }
         self.reply(asks);
     }
 
     /// The run ended, as its Server stopped or was of another release, or as it failed: nothing more crosses. The
-    /// model stays as it stood, its Settings painting the window still, and takes the next start's Server as it
-    /// takes any Server that replaced another.
+    /// model stays as it stood, its Settings painting the window still and its open Session open, until the next
+    /// run's Server says otherwise.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
-        self.unsent.clear();
     }
 
-    /// Hands the run what the reader's act asks, at once, as the act is applied. Before a run is there to carry it out
-    /// it waits for one.
+    /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
+    /// ask anything of, and nothing is.
     fn reply(&mut self, asks: Vec<Ask>) {
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
-        match self.replier.as_mut() {
-            Some(replier) => {
-                replier.send(reply);
-            }
-            None => self.unsent.extend(reply.asks),
+        if let Some(replier) = self.replier.as_mut() {
+            replier.send(reply);
         }
     }
 
@@ -114,6 +125,7 @@ impl Window {
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
         }
+        self.show_draft();
     }
 
     /// Lands one event the run handed over in the model, answering what it owes.
@@ -123,57 +135,13 @@ impl Window {
             // The window asks for no thumbnail and has no requests of its own.
             Event::Thumbnail { .. } | Event::Own(()) => return Vec::new(),
         };
-        let moment = moment();
-        let applied = match event {
+        let event = match event {
             RuntimeEvent::Lifecycle(event) => return self.take_lifecycle(tx, event),
-            RuntimeEvent::Catalog { origin, event }
-            | RuntimeEvent::SessionStreamFailed { origin, event } => {
-                let applied = self.apply(ClientEvent::Catalog {
-                    origin: origin.clone(),
-                    event: Box::new(event.clone()),
-                    moment,
-                });
-                self.model
-                    .sidebar_mut()
-                    .take_catalog_event(&origin, &event, true);
-                applied
-            }
-            RuntimeEvent::Session(event) => self.apply(ClientEvent::Session { event, moment }),
             RuntimeEvent::SessionStreamEnded => {
                 return owed::after_stream_ended(&self.whereabouts())
                     .into_iter()
                     .collect();
             }
-            RuntimeEvent::SessionAttached { snapshot, .. } => {
-                self.apply(ClientEvent::SessionAttached { snapshot, moment })
-            }
-            RuntimeEvent::SessionAttachFailed { error, .. } => {
-                self.apply(ClientEvent::SessionAttachFailed(error))
-            }
-            RuntimeEvent::SessionCreated(snapshot) => {
-                self.apply(ClientEvent::SessionCreated { snapshot, moment })
-            }
-            RuntimeEvent::SessionCreationFailed {
-                prompt_id,
-                code,
-                error,
-            } => self.apply(ClientEvent::SessionCreationFailed {
-                prompt_id,
-                code,
-                error,
-            }),
-            RuntimeEvent::PromptAdmitted { session, prompt_id } => {
-                self.apply(ClientEvent::PromptAdmitted { session, prompt_id })
-            }
-            RuntimeEvent::PromptAdmissionFailed {
-                session,
-                prompt_id,
-                error,
-            } => self.apply(ClientEvent::PromptAdmissionFailed {
-                session,
-                prompt_id,
-                error,
-            }),
             RuntimeEvent::SessionsListed { request, sessions } => {
                 if request.surface() == SessionListSurface::Sidebar {
                     self.model.sidebar_mut().load(&request, sessions);
@@ -186,33 +154,36 @@ impl Window {
                 }
                 return Vec::new();
             }
-            RuntimeEvent::SessionOperationFailed { asked_from, error } => {
-                self.apply(ClientEvent::SessionOperationFailed { asked_from, error })
+            RuntimeEvent::Catalog { origin, event } => {
+                self.model
+                    .sidebar_mut()
+                    .take_catalog_event(&origin, &event, true);
+                RuntimeEvent::Catalog { origin, event }
             }
-            RuntimeEvent::GraceElapsed(origin) => self.apply(ClientEvent::GraceElapsed(origin)),
-            RuntimeEvent::Tick => self.apply(ClientEvent::Tick(moment)),
-            // What no surface of the first window asks for, or is still the TUI's to take.
-            _ => return Vec::new(),
+            event => event,
         };
-        let mut asks = owed::owed(applied);
+        // What no surface of the first window asks for, or is still the TUI's to take, the model does not take.
+        let Ok(event) = taking::model_event(event, moment(), false) else {
+            return Vec::new();
+        };
+        let mut asks = owed::owed(self.apply(event));
         asks.extend(self.listing_asks());
         asks
     }
 
-    /// Lands one event of the Server's lifecycle in the model, as the start hands it over before the run or the run
-    /// after it, answering what it owes: the native frame forced into the form the Settings now pin, where that moved,
-    /// and the Session catalog it carries taken into the Sidebar's listing.
-    pub(crate) fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
+    /// Lands one event of the Server's lifecycle in the model, answering what it owes: the native frame forced into the
+    /// form the Settings now pin, where that moved, and the Session catalog it carries taken into the Sidebar's
+    /// listing.
+    fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
         let was = theme::pinned(self.mode());
-        let applied = self.apply(ClientEvent::Lifecycle {
-            event: Box::new(event.clone()),
-            worktree_intended: false,
-            moment: moment(),
-        });
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
+        let applied = match taking::model_event(RuntimeEvent::Lifecycle(event), moment(), false) {
+            Ok(event) => self.apply(event),
+            Err(_) => unreachable!("the model takes every lifecycle event"),
+        };
         let pinned = theme::pinned(self.mode());
         if pinned != was {
             self.services.appearance.force(tx, pinned);
@@ -249,16 +220,32 @@ impl Window {
             owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(session.clone()))));
         asks.push(owed::opening(session));
         self.reply(asks);
+        self.show_draft();
     }
 
-    /// Sends what the composer holds to the open Session as a Prompt, as Return asks: the model holds the draft it is
-    /// sent from, which is the composer's text as the reader wrote it, and takes it as it is sent, when the composer
-    /// is emptied with it. A draft the model refuses stays, and the line beneath the composer says why.
-    pub(crate) fn submit(&mut self) {
+    /// Hands the model the composer's text as the reader has just edited it, as the draft of the Session in view.
+    pub(crate) fn composed(&mut self) {
         let key = self.model.draft_in_view();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
         let end = draft.text().len();
         draft.replace(0..end, &self.composer.text);
+        self.composing = Some(key);
+    }
+
+    /// Shows the draft of the Session in view in the composer, where the Session in view is another than the one it
+    /// shows or the model has changed that draft since the reader last edited it.
+    pub(crate) fn show_draft(&mut self) {
+        let key = self.model.draft_in_view();
+        let text = self.model.drafts().text(&key);
+        if self.composing.as_ref() != Some(&key) || text != self.composer.text {
+            self.composer = TextEdit::new(text);
+            self.composing = Some(key);
+        }
+    }
+
+    /// Sends the draft of the Session in view to it as a Prompt, as Return asks. The model takes the draft as it sends
+    /// it, emptying the composer with it; a draft it refuses stays, and the line beneath the composer says why.
+    pub(crate) fn submit(&mut self) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery: PromptDelivery::Steer,
             // Only a Session open is written to here, and a Prompt to one goes nowhere a Landing names.
@@ -269,9 +256,7 @@ impl Window {
                 resolving: None,
             },
         }));
-        if self.model.drafts().text(&key).is_empty() {
-            self.composer.clear();
-        }
         self.reply(owed::owed(applied));
+        self.show_draft();
     }
 }

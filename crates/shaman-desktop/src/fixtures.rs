@@ -2,9 +2,8 @@
 //! scenes are, in debug and test builds only, so a released executable holds no fake Sessions.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
-use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent, keys::Moment};
+use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
 use shaman_protocol::{
     AppearanceMode, ExecutionDirectory, Message, MessageId, MessageRole, MessageStatus,
     ModelAvailability, Session, SessionId, SessionListItem, SessionRevision, SessionSnapshot,
@@ -12,6 +11,7 @@ use shaman_protocol::{
     TurnId, TurnStatus, Workspace,
 };
 
+use crate::model::moment;
 use crate::window::Window;
 
 /// Where the fixtures' Sessions work: a path absolute on the platform the build runs on.
@@ -177,14 +177,6 @@ pub(crate) fn conversation(snapshot: &mut SessionSnapshot, turns: usize) -> Mess
     snapshot.turns.push(working);
     snapshot.session.status = SessionStatus::Active;
     answer
-}
-
-/// The moment the model is handed with what a fixture lands.
-fn moment() -> Moment {
-    Moment {
-        now: Instant::now(),
-        sessions_beneath_working: false,
-    }
 }
 
 /// The model takes Settings whose `appearance.mode` says `mode`, as its Server's would land, with no frame forced:

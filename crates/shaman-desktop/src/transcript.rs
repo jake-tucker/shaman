@@ -296,6 +296,7 @@ fn composer(window: &Window, kit: &Kit) -> El {
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_base)
         .on_edit(|window: &mut Window| &mut window.composer)
+        .on_input_change(|window: &mut Window, _| window.composed())
         .on_submit(|window: &mut Window, _| window.submit());
     let mut foot = col()
         .key("composer-foot")

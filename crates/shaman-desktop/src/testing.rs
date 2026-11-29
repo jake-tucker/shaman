@@ -2,13 +2,14 @@
 //! asks of what it draws.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{ElementInfo, Env, Runtime};
 use shaman_managed_client::channel::Channel;
 use shaman_managed_client::{AnotherRelease, ManagedEvent};
 use shaman_protocol::{AppearanceMode, Health, LifecycleState, ServerIdentity, SettingsSnapshot};
 
-use crate::os::{Recorded, Services};
+use crate::os::{PosedPaths, Recorded, Services};
 use crate::scenes;
 use crate::start::{ReceivedRequests, StartEvent, StartRequests};
 use crate::theme::{Form, Theme};
@@ -62,7 +63,12 @@ impl Opening {
     pub(crate) fn open(self) -> Opened {
         let (start, requests) = StartRequests::channel();
         let (services, recorded) = Services::recording();
-        let mut window = Window::opening(Channel::new(self.channel).unwrap(), start, services);
+        let paths = PosedPaths {
+            home: Some(absolute_root()),
+            ..PosedPaths::temporary([])
+        };
+        let mut window =
+            Window::opening(Channel::new(self.channel).unwrap(), start, services, &paths);
         window.theme = self.theme;
         let size = window.size;
         let mut rt = app(window).headless_runtime(size, Env::new(self.os.is_dark(), 2.0));
@@ -114,15 +120,31 @@ pub(crate) fn press(rt: &mut Runtime<Window>, key: &str) {
     rt.frame(0.0);
 }
 
-/// `event` landed on the window as the process's start lands it, and drawn.
+/// `event` landed on the window as the process's start lands it, and drawn. What a run hands over is handed by a run:
+/// a window that has begun none begins one first, on a route nothing reads.
 pub(crate) fn land(rt: &mut Runtime<Window>, event: StartEvent) {
+    if matches!(event, StartEvent::Handed(_)) && rt.state.replier.is_none() {
+        let (replier, _) = shaman_client_runtime::replies();
+        rt.update(move |window, tx| window.land(tx, StartEvent::Running(replier)));
+    }
     rt.update(move |window, tx| window.land(tx, event));
     rt.frame(0.0);
 }
 
-/// What the attached Server says, as the start lands it.
+/// `event` as a run hands it over, numbered after every other a test has handed: what the Server attached to says.
+pub(crate) fn handed(event: shaman_client_runtime::RuntimeEvent) -> StartEvent {
+    static HANDED: AtomicU64 = AtomicU64::new(1_000);
+    let handed = HANDED.fetch_add(1, Ordering::Relaxed);
+    let handed = shaman_client_runtime::Handed::for_tests(
+        handed,
+        shaman_client_runtime::Event::Runtime(event),
+    );
+    StartEvent::Handed(Box::new(handed))
+}
+
+/// What the attached Server says, as the run hands it over.
 pub(crate) fn server(event: ManagedEvent) -> StartEvent {
-    StartEvent::Server(Box::new(event))
+    handed(shaman_client_runtime::RuntimeEvent::Lifecycle(event))
 }
 
 /// The Server answering, ready.
@@ -177,29 +199,21 @@ pub(crate) fn built_executable() -> PathBuf {
         .join("shaman-desktop")
 }
 
-/// The window attached, its Server having answered with Settings that say "system", and its run begun: what the run
-/// is answered with comes back on what this answers.
+/// The window's run begun, then the window attached, its Server having answered with Settings that say "system": what
+/// the run is answered with comes back on what this answers.
 pub(crate) fn running(
     rt: &mut Runtime<Window>,
 ) -> shaman_client_runtime::Replies<crate::run::Desktop> {
-    land(rt, answered());
-    land(rt, settings(AppearanceMode::System));
     let (replier, replies) = shaman_client_runtime::replies();
     land(rt, StartEvent::Running(replier));
+    land(rt, answered());
+    land(rt, settings(AppearanceMode::System));
     replies
 }
 
-/// `event` handed the window by its run as the `handed`th, and drawn.
-pub(crate) fn hand(
-    rt: &mut Runtime<Window>,
-    handed: u64,
-    event: shaman_client_runtime::RuntimeEvent,
-) {
-    let handed = shaman_client_runtime::Handed::for_tests(
-        handed,
-        shaman_client_runtime::Event::Runtime(event),
-    );
-    land(rt, StartEvent::Handed(Box::new(handed)));
+/// `event` handed the window by its run, and drawn.
+pub(crate) fn hand(rt: &mut Runtime<Window>, event: shaman_client_runtime::RuntimeEvent) {
+    land(rt, handed(event));
 }
 
 /// Everything the window asked of its run since this was last asked, in the order it asked.

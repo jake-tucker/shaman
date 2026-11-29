@@ -122,7 +122,6 @@ fn opened_on(snapshot: &SessionSnapshot) -> (Runtime<Window>, f64) {
         .expect("a listing asked for");
     hand(
         &mut rt,
-        1,
         RuntimeEvent::SessionsListed {
             request,
             sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
@@ -132,7 +131,6 @@ fn opened_on(snapshot: &SessionSnapshot) -> (Runtime<Window>, f64) {
     let began = Instant::now();
     hand(
         &mut rt,
-        2,
         RuntimeEvent::SessionAttached {
             reference: SessionReference::new(Default::default(), snapshot.session.id),
             snapshot: Box::new(snapshot.clone()),
@@ -224,7 +222,6 @@ fn frame_cost() {
         let began = Instant::now();
         hand(
             &mut rt,
-            handed,
             RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
                 session_id: snapshot.session.id,
                 revision: SessionRevision(revision),

@@ -44,11 +44,7 @@ fn listing(sessions: &[(Session, &str)]) -> (Runtime<Window>, Replies) {
         .iter()
         .map(|(session, title)| fixtures::listed(session, title))
         .collect();
-    hand(
-        &mut rt,
-        1,
-        RuntimeEvent::SessionsListed { request, sessions },
-    );
+    hand(&mut rt, RuntimeEvent::SessionsListed { request, sessions });
     (rt, replies)
 }
 
@@ -68,7 +64,6 @@ fn reading(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
     );
     hand(
         &mut rt,
-        2,
         RuntimeEvent::SessionAttached {
             reference,
             snapshot: Box::new(snapshot.clone()),
@@ -96,17 +91,15 @@ fn frames(rt: &mut Runtime<Window>, count: usize) {
     }
 }
 
-/// `changes` streamed into the open Session `snapshot` as `revision`, handed as the run's `handed`th event.
+/// `changes` streamed into the open Session `snapshot` as `revision`, as the run hands them over.
 fn stream(
     rt: &mut Runtime<Window>,
-    handed: u64,
     snapshot: &SessionSnapshot,
     revision: u64,
     changes: Vec<SessionChange>,
 ) {
     hand(
         rt,
-        handed,
         RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
             session_id: snapshot.session.id,
             revision: SessionRevision(revision),
@@ -159,7 +152,6 @@ fn a_reader_sees_this_machines_sessions_and_opens_one() {
     );
     hand(
         &mut rt,
-        2,
         RuntimeEvent::SessionAttached {
             reference: SessionReference::new(Default::default(), first.id),
             snapshot: Box::new(snapshot.clone()),
@@ -221,15 +213,9 @@ fn a_turn_streams_in_at_the_foot() {
 
     let words = " and grows as the Agent writes, line after line, until it is longer than the view is tall.";
     let mut revision = snapshot.revision.0;
-    for handed in 3..43 {
+    for _ in 0..40 {
         revision += 1;
-        stream(
-            &mut rt,
-            handed,
-            &snapshot,
-            revision,
-            vec![appended(answer, words)],
-        );
+        stream(&mut rt, &snapshot, revision, vec![appended(answer, words)]);
         rt.frame(1.0 / 60.0);
     }
     settle(&mut rt);
@@ -295,11 +281,10 @@ fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
     let place = rt.presented(&reading).expect("drawn").0;
 
     let mut revision = snapshot.revision.0;
-    for handed in 3..33 {
+    for _ in 0..30 {
         revision += 1;
         stream(
             &mut rt,
-            handed,
             &snapshot,
             revision,
             vec![appended(answer, " more and more, below the reader.")],
@@ -310,7 +295,6 @@ fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
     revision += 1;
     stream(
         &mut rt,
-        33,
         &snapshot,
         revision,
         vec![SessionChange::MessageAdded {
@@ -433,5 +417,183 @@ fn a_prompt_with_nothing_in_it_is_refused_and_says_why() {
     assert_eq!(
         text_of(&rt, "composer-line"),
         "Prompt must contain non-whitespace text"
+    );
+}
+
+/// Writes `text` into the composer, as the reader typing it would.
+fn write(rt: &mut Runtime<Window>, text: &str) {
+    press(rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Text(text.to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+}
+
+/// Opens the listed Session `snapshot` and lands it as its attach answers.
+fn open(rt: &mut Runtime<Window>, snapshot: &SessionSnapshot) {
+    press(rt, &listed_key(&snapshot.session));
+    hand(
+        rt,
+        RuntimeEvent::SessionAttached {
+            reference: SessionReference::new(Default::default(), snapshot.session.id),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+}
+
+#[test]
+fn each_session_keeps_its_own_draft_and_the_composer_shows_the_one_in_view() {
+    let (first, _) = conversation("First", 1);
+    let (second, _) = conversation("Second", 1);
+    let (mut rt, mut replies) = listing(&[
+        (first.session.clone(), "First"),
+        (second.session.clone(), "Second"),
+    ]);
+    open(&mut rt, &first);
+    write(&mut rt, "fix A");
+    let in_first = rt.state.model.draft_in_view();
+    assert_eq!(
+        rt.state.model.drafts().text(&in_first),
+        "fix A",
+        "the model holds the draft as it is written"
+    );
+
+    open(&mut rt, &second);
+    assert_eq!(
+        text_of(&rt, "composer"),
+        "",
+        "the second Session's draft is its own"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Model(ClientTransition::AdmitPrompt { .. }))),
+        "nothing written to the first is sent to the second"
+    );
+
+    open(&mut rt, &first);
+    assert_eq!(
+        text_of(&rt, "composer"),
+        "fix A",
+        "and the first's waits for it"
+    );
+}
+
+#[test]
+fn a_prompt_the_model_gives_back_lands_in_the_composer() {
+    // A Session at work, as its Server says, whose Turn has not been read yet.
+    let mut snapshot = fixtures::snapshot(&fixtures::session(), "Given back");
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let (mut rt, mut replies) = reading(&snapshot);
+    write(&mut rt, "Go");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    let prompt = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request.prompt),
+            _ => None,
+        })
+        .expect("the Prompt is sent");
+    assert_eq!(text_of(&rt, "composer"), "");
+
+    // The Session holds it waiting, the reader interrupts, and the Server withdraws it with the Turn.
+    let holding = |status| {
+        let mut next = snapshot.clone();
+        next.revision = SessionRevision(next.revision.0 + 1);
+        next.prompts.push(shaman_protocol::Prompt {
+            id: prompt.id,
+            text: prompt.text.clone(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: shaman_protocol::PromptDelivery::Steer,
+            admission_order: shaman_protocol::PromptOrder(1),
+            status,
+            withdrawal: None,
+            author: None,
+            taken: None,
+        });
+        next
+    };
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(holding(
+            shaman_protocol::PromptStatus::Pending,
+        ))),
+    );
+    rt.update(|window, _| {
+        // The interrupt's two presses, which no control of the first window makes yet.
+        let moment = crate::model::moment();
+        for act in [
+            shaman_client_model::entrance::ReaderAct::RequestInterrupt(moment),
+            shaman_client_model::entrance::ReaderAct::ConfirmInterrupt(moment),
+        ] {
+            let _ = window
+                .model
+                .apply(shaman_client_model::entrance::ClientEvent::Reader(act));
+        }
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(holding(
+            shaman_protocol::PromptStatus::Cancelled,
+        ))),
+    );
+
+    assert_eq!(
+        text_of(&rt, "composer"),
+        "Go",
+        "given back into the empty composer"
+    );
+}
+
+#[test]
+fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again() {
+    let (snapshot, answer) = conversation("Stays open", 1);
+    let (mut rt, _) = reading(&snapshot);
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+
+    crate::testing::land(
+        &mut rt,
+        crate::start::StartEvent::Failed(crate::start::StartFailure {
+            cause: crate::start::Cause::Ended,
+            error: Some("the open Session's stream failed".to_owned()),
+            log: None,
+            log_tail: None,
+        }),
+    );
+    assert_eq!(
+        text_of(&rt, "failure-title"),
+        crate::whole_window::RUN_ENDED
+    );
+    press(&mut rt, "try-again");
+    // The same Server answers the next start: its run begins and the Session open asks for its stream again.
+    let mut replies = running(&mut rt);
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::Subscribe(asked)) if *asked == reference
+        )),
+        "the Session open is read again"
+    );
+    assert_eq!(text_of(&rt, "session-title"), "Stays open");
+    stream(
+        &mut rt,
+        &snapshot,
+        snapshot.revision.0 + 1,
+        vec![appended(answer, ", again")],
+    );
+    assert_eq!(
+        said(&rt, answer),
+        "The window draws the rows the model keeps, again"
     );
 }

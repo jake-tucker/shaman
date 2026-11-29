@@ -128,7 +128,7 @@ fn opening(
 ) -> (window::Window, Option<Start>) {
     let (requests, received) = StartRequests::channel();
     let start = serves.then(|| (config(&channel), received));
-    let window = window::Window::opening(channel, requests, services);
+    let window = window::Window::opening(channel, requests, services, &os::OsPaths);
     (window, start)
 }
 
