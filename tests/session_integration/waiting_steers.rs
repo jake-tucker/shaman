@@ -21,6 +21,35 @@ async fn steer(fixture: &WorkingTurn, text: &str) -> Prompt {
     steer_binding(fixture, text, Vec::new()).await
 }
 
+/// Queues `text` behind the working Turn.
+async fn queue(fixture: &WorkingTurn, text: &str) -> Prompt {
+    let descriptor = fixture.server.descriptor();
+    fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/prompts",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&AdmitPromptRequest {
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: text.to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            delivery: PromptDelivery::Queue,
+        })
+        .send()
+        .await
+        .expect("queue a Prompt")
+        .error_for_status()
+        .expect("the Prompt is queued")
+        .json()
+        .await
+        .expect("decode the queued Prompt")
+}
+
 /// Sends `text` to steer, binding `skill_invocations`.
 async fn steer_binding(
     fixture: &WorkingTurn,
@@ -461,11 +490,14 @@ async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_and_an_older_promp
 
 /// Steers a completed Turn left waiting while a native Subagent's late
 /// output opens a Continuation: the actor settles that Continuation to make
-/// way, the first waiting begins the next Turn, and the second steers it.
+/// way, the first waiting begins the next Turn, ahead of the Prompt the
+/// actor holds for the queue's path, and the second steers it; the queued
+/// Prompt begins the Turn after.
 #[tokio::test]
 async fn steers_carried_past_a_late_output_continuation_begin_and_steer_the_next_turn() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut fixture = working_turn(state_dir.path(), "waiting-steers-late-output").await;
+    let queued = queue(&fixture, "Q queued behind the working Turn").await;
     let s1 = steer(&fixture, "S1 refused, begins the next Turn").await;
     timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
         .await
@@ -532,6 +564,15 @@ async fn steers_carried_past_a_late_output_continuation_begin_and_steer_the_next
             .map(|taken| taken.turn_id),
         Some(began.turns[2].id)
     );
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let after = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the queued Prompt begins the Turn after");
+    assert_eq!(after.prompt(), queued.text);
+    after.succeed();
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
 }
