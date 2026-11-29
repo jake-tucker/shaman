@@ -1,21 +1,94 @@
 //! The composer's modes and the interrupt, as the model sequences them over
 //! the open Session and the claim.
 
+use std::time::Instant;
+
 use shaman_protocol::{
     ActivityStatus, PromptId, SessionReference, SessionTimestamp, TurnId, TurnStatus,
 };
 
 use super::ClientModel;
 use crate::{
-    keys::{ComposerMode, InterruptTarget, Interrupted, Moment, QueuedPromptStep},
+    keys::{
+        ComposerAct, ComposerButton, ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT, InterruptStage,
+        InterruptTarget, Interrupted, Moment, QueuedPromptStep, interrupt_guidance,
+    },
     submission::ProvisionalSession,
     transcript::{FoldStep, streams_live_output},
 };
+
+#[cfg(test)]
+mod tests;
 
 impl ClientModel {
     /// Which of the composer's modes holds the keys.
     pub fn composer_mode(&self) -> ComposerMode {
         self.keys.mode()
+    }
+
+    /// Whether the interrupt's first press stands, waiting on its second.
+    pub fn interrupt_armed(&self) -> bool {
+        self.keys.confirming()
+    }
+
+    /// When the interrupt's first press lapses unless the second comes, where
+    /// one stands: a Client hands the model a tick at or after it, and the
+    /// confirmation is gone.
+    pub fn interrupt_lapses_at(&self) -> Option<Instant> {
+        match self.keys.mode() {
+            ComposerMode::InterruptConfirmation { armed_at, .. } => {
+                Some(armed_at + INTERRUPT_CONFIRMATION_TIMEOUT)
+            }
+            _ => None,
+        }
+    }
+
+    /// What the reader is told of an interrupt armed, its key said as
+    /// `binding`, where one is: offered as stopping where it reaches a
+    /// Monitoring Session's Watches alone. `sessions_beneath_working` is the
+    /// Client's half of what keeps the Session going, as for
+    /// [`Self::interrupt_target`].
+    pub fn interrupt_armed_said(
+        &self,
+        binding: &str,
+        sessions_beneath_working: bool,
+    ) -> Option<String> {
+        self.interrupt_armed().then(|| {
+            let stops_watches =
+                self.interrupt_target(sessions_beneath_working) == Some(InterruptTarget::Watches);
+            interrupt_guidance(InterruptStage::Armed, stops_watches, binding)
+        })
+    }
+
+    /// What the composer's one button stands for and whether it can be
+    /// pressed. With nothing typed it is Stop wherever there is something to
+    /// interrupt, as Esc is; otherwise it is what Return does with the draft:
+    /// it steers where a Turn is at work, and is sent otherwise. It cannot be
+    /// pressed where a submission would send nothing: the Session in view is
+    /// on its way or failed to open, is a Subagent's, or a Prompt is already
+    /// on its way unanswered.
+    pub fn composer_button(&self, sessions_beneath_working: bool) -> ComposerButton {
+        let typed = !self.drafts.text(&self.draft_in_view()).trim().is_empty();
+        if !typed && self.interrupt_target(sessions_beneath_working).is_some() {
+            return ComposerButton {
+                act: ComposerAct::Stop {
+                    armed: self.interrupt_armed(),
+                },
+                enabled: true,
+            };
+        }
+        let act = if self.active_turn_id().is_some() {
+            ComposerAct::Steer
+        } else {
+            ComposerAct::Send
+        };
+        let subagents = self
+            .open
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.session.parent.is_some());
+        let enabled =
+            !self.open.is_loading() && !subagents && self.submissions.pending_prompt_id().is_none();
+        ComposerButton { act, enabled }
     }
 
     /// Gives the keys back to the draft.

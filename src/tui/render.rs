@@ -7278,10 +7278,7 @@ enum SessionTail {
 /// confirmed: armed for as long as the reader's first Escape stands, and ready
 /// to take one otherwise.
 fn interrupt_guidance(state: &TuiState) -> WorkingIndicatorInterrupt {
-    if matches!(
-        state.model.composer_mode(),
-        ComposerMode::InterruptConfirmation { .. }
-    ) {
+    if state.model.interrupt_armed() {
         WorkingIndicatorInterrupt::Armed
     } else {
         WorkingIndicatorInterrupt::Ready
@@ -8102,22 +8099,9 @@ fn working_indicator_line(
     // Interrupting a Monitoring Session stops its Watches and nothing else,
     // so the gesture is offered as stopping them.
     let monitoring = context.state == WorkingIndicatorState::Monitoring;
-    let guidance = context
-        .interrupt
-        .map(|interrupt| match (interrupt, monitoring) {
-            (WorkingIndicatorInterrupt::Ready, false) => {
-                format!("{interrupt_binding} to interrupt")
-            }
-            (WorkingIndicatorInterrupt::Armed, false) => {
-                format!("{interrupt_binding} again to interrupt")
-            }
-            (WorkingIndicatorInterrupt::Requested, false) => "interrupting…".to_owned(),
-            (WorkingIndicatorInterrupt::Ready, true) => format!("{interrupt_binding} to stop"),
-            (WorkingIndicatorInterrupt::Armed, true) => {
-                format!("{interrupt_binding} again to stop")
-            }
-            (WorkingIndicatorInterrupt::Requested, true) => "stopping…".to_owned(),
-        });
+    let guidance = context.interrupt.map(|interrupt| {
+        shaman_client_model::keys::interrupt_guidance(interrupt, monitoring, interrupt_binding)
+    });
     let metadata = match (elapsed, guidance) {
         (None, None) => String::new(),
         (Some(said), None) | (None, Some(said)) => format!(" ({said})"),

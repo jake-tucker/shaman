@@ -65,6 +65,53 @@ pub enum InterruptTarget {
     PendingMove,
 }
 
+/// What the composer's one button stands for, in a Client that draws one: what Return does with the draft as it
+/// stands, or, with nothing typed and something to interrupt, the interrupt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerAct {
+    /// The draft goes as a Prompt that begins a Turn, or waits for one.
+    Send,
+    /// The draft steers the Turn at work.
+    Steer,
+    /// Nothing is typed and there is something to interrupt; `armed` once the
+    /// interrupt's first press stands.
+    Stop { armed: bool },
+}
+
+/// The composer's one button: what it stands for, and whether it can be
+/// pressed, which it cannot where the model would send nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComposerButton {
+    pub act: ComposerAct,
+    pub enabled: bool,
+}
+
+/// Where the interrupt gesture stands, as a Client offers it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptStage {
+    /// Nothing armed: one press arms it.
+    Ready,
+    /// One press stands, and a second carries the interrupt out.
+    Armed,
+    /// The reader has confirmed an interrupt that has nowhere to go yet: it
+    /// waits for the Session being created, and is not offered again.
+    Requested,
+}
+
+/// What a Client says of the interrupt at `stage`, its key said as
+/// `binding`: offered as stopping, where what it reaches is a Monitoring
+/// Session's Watches and nothing else, and as interrupting otherwise.
+pub fn interrupt_guidance(stage: InterruptStage, stops_watches: bool, binding: &str) -> String {
+    match (stage, stops_watches) {
+        (InterruptStage::Ready, false) => format!("{binding} to interrupt"),
+        (InterruptStage::Armed, false) => format!("{binding} again to interrupt"),
+        (InterruptStage::Requested, false) => "interrupting…".to_owned(),
+        (InterruptStage::Ready, true) => format!("{binding} to stop"),
+        (InterruptStage::Armed, true) => format!("{binding} again to stop"),
+        (InterruptStage::Requested, true) => "stopping…".to_owned(),
+    }
+}
+
 /// Which neighbour a queued Prompt selection command moves to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueuedPromptStep {

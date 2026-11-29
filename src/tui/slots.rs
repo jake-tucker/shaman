@@ -141,15 +141,9 @@ pub(super) enum WorkingIndicatorState {
     Moving,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WorkingIndicatorInterrupt {
-    Ready,
-    Armed,
-    /// The reader has confirmed an interrupt that has nowhere to go yet: it
-    /// waits for the Session being created, and the indicator says so rather
-    /// than offering the gesture again.
-    Requested,
-}
+/// Where the interrupt gesture stands, as the Working Indicator offers it:
+/// the model's reading, which the desktop app says too.
+pub(super) use shaman_client_model::keys::InterruptStage as WorkingIndicatorInterrupt;
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkingIndicatorSlotContext {
