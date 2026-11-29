@@ -146,15 +146,18 @@ impl Said {
             .map(|standing| tone(standing_presentation(standing).feedback, kit))
     }
 
-    /// What a screen reader is told of the row: its Title, then its Standing in words, that it is settled, or that it
-    /// cannot be read.
+    /// What a screen reader is told of the row: its Title, then its Standing in words, that it is settled, or that it is
+    /// unreadable, as its marker says.
     fn spoken(&self) -> String {
         let says = if self.unreadable {
             RowSays::Unreadable
         } else if self.settled {
             RowSays::Settled
-        } else if self.standing.is_some() {
-            RowSays::Standing(&self.slot)
+        } else if let Some(standing) = self.standing {
+            RowSays::Standing {
+                standing,
+                slot: &self.slot,
+            }
         } else {
             RowSays::Nothing
         };

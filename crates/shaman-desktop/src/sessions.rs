@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
-use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, text};
+use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, el, text};
 use rune_kit::Kit;
 use shaman_client_model::listing::{ListedSession, PresentedSession};
 use shaman_client_model::sidebar::shelves::{
@@ -192,10 +192,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         Entry::Divider | Entry::Settled(_) | Entry::ShowMore(_) => false,
     });
     let pane = &window.panes.sidebar;
-    window
-        .sidebar
-        .shows_live_work
-        .set(counts_live_work && (pane.is_open() || pane.is_peeking()));
+    let shows_live_work = counts_live_work && (pane.is_open() || pane.is_peeking());
+    window.sidebar.shows_live_work.set(shows_live_work);
     let mut list = col().key("session-rows").w_full().px(6.0).pb(8.0).gap(1.0);
     if let Some(error) = window.model.sidebar().listing().error() {
         list = list.child(
@@ -249,6 +247,19 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .child(head::view(window, kit, layer))
         .child(menu::rows(window, scrolled, kit, layer))
         .child(foot::view(window, kit))
+        .children(shows_live_work.then(live_work_begun))
+}
+
+/// What has the window polled as live work first shows. Drawing is what notes that the Sidebar shows live work, after
+/// the frame's poll has read it, and live work that arrives by an event a run hands over brings no other frame to poll
+/// in: so an element stands while it shows, and its mounting asks for the poll that arms the tick.
+fn live_work_begun() -> El {
+    el().key("sessions-live-work")
+        .a11y_hidden()
+        .on_mount(|_: &mut Window, tx: &mut Tx| {
+            tx.live_only();
+            tx.request_poll();
+        })
 }
 
 /// The name a row gives the place a Session works: its Workspace, preceded by its Remote where its Origin is one.

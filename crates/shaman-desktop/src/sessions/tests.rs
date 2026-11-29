@@ -536,7 +536,7 @@ fn a_rows_accessible_name_says_its_standing_in_words() {
     );
     assert_eq!(label(4).as_deref(), Some("Port the keymap to chords"));
     assert!(
-        label(5).is_some_and(|label| label.ends_with(", cannot be read")),
+        label(5).is_some_and(|label| label.ends_with(", unreadable")),
         "{:?}",
         label(5)
     );
@@ -640,6 +640,43 @@ fn live_work_arms_a_wake_at_once_and_each_tick_arms_the_next() {
     rt.frame(tick);
     let next = rt.wake_deadline().expect("the tick arms the next wake");
     assert!(next > first, "{next} after {first}");
+}
+
+#[test]
+fn live_work_arriving_by_an_event_starts_the_tick_with_no_other_input() {
+    let (mut rt, at) = posed_holding("sessions");
+    let tick = rt.state.timings.live_work_tick.as_secs_f64();
+    assert_eq!(rt.wake_deadline(), None, "nothing is live yet");
+    let first = rt.state.model.sidebar().listing().sessions()[0]
+        .reference()
+        .clone();
+    // A Turn begins in the first Session, as its Server's catalog says, and nothing else happens.
+    let session_id = first.session_id;
+    rt.update(move |window, _| {
+        window.model.sidebar_mut().take_catalog_event(
+            &shaman_protocol::Outlook::Local,
+            &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
+                shaman_protocol::SessionWorkingChanged {
+                    session_id,
+                    working_since: Some(SessionTimestamp(NOW - 10_000)),
+                },
+            ),
+            true,
+        );
+    });
+    rt.frame(0.0);
+    let slot = format!("{}-slot", key_of(&first));
+    assert_eq!(text_of(&rt, &slot), "Working 10s");
+    assert!(
+        rt.wake_deadline().is_some(),
+        "the window asks to be woken, though nothing else will wake it"
+    );
+    // The frame that wake brings polls, and arms the tick.
+    rt.frame(0.0);
+    assert!(rt.wake_deadline().is_some(), "the tick is armed");
+    at.set(NOW + 5_000);
+    rt.frame(tick);
+    assert_eq!(text_of(&rt, &slot), "Working 15s", "and the duration moves");
 }
 
 #[test]

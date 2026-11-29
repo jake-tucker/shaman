@@ -11,8 +11,20 @@ use shaman_protocol::{SessionStanding, SessionTimestamp};
 
 use crate::checkouts_and_paths::workspace_name;
 
+/// The word for a Session the Client could not read, spelled once for the
+/// marker a sighted reader sees and the name a screen reader is told.
+macro_rules! unreadable {
+    () => {
+        "unreadable"
+    };
+}
+
+/// What a row says of a Session the Client could not read, to a reader who
+/// does not see its marker.
+pub const UNREADABLE: &str = unreadable!();
+
 /// What follows the Title of a Session the Client could not read.
-pub const UNREADABLE_MARKER: &str = "[unreadable]";
+pub const UNREADABLE_MARKER: &str = concat!("[", unreadable!(), "]");
 
 /// What the settled shelf is called: the rule opening it says it, and a row on
 /// it says it of itself.
@@ -245,8 +257,11 @@ pub const fn compact_age(at: SessionTimestamp, now: u64) -> Age {
 pub enum RowSays<'a> {
     /// An active row with no Standing: its Title is all.
     Nothing,
-    /// An active row's Standing, as its right slot says it.
-    Standing(&'a RightSlot),
+    /// An active row's Standing, and what its right slot says of it.
+    Standing {
+        standing: SessionStanding,
+        slot: &'a RightSlot,
+    },
     /// A row on the settled shelf.
     Settled,
     /// A Session the Client could not read.
@@ -254,13 +269,20 @@ pub enum RowSays<'a> {
 }
 
 /// A row's name as a screen reader is told it: its Title, then, after a comma,
-/// what it says of its Session in words.
+/// what it says of its Session in words, as a sighted reader sees it. Where the
+/// right slot has fallen back to an age, as a Working or Monitoring Session
+/// with no moment it began does, the Standing's word leads the age, so the
+/// Standing is never left to the colour alone.
 pub fn row_name(title: &str, says: RowSays<'_>) -> String {
     let said = match says {
         RowSays::Nothing => return title.to_owned(),
-        RowSays::Standing(slot) => slot.to_string(),
+        RowSays::Standing {
+            standing,
+            slot: RightSlot::Age(age),
+        } => format!("{}, {age}", standing_word(standing)),
+        RowSays::Standing { slot, .. } => slot.to_string(),
         RowSays::Settled => SETTLED.to_owned(),
-        RowSays::Unreadable => "cannot be read".to_owned(),
+        RowSays::Unreadable => UNREADABLE.to_owned(),
     };
     // Mid-sentence, the word that leads what is said is not capitalised.
     let mut chars = said.chars();
@@ -349,9 +371,13 @@ mod named {
 
     #[test]
     fn a_rows_name_is_its_title_then_what_it_says_mid_sentence() {
+        let standing = |standing, slot| RowSays::Standing { standing, slot };
         let slot = RightSlot::Word("Needs intervention");
         assert_eq!(
-            row_name("Migrate", RowSays::Standing(&slot)),
+            row_name(
+                "Migrate",
+                standing(SessionStanding::NeedsIntervention, &slot)
+            ),
             "Migrate, needs intervention"
         );
         let working = RightSlot::Counted {
@@ -359,15 +385,26 @@ mod named {
             duration: "4m".to_owned(),
         };
         assert_eq!(
-            row_name("Draw", RowSays::Standing(&working)),
+            row_name("Draw", standing(SessionStanding::Working, &working)),
             "Draw, working 4m"
+        );
+        // Working with no moment it began says its age, and its word before it.
+        let aged = RightSlot::Age(Age::Minutes(2));
+        assert_eq!(
+            row_name("Draw", standing(SessionStanding::Working, &aged)),
+            "Draw, working, 2m"
+        );
+        assert_eq!(
+            row_name("Watch", standing(SessionStanding::Monitoring, &aged)),
+            "Watch, monitoring, 2m"
         );
         assert_eq!(row_name("Old", RowSays::Settled), "Old, settled");
         assert_eq!(
             row_name("Thread", RowSays::Unreadable),
-            "Thread, cannot be read"
+            "Thread, unreadable"
         );
         assert_eq!(row_name("Port", RowSays::Nothing), "Port");
         assert_eq!(bound_for(Path::new("work")), "→ work");
+        assert_eq!(UNREADABLE_MARKER, "[unreadable]");
     }
 }
