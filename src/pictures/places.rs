@@ -12,14 +12,17 @@
 //! | Any other scheme, `data:` among them | No file's name |
 //!
 //! One letter before a colon is a drive and not a scheme. A name with no
-//! directory in it is no file's name: nothing is searched for. A path that
-//! reaches another host is refused however it was spelt, so reading a name
-//! never sends anything to one. The Server alone interprets a name, by its
-//! own platform's paths: on Windows a `\` is a separator as `/` is, `~\…` is
-//! the home as `~/…` is, a `file:` URL's `/C:/…` is the drive's path `C:/…`,
-//! and a UNC path, `\\host\share\…`, `//host/share/…` or `\\?\UNC\…`,
-//! reaches a host. Elsewhere a path opening `//` is the root's, as POSIX
-//! systems read it, and reaches no host.
+//! directory in it is no file's name: nothing is searched for. A name spelt
+//! as a path on a host is refused, however it reached that spelling, so
+//! nothing an Agent writes has the Server reach a host it was not already
+//! working on. A relative name is read from a place that is itself on a
+//! host, such as an Execution Directory on a share, as any other is, but for
+//! one climbing above that share's root. The Server alone interprets a name,
+//! by its own platform's paths: on Windows a `\` is a separator as `/` is,
+//! `~\…` is the home as `~/…` is, a `file:` URL's `/C:/…` is the drive's path
+//! `C:/…`, and a UNC path, `\\host\share\…`, `//host/share/…` or
+//! `\\?\UNC\…`, is on a host. Elsewhere a path opening `//` is the root's,
+//! as POSIX systems read it, and is on none.
 
 use std::path::{Path, PathBuf, is_separator};
 
@@ -43,7 +46,8 @@ pub(crate) enum Reading {
     /// regular file deciding.
     From(Vec<PathBuf>),
     /// It names a file the Server does not read: another user's home, a
-    /// home where none is known, or a file on another host.
+    /// home where none is known, a file on a host it is spelt as being on,
+    /// or one climbing off the host its place is on.
     Refused,
     /// It names no file: an address on the web, another scheme, or a name
     /// with no directory.
@@ -72,7 +76,12 @@ pub(crate) fn reading(name: &str, places: &Places) -> Reading {
         else {
             return Reading::Refused;
         };
-        return local(paths);
+        return kept(
+            paths
+                .into_iter()
+                .filter(|path| !climbs_off_its_host(path))
+                .collect(),
+        );
     }
     if !name.chars().any(is_separator) {
         return Reading::NoFile;
@@ -81,9 +90,10 @@ pub(crate) fn reading(name: &str, places: &Places) -> Reading {
 }
 
 impl Places {
-    /// How `written` is read: each where it stands where it is absolute, and
-    /// otherwise from the Execution Directory and then from the Worktree's
-    /// root.
+    /// How `written` is read: each where it stands where it is absolute, but
+    /// for one spelt as a path on a host, and otherwise from the Execution
+    /// Directory and then from the Worktree's root, but for one climbing off
+    /// the host either stands on.
     fn paths_for(&self, written: &[String]) -> Reading {
         let mut paths = Vec::new();
         let bases = std::iter::once(self.execution_directory.as_path())
@@ -93,26 +103,28 @@ impl Places {
             for written in written {
                 let path = Path::new(written);
                 let path = if path.is_absolute() {
+                    if is_on_a_host(path) {
+                        continue;
+                    }
                     path.to_path_buf()
                 } else {
-                    base.join(path)
+                    let joined = base.join(path);
+                    if climbs_off_its_host(&joined) {
+                        continue;
+                    }
+                    joined
                 };
                 if !paths.contains(&path) {
                     paths.push(path);
                 }
             }
         }
-        local(paths)
+        kept(paths)
     }
 }
 
-/// `paths` read, but for those reaching another host; refused where every
-/// one does.
-fn local(paths: Vec<PathBuf>) -> Reading {
-    let paths = paths
-        .into_iter()
-        .filter(|path| !reaches_a_host(path))
-        .collect::<Vec<_>>();
+/// `paths` read; refused where none is left to read.
+fn kept(paths: Vec<PathBuf>) -> Reading {
     if paths.is_empty() {
         Reading::Refused
     } else {
@@ -120,10 +132,10 @@ fn local(paths: Vec<PathBuf>) -> Reading {
     }
 }
 
-/// Whether reading `path` would reach another host: on Windows, a UNC path,
-/// verbatim or not, whose server may be any host on the network.
+/// Whether `path` is on a host: on Windows, a UNC path, verbatim or not,
+/// whose server may be any host on the network.
 #[cfg(windows)]
-pub(crate) fn reaches_a_host(path: &Path) -> bool {
+pub(crate) fn is_on_a_host(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     matches!(
         path.components().next(),
@@ -132,10 +144,35 @@ pub(crate) fn reaches_a_host(path: &Path) -> bool {
     )
 }
 
-/// Off Windows no path names a host: `//host/…` is `/host/…`. What is
+/// Off Windows no path is on a host: `//host/…` is `/host/…`. What is
 /// mounted from one, `/net/host/…` among them, is not told by its path.
 #[cfg(not(windows))]
-pub(crate) fn reaches_a_host(_path: &Path) -> bool {
+pub(crate) fn is_on_a_host(_path: &Path) -> bool {
+    false
+}
+
+/// Whether `path`, a relative name joined to a place on a host, climbs above
+/// the root of the share that place is on, as `..` past it would, and so
+/// could reach a share or a host the place is not on. Nowhere else does a
+/// joined name leave its place's host: a root-relative name stays on its
+/// share, and one with a drive is on that drive.
+fn climbs_off_its_host(path: &Path) -> bool {
+    use std::path::Component;
+    if !is_on_a_host(path) {
+        return false;
+    }
+    let mut depth = 0_usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => depth = 0,
+            Component::CurDir => {}
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return true,
+            },
+            Component::Normal(_) => depth += 1,
+        }
+    }
     false
 }
 
@@ -330,7 +367,7 @@ mod tests {
         assert_eq!(read("C:a.png"), Reading::NoFile);
     }
 
-    /// Nothing a Message names reaches another host, however it is spelt.
+    /// A name spelt as a path on a host is refused, however it came to be.
     #[cfg(windows)]
     #[test]
     fn on_windows_a_path_reaching_another_host_is_refused_however_it_is_spelt() {
@@ -348,9 +385,87 @@ mod tests {
         }
         // Written with no separator, it names no directory, and so no file.
         assert_eq!(read("%5C%5Cserver%5Cshare%5Ca.png"), Reading::NoFile);
-        assert!(reaches_a_host(Path::new(r"\\server\share\a.png")));
-        assert!(!reaches_a_host(Path::new(r"\\?\C:\a.png")));
-        assert!(!reaches_a_host(Path::new(r"C:\a.png")));
+        assert!(is_on_a_host(Path::new(r"\\server\share\a.png")));
+        assert!(!is_on_a_host(Path::new(r"\\?\C:\a.png")));
+        assert!(!is_on_a_host(Path::new(r"C:\a.png")));
+    }
+
+    /// A Session already working on a share has its relative names read
+    /// there, from its Execution Directory and its Worktree's root, as any
+    /// other's are. A name spelt as a path on a host is refused even naming
+    /// that very share, and nothing joined there climbs off it.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_relative_name_is_read_on_the_share_its_session_works_on_and_never_off_it() {
+        let on_a_share = Places {
+            home: Some(PathBuf::from(r"\\server\profiles\reader")),
+            execution_directory: PathBuf::from(r"\\server\share\work\app"),
+            worktree_root: Some(PathBuf::from(r"\\server\share\work")),
+        };
+        let read = |name: &str| reading(name, &on_a_share);
+        assert_eq!(
+            read(r"docs\a.png"),
+            from([
+                PathBuf::from(r"\\server\share\work\app\docs\a.png"),
+                PathBuf::from(r"\\server\share\work\docs\a.png"),
+            ])
+        );
+        assert_eq!(
+            read(r"..\a.png"),
+            from([
+                PathBuf::from(r"\\server\share\work\app\..\a.png"),
+                PathBuf::from(r"\\server\share\work\..\a.png"),
+            ]),
+            "a climb that stays within the share is read"
+        );
+        assert_eq!(
+            read(r"..\..\a.png"),
+            from([PathBuf::from(r"\\server\share\work\app\..\..\a.png")]),
+            "from the Worktree's root the same climb leaves the share"
+        );
+        assert_eq!(
+            read(r"..\..\..\other\a.png"),
+            Reading::Refused,
+            "nothing joined there climbs off the share"
+        );
+        assert_eq!(
+            read("~/Pictures/a.png"),
+            from([PathBuf::from(r"\\server\profiles\reader\Pictures\a.png")]),
+            "a home on a share is read as the home"
+        );
+        assert_eq!(read(r"~\..\..\..\other\a.png"), Reading::Refused);
+        // A root-relative name stays on the share it is joined to.
+        assert_eq!(
+            read(r"\other\a.png"),
+            from([PathBuf::from(r"\\server\share\other\a.png")])
+        );
+        // A drive-relative name is on its drive, and on no host.
+        let Reading::From(on_its_drive) = read(r"C:docs\a.png") else {
+            panic!("a drive-relative name with a directory is read");
+        };
+        assert!(on_its_drive.iter().all(|path| !is_on_a_host(path)));
+        // Spelt as on a host, it is refused, even naming this very share.
+        for name in [
+            r"\\server\share\work\app\docs\a.png",
+            "//server/share/work/app/docs/a.png",
+            r"\\other\share\a.png",
+            "//other/share/a.png",
+            r"\\?\UNC\other\share\a.png",
+            "file:////other/share/a.png",
+        ] {
+            assert_eq!(read(name), Reading::Refused, "{name}");
+        }
+        // Decoded to a path on a host, the decoding is not read, though the
+        // name as written still is, from the share.
+        let Reading::From(as_written) = read("%5C%5Cother%5Cshare/a.png") else {
+            panic!("the name as written is relative, and read");
+        };
+        assert!(
+            as_written
+                .iter()
+                .all(|path| path.starts_with(r"\\server\share\work")),
+            "{as_written:?}"
+        );
     }
 
     #[cfg(not(windows))]
@@ -374,7 +489,7 @@ mod tests {
             read("//server/share/a.png"),
             from([PathBuf::from("//server/share/a.png")])
         );
-        assert!(!reaches_a_host(Path::new("//server/share/a.png")));
+        assert!(!is_on_a_host(Path::new("//server/share/a.png")));
     }
 
     #[test]
