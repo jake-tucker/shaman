@@ -16,7 +16,10 @@
 //!
 //! Like the start, it names no Rune type.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use shaman_client_model::attachments::ClipboardRead;
 use shaman_client_model::events::ManagedEvent;
@@ -25,11 +28,10 @@ use shaman_managed_client::{ManagedClient, SessionStreamError};
 
 use crate::start::{Cause, Land, StartConfig, StartEvent, StartFailure};
 
-/// What the desktop app supplies the runtime. The window asks it for nothing yet that only a platform can do: it
-/// pastes text through Rune, asks no picture's bytes and follows no link, so the runtime never calls on it but to
-/// carry out the app's own requests, of which there are none, and each answer here is what a Client that asked
-/// nothing gives. The composer's pictures, the Transcript's links and the thumbnails come with the surfaces that
-/// ask for them, and name the app's OS services (`os`) through the window as they do.
+/// What the desktop app supplies the runtime: fetched Picture and Attachment bytes travel back from the runtime's
+/// `GET /v1/attachments/{id}` worker as raw in-memory bytes (`Arc<[u8]>`) so Rune decodes them on its own image
+/// decoder threads without ever writing to disk. The composer's paste/drop and the Transcript's links go through the
+/// app's OS services (`os`) on the window's thread.
 #[derive(Debug, Default)]
 pub struct Desktop;
 
@@ -37,7 +39,7 @@ impl Client for Desktop {
     type Request = ();
     type Answer = ();
     type DrawnAt = ();
-    type Drawable = ();
+    type Drawable = Arc<[u8]>;
 
     fn carry_out(&mut self, (): (), _context: OwnRequestContext<'_, ()>) {}
 
@@ -47,8 +49,8 @@ impl Client for Desktop {
 
     fn open_link(&mut self, _target: &str) {}
 
-    fn drawable((): &(), _bytes: Vec<u8>) -> anyhow::Result<()> {
-        Ok(())
+    fn drawable((): &(), bytes: Vec<u8>) -> anyhow::Result<Arc<[u8]>> {
+        Ok(Arc::from(bytes))
     }
 }
 

@@ -53,6 +53,8 @@ pub(crate) type Scene = (&'static str, fn(&mut Window));
 pub(crate) struct Window {
     /// The window's size as it opens.
     pub(crate) size: Size,
+    /// The window's current laid-out viewport size `[width, height]` in points.
+    pub(crate) viewport: [f32; 2],
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Sidebar and the Aside: both widths, which of them show, and which the window closed for want of room.
@@ -114,6 +116,8 @@ pub(crate) struct Window {
     pub(crate) counted: Option<String>,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
     pub(crate) diffs: diff_sheet::DiffViews,
+    /// In-memory picture byte cache, Rune decoded images, in-flight fetches, and full-window viewer state.
+    pub(crate) pictures: crate::pictures::PictureStore,
     /// The notice strip standing across the top of the main view beneath the band.
     pub(crate) notices: notice_strip::NoticeStrip,
     /// Monotonic counter giving each shell-environment shortfall notice a fresh identity across starts.
@@ -193,6 +197,7 @@ impl Window {
         model.sidebar_mut().seed_scope(opening.scope);
         Window {
             size: opening.size,
+            viewport: [opening.size.width, opening.size.height],
             platform: opening.platform,
             panes: opening.panes,
             opened_pinned: opening.pinned,
@@ -220,6 +225,7 @@ impl Window {
             session_clock: SessionClock::system(),
             counted: None,
             diffs: diff_sheet::DiffViews::default(),
+            pictures: crate::pictures::PictureStore::new(),
             notices: notice_strip::NoticeStrip::default(),
             shell_env_notices: 0,
             server_log: None,
@@ -254,13 +260,14 @@ impl Window {
         }
     }
 
-    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, or the
-    /// Command Palette) currently stands over the main view.
+    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, the
+    /// picture viewer, or the Command Palette) currently stands over the main view.
     pub(crate) fn overlay_open(&self) -> bool {
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
+            || self.viewer_open()
             || self.model.command_palette().is_open()
     }
 
@@ -375,6 +382,11 @@ pub(crate) fn app(window: Window) -> App<Window> {
     icons::register();
     let spec = AppSpec {
         scenes: scenes(),
+        setup: Some(|window: &mut Window, waker| {
+            window
+                .pictures
+                .attach_image_cache(rune::ImageCache::new(waker));
+        }),
         poll: Some(poll),
         on_key: Some(Window::handle_app_key),
         ..AppSpec::new(
@@ -413,10 +425,20 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let subagent = crate::subagent::poll(window, tx);
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
+    let pictures = window.poll_pictures(clock, tx);
     let diffs = window.sync_diffs();
     let focus = sync_focus(window, tx);
     crate::menu_bar::sync(window);
-    whole || lapsed || approval || ticked || aside_tick || subagent || counted || diffs || focus
+    whole
+        || lapsed
+        || approval
+        || ticked
+        || aside_tick
+        || subagent
+        || counted
+        || pictures
+        || diffs
+        || focus
 }
 
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
@@ -425,6 +447,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
     if !matches!(window.server, ServerStanding::Attached)
         || window.reconnect_overlay_open()
         || window.restart_dialog_open()
+        || window.viewer_open()
     {
         window.synced_surface = None;
         return false;
@@ -558,7 +581,10 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .h_full()
         .fill(kit.c.bg_base)
         // The panes give way to a window short of room as it is laid out.
-        .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]))
+        .on_layout(|window: &mut Window, rect| {
+            window.viewport = [rect[2], rect[3]];
+            window.panes.fit(rect[2]);
+        })
         // A command's chord, as the catalog declares it, wherever the keys are, the composer's field among them, which
         // takes keys before the window would. Under a whole-window state, the reconnect overlay, or a modal/sheet,
         // chords do nothing (macOS ⌘Q / ⌘W still quit).
@@ -584,6 +610,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
+            crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)

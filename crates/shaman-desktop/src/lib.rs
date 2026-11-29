@@ -48,6 +48,7 @@ mod os;
 mod pairing_ended_tests;
 mod palette;
 mod pickers;
+mod pictures;
 mod platform;
 mod reconnect;
 mod restart;

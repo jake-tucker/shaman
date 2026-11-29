@@ -52,11 +52,12 @@ use rune::{
     icon, memo, rich, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, MarkdownStyle, Spinner};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
 };
+use shaman_client_model::pictures::{PictureSource, attachment_name};
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::transcript::{
@@ -70,8 +71,8 @@ use shaman_client_model::working::{
     WorkingIndicator, model_named, until_elapsed_moves, working_elapsed,
 };
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, MessageRole, MessageStatus, SessionReference,
-    SessionTimestamp, TurnId,
+    Activity, ActivityId, ActivityStatus, AttachmentBinding, MessageId, MessageRole, MessageStatus,
+    Outlook, SessionReference, SessionTimestamp, TurnId,
 };
 
 use crate::diff_sheet;
@@ -170,6 +171,8 @@ struct Drawing {
     ansi: Ansi,
     /// Where the Session works, which the paths its work touched are named from.
     workspace: PathBuf,
+    /// Which Server owns this Session, for fetching its Pictures and Attachments.
+    origin: Outlook,
 }
 
 /// The pane: the open Session, what stands in its place while it is on its way or failed to open, or what to do while
@@ -236,6 +239,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         syntax: styles.syntax,
         ansi: styles.ansi,
         workspace: snapshot.session.execution_directory.path.clone(),
+        origin: reference.origin.clone(),
     });
     pane.child(transcript(window, reference, drawing, version))
         .child(crate::composer::session_foot(window, styles))
@@ -354,14 +358,18 @@ fn transcript(
                         .model
                         .subagent_intervention_counts()
                         .map(|c| (c.approvals, c.questionnaires));
+                    let pictures_rev = window
+                        .row_has_pictures(at)
+                        .then(|| window.pictures.revision());
                     memo(
                         key.clone(),
-                        (row.revision, version, subagent_interventions),
+                        (row.revision, version, subagent_interventions, pictures_rev),
                         build,
                     )
                 }
             },
         )
+        .on_visible_rows(|window: &mut Window, range| window.note_visible_rows(range))
         .virtual_rows_version(keys_version)
         .virtual_rows_append_only();
     let mut column = col()
@@ -625,33 +633,37 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
     let k = &drawing.kit;
     let unit_el = col().key(key.to_owned()).w_full().min_w(0.0);
     match unit {
-        TranscriptUnit::Message(message, _) if message.role == MessageRole::User => unit_el.child(
-            prompt(key, &message.content, message.attachments.len(), k, false),
-        ),
-        TranscriptUnit::Message(message, _) => unit_el.child(
-            Markdown::new(message.content.as_str())
-                .style(drawing.markdown.clone())
-                .selectable(true)
-                .streaming(message.status == MessageStatus::Streaming)
-                .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                    window.services.links.open(tx, url);
-                })
-                .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
-                    window.offer_copy(press, Some(url.to_owned()), tx);
-                })
-                .build(k)
-                // As built, a Markdown is a selection group of its own and a drag would stop at its end.
-                .selection_group(false)
-                .key(text_key(key))
-                .w_full()
-                .min_w(0.0),
-        ),
-        TranscriptUnit::Provisional(pending) => unit_el.child(prompt(
+        TranscriptUnit::Message(message, _) if message.role == MessageRole::User => {
+            unit_el.child(prompt_with_attachments(
+                key,
+                &message.content,
+                &message.attachments,
+                Some(message.id),
+                &drawing.origin,
+                k,
+                false,
+                window,
+            ))
+        }
+        TranscriptUnit::Message(message, _) => {
+            unit_el.child(crate::pictures::markdown::agent_message_view(
+                key,
+                message,
+                drawing.origin.clone(),
+                &drawing.markdown,
+                k,
+                window,
+            ))
+        }
+        TranscriptUnit::Provisional(pending) => unit_el.child(prompt_with_attachments(
             key,
             &pending.prompt.text,
-            pending.prompt.attachments.len(),
+            &pending.prompt.attachments,
+            None,
+            &drawing.origin,
             k,
             true,
+            window,
         )),
         TranscriptUnit::Group {
             kind,
@@ -674,10 +686,59 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
 /// A Prompt: a bubble at the right of the column. It says to a screen reader whose it is, then its text, then how many
 /// Attachments it binds; one not yet delivered is drawn muted, and says so.
 pub(crate) fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending: bool) -> El {
+    prompt_bubble(key, said, attachments, None, k, pending)
+}
+
+/// A Prompt carrying Attachment thumbnails (220 pt wide alone, 116 pt among
+/// others, cropped to fill) inside its bubble.
+#[allow(clippy::too_many_arguments)]
+fn prompt_with_attachments(
+    key: &str,
+    said: &str,
+    attachments: &[AttachmentBinding],
+    message_id: Option<MessageId>,
+    origin: &Outlook,
+    k: &Kit,
+    pending: bool,
+    window: &Window,
+) -> El {
+    let strip = (!attachments.is_empty()).then(|| {
+        let snapshot = window.model.open().snapshot();
+        let drafts = window.model.drafts();
+        let specs: Vec<crate::pictures::markdown::TileSpec<'_>> = attachments
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| {
+                let descriptor = snapshot
+                    .and_then(|snap| snap.attachment(&binding.attachment_id))
+                    .or_else(|| drafts.uploaded_attachment(&binding.attachment_id));
+                crate::pictures::markdown::TileSpec {
+                    key: crate::pictures::attachment_tile_key(key, index),
+                    name: attachment_name(&binding.label),
+                    descriptor,
+                    source: message_id
+                        .map(|message_id| PictureSource::PromptAttachment { message_id, index }),
+                }
+            })
+            .collect();
+        crate::pictures::markdown::tiles_row(&specs, origin.clone(), k, window)
+    });
+    prompt_bubble(key, said, attachments.len(), strip, k, pending)
+}
+
+fn prompt_bubble(
+    key: &str,
+    said: &str,
+    attachments: usize,
+    thumbnails: Option<El>,
+    k: &Kit,
+    pending: bool,
+) -> El {
     let mut bubble = col()
         .max_w(BUBBLE)
         .shrink()
         .min_w(0.0)
+        .gap(8.0)
         .padding(12.0)
         .radius(k.radius.lg)
         .fill(k.c.layer_02)
@@ -692,21 +753,23 @@ pub(crate) fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending
         1 => bubble = bubble.description("1 attachment"),
         many => bubble = bubble.description(format!("{many} attachments")),
     }
-    row().w_full().min_w(0.0).justify_end().child(
-        bubble.child(
-            text(said.to_owned())
-                .key(text_key(key))
-                .font(k.ty.body)
-                .color(if pending {
-                    k.c.text_muted
-                } else {
-                    k.c.text_base
-                })
-                .selectable(true)
-                .wrap()
-                .min_w(0.0),
-        ),
-    )
+    bubble = bubble.child(
+        text(said.to_owned())
+            .key(text_key(key))
+            .font(k.ty.body)
+            .color(if pending {
+                k.c.text_muted
+            } else {
+                k.c.text_base
+            })
+            .selectable(true)
+            .wrap()
+            .min_w(0.0),
+    );
+    if let Some(thumbnails) = thumbnails {
+        bubble = bubble.child(thumbnails);
+    }
+    row().w_full().min_w(0.0).justify_end().child(bubble)
 }
 
 /// A Group, keyed `key`: its marker, and while it stands open what it opens onto: a work Group its members, each a
@@ -1583,7 +1646,7 @@ impl Window {
 
     /// Opens the menu a secondary press at `press` offers: "Copy" where there is a selection, and "Copy link" where it
     /// fell on the link to `link`, and nothing else. Where it offers neither, nothing opens.
-    fn offer_copy(&mut self, press: PointerPress, link: Option<String>, tx: &mut Tx) {
+    pub(crate) fn offer_copy(&mut self, press: PointerPress, link: Option<String>, tx: &mut Tx) {
         let selected = tx
             .text_selection()
             .map(|selection| selection.text().to_owned())

@@ -122,6 +122,7 @@ impl Window {
                 })
                 .flatten(),
             subagent_tree: self.model.subagent_tree_request(),
+            thumbnails: self.pictures.awaited_requests(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
             ..Wants::default()
@@ -175,6 +176,7 @@ impl Window {
             }
         }
         asks.extend(self.resolve_landing());
+        self.collect_visible_picture_asks(&mut asks);
         self.reply(asks);
     }
 
@@ -187,6 +189,7 @@ impl Window {
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
         self.restart.clear();
+        self.pictures.clear_in_flight();
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
         self.model.forget_new_instance_asked();
@@ -235,6 +238,7 @@ impl Window {
         }
         self.sync_diffs();
         self.sync_notices();
+        self.collect_visible_picture_asks(&mut asks);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -246,8 +250,16 @@ impl Window {
     fn take(&mut self, tx: &mut Tx, event: Event<Desktop>) -> Vec<Ask> {
         let event = match event {
             Event::Runtime(event) => event,
-            // The window asks for no thumbnail and has no requests of its own.
-            Event::Thumbnail { .. } | Event::Own(()) => return Vec::new(),
+            Event::Thumbnail {
+                request,
+                attachment_id,
+                drawable,
+                ..
+            } => {
+                self.pictures.finish_fetch(request, attachment_id, drawable);
+                return Vec::new();
+            }
+            Event::Own(()) => return Vec::new(),
         };
         let mut catalog_was_unreachable: Option<Outlook> = None;
         let mut remote_failed_origin: Option<Outlook> = None;
@@ -1072,6 +1084,7 @@ impl Window {
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
                 && !self.restart_dialog_open()
+                && !self.viewer_open()
             {
                 self.composer.focused |= replaced;
             }
@@ -1119,6 +1132,9 @@ impl Window {
         self.cancel_restart_dialog();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();
+        }
+        if self.pictures.viewer.take().is_some() {
+            self.pictures.viewer_zoom.reset();
         }
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();

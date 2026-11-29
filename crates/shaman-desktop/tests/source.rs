@@ -565,7 +565,9 @@ fn the_check_says_on_which_line() {
 /// (`on_close_request`), a quit asked first and deferred (`on_quit_request`), work done as the window closes or the app
 /// quits (`on_close`, `on_quit`), and a window hidden rather than closed (`hide`). A kit overlay's own dismissal, a
 /// menu put away by Escape or a press outside it, is named `on_close` too, so the app takes it through
-/// `on_close_tx`, which this does not name.
+/// `on_close_tx`, which this does not name — except for `rune_kit::Preview`, whose sole dismissal hook is
+/// `Preview::on_close`, called explicitly via UFCS (`Preview::on_close(...)`) so `App::on_close` / `.on_close(` remain
+/// forbidden everywhere.
 const OUTLIVES_ITS_WINDOW: [&str; 7] = [
     "keep_running",
     "windowless",
@@ -575,6 +577,15 @@ const OUTLIVES_ITS_WINDOW: [&str; 7] = [
     "on_quit",
     "hide",
 ];
+
+/// Whether token `index` in `tokens` is an explicit UFCS `Preview::on_close` call.
+fn is_preview_on_close(tokens: &[(usize, Token)], index: usize) -> bool {
+    index >= 3
+        && matches!(&tokens[index - 3].1, Token::Ident(name) if name == "Preview")
+        && tokens[index - 2].1 == Token::Punct(':')
+        && tokens[index - 1].1 == Token::Punct(':')
+        && matches!(&tokens[index].1, Token::Ident(name) if name == "on_close")
+}
 
 /// What would stop the app's Server, in `shaman-managed-client`: a stop asked of it (`stop_server`), one recorded for
 /// a Channel with none serving (`stop_with_no_server`), and a stop recorded by hand (`record_stop`).
@@ -596,10 +607,12 @@ fn closing_the_window_quits_the_app_and_asks_nothing_of_its_server() {
             continue;
         }
         let source = std::fs::read_to_string(&file).unwrap();
-        for (line, token) in tokens(&source) {
+        let file_tokens = tokens(&source);
+        for (index, (line, token)) in file_tokens.iter().enumerate() {
             if let Token::Ident(name) = token
                 && (OUTLIVES_ITS_WINDOW.contains(&name.as_str())
                     || STOPS_ITS_SERVER.contains(&name.as_str()))
+                && !is_preview_on_close(&file_tokens, index)
             {
                 wrong.push(format!("{}:{line} {name}", file.display()));
             }
@@ -615,4 +628,26 @@ fn closing_the_window_quits_the_app_and_asks_nothing_of_its_server() {
         "the app outlives its window, or stops its Server:\n{}",
         wrong.join("\n")
     );
+}
+
+#[test]
+fn preview_ufcs_on_close_is_permitted_while_method_on_close_stays_forbidden() {
+    let allowed = tokens("let preview = Preview::on_close(preview, Window::close_viewer);");
+    assert!(
+        allowed
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, tok))| matches!(tok, Token::Ident(name) if name == "on_close"))
+            .all(|(index, _)| is_preview_on_close(&allowed, index))
+    );
+    for forbidden in ["app.on_close(|_, _| {});", "App::on_close(app, |_, _| {});"] {
+        let toks = tokens(forbidden);
+        assert!(
+            toks.iter().enumerate().any(
+                |(index, (_, tok))| matches!(tok, Token::Ident(name) if name == "on_close")
+                    && !is_preview_on_close(&toks, index)
+            ),
+            "{forbidden} must remain forbidden"
+        );
+    }
 }

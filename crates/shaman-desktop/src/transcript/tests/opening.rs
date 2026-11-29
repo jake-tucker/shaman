@@ -215,6 +215,7 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
         syntax: styles.syntax,
         ansi: styles.ansi,
         workspace: fixtures::workspace(),
+        origin: shaman_protocol::Outlook::Local,
     }
 }
 

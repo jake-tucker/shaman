@@ -39,6 +39,8 @@ tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
 dunce = "1.0.5"
 # Logs the shell environment read's outcome, timing, exit status and stderr head (never a value).
 tracing = "0.1"
+# Reads a Message's CommonMark image spans so names with no Picture entry render as links.
+pulldown-cmark = { workspace = true }
 # Fresh random marks for each shell environment read (and test ids).
 uuid = { version = "1.18.1", features = ["v4"] }
 

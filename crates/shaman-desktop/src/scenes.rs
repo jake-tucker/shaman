@@ -970,6 +970,30 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_workspace_picker(w);
         pose_remote_unreachable_past_grace(w, &remote, None);
     }),
+    // A Prompt with one Attachment (220 pt wide) and an Agent Message naming one Picture by a code span (one 220 pt
+    // tile beneath).
+    ("pictures-one-tile", |w| {
+        pose_pictures_one_tile(w);
+    }),
+    // A Prompt with two Attachments (116 pt wide each) and an Agent Message naming three Pictures by links and code
+    // spans (three 116 pt tiles beneath, with a repeated Picture deduplicated to one tile).
+    ("pictures-several-tiles", |w| {
+        pose_pictures_several_tiles(w);
+    }),
+    // An Agent Message drawing a Picture inline via `![...](...)` and also linking to the same Picture: inline image
+    // stands at its own size up to the column width, with no duplicate tile beneath.
+    ("pictures-inline-no-tile", |w| {
+        pose_pictures_inline_no_tile(w);
+    }),
+    // Frames for every non-ready picture state: loading at natural size, failed with "Try again", not kept ("Picture
+    // not found"), past 8,192 px ("Too tall to show"), and a web URL left as a link.
+    ("pictures-states", |w| {
+        pose_pictures_states(w);
+    }),
+    // Rune's full-window image viewer open over a Session with several pictures, showing the zoom bar and pill.
+    ("pictures-viewer", |w| {
+        pose_pictures_viewer(w);
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
@@ -1888,6 +1912,288 @@ fn pose_unreachable_remote_open(
     window.composer.text = "Follow up once studio answers".to_owned();
     window.composed();
     pose_remote_unreachable_past_grace(window, &remote, reason);
+}
+
+/// Builds an [`shaman_protocol::AttachmentDescriptor`] for a PNG seeded into `window.pictures`.
+fn seed_scene_png(
+    window: &mut Window,
+    width: u32,
+    height: u32,
+    rgb: [u8; 3],
+) -> shaman_protocol::AttachmentDescriptor {
+    let bytes = crate::pictures::assets::solid_png(width, height, rgb);
+    let descriptor = shaman_protocol::AttachmentDescriptor {
+        id: shaman_protocol::AttachmentId::of_bytes(&bytes),
+        kind: shaman_protocol::AttachmentKind::Image { width, height },
+        mime_type: "image/png".to_owned(),
+        byte_length: bytes.len() as u64,
+    };
+    window.pictures.seed_ready(descriptor.id.clone(), bytes);
+    descriptor
+}
+
+/// Opens a clean single-Turn picture scene with user Attachments and an Agent Message carrying `pictures`.
+fn open_picture_scene(
+    window: &mut Window,
+    title: &str,
+    prompt_text: &str,
+    prompt_attachments: Vec<(String, shaman_protocol::AttachmentDescriptor)>,
+    agent_content: &str,
+    agent_pictures: Vec<shaman_protocol::MessagePicture>,
+) -> (
+    shaman_protocol::SessionReference,
+    shaman_protocol::MessageId,
+    shaman_protocol::MessageId,
+) {
+    attached(window, Platform::current());
+    let session = fixtures::session();
+    let now = window.session_clock.now();
+    fixtures::listing(window, vec![fixtures::listed_at(&session, title, now)]);
+    let mut snapshot = fixtures::snapshot(&session, title);
+    let turn_id = shaman_protocol::TurnId::new();
+    let user_id = shaman_protocol::MessageId::new();
+    let agent_id = shaman_protocol::MessageId::new();
+
+    let mut bindings = Vec::new();
+    for (label, descriptor) in prompt_attachments {
+        let start = prompt_text.find(&label).unwrap_or(0);
+        let end = (start + label.len()).min(prompt_text.len());
+        bindings.push(shaman_protocol::AttachmentBinding {
+            attachment_id: descriptor.id.clone(),
+            label,
+            span: shaman_protocol::TextSpan::from(start..end),
+        });
+        snapshot.attachments.push(descriptor);
+    }
+
+    snapshot.turns = vec![shaman_protocol::Turn {
+        id: turn_id,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: shaman_protocol::TurnStatus::Completed,
+        started_at: Some(shaman_protocol::SessionTimestamp(
+            now.0.saturating_sub(2_000),
+        )),
+        settled_at: Some(now),
+        last_output_at: Some(now),
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    }];
+    snapshot.messages = vec![
+        shaman_protocol::Message {
+            id: user_id,
+            turn_id,
+            role: shaman_protocol::MessageRole::User,
+            status: shaman_protocol::MessageStatus::Completed,
+            content: prompt_text.to_owned(),
+            model: None,
+            skill_invocations: Vec::new(),
+            attachments: bindings,
+            pictures: Vec::new(),
+            truncated: false,
+            author: None,
+        },
+        shaman_protocol::Message {
+            id: agent_id,
+            turn_id,
+            role: shaman_protocol::MessageRole::Agent,
+            status: shaman_protocol::MessageStatus::Completed,
+            content: agent_content.to_owned(),
+            model: None,
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            pictures: agent_pictures,
+            truncated: false,
+            author: None,
+        },
+    ];
+    snapshot.transcript = vec![
+        shaman_protocol::TranscriptItem::Message {
+            message_id: user_id,
+        },
+        shaman_protocol::TranscriptItem::Message {
+            message_id: agent_id,
+        },
+    ];
+    let reference = SessionReference::new(Outlook::Local, session.id);
+    fixtures::open(window, snapshot);
+    (reference, user_id, agent_id)
+}
+
+fn pose_pictures_one_tile(window: &mut Window) {
+    let prompt_att = seed_scene_png(window, 320, 200, [68, 128, 210]);
+    let tile_pic = seed_scene_png(window, 480, 300, [56, 168, 124]);
+    open_picture_scene(
+        window,
+        "Single picture tile",
+        "Inspect [Image 1] and save the updated chart.",
+        vec![("[Image 1]".to_owned(), prompt_att)],
+        "Saved the updated chart to `exports/revenue.png`.",
+        vec![shaman_protocol::MessagePicture::new(
+            "exports/revenue.png",
+            shaman_protocol::PictureNaming::CodeSpan,
+            shaman_protocol::PictureOutcome::kept(tile_pic),
+        )],
+    );
+}
+
+fn pose_pictures_several_tiles(window: &mut Window) {
+    let att_a = seed_scene_png(window, 240, 240, [92, 112, 212]);
+    let att_b = seed_scene_png(window, 320, 180, [196, 124, 68]);
+    let tile_1 = seed_scene_png(window, 360, 240, [64, 152, 132]);
+    let tile_2 = seed_scene_png(window, 360, 240, [178, 86, 148]);
+    let tile_3 = seed_scene_png(window, 360, 240, [92, 148, 204]);
+    open_picture_scene(
+        window,
+        "Several picture tiles",
+        "Compare [Image 1] and [Image 2].",
+        vec![
+            ("[Image 1]".to_owned(), att_a),
+            ("[Image 2]".to_owned(), att_b),
+        ],
+        "Wrote [first chart](docs/first.png), `docs/second.png`, [third chart](docs/third.png), and a second link to [first again](./docs/first.png).",
+        vec![
+            shaman_protocol::MessagePicture::new(
+                "docs/first.png",
+                shaman_protocol::PictureNaming::Link,
+                shaman_protocol::PictureOutcome::kept(tile_1.clone()),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/second.png",
+                shaman_protocol::PictureNaming::CodeSpan,
+                shaman_protocol::PictureOutcome::kept(tile_2),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/third.png",
+                shaman_protocol::PictureNaming::Link,
+                shaman_protocol::PictureOutcome::kept(tile_3),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "./docs/first.png",
+                shaman_protocol::PictureNaming::Link,
+                shaman_protocol::PictureOutcome::kept(tile_1),
+            ),
+        ],
+    );
+}
+
+fn pose_pictures_inline_no_tile(window: &mut Window) {
+    let inline = seed_scene_png(window, 420, 220, [74, 142, 198]);
+    open_picture_scene(
+        window,
+        "Inline image without duplicate tile",
+        "Draw the architecture diagram.",
+        Vec::new(),
+        "Here is the diagram:\n\n![Architecture diagram](docs/architecture.png)\n\nAlso linked at [docs/architecture.png](./docs/architecture.png).",
+        vec![
+            shaman_protocol::MessagePicture::new(
+                "docs/architecture.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::kept(inline.clone()),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "./docs/architecture.png",
+                shaman_protocol::PictureNaming::Link,
+                shaman_protocol::PictureOutcome::kept(inline),
+            ),
+        ],
+    );
+}
+
+fn pose_pictures_states(window: &mut Window) {
+    let loading = shaman_protocol::AttachmentDescriptor {
+        id: shaman_protocol::AttachmentId::new("scene-loading-pic"),
+        kind: shaman_protocol::AttachmentKind::Image {
+            width: 320,
+            height: 120,
+        },
+        mime_type: "image/png".to_owned(),
+        byte_length: 2048,
+    };
+    let failed = shaman_protocol::AttachmentDescriptor {
+        id: shaman_protocol::AttachmentId::new("scene-failed-pic"),
+        kind: shaman_protocol::AttachmentKind::Image {
+            width: 320,
+            height: 120,
+        },
+        mime_type: "image/png".to_owned(),
+        byte_length: 2048,
+    };
+    window.pictures.seed_failed(failed.id.clone());
+    let oversize = shaman_protocol::AttachmentDescriptor {
+        id: shaman_protocol::AttachmentId::new("scene-tall-pic"),
+        kind: shaman_protocol::AttachmentKind::Image {
+            width: 400,
+            height: 9_000,
+        },
+        mime_type: "image/png".to_owned(),
+        byte_length: 4096,
+    };
+    open_picture_scene(
+        window,
+        "Picture frame states",
+        "Show each picture state.",
+        Vec::new(),
+        "![Waiting](docs/loading.png)\n\n![Failed](docs/failed.png)\n\n![Missing](docs/missing.png)\n\n![Very tall](docs/tall.png)\n\n![Remote logo](https://example.com/logo.png)",
+        vec![
+            shaman_protocol::MessagePicture::new(
+                "docs/loading.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::kept(loading),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/failed.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::kept(failed),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/missing.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::NoFile),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/tall.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::kept(oversize),
+            ),
+        ],
+    );
+}
+
+fn pose_pictures_viewer(window: &mut Window) {
+    let att = seed_scene_png(window, 400, 300, [88, 128, 212]);
+    let chart = seed_scene_png(window, 640, 420, [52, 162, 134]);
+    let tile = seed_scene_png(window, 360, 280, [186, 114, 72]);
+    let (reference, _, agent_id) = open_picture_scene(
+        window,
+        "Picture viewer",
+        "Compare with [Image 1].",
+        vec![("[Image 1]".to_owned(), att)],
+        "![Revenue chart](docs/chart.png)\n\nSee also `docs/detail.png`.",
+        vec![
+            shaman_protocol::MessagePicture::new(
+                "docs/chart.png",
+                shaman_protocol::PictureNaming::Image,
+                shaman_protocol::PictureOutcome::kept(chart),
+            ),
+            shaman_protocol::MessagePicture::new(
+                "docs/detail.png",
+                shaman_protocol::PictureNaming::CodeSpan,
+                shaman_protocol::PictureOutcome::kept(tile),
+            ),
+        ],
+    );
+    window.pictures.viewer = Some(crate::pictures::viewer::PictureViewer {
+        session: reference,
+        current: shaman_client_model::pictures::PictureSource::MessageImage {
+            message_id: agent_id,
+            occurrence: 0,
+        },
+    });
 }
 
 /// The scene named `name`.
