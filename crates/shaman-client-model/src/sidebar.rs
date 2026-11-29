@@ -189,17 +189,10 @@ impl SidebarListing {
     }
 
     /// Updates `origin`'s tracked working Sessions for a catalog event
-    /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`),
-    /// without asking for a catch-up listing.
+    /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`)
+    /// without mutating cached rows or asking for a catch-up listing.
     pub(crate) fn note_working_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        if matches!(
-            event,
-            ManagedEvent::SessionWorkingChanged(_)
-                | ManagedEvent::SessionDeleted(_)
-                | ManagedEvent::SessionCatalogReconciled(_)
-        ) {
-            let _ = self.listing.take_catalog_event(origin, event);
-        }
+        self.listing.note_working_event(origin, event);
     }
 
     /// Clears all working state tracked for `origin` (both unlisted working

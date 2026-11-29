@@ -486,10 +486,12 @@ struct OriginListing {
     /// a straggler from a listing the reader has already moved past.
     pending_request: Option<SessionListRequest>,
     sessions: Vec<ListedSession>,
-    /// Sessions on this Origin reported as working via `SessionWorkingChanged`
-    /// that are not yet present in `sessions` (for example, a newly created
-    /// local Session that began working while Outlook was turned to a Remote).
-    unlisted_working: HashSet<SessionId>,
+    /// Working-state overrides observed on this Origin's lifecycle stream
+    /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`)
+    /// without mutating `sessions`, so surfaces keep pre-event rows until
+    /// their own `take_catalog_event` runs and still know which Sessions are
+    /// working when Outlook is turned elsewhere.
+    working_overrides: HashMap<SessionId, bool>,
     loading: bool,
     error: Option<String>,
 }
@@ -632,7 +634,7 @@ impl SessionListing {
         Self::preserve_newer_availability(&origin.sessions, &mut sessions);
         Self::order(&mut sessions);
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
-        origin.unlisted_working.clear();
+        origin.working_overrides.clear();
         origin.loading = false;
         origin.pending_request = None;
         is_current
@@ -652,6 +654,7 @@ impl SessionListing {
         };
         Self::order(&mut sessions);
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
+        origin.working_overrides.clear();
         origin.loading = false;
         origin.pending_request = None;
         is_current
@@ -729,7 +732,7 @@ impl SessionListing {
     pub fn clear(&mut self) {
         for origin in self.origins.values_mut() {
             origin.sessions.clear();
-            origin.unlisted_working.clear();
+            origin.working_overrides.clear();
             origin.loading = false;
             origin.error = None;
             origin.pending_request = None;
@@ -824,11 +827,11 @@ impl SessionListing {
                 })
         {
             summary.session.working_since = working_since;
-            origin.unlisted_working.remove(&session_id);
+            origin.working_overrides.remove(&session_id);
         } else if working_since.is_some() {
-            origin.unlisted_working.insert(session_id);
+            origin.working_overrides.insert(session_id, true);
         } else {
-            origin.unlisted_working.remove(&session_id);
+            origin.working_overrides.remove(&session_id);
         }
     }
 
@@ -1014,7 +1017,7 @@ impl SessionListing {
     fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
         let origin = self.origin_mut(outlook);
         origin.sessions.retain(|summary| summary.id() != session_id);
-        origin.unlisted_working.remove(&session_id);
+        origin.working_overrides.remove(&session_id);
     }
 
     fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
@@ -1023,13 +1026,53 @@ impl SessionListing {
             .sessions
             .retain(|summary| session_ids.contains(&summary.id()));
         origin
-            .unlisted_working
-            .retain(|session_id| session_ids.contains(session_id));
+            .working_overrides
+            .retain(|session_id, _| session_ids.contains(session_id));
+    }
+
+    /// Records working-state changes from `origin`'s lifecycle stream without
+    /// mutating `origin.sessions`, so a surface's own `take_catalog_event`
+    /// still observes pre-event rows when relocating focus.
+    pub(crate) fn note_working_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        match event {
+            ManagedEvent::SessionWorkingChanged(working) => {
+                let origin = self.origin_mut(origin.clone());
+                origin
+                    .working_overrides
+                    .insert(working.session_id, working.working_since.is_some());
+            }
+            ManagedEvent::SessionDeleted(deleted) => {
+                if let Some(origin) = self.origins.get_mut(origin) {
+                    if origin
+                        .sessions
+                        .iter()
+                        .any(|listed| listed.id() == deleted.session_id)
+                    {
+                        origin.working_overrides.insert(deleted.session_id, false);
+                    } else {
+                        origin.working_overrides.remove(&deleted.session_id);
+                    }
+                }
+            }
+            ManagedEvent::SessionCatalogReconciled(snapshot) => {
+                if let Some(origin) = self.origins.get_mut(origin) {
+                    origin
+                        .working_overrides
+                        .retain(|session_id, _| snapshot.session_ids.contains(session_id));
+                    for listed in &origin.sessions {
+                        if !snapshot.session_ids.contains(&listed.id()) {
+                            origin.working_overrides.insert(listed.id(), false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The Sessions currently working on `origin`, combining listed rows whose
-    /// `working_since` is set with any unlisted Sessions reported working on
-    /// `origin`'s catalog stream since the last listing loaded.
+    /// `working_since` is set with any working-state overrides reported on
+    /// `origin`'s lifecycle stream since the last listing loaded.
     pub fn working_session_ids(&self, origin: &Outlook) -> HashSet<SessionId> {
         let Some(origin) = self.origins.get(origin) else {
             return HashSet::new();
@@ -1037,20 +1080,28 @@ impl SessionListing {
         let mut working: HashSet<SessionId> = origin
             .sessions
             .iter()
-            .filter(|listed| listed.working_since().is_some())
+            .filter(|listed| {
+                listed.working_since().is_some()
+                    && origin.working_overrides.get(&listed.id()) != Some(&false)
+            })
             .map(|listed| listed.id())
             .collect();
-        working.extend(origin.unlisted_working.iter().copied());
+        working.extend(
+            origin
+                .working_overrides
+                .iter()
+                .filter_map(|(&id, &is_working)| is_working.then_some(id)),
+        );
         working
     }
 
-    /// Clears all working state tracked for `origin` — both unlisted working
-    /// Sessions and `working_since` on cached readable rows — once a
+    /// Clears all working state tracked for `origin` — both lifecycle working
+    /// overrides and `working_since` on cached readable rows — once a
     /// replacement Server connects and nothing from the old Server is still
     /// working.
     pub(crate) fn clear_working(&mut self, origin: &Outlook) {
         if let Some(origin) = self.origins.get_mut(origin) {
-            origin.unlisted_working.clear();
+            origin.working_overrides.clear();
             for listed in &mut origin.sessions {
                 if let SessionListItem::Readable(summary) = &mut listed.item {
                     summary.session.working_since = None;
@@ -1094,7 +1145,7 @@ impl SessionListing {
             }
             origin.pending_request = None;
             origin.sessions.clear();
-            origin.unlisted_working.clear();
+            origin.working_overrides.clear();
             origin.loading = false;
             origin.error = None;
         }
