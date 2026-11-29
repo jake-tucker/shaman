@@ -547,6 +547,7 @@ pub fn enter_active_session(
         role: MessageRole::User,
         status: MessageStatus::Completed,
         content: "Long-running work".to_owned(),
+        pictures: Vec::new(),
         truncated: false,
         model: None,
         skill_invocations: Vec::new(),
@@ -762,6 +763,7 @@ pub fn navigable_session_snapshot(
                 role: MessageRole::User,
                 status: MessageStatus::Completed,
                 content: format!("Prompt section {section}"),
+                pictures: Vec::new(),
                 truncated: false,
                 model: None,
                 skill_invocations: Vec::new(),
@@ -776,6 +778,7 @@ pub fn navigable_session_snapshot(
                 content: format!(
                     "## Agent section {section}\n\nA multiline Markdown response for section {section}."
                 ),
+                pictures: Vec::new(),
                 truncated: false,
                 model: None,
                 skill_invocations: Vec::new(),
@@ -839,6 +842,7 @@ impl FailedTurnFixture {
                 role: MessageRole::User,
                 status: MessageStatus::Completed,
                 content: text.to_owned(),
+                pictures: Vec::new(),
                 truncated: false,
                 model: None,
                 skill_invocations: Vec::new(),

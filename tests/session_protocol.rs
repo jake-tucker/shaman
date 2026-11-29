@@ -873,6 +873,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
             model: None,
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: None,
         }],
@@ -1074,6 +1075,7 @@ fn a_delegation_message_names_its_delegating_agent_apart_from_user_and_agent_mes
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: None,
     };
@@ -1151,6 +1153,7 @@ fn a_prompt_a_sidekick_sent_and_its_message_name_the_sidekick_and_the_users_own_
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: Some(author.clone()),
     };
@@ -2112,6 +2115,7 @@ fn agent_message_streaming_uses_one_stable_provider_neutral_identity() {
                     model: None,
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
+                    pictures: Vec::new(),
                     truncated: false,
                     author: None,
                 },

@@ -655,6 +655,7 @@ pub(super) fn delegation_message(
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: text.truncated,
         author: None,
     }

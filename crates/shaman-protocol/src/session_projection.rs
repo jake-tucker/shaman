@@ -282,6 +282,9 @@ impl ValidatedChanges {
                 SessionChange::MessageCompleted { .. } => {
                     next.messages[resolved()].status = MessageStatus::Completed;
                 }
+                SessionChange::MessagePicturesRead { pictures, .. } => {
+                    next.messages[resolved()].pictures.clone_from(pictures);
+                }
                 SessionChange::MessageSuperseded { .. } => {
                     next.messages[resolved()].status = MessageStatus::Superseded;
                 }
@@ -1049,6 +1052,24 @@ impl<'a> Validation<'a> {
                     bail!("Session update can only complete a streaming Agent Message");
                 }
                 message.status = MessageStatus::Completed;
+                Some(index)
+            }
+            SessionChange::MessagePicturesRead { message_id, .. } => {
+                let Some((index, message)) =
+                    self.messages.find(|message| message.id == *message_id)
+                else {
+                    bail!("Session update referenced an unknown Message");
+                };
+                // A Message's pictures are read once it has stopped being
+                // written, and a Route may pass it over meanwhile.
+                if !message.from_agent
+                    || !matches!(
+                        message.status,
+                        MessageStatus::Completed | MessageStatus::Superseded
+                    )
+                {
+                    bail!("Session update can only say the pictures of a completed Agent Message");
+                }
                 Some(index)
             }
             SessionChange::MessageSuperseded { message_id } => {
@@ -2284,6 +2305,7 @@ mod tests {
             model: Some(invalid.clone()),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: None,
         };
@@ -2357,6 +2379,7 @@ mod tests {
                     model: None,
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
+                    pictures: Vec::new(),
                     truncated: false,
                     author: None,
                 },
@@ -2398,6 +2421,7 @@ mod tests {
                             model: None,
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
+                            pictures: Vec::new(),
                             truncated: false,
                             author: None,
                         },

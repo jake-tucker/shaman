@@ -49,6 +49,7 @@ impl Built {
             model: None,
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: None,
         };
@@ -308,6 +309,7 @@ fn a_live_turns_card_names_the_activity_running_now_and_its_answer_streams_outsi
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: None,
     };
@@ -635,6 +637,7 @@ fn the_model_that_answered_is_named_where_it_differs_from_the_one_selected() {
         }),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: None,
     };
@@ -862,6 +865,7 @@ fn a_bubble_says_what_its_message_carried_beside_its_text() {
             span: TextSpan { start: 0, end: 7 },
         }],
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: None,
     };

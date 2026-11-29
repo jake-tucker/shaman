@@ -94,6 +94,7 @@ fn reply(turn_id: TurnId, content: &str) -> SessionChange {
             model: None,
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: None,
         },

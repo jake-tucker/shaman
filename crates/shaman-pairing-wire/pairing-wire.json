@@ -1,5 +1,5 @@
 {
-  "protocol_version": 121,
+  "protocol_version": 122,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -4278,6 +4278,12 @@
             "$ref": "#/$defs/AttachmentBinding"
           }
         },
+        "pictures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessagePicture"
+          }
+        },
         "truncated": {
           "type": "boolean"
         },
@@ -4300,6 +4306,41 @@
         "content",
         "skill_invocations",
         "truncated"
+      ]
+    },
+    "MessagePicture": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "named_as": {
+          "$ref": "#/$defs/PictureNaming"
+        },
+        "kept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachmentDescriptor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "not_kept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PictureNotKept"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "named_as"
       ]
     },
     "MessageRole": {
@@ -5269,6 +5310,56 @@
         "activity_id",
         "destination"
       ]
+    },
+    "PictureNaming": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "image"
+        },
+        {
+          "type": "string",
+          "const": "link"
+        },
+        {
+          "type": "string",
+          "const": "code_span"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PictureNotKept": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "no_file"
+        },
+        {
+          "type": "string",
+          "const": "not_an_image"
+        },
+        {
+          "type": "string",
+          "const": "too_large"
+        },
+        {
+          "type": "string",
+          "const": "unreadable"
+        },
+        {
+          "type": "string",
+          "const": "too_many"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "Position": {
       "type": "string"
@@ -8311,6 +8402,30 @@
           "required": [
             "type",
             "message_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "pictures": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MessagePicture"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "message_pictures_read"
+            }
+          },
+          "required": [
+            "type",
+            "message_id",
+            "pictures"
           ]
         },
         {

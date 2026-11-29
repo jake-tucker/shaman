@@ -3361,6 +3361,7 @@ mod tests {
                         model: None,
                         skill_invocations: vec![],
                         attachments: Vec::new(),
+                        pictures: Vec::new(),
                         truncated: false,
                         author: None,
                     }],

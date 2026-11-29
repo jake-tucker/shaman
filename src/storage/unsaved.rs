@@ -521,6 +521,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::MessageModelChanged { .. }
         | SessionChange::MessageTruncated { .. }
         | SessionChange::MessageCompleted { .. }
+        | SessionChange::MessagePicturesRead { .. }
         | SessionChange::MessageSuperseded { .. } => Some(Table::Messages),
         SessionChange::QuestionnaireAccepted { .. }
         | SessionChange::ModelCallRecorded { .. }

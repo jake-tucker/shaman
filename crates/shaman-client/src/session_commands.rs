@@ -255,10 +255,11 @@ impl SessionCommands {
         .await
     }
 
-    /// Fetches a stored Attachment's bytes, with the type they were stored as.
-    /// A body past the 5 MiB an Attachment may be is refused as it arrives,
-    /// rather than read to its end: nothing the Server admitted is that large,
-    /// so nothing that large is taken for an Attachment.
+    /// Fetches a stored Attachment's bytes, with the type they were stored as,
+    /// or a Picture's, which the same route hands over. A body past the
+    /// 10 MiB a Picture may be is refused as it arrives, rather than read to
+    /// its end: nothing the Server keeps is that large, so nothing that large
+    /// is taken for either.
     pub async fn fetch_attachment(
         &self,
         attachment_id: &AttachmentId,
@@ -283,9 +284,11 @@ impl SessionCommands {
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| anyhow!("Attachment fetch answered without a content type"))?
             .to_owned();
-        let limit = crate::protocol::MAX_ATTACHMENT_BYTES;
+        // The route hands over a Picture too, which may be larger than an
+        // Attachment (ADR-0088).
+        let limit = crate::protocol::MAX_PICTURE_BYTES;
         if content_length(&response).is_some_and(|length| length > limit as u64) {
-            bail!("the fetched Attachment is larger than an Attachment may be");
+            bail!("the fetched Attachment is larger than a Picture may be");
         }
         let mut body = response.into_body();
         let mut bytes = Vec::new();
@@ -297,7 +300,7 @@ impl SessionCommands {
                 continue;
             };
             if bytes.len() + chunk.len() > limit {
-                bail!("the fetched Attachment is larger than an Attachment may be");
+                bail!("the fetched Attachment is larger than a Picture may be");
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -900,7 +903,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        protocol::{ListDirectoryRequest, MAX_ATTACHMENT_BYTES},
+        protocol::{ListDirectoryRequest, MAX_PICTURE_BYTES},
         testing::{Answering, Recorder, streamed},
         transport::{ResponseBody, full_body},
     };
@@ -1082,17 +1085,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fetch_over_the_attachment_cap_is_refused_and_one_at_it_is_taken() {
+    async fn a_fetch_over_a_pictures_cap_is_refused_and_one_at_it_is_taken() {
         // The id names the length: `exact` is the cap, `over` one byte past
         // it and saying so, and `streamed-over` one byte past it without
         // saying so up front.
         let commands = SessionCommands::new(
             Answering::new(|request| async move {
                 match attachment_named(&request).as_str() {
-                    "exact" => png(full_body(vec![0_u8; MAX_ATTACHMENT_BYTES])),
-                    "over" => png(full_body(vec![0_u8; MAX_ATTACHMENT_BYTES + 1])),
+                    "exact" => png(full_body(vec![0_u8; MAX_PICTURE_BYTES])),
+                    "over" => png(full_body(vec![0_u8; MAX_PICTURE_BYTES + 1])),
                     _ => {
-                        let chunks = (0..=MAX_ATTACHMENT_BYTES / 65_536)
+                        let chunks = (0..=MAX_PICTURE_BYTES / 65_536)
                             .map(|_| Bytes::from(vec![0_u8; 65_536]));
                         png(streamed(futures_util::stream::iter(chunks)))
                     }
@@ -1104,9 +1107,9 @@ mod tests {
         let (mime_type, bytes) = commands
             .fetch_attachment(&AttachmentId::new("exact"))
             .await
-            .expect("a body at the cap is an Attachment");
+            .expect("a body at the cap is a Picture, an Attachment being smaller");
         assert_eq!(mime_type, "image/png");
-        assert_eq!(bytes.len(), MAX_ATTACHMENT_BYTES);
+        assert_eq!(bytes.len(), MAX_PICTURE_BYTES);
 
         for id in ["over", "streamed-over"] {
             let refused = commands
@@ -1114,9 +1117,7 @@ mod tests {
                 .await
                 .expect_err("a body past the cap is refused");
             assert!(
-                refused
-                    .to_string()
-                    .contains("larger than an Attachment may be"),
+                refused.to_string().contains("larger than a Picture may be"),
                 "{id}: {refused:#}"
             );
         }

@@ -166,6 +166,7 @@ fn child_with_working_subagent(
             role: MessageRole::Agent,
             status: MessageStatus::Completed,
             content: "Delegating one level down".to_owned(),
+            pictures: Vec::new(),
             truncated: false,
             model: None,
             skill_invocations: Vec::new(),

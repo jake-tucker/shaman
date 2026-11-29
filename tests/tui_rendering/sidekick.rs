@@ -407,6 +407,7 @@ fn prompted_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author,
     });
@@ -842,6 +843,7 @@ fn answered_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         model: None,
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
+        pictures: Vec::new(),
         truncated: false,
         author: None,
     });

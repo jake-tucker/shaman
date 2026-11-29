@@ -1489,6 +1489,7 @@ fn delivered_message(prompt: &Prompt, turn_id: TurnId) -> Message {
         model: None,
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
+        pictures: Vec::new(),
         truncated: false,
         author: prompt.author.clone(),
     }

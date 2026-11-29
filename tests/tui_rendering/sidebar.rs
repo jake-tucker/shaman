@@ -9684,6 +9684,7 @@ fn the_session_left_behind_is_never_drawn_under_the_one_being_opened() {
                         role: MessageRole::Agent,
                         status: MessageStatus::Completed,
                         content: "Still answering the reader".to_owned(),
+                        pictures: Vec::new(),
                         truncated: false,
                         model: None,
                         skill_invocations: Vec::new(),

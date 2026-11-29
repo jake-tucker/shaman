@@ -482,9 +482,11 @@ pub(super) struct StoredRows {
     /// Written only with the Session whole: the identity is fixed at the
     /// spawn that creates the Session, and never moves after.
     pub(super) subagent_identity: Option<ProviderSubagentIdentityRow>,
-    /// Every Attachment the inserted Prompts and Messages bind, once each. A
-    /// Prompt or Message binds its Attachments as it is added and never
-    /// after, so the rows storage already holds have joined theirs.
+    /// Every Attachment the inserted Prompts and Messages bind, and every
+    /// Picture the inserted and moved Messages keep, once each. A Prompt or
+    /// Message binds its Attachments as it is added and never after, so the
+    /// rows storage already holds have joined theirs; a Message keeps its
+    /// Pictures once it has stopped being written, which moves its row.
     pub(super) attachment_ids: Vec<String>,
     /// The diffs of each File Change whose diffs were replaced, or of every
     /// one the Session holds where it is written whole, each written in place
@@ -568,11 +570,26 @@ impl StoredRows {
             .skip(stored.transcript)
             .filter_map(|(order, item)| Some((transcript_identity(*item)?, order)))
             .collect::<HashMap<_, _>>();
+        // A Message's Pictures are kept once it has stopped being written,
+        // so a Message storage already holds joins them as it moves.
+        let moved_messages = unsaved
+            .messages
+            .iter()
+            .filter(|_| !whole)
+            .filter_map(|index| snapshot.messages.get(*index));
         let attachment_ids = new_prompts
             .iter()
             .flat_map(|prompt| &prompt.attachments)
             .chain(new_messages.iter().flat_map(|message| &message.attachments))
             .map(|binding| binding.attachment_id.as_str().to_owned())
+            .chain(
+                new_messages
+                    .iter()
+                    .chain(moved_messages)
+                    .flat_map(|message| &message.pictures)
+                    .filter_map(|picture| picture.kept())
+                    .map(|kept| kept.id.as_str().to_owned()),
+            )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -1125,6 +1142,7 @@ impl MessageRow {
                 model: message.model.clone(),
                 skill_invocations: stored_skill_invocations(&message.skill_invocations),
                 attachments: Cow::Borrowed(&message.attachments),
+                pictures: Cow::Borrowed(&message.pictures),
                 truncated: message.truncated,
                 author: message.author.clone().and_then(StoredAuthor::of),
             },
@@ -1144,6 +1162,7 @@ impl MessageRow {
                 model: payload.model,
                 skill_invocations: skill_invocations(payload.skill_invocations),
                 attachments: payload.attachments.into_owned(),
+                pictures: payload.pictures.into_owned(),
                 truncated: payload.truncated,
                 author: payload.author.map(Author::from),
             },
@@ -1594,6 +1613,10 @@ struct StoredMessagePayload<'a> {
     /// Absent when the Message binds none.
     #[serde(default, skip_serializing_if = "binds_none")]
     attachments: Cow<'a, [AttachmentBinding]>,
+    /// What became of each picture an Agent Message names, once its
+    /// pictures were read; absent until then, and for every other Message.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pictures: Cow<'a, [crate::protocol::MessagePicture]>,
     truncated: bool,
     /// Absent for every Message but a user Message delivered from a Prompt
     /// sent on the user's behalf.
@@ -2405,6 +2428,7 @@ mod tests {
             model: None,
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: Some(author),
         };

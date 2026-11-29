@@ -62,6 +62,7 @@ impl Built {
             model: None,
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
+            pictures: Vec::new(),
             truncated: false,
             author: None,
         });

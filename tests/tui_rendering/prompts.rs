@@ -974,6 +974,7 @@ impl CompactingSession {
             role: MessageRole::User,
             status: MessageStatus::Completed,
             content: prompt.text.clone(),
+            pictures: Vec::new(),
             truncated: false,
             model: None,
             skill_invocations: Vec::new(),

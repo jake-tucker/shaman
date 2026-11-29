@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 121;
+pub const PROTOCOL_VERSION: u32 = 122;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -108,6 +108,7 @@ pub const NEW_SESSION_AGENT_SELECTION_SINCE: u32 = 118;
 mod attachment;
 mod divided_usage;
 mod pair_back;
+mod pictures;
 mod reading;
 mod relay;
 mod short_code;
@@ -123,6 +124,7 @@ pub use attachment::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
 pub use pair_back::*;
+pub use pictures::*;
 pub use reading::*;
 pub use relay::*;
 pub use short_code::*;
@@ -7094,6 +7096,12 @@ pub struct Message {
     /// always carry an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentBinding>,
+    /// What became of each picture an Agent Message names, read once as it
+    /// stopped being written (ADR-0086): images first in the order written,
+    /// then the links and code spans that yielded a Picture. Empty until
+    /// then, and for every other Message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<MessagePicture>,
     /// Whether Shaman's cap cut the stored content short of what the Provider
     /// sent, so a client can say so without reading it out of `content`.
     pub truncated: bool,
@@ -7606,6 +7614,12 @@ pub enum SessionChange {
     },
     MessageCompleted {
         message_id: MessageId,
+    },
+    /// The Server read the pictures a completed Agent Message names, once,
+    /// and says what became of each (ADR-0086).
+    MessagePicturesRead {
+        message_id: MessageId,
+        pictures: Vec<MessagePicture>,
     },
     /// A Route passed a completed Agent Message over for another Model's work.
     MessageSuperseded {
