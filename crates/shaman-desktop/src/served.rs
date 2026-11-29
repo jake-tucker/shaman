@@ -77,7 +77,7 @@ impl TestServer {
         let server = server::spawn_with_provider_and_timings(config, provider.clone(), timings)
             .await
             .expect("spawn the Server");
-        let mut test_server = TestServer {
+        TestServer {
             user: ManagedClient::connect(client_config(&state, &config_root, channel))
                 .await
                 .expect("attach the Server's own user"),
@@ -86,9 +86,7 @@ impl TestServer {
             channel,
             server,
             provider,
-        };
-        test_server.channel = channel;
-        test_server
+        }
     }
 
     /// What the window's start reaches this Server with.
@@ -127,6 +125,14 @@ impl TestServer {
     /// What the Session the Server started first hears from its Provider.
     fn script(&self) -> Option<Script> {
         self.provider.scripts.lock().unwrap().first().cloned()
+    }
+
+    /// Deletes `session`, as the Server's own user would from elsewhere.
+    async fn delete(&self, session: SessionId) {
+        self.user
+            .delete_session(session)
+            .await
+            .expect("delete the Session");
     }
 
     /// Stops the Server as its user does by hand.
@@ -517,5 +523,53 @@ fn a_manual_stop_once_attached_stands_the_window_stopped() {
         served.rt.state.replier.is_none(),
         "the run is let go of, and nothing more crosses"
     );
+    served.close();
+}
+
+#[test]
+fn try_again_after_the_open_session_was_deleted_says_it_cannot_be_read() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-first-window-deleted"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let session = tokio.block_on(server.begin(&workspace(&holder), "Draw the first window"));
+    let mut served = Served::on(&server);
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| find(rt, "session-title"));
+    // Its Turn settles, so the Session can be deleted.
+    let script = served.until("the Session's Provider starts", |_| server.script());
+    say(&script, [ProviderEvent::TurnCompleted]);
+    served.until("the Session is at rest", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        snapshot.session.working_since.is_none().then_some(())
+    });
+
+    // The run ends, as one whose client stopped does: it carries nothing out after its end, and says so.
+    served.rt.update(|window, _| {
+        let whereabouts = window.whereabouts();
+        let replier = window.replier.as_mut().expect("a run");
+        replier.send(shaman_client_runtime::Reply::asking(
+            whereabouts,
+            [crate::run::Ask::Exit],
+        ));
+    });
+    land(
+        &mut served.rt,
+        StartEvent::Failed(crate::start::StartFailure {
+            cause: crate::start::Cause::Ended,
+            error: Some("the managed client stopped".to_owned()),
+            log: None,
+            log_tail: None,
+        }),
+    );
+    // Meanwhile the Session is deleted elsewhere, and the reader tries again on the same Server.
+    tokio.block_on(server.delete(session));
+    press(&mut served.rt, "try-again");
+
+    served.until("the window says the Session cannot be read", |rt| {
+        find(rt, "opening-error")
+    });
+    assert!(find(&served.rt, "session-title").is_none());
     served.close();
 }

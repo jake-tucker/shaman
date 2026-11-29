@@ -576,7 +576,7 @@ fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again(
         &mut rt,
         crate::start::StartEvent::Failed(crate::start::StartFailure {
             cause: crate::start::Cause::Ended,
-            error: Some("the open Session's stream failed".to_owned()),
+            error: Some("the managed client stopped".to_owned()),
             log: None,
             log_tail: None,
         }),
@@ -586,16 +586,23 @@ fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again(
         crate::whole_window::RUN_ENDED
     );
     press(&mut rt, "try-again");
-    // The same Server answers the next start: its run begins and the Session open asks for its stream again.
+    // The same Server answers the next start: its run begins and the Session open is attached again.
     let mut replies = running(&mut rt);
     assert!(
         asked(&mut replies).iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::Subscribe(asked)) if *asked == reference
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(asked)) if *asked == reference
         )),
-        "the Session open is read again"
+        "the Session open is attached again"
     );
     assert_eq!(text_of(&rt, "session-title"), "Stays open");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
     stream(
         &mut rt,
         &snapshot,

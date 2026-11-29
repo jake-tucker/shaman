@@ -77,17 +77,15 @@ impl Window {
     }
 
     /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
-    /// had open, if any, as a run that ended left it, asking the new run for its stream. Should this run's Server be
-    /// another than the one that Session was read from, the model ends the Session as that Server answers, as it ends
-    /// any Session a replaced Server held.
+    /// had open, if any, as a run that ended left it, asking the new run to attach it afresh. A Session that is gone
+    /// meanwhile answers as any opening that fails does, saying so where it stood; should this run's Server be another
+    /// than the one that Session was read from, the model ends the Session as that Server answers, as it ends any
+    /// Session a replaced Server held.
     pub(crate) fn begin_run(&mut self, replier: Replier) {
         self.replier = Some(replier);
         self.model.sidebar_mut().ask_for_sessions();
         let mut asks = self.listing_asks();
-        let open = self.model.open();
-        if let Some(session) = open.reference() {
-            asks.push(Ask::Runtime(RuntimeRequest::Subscribe(session.clone())));
-        } else if let Some(route) = open.route() {
+        if let Some(route) = self.model.open().route() {
             asks.push(owed::opening(route.clone()));
         }
         self.reply(asks);
