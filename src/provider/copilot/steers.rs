@@ -22,11 +22,14 @@
 //!   policy — a hook of the user's among them — blocked it, which runs nothing, and after which
 //!   Copilot goes idle: that idle settles the Turn;
 //! - a `session.error` naming it as the message whose request failed, which may come before any
-//!   `user.message`: nothing shows an idle following it, so the Turn settles on it at once, on the
-//!   idle it held for that steer alone.
+//!   `user.message`, and which fails the Turn: Copilot goes idle after it, as it does whenever its
+//!   loop stops, and that idle settles the Turn.
 //!
-//! The SDK's own `send_and_wait` reads the same three the same way: it takes the first two as the
-//! request starting and finishes on the `session.idle` after, and finishes at once on the error.
+//! Every release so leaves the Turn to the next idle. A Turn settled at a release would leave
+//! Copilot's idle after it to settle whichever Turn began next; one waiting on an idle that never
+//! comes is still settled by the reader's interrupt. The SDK's own `send_and_wait` takes the first
+//! two as the request starting and finishes on the `session.idle` after, but finishes at once on
+//! the error, which says nothing of whether an idle follows it.
 //! A steer blocked after Copilot answered its send stands delivered in the Turn it joined, since
 //! that answer is what the Session was told (#902).
 //!

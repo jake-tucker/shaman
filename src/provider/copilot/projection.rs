@@ -2192,13 +2192,15 @@ fn project_session_event(
         SessionEventType::SessionError if event.is_transient_error() => Ok(Vec::new()),
         SessionEventType::SessionError => {
             let failure: SessionErrorData = decode(&event)?;
-            let mut projected = correlation
+            let projected = correlation
                 .clear_current_model()
                 .into_iter()
                 .collect::<Vec<_>>();
             correlation.project_session_error(&failure);
+            // A steer whose request failed is waited on no longer, and the idle Copilot writes
+            // after the failure settles the Turn, failed, as it settles any.
             if let Some(id) = failure.originating_message_id.as_deref() {
-                projected.extend(correlation.project_message_ended_untaken(id));
+                correlation.project_message_taken_up(id);
             }
             Ok(projected)
         }
@@ -4077,11 +4079,12 @@ impl CopilotCorrelation {
         self.settle_released()
     }
 
-    /// Reads Copilot's report that a loop has taken up the message it accepted under `id`: the
-    /// `user.message` it writes as it does, or the `policy_blocked` warning it writes in place of
-    /// one for a prompt a policy blocked, which it follows with an idle as it does a run. One
-    /// taking up a steer of the running stretch runs the loop again, so the stretch is the loop's
-    /// until its next idle.
+    /// Reads Copilot's report of what became of the message it accepted under `id`: the
+    /// `user.message` it writes as a loop takes it up, the `policy_blocked` warning it writes in
+    /// place of one for a prompt a policy blocked, or the `session.error` naming it whose request
+    /// failed, which may come before any `user.message`. Copilot writes an idle after each, as it
+    /// does whenever its loop stops, so a steer of the running stretch is waited on no longer,
+    /// and the stretch is the loop's until that idle.
     fn project_message_taken_up(&mut self, id: &str) {
         if let Some(turn) = self.turn.as_mut()
             && turn.steers.reported(id)
@@ -4089,21 +4092,6 @@ impl CopilotCorrelation {
             turn.idled = None;
             turn.runs += 1;
         }
-    }
-
-    /// Reads Copilot's report that the request of the message it accepted under `id` failed,
-    /// which may come before any `user.message` and is followed by nothing more of it. A steer of
-    /// the running stretch that ends so begins no run, so the Turn waits on it no longer, and
-    /// settles now on the idle it held for it alone.
-    fn project_message_ended_untaken(&mut self, id: &str) -> Vec<AttributedProviderEvent> {
-        if !self
-            .turn
-            .as_mut()
-            .is_some_and(|turn| turn.steers.reported(id))
-        {
-            return Vec::new();
-        }
-        self.settle_released()
     }
 
     /// Settles the running stretch on the idle it held, once nothing holds it open any longer:
@@ -10175,19 +10163,64 @@ mod tests {
         );
     }
 
+    fn request_failed(
+        correlation: &mut CopilotCorrelation,
+        message_id: &str,
+    ) -> Vec<ProviderEvent> {
+        project(
+            correlation,
+            "session.error",
+            json!({ "errorType": "query", "message": "The request failed", "originatingMessageId": message_id }),
+        )
+    }
+
+    fn failed() -> ProviderEvent {
+        ProviderEvent::TurnFailed {
+            message: "Copilot query error: The request failed".to_owned(),
+        }
+    }
+
     #[test]
-    fn a_steer_whose_request_failed_before_it_was_taken_up_fails_the_turn_it_held() {
+    fn a_steer_whose_request_failed_before_it_was_taken_up_fails_the_turn_on_the_idle_after() {
         let mut correlation = with_untaken_steer();
         assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert!(
+            request_failed(&mut correlation, "m-steer").is_empty(),
+            "Copilot writes an idle after the failure, which is the Turn's"
+        );
+        assert!(correlation.is_turn_running());
         assert_eq!(
-            project(
-                &mut correlation,
-                "session.error",
-                json!({ "errorType": "query", "message": "The request failed", "originatingMessageId": "m-steer" }),
-            ),
-            [ProviderEvent::TurnFailed {
-                message: "Copilot query error: The request failed".to_owned()
-            }]
+            project(&mut correlation, "session.idle", json!({})),
+            [failed()]
+        );
+    }
+
+    #[test]
+    fn a_failure_and_its_idle_read_before_the_steers_answer_fail_the_turn_on_the_answer() {
+        let mut correlation = in_turn();
+        let admission = correlation
+            .admit_steer()
+            .expect("the running Turn takes a steer");
+        assert!(request_failed(&mut correlation, "m-steer").is_empty());
+        assert!(
+            project(&mut correlation, "session.idle", json!({})).is_empty(),
+            "nothing yet says the message that failed was the steer"
+        );
+        assert_eq!(
+            steer_answered(&mut correlation, admission, Some("m-steer")),
+            [failed()]
+        );
+    }
+
+    #[test]
+    fn a_steers_run_that_failed_after_its_take_up_fails_the_turn_on_its_idle() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert!(taken_up(&mut correlation, "m-steer").is_empty());
+        assert!(request_failed(&mut correlation, "m-steer").is_empty());
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [failed()]
         );
     }
 
