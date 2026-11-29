@@ -326,6 +326,12 @@ struct SessionRecord {
     /// [`Self::turn_start_admissions`], and the rest are bound to the Turn it
     /// begins as it is delivered. Held only between the two.
     carried_steers: Option<waiting_steers::CarriedSteers>,
+    /// When each queued Prompt promoted to steer became one, taken from the
+    /// admission order's own count at its promotion: a steer's place among
+    /// a Turn's steers is when it became a steer, its admission as one or
+    /// its promotion (#837, ADR 0087), which the Prompt's own admission
+    /// order, kept as it was, does not say.
+    steered_since: HashMap<PromptId, PromptOrder>,
     /// Every Prompt admitted to begin a Turn of its own, against the moment
     /// it was admitted — the moment its Session began Working, before any
     /// Provider was reached (ADR 0024). An entry outlives its Prompt's

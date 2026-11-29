@@ -14,8 +14,8 @@
 //! it back.
 
 use crate::protocol::{
-    Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionChange, TurnId,
-    TurnStatus,
+    Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, SessionChange,
+    TurnId, TurnStatus,
 };
 
 use super::SessionRecord;
@@ -58,7 +58,7 @@ impl SessionRecord {
                     && !self.turn_start_admissions.contains_key(&prompt.id)
             })
             .collect::<Vec<_>>();
-        waiting.sort_unstable_by_key(|prompt| prompt.admission_order);
+        waiting.sort_unstable_by_key(|prompt| self.steer_order(prompt));
         waiting
     }
 
@@ -282,6 +282,17 @@ impl SessionRecord {
             .iter()
             .flat_map(|carried| std::iter::once(carried.opener).chain(carried.steers.clone()))
             .collect()
+    }
+
+    /// Where `prompt` stands among the steers of a Turn: when it became a
+    /// steer, its promotion where it was promoted and its admission
+    /// otherwise. Every place steers are ordered asks this, the Turn's
+    /// steers asked of its Provider and the steers carried among them.
+    pub(super) fn steer_order(&self, prompt: &Prompt) -> PromptOrder {
+        self.steered_since
+            .get(&prompt.id)
+            .copied()
+            .unwrap_or(prompt.admission_order)
     }
 
     /// Whether `prompt_id` still waits to be delivered.

@@ -758,7 +758,7 @@ async fn no_order_of_events_strands_a_waiting_steer() {
             asked: std::collections::HashSet::new(),
             subagents: 0,
             stopped: false,
-            promoted: std::collections::HashSet::new(),
+            last_asked: std::collections::HashMap::new(),
         };
         for _ in 0..40 {
             walk.step();
@@ -798,9 +798,8 @@ struct Walk<'a> {
     /// Whether the Server stopped, and the next restored the Session, which
     /// ends the walk.
     stopped: bool,
-    /// The queued Prompts promoted to steer, each written as a steer at its
-    /// promotion and not as it was admitted (#837).
-    promoted: std::collections::HashSet<PromptId>,
+    /// Where among the steers of each Turn the last one asked stood.
+    last_asked: std::collections::HashMap<TurnId, crate::protocol::PromptOrder>,
 }
 
 impl Walk<'_> {
@@ -946,6 +945,17 @@ impl Walk<'_> {
             self.seed,
             prompt.text
         );
+        // A Turn's steers are asked in the order each became a steer.
+        let order =
+            self.store.state.lock().unwrap().sessions[&self.session_id].steer_order(&prompt);
+        if let Some(before) = self.last_asked.insert(turn, order) {
+            assert!(
+                before < order,
+                "seed {}: {} is asked in the order it became a steer",
+                self.seed,
+                prompt.text
+            );
+        }
         if refused {
             refuse(self.store, self.session_id, turn, prompt.id);
         } else {
@@ -1125,10 +1135,8 @@ impl Walk<'_> {
                     prompt.status == PromptStatus::Pending
                         && prompt.delivery == PromptDelivery::Queue
                 });
-                if let Some(prompt) = queued
-                    && self.store.promote(session_id, prompt.id).is_ok()
-                {
-                    self.promoted.insert(prompt.id);
+                if let Some(prompt) = queued {
+                    let _ = self.store.promote(session_id, prompt.id);
                 }
             }
             14 => {
@@ -1298,7 +1306,7 @@ impl Walk<'_> {
                 .prompts
                 .iter()
                 .find(|prompt| prompt.id == *id)
-                .map(|prompt| prompt.admission_order)
+                .map(|prompt| record.steer_order(prompt))
         };
         if let Some(first) = carried.first() {
             let waiting = |id: &PromptId| {
@@ -1318,16 +1326,12 @@ impl Walk<'_> {
                         .all(|id| !record.turn_start_admissions.contains_key(id)),
                     "seed {seed}: the first alone of the carried steers is owed a Turn"
                 );
-                // A queued Prompt promoted while steers are carried was
-                // written as a steer when promoted, and joins behind them.
-                let written = carried
-                    .iter()
-                    .filter(|id| !self.promoted.contains(id))
-                    .collect::<Vec<_>>();
+                // In the order each became a steer: a queued Prompt
+                // promoted became one at its promotion.
                 assert!(
-                    written
+                    carried
                         .windows(2)
-                        .all(|pair| order(pair[0]) < order(pair[1])),
+                        .all(|pair| order(&pair[0]) < order(&pair[1])),
                     "seed {seed}: the carried steers stand in the order written"
                 );
             } else {
@@ -1457,6 +1461,100 @@ async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_ahead_of_an_older_
     assert!(
         store.owes_a_turn_start(session_id),
         "the older Prompt is still owed its Turn, next to begin"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// The steers asked of a Turn, in the order its Provider is asked them.
+fn asked_in_order(store: &SessionStore, session_id: SessionId, turn: TurnId) -> Vec<PromptId> {
+    let mut asked = Vec::new();
+    while let Some(prompt) = store.next_pending_steer(session_id, turn).unwrap() {
+        asked.push(prompt.id);
+        store
+            .deliver_steer(session_id, turn, prompt.id)
+            .unwrap()
+            .expect("the steer is taken");
+    }
+    asked
+}
+
+/// A steer's place among a Turn's steers is when it became one: a Prompt
+/// queued before the carried steers were written and promoted after joins
+/// behind them, and is asked after them, not by when it was queued (#837,
+/// ADR 0087).
+#[tokio::test]
+async fn a_prompt_promoted_in_the_gap_is_asked_after_the_steers_carried_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let (queued, _) = send(&store, session_id, "P queued first", PromptDelivery::Queue);
+    let opener = steer(&store, session_id, "O begins the next");
+    let behind = steer(&store, session_id, "R steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+    let promoted = store.promote(session_id, queued).unwrap();
+    assert_eq!(promoted.disposition, PromptAdmissionDisposition::SteerNext);
+
+    let next = store
+        .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("O begins the next Turn");
+    assert_eq!(
+        asked_in_order(&store, session_id, next.turn_id),
+        vec![behind, queued],
+        "P became a steer after R was written"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// Carried again by the Turn it was carried to, a promoted Prompt still
+/// stands where it became a steer: the earlier steer begins the Turn after.
+#[tokio::test]
+async fn a_prompt_promoted_in_the_gap_and_carried_again_does_not_begin_the_turn_ahead_of_an_earlier_steer()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let (queued, _) = send(&store, session_id, "P queued first", PromptDelivery::Queue);
+    let opener = steer(&store, session_id, "O begins the next");
+    let behind = steer(&store, session_id, "R steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+    store.promote(session_id, queued).unwrap();
+    let next = store
+        .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("O begins the next Turn");
+
+    // Neither is asked before the Turn they steer completes.
+    settle(&store, session_id, next.turn_id, TurnStatus::Completed);
+
+    assert_eq!(
+        store.carried_steer_opener(session_id),
+        Some(behind),
+        "R became a steer before P did"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// Outside the gap too: a queued Prompt promoted under a working Turn is
+/// asked after the steers written before its promotion (#837).
+#[tokio::test]
+async fn a_prompt_promoted_under_a_working_turn_is_asked_after_the_steers_written_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let (queued, _) = send(&store, session_id, "P queued first", PromptDelivery::Queue);
+    let earlier = steer(&store, session_id, "R steered before P's promotion");
+    let promoted = store.promote(session_id, queued).unwrap();
+    assert_eq!(
+        promoted.disposition,
+        PromptAdmissionDisposition::SteerActive
+    );
+    let later = steer(&store, session_id, "S steered after it");
+
+    assert_eq!(
+        asked_in_order(&store, session_id, first),
+        vec![earlier, queued, later],
+        "each in the order it became a steer"
     );
     writer.shutdown().await.unwrap();
 }

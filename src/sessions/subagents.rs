@@ -579,6 +579,7 @@ impl SessionStoreState {
                 next_prompt_order: PromptOrder(1),
                 steer_targets: HashMap::new(),
                 carried_steers: None,
+                steered_since: HashMap::new(),
                 turn_start_admissions: Default::default(),
                 selection_operations: HashMap::new(),
                 viewed_operations: Default::default(),

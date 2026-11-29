@@ -658,6 +658,7 @@ impl SessionStore {
                 next_prompt_order: PromptOrder(2),
                 steer_targets: HashMap::new(),
                 carried_steers: None,
+                steered_since: HashMap::new(),
                 turn_start_admissions: HashMap::from([(prompt_id, timestamp)]),
                 selection_operations: HashMap::new(),
                 viewed_operations: Default::default(),
@@ -1216,7 +1217,7 @@ impl SessionStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            prompts.sort_unstable_by_key(|prompt| prompt.admission_order);
+            prompts.sort_unstable_by_key(|prompt| record.steer_order(prompt));
             prompts
         };
         if delivered.is_empty() {
@@ -1366,6 +1367,15 @@ impl SessionStore {
         if let Some(turn_id) = steer_target {
             record.steer_targets.insert(prompt_id, turn_id);
         }
+        // It became a steer now, and stands among the steers so (#837).
+        let steered_since = record.next_prompt_order;
+        record.next_prompt_order = PromptOrder(
+            steered_since
+                .0
+                .checked_add(1)
+                .expect("Prompt admission order space is not exhausted"),
+        );
+        record.steered_since.insert(prompt_id, steered_since);
         if carried {
             record.carry_behind(prompt_id);
         }
@@ -1495,7 +1505,7 @@ impl SessionRecord {
                     && self.steer_targets.get(&prompt.id) == Some(&turn_id)
                     && prompt.refused_in != Some(turn_id)
             })
-            .min_by_key(|prompt| prompt.admission_order)
+            .min_by_key(|prompt| self.steer_order(prompt))
             .cloned())
     }
 

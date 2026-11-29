@@ -964,6 +964,9 @@ impl SessionRecord {
             .unwrap_or(0)
             .checked_add(1)
             .map(PromptOrder)
+            // A promotion takes its place among the steers from the same
+            // count, so the count never falls back below what was taken.
+            .map(|derived| derived.max(self.next_prompt_order))
             .ok_or_else(|| anyhow!("Prompt admission order space is exhausted"))?;
         Ok(CheckedRevision {
             validated,
