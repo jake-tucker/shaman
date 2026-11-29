@@ -283,7 +283,8 @@ async fn twenty_mebibytes_are_kept_together_the_same_bytes_counted_and_stored_on
         "the same bytes named twice are held once"
     );
     assert!(
-        read.kept.iter().map(|kept| kept.bytes.len()).sum::<usize>() <= MAX_MESSAGE_PICTURE_BYTES
+        read.kept.iter().map(|kept| kept.bytes.len()).sum::<usize>()
+            <= allowance::MAX_PICTURE_BYTES_TOGETHER
     );
 }
 

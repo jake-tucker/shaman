@@ -4,7 +4,8 @@
 //! an Attachment. No route reads a file by path.
 //!
 //! A Tool Call's Pictures, kept as it settles (ADR-0088), are read in
-//! [`tool_calls`]. The rest of this is a Message's Picture (ADR-0086). As an Agent's Message stops being
+//! [`tool_calls`], under the same [`allowance`] a Message's are. The rest of
+//! this is a Message's Picture (ADR-0086). As an Agent's Message stops being
 //! written, whatever Provider wrote it and however its Turn settled, the
 //! Session store hands it here: the Message is read as CommonMark for the
 //! names it gives pictures ([`names`]), each name is read where the Session
@@ -13,14 +14,14 @@
 //!
 //! How much is read:
 //!
-//! - The first [`MAX_MESSAGE_PICTURE_NAMES`] names. Images are taken first,
-//!   in the order written, and every image counts, kept or not; then the
-//!   links and code spans, in the order written, each counting only where it
-//!   is kept. An image past them is too many; a link or a code span past
-//!   them is not read.
-//! - [`MAX_MESSAGE_PICTURE_BYTES`] of Pictures together, the same bytes
-//!   counted once. A Picture past what is left is too large, and a later one
-//!   that fits is still kept.
+//! - The first [`MAX_PICTURES`](allowance::MAX_PICTURES) names. Images are
+//!   taken first, in the order written, and every image counts, kept or not;
+//!   then the links and code spans, in the order written, each counting only
+//!   where it is kept. An image past them is too many; a link or a code span
+//!   past them is not read.
+//! - [`MAX_PICTURE_BYTES_TOGETHER`](allowance::MAX_PICTURE_BYTES_TOGETHER) of
+//!   Pictures together, the same bytes counted once. A Picture past what is
+//!   left is too large, and a later one that fits is still kept.
 //! - One Message's files are given [`MESSAGE_PICTURE_READING`] together,
 //!   injectable as `ServerTimings::message_picture_reading`. An image not
 //!   read by then could not be read.
@@ -39,6 +40,7 @@
 //! neither does a name of no file: an address on the web, another scheme,
 //! or a name with no directory.
 
+mod allowance;
 #[cfg(test)]
 pub(crate) mod captures;
 mod files;
@@ -47,7 +49,6 @@ mod places;
 mod tool_calls;
 
 use std::{
-    collections::HashMap,
     future::Future,
     path::PathBuf,
     sync::{
@@ -62,20 +63,14 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::{
     attachments::AttachmentStore,
     protocol::{
-        AttachmentId, MessageId, MessagePicture, PictureNaming, PictureNotKept, PictureOutcome,
-        SessionId,
+        MessageId, MessagePicture, PictureNaming, PictureNotKept, PictureOutcome, SessionId,
     },
     sessions::SessionStore,
 };
 
+use allowance::{Allowance, Taken};
 pub(crate) use places::Places;
 pub use tool_calls::ToolCallPictures;
-
-/// The most names of one Message that are read.
-pub(crate) const MAX_MESSAGE_PICTURE_NAMES: usize = 16;
-
-/// The most bytes one Message's Pictures keep together: two of the largest.
-pub(crate) const MAX_MESSAGE_PICTURE_BYTES: usize = 20 * 1024 * 1024;
 
 /// How long one Message's files are given together.
 pub(crate) const MESSAGE_PICTURE_READING: Duration = Duration::from_secs(5);
@@ -320,9 +315,7 @@ where
     let mut time_out = std::pin::pin!(time_out);
     let mut timed_out = false;
     let mut message = ReadMessage::default();
-    let mut counted = 0;
-    let mut kept_bytes = 0;
-    let mut kept_at = HashMap::<AttachmentId, usize>::new();
+    let mut allowance = Allowance::default();
     for named in names::names(content) {
         let candidates = match places::reading(&named.name, places) {
             places::Reading::From(candidates) => Some(candidates),
@@ -331,7 +324,7 @@ where
         };
         let image = named.named_as == PictureNaming::Image;
         let outcome = match candidates {
-            _ if counted >= MAX_MESSAGE_PICTURE_NAMES => Err(PictureNotKept::TooMany),
+            _ if allowance.is_full() => Err(PictureNotKept::TooMany),
             None => Err(PictureNotKept::Unreadable),
             Some(_) if timed_out || is_out(time_out.as_mut()) => {
                 timed_out = true;
@@ -347,23 +340,15 @@ where
             }
         };
         let outcome = outcome.and_then(|picture| {
-            let id = picture.descriptor.id.clone();
-            if kept_at.contains_key(&id) {
-                return Ok(picture.descriptor);
-            }
-            let length = picture.bytes.len();
-            if kept_bytes + length > MAX_MESSAGE_PICTURE_BYTES {
-                return Err(PictureNotKept::TooLarge);
-            }
-            kept_bytes += length;
-            kept_at.insert(id, message.kept.len());
             let descriptor = picture.descriptor.clone();
-            message.kept.push(picture);
+            if allowance.take(&descriptor)? == Taken::New {
+                message.kept.push(picture);
+            }
             Ok(descriptor)
         });
         match outcome {
             Ok(descriptor) => {
-                counted += 1;
+                allowance.count();
                 message.entries.push(MessagePicture::new(
                     named.name,
                     named.named_as,
@@ -371,7 +356,7 @@ where
                 ));
             }
             Err(reason) if image => {
-                counted += 1;
+                allowance.count();
                 message.entries.push(MessagePicture::new(
                     named.name,
                     named.named_as,
@@ -389,17 +374,13 @@ where
 /// code span whose bytes could not be stored has no entry.
 async fn keep(attachments: &AttachmentStore, read: ReadMessage) -> Vec<MessagePicture> {
     let ReadMessage { entries, kept } = read;
-    let mut unstored = std::collections::HashSet::new();
-    for picture in kept {
-        let id = picture.descriptor.id.clone();
-        if let Err(error) = attachments
-            .keep_picture(picture.descriptor, picture.bytes)
-            .await
-        {
-            tracing::warn!(picture_id = %id, "a Message's Picture could not be stored: {error}");
-            unstored.insert(id);
-        }
-    }
+    let unstored = allowance::store(
+        attachments,
+        kept.into_iter()
+            .map(|picture| (picture.descriptor, picture.bytes)),
+        "a Message's",
+    )
+    .await;
     entries
         .into_iter()
         .filter_map(|entry| match entry.kept() {

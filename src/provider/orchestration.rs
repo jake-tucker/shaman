@@ -3168,10 +3168,8 @@ async fn run_provider_session(
                     }
                 }
                 ActorInput::Event(Some(Ok(mut attributed))) => {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.wait() => break 'actor,
-                        () = keep_returned_pictures(&mut attributed, &attachments) => {}
+                    if !keep_returned_pictures(&mut attributed, &attachments, &mut shutdown).await {
+                        break 'actor;
                     }
                     let identity = provider
                         .as_ref()
@@ -4735,12 +4733,10 @@ async fn run_provider_session(
                 );
             }
             ActorInput::Event(mut event) => {
-                if let Some(Ok(attributed)) = &mut event {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.wait() => break 'actor,
-                        () = keep_returned_pictures(attributed, &attachments) => {}
-                    }
+                if let Some(Ok(attributed)) = &mut event
+                    && !keep_returned_pictures(attributed, &attachments, &mut shutdown).await
+                {
+                    break 'actor;
                 }
                 let Some(current) = active.as_mut() else {
                     continue;
@@ -6372,25 +6368,33 @@ pub(crate) fn skill_delivery_failure_message(error: SkillCatalogError) -> String
     format!("Skill Invocation delivery failed: {cause}")
 }
 
-// One parameter per piece of actor state the event vocabulary reaches; the
-// owning Session and a Subagent route project through the identical list.
-#[allow(clippy::too_many_arguments)]
 /// Keeps the Pictures a completed Tool Call's result returned, as the event
 /// is taken from its Provider and before anything of it is published, so the
 /// completion that says what became of each hands no Client an id it cannot
 /// fetch (ADR-0088). The Session the completion is published to joins them,
-/// a native Subagent's own among them.
+/// a native Subagent's own among them. Answers whether the actor goes on:
+/// not where it was asked to stop while they were being kept.
 async fn keep_returned_pictures(
     attributed: &mut AttributedProviderEvent,
     attachments: &AttachmentStore,
-) {
-    if let ProviderEvent::ToolCallCompleted { pictures, .. } = &mut attributed.event
-        && !pictures.is_empty()
-    {
-        pictures.keep(attachments).await;
+    shutdown: &mut ProviderShutdown,
+) -> bool {
+    let ProviderEvent::ToolCallCompleted { pictures, .. } = &mut attributed.event else {
+        return true;
+    };
+    if pictures.is_empty() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => false,
+        () = pictures.keep(attachments) => true,
     }
 }
 
+// One parameter per piece of actor state the event vocabulary reaches; the
+// owning Session and a Subagent route project through the identical list.
+#[allow(clippy::too_many_arguments)]
 fn project_provider_event(
     sessions: &SessionStore,
     updates: &ProviderUpdateGate,
