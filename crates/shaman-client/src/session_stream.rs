@@ -74,6 +74,16 @@ impl SessionStreamError {
         }
     }
 
+    /// A stream that sent what this build cannot read, which no recovery
+    /// mends, for a test of what a Client does with one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unreadable_for_tests(message: impl Into<String>) -> Self {
+        Self {
+            kind: SessionStreamErrorKind::Protocol,
+            message: message.into(),
+        }
+    }
+
     fn missing(session_id: SessionId, message: impl Into<String>) -> Self {
         Self {
             kind: SessionStreamErrorKind::Missing(session_id),
