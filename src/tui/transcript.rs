@@ -117,7 +117,7 @@ const FOLDED_FILE_CHANGE_PATHS: usize = 4;
 const SUPERSEDED_LABEL: &str = "Passed over";
 
 pub(super) use shaman_client_model::transcript::humanized_duration;
-use shaman_client_model::transcript::{reasoning_header, reasoning_label, work_counted};
+use shaman_client_model::transcript::{reasoning_header, reasoning_label, work_counts};
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
 /// A kind of Provider stream Shaman stores under a cap. The kind decides what a
@@ -2959,14 +2959,7 @@ fn render_work_group(
             .unwrap_or(("✓ ", theme.feedback.success)),
     };
     let mut row = vec![SlotText::new(format!("  {marker}"), marker_style)];
-    let counts = WorkKind::ALL.into_iter().filter_map(|kind| {
-        let count = members
-            .iter()
-            .filter(|member| WorkKind::of(member) == Some(kind))
-            .count();
-        (count > 0).then(|| work_counted(kind, count))
-    });
-    for (index, count) in counts.enumerate() {
+    for (index, count) in work_counts(members).into_iter().enumerate() {
         if index > 0 {
             row.push(SlotText::new(" · ", theme.text.subdued));
         }
