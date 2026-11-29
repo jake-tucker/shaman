@@ -3096,11 +3096,11 @@ async fn run_provider_session(
                             stopped: std::mem::take(&mut moves_to_follow),
                         }))
                     }
-                    _ = std::future::ready(()), if pending_prompt.is_some() && !move_holds_turns => {
+                    Some(next) = std::future::ready(pending_prompt), if !move_holds_turns => {
                         taken_from_a_queue = true;
-                        let prompt_id = take_next_start(
-                            &sessions, session_id, &mut pending_turn_starts, &mut deferred_prompt_id,
-                        ).expect("pending Prompt");
+                        let prompt_id = take_start(
+                            &mut pending_turn_starts, &mut deferred_prompt_id, next,
+                        );
                         ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
                     }
                     _ = std::future::ready(()), if !pending_delegations.is_empty() && !move_holds_turns => {
@@ -3139,13 +3139,14 @@ async fn run_provider_session(
                     }
                 }
             } else if !move_holds_turns
-                && let Some(prompt_id) = take_next_start(
+                && let Some(next) = next_start(
                     &sessions,
                     session_id,
-                    &mut pending_turn_starts,
-                    &mut deferred_prompt_id,
+                    &pending_turn_starts,
+                    deferred_prompt_id,
                 )
             {
+                let prompt_id = take_start(&mut pending_turn_starts, &mut deferred_prompt_id, next);
                 taken_from_a_queue = true;
                 ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
             } else if !move_holds_turns && let Some(pending) = pending_delegations.pop_front() {
@@ -4102,16 +4103,21 @@ async fn run_provider_session(
             let pending_native_continuation = active
                 .as_ref()
                 .is_some_and(|turn| turn.continuation == Some(ContinuationExecution::ProviderTurn));
-            let deliver_pending = active
+            // What begins next, read once: what the store says of it may
+            // move before it is taken, and the take acts on this reading,
+            // which a Prompt withdrawn meanwhile meets as no longer waiting.
+            let deliver_next = active
                 .as_ref()
                 .is_some_and(|turn| turn.continuation.is_some() && !turn.interruption_acknowledged)
-                && next_start(
-                    &sessions,
-                    session_id,
-                    &pending_turn_starts,
-                    deferred_prompt_id,
-                )
-                .is_some();
+                .then(|| {
+                    next_start(
+                        &sessions,
+                        session_id,
+                        &pending_turn_starts,
+                        deferred_prompt_id,
+                    )
+                })
+                .flatten();
             // A held Delegation the Turn now active can take: the resume an
             // earlier one began, a Continuation to settle for its own resume,
             // or any Turn but the one whose steer it waits out.
@@ -4130,16 +4136,16 @@ async fn run_provider_session(
                 biased;
                 _ = shutdown.wait() => break 'actor,
                 event = events.next() => ActorInput::Event(event),
-                _ = std::future::ready(()), if deliver_pending => {
+                Some(next) = std::future::ready(deliver_next) => {
                     if pending_native_continuation {
                         // Keep the queue in place while the native loop stops. Removing and
                         // re-enqueuing its front would let later admissions overtake it.
                         let (response, _) = oneshot::channel();
                         ActorInput::Command(Some(ProviderCommand::InterruptSession { response }))
                     } else {
-                        let prompt_id = take_next_start(
-                            &sessions, session_id, &mut pending_turn_starts, &mut deferred_prompt_id,
-                        ).expect("pending Prompt");
+                        let prompt_id = take_start(
+                            &mut pending_turn_starts, &mut deferred_prompt_id, next,
+                        );
                         ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
                     }
                 }
@@ -6357,24 +6363,21 @@ fn next_start(
         .or(deferred_prompt_id)
 }
 
-/// Takes [`next_start`]'s answer out of what the actor holds, wherever it
-/// held it.
-fn take_next_start(
-    sessions: &SessionStore,
-    session_id: SessionId,
+/// Takes `next`, what [`next_start`] read, out of whatever the actor holds
+/// it in, and answers it. It reads nothing again: what the store says may
+/// have moved since, an interrupt withdrawing the carried steer between the
+/// two say, and the start then meets the Prompt as no longer waiting and
+/// begins nothing, where a second reading could find nothing to take.
+fn take_start(
     pending_turn_starts: &mut VecDeque<PromptId>,
     deferred_prompt_id: &mut Option<PromptId>,
-) -> Option<PromptId> {
-    if let Some(opener) = sessions.carried_steer_opener(session_id) {
-        pending_turn_starts.retain(|held| *held != opener);
-        if *deferred_prompt_id == Some(opener) {
-            *deferred_prompt_id = None;
-        }
-        return Some(opener);
+    next: PromptId,
+) -> PromptId {
+    pending_turn_starts.retain(|held| *held != next);
+    if *deferred_prompt_id == Some(next) {
+        *deferred_prompt_id = None;
     }
-    pending_turn_starts
-        .pop_front()
-        .or_else(|| deferred_prompt_id.take())
+    next
 }
 
 fn next_queued_prompt(sessions: &SessionStore, session_id: SessionId) -> Option<PromptId> {
@@ -7715,6 +7718,101 @@ mod tests {
         _writer: StorageWriter,
         _data_dir: tempfile::TempDir,
         _workspace: tempfile::TempDir,
+    }
+
+    /// The actor reads what begins next once and takes exactly that: a
+    /// carried steer an interrupt withdraws between the reading and the
+    /// taking is still what is taken, and the start then meets it as no
+    /// longer waiting, where a second reading would find nothing to take and
+    /// the actor would stop for good (ADR 0087).
+    #[tokio::test]
+    async fn a_carried_steer_withdrawn_between_reading_and_taking_the_next_start_is_taken_as_read()
+    {
+        let data_dir = tempfile::tempdir().expect("create isolated data directory");
+        let workspace = tempfile::tempdir().expect("create valid Workspace");
+        let repository = StorageRepository::open(data_dir.path())
+            .await
+            .expect("open Session repository");
+        let (writer, storage) = StorageWriter::spawn(repository);
+        let sessions =
+            SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
+        let created = create_session(&sessions, workspace.path(), "A begins the Session");
+        let session_id = created.session.id;
+        let first = sessions
+            .deliver_prompt(
+                session_id,
+                created.prompts[0].id,
+                None,
+                DeliveredTurnStatus::Active,
+            )
+            .expect("deliver the first Prompt")
+            .expect("it begins the first Turn")
+            .turn_id;
+        let StoreOutcome::Created(steer) = sessions
+            .admit(
+                session_id,
+                crate::protocol::AdmitPromptRequest {
+                    prompt: InitialPrompt {
+                        id: PromptId::new(),
+                        text: "S waits as the Turn completes".to_owned(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                    delivery: PromptDelivery::Steer,
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("admit the steer")
+        else {
+            panic!("the steer is admitted");
+        };
+        sessions
+            .finish_provider_turn(
+                session_id,
+                first,
+                ProviderTurnOutcome::Completed {
+                    trailing_output: Default::default(),
+                },
+            )
+            .expect("the first Turn completes");
+        let mut pending_turn_starts = VecDeque::new();
+        let mut deferred_prompt_id = None;
+
+        let next = next_start(
+            &sessions,
+            session_id,
+            &pending_turn_starts,
+            deferred_prompt_id,
+        );
+        assert_eq!(next, Some(steer.prompt.id), "the carried steer begins next");
+        // The interrupt lands between the reading and the taking.
+        assert!(matches!(
+            sessions.interrupt_or_withdraw(session_id),
+            Ok(crate::sessions::InterruptTarget::WithdrewSteers)
+        ));
+        assert_eq!(
+            next_start(
+                &sessions,
+                session_id,
+                &pending_turn_starts,
+                deferred_prompt_id
+            ),
+            None,
+            "a second reading finds nothing to take"
+        );
+
+        let taken = take_start(
+            &mut pending_turn_starts,
+            &mut deferred_prompt_id,
+            next.expect("the reading named it"),
+        );
+        assert_eq!(taken, steer.prompt.id);
+        assert!(
+            !sessions.is_prompt_pending(session_id, taken),
+            "the start meets it as no longer waiting, and begins nothing"
+        );
+        writer.shutdown().await.expect("stop the writer");
     }
 
     async fn routed_sessions() -> RoutedSessions {
