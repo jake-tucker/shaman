@@ -252,7 +252,8 @@ impl Window {
             return true;
         }
         match self.model.key_surface() {
-            KeySurface::DirectoryBrowser
+            KeySurface::CommandPalette
+            | KeySurface::DirectoryBrowser
             | KeySurface::WorktreePicker
             | KeySurface::WorkspacePicker
             | KeySurface::DiffSheet => false,

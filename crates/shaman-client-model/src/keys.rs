@@ -61,6 +61,7 @@ pub enum FocusedSurface {
 /// Client's toolkit focus names which control inside that surface holds it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum KeySurface {
+    CommandPalette,
     DirectoryBrowser,
     WorktreePicker,
     WorkspacePicker,
@@ -78,18 +79,22 @@ pub enum KeySurface {
 
 impl KeySurface {
     /// Whether global window chords (E10's table) answer while this surface
-    /// holds the keys: they answer everywhere except under a dialog, the Diff
-    /// Sheet, the viewer, or the settings view.
+    /// holds the keys: they answer everywhere except under a dialog, the
+    /// Command Palette, the Diff Sheet, the viewer, or the settings view.
     pub const fn takes_window_chords(self) -> bool {
         !self.is_modal()
     }
 
-    /// Whether this surface is a modal dialog or sheet standing over the
-    /// window.
+    /// Whether this surface is a modal overlay, dialog, or sheet standing over
+    /// the window.
     pub const fn is_modal(self) -> bool {
         matches!(
             self,
-            Self::DirectoryBrowser | Self::WorktreePicker | Self::WorkspacePicker | Self::DiffSheet
+            Self::CommandPalette
+                | Self::DirectoryBrowser
+                | Self::WorktreePicker
+                | Self::WorkspacePicker
+                | Self::DiffSheet
         )
     }
 }

@@ -619,6 +619,13 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     m.workspace_picker_mut().close();
     assert_eq!(m.key_surface(), KeySurface::Intervention);
 
+    // Command Palette is modal and blocks window chords, then yields back to what stood under it.
+    m.command_palette_mut().open();
+    assert_eq!(m.key_surface(), KeySurface::CommandPalette);
+    assert!(!m.key_surface().takes_window_chords());
+    m.command_palette_mut().close();
+    assert_eq!(m.key_surface(), KeySurface::Intervention);
+
     // Dismissing the Approval returns to Composer (or SubagentBar for a Subagent Session).
     act(&mut m, ReaderAct::DismissApproval);
     assert_eq!(m.key_surface(), KeySurface::Composer);

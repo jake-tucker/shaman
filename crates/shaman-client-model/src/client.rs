@@ -28,6 +28,7 @@ use crate::{
     moves::MovesInFlight,
     notice::ModelNotices,
     notifications::{NotificationChange, Notifications},
+    palette::CommandPalette,
     remotes::{
         KnownRemotes, OutlookRemoved, OutlookRenamed, RemoteRenames, removed_from_this_machine,
     },
@@ -183,6 +184,8 @@ pub struct ClientModel {
     pub(crate) subagent_picker: SubagentPicker,
     /// Unified row focus across the Aside's Sections.
     pub(crate) aside_focus: AsideFocusState,
+    /// The Command Palette's open state, search query, and highlight.
+    pub(crate) command_palette: CommandPalette,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -202,6 +205,7 @@ impl ClientModel {
             subagent_tree: SubagentTreeFollow::default(),
             subagent_picker: SubagentPicker::default(),
             aside_focus: AsideFocusState::default(),
+            command_palette: CommandPalette::default(),
             outlook: Outlook::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
@@ -246,6 +250,9 @@ impl ClientModel {
     /// rank (ADR-0084): dialogs and sheets outrank the docked Subagent Picker,
     /// which outranks the focused pane or main-view foot surface.
     pub fn key_surface(&self) -> KeySurface {
+        if self.command_palette.is_open() {
+            return KeySurface::CommandPalette;
+        }
         if self.directory_browser.is_open() {
             return KeySurface::DirectoryBrowser;
         }

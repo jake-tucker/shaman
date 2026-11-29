@@ -490,7 +490,8 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
-        KeySurface::DirectoryBrowser
+        KeySurface::CommandPalette
+        | KeySurface::DirectoryBrowser
         | KeySurface::WorktreePicker
         | KeySurface::WorkspacePicker
         | KeySurface::DiffSheet => {
