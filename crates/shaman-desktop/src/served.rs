@@ -467,6 +467,14 @@ impl Served {
         Self::from_opened(server, Opening::new().on(server.channel).open())
     }
 
+    fn on_with_grace(server: &TestServer, reconnect_grace: Duration) -> Served {
+        Self::from_opened_with_grace(
+            server,
+            Opening::new().on(server.channel).open(),
+            reconnect_grace,
+        )
+    }
+
     fn on_with_poster(
         server: &TestServer,
         poster: Arc<crate::notifications::NotificationPoster>,
@@ -482,6 +490,14 @@ impl Served {
     }
 
     fn from_opened(server: &TestServer, opened: crate::testing::Opened) -> Served {
+        Self::from_opened_with_grace(server, opened, Duration::from_millis(5))
+    }
+
+    fn from_opened_with_grace(
+        server: &TestServer,
+        opened: crate::testing::Opened,
+        reconnect_grace: Duration,
+    ) -> Served {
         let (to_window, landed) = mpsc::channel();
         let to_window = Mutex::new(to_window);
         let config = StartConfig::new(
@@ -489,7 +505,7 @@ impl Served {
             std::env::current_exe().expect("this executable"),
         )
         .with_runtime_timings(RuntimeTimings {
-            reconnect_grace: Duration::from_millis(5),
+            reconnect_grace,
             tick: Duration::from_millis(5),
         });
         let start = ServerStart::spawn(
@@ -1711,4 +1727,640 @@ fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook
     served.close();
     drop(local);
     drop(remote);
+}
+
+/// A loopback TCP proxy between two in-process Servers that can pause forwarding or cut all connections on command.
+struct ToggleProxy {
+    address: std::net::SocketAddr,
+    online: tokio::sync::watch::Sender<bool>,
+    paused: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ToggleProxy {
+    async fn start(target: std::net::SocketAddr) -> ToggleProxy {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback ToggleProxy");
+        let address = listener.local_addr().expect("ToggleProxy address");
+        let (online, online_rx) = tokio::sync::watch::channel(true);
+        let (paused, paused_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                if !*online_rx.borrow() {
+                    drop(inbound);
+                    continue;
+                }
+                let mut online_conn = online_rx.clone();
+                let paused_conn = paused_rx.clone();
+                tokio::spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let (mut in_r, mut in_w) = inbound.into_split();
+                    let (mut out_r, mut out_w) = outbound.into_split();
+                    let mut paused_a = paused_conn.clone();
+                    let mut paused_b = paused_conn;
+                    let c2s = async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = in_r.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if paused_a.wait_for(|p| !*p).await.is_err() {
+                                break;
+                            }
+                            if out_w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let s2c = async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = out_r.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if paused_b.wait_for(|p| !*p).await.is_err() {
+                                break;
+                            }
+                            if in_w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = c2s => {}
+                        _ = s2c => {}
+                        _ = online_conn.wait_for(|v| !*v) => {}
+                    }
+                });
+            }
+        });
+        ToggleProxy {
+            address,
+            online,
+            paused,
+            task,
+        }
+    }
+
+    fn set_online(&self, online: bool) {
+        let _ = self.online.send(online);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let _ = self.paused.send(paused);
+    }
+}
+
+impl Drop for ToggleProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn is_disabled_a11y(rt: &Runtime<Window>, key: &str) -> bool {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some(key))
+        .is_some_and(|(_, node)| node.is_disabled())
+}
+
+#[test]
+fn unreachable_remote_open_session_states_words_intervention_and_transcript_catching_up_on_two_servers()
+ {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-unreach-local-1"));
+    let studio = tokio.block_on(TestServer::start("desktop-unreach-studio-1"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    let proxy = tokio.block_on(ToggleProxy::start(serving_addr));
+    tokio.block_on(local.pair_with("studio", &studio, proxy.address));
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let studio_ws = workspace(&holder);
+    let session_id = tokio.block_on(studio.begin(&studio_ws, "Run remote diagnostics"));
+
+    let mut served = Served::on(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let reference = SessionReference::new(remote.clone(), session_id);
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .any(|r| r.name == "studio")
+            .then_some(())
+    });
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    let row = crate::sessions::key_of(&reference);
+    served.until("Remote Session row appears in Sidebar", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("Remote Session opens with active Turn", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        snapshot
+            .turns
+            .iter()
+            .any(|turn| turn.status == shaman::protocol::TurnStatus::Active)
+            .then_some(())
+    });
+
+    // Raise a pending Approval on studio's active Turn so it takes the composer's place.
+    let script = served.until("studio Provider started", |_| studio.script());
+    let approval_id = ApprovalId::new();
+    say(
+        &script,
+        [ProviderEvent::ApprovalRequested {
+            approval: shaman::protocol::Approval {
+                id: approval_id,
+                subject: shaman::protocol::ApprovalSubject::Network {
+                    host_or_url: "https://registry.example.test".to_owned(),
+                },
+                reason: Some("Fetch package metadata".to_owned()),
+            },
+            tool_activity_id: None,
+        }],
+    );
+    served.until("pending Approval stands in composer's place", |rt| {
+        find(rt, crate::approval::APPROVAL_PANEL_KEY)
+    });
+
+    // Cut the wire to studio: band reads `unreachable`, composer line reads `studio is unreachable` + `Try again`,
+    // Turn stills to "Working when studio last answered" with no Stop & Esc inert, and the Approval leaves the
+    // composer's place so the reader can type a draft.
+    proxy.set_online(false);
+    served.until("unreachable line and stilled Turn appear", |rt| {
+        (find(rt, "band-unreachable").is_some()
+            && find(rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_some()
+            && find(rt, crate::approval::APPROVAL_PANEL_KEY).is_none())
+        .then_some(())
+    });
+
+    assert_eq!(
+        text_of(&served.rt, "band-unreachable"),
+        crate::unreachable::UNREACHABLE
+    );
+    assert_eq!(
+        text_of(&served.rt, crate::unreachable::UNREACHABLE_LINE_TEXT_KEY),
+        "studio is unreachable"
+    );
+    assert_eq!(
+        text_of(&served.rt, crate::unreachable::UNREACHABLE_ACTION_KEY),
+        crate::unreachable::TRY_AGAIN
+    );
+    assert_eq!(
+        text_of(&served.rt, "working-indicator-label"),
+        "Working when studio last answered"
+    );
+    assert!(find(&served.rt, "working-indicator-stilled-mark").is_some());
+    assert!(is_disabled_a11y(&served.rt, "composer-button"));
+    assert_eq!(text_of(&served.rt, "composer-button"), "Send");
+
+    // Esc arms nothing while unreachable.
+    served.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    served.pump();
+    assert!(!served.rt.state.model.interrupt_armed());
+
+    // Type a draft while the Approval is held out of sight.
+    served.rt.update(|w, _| {
+        w.composer.text = "Draft kept across outage".to_owned();
+        w.composed();
+    });
+    served.pump();
+
+    // Pressing "Try again" flips to disabled "Trying…" until the attempt answers or fails.
+    press(&mut served.rt, crate::unreachable::UNREACHABLE_ACTION_KEY);
+    assert_eq!(
+        text_of(&served.rt, crate::unreachable::UNREACHABLE_ACTION_KEY),
+        crate::unreachable::TRYING
+    );
+    assert!(is_disabled_a11y(
+        &served.rt,
+        crate::unreachable::UNREACHABLE_ACTION_KEY
+    ));
+    served.until("failed retry attempt returns button to Try again", |rt| {
+        (text_of(rt, crate::unreachable::UNREACHABLE_ACTION_KEY) == crate::unreachable::TRY_AGAIN)
+            .then_some(())
+    });
+
+    // ⌘R / Ctrl+R retries the Unreachable Remote as well.
+    let retry_mods = match served.rt.state.platform {
+        crate::platform::Platform::Mac => Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+        crate::platform::Platform::Windows | crate::platform::Platform::Linux => Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    served.rt.key(KeyEvent {
+        key: Key::Command('r'),
+        mods: retry_mods,
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        text_of(&served.rt, crate::unreachable::UNREACHABLE_ACTION_KEY),
+        crate::unreachable::TRYING
+    );
+
+    // Reconnect while the Approval is still pending: Approval retakes the composer's place with the draft kept,
+    // and what was shown of the loss leaves with nothing said.
+    proxy.set_online(true);
+    served.until(
+        "Approval retakes composer's place when studio answers",
+        |rt| {
+            (find(rt, crate::approval::APPROVAL_PANEL_KEY).is_some()
+                && find(rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_none()
+                && find(rt, "band-unreachable").is_none())
+            .then_some(())
+        },
+    );
+    assert!(
+        served.rt.state.model.composer_line().is_none(),
+        "nothing is said when studio answers"
+    );
+    let draft_key = served.rt.state.model.draft_in_view();
+    assert_eq!(
+        served.rt.state.model.drafts().text(&draft_key),
+        "Draft kept across outage"
+    );
+
+    // Cut the wire a second time; while studio is unreachable, complete the Turn on studio directly so the
+    // composer line and Transcript ride separate streams and the Transcript is not yet fresh when the catalog returns.
+    proxy.set_online(false);
+    served.until("second outage shows unreachable line", |rt| {
+        (find(rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_some()
+            && find(rt, crate::approval::APPROVAL_PANEL_KEY).is_none())
+        .then_some(())
+    });
+    // The locally cached Transcript still holds the stale pending Approval before studio's fresh snapshot arrives.
+    assert!(
+        served
+            .rt
+            .state
+            .model
+            .open()
+            .snapshot()
+            .is_some_and(|snap| snap.pending_approvals.contains(&approval_id)),
+        "cached Transcript is not yet fresh while studio is unreachable"
+    );
+    tokio
+        .block_on(
+            studio
+                .user
+                .submit_decision(session_id, approval_id, Decision::Accept),
+        )
+        .expect("accept approval on studio while unreachable");
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: "Finished while studio was unreachable.".to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+    );
+
+    // Reconnect: the unreachable line leaves, the resubscribed fresh Transcript clears the stale pending Approval
+    // and lands the completed Message, no spurious Finished/Failed OS Notification is raised by recovery, and the
+    // reader's draft stays kept in the composer.
+    proxy.set_online(true);
+    let finished_row = served.until("fresh Transcript arrives with completed Message", |rt| {
+        if find(rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_some() {
+            return None;
+        }
+        row_saying(rt, "Finished while studio was unreachable.")
+    });
+    served.until("completed Message row is drawn", |rt| {
+        row_text(rt, &finished_row)
+    });
+    assert_eq!(
+        row_text(&served.rt, &finished_row).as_deref(),
+        Some("Finished while studio was unreachable.")
+    );
+    assert_eq!(
+        served.rt.state.model.pending_approval_count(),
+        0,
+        "stale pending Approval clears once the fresh resubscribed Transcript lands"
+    );
+    assert!(
+        find(&served.rt, crate::approval::APPROVAL_PANEL_KEY).is_none(),
+        "resolved Approval does not retake the composer's place"
+    );
+    assert!(served.rt.state.model.composer_line().is_none());
+    assert_eq!(served.rt.state.composer.text, "Draft kept across outage");
+    assert!(
+        served.recorded.notifications.standing().is_empty(),
+        "Remote recovery and resubscribe raise no spurious Finished or Failed Notification"
+    );
+
+    served.close();
+    drop(proxy);
+    drop(studio);
+    drop(local);
+}
+
+#[test]
+fn unreachable_remote_refused_act_inside_grace_and_landing_on_two_servers() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-unreach-local-2"));
+    let studio = tokio.block_on(TestServer::start("desktop-unreach-studio-2"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    let proxy = tokio.block_on(ToggleProxy::start(serving_addr));
+    tokio.block_on(local.pair_with("studio", &studio, proxy.address));
+
+    // Inject a long grace so it never expires on its own: refusal inside grace must reveal the line immediately.
+    let mut served = Served::on_with_grace(&local, Duration::from_secs(60));
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .any(|r| r.name == "studio")
+            .then_some(())
+    });
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    served.until("Landing reading for studio resolves", |rt| {
+        rt.state
+            .model
+            .landing()
+            .execution_directory()
+            .is_some_and(|p| p.is_absolute())
+            .then_some(())
+    });
+
+    // Cut the wire: inside the grace period nothing unreachable is drawn yet.
+    proxy.set_online(false);
+    served.until("model marks studio unreachable inside grace", |rt| {
+        rt.state
+            .model
+            .connection()
+            .is_unreachable(&remote)
+            .then_some(())
+    });
+    assert!(find(&served.rt, "band-unreachable").is_none());
+    assert!(find(&served.rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_none());
+
+    // Pressing the Workspace reading inside grace opens no picker, says why, and shows the unreachable line at once.
+    press(&mut served.rt, "reading-workspace");
+    served.pump();
+    assert!(find(&served.rt, "workspace-picker-dialog").is_none());
+    assert_eq!(
+        text_of(&served.rt, "band-unreachable"),
+        crate::unreachable::UNREACHABLE
+    );
+    assert_eq!(
+        text_of(&served.rt, crate::unreachable::UNREACHABLE_LINE_TEXT_KEY),
+        "studio is unreachable"
+    );
+    assert!(
+        served
+            .rt
+            .state
+            .model
+            .composer_line()
+            .is_some_and(|line| line.contains("studio"))
+    );
+
+    // Sending a Prompt toward the Unreachable Remote on Landing is refused and kept.
+    served.rt.update(|w, _| {
+        w.composer.text = "Do not send while unreachable".to_owned();
+        w.composed();
+        w.submit(shaman::protocol::PromptDelivery::Queue);
+    });
+    served.pump();
+    assert_eq!(
+        served.rt.state.composer.text,
+        "Do not send while unreachable"
+    );
+    assert!(served.rt.state.model.provisional().is_none());
+    assert!(studio.prompts().is_empty());
+
+    // Reconnect: unreachable indicators and refusal clear silently.
+    proxy.set_online(true);
+    served.until("studio answers again on Landing", |rt| {
+        (!rt.state.model.connection().is_unreachable(&remote)
+            && find(rt, "band-unreachable").is_none()
+            && find(rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_none())
+        .then_some(())
+    });
+    assert!(served.rt.state.model.composer_line().is_none());
+
+    served.close();
+    drop(proxy);
+    drop(studio);
+    drop(local);
+}
+
+#[test]
+fn unreachable_remote_unheld_session_waits_and_opens_automatically_on_two_servers() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-unreach-local-3"));
+    let studio = tokio.block_on(TestServer::start("desktop-unreach-studio-3"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    let proxy = tokio.block_on(ToggleProxy::start(serving_addr));
+    tokio.block_on(local.pair_with("studio", &studio, proxy.address));
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let studio_ws = workspace(&holder);
+    let session_id = tokio.block_on(studio.begin(&studio_ws, "Waiting to open on studio"));
+
+    let mut served = Served::on(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let reference = SessionReference::new(remote.clone(), session_id);
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .any(|r| r.name == "studio")
+            .then_some(())
+    });
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    let row = crate::sessions::key_of(&reference);
+    served.until("unheld Remote Session row appears in Sidebar", |rt| {
+        find(rt, &row)
+    });
+
+    // Cut the wire before the reader has ever opened the Session.
+    proxy.set_online(false);
+    served.until("studio becomes unreachable", |rt| {
+        find(rt, crate::unreachable::UNREACHABLE_LINE_KEY)
+    });
+
+    // Click the unheld Session row: band shows its last known Title + `unreachable`, main view waits to open.
+    press(&mut served.rt, &row);
+    served.until("unheld Session shows waiting-for-remote text", |rt| {
+        find(rt, "opening-waiting-remote")
+    });
+    assert_eq!(
+        text_of(&served.rt, "band-title"),
+        "Waiting to open on studio"
+    );
+    assert_eq!(
+        text_of(&served.rt, "band-unreachable"),
+        crate::unreachable::UNREACHABLE
+    );
+    assert_eq!(
+        text_of(&served.rt, "opening-waiting-remote"),
+        "studio is unreachable. This session opens when it answers."
+    );
+
+    // Restore the wire: the Session opens by itself with no second press.
+    proxy.set_online(true);
+    let opened_row = served.until("waiting Session opens automatically on recovery", |rt| {
+        rt.state.model.open().snapshot()?;
+        row_saying(rt, "Waiting to open on studio")
+    });
+    assert_eq!(
+        row_text(&served.rt, &opened_row).as_deref(),
+        Some("Waiting to open on studio")
+    );
+    assert!(find(&served.rt, "band-unreachable").is_none());
+    assert!(find(&served.rt, "opening-waiting-remote").is_none());
+
+    served.close();
+    drop(proxy);
+    drop(studio);
+    drop(local);
+}
+
+#[test]
+fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on_two_servers() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-unreach-local-4"));
+    let studio = tokio.block_on(TestServer::start("desktop-unreach-studio-4"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    let proxy = tokio.block_on(ToggleProxy::start(serving_addr));
+    tokio.block_on(local.pair_with("studio", &studio, proxy.address));
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let studio_ws = workspace(&holder);
+    let mut served = Served::on(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .any(|r| r.name == "studio")
+            .then_some(())
+    });
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    served.until("Landing reading for studio resolves", |rt| {
+        rt.state
+            .model
+            .landing()
+            .execution_directory()
+            .is_some_and(|p| p.is_absolute())
+            .then_some(())
+    });
+    served.rt.update({
+        let studio_ws = studio_ws.clone();
+        move |w, _| {
+            w.model.adopt_landing(shaman::protocol::ResolvedWorkspace {
+                workspace: shaman::protocol::Workspace::directory(studio_ws.clone()),
+                execution_directory: Some(shaman::protocol::ExecutionDirectory { path: studio_ws }),
+                execution_status: shaman::protocol::ExecutionDirectoryStatus::Available,
+                checkout: None,
+                checkouts: Vec::new(),
+            });
+        }
+    });
+    served.pump();
+
+    // Pause forwarding so the CreateSession request is caught in flight before reaching studio.
+    proxy.set_paused(true);
+    served.rt.update(|w, _| {
+        w.composer.text = "Begin on studio across outage".to_owned();
+        w.composed();
+        w.submit(shaman::protocol::PromptDelivery::Queue);
+    });
+    served.until("Provisional Session takes the view", |rt| {
+        rt.state.model.provisional().map(|_| ())
+    });
+
+    // Cut the wire while the beginning is on its way.
+    proxy.set_online(false);
+    served.until("Provisional row reads stopped answering", |rt| {
+        find(rt, "provisional-error")
+    });
+    assert_eq!(
+        text_of(&served.rt, "provisional-error"),
+        "studio stopped answering before this session began."
+    );
+    assert!(is_disabled_a11y(&served.rt, "provisional-retry"));
+
+    // Restore the wire: the Client asks again by itself, once, and the real Session opens in place.
+    proxy.set_paused(false);
+    proxy.set_online(true);
+    let prompt_row = served.until(
+        "Provisional Session is asked again and opens in place",
+        |rt| {
+            if rt.state.model.provisional().is_some() {
+                return None;
+            }
+            rt.state.model.open().snapshot()?;
+            row_saying(rt, "Begin on studio across outage")
+        },
+    );
+    assert_eq!(
+        row_text(&served.rt, &prompt_row).as_deref(),
+        Some("Begin on studio across outage")
+    );
+    assert_eq!(
+        served.rt.state.model.open().reference().map(|r| &r.origin),
+        Some(&remote),
+        "opened Session lives on studio"
+    );
+    served.until("studio Provider began the single Turn", |_| {
+        (!studio.prompts().is_empty()).then_some(())
+    });
+    assert_eq!(
+        studio.prompts(),
+        vec!["Begin on studio across outage".to_owned()],
+        "beginning is asked again once, creating a single Session on studio"
+    );
+    let listed = tokio
+        .block_on(studio.user.list_sessions(Default::default()))
+        .expect("list Sessions on studio");
+    assert_eq!(listed.len(), 1, "only one Session was created on studio");
+
+    served.close();
+    drop(proxy);
+    drop(studio);
+    drop(local);
 }
