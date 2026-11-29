@@ -371,6 +371,7 @@ impl AgentSelections {
             return;
         }
         renames.rekey_origin_map(&mut self.by_outlook);
+        renames.rekey_origin_map(&mut self.server_worktree_provider);
         if let Some(pending) = &mut self.pending {
             renames.apply_reference(&mut pending.session);
         }

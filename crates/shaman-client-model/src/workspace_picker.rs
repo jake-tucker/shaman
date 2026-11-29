@@ -1085,4 +1085,58 @@ mod tests {
         assert_eq!(second.name, "shaman");
         assert_eq!(second.label, r"~\work\shaman");
     }
+
+    #[test]
+    fn rename_origins_and_forget_origin_rekey_picker_state_atomically() {
+        let mut picker = WorkspacePicker::new(Workspace::directory(root("work")));
+        let old = Outlook::Remote("studio".to_owned());
+        let renamed = Outlook::Remote("lab".to_owned());
+        let removed = Outlook::Remote("oldbox".to_owned());
+        picker.adopt_outlook(old.clone());
+        let req = picker.open(DestinationPurpose::Landing);
+        let ws = Workspace::directory(root("work"));
+        picker.load(
+            &req,
+            WorkspaceListing {
+                revision: WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: WorkspacePaths::default(),
+                workspaces: vec![ws.clone()],
+            },
+        );
+        picker.hear(
+            removed.clone(),
+            WorkspaceListing {
+                revision: WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: WorkspacePaths::default(),
+                workspaces: vec![Workspace::directory(root("gone"))],
+            },
+        );
+        assert!(picker.open_description_editor(old.clone(), ws.id.clone()));
+
+        let renames =
+            crate::remotes::RemoteRenames::from_renamed(&[crate::remotes::RemoteRenamed {
+                from: "studio".to_owned(),
+                to: "lab".to_owned(),
+            }]);
+        picker.rename_origins(&renames);
+        assert_eq!(picker.outlook(), &renamed);
+        assert_eq!(
+            picker.selected_target().map(|(o, _)| o),
+            Some(renamed.clone())
+        );
+        assert_eq!(
+            picker.save_description().map(|edit| edit.origin),
+            Some(renamed.clone())
+        );
+
+        picker.forget_origin(&removed);
+        picker.adopt_outlook(removed);
+        assert!(picker.listed_workspaces().is_empty());
+    }
 }
