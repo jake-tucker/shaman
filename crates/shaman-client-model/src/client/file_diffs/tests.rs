@@ -618,3 +618,274 @@ fn diff_sheet_steps_through_the_turns_activities_and_remembers_layout() {
         .unwrap();
     assert_eq!(model.diff_sheet().unwrap().layout, DiffLayout::Unified);
 }
+
+#[test]
+fn out_of_order_stale_diff_response_does_not_evict_newer_in_flight_or_loaded_revision() {
+    let turn_id = TurnId::new();
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/lib.rs",
+        Some(kept_summary("src/lib.rs", 1)),
+    );
+    let edit_id = edit.id();
+    let mut snapshot = make_snapshot(vec![edit], turn_id);
+    snapshot.turns[0].status = TurnStatus::Active;
+    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot.clone());
+
+    // Open at rev 1 -> rev 1 in flight.
+    let asks = press_open(&mut model, edit_id, true);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].revision, 1);
+
+    // Snapshot moves to rev 2 while rev 1 is still in flight -> rev 2 now in flight.
+    snapshot.revision = SessionRevision(2);
+    if let Activity::FileChange { diff_summary, .. } = &mut snapshot.activities[0] {
+        *diff_summary = Some(kept_summary("src/lib.rs", 2));
+    }
+    let asks_v2 = model
+        .apply(ClientEvent::Session {
+            event: SessionEvent::Snapshot(Box::new(snapshot)),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        asks_v2,
+        [FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 2,
+        }]
+    );
+
+    // Late rev 1 response arrives while rev 2 is in flight -> ignored, no duplicate fetch.
+    let patch_v1 = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    let dup = model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/lib.rs", 1, patch_v1)),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert!(
+        dup.is_empty(),
+        "stale rev 1 must not trigger a duplicate rev 2 fetch while rev 2 is in flight"
+    );
+    let activity = &model.open().snapshot().unwrap().activities[0];
+    assert_eq!(
+        model.file_change_diff_reading(activity),
+        FileChangeDiffReading::Loading
+    );
+
+    // Rev 2 response arrives -> Loaded(v2).
+    let patch_v2 = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+c\n";
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 2,
+            result: Ok(sample_diffs("src/lib.rs", 2, patch_v2)),
+        })
+        .unwrap();
+    let activity = &model.open().snapshot().unwrap().activities[0];
+    assert!(matches!(
+        model.file_change_diff_reading(activity),
+        FileChangeDiffReading::Ready(slots)
+            if matches!(slots.as_slice(), [FileDiffSlot::Kept { patch, .. }] if *patch == patch_v2)
+    ));
+
+    // Another late rev 1 response arrives after rev 2 is already loaded -> must NOT evict Loaded(v2).
+    let after_loaded = model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session,
+            activity_id: edit_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/lib.rs", 1, patch_v1)),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert!(
+        after_loaded.is_empty(),
+        "stale rev 1 must not trigger a refetch when rev 2 is already loaded"
+    );
+    let activity = &model.open().snapshot().unwrap().activities[0];
+    assert!(matches!(
+        model.file_change_diff_reading(activity),
+        FileChangeDiffReading::Ready(slots)
+            if matches!(slots.as_slice(), [FileDiffSlot::Kept { patch, .. }] if *patch == patch_v2)
+    ));
+}
+
+#[test]
+fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_active_settle_and_too_large_to_kept()
+ {
+    // 1. Session A -> Session B -> Session A when a File Change was left expanded.
+    let turn_a = TurnId::new();
+    let edit_a = file_change(
+        turn_a,
+        ActivityStatus::Completed,
+        "src/a.rs",
+        Some(kept_summary("src/a.rs", 1)),
+    );
+    let edit_a_id = edit_a.id();
+    let mut snap_a = make_snapshot(vec![edit_a], turn_a);
+    snap_a.turns[0].status = TurnStatus::Active;
+    let (mut model, session_a) = model_with_snapshot(Outlook::Local, snap_a.clone());
+
+    let asks = press_open(&mut model, edit_a_id, true);
+    assert_eq!(asks.len(), 1);
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session_a.clone(),
+            activity_id: edit_a_id,
+            revision: 1,
+            result: Ok(sample_diffs(
+                "src/a.rs",
+                1,
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            )),
+        })
+        .unwrap();
+
+    // Switch to Session B (clears Session A's cached diffs).
+    let turn_b = TurnId::new();
+    let snap_b = make_snapshot(Vec::new(), turn_b);
+    let session_b = SessionReference::new(Outlook::Local, snap_b.session.id);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_b,
+            now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snap_b),
+            moment: now(),
+        })
+        .unwrap();
+
+    // Switch back to Session A: edit_a is still expanded in Session A's view, so SessionAttached
+    // must immediately request its diffs rather than leaving it stuck on Loading.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_a.clone(),
+            now(),
+        )))
+        .unwrap();
+    let asks = model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snap_a),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        asks,
+        [FileChangeDiffRequest {
+            session: session_a,
+            activity_id: edit_a_id,
+            revision: 1,
+        }]
+    );
+
+    // 2. Opening a Session with transcript.defaultFoldPosture = Expanded fetches settled File Changes.
+    let mut expanded_model = ClientModel::new(Workspace::directory(workspace()));
+    let mut settings = SettingsSnapshot::default();
+    settings.settings.transcript.groups = GroupPosture::Off;
+    settings.settings.transcript.default_fold_posture = shaman_protocol::FoldPosture::Expanded;
+    expanded_model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SettingsSnapshot(settings)),
+            moment: now(),
+        })
+        .unwrap();
+    let turn_e = TurnId::new();
+    let edit_e = file_change(
+        turn_e,
+        ActivityStatus::Completed,
+        "src/e.rs",
+        Some(kept_summary("src/e.rs", 1)),
+    );
+    let edit_e_id = edit_e.id();
+    let active_e = file_change(
+        turn_e,
+        ActivityStatus::Active,
+        "src/working.rs",
+        Some(kept_summary("src/working.rs", 1)),
+    );
+    let active_e_id = active_e.id();
+    let too_large_e = file_change(
+        turn_e,
+        ActivityStatus::Completed,
+        "src/big.rs",
+        Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::not_kept_because(
+                workspace().join("src/big.rs"),
+                500,
+                0,
+                DiffNotKept::TooLarge,
+            )],
+        }),
+    );
+    let too_large_e_id = too_large_e.id();
+    let mut snap_e = make_snapshot(vec![edit_e, active_e, too_large_e], turn_e);
+    snap_e.turns[0].status = TurnStatus::Active;
+    let session_e = SessionReference::new(Outlook::Local, snap_e.session.id);
+    expanded_model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_e.clone(),
+            now(),
+        )))
+        .unwrap();
+    let asks = expanded_model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snap_e.clone()),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        asks,
+        [FileChangeDiffRequest {
+            session: session_e.clone(),
+            activity_id: edit_e_id,
+            revision: 1,
+        }],
+        "only the settled kept File Change is fetched on attach under expanded posture"
+    );
+
+    // 3. Active File Change completes under expanded posture, and 4. TooLarge (rev 1) moves to Kept (rev 2).
+    snap_e.revision = SessionRevision(2);
+    if let Activity::FileChange { status, .. } = &mut snap_e.activities[1] {
+        *status = ActivityStatus::Completed;
+    }
+    if let Activity::FileChange { diff_summary, .. } = &mut snap_e.activities[2] {
+        *diff_summary = Some(kept_summary("src/big.rs", 2));
+    }
+    let asks = expanded_model
+        .apply(ClientEvent::Session {
+            event: SessionEvent::Snapshot(Box::new(snap_e)),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        asks,
+        [
+            FileChangeDiffRequest {
+                session: session_e.clone(),
+                activity_id: active_e_id,
+                revision: 1,
+            },
+            FileChangeDiffRequest {
+                session: session_e,
+                activity_id: too_large_e_id,
+                revision: 2,
+            },
+        ]
+    );
+}

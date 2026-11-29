@@ -86,15 +86,17 @@ pub(crate) struct TooLargeFile {
     pub(crate) removed: u32,
 }
 
-/// A File Change's diffs prepared for Rune's diff view: parsed files and any files held back as too
-/// large.
+/// A File Change's diffs prepared for Rune's diff view: parsed files, any files held back as too
+/// large, and any files whose change carries paths alone.
 pub(crate) struct PreparedDiff {
     pub(crate) state: DiffState,
     pub(crate) too_large: Vec<TooLargeFile>,
+    pub(crate) paths_only: Vec<ChangedPath>,
 }
 
 struct CachedInline {
     session: SessionReference,
+    summary_revision: u32,
     version: u64,
     prepared: PreparedDiff,
 }
@@ -102,6 +104,7 @@ struct CachedInline {
 struct CachedSheet {
     session: SessionReference,
     activity_id: ActivityId,
+    summary_revision: u32,
     version: u64,
     prepared: PreparedDiff,
 }
@@ -148,6 +151,7 @@ pub(crate) fn prepare_slots(
 ) -> PreparedDiff {
     let mut files = Vec::new();
     let mut too_large = Vec::new();
+    let mut paths_only = Vec::new();
     let mut total_bytes = 0usize;
 
     for slot in slots {
@@ -173,13 +177,30 @@ pub(crate) fn prepare_slots(
                     removed: summary.removed(),
                 });
             }
-            FileDiffSlot::PathsOnly { .. } => {}
+            FileDiffSlot::PathsOnly { change, .. } => {
+                paths_only.push(ChangedPath::of(change, workspace));
+            }
         }
     }
 
     let mut state = DiffState::new(files);
     state.set_mode(mode);
-    PreparedDiff { state, too_large }
+    PreparedDiff {
+        state,
+        too_large,
+        paths_only,
+    }
+}
+
+/// Summary revision carried by a File Change Activity (0 when absent).
+fn summary_revision(activity: &Activity) -> u32 {
+    match activity {
+        Activity::FileChange {
+            diff_summary: Some(summary),
+            ..
+        } => summary.revision,
+        _ => 0,
+    }
 }
 
 /// Natural height of `state` in unified mode, clamped to [`INLINE_DIFF_MAX_H`] so an inline diff grows
@@ -256,21 +277,23 @@ pub(crate) fn sync(window: &mut Window) -> bool {
         else {
             continue;
         };
+        let summary_rev = summary_revision(activity);
         let version = window.model.file_change_diff_version(activity_id);
         let reading = window.model.file_change_diff_reading(activity);
         match reading {
             FileChangeDiffReading::Ready(slots) => {
-                let fresh = window
-                    .diffs
-                    .inline
-                    .get(&activity_id)
-                    .is_some_and(|entry| entry.session == session && entry.version == version);
+                let fresh = window.diffs.inline.get(&activity_id).is_some_and(|entry| {
+                    entry.session == session
+                        && entry.summary_revision == summary_rev
+                        && entry.version == version
+                });
                 if !fresh {
                     let prepared = prepare_slots(&slots, &workspace, DiffMode::Unified);
                     window.diffs.inline.insert(
                         activity_id,
                         CachedInline {
                             session: session.clone(),
+                            summary_revision: summary_rev,
                             version,
                             prepared,
                         },
@@ -296,15 +319,15 @@ pub(crate) fn sync(window: &mut Window) -> bool {
             let activity_id = sheet.selected;
             let mode = diff_mode(sheet.layout);
             let version = window.model.file_change_diff_version(activity_id);
-            let reading = window
-                .model
-                .diff_sheet_selected()
-                .map(|activity| window.model.file_change_diff_reading(activity));
+            let selected = window.model.diff_sheet_selected();
+            let summary_rev = selected.map_or(0, summary_revision);
+            let reading = selected.map(|activity| window.model.file_change_diff_reading(activity));
             match reading {
                 Some(FileChangeDiffReading::Ready(slots)) => {
                     let fresh = window.diffs.sheet.as_ref().is_some_and(|entry| {
                         entry.session == session
                             && entry.activity_id == activity_id
+                            && entry.summary_revision == summary_rev
                             && entry.version == version
                     });
                     if !fresh {
@@ -312,6 +335,7 @@ pub(crate) fn sync(window: &mut Window) -> bool {
                         window.diffs.sheet = Some(CachedSheet {
                             session,
                             activity_id,
+                            summary_revision: summary_rev,
                             version,
                             prepared,
                         });
@@ -361,6 +385,7 @@ pub(crate) fn inline_view(
             k,
         )),
         FileChangeDiffReading::Ready(slots) => {
+            let status = activity.status().unwrap_or(ActivityStatus::Completed);
             let mut body = col().w_full().min_w(0.0).gap(6.0);
             if let Some(entry) = window.diffs.inline.get(&activity_id) {
                 if !entry.prepared.state.files().is_empty() {
@@ -383,30 +408,20 @@ pub(crate) fn inline_view(
                             .child(diff_el),
                     );
                 }
-                for (idx, file) in entry.prepared.too_large.iter().enumerate() {
-                    body = body.child(too_large_card(
-                        format!("{key}-too-large-{idx}"),
-                        file,
-                        workspace,
-                        k,
-                    ));
-                }
+                body = append_non_diff_slots(
+                    body,
+                    key,
+                    &entry.prepared.too_large,
+                    &entry.prepared.paths_only,
+                    status,
+                    workspace,
+                    k,
+                );
             } else {
-                // Before sync runs on a fresh state, still show any known too-large files cleanly.
-                for (idx, slot) in slots.iter().enumerate() {
-                    if let FileDiffSlot::TooLarge { summary, .. } = slot {
-                        body = body.child(too_large_card(
-                            format!("{key}-too-large-{idx}"),
-                            &TooLargeFile {
-                                path: summary.path().to_path_buf(),
-                                added: summary.added(),
-                                removed: summary.removed(),
-                            },
-                            workspace,
-                            k,
-                        ));
-                    }
-                }
+                // Before sync runs on a fresh state, still show any known too-large or paths-only files cleanly.
+                let (too_large, paths_only) = fallback_non_diff_slots(&slots, workspace);
+                body =
+                    append_non_diff_slots(body, key, &too_large, &paths_only, status, workspace, k);
             }
             Some(body)
         }
@@ -628,10 +643,13 @@ fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Pa
         .min_h(0.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
         .scroll(ScrollSpec::default())
-        .on_key(|window: &mut Window, event: &KeyEvent, _tx: &mut Tx| {
+        .on_key(|window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
             let delta = list_step_delta(window.platform, event);
             if delta != 0 {
                 window.step_diff_sheet(delta);
+                if let Some(sheet) = window.model.diff_sheet() {
+                    tx.scroll_into_view_in(DIFF_SHEET_LIST_KEY, side_item_key(sheet.selected));
+                }
                 true
             } else {
                 false
@@ -880,22 +898,23 @@ fn file_change_pane(
                         .child(diff_el),
                 );
                 if let Some(entry) = window.diffs.sheet.as_ref()
-                    && !entry.prepared.too_large.is_empty()
+                    && (!entry.prepared.too_large.is_empty()
+                        || !entry.prepared.paths_only.is_empty())
                 {
-                    let mut extra = col().w_full().min_w(0.0).padding(12.0).gap(6.0);
-                    for (idx, file) in entry.prepared.too_large.iter().enumerate() {
-                        extra = extra.child(too_large_card(
-                            format!("diff-sheet-too-large-{idx}"),
-                            file,
-                            workspace,
-                            k,
-                        ));
-                    }
+                    let extra = append_non_diff_slots(
+                        col().w_full().min_w(0.0).padding(12.0).gap(6.0),
+                        "diff-sheet",
+                        &entry.prepared.too_large,
+                        &entry.prepared.paths_only,
+                        status,
+                        workspace,
+                        k,
+                    );
                     content = content.child(extra);
                 }
                 (content, true)
             } else {
-                let mut body = col()
+                let body = col()
                     .key(DIFF_SHEET_SCROLL_KEY)
                     .w_full()
                     .grow(1.0)
@@ -904,31 +923,28 @@ fn file_change_pane(
                     .padding(16.0)
                     .gap(8.0)
                     .scroll(ScrollSpec::default());
-                if let Some(entry) = window.diffs.sheet.as_ref() {
-                    for (idx, file) in entry.prepared.too_large.iter().enumerate() {
-                        body = body.child(too_large_card(
-                            format!("diff-sheet-too-large-{idx}"),
-                            file,
-                            workspace,
-                            k,
-                        ));
-                    }
+                let body = if let Some(entry) = window.diffs.sheet.as_ref() {
+                    append_non_diff_slots(
+                        body,
+                        "diff-sheet",
+                        &entry.prepared.too_large,
+                        &entry.prepared.paths_only,
+                        status,
+                        workspace,
+                        k,
+                    )
                 } else {
-                    for (idx, slot) in slots.iter().enumerate() {
-                        if let FileDiffSlot::TooLarge { summary, .. } = slot {
-                            body = body.child(too_large_card(
-                                format!("diff-sheet-too-large-{idx}"),
-                                &TooLargeFile {
-                                    path: summary.path().to_path_buf(),
-                                    added: summary.added(),
-                                    removed: summary.removed(),
-                                },
-                                workspace,
-                                k,
-                            ));
-                        }
-                    }
-                }
+                    let (too_large, paths_only) = fallback_non_diff_slots(&slots, workspace);
+                    append_non_diff_slots(
+                        body,
+                        "diff-sheet",
+                        &too_large,
+                        &paths_only,
+                        status,
+                        workspace,
+                        k,
+                    )
+                };
                 (pane.child(body), false)
             }
         }
@@ -986,6 +1002,62 @@ pub(crate) fn diff_counts(added: u32, removed: u32, k: &Kit) -> El {
         );
     }
     counts
+}
+
+/// Appends cards for too-large files and path-only rows for files without a diff into `container`.
+fn append_non_diff_slots(
+    mut container: El,
+    key_prefix: &str,
+    too_large: &[TooLargeFile],
+    paths_only: &[ChangedPath],
+    status: ActivityStatus,
+    workspace: &Path,
+    k: &Kit,
+) -> El {
+    for (idx, file) in too_large.iter().enumerate() {
+        container = container.child(too_large_card(
+            format!("{key_prefix}-too-large-{idx}"),
+            file,
+            workspace,
+            k,
+        ));
+    }
+    if !paths_only.is_empty() {
+        let mut paths = col()
+            .key(format!("{key_prefix}-paths-only"))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0);
+        for path in paths_only {
+            paths = paths.child(transcript::changed_path(path, status, k));
+        }
+        container = container.child(paths);
+    }
+    container
+}
+
+/// Extracts too-large and paths-only entries directly from `slots` before `sync` has populated a
+/// [`PreparedDiff`] cache entry.
+fn fallback_non_diff_slots(
+    slots: &[FileDiffSlot<'_>],
+    workspace: &Path,
+) -> (Vec<TooLargeFile>, Vec<ChangedPath>) {
+    let mut too_large = Vec::new();
+    let mut paths_only = Vec::new();
+    for slot in slots {
+        match slot {
+            FileDiffSlot::TooLarge { summary, .. } => too_large.push(TooLargeFile {
+                path: summary.path().to_path_buf(),
+                added: summary.added(),
+                removed: summary.removed(),
+            }),
+            FileDiffSlot::PathsOnly { change, .. } => {
+                paths_only.push(ChangedPath::of(change, workspace));
+            }
+            FileDiffSlot::Kept { .. } => {}
+        }
+    }
+    (too_large, paths_only)
 }
 
 /// Card for a file whose patch was not kept or exceeded the view's size cap.
@@ -1155,8 +1227,11 @@ impl Window {
     }
 
     /// Opens the Diff Sheet modal on `activity_id` in the open Session.
+    ///
+    /// Leaves `self.composer.focused` untouched so Rune's modal focus machine captures the composer
+    /// as the return target before moving focus into the sheet's side list, and hands focus back
+    /// when the sheet closes.
     pub(crate) fn open_diff_sheet(&mut self, activity_id: ActivityId) {
-        self.composer.focused = false;
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(activity_id)));
     }
 

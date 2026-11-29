@@ -174,7 +174,7 @@ fn is_side_list_activity(activity: &Activity) -> bool {
 enum DiffState {
     Loading { revision: u32 },
     Loaded(FileChangeDiffs),
-    Failed { revision: u32, error: String },
+    Failed { revision: u32 },
     WaitingForRemote { revision: u32, remote: String },
 }
 
@@ -182,7 +182,7 @@ impl DiffState {
     fn revision(&self) -> Option<u32> {
         match self {
             Self::Loading { revision }
-            | Self::Failed { revision, .. }
+            | Self::Failed { revision }
             | Self::WaitingForRemote { revision, .. } => Some(*revision),
             Self::Loaded(diffs) => Some(diffs.revision),
         }
@@ -287,9 +287,7 @@ impl FileDiffStore {
                 DiffState::Loading { revision } if *revision == summary.revision => {
                     return None;
                 }
-                DiffState::Failed { revision, .. }
-                    if *revision == summary.revision && !force_retry =>
-                {
+                DiffState::Failed { revision } if *revision == summary.revision && !force_retry => {
                     return None;
                 }
                 DiffState::WaitingForRemote { revision, .. }
@@ -325,7 +323,8 @@ impl FileDiffStore {
 
     /// Takes the answer to asking `session` for `activity_id`'s diffs at
     /// `revision`, answering another request where the Activity's summary
-    /// moved while the ask was in flight.
+    /// moved while the ask was in flight (without evicting an in-flight or
+    /// already-loaded newer revision).
     pub(crate) fn take_read(
         &mut self,
         session: &SessionReference,
@@ -338,12 +337,14 @@ impl FileDiffStore {
         if self.session.as_ref() != Some(session) {
             return None;
         }
-        if let Some(summary) = current_summary
-            && summary.revision != revision
-        {
-            self.entries.remove(&activity_id);
-            self.bump();
-            return self.request(session, activity_id, summary, unreachable_remote, false);
+        let summary = current_summary?;
+        if summary.revision != revision {
+            // Do not evict an entry that already matches `summary.revision`,
+            // and do not fetch if no entry is held (for example, after collapse).
+            if self.entries.contains_key(&activity_id) {
+                return self.request(session, activity_id, summary, unreachable_remote, false);
+            }
+            return None;
         }
         match result {
             Ok(diffs) => {
@@ -360,17 +361,11 @@ impl FileDiffStore {
                         },
                     );
                 } else {
-                    self.set(
-                        activity_id,
-                        DiffState::Failed {
-                            revision,
-                            error: "Remote unreachable".to_owned(),
-                        },
-                    );
+                    self.set(activity_id, DiffState::Failed { revision });
                 }
                 None
             }
-            Err(FileChangeDiffFailure::Failed(error)) => {
+            Err(FileChangeDiffFailure::Failed(_)) => {
                 if let Some(remote) = unreachable_remote {
                     self.set(
                         activity_id,
@@ -380,7 +375,7 @@ impl FileDiffStore {
                         },
                     );
                 } else {
-                    self.set(activity_id, DiffState::Failed { revision, error });
+                    self.set(activity_id, DiffState::Failed { revision });
                 }
                 None
             }
@@ -388,7 +383,9 @@ impl FileDiffStore {
     }
 
     /// Drops cached entries whose Activity's summary revision moved (or
-    /// disappeared), and asks again for any that is currently displayed.
+    /// disappeared), and requests diffs for every settled File Change that is
+    /// currently displayed and has kept patches not yet held at its current
+    /// revision.
     pub(crate) fn reconcile_summaries(
         &mut self,
         session: &SessionReference,
@@ -396,9 +393,7 @@ impl FileDiffStore {
         is_displayed: impl Fn(ActivityId) -> bool,
         unreachable_remote: Option<&str>,
     ) -> Vec<FileChangeDiffRequest> {
-        if self.session.as_ref() != Some(session) {
-            return Vec::new();
-        }
+        let same_session = self.session.as_ref() == Some(session);
         let mut requests = Vec::new();
         for activity in &snapshot.activities {
             let Activity::FileChange {
@@ -410,21 +405,24 @@ impl FileDiffStore {
             else {
                 continue;
             };
-            let current_rev = diff_summary.as_ref().map(|s| s.revision);
-            let stale = self.entries.get(id).is_some_and(|entry| {
-                !entry.state.is_answered_empty() && entry.state.revision() != current_rev
-            });
-            if stale {
-                self.entries.remove(id);
-                self.bump();
-                if *status != ActivityStatus::Active
-                    && is_displayed(*id)
-                    && let Some(summary) = diff_summary
-                    && let Some(request) =
-                        self.request(session, *id, summary, unreachable_remote, false)
-                {
-                    requests.push(request);
+            if same_session {
+                let current_rev = diff_summary.as_ref().map(|s| s.revision);
+                let stale = self.entries.get(id).is_some_and(|entry| {
+                    !entry.state.is_answered_empty() && entry.state.revision() != current_rev
+                });
+                if stale {
+                    self.entries.remove(id);
+                    self.bump();
                 }
+            }
+            if *status != ActivityStatus::Active
+                && is_displayed(*id)
+                && let Some(summary) = diff_summary
+                && summary_has_kept(summary)
+                && let Some(request) =
+                    self.request(session, *id, summary, unreachable_remote, false)
+            {
+                requests.push(request);
             }
         }
         requests
@@ -517,13 +515,11 @@ impl FileDiffStore {
                     }
                 } else if diffs.revision == summary.revision {
                     FileChangeDiffReading::Ready(slots_for(changes, summary, &diffs.files))
-                } else if let Some(remote) = unreachable_remote {
-                    FileChangeDiffReading::Unreachable { remote }
                 } else {
-                    FileChangeDiffReading::Loading
+                    waiting_or_loading(unreachable_remote)
                 }
             }
-            Some(DiffState::Failed { revision, .. }) if *revision == summary.revision => {
+            Some(DiffState::Failed { revision }) if *revision == summary.revision => {
                 if let Some(remote) = unreachable_remote {
                     FileChangeDiffReading::Unreachable { remote }
                 } else {
@@ -535,46 +531,17 @@ impl FileDiffStore {
                     remote: remote.as_str(),
                 }
             }
-            Some(DiffState::Loading { .. }) | None => {
-                if let Some(remote) = unreachable_remote {
-                    FileChangeDiffReading::Unreachable { remote }
-                } else {
-                    FileChangeDiffReading::Loading
-                }
-            }
-            Some(DiffState::Failed { .. }) => {
-                if let Some(remote) = unreachable_remote {
-                    FileChangeDiffReading::Unreachable { remote }
-                } else {
-                    FileChangeDiffReading::Loading
-                }
+            Some(DiffState::Loading { .. } | DiffState::Failed { .. }) | None => {
+                waiting_or_loading(unreachable_remote)
             }
         }
     }
+}
 
-    /// Seeds a fetched diff directly into the store for a scene or test with
-    /// no Server behind it.
-    pub(crate) fn seed(
-        &mut self,
-        session: &SessionReference,
-        activity_id: ActivityId,
-        diffs: FileChangeDiffs,
-    ) {
-        self.ensure_session(session);
-        self.set(activity_id, DiffState::Loaded(diffs));
-    }
-
-    /// Seeds a failure directly into the store for a scene or test with no
-    /// Server behind it.
-    pub(crate) fn seed_failure(
-        &mut self,
-        session: &SessionReference,
-        activity_id: ActivityId,
-        revision: u32,
-        error: String,
-    ) {
-        self.ensure_session(session);
-        self.set(activity_id, DiffState::Failed { revision, error });
+fn waiting_or_loading(unreachable_remote: Option<&str>) -> FileChangeDiffReading<'_> {
+    match unreachable_remote {
+        Some(remote) => FileChangeDiffReading::Unreachable { remote },
+        None => FileChangeDiffReading::Loading,
     }
 }
 

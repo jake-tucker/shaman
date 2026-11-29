@@ -313,7 +313,7 @@ fn transcript(
                 };
                 let key = row.key.to_string();
                 let fold_run = matches!(row.key, RowKey::FoldRun(_));
-                if window.row_has_inline_diff(at) {
+                let build = || {
                     window
                         .model
                         .read_transcript_row(at, |units| {
@@ -324,19 +324,11 @@ fn transcript(
                             }
                         })
                         .unwrap_or_else(el)
+                };
+                if window.row_has_inline_diff(at) {
+                    build()
                 } else {
-                    memo(key.clone(), (row.revision, version), || {
-                        window
-                            .model
-                            .read_transcript_row(at, |units| {
-                                if fold_run {
-                                    fold_run_row(&key, units, &drawing, window)
-                                } else {
-                                    drawn_row(&key, units, &drawing, window)
-                                }
-                            })
-                            .unwrap_or_else(el)
-                    })
+                    memo(key.clone(), (row.revision, version), build)
                 }
             },
         )
@@ -912,7 +904,7 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
         }
         return drawn;
     };
-    let opening = Opening::of(activity, step, &drawing.workspace);
+    let opening = Opening::of(activity, step);
     let open = opening != Opening::Shut;
     let activity_id = activity.id();
     let line_button = k
@@ -1040,7 +1032,7 @@ fn opened(
             }
             opened.child(code_block)
         }
-        Opening::FileChangeDiff(_) => {
+        Opening::FileChangeDiff => {
             let body = diff_sheet::inline_view(window, key, activity, &drawing.workspace, k)?;
             opened.child(body)
         }

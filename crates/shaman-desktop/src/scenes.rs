@@ -189,23 +189,22 @@ pub(crate) const SCENES: &[Scene] = &[
             .map(shaman_protocol::Activity::id)
             .collect::<Vec<_>>();
         w.press_group(work[0], true);
-        fixtures::seed_edit_diff(w, work[2], "src/transcript.rs");
-        for activity in work {
+        for &activity in &work {
             w.open_further(activity);
         }
-        w.sync_diffs();
+        fixtures::deliver_edit_diff(w, work[2], "src/transcript.rs");
     }),
     // The Diff Sheet modal open on the worked Turn's edit in side-by-side layout.
     ("diff-sheet", |w| {
         let edit = worked_edit(w);
-        fixtures::seed_edit_diff(w, edit, "src/transcript.rs");
         w.open_diff_sheet(edit);
+        fixtures::deliver_edit_diff(w, edit, "src/transcript.rs");
     }),
     // The Diff Sheet modal switched to unified layout.
     ("diff-sheet-unified", |w| {
         let edit = worked_edit(w);
-        fixtures::seed_edit_diff(w, edit, "src/transcript.rs");
         w.open_diff_sheet(edit);
+        fixtures::deliver_edit_diff(w, edit, "src/transcript.rs");
         w.set_diff_sheet_layout(shaman_client_model::file_diffs::DiffLayout::Unified);
     }),
     // The Diff Sheet modal on a File Change whose patch was too large to keep.
@@ -250,9 +249,19 @@ pub(crate) const SCENES: &[Scene] = &[
     ("diff-sheet-failed", |w| {
         let edit = worked_edit(w);
         w.open_diff_sheet(edit);
-        w.model
-            .seed_file_change_diff_failure(edit, 1, "timed out reading diff");
-        w.sync_diffs();
+        if let Some(session) = w.model.open().reference().cloned() {
+            let _ = w.model.apply(ClientEvent::FileChangeDiffsRead {
+                session,
+                activity_id: edit,
+                revision: 1,
+                result: Err(
+                    shaman_client_model::file_diffs::FileChangeDiffFailure::Failed(
+                        "timed out reading diff".to_owned(),
+                    ),
+                ),
+            });
+            w.sync_diffs();
+        }
     }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.

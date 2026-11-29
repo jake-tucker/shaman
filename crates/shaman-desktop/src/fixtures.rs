@@ -405,19 +405,25 @@ pub(crate) fn edit_patch(file: &str) -> String {
     )
 }
 
-/// Seeds the fixtures' patch for `file` into `window`'s model for `activity_id` and syncs the window's diff views.
-pub(crate) fn seed_edit_diff(window: &mut Window, activity_id: ActivityId, file: &str) {
+/// Delivers the fixtures' patch for `file` to `window`'s model for `activity_id` as a
+/// [`ClientEvent::FileChangeDiffsRead`] answer and syncs the window's diff views.
+pub(crate) fn deliver_edit_diff(window: &mut Window, activity_id: ActivityId, file: &str) {
+    let Some(session) = window.model.open().reference().cloned() else {
+        return;
+    };
     let path = workspace().join(file);
-    window.model.seed_file_change_diffs(
+    let _ = window.model.apply(ClientEvent::FileChangeDiffsRead {
+        session,
         activity_id,
-        FileChangeDiffs {
+        revision: 1,
+        result: Ok(FileChangeDiffs {
             revision: 1,
             files: vec![FileDiff {
                 path,
                 patch: edit_patch(file),
             }],
-        },
-    );
+        }),
+    });
     window.sync_diffs();
 }
 

@@ -187,11 +187,7 @@ fn a_commands_output_is_drawn_in_its_colours_and_without_its_escapes() {
     // drawn text, so the spans are read from the one function the view draws them with.
     let styles = styles(rt.state.theme, crate::theme::Form::Light);
     let drawing = drawing_in(&styles);
-    let Opening::Output(output) = Opening::of(
-        &snapshot.activities[0],
-        FoldStep::Peek,
-        &fixtures::workspace(),
-    ) else {
+    let Opening::Output(output) = Opening::of(&snapshot.activities[0], FoldStep::Peek) else {
         panic!("its output");
     };
     let (content, spans) = painted(&output.shown().lines, &drawing);
@@ -365,9 +361,10 @@ fn a_file_read_opens_onto_the_file_it_read_and_a_file_change_onto_its_paths() {
     assert!(!drawn(&rt, &opened_key(&key)));
 
     let key = activity_key(edit);
-    rt.update(|window, _| fixtures::seed_edit_diff(window, edit, "src/transcript.rs"));
     settle(&mut rt);
     press(&mut rt, &line_key(&key));
+    rt.update(|window, _| fixtures::deliver_edit_diff(window, edit, "src/transcript.rs"));
+    settle(&mut rt);
     assert!(
         drawn(&rt, &format!("{key}-diff")),
         "the edit opens onto its unified diff under its row"

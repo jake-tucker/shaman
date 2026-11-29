@@ -47,6 +47,10 @@ fn activity_key(activity_id: ActivityId) -> String {
     UnitKey::Activity(activity_id).to_string()
 }
 
+fn rel(path: &str) -> String {
+    transcript_path(&fixtures::workspace().join(path), &fixtures::workspace())
+}
+
 fn settle(rt: &mut Runtime<Window>) {
     rt.settle_all();
     rt.frame(0.0);
@@ -216,7 +220,7 @@ fn a_file_change_with_a_kept_diff_opens_under_its_row_and_has_a_second_way_into_
     );
     assert_eq!(
         rt.state.inline_diff_state(edit_id).files()[0].path(),
-        "src/transcript.rs",
+        rel("src/transcript.rs"),
         "paths are relativized to the Session's Workspace"
     );
 
@@ -307,7 +311,7 @@ fn a_file_change_with_no_diff_shows_its_paths_alone_and_does_not_open_and_too_la
     assert!(find(&rt, &sheet_button_key(&multi_key)).is_none());
     let paths_text = text_of(&rt, &format!("{multi_key}-paths"));
     assert!(
-        paths_text.contains("src/one.rs") && paths_text.contains("src/two.rs"),
+        paths_text.contains(&rel("src/one.rs")) && paths_text.contains(&rel("src/two.rs")),
         "all touched paths are shown directly: {paths_text:?}"
     );
 
@@ -397,7 +401,7 @@ fn a_working_file_change_shows_its_paths_and_no_growing_diff() {
     assert_eq!(element(&rt, &line_key(&key)).role, "group");
     assert!(find(&rt, &sheet_button_key(&key)).is_none());
     let paths = text_of(&rt, &format!("{key}-paths"));
-    assert!(paths.contains("src/a.rs") && paths.contains("src/b.rs"));
+    assert!(paths.contains(&rel("src/a.rs")) && paths.contains(&rel("src/b.rs")));
 
     press(&mut rt, &line_key(&key));
     assert!(find(&rt, &opened_key(&key)).is_none());
@@ -608,24 +612,36 @@ fn diff_sheet_keyboard_steps_side_list_pages_diff_reaches_layout_switch_by_tab_a
         ]
     });
     let (read_id, cmd_id, edit_id) = (ids[0], ids[1], ids[2]);
-    let (mut rt, _replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
 
-    // Seed a long diff so PageDown/PageUp visibly scroll the diff viewport.
-    rt.update(move |window, _| {
+    // Ensure the composer holds focus before opening the Diff Sheet so we verify focus returns
+    // cleanly on close (spec E10).
+    rt.update(|window, _| {
         window.platform = Platform::Mac;
-        window.model.seed_file_change_diffs(
-            edit_id,
-            FileChangeDiffs {
-                revision: 1,
-                files: vec![FileDiff {
-                    path: fixtures::workspace().join("src/long.rs"),
-                    patch: long_patch("src/long.rs", 220),
-                }],
-            },
-        );
-        window.open_diff_sheet(edit_id);
-        window.sync_diffs();
+        window.composer.focused = true;
     });
+    settle(&mut rt);
+    assert!(
+        element(&rt, "composer").focused,
+        "composer holds focus before opening the Diff Sheet"
+    );
+
+    // Open the Diff Sheet via its button and deliver a long diff so PageDown/PageUp scroll it.
+    let edit_key = activity_key(edit_id);
+    press(&mut rt, &sheet_button_key(&edit_key));
+    let requests = diff_requests(&mut replies);
+    assert_eq!(requests.len(), 1);
+    hand_diffs(
+        &mut rt,
+        &requests[0],
+        Ok(FileChangeDiffs {
+            revision: 1,
+            files: vec![FileDiff {
+                path: fixtures::workspace().join("src/long.rs"),
+                patch: long_patch("src/long.rs", 220),
+            }],
+        }),
+    );
     settle(&mut rt);
 
     // 1. Side list holds the keys on open.
@@ -729,12 +745,310 @@ fn diff_sheet_keyboard_steps_side_list_pages_diff_reaches_layout_switch_by_tab_a
     );
     assert_eq!(rt.state.sheet_diff_state().mode(), DiffMode::Unified);
 
-    // 5. Esc shuts the Diff Sheet.
+    // 5. Esc shuts the Diff Sheet and returns keyboard focus to the composer.
     send_key(&mut rt, Key::Escape, BARE);
     settle(&mut rt);
     assert!(rt.state.model.diff_sheet().is_none());
     assert!(find(&rt, DIFF_SHEET_KEY).is_none());
+    assert!(
+        element(&rt, "composer").focused,
+        "closing the Diff Sheet with Esc returns focus to the composer"
+    );
+
+    // Reopening and closing via the header close button also returns focus to the composer.
+    press(&mut rt, &sheet_button_key(&edit_key));
+    settle(&mut rt);
+    assert!(element(&rt, DIFF_SHEET_LIST_KEY).focused);
+    press(&mut rt, DIFF_SHEET_CLOSE_KEY);
+    settle(&mut rt);
+    assert!(find(&rt, DIFF_SHEET_KEY).is_none());
+    assert!(
+        element(&rt, "composer").focused,
+        "closing the Diff Sheet via its close button returns focus to the composer"
+    );
     let _ = said_by(&rt, "window");
+}
+
+#[test]
+fn reconcile_in_window_fetches_diffs_on_expanded_posture_switch_back_and_active_completion() {
+    let (mut snapshot, _, ids) = active_turn_with_activities(|turn| {
+        let settled = fixtures::edit(turn, "src/settled.rs");
+        let active = Activity::FileChange {
+            id: ActivityId::new(),
+            turn_id: turn,
+            status: ActivityStatus::Active,
+            changes: vec![FileChange::Update {
+                path: fixtures::workspace().join("src/working.rs"),
+                moved_to: None,
+            }],
+            diff_summary: Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![FileDiffSummary::kept(
+                    fixtures::workspace().join("src/working.rs"),
+                    2,
+                    1,
+                )],
+            }),
+        };
+        vec![settled, active]
+    });
+    let (settled_id, active_id) = (ids[0], ids[1]);
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    land(
+        &mut rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+            settings.transcript.default_fold_posture = shaman_protocol::FoldPosture::Expanded;
+        }),
+    );
+    let _ = asked(&mut replies);
+
+    // Attach under expanded posture -> settled File Change fetches immediately.
+    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    let _ = asked(&mut replies);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference.clone(),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut rt);
+    let initial = diff_requests(&mut replies);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].activity_id, settled_id);
+
+    // Active File Change completes -> fetches automatically under expanded posture.
+    snapshot.revision = SessionRevision(2);
+    if let Activity::FileChange { status, .. } = &mut snapshot.activities[1] {
+        *status = ActivityStatus::Completed;
+    }
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(snapshot.clone()))),
+    );
+    settle(&mut rt);
+    let completed = diff_requests(&mut replies);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].activity_id, active_id);
+
+    // Switch to Session B and back to Session A -> expanded File Changes refetch on re-attach.
+    let other_session = fixtures::session();
+    let other_snap = fixtures::snapshot(&other_session, "Other");
+    let other_ref = SessionReference::new(Outlook::Local, other_session.id);
+    rt.update({
+        let other_ref = other_ref.clone();
+        move |window, _| window.open_session(other_ref)
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: other_ref,
+            snapshot: Box::new(other_snap),
+        },
+    );
+    let _ = asked(&mut replies);
+
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    let _ = asked(&mut replies);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut rt);
+    let refetched: Vec<ActivityId> = diff_requests(&mut replies)
+        .into_iter()
+        .map(|req| req.activity_id)
+        .collect();
+    assert_eq!(refetched, vec![settled_id, active_id]);
+}
+
+#[test]
+fn mixed_kept_and_paths_only_file_change_renders_both_inline_and_in_diff_sheet() {
+    let (snapshot, _, ids) = active_turn_with_activities(|turn| {
+        vec![Activity::FileChange {
+            id: ActivityId::new(),
+            turn_id: turn,
+            status: ActivityStatus::Completed,
+            changes: vec![
+                FileChange::Update {
+                    path: fixtures::workspace().join("src/transcript.rs"),
+                    moved_to: None,
+                },
+                FileChange::Add {
+                    path: fixtures::workspace().join("src/empty.txt"),
+                },
+            ],
+            // Only src/transcript.rs has a kept diff; src/empty.txt is paths-only.
+            diff_summary: Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![FileDiffSummary::kept(
+                    fixtures::workspace().join("src/transcript.rs"),
+                    2,
+                    1,
+                )],
+            }),
+        }]
+    });
+    let edit_id = ids[0];
+    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let key = activity_key(edit_id);
+
+    press(&mut rt, &line_key(&key));
+    let requests = diff_requests(&mut replies);
+    assert_eq!(requests.len(), 1);
+    hand_diffs(
+        &mut rt,
+        &requests[0],
+        Ok(FileChangeDiffs {
+            revision: 1,
+            files: vec![FileDiff {
+                path: fixtures::workspace().join("src/transcript.rs"),
+                patch: fixtures::edit_patch("src/transcript.rs"),
+            }],
+        }),
+    );
+    settle(&mut rt);
+
+    assert!(find(&rt, &format!("{key}-diff")).is_some());
+    assert!(
+        text_of(&rt, &format!("{key}-paths-only")).contains(&rel("src/empty.txt")),
+        "inline view renders paths-only files beside the kept diff"
+    );
+
+    press(&mut rt, &sheet_button_key(&key));
+    settle(&mut rt);
+    assert!(find(&rt, DIFF_SHEET_DIFF_KEY).is_some());
+    assert!(
+        text_of(&rt, "diff-sheet-paths-only").contains(&rel("src/empty.txt")),
+        "Diff Sheet renders paths-only files beside the kept diff"
+    );
+}
+
+#[test]
+fn too_large_only_file_change_updates_when_summary_revision_changes() {
+    let (mut snapshot, _, ids) = active_turn_with_activities(|turn| {
+        vec![fixtures::edit_too_large(turn, "src/first_big.rs")]
+    });
+    let edit_id = ids[0];
+    let (mut rt, _replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let key = activity_key(edit_id);
+
+    press(&mut rt, &line_key(&key));
+    settle(&mut rt);
+    assert!(
+        text_of(&rt, &format!("{key}-too-large-0")).contains(&rel("src/first_big.rs")),
+        "rev 1 shows first_big.rs"
+    );
+
+    // Update summary revision to rev 2 with a second too-large file; cached PreparedDiff must rebuild.
+    snapshot.revision = SessionRevision(2);
+    if let Activity::FileChange {
+        changes,
+        diff_summary,
+        ..
+    } = &mut snapshot.activities[0]
+    {
+        changes.push(FileChange::Update {
+            path: fixtures::workspace().join("src/second_big.rs"),
+            moved_to: None,
+        });
+        *diff_summary = Some(FileChangeDiffSummary {
+            revision: 2,
+            files: vec![
+                FileDiffSummary::not_kept_because(
+                    fixtures::workspace().join("src/first_big.rs"),
+                    812,
+                    340,
+                    shaman_protocol::DiffNotKept::TooLarge,
+                ),
+                FileDiffSummary::not_kept_because(
+                    fixtures::workspace().join("src/second_big.rs"),
+                    900,
+                    100,
+                    shaman_protocol::DiffNotKept::TooLarge,
+                ),
+            ],
+        });
+    }
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(snapshot))),
+    );
+    settle(&mut rt);
+    assert!(
+        text_of(&rt, &format!("{key}-too-large-1")).contains(&rel("src/second_big.rs")),
+        "rev 2 rebuilds prepared.too_large with second_big.rs"
+    );
+}
+
+#[test]
+fn prepare_slots_enforces_one_mib_file_change_cap_while_keeping_later_small_files() {
+    let ws = fixtures::workspace();
+    let make_patch = |name: &str, body_len: usize| -> String {
+        let path = ws.join(name);
+        let header = path.to_string_lossy().replace('\\', "/");
+        format!(
+            "--- a/{header}\n+++ b/{header}\n@@ -0,0 +1,1 @@\n+{}\n",
+            "x".repeat(body_len)
+        )
+    };
+
+    // Five ~250 KiB files (each under 256 KiB): first four total ~1000 KiB <= 1 MiB and parse;
+    // the fifth would exceed 1 MiB so it lands in `too_large`; a small sixth file still fits.
+    let names = ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs", "f6.rs"];
+    let patches = [
+        make_patch(names[0], 250 * 1024),
+        make_patch(names[1], 250 * 1024),
+        make_patch(names[2], 250 * 1024),
+        make_patch(names[3], 250 * 1024),
+        make_patch(names[4], 250 * 1024),
+        make_patch(names[5], 128),
+    ];
+    let changes: Vec<FileChange> = names
+        .iter()
+        .map(|name| FileChange::Add {
+            path: ws.join(name),
+        })
+        .collect();
+    let summaries: Vec<FileDiffSummary> = names
+        .iter()
+        .map(|name| FileDiffSummary::kept(ws.join(name), 1, 0))
+        .collect();
+    let slots: Vec<FileDiffSlot<'_>> = (0..6)
+        .map(|i| FileDiffSlot::Kept {
+            change: &changes[i],
+            summary: &summaries[i],
+            patch: &patches[i],
+        })
+        .collect();
+
+    let prepared = prepare_slots(&slots, &ws, DiffMode::Unified);
+    let parsed_paths: Vec<&str> = prepared.state.files().iter().map(|f| f.path()).collect();
+    assert_eq!(
+        parsed_paths,
+        vec![
+            rel("f1.rs"),
+            rel("f2.rs"),
+            rel("f3.rs"),
+            rel("f4.rs"),
+            rel("f6.rs"),
+        ],
+        "first four ~250 KiB files and the small sixth file parse under the 1 MiB cap"
+    );
+    assert_eq!(prepared.too_large.len(), 1);
+    assert_eq!(prepared.too_large[0].path, ws.join("f5.rs"));
 }
 
 // ---- Acceptance criterion 8: Each Provider's captured diff under the Server's header ----

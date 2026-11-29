@@ -192,6 +192,7 @@ impl ClientModel {
             }
             ManagedEvent::SettingsSnapshot(snapshot) => {
                 news.diagnostics = Some(self.take_settings(snapshot.clone()));
+                news.file_change_diffs = self.reconcile_file_change_diffs();
             }
             ManagedEvent::SessionDeleted(deleted) => {
                 news.take_ending(self.session_missing(deleted.session_id));

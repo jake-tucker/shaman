@@ -242,8 +242,9 @@ impl ClientModel {
     }
 
     /// Reconciles cached File Change diffs against the open Session's latest
-    /// snapshot: drops any whose summary revision moved, and asks again for
-    /// any that is currently open in place or selected in the Diff Sheet.
+    /// snapshot: drops any whose summary revision moved, and requests diffs
+    /// for every settled File Change that is currently displayed (open in
+    /// place or selected in the Diff Sheet).
     pub(crate) fn reconcile_file_change_diffs(&mut self) -> Vec<FileChangeDiffRequest> {
         let (Some(session), Some(snapshot)) = (self.open.reference(), self.open.snapshot()) else {
             return Vec::new();
@@ -252,6 +253,9 @@ impl ClientModel {
         let unreachable = self.open_session_unreachable_remote().map(str::to_owned);
         let sheet_selected = self.diff_sheet.as_ref().map(|sheet| sheet.selected);
         let view = self.views.get(&session);
+        let default_folds = crate::transcript::TranscriptFolds::opening_at(
+            self.settings.transcript.default_fold_posture,
+        );
         let is_displayed = |activity_id: ActivityId| {
             if sheet_selected == Some(activity_id) {
                 return true;
@@ -263,11 +267,13 @@ impl ClientModel {
             else {
                 return false;
             };
-            view.is_some_and(|view| {
-                view.read(|folds, _, _| {
-                    crate::transcript::resolved_fold_step(folds, activity) == FoldStep::Expanded
-                })
-            })
+            let step = match view {
+                Some(view) => {
+                    view.read(|folds, _, _| crate::transcript::resolved_fold_step(folds, activity))
+                }
+                None => crate::transcript::resolved_fold_step(&default_folds, activity),
+            };
+            step == FoldStep::Expanded
         };
         self.file_diffs.reconcile_summaries(
             &session,
@@ -296,28 +302,6 @@ impl ClientModel {
     pub(crate) fn clear_file_change_diffs(&mut self) {
         self.file_diffs.clear();
         self.diff_sheet = None;
-    }
-
-    /// Seeds a fetched diff directly into the open Session's store, for a
-    /// scene or test with no Server behind it.
-    pub fn seed_file_change_diffs(&mut self, activity_id: ActivityId, diffs: FileChangeDiffs) {
-        if let Some(session) = self.open.reference().cloned() {
-            self.file_diffs.seed(&session, activity_id, diffs);
-        }
-    }
-
-    /// Seeds a diff fetch failure directly into the open Session's store, for
-    /// a scene or test with no Server behind it.
-    pub fn seed_file_change_diff_failure(
-        &mut self,
-        activity_id: ActivityId,
-        revision: u32,
-        error: impl Into<String>,
-    ) {
-        if let Some(session) = self.open.reference().cloned() {
-            self.file_diffs
-                .seed_failure(&session, activity_id, revision, error.into());
-        }
     }
 }
 

@@ -51,12 +51,12 @@ pub enum Opening<'a> {
     /// A file a command or a Tool Call read, whole.
     FileRead(ShownRead<'a>),
     /// A File Change whose summary says a diff was kept (or was too large to
-    /// show): drawn as Rune's unified diff in place, with its paths beside.
-    FileChangeDiff(Vec<ChangedPath>),
+    /// show): opens in place onto its diff.
+    FileChangeDiff,
 }
 
 impl<'a> Opening<'a> {
-    /// What `activity` opens onto at `step`, naming a path from `workspace`.
+    /// What `activity` opens onto at `step`.
     ///
     /// A command and a Tool Call open in stages, as their Fold does: the last
     /// [`PEEK_TAIL`] of their output at the Peek, all of it expanded. One
@@ -64,7 +64,7 @@ impl<'a> Opening<'a> {
     /// and all of it once the reader opens it. One that read a file, as its
     /// Provider says, opens once onto that file, and a settled File Change
     /// with a diff (or a file too large to show) once onto its diff.
-    pub fn of(activity: &'a Activity, step: FoldStep, workspace: &Path) -> Self {
+    pub fn of(activity: &'a Activity, step: FoldStep) -> Self {
         if step == FoldStep::Folded {
             return Self::Shut;
         }
@@ -99,15 +99,10 @@ impl<'a> Opening<'a> {
                     truncated: *output_truncated,
                 })
             }
-            Activity::FileChange { changes, .. }
+            Activity::FileChange { .. }
                 if step == FoldStep::Expanded && activity_can_open_diff(activity) =>
             {
-                Self::FileChangeDiff(
-                    changes
-                        .iter()
-                        .map(|change| ChangedPath::of(change, workspace))
-                        .collect(),
-                )
+                Self::FileChangeDiff
             }
             _ => Self::Shut,
         }
@@ -479,16 +474,13 @@ mod tests {
     #[test]
     fn a_command_opens_onto_the_tail_of_its_output_then_all_of_it() {
         let ran = command(ActivityStatus::Completed, 10);
-        assert_eq!(
-            Opening::of(&ran, FoldStep::Folded, &workspace()),
-            Opening::Shut
-        );
-        let peek = Opening::of(&ran, FoldStep::Peek, &workspace());
+        assert_eq!(Opening::of(&ran, FoldStep::Folded), Opening::Shut);
+        let peek = Opening::of(&ran, FoldStep::Peek);
         assert_eq!(
             shown(&peek),
             (4, (5..=10).map(|n| format!("line {n}")).collect())
         );
-        let all = Opening::of(&ran, FoldStep::Expanded, &workspace());
+        let all = Opening::of(&ran, FoldStep::Expanded);
         assert_eq!(shown(&all).0, 0);
         assert_eq!(shown(&all).1.len(), 10);
         assert_eq!(earlier_lines(4), "4 earlier lines");
@@ -508,15 +500,10 @@ mod tests {
     fn a_running_command_grows_into_its_live_tail_and_opens_at_once() {
         let running = command(ActivityStatus::Active, 5);
         assert_eq!(
-            shown(&Opening::of(&running, FoldStep::Peek, &workspace())),
+            shown(&Opening::of(&running, FoldStep::Peek)),
             (2, vec!["line 3".into(), "line 4".into(), "line 5".into()])
         );
-        assert_eq!(
-            shown(&Opening::of(&running, FoldStep::Expanded, &workspace()))
-                .1
-                .len(),
-            5
-        );
+        assert_eq!(shown(&Opening::of(&running, FoldStep::Expanded)).1.len(), 5);
         assert_eq!(
             Opening::disclosure(&running, FoldStep::Peek),
             Some(FoldDisclosure::Binary { folded: true })
@@ -529,7 +516,7 @@ mod tests {
         if let Activity::Command { output, .. } = &mut ran {
             *output = format!("\x1b[32m{}", "ok\n".repeat(8));
         }
-        let Opening::Output(output) = Opening::of(&ran, FoldStep::Peek, &workspace()) else {
+        let Opening::Output(output) = Opening::of(&ran, FoldStep::Peek) else {
             panic!("output");
         };
         let shown = output.shown();
@@ -542,16 +529,13 @@ mod tests {
     #[test]
     fn a_file_read_opens_once_onto_the_file_its_provider_says_it_read() {
         let read = reading("fn main() {}\n", ReadLayout::Plain);
-        let Opening::FileRead(shown) = Opening::of(&read, FoldStep::Expanded, &workspace()) else {
+        let Opening::FileRead(shown) = Opening::of(&read, FoldStep::Expanded) else {
             panic!("a file read");
         };
         assert_eq!(shown.path, Path::new("src/lib.rs"));
         assert_eq!(shown.code(), "fn main() {}");
         assert_eq!(shown.gutter(), None);
-        assert_eq!(
-            Opening::of(&read, FoldStep::Peek, &workspace()),
-            Opening::Shut
-        );
+        assert_eq!(Opening::of(&read, FoldStep::Peek), Opening::Shut);
         assert_eq!(
             Opening::disclosure(&read, FoldStep::Folded),
             Some(FoldDisclosure::Binary { folded: true })
@@ -608,7 +592,7 @@ mod tests {
                 "it opens as output does"
             );
             assert!(matches!(
-                Opening::of(&read, FoldStep::Peek, &workspace()),
+                Opening::of(&read, FoldStep::Peek),
                 Opening::Output(_)
             ));
         }
@@ -639,7 +623,7 @@ mod tests {
         };
         assert_eq!(Opening::disclosure(&without_diff, FoldStep::Folded), None);
         assert_eq!(
-            Opening::of(&without_diff, FoldStep::Expanded, &root),
+            Opening::of(&without_diff, FoldStep::Expanded),
             Opening::Shut,
             "a File Change with no diff does not open"
         );
@@ -656,7 +640,7 @@ mod tests {
         };
         assert_eq!(Opening::disclosure(&working, FoldStep::Folded), None);
         assert_eq!(
-            Opening::of(&working, FoldStep::Expanded, &root),
+            Opening::of(&working, FoldStep::Expanded),
             Opening::Shut,
             "a working File Change does not open onto a growing diff"
         );
@@ -665,7 +649,7 @@ mod tests {
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
-            changes,
+            changes: changes.clone(),
             diff_summary: Some(FileChangeDiffSummary {
                 revision: 1,
                 files: vec![
@@ -683,18 +667,21 @@ mod tests {
             Opening::disclosure(&with_diff, FoldStep::Folded),
             Some(FoldDisclosure::Binary { folded: true })
         );
-        let Opening::FileChangeDiff(paths) = Opening::of(&with_diff, FoldStep::Expanded, &root)
-        else {
-            panic!("file change diff");
-        };
         assert_eq!(
-            paths
+            Opening::of(&with_diff, FoldStep::Expanded),
+            Opening::FileChangeDiff
+        );
+        assert_eq!(
+            changes
                 .iter()
-                .map(|path| format!(
-                    "{} {}",
-                    path.change.action(ActivityStatus::Completed),
-                    path.path
-                ))
+                .map(|change| {
+                    let path = ChangedPath::of(change, &root);
+                    format!(
+                        "{} {}",
+                        path.change.action(ActivityStatus::Completed),
+                        path.path
+                    )
+                })
                 .collect::<Vec<_>>(),
             [
                 "Created new.rs",
@@ -706,9 +693,6 @@ mod tests {
             PathChange::Edit.action(ActivityStatus::Interrupted),
             "Stopped editing"
         );
-        assert_eq!(
-            Opening::of(&with_diff, FoldStep::Peek, &root),
-            Opening::Shut
-        );
+        assert_eq!(Opening::of(&with_diff, FoldStep::Peek), Opening::Shut);
     }
 }
