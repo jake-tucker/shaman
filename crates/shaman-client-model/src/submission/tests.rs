@@ -451,7 +451,7 @@ fn a_failed_preparation_refuses_the_claim_and_a_stale_attempt_answers_nothing() 
         ClientEvent::CheckoutPreparationFailed {
             attempt: PreparationAttempt::from_count(0),
             prompt_id,
-            error: "stale".to_owned(),
+            failure: crate::submission::PreparationFailure::other("stale"),
         },
     );
     assert!(!stale.answered);
@@ -462,7 +462,7 @@ fn a_failed_preparation_refuses_the_claim_and_a_stale_attempt_answers_nothing() 
         ClientEvent::CheckoutPreparationFailed {
             attempt,
             prompt_id,
-            error: "no git".to_owned(),
+            failure: crate::submission::PreparationFailure::other("no git"),
         },
     );
     assert!(failed.answered);

@@ -174,6 +174,28 @@ impl ProvisionalSession {
     }
 }
 
+/// Why a Worktree preparation's request failed outright.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparationFailure {
+    /// Why, in the words the reader is shown.
+    pub error: String,
+    /// Whether no Server was reached to answer it: the request was cut off
+    /// with this machine's own Server, which every request goes through,
+    /// rather than refused.
+    pub server_not_reached: bool,
+}
+
+impl PreparationFailure {
+    /// A preparation a Server refused, or that failed for `error` otherwise
+    /// than for want of a Server to reach.
+    pub fn other(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            server_not_reached: false,
+        }
+    }
+}
+
 /// A Prompt on its way: the draft it was written in, where it goes, and the
 /// Worktree preparation it waits on, where it does.
 #[derive(Clone, Debug)]

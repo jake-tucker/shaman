@@ -63,8 +63,11 @@ use crate::{
     draft::LeftBehind,
     events::{ManagedEvent, SessionEvent},
     keys::{Interrupted, Moment, QueuedPromptStep},
-    session::{SessionEventTaken, UpdateRefused},
-    submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
+    session::{AttachFailure, SessionEventTaken, UpdateRefused},
+    submission::{
+        CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
+        ProvisionalSession,
+    },
     view::{PressedUnit, Unfolding},
 };
 
@@ -91,7 +94,7 @@ pub enum ClientEvent {
         moment: Moment,
     },
     /// The route's Session could not be attached, as `0` says why.
-    SessionAttachFailed(crate::session::AttachFailure),
+    SessionAttachFailed(AttachFailure),
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -137,11 +140,12 @@ pub enum ClientEvent {
         prepared: Prepared,
         error: Option<String>,
     },
-    /// The preparation `attempt` for `prompt_id` failed outright.
+    /// The preparation `attempt` for `prompt_id` failed outright, as
+    /// `failure` says why.
     CheckoutPreparationFailed {
         attempt: PreparationAttempt,
         prompt_id: PromptId,
-        error: String,
+        failure: PreparationFailure,
     },
     /// The Session a creation this Client asked for made.
     SessionCreated {
@@ -609,8 +613,8 @@ impl ClientModel {
             ClientEvent::CheckoutPreparationFailed {
                 attempt,
                 prompt_id,
-                error,
-            } => self.take_preparation_failure(attempt, prompt_id, error),
+                failure,
+            } => self.take_preparation_failure(attempt, prompt_id, failure),
             ClientEvent::SessionCreated { snapshot, moment } => {
                 let claim = match self.take_created_session(&snapshot) {
                     CreationTaken::AnswersAnotherClaim => return Ok(Applied::default()),

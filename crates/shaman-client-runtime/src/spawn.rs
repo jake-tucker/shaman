@@ -11,11 +11,12 @@ use shaman_client_model::{
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
-    submission::PreparationAttempt,
+    session::AttachFailure,
+    submission::{PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_managed_client::{
-    Administration, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
+    Administration, NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
     SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
@@ -73,7 +74,7 @@ pub(crate) enum SubmissionResult {
         outlook: Outlook,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
-        error: String,
+        failure: PreparationFailure,
     },
     SessionCreated {
         outlook: Outlook,
@@ -158,7 +159,7 @@ pub(crate) enum ListingOrAttach {
     AttachFailed {
         reference: SessionReference,
         operation: AttachOperationId,
-        failure: shaman_client_model::session::AttachFailure,
+        failure: AttachFailure,
     },
 }
 
@@ -461,7 +462,14 @@ pub(crate) fn spawn_checkout_preparation(
                 outlook,
                 attempt,
                 prompt_id,
-                error: error.to_string(),
+                failure: PreparationFailure {
+                    // No Server was reached to answer it: this machine's
+                    // own, which every request goes through, was not there.
+                    server_not_reached: error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<NotReached>().is_some()),
+                    error: error.to_string(),
+                },
             },
         };
         let _ = arrivals.send(Arrival::Submission(result));
@@ -700,7 +708,7 @@ pub(crate) fn spawn_session_attach(
         .unwrap_or_else(|error| ListingOrAttach::AttachFailed {
             reference,
             operation,
-            failure: shaman_client_model::session::AttachFailure {
+            failure: AttachFailure {
                 // The Server says it holds no Session by this id.
                 session_not_found: error
                     .chain()

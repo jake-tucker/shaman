@@ -780,13 +780,13 @@ impl<C: Client> Runtime<C> {
                 outlook: answered,
                 attempt,
                 prompt_id,
-                error,
+                failure,
             } => {
                 self.judge(Judgment::Outlook(answered.clone()))?;
                 RuntimeEvent::CheckoutPreparationFailed {
                     attempt,
                     prompt_id,
-                    error,
+                    failure,
                 }
             }
             SubmissionResult::SessionCreated {

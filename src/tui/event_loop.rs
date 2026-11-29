@@ -1016,14 +1016,14 @@ impl RunLoop {
             RuntimeEvent::CheckoutPreparationFailed {
                 attempt,
                 prompt_id,
-                error,
+                failure,
             } => {
                 self.needs_redraw = true;
                 self.application
                     .handle_event(ApplicationEvent::CheckoutPreparationFailed {
                         attempt_id: super::state::preparation_attempt_id(attempt),
                         prompt_id,
-                        error,
+                        failure,
                     })?;
             }
             RuntimeEvent::SessionAttached {

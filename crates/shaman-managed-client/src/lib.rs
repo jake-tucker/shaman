@@ -51,8 +51,9 @@ pub use keeper::{KeeperTimings, keep_server};
 pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use shaman_client::{
-    RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent, SessionCommandTimings,
-    SessionCommands, SessionStreamError, SessionSubscription, SubagentTreeSubscription,
+    NotReached, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
+    SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
+    SubagentTreeSubscription,
 };
 // What the managed Client hands a Client is the model's input, which the model defines beneath anything that finds a
 // Server (ADR-0084); it is named here too, where a Client has always found it.

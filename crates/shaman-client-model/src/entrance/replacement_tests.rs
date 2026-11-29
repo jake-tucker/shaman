@@ -27,7 +27,7 @@ use crate::{
         turn, write,
     },
     keys::{ComposerMode, Moment},
-    submission::{PreparationAttempt, ProvisionalSession},
+    submission::{PreparationAttempt, PreparationFailure, ProvisionalSession},
 };
 
 /// A Session whose Turn works.
@@ -734,13 +734,33 @@ fn asked_again(
     }
 }
 
-fn fail(model: &mut ClientModel, attempt: PreparationAttempt, prompt_id: PromptId) -> Applied {
+/// The preparation `attempt` fails as `failure` says.
+fn failing(
+    model: &mut ClientModel,
+    attempt: PreparationAttempt,
+    prompt_id: PromptId,
+    failure: PreparationFailure,
+) -> Applied {
     apply(
         model,
         ClientEvent::CheckoutPreparationFailed {
             attempt,
             prompt_id,
-            error: "connection reset".to_owned(),
+            failure,
+        },
+    )
+}
+
+/// The preparation `attempt` is cut off with this machine's Server: no
+/// Server was reached to answer it.
+fn fail(model: &mut ClientModel, attempt: PreparationAttempt, prompt_id: PromptId) -> Applied {
+    failing(
+        model,
+        attempt,
+        prompt_id,
+        PreparationFailure {
+            error: "Shaman's server could not be reached".to_owned(),
+            server_not_reached: true,
         },
     )
 }
@@ -825,18 +845,50 @@ fn a_preparation_whose_answer_a_run_lost_is_asked_again_of_the_next_run() {
 }
 
 #[test]
-fn a_preparation_that_fails_while_its_server_answers_refuses_the_claim() {
+fn a_preparation_its_server_refuses_refuses_the_claim() {
     let mut model = model();
     own_server_answers(&mut model, SessionId::new());
     let (attempt, prompt_id, _) = preparing(&mut model);
 
-    let failed = fail(&mut model, attempt, prompt_id);
+    let failed = failing(
+        &mut model,
+        attempt,
+        prompt_id,
+        PreparationFailure::other("The directory is not a Repository"),
+    );
 
     assert!(failed.answered);
     assert!(
         model.provisional().is_some_and(ProvisionalSession::refused),
         "refused as any failure is, for Return to ask again"
     );
+}
+
+/// A preparation cut off with this machine's Server may fail before the
+/// Client hears that Server go, the managed client reading a build before
+/// it says so: it is held all the same, and asked again as a Server
+/// answers.
+#[test]
+fn a_preparation_cut_off_before_its_server_is_heard_to_go_is_asked_again() {
+    let mut model = model();
+    let instance = SessionId::new();
+    own_server_answers(&mut model, instance);
+    let (first, prompt_id, request) = preparing(&mut model);
+
+    let failed = fail(&mut model, first, prompt_id);
+    assert!(failed.released.is_none());
+    assert!(
+        model.provisional().is_some_and(|claim| !claim.refused()),
+        "held, not refused"
+    );
+    lose_own_server(&mut model);
+    let applied = own_server_answers(&mut model, instance);
+
+    let (attempt, asked_for, asked) =
+        asked_again(&applied).expect("the preparation is asked again");
+    assert_ne!(attempt, first);
+    assert_eq!(asked_for, prompt_id);
+    assert_eq!(asked, request);
 }
 
 /// A model turned toward `studio`, which answers, its own Server having

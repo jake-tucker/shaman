@@ -86,7 +86,7 @@ pub use serve_overlay::ServeRequest;
 pub use shaman_client_model::listing::{
     EverywhereListRequest, SessionListRequest, SessionListScope, SessionListSurface,
 };
-pub use shaman_client_model::session::AttachFailure;
+pub use shaman_client_model::{session::AttachFailure, submission::PreparationFailure};
 pub use state::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, ModelListRequest,
     ScrollDirection, SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest,

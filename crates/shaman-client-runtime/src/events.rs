@@ -7,7 +7,8 @@ use shaman_client_model::{
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
-    submission::PreparationAttempt,
+    session::AttachFailure,
+    submission::{PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_protocol::{
@@ -143,10 +144,12 @@ pub enum RuntimeEvent {
         prompt_id: PromptId,
         result: Box<PrepareCheckoutResult>,
     },
+    /// The preparation `attempt` for `prompt_id` failed outright, as
+    /// `failure` says why.
     CheckoutPreparationFailed {
         attempt: PreparationAttempt,
         prompt_id: PromptId,
-        error: String,
+        failure: PreparationFailure,
     },
     /// The Session an attach asked for, as its Server answered, while that
     /// attach is still the one awaited. Its stream is adopted where the
@@ -158,7 +161,7 @@ pub enum RuntimeEvent {
     /// The attach asked for failed, as `failure` says why.
     SessionAttachFailed {
         reference: SessionReference,
-        failure: shaman_client_model::session::AttachFailure,
+        failure: AttachFailure,
     },
     SessionsListed {
         request: SessionListRequest,

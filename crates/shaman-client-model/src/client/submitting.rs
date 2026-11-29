@@ -16,8 +16,8 @@ use crate::{
     events::SessionEvent,
     session::SessionEventTaken,
     submission::{
-        CreationTaken, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession,
-        QueuedPrompt, SubmissionTarget, initial_prompt,
+        CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
+        ProvisionalSession, QueuedPrompt, SubmissionTarget, initial_prompt,
     },
     transcript::PendingPrompt,
 };
@@ -348,22 +348,27 @@ impl ClientModel {
         )
     }
 
-    /// Takes the failure of the preparation `attempt` for `prompt_id`. One
-    /// that failed while the Client's own Server, which every request goes
-    /// through, was away is held to be asked again once that Server
-    /// answers, whichever Server it was asked of: that one takes the
+    /// Takes the failure of the preparation `attempt` for `prompt_id`, as
+    /// `failure` says why. One cut off with the Client's own Server, which
+    /// every request goes through, is held to be asked again once that
+    /// Server answers, whichever Server it was asked of: that one takes the
     /// preparation up where it was left, and nothing is given back
-    /// meanwhile.
+    /// meanwhile. It was cut off where no Server was reached to answer it,
+    /// whether or not this Client has heard yet that its Server went, as its
+    /// failure may come first; or where it failed in any way while that
+    /// Server was away.
     pub(crate) fn take_preparation_failure(
         &mut self,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
-        error: String,
+        failure: PreparationFailure,
     ) -> Applied {
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
             return Applied::default();
         }
-        if self.own_server_away() && self.submissions.interrupt_preparation(Some(attempt)) {
+        if (failure.server_not_reached || self.own_server_away())
+            && self.submissions.interrupt_preparation(Some(attempt))
+        {
             return Applied {
                 answered: true,
                 ..Applied::default()
@@ -371,7 +376,7 @@ impl ClientModel {
         }
         Applied {
             answered: true,
-            released: self.refuse_creation(prompt_id, error, false),
+            released: self.refuse_creation(prompt_id, failure.error, false),
             ..Applied::default()
         }
     }

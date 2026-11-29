@@ -13,6 +13,7 @@ use crate::{
     draft::DraftKey,
     entrance::{Applied, ClientTransition},
     events::ManagedEvent,
+    session::AttachFailure,
     sidebar::SidebarListingScope,
     submission::ProvisionalSession,
 };
@@ -261,7 +262,7 @@ impl ClientModel {
     /// draft; and otherwise the route stands, saying why it could not load.
     pub(crate) fn take_attach_failure(
         &mut self,
-        failure: &crate::session::AttachFailure,
+        failure: &AttachFailure,
     ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
         let Some(route) = self.open.route().cloned() else {
             return (None, None);

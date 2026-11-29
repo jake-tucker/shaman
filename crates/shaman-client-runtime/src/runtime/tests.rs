@@ -80,7 +80,9 @@ fn preparation_failed(outlook: Outlook) -> Arrival {
         outlook,
         attempt: PreparationAttempt::from_count(1),
         prompt_id: PromptId::new(),
-        error: "the Worktree could not be made".to_owned(),
+        failure: shaman_client_model::submission::PreparationFailure::other(
+            "the Worktree could not be made",
+        ),
     })
 }
 

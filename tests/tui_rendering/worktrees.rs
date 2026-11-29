@@ -1999,7 +1999,7 @@ fn interrupted_preparation_failure_cannot_refuse_an_unchanged_retry() {
         app.handle_event(ApplicationEvent::CheckoutPreparationFailed {
             attempt_id: interrupted_attempt,
             prompt_id,
-            error: "old transport failure".to_owned(),
+            failure: shaman::tui::PreparationFailure::other("old transport failure"),
         })
         .unwrap(),
         ApplicationTransition::Continue
@@ -2044,7 +2044,7 @@ fn current_preparation_transport_failure_stays_in_the_provisional_retry_view() {
     app.handle_event(ApplicationEvent::CheckoutPreparationFailed {
         attempt_id,
         prompt_id,
-        error: "current transport failure".to_owned(),
+        failure: shaman::tui::PreparationFailure::other("current transport failure"),
     })
     .unwrap();
 

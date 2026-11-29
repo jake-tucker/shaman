@@ -33,7 +33,7 @@ use shaman_client_model::{
     keys::{InterruptTarget, Moment, QueuedPromptStep},
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
-    submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared},
+    submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared},
     view::{PressedUnit, SessionView, UnitPress},
 };
 
@@ -3912,10 +3912,12 @@ pub enum ApplicationEvent {
         prompt_id: PromptId,
         result: crate::protocol::PrepareCheckoutResult,
     },
+    /// The preparation `attempt_id` for `prompt_id` failed outright, as
+    /// `failure` says why.
     CheckoutPreparationFailed {
         attempt_id: uuid::Uuid,
         prompt_id: PromptId,
-        error: String,
+        failure: PreparationFailure,
     },
     SessionCreationFailed {
         prompt_id: PromptId,
@@ -6282,7 +6284,7 @@ impl Application {
             ApplicationEvent::CheckoutPreparationFailed {
                 attempt_id,
                 prompt_id,
-                error,
+                failure,
             } => {
                 let Some(attempt) = preparation_attempt(attempt_id) else {
                     return Ok(ApplicationTransition::Continue);
@@ -6292,7 +6294,7 @@ impl Application {
                     .apply_letting_go(ClientEvent::CheckoutPreparationFailed {
                         attempt,
                         prompt_id,
-                        error,
+                        failure,
                     });
                 if applied.answered {
                     self.state.note_claim_refused();
