@@ -82,7 +82,9 @@ Server on any Channel is attached to, started or replaced.
 To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. What a scene's Server would
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
-`open`); `sessions` and `transcript` are the first window's scenes. The OS's form (light or dark) is
+`open`); `sessions` and `transcript` are the first window's scenes, and each layout of the panes is one (`landing`,
+`band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
+open with its header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
@@ -100,7 +102,12 @@ exe="$target/debug/shaman-desktop"
 "$exe" --snap out.png --scene windows --theme dark --scale 2   # one picture, 2560 by 1600 pixels
 "$exe" --snap out.png --scene mac --theme light --size 960x720  # another size, in points
 "$exe" --tree tree.json --scene linux                   # every element: key, role, label, text, rect, colours
+"$exe" --snap out.png --scene mac --size 760x800 --settle  # the panes given way to a narrow window
 ```
+
+How the panes give way to a window short of room is not a scene's but the window's size's: the panes are fitted to the
+window as it is laid out, which a picture takes only with `--settle` (`--size 1000x800` closes the Aside, `--size
+760x800` the Sidebar too).
 
 A picture needs a GPU adapter (on Linux, `mesa-vulkan-drivers` is one) and no display. Open the PNG to look at it (an
 agent reads it as an image). The smoke above takes every scene in both forms into `SHAMAN_DESKTOP_PICTURES` at once,
@@ -168,7 +175,12 @@ its frames.
 asks; its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window
 draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
 Transcript as the rows the model keeps, one a unit with a key and a revision, and the composer over the model's draft
-for the Session in view ([`src/transcript.rs`](src/transcript.rs)).
+for the Session in view ([`src/transcript.rs`](src/transcript.rs)). They stand in the window's three panes
+([`src/layout.rs`](src/layout.rs)), on Rune's `SplitView`: the Sidebar, the main view under the band, which holds the
+open Session's header from the model ([`src/band.rs`](src/band.rs)), and the Aside ([`src/aside.rs`](src/aside.rs)).
+What the window opens with, its frame, both panes' widths, which show and the form it paints in, is one value made by
+one function, `layout::opening`, from the Settings and the OS; the window takes what it makes of the Server's Settings
+as they first arrive (`Window::take_opening`), and nothing else sets any of it at start.
 
 A fixture-fed test drives all of that with no Server and no tokio: `testing::running` begins a run on a `Replier` of
 the test's own, `testing::hand` lands an event as the run would hand it (`Handed::for_tests`, the runtime's

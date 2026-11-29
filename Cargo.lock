@@ -5699,6 +5699,7 @@ dependencies = [
  "shaman-client",
  "shaman-client-model",
  "shaman-client-runtime",
+ "shaman-icons",
  "shaman-managed-client",
  "shaman-protocol",
  "tempfile",

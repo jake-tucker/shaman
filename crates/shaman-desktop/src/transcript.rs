@@ -1,4 +1,5 @@
-//! The Session the main view has open: its Title, its Transcript and the composer beneath.
+//! The Session the main view has open: its Transcript and the composer beneath, under the band that heads it with
+//! its Title (`src/band.rs`).
 //!
 //! The Transcript is `virtual_rows` on a growth stack inside a `stick_bottom` scroll, one row a unit, keyed and
 //! revised as the rows the model keeps say ([`shaman_client_model::transcript::TranscriptRows`]): only the rows in view
@@ -65,21 +66,13 @@ pub(crate) fn view(window: &Window, kit: &Kit, version: u64) -> El {
                 .wrap(),
         );
     }
-    let (Some(reference), Some(snapshot)) = (open.reference(), open.snapshot()) else {
+    // Its Title is the band's, which heads the main view.
+    let (Some(reference), Some(_)) = (open.reference(), open.snapshot()) else {
         // Still on its way: the pane stands empty until it lands.
         return pane;
     };
-    pane.child(
-        text(snapshot.title.clone())
-            .key("session-title")
-            .font(kit.ty.ui_medium)
-            .color(kit.c.text_base)
-            .truncate()
-            .px(INSET)
-            .py(10.0),
-    )
-    .child(transcript(window, reference, kit, version))
-    .child(composer(window, kit))
+    pane.child(transcript(window, reference, kit, version))
+        .child(composer(window, kit))
 }
 
 /// What the pane holds while no Session is open: the wordmark, the Channel where it is not the release one, and what

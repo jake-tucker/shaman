@@ -423,7 +423,7 @@ fn a_reader_opens_a_session_watches_its_turn_stream_in_and_sends_a_prompt_the_ag
     );
     press(&mut served.rt, &row);
     let asked = served.until("the Session opens", |rt| {
-        find(rt, "session-title")?;
+        rt.state.model.open().snapshot()?;
         row_saying(rt, "Draw the first window")
     });
     assert_eq!(
@@ -536,7 +536,9 @@ fn try_again_after_the_open_session_was_deleted_says_it_cannot_be_read() {
     let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
     served.until("the Session is listed", |rt| find(rt, &row));
     press(&mut served.rt, &row);
-    served.until("the Session opens", |rt| find(rt, "session-title"));
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
     // Its Turn settles, so the Session can be deleted.
     let script = served.until("the Session's Provider starts", |_| server.script());
     say(&script, [ProviderEvent::TurnCompleted]);
@@ -570,6 +572,6 @@ fn try_again_after_the_open_session_was_deleted_says_it_cannot_be_read() {
     served.until("the window says the Session cannot be read", |rt| {
         find(rt, "opening-error")
     });
-    assert!(find(&served.rt, "session-title").is_none());
+    assert!(find(&served.rt, "band-title").is_none());
     served.close();
 }

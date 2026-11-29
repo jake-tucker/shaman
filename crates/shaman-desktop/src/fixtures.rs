@@ -5,10 +5,12 @@ use std::path::PathBuf;
 
 use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
 use shaman_protocol::{
-    AppearanceMode, ExecutionDirectory, Message, MessageId, MessageRole, MessageStatus,
-    ModelAvailability, Session, SessionId, SessionListItem, SessionRevision, SessionSnapshot,
-    SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot, TranscriptItem, Turn,
-    TurnId, TurnStatus, Workspace,
+    AppearanceMode, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision,
+    CheckoutStateChanged, CheckoutSummary, EffectiveSettings, ExecutionDirectory, Message,
+    MessageId, MessageRole, MessageStatus, ModelAvailability, Outlook, RepositoryId, Session,
+    SessionId, SessionListItem, SessionRevision, SessionSnapshot, SessionStatus, SessionSummary,
+    SessionTimestamp, SettingsSnapshot, SourceControlAvailability, TranscriptItem, Turn, TurnId,
+    TurnStatus, Workspace,
 };
 
 use crate::model::moment;
@@ -182,13 +184,20 @@ pub(crate) fn conversation(snapshot: &mut SessionSnapshot, turns: usize) -> Mess
 /// The model takes Settings whose `appearance.mode` says `mode`, as its Server's would land, with no frame forced:
 /// a scene sets state, and the frame is the window's to force as Settings land.
 pub(crate) fn settled(window: &mut Window, mode: AppearanceMode) {
+    let _ = window
+        .model
+        .apply(settings_event(|settings| settings.appearance.mode = mode));
+}
+
+/// Settings as a Server pushes them, as `edit` leaves its defaults, for the model to take.
+pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> ClientEvent {
     let mut snapshot = SettingsSnapshot::default();
-    snapshot.settings.appearance.mode = mode;
-    let _ = window.model.apply(ClientEvent::Lifecycle {
+    edit(&mut snapshot.settings);
+    ClientEvent::Lifecycle {
         event: Box::new(ManagedEvent::SettingsSnapshot(snapshot)),
         worktree_intended: false,
         moment: moment(),
-    });
+    }
 }
 
 /// The listing the window's model holds is `sessions`, as their Server answered the window's ask for them.
@@ -210,4 +219,57 @@ pub(crate) fn open(window: &mut Window, snapshot: SessionSnapshot) {
         snapshot: Box::new(snapshot),
         moment: moment(),
     });
+}
+
+/// A Worktree at `root`, of the kind `kind`, as a Session working in it is associated with it.
+pub(crate) fn worktree(root: PathBuf, kind: CheckoutKind) -> CheckoutAssociation {
+    let repository = RepositoryId("repository".to_owned());
+    CheckoutAssociation {
+        recovery_revision: None,
+        reclaim: None,
+        id: CheckoutId::from_root(&repository, &root),
+        repository,
+        root,
+        kind,
+    }
+}
+
+/// `origin`'s Server reads the Worktree `association` names as standing on `branch`, as its Session catalog says.
+pub(crate) fn reads_branch(
+    window: &mut Window,
+    origin: &Outlook,
+    association: &CheckoutAssociation,
+    branch: &str,
+) {
+    let event = Box::new(ManagedEvent::CheckoutStateChanged(CheckoutStateChanged {
+        checkout_id: association.id.clone(),
+        checkout_state: Some(CheckoutSummary {
+            association: association.clone(),
+            revision: Some(CheckoutRevision::Branch {
+                name: branch.to_owned(),
+                commit: Some("0123456789abcdef".to_owned()),
+            }),
+            availability: SourceControlAvailability::Available,
+        }),
+    }));
+    let moment = moment();
+    let _ = window.model.apply(match origin {
+        Outlook::Local => ClientEvent::Lifecycle {
+            event,
+            worktree_intended: false,
+            moment,
+        },
+        Outlook::Remote(_) => ClientEvent::Catalog {
+            origin: origin.clone(),
+            event,
+            moment,
+        },
+    });
+}
+
+/// The window's Outlook turned toward `outlook`, as the reader turning it does.
+pub(crate) fn turned(window: &mut Window, outlook: Outlook) {
+    let _ = window.model.apply(ClientEvent::Reader(
+        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook),
+    ));
 }

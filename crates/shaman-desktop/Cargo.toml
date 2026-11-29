@@ -23,6 +23,8 @@ shaman-managed-client = { path = "../shaman-managed-client" }
 anyhow = "1.0.99"
 # The mode `appearance.mode` picks, as a Server's Settings carry it, and the rest a test feeds the window.
 shaman-protocol = { path = "../shaman-protocol" }
+# The Icon Catalog: the glyphs a Session's, a Workspace's and a Checkout State's Icons draw as.
+shaman-icons = { path = "../shaman-icons" }
 # The model the window draws from, the TUI's too, which lives in Rune's state for the window (ADR-0084).
 shaman-client-model = { path = "../shaman-client-model" }
 # What the window runs on besides its drawing once its Server has attached: it reads the Server's streams on the

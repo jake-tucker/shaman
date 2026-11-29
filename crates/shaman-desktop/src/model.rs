@@ -175,6 +175,7 @@ impl Window {
     /// listing.
     fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
         let was = theme::pinned(self.mode());
+        let had_settings = self.model.settings_received();
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         self.model
             .sidebar_mut()
@@ -183,6 +184,10 @@ impl Window {
             Ok(event) => self.apply(event),
             Err(_) => unreachable!("the model takes every lifecycle event"),
         };
+        // The window opens under its Server's Settings as they first arrive.
+        if !had_settings && self.model.settings_received() {
+            self.take_opening();
+        }
         let pinned = theme::pinned(self.mode());
         if pinned != was {
             self.services.appearance.force(tx, pinned);
@@ -193,11 +198,17 @@ impl Window {
         asks
     }
 
-    /// The listings the Sidebar's listing waits on, handed over once.
+    /// The listings the Sidebar's listing waits on, handed over once. Everywhere first waits on the Remotes this
+    /// machine's Server is paired with, which the window does not ask for until it reaches Remotes at all (the
+    /// Outlook's own issue): it answers that it knows of none, so Everywhere lists this machine's Sessions alone.
     fn listing_asks(&mut self) -> Vec<Ask> {
-        self.model
-            .sidebar_mut()
-            .take_listing_requests()
+        let sidebar = self.model.sidebar_mut();
+        let mut requests = sidebar
+            .take_everywhere_remote_request()
+            .and_then(|request| sidebar.load_everywhere_remotes(request, Vec::new()))
+            .unwrap_or_default();
+        requests.extend(sidebar.take_listing_requests());
+        requests
             .into_iter()
             .map(|request| Ask::Runtime(RuntimeRequest::ListSessions(request)))
             .collect()

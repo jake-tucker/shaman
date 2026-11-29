@@ -158,7 +158,7 @@ fn a_reader_sees_this_machines_sessions_and_opens_one() {
             snapshot: Box::new(snapshot.clone()),
         },
     );
-    assert_eq!(text_of(&rt, "session-title"), "Draw the invite");
+    assert_eq!(text_of(&rt, "band-title"), "Draw the invite");
     assert_eq!(
         said(&rt, answer),
         "The window draws the rows the model keeps"
@@ -600,7 +600,7 @@ fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again(
         )),
         "the Session open is attached again"
     );
-    assert_eq!(text_of(&rt, "session-title"), "Stays open");
+    assert_eq!(text_of(&rt, "band-title"), "Stays open");
     hand(
         &mut rt,
         RuntimeEvent::SessionAttached {

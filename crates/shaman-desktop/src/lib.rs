@@ -23,13 +23,17 @@ use std::sync::Arc;
 use anyhow::Context;
 
 mod app_icon;
+mod aside;
+mod band;
 mod carried;
 #[cfg(any(debug_assertions, test))]
 mod fixtures;
 #[cfg(test)]
 mod frame_cost;
+mod icons;
 mod lasting;
 mod launch;
+mod layout;
 mod model;
 mod os;
 mod platform;

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use shaman_managed_client::{AnotherRelease, StartupFailure};
-use shaman_protocol::AppearanceMode;
+use shaman_protocol::{AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SidebarVisibility};
 
 use crate::fixtures;
 use crate::lasting::DoesNotLast;
@@ -16,11 +16,53 @@ use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
 use crate::window::{Scene, Window};
 
-/// Every scene, by name. A platform's scene is named by the platform, and draws the window attached to its Server.
+/// Every scene, by name. A platform's scene is named by the platform, and draws the window attached to its Server with
+/// a Session open, its header in the band. Each layout of the panes is a scene laid out for this build's platform;
+/// how the panes give way to a window short of room is pictured with `--size` (`--size 1000x800` closes the Aside,
+/// `--size 760x800` the Sidebar too).
 pub(crate) const SCENES: &[Scene] = &[
-    (Platform::Mac.name(), |w| attached(w, Platform::Mac)),
-    (Platform::Windows.name(), |w| attached(w, Platform::Windows)),
-    (Platform::Linux.name(), |w| attached(w, Platform::Linux)),
+    (Platform::Mac.name(), |w| working(w, Platform::Mac)),
+    (Platform::Windows.name(), |w| working(w, Platform::Windows)),
+    (Platform::Linux.name(), |w| working(w, Platform::Linux)),
+    // The Landing, nothing open: the band says "New session", and the Aside stands beside it.
+    ("landing", |w| {
+        attached(w, Platform::current());
+        listed(w);
+    }),
+    // A Session of a Remote's open, the Outlook turned toward it: the band names the Remote before the Workspace.
+    ("band-remote", |w| {
+        attached(w, Platform::current());
+        let studio = Outlook::Remote("studio".to_owned());
+        fixtures::turned(w, studio.clone());
+        open_on_a_branch(w, &studio, CheckoutKind::Linked, "remote-work");
+    }),
+    // The reader has closed the Aside.
+    ("aside-shut", |w| {
+        working(w, Platform::current());
+        w.panes.toggle_aside();
+    }),
+    // The reader has closed the Sidebar.
+    ("sidebar-shut", |w| {
+        working(w, Platform::current());
+        w.panes.sidebar.set_open(false);
+    }),
+    // The Sidebar closed, peeking over the main view as the pointer rests at the window's leading edge.
+    ("sidebar-peek", |w| {
+        working(w, Platform::current());
+        w.panes.sidebar.set_open(false);
+        w.panes.sidebar.peek();
+    }),
+    // Opened under Settings that hide both panes at launch.
+    ("opened-hidden", |w| {
+        attached(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
+            settings.aside.initial_visibility = AsideVisibility::Hidden;
+        }));
+        w.take_opening();
+        let open = listed(w);
+        fixtures::open(w, fixtures::snapshot(&open, TITLES[0]));
+    }),
     // Attached, under Settings that pin a form: with `--theme` the other way, a form pinned against the OS's.
     ("pinned-light", |w| pinned(w, AppearanceMode::Light)),
     ("pinned-dark", |w| pinned(w, AppearanceMode::Dark)),
@@ -113,6 +155,34 @@ fn attached(window: &mut Window, platform: Platform) {
     window.server = ServerStanding::Attached;
     fixtures::settled(window, AppearanceMode::System);
 }
+
+/// Attached to its Server, laid out for `platform`, with this machine's Sessions listed and the first open, working in
+/// a Worktree of its own on a branch.
+fn working(window: &mut Window, platform: Platform) {
+    attached(window, platform);
+    open_on_a_branch(
+        window,
+        &Outlook::Local,
+        CheckoutKind::Main,
+        "desktop-app-window",
+    );
+}
+
+/// Lists a Session for each of [`TITLES`] on `origin`, the Outlook turned toward it, and opens the first, which works
+/// in a Worktree of the kind `kind` that its Server reads as standing on `branch`, with an Icon beside its Title.
+fn open_on_a_branch(window: &mut Window, origin: &Outlook, kind: CheckoutKind, branch: &str) {
+    let mut open = listed(window);
+    let association = fixtures::worktree(fixtures::workspace(), kind);
+    open.checkout = Some(association.clone());
+    fixtures::reads_branch(window, origin, &association, branch);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    snapshot.icon = Some(ICON.to_owned());
+    fixtures::conversation(&mut snapshot, 2);
+    fixtures::open(window, snapshot);
+}
+
+/// The Icon a scene's open Session has beside its Title.
+pub(crate) const ICON: &str = "md-rocket_launch";
 
 /// Attached, laid out for this build's platform, under Settings that pin the form `mode` names. A scene sets no
 /// native frame, which a scene's picture does not hold: the frame is forced as Settings land.

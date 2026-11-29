@@ -1,6 +1,7 @@
 //! The list of this machine's Sessions, as the Sidebar's listing the model holds them: a row each, keyed by its
-//! Session, which opens that Session. It is plain: how the Sidebar is drawn, its shelves, its densities and its scope,
-//! comes with the window's layout and the Sidebar's own issue, which take this listing as it stands.
+//! Session, which opens that Session, standing in the Sidebar's pane (`src/layout.rs`). It is plain: how the Sidebar is
+//! drawn, its shelves, its densities and its scope, comes with the Sidebar's own issue, which takes this listing as it
+//! stands.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -11,9 +12,6 @@ use shaman_client_model::listing::ListedSession;
 use shaman_protocol::{SessionListItem, SessionReference};
 
 use crate::window::Window;
-
-/// The list's width, in points: the Sidebar's.
-pub(crate) const WIDTH: f32 = 288.0;
 
 /// A row's height before it is measured, in points.
 const ROW_ESTIMATE: f32 = 36.0;
@@ -49,12 +47,7 @@ pub(crate) fn title(session: &ListedSession) -> String {
 pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     let listing = window.model.sidebar().listing();
     let count = listing.sessions().len();
-    let mut list = col()
-        .key("sessions")
-        .w(WIDTH)
-        .h_full()
-        .fill(kit.c.layer_01)
-        .border_sides([0.0, 1.0, 0.0, 0.0], kit.c.border_base);
+    let mut list = col().key("sessions").w_full().h_full();
     if let Some(error) = listing.error() {
         list = list.child(
             text(error.to_owned())
