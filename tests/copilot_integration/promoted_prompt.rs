@@ -8,8 +8,8 @@ use crate::copilot_integration::support::{
     ScriptedCopilot, abort_arm, conversation_arms, resume_session_arm, send_arm, skills_reload_arm,
 };
 use crate::support::{
-    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent, marked},
-    queued_at_stop::process::ProcessHost,
+    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent},
+    queued_at_stop::{marked, process::ProcessHost},
 };
 
 /// What Copilot plays for a `session.send`: for a steer, sent `immediate`,

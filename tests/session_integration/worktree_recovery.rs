@@ -750,9 +750,6 @@ async fn already_admitted_queued_prompt_recovers_at_native_start_and_revalidates
     server.shutdown().await.unwrap();
 }
 
-#[path = "worktree_removal.rs"]
-mod removal;
-
 /// A queued Prompt promoted to steer while its Worktree has been recreated
 /// under a working Agent is refused under the answer its admission as a
 /// steer gives, and stays queued, its Provider asked nothing (#810).
@@ -854,10 +851,13 @@ async fn promoting_a_queued_prompt_into_a_worktree_recreated_under_a_working_age
         (PromptDelivery::Queue, PromptStatus::Pending),
         "the refused Prompt stays queued"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(crate::support::queued_at_stop::QUIET).await;
     assert!(
         connected.try_next_steer().is_none(),
         "the Provider is asked nothing"
     );
     server.shutdown().await.unwrap();
 }
+
+#[path = "worktree_removal.rs"]
+mod removal;

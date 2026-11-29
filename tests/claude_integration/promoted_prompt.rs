@@ -17,8 +17,8 @@ use crate::claude_integration::support::{
     user_turn_arm,
 };
 use crate::support::{
-    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent, marked},
-    queued_at_stop::process::ProcessHost,
+    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent},
+    queued_at_stop::{marked, process::ProcessHost},
 };
 
 /// What Claude plays for a user message, which is how a Prompt beginning a

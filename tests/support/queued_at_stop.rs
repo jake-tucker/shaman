@@ -37,12 +37,17 @@ pub const HOLD: &str = "HOLD-THIS-TURN";
 /// What a scripted Agent finds in a steer it never answers.
 pub const UNANSWERED: &str = "STEER-UNANSWERED";
 
+/// What a scripted Agent finds in a steer whose Turn it then completes, the
+/// way a case of [`crate::support::promoted_prompt`] lets the held Turn end.
+pub const RELEASE: &str = "RELEASE-THIS-TURN";
+
 /// `script` with the marks the Agent looks for written in place of
-/// `__HOLD__` and `__UNANSWERED__`.
+/// `__HOLD__`, `__UNANSWERED__` and `__RELEASE__`.
 pub fn marked(script: &str) -> String {
     script
         .replace("__HOLD__", HOLD)
         .replace("__UNANSWERED__", UNANSWERED)
+        .replace("__RELEASE__", RELEASE)
 }
 
 /// The Prompts queued behind the working Turn, the second carrying a picture.
@@ -55,10 +60,11 @@ const SENT_AFTER: &str = "C sent after the stop";
 const QUEUED_AFTER: &str = "D queued after the stop";
 
 /// How long a case watches for a Server doing something by itself that it
-/// must not: begin a Turn for a withdrawn Prompt. Waiting longer would only
-/// prove the same thing more slowly; a Server that delivered a queued Prompt
-/// did so as the Turn ahead settled.
-const QUIET: Duration = Duration::from_millis(250);
+/// must not: begin a Turn for a withdrawn Prompt, or send its Agent what it
+/// was sent already. Waiting longer would only prove the same thing more
+/// slowly; a Server that delivered a queued Prompt did so as the Turn ahead
+/// settled.
+pub const QUIET: Duration = Duration::from_millis(250);
 
 /// How a Server is stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -6,8 +6,8 @@
 
 use crate::codex_integration::support::ScriptedCodex;
 use crate::support::{
-    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent, marked},
-    queued_at_stop::process::ProcessHost,
+    promoted_prompt::{Case, a_promoted_prompt_reaches_its_agent},
+    queued_at_stop::{marked, process::ProcessHost},
 };
 
 /// A Codex that begins every Turn it is asked for, holds open the Turn of a

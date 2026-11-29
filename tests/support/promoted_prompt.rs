@@ -10,7 +10,7 @@
 //!
 //! The Host, the held Turn and the Agent's log are
 //! [`crate::support::queued_at_stop`]'s. A suite scripts its Agent, through
-//! [`marked`], to hold open the Turn of a Prompt carrying [`HOLD`], to take
+//! that support's `marked`, to hold open the Turn of a Prompt carrying `HOLD`, to take
 //! every steer it is sent and keep its Turn working, to complete the Turn a
 //! steer carrying [`RELEASE`] reaches — the reader's way here to let the held
 //! Turn end — to complete every other Turn at once, and to end the Turn it is
@@ -28,20 +28,9 @@ use tokio::time::timeout;
 use crate::support::{
     PROGRESS_DEADLINE,
     queued_at_stop::{
-        HOLD, Host, Stop, admit, prompt, read, read_until, request, sent, working_session,
+        Host, QUIET, RELEASE, Stop, admit, prompt, read, read_until, request, sent, working_session,
     },
 };
-
-/// What a scripted Agent finds in a steer whose Turn it then completes.
-pub const RELEASE: &str = "RELEASE-THIS-TURN";
-
-/// `script` with the marks the Agent looks for written in place of
-/// `__HOLD__` and `__RELEASE__`.
-pub fn marked(script: &str) -> String {
-    script
-        .replace("__HOLD__", HOLD)
-        .replace("__RELEASE__", RELEASE)
-}
 
 /// The Prompt each case queues, promotes or steers with.
 const B: &str = "B written while the Turn works";
@@ -49,9 +38,6 @@ const B: &str = "B written while the Turn works";
 const C: &str = "C steered after the promotion";
 /// A Prompt queued behind B.
 const D: &str = "D queued behind it";
-
-/// How long a case watches for an Agent being sent what it must not be.
-const QUIET: Duration = Duration::from_millis(250);
 
 /// The probe's cases, each a few steps a reader takes while the first Turn
 /// works.
