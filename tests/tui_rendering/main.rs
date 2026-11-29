@@ -60,6 +60,7 @@ mod support;
 mod theme;
 mod transcript;
 mod transcript_attachments;
+mod waiting_steers;
 mod workspace_description;
 mod workspace_paths;
 mod workspace_picker;

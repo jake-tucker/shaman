@@ -2389,6 +2389,91 @@ mod tests {
         );
     }
 
+    /// A side that does not know why a Prompt was withdrawn, a reason added
+    /// after it was built (ADR 0087's among them), reads the reason as one it
+    /// does not know and still shows the Prompt cancelled.
+    #[test]
+    fn a_withdrawal_for_a_reason_this_build_does_not_know_still_cancels_the_prompt() {
+        let session_id = SessionId::new();
+        let prompt_id = PromptId::new();
+        let mut snapshot = empty_snapshot(session_id);
+        snapshot.prompts.push(Prompt {
+            id: prompt_id,
+            text: "Change course".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: PromptDelivery::Steer,
+            admission_order: PromptOrder::INITIAL,
+            status: PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: None,
+        });
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "session_id": session_id,
+            "revision": SessionRevision::INITIAL.0 + 1,
+            "changes": [{
+                "type": "prompt_withdrawn",
+                "prompt_id": prompt_id,
+                "withdrawal": { "reason": "a_reason_from_a_newer_side", "turn_id": TurnId::new() },
+            }],
+        }))
+        .expect("an update naming an unknown reason reads");
+
+        apply_update(&mut snapshot, &update).expect("the withdrawal lands");
+        assert_eq!(snapshot.prompts[0].status, PromptStatus::Cancelled);
+        assert_eq!(
+            snapshot.prompts[0].withdrawal,
+            Some(PromptWithdrawal::Unknown)
+        );
+    }
+
+    /// A steer its Provider refused is marked with the Turn that refused it,
+    /// which must be working, and only a waiting steer is.
+    #[test]
+    fn only_a_waiting_steer_is_marked_refused_by_a_working_turn() {
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        let steer = PromptId::new();
+        let queued = PromptId::new();
+        let mut snapshot = empty_snapshot(session_id);
+        snapshot.turns.push(active_continuation(turn_id));
+        for (id, delivery, order) in [
+            (steer, PromptDelivery::Steer, PromptOrder(2)),
+            (queued, PromptDelivery::Queue, PromptOrder(3)),
+        ] {
+            snapshot.prompts.push(Prompt {
+                id,
+                text: "Change course".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                delivery,
+                admission_order: order,
+                status: PromptStatus::Pending,
+                withdrawal: None,
+                author: None,
+                taken: None,
+                refused_in: None,
+            });
+        }
+        let refused = |prompt_id, turn_id| [SessionChange::PromptRefused { prompt_id, turn_id }];
+
+        assert!(validate_changes(&snapshot, &refused(queued, turn_id)).is_err());
+        assert!(validate_changes(&snapshot, &refused(steer, TurnId::new())).is_err());
+        apply_update(
+            &mut snapshot,
+            &SessionUpdate {
+                session_id,
+                revision: SessionRevision(SessionRevision::INITIAL.0 + 1),
+                changes: refused(steer, turn_id).to_vec(),
+            },
+        )
+        .expect("a waiting steer is refused by the working Turn");
+        assert_eq!(snapshot.prompts[0].refused_in, Some(turn_id));
+        assert_eq!(snapshot.prompts[0].status, PromptStatus::Pending);
+    }
+
     /// An Agent Message streaming in a Turn no Prompt began, opened, streamed,
     /// and completed in one batch.
     fn streamed_in_one_batch(turn_id: TurnId, message_id: MessageId) -> Vec<SessionChange> {
