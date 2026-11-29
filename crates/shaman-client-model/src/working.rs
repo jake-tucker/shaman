@@ -4,7 +4,7 @@
 //! its label shimmers and what it offers to stop the work are each Client's.
 
 use shaman_protocol::{
-    ModelAttribution, ModelId, SessionSnapshot, SessionStatus, SessionTimestamp, TurnStatus,
+    Activity, ModelId, ProviderId, SessionSnapshot, SessionStatus, SessionTimestamp, TurnStatus,
     WatchSummary,
 };
 
@@ -53,11 +53,9 @@ pub struct WorkingIndicator {
     pub since: Option<SessionTimestamp>,
     /// What a Monitoring Session waits on, already worded.
     pub watching: Option<String>,
-    /// The Model its Provider last saw working in the Turn under way, while
-    /// the indicator says Working: what it names. It is the Provider's
-    /// evidence, never the Agent Selection, so changing the selection while
-    /// the Turn works leaves it as it was; with no evidence it names none.
-    pub executing: Option<ModelAttribution>,
+    /// The Model it names working in the Turn under way, while it says
+    /// Working, with the Provider whose it is: see [`Self::of`].
+    pub model: Option<(ProviderId, ModelId)>,
 }
 
 impl WorkingIndicator {
@@ -88,33 +86,53 @@ impl WorkingIndicator {
         } else {
             return None;
         };
-        let working = state == WorkingState::Working;
-        let active = |turn_id| {
-            snapshot
-                .turns
-                .iter()
-                .any(|turn| turn.id == turn_id && turn.status == TurnStatus::Active)
-        };
-        let executing = snapshot
-            .current_model
-            .as_ref()
-            .filter(|current| working && active(current.turn_id))
-            .map(|current| current.model.clone());
+        let model = (state == WorkingState::Working)
+            .then(|| working_model(snapshot))
+            .flatten();
         Some(Self {
             state,
             since,
             watching: (state == WorkingState::Monitoring)
                 .then(|| watching_subject(&snapshot.watches))
                 .flatten(),
-            executing,
+            model,
         })
     }
 
-    /// The Model it names working, as its Provider's evidence says: the one
-    /// actually at work, beneath any routing of the Agent Selection.
+    /// The Model it names working.
     pub fn working_model(&self) -> Option<&ModelId> {
-        self.executing.as_ref().map(|model| &model.actual)
+        self.model.as_ref().map(|(_, model)| model)
     }
+}
+
+/// The Model working in `snapshot`'s Turn under way, as the Working Indicator
+/// names it: the one its Provider's evidence names, beneath any routing of the
+/// Agent Selection, while it names one; none where the Turn has evidence of
+/// its Model Calls and nothing names the Model working now, since an absent
+/// Model asserts nothing; and where its Provider gives no evidence at all, the
+/// Model the Turn's own Agent Selection gave it as it began. Never the
+/// Session's Agent Selection, which may have changed while the Turn works.
+fn working_model(snapshot: &SessionSnapshot) -> Option<(ProviderId, ModelId)> {
+    let turn = snapshot
+        .turns
+        .iter()
+        .rev()
+        .find(|turn| turn.status == TurnStatus::Active)?;
+    if let Some(current) = snapshot
+        .current_model
+        .as_ref()
+        .filter(|current| current.turn_id == turn.id)
+    {
+        return Some((current.model.provider.clone(), current.model.actual.clone()));
+    }
+    let evidenced = snapshot.activities.iter().any(
+        |activity| matches!(activity, Activity::ModelCalls { turn_id, .. } if *turn_id == turn.id),
+    );
+    if evidenced {
+        return None;
+    }
+    let selection = &turn.agent.as_ref()?.selection;
+    Some((selection.provider.clone(), selection.model.clone()))
 }
 
 /// How a Model is named where no catalog names it: by its id, but for the
@@ -166,13 +184,13 @@ pub fn until_elapsed_moves(since: SessionTimestamp, now: SessionTimestamp) -> u6
 
 #[cfg(test)]
 mod tests {
-    use shaman_protocol::{AgentId, AgentIdentity, AgentSelection, ProviderId, WorkingModel};
+    use shaman_protocol::{AgentId, AgentIdentity, AgentSelection, ModelAttribution, WorkingModel};
 
     use super::*;
     use crate::fixtures;
 
     #[test]
-    fn working_names_the_model_its_provider_says_works_and_never_the_agent_selection() {
+    fn working_names_the_evidenced_model_else_none_if_uncertain_else_the_turns_own() {
         let mut snapshot = fixtures::snapshot();
         assert_eq!(WorkingIndicator::of(&snapshot, false), None, "at rest");
         let mut turn = fixtures::turn(None, TurnStatus::Active);
@@ -188,35 +206,48 @@ mod tests {
         snapshot.turns.push(turn);
         snapshot.session.status = SessionStatus::Active;
         snapshot.session.working_since = Some(SessionTimestamp(5_000));
+        let named = |snapshot: &SessionSnapshot| {
+            WorkingIndicator::of(snapshot, false)
+                .expect("working")
+                .working_model()
+                .map(ModelId::as_str)
+                .map(str::to_owned)
+        };
+
+        // A Provider that gives no evidence of the Model working, as Claude's and Codex's do not: the Model the
+        // Turn's own Agent Selection gave it as it began.
         let working = WorkingIndicator::of(&snapshot, false).expect("working");
         assert_eq!(working.state, WorkingState::Working);
         assert_eq!(working.since, Some(SessionTimestamp(5_000)));
-        assert_eq!(
-            working.working_model(),
-            None,
-            "with no evidence, an absent Model asserts nothing"
-        );
-
-        snapshot.current_model = Some(WorkingModel {
-            turn_id,
-            model: ModelAttribution {
-                provider: ProviderId::new("claude"),
-                selected: ModelId::new("claude-fable-5-2"),
-                actual: ModelId::new("claude-opus-5-5"),
-            },
-        });
-        let evidenced = WorkingIndicator::of(&snapshot, false).expect("working");
-        assert_eq!(
-            evidenced.working_model(),
-            Some(&ModelId::new("claude-opus-5-5"))
-        );
-        // The Agent Selection changed while the Turn works moves nothing it names.
+        assert_eq!(named(&snapshot).as_deref(), Some("claude-fable-5-2"));
+        // The Session's Agent Selection changed while the Turn works moves nothing it names.
         snapshot.session.agent_selection = Some(AgentSelection {
             provider: ProviderId::new("claude"),
             model: ModelId::new("claude-haiku-5-5"),
             options: Vec::new(),
         });
-        assert_eq!(WorkingIndicator::of(&snapshot, false), Some(evidenced));
+        assert_eq!(named(&snapshot).as_deref(), Some("claude-fable-5-2"));
+
+        // Evidence of the Model working: the one it names.
+        let attribution = ModelAttribution {
+            provider: ProviderId::new("claude"),
+            selected: ModelId::new("claude-fable-5-2"),
+            actual: ModelId::new("claude-opus-5-5"),
+        };
+        snapshot.current_model = Some(WorkingModel {
+            turn_id,
+            model: attribution.clone(),
+        });
+        snapshot.activities.push(Activity::ModelCalls {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            calls: vec![attribution],
+        });
+        assert_eq!(named(&snapshot).as_deref(), Some("claude-opus-5-5"));
+
+        // Evidence that leaves the Model working uncertain: none, since an absent Model asserts nothing.
+        snapshot.current_model = None;
+        assert_eq!(named(&snapshot), None);
 
         // Settled, a Move this Client asked for and has not heard back of says so, naming no Model.
         snapshot.session.status = SessionStatus::Idle;

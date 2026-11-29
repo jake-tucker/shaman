@@ -488,10 +488,21 @@ fn the_working_indicator_stands_after_the_latest_row_naming_its_model_and_counti
     let (rt, _) = lone(&reselected, |_| ());
     assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 0s");
 
-    // With no evidence of which Model works, it names none, as an absent Model asserts nothing.
-    let mut unevidenced = snapshot.clone();
+    // Where its Provider gives no evidence at all, as Claude's and Codex's do not, the Model the Turn began with,
+    // whatever the Session's Agent Selection says now.
+    let mut unevidenced = reselected.clone();
     unevidenced.current_model = None;
     let (rt, _) = lone(&unevidenced, |_| ());
+    assert_eq!(text_of(&rt, &detail), "claude-fable-5-2 · 0s");
+
+    // Where its evidence leaves the Model working uncertain, none, as an absent Model asserts nothing.
+    let mut uncertain = unevidenced.clone();
+    uncertain.activities.push(Activity::ModelCalls {
+        id: ActivityId::new(),
+        turn_id: turn,
+        calls: Vec::new(),
+    });
+    let (rt, _) = lone(&uncertain, |_| ());
     assert_eq!(text_of(&rt, &detail), "0s");
 
     // Settled, there is none.

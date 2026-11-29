@@ -7137,9 +7137,9 @@ enum SessionTail {
         interrupt: Option<WorkingIndicatorInterrupt>,
         /// What a Monitoring Session waits on, already worded.
         watching: Option<String>,
-        /// The Model its Provider last saw working in the Turn under way, as
-        /// the model reads it; absent in a claim.
-        executing: Option<crate::protocol::ModelAttribution>,
+        /// The Model working in the Turn under way, with its Provider, as the
+        /// model names it; absent in a claim.
+        model: Option<(crate::protocol::ProviderId, crate::protocol::ModelId)>,
     },
     /// A refusal this client draws itself: transcript-shaped, and never part of
     /// the Transcript.
@@ -7200,7 +7200,7 @@ fn render_provisional_session(
                 super::state::ProvisionalSessionPhase::CreatingSession => WorkingState::Working,
             },
             working_since: None,
-            executing: None,
+            model: None,
             // An interrupt the reader has already confirmed says so until the
             // Session it is waiting for arrives to take it.
             interrupt: Some(if *interrupt_intent {
@@ -7282,7 +7282,7 @@ fn render_session(
                 _ => (!subagent_view).then(|| interrupt_guidance(state)),
             },
             watching: indicator.watching,
-            executing: indicator.executing,
+            model: indicator.model,
         },
     };
     render_session_surface(
@@ -7362,7 +7362,7 @@ fn render_session_surface(
             working_since,
             interrupt,
             watching,
-            executing,
+            model,
         } => {
             let context = WorkingIndicatorSlotContext {
                 session_id,
@@ -7371,7 +7371,7 @@ fn render_session_surface(
                 working_since: *working_since,
                 interrupt: *interrupt,
                 watching: watching.clone(),
-                current_model: executing.as_ref().and_then(|current| {
+                current_model: model.as_ref().and_then(|(provider, model)| {
                     let DraftKey::Session(reference) = &key else {
                         return None;
                     };
@@ -7380,11 +7380,7 @@ fn render_session_surface(
                         outlook: &reference.origin,
                         revision: state.model_picker.catalog_revision(&reference.origin),
                     };
-                    Some(model_display_name(
-                        Some(names),
-                        &current.provider,
-                        &current.actual,
-                    ))
+                    Some(model_display_name(Some(names), provider, model))
                 }),
             };
             let default = working_indicator_line(
