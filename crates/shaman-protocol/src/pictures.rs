@@ -1,5 +1,6 @@
 //! Pictures on the wire: what an Agent's Message says became of each picture
-//! it names (ADR-0086). A kept Picture's bytes are stored as an Attachment's
+//! it names (ADR-0086), and what a Tool Call says became of each its result
+//! returned (ADR-0088). A kept Picture's bytes are stored as an Attachment's
 //! are, and a Client reads them by id over the route that hands over an
 //! Attachment; nothing here carries a byte of them.
 
@@ -15,6 +16,9 @@ pub const MAX_PICTURE_BYTES: usize = 10 * 1024 * 1024;
 
 /// What became of one picture: kept, with what a Client needs to hold its
 /// place before a byte arrives, or not kept, with why.
+///
+/// It is a Tool Call's entry whole, one for each picture part its result
+/// returned, and a Message's but for how the Message named it.
 ///
 /// It is built only as one of the two. A reader takes [`Self::kept`] first,
 /// so an outcome read off the wire saying both is read as kept, and one
@@ -143,18 +147,21 @@ pub enum PictureNotKept {
     /// No file stands where it names, or what stands there is not a regular
     /// file: a directory, a device or a pipe.
     NoFile,
-    /// The file is not a PNG, JPEG, GIF or WebP image by its first bytes, or
-    /// its header could not be measured.
+    /// The file, or the bytes a Tool Call's result handed over, are not a
+    /// PNG, JPEG, GIF or WebP image by their first bytes, whatever type was
+    /// claimed for them, or their header could not be measured.
     NotAnImage,
-    /// The file is past what one Picture may be, or past what was left of
-    /// what its Message may keep.
+    /// The file or the bytes are past what one Picture may be, or past what
+    /// was left of what its Message or its Tool Call may keep.
     TooLarge,
     /// The file could not be read or stored; its Message's time to read its
     /// files ran out before it was; or it is one the Server does not read:
     /// in another user's home, as `~user` names it, or on another host, as a
-    /// `file:` URL naming one or a network path does.
+    /// `file:` URL naming one or a network path does. For a Tool Call, the
+    /// bytes its result handed over could not be decoded or stored.
     Unreadable,
-    /// Its Message named too many pictures before it.
+    /// Its Message named, or its Tool Call returned, too many pictures before
+    /// it.
     TooMany,
     /// A reason this build does not know, from a side newer than it: the
     /// picture was not kept.
@@ -213,6 +220,66 @@ mod tests {
         );
         assert_eq!(missing.kept(), None);
         assert_eq!(missing.reason_not_kept(), Some(PictureNotKept::NoFile));
+    }
+
+    #[test]
+    fn a_tool_calls_entry_is_the_outcome_alone() {
+        assert_eq!(
+            serde_json::to_value([
+                PictureOutcome::kept(descriptor()),
+                PictureOutcome::not_kept(PictureNotKept::TooMany),
+            ])
+            .unwrap(),
+            serde_json::json!([
+                {
+                    "kept": {
+                        "id": "abc",
+                        "kind": { "type": "image", "width": 3, "height": 2 },
+                        "mime_type": "image/png",
+                        "byte_length": 70,
+                    },
+                },
+                { "not_kept": "too_many" },
+            ])
+        );
+    }
+
+    /// A Tool Call whose result returned no picture travels as one did
+    /// before the list was added, and one read from a side that never sends
+    /// it reads by its count alone (ADR-0088).
+    #[test]
+    fn a_tool_call_with_no_list_travels_and_reads_as_before() {
+        let tool_call = |pictures| crate::Activity::ToolCall {
+            id: crate::ActivityId::new(),
+            turn_id: crate::TurnId::new(),
+            status: crate::ActivityStatus::Completed,
+            name: "screenshot".to_owned(),
+            server: None,
+            input: String::new(),
+            input_truncated: false,
+            output: String::new(),
+            output_truncated: false,
+            omitted_parts: 1,
+            pictures,
+        };
+        let none = tool_call(Vec::new());
+        let sent = serde_json::to_value(&none).unwrap();
+        assert!(sent.get("pictures").is_none(), "{sent}");
+        assert_eq!(
+            serde_json::from_value::<crate::Activity>(sent).unwrap(),
+            none
+        );
+
+        let kept = tool_call(vec![PictureOutcome::kept(descriptor())]);
+        let sent = serde_json::to_value(&kept).unwrap();
+        assert_eq!(
+            sent["pictures"],
+            serde_json::json!([{ "kept": serde_json::to_value(descriptor()).unwrap() }])
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::Activity>(sent).unwrap(),
+            kept
+        );
     }
 
     #[test]

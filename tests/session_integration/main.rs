@@ -37,6 +37,7 @@ mod subagent_tree;
 mod subagents;
 mod support;
 mod titles;
+mod tool_call_pictures;
 mod turns;
 mod usage;
 mod usage_metrics;

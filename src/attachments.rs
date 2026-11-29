@@ -113,6 +113,16 @@ pub(crate) fn describe_picture(bytes: &[u8]) -> Option<AttachmentDescriptor> {
         .map(|header| descriptor(bytes, header))
 }
 
+/// How many of a picture's first bytes [`begins_as_picture`] reads.
+pub(crate) const PICTURE_HEAD_BYTES: usize = image_header::SNIFFED_BYTES;
+
+/// Whether `head`, the first [`PICTURE_HEAD_BYTES`] of some bytes, begins as
+/// a PNG, JPEG, GIF or WebP image, by its magic alone: what tells an
+/// embedded resource's blob for a picture before the whole of it is read.
+pub(crate) fn begins_as_picture(head: &[u8]) -> bool {
+    image_header::begins_as_admitted(head)
+}
+
 fn descriptor(bytes: &[u8], header: image_header::ImageHeader) -> AttachmentDescriptor {
     AttachmentDescriptor {
         id: AttachmentId::of_bytes(bytes),

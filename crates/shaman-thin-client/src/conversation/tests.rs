@@ -107,6 +107,7 @@ impl Built {
             output: String::new(),
             output_truncated: false,
             omitted_parts: 0,
+            pictures: Vec::new(),
         });
     }
 

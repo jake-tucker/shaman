@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 122;
+pub const PROTOCOL_VERSION: u32 = 123;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -4099,8 +4099,17 @@ pub enum Activity {
         /// sent, so a client can say so without reading it out of `output`.
         output_truncated: bool,
         /// How many parts of the result that were not text — images, audio,
-        /// resources — were left out of `output`.
+        /// resources — were left out of `output`, a Picture among them, so a
+        /// Client that draws none still says how much it left out
+        /// (ADR-0088).
         omitted_parts: u32,
+        /// What became of each picture part the result returned, in the
+        /// result's order, kept or not, arriving with the Tool Call's
+        /// completion (ADR-0088). Empty while it runs, for a result that
+        /// returned none, and for one recorded before a Server kept any; such
+        /// a Tool Call reads by its count alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<PictureOutcome>,
     },
     /// One block of Reasoning the Provider reported while working the Turn.
     Reasoning {
@@ -5047,6 +5056,7 @@ mod newer_kind_tests {
                 output: String::new(),
                 output_truncated: false,
                 omitted_parts: 0,
+                pictures: Vec::new(),
             },
             Activity::Reasoning {
                 id: id(),
@@ -7705,6 +7715,11 @@ pub enum SessionChange {
         activity_id: ActivityId,
         status: ActivityStatus,
         omitted_parts: u32,
+        /// What became of each picture part the result returned, kept before
+        /// this change is published, so no Client is handed an id it cannot
+        /// fetch (ADR-0088). Absent where it returned none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<PictureOutcome>,
     },
     ReasoningTitleChanged {
         activity_id: ActivityId,

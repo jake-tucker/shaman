@@ -3,7 +3,8 @@
 //! gone with it, and handed to a Client by id over the route that hands over
 //! an Attachment. No route reads a file by path.
 //!
-//! This is a Message's Picture (ADR-0086). As an Agent's Message stops being
+//! A Tool Call's Pictures, kept as it settles (ADR-0088), are read in
+//! [`tool_calls`]. The rest of this is a Message's Picture (ADR-0086). As an Agent's Message stops being
 //! written, whatever Provider wrote it and however its Turn settled, the
 //! Session store hands it here: the Message is read as CommonMark for the
 //! names it gives pictures ([`names`]), each name is read where the Session
@@ -38,9 +39,12 @@
 //! neither does a name of no file: an address on the web, another scheme,
 //! or a name with no directory.
 
+#[cfg(test)]
+pub(crate) mod captures;
 mod files;
 mod names;
 mod places;
+mod tool_calls;
 
 use std::{
     collections::HashMap,
@@ -65,6 +69,7 @@ use crate::{
 };
 
 pub(crate) use places::Places;
+pub use tool_calls::ToolCallPictures;
 
 /// The most names of one Message that are read.
 pub(crate) const MAX_MESSAGE_PICTURE_NAMES: usize = 16;

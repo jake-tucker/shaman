@@ -66,6 +66,7 @@ fn running_tool_call(
         output: String::new(),
         output_truncated: false,
         omitted_parts: 0,
+        pictures: Vec::new(),
     };
     let id = tool_call.id();
     snapshot
@@ -255,6 +256,7 @@ fn a_tool_call_of_the_turns_own_beside_the_wait_reads_working_until_it_settles()
             activity_id: read,
             status: ActivityStatus::Completed,
             omitted_parts: 0,
+            pictures: Vec::new(),
         }],
     );
     let line = indicator(&application);

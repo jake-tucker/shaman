@@ -642,8 +642,10 @@ pub(super) fn settle_in_flight_changes(
             } => changes.push(SessionChange::ToolCallStatusChanged {
                 activity_id: *id,
                 status: settled,
-                // No result came back, so no part of one was left out.
+                // No result came back, so no part of one was left out, and
+                // it holds no Picture (ADR-0088).
                 omitted_parts: 0,
+                pictures: Vec::new(),
             }),
             Activity::Reasoning {
                 id,
@@ -894,6 +896,7 @@ mod tests {
             output: String::new(),
             output_truncated: false,
             omitted_parts: 0,
+            pictures: Vec::new(),
         };
         let reasoning = Activity::Reasoning {
             id: ActivityId::new(),
@@ -939,6 +942,7 @@ mod tests {
                     activity_id: tool_call.id(),
                     status: ActivityStatus::Interrupted,
                     omitted_parts: 0,
+                    pictures: Vec::new(),
                 },
                 SessionChange::ReasoningStatusChanged {
                     activity_id: reasoning.id(),

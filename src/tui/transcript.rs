@@ -5882,6 +5882,7 @@ mod tests {
             output: "kept output".to_owned(),
             output_truncated: true,
             omitted_parts: 2,
+            pictures: Vec::new(),
         };
         let theme = Theme::system();
         let mut lines = Vec::new();
@@ -9027,6 +9028,7 @@ mod tests {
                         output: output.clone(),
                         output_truncated,
                         omitted_parts,
+                        pictures: Vec::new(),
                     };
                     assert_folded_output_row(
                         &activity,
@@ -9229,6 +9231,7 @@ mod tests {
                 output: long_output,
                 output_truncated: true,
                 omitted_parts: 0,
+                pictures: Vec::new(),
             },
             reasoning(
                 ActivityStatus::Active,

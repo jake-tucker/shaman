@@ -769,6 +769,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             activity_id: read,
             status: ProviderToolCallStatus::Completed,
             omitted_parts: 0,
+            pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
             activity_id: issue.clone(),
@@ -792,6 +793,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             activity_id: issue,
             status: ProviderToolCallStatus::Failed,
             omitted_parts: 2,
+            pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
             activity_id: note.clone(),
@@ -807,6 +809,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             activity_id: note,
             status: ProviderToolCallStatus::Completed,
             omitted_parts: 0,
+            pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
             activity_id: search,

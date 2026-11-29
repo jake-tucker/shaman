@@ -21,7 +21,7 @@ pub(crate) fn png() -> Vec<u8> {
 }
 
 /// A PNG of its own bytes, `length` long, so no two share an id.
-fn png_of(length: usize, tag: u8) -> Vec<u8> {
+pub(crate) fn png_of(length: usize, tag: u8) -> Vec<u8> {
     let mut bytes = png();
     bytes.resize(length.max(bytes.len()), tag);
     bytes

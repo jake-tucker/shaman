@@ -2320,6 +2320,7 @@ fn tool_call_activity_lifecycle_uses_typed_incremental_updates() {
                     output: String::new(),
                     output_truncated: false,
                     omitted_parts: 0,
+                    pictures: Vec::new(),
                 },
             }],
         },
@@ -2350,6 +2351,7 @@ fn tool_call_activity_lifecycle_uses_typed_incremental_updates() {
                 activity_id,
                 status: ActivityStatus::Failed,
                 omitted_parts: 2,
+                pictures: Vec::new(),
             }],
         },
     ];

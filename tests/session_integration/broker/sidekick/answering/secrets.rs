@@ -115,6 +115,7 @@ async fn recorded_call(
                 ProviderToolCallStatus::Completed
             },
             omitted_parts: 0,
+            pictures: Default::default(),
         },
     ] {
         sidekick_provider.emit_and_wait_until_observed(event).await;

@@ -244,6 +244,7 @@ async fn insights_are_read_over_the_api_and_a_backwards_interval_is_refused() {
             activity_id: issue,
             status: ProviderToolCallStatus::Failed,
             omitted_parts: 0,
+            pictures: Default::default(),
         },
         ProviderEvent::TurnCompleted,
     ] {

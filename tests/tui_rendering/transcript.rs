@@ -4053,6 +4053,7 @@ fn tool_call_activity_session(
         output: "the result\nof the tool\n".to_owned(),
         output_truncated: false,
         omitted_parts: 0,
+        pictures: Vec::new(),
     };
     snapshot
 }
@@ -4590,6 +4591,7 @@ fn an_active_tool_call_streams_into_its_live_tail_after_the_configured_latency()
                     activity_id,
                     status: ActivityStatus::Completed,
                     omitted_parts: 0,
+                    pictures: Vec::new(),
                 }],
             },
         )))
@@ -4651,6 +4653,7 @@ fn interrupting_a_turn_lands_the_watched_tool_call_in_its_peek() {
                     activity_id,
                     status: ActivityStatus::Interrupted,
                     omitted_parts: 0,
+                    pictures: Vec::new(),
                 }],
             },
         )))
@@ -6386,6 +6389,7 @@ fn command_run_snapshot(
                     output: format!("result of tool {tool_number}"),
                     output_truncated: false,
                     omitted_parts: 0,
+                    pictures: Vec::new(),
                 }
             }
             RunEntry::Reasoning(block) => Activity::Reasoning {
@@ -7873,6 +7877,7 @@ fn tool_call_settles(
             activity_id,
             status,
             omitted_parts: 0,
+            pictures: Vec::new(),
         }],
     }))
 }

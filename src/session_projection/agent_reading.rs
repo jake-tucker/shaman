@@ -1966,6 +1966,7 @@ mod tests {
             output: "No issues found.".to_owned(),
             output_truncated: false,
             omitted_parts: 0,
+            pictures: Vec::new(),
         });
         fixture.activity(Activity::Subagent {
             id: ActivityId::new(),

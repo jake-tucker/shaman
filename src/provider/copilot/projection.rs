@@ -132,10 +132,12 @@ use copilot_sdk::{
         AssistantIdleData, AssistantMessageData, AssistantMessageDeltaData,
         AssistantMessageStartData, AssistantReasoningData, AssistantReasoningDeltaData,
         AssistantUsageData, AutoTier, AutoTierSwitchFailureReason, ModelCallFailureData,
-        ModelCallFailureSource, SessionAutoModeResolvedData, SessionAutoTierSwitchFailedData,
+        ModelCallFailureSource, PersistedBinaryImageType, PersistedBinaryResult,
+        SessionAutoModeResolvedData, SessionAutoTierSwitchFailedData,
         SessionCompactionCompleteData, SessionErrorData, SessionEventType, SessionIdleData,
         SessionModelChangeData, SubagentCompletedData, SubagentFailedData, SubagentStartedData,
-        SystemNotificationData, ToolExecutionCompleteContent, ToolExecutionCompleteData,
+        SystemNotificationData, ToolExecutionCompleteContent,
+        ToolExecutionCompleteContentResourceDetails, ToolExecutionCompleteData,
         ToolExecutionStartData, ToolShellOutputData, UserMessageData, UserMessageDelivery,
     },
     subscription::RecvErrorKind,
@@ -158,7 +160,9 @@ use super::{
     routes::{self, Routes},
     session::{running_on, until_crash},
     skills::CopilotSkills,
-    tools::{PresentedToolCall, ToolDisposition, presented_tool_call, tool_activity_id},
+    tools::{
+        PictureCopy, PresentedToolCall, ToolDisposition, presented_tool_call, tool_activity_id,
+    },
     transport::CopilotConnection,
 };
 use crate::protocol::{
@@ -171,6 +175,7 @@ use crate::provider::{
     ProviderError, ProviderEvent, ProviderEventAttribution, ProviderEventStream,
     ProviderFileChangeStatus, ProviderMessageId, ProviderSubagentId, ProviderSubagentStatus,
     ProviderToolCallStatus, ProviderWatchId, ProviderWatchOutcome, ReportedMetering,
+    ToolCallPictures,
     actual_model::{self, SelectedModel},
     concise_remote_message, exclusive_count, first_line,
     harness::SharedHarnessHandle,
@@ -647,8 +652,12 @@ enum RunningTool {
     Command { streamed_output: String },
     /// A file tool's execution, recorded as a File Change, which keeps none of its output.
     FileChange,
-    /// Every other execution no more specific Activity records, recorded as a Tool Call.
-    ToolCall { streamed_output: String },
+    /// Every other execution no more specific Activity records, recorded as a Tool Call, and the
+    /// copy of the pictures its result returns that is kept.
+    ToolCall {
+        streamed_output: String,
+        pictures: PictureCopy,
+    },
     /// A [`SPAWN_TOOL`](super::tools::SPAWN_TOOL) execution, whose Tool Call is held back while
     /// the Subagent row answers for the delegation. A spawn that never opens its Subagent has no
     /// row answering for it, so the withheld Tool Call surfaces when the execution settles or the
@@ -4194,6 +4203,7 @@ fn project_tool_started(
             (
                 RunningTool::ToolCall {
                     streamed_output: String::new(),
+                    pictures: PictureCopy::of(started),
                 },
                 vec![ProviderEvent::ToolCallStarted {
                     activity_id,
@@ -4245,7 +4255,9 @@ fn project_tool_output(
                 content: output,
             }]
         }
-        Some(RunningTool::ToolCall { streamed_output }) => {
+        Some(RunningTool::ToolCall {
+            streamed_output, ..
+        }) => {
             streamed_output.push_str(&output);
             vec![ProviderEvent::ToolCallOutputDelta {
                 activity_id,
@@ -4282,9 +4294,10 @@ fn project_tool_completed(
             },
             diffs: None,
         }],
-        Some(RunningTool::ToolCall { streamed_output }) => {
-            settle_tool_call_events(completed, &streamed_output)
-        }
+        Some(RunningTool::ToolCall {
+            streamed_output,
+            pictures,
+        }) => settle_tool_call_events(completed, &streamed_output, pictures),
         Some(RunningTool::Spawn {
             withheld,
             streamed_output,
@@ -4297,7 +4310,11 @@ fn project_tool_completed(
             // withheld Tool Call surfaces here, carrying what the execution reported went wrong.
             let mut projected =
                 surface_withheld_spawn(&completed.tool_call_id, withheld, streamed_output.clone());
-            projected.extend(settle_tool_call_events(completed, &streamed_output));
+            projected.extend(settle_tool_call_events(
+                completed,
+                &streamed_output,
+                PictureCopy::Tools,
+            ));
             projected
         }
         Some(RunningTool::Unrecorded) | None => Vec::new(),
@@ -4382,10 +4399,12 @@ fn command_exit_status(completed: &ToolExecutionCompleteData) -> Option<i32> {
 }
 
 /// Settles a Tool Call on what its tool execution came to: the rest of its result's text, or the
-/// error a failed one reports instead, and a count of the result's parts that are not text.
+/// error a failed one reports instead, a count of the result's parts that are not text, and the
+/// `copy` of the pictures it returned that is kept.
 fn settle_tool_call_events(
     completed: &ToolExecutionCompleteData,
     streamed_output: &str,
+    copy: PictureCopy,
 ) -> Vec<ProviderEvent> {
     let activity_id = tool_activity_id(&completed.tool_call_id);
     let mut projected = Vec::with_capacity(2);
@@ -4402,17 +4421,19 @@ fn settle_tool_call_events(
         } else {
             ProviderToolCallStatus::Failed
         },
-        omitted_parts: omitted_result_parts(completed),
+        omitted_parts: omitted_result_parts(completed, copy),
+        pictures: returned_pictures(completed, copy),
     });
     projected
 }
 
 /// How many parts of a completed execution's result are not text — images, audio, resources — and
-/// so are left out of its output. Text, and the shell output a terminal part reports, is output.
-fn omitted_result_parts(completed: &ToolExecutionCompleteData) -> u32 {
-    let omitted = completed
-        .result
-        .as_ref()
+/// so are left out of its output, a Picture among them (ADR-0088). Text, and the shell output a
+/// terminal part reports, is output. A result that hands its pictures to its Model alone, as
+/// `view`'s does, counts each of them too.
+fn omitted_result_parts(completed: &ToolExecutionCompleteData, copy: PictureCopy) -> u32 {
+    let result = completed.result.as_ref();
+    let contents = result
         .and_then(|result| result.contents.as_deref())
         .unwrap_or_default()
         .iter()
@@ -4426,7 +4447,56 @@ fn omitted_result_parts(completed: &ToolExecutionCompleteData) -> u32 {
             )
         })
         .count();
-    u32::try_from(omitted).unwrap_or(u32::MAX)
+    let models = match copy {
+        PictureCopy::Tools => 0,
+        PictureCopy::Models => result
+            .and_then(|result| result.binary_results_for_llm.as_deref())
+            .unwrap_or_default()
+            .len(),
+    };
+    u32::try_from(contents + models).unwrap_or(u32::MAX)
+}
+
+/// The pictures a completed execution's result returned, in its order, from the `copy` kept: the
+/// tool's own image parts and the embedded resources whose blob is a picture, or for a tool that
+/// hands its pictures to its Model alone, the Model's copy. The other copy, and the three
+/// `model.*` events that repeat both, are never read (ADR-0088).
+fn returned_pictures(completed: &ToolExecutionCompleteData, copy: PictureCopy) -> ToolCallPictures {
+    let mut pictures = ToolCallPictures::new();
+    let Some(result) = completed.result.as_ref() else {
+        return pictures;
+    };
+    match copy {
+        PictureCopy::Tools => {
+            for part in result.contents.as_deref().unwrap_or_default() {
+                match part {
+                    ToolExecutionCompleteContent::Image(image) => pictures.push_image(&image.data),
+                    ToolExecutionCompleteContent::Resource(resource) => {
+                        if let ToolExecutionCompleteContentResourceDetails::EmbeddedBlobResourceContents(
+                            blob,
+                        ) = &resource.resource
+                        {
+                            pictures.push_blob(&blob.blob);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        PictureCopy::Models => {
+            for part in result.binary_results_for_llm.as_deref().unwrap_or_default() {
+                if let PersistedBinaryResult::PersistedBinaryImage(binary) = part {
+                    match binary.r#type {
+                        PersistedBinaryImageType::Image => pictures.push_image(&binary.data),
+                        PersistedBinaryImageType::Resource | PersistedBinaryImageType::Unknown => {
+                            pictures.push_blob(&binary.data);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pictures
 }
 
 /// What the completed execution adds to the output already streamed: the rest of a result the
@@ -4686,6 +4756,9 @@ fn decode<T: serde::de::DeserializeOwned>(event: &SessionEvent) -> Result<T, Pro
         ))
     })
 }
+
+#[cfg(test)]
+mod tool_call_picture_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6438,6 +6511,13 @@ mod tests {
                     activity_id: tool_call,
                     status: ProviderToolCallStatus::Completed,
                     omitted_parts: 2,
+                    // The image part is a picture part, though its bytes, a PNG's signature
+                    // alone, measure no image; the audio part is none.
+                    pictures: {
+                        let mut pictures = ToolCallPictures::new();
+                        pictures.push_image("iVBORw0KGgo=");
+                        pictures
+                    },
                 },
             ]
         );
@@ -7301,6 +7381,7 @@ mod tests {
                     activity_id: tool_activity_id("t-spawn"),
                     status: ProviderToolCallStatus::Failed,
                     omitted_parts: 0,
+                    pictures: Default::default(),
                 },
             ],
             "with no Subagent row answering for the delegation, the failed spawn stays visible"

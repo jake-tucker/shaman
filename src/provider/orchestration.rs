@@ -3167,7 +3167,12 @@ async fn run_provider_session(
                         Err(_) => continue,
                     }
                 }
-                ActorInput::Event(Some(Ok(attributed))) => {
+                ActorInput::Event(Some(Ok(mut attributed))) => {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => break 'actor,
+                        () = keep_returned_pictures(&mut attributed, &attachments) => {}
+                    }
                     let identity = provider
                         .as_ref()
                         .expect("Provider events arrive over a live connection")
@@ -4729,7 +4734,14 @@ async fn run_provider_session(
                     .await,
                 );
             }
-            ActorInput::Event(event) => {
+            ActorInput::Event(mut event) => {
+                if let Some(Ok(attributed)) = &mut event {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => break 'actor,
+                        () = keep_returned_pictures(attributed, &attachments) => {}
+                    }
+                }
                 let Some(current) = active.as_mut() else {
                     continue;
                 };
@@ -6363,6 +6375,22 @@ pub(crate) fn skill_delivery_failure_message(error: SkillCatalogError) -> String
 // One parameter per piece of actor state the event vocabulary reaches; the
 // owning Session and a Subagent route project through the identical list.
 #[allow(clippy::too_many_arguments)]
+/// Keeps the Pictures a completed Tool Call's result returned, as the event
+/// is taken from its Provider and before anything of it is published, so the
+/// completion that says what became of each hands no Client an id it cannot
+/// fetch (ADR-0088). The Session the completion is published to joins them,
+/// a native Subagent's own among them.
+async fn keep_returned_pictures(
+    attributed: &mut AttributedProviderEvent,
+    attachments: &AttachmentStore,
+) {
+    if let ProviderEvent::ToolCallCompleted { pictures, .. } = &mut attributed.event
+        && !pictures.is_empty()
+    {
+        pictures.keep(attachments).await;
+    }
+}
+
 fn project_provider_event(
     sessions: &SessionStore,
     updates: &ProviderUpdateGate,
@@ -6925,6 +6953,7 @@ fn project_provider_event(
                                     output: String::new(),
                                     output_truncated: false,
                                     omitted_parts: 0,
+                                    pictures: Vec::new(),
                                 },
                             },
                         )
@@ -6987,6 +7016,7 @@ fn project_provider_event(
                 activity_id,
                 status,
                 omitted_parts,
+                pictures,
             } => {
                 let Some(tool_call) = active.tool_call_activities.get(&activity_id) else {
                     return fail_invalid_provider_event(
@@ -7007,6 +7037,9 @@ fn project_provider_event(
                                 ProviderToolCallStatus::Interrupted => ActivityStatus::Interrupted,
                             },
                             omitted_parts,
+                            // Kept as the event was taken from the Provider,
+                            // before this publishes them.
+                            pictures: pictures.outcomes(),
                         },
                     )
                     .map(|_| {

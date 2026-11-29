@@ -39,6 +39,7 @@ mod version;
 
 pub use crate::broker::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 pub use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
+pub use crate::pictures::ToolCallPictures;
 pub use claude::{ClaudeCacheLifetimes, ClaudeRuntime};
 pub use codex::CodexRuntime;
 pub use copilot::CopilotRuntime;
@@ -1355,8 +1356,13 @@ pub enum ProviderEvent {
         activity_id: ProviderActivityId,
         status: ProviderToolCallStatus,
         /// How many parts of the result that were not text — images, audio,
-        /// resources — the Provider left out of the output it sent.
+        /// resources — the Provider left out of the output it sent, every
+        /// picture part among them (ADR-0088).
         omitted_parts: u32,
+        /// Each picture part the result returned, in its order, as the
+        /// Provider handed it over. Orchestration keeps them before it
+        /// publishes the completion.
+        pictures: ToolCallPictures,
     },
     /// The Provider began a block of Reasoning. Its content follows as deltas,
     /// and its title arrives separately because a Provider that leads with one

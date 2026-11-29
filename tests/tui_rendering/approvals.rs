@@ -196,6 +196,7 @@ fn every_typed_subject_renders_all_available_detail_reason_and_tool_link() {
             output: String::new(),
             output_truncated: false,
             omitted_parts: 0,
+            pictures: Vec::new(),
         },
     );
     let mut other_tool = approval_activity(

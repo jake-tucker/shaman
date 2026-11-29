@@ -125,6 +125,7 @@ fn tool(turn: TurnId, name: &str, input: &str) -> Activity {
         output: String::new(),
         output_truncated: false,
         omitted_parts: 0,
+        pictures: Vec::new(),
     }
 }
 
@@ -452,6 +453,7 @@ fn a_tool_call_is_listed_by_its_tool_and_input_and_its_detail_says_what_its_resu
         output: "<html>".to_owned(),
         output_truncated: false,
         omitted_parts: 2,
+        pictures: Vec::new(),
     });
     let work = built.work(turn);
     let row = row_of(&work, 0);

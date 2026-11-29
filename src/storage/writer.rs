@@ -1860,6 +1860,7 @@ mod tests {
                 output: String::new(),
                 output_truncated: false,
                 omitted_parts: 0,
+                pictures: Vec::new(),
             },
             Activity::Reasoning {
                 id: ActivityId::new(),
@@ -2196,6 +2197,7 @@ mod tests {
                     activity_id: tool_call,
                     status: ActivityStatus::Completed,
                     omitted_parts: 1,
+                    pictures: Vec::new(),
                 },
                 SessionChange::ReasoningStatusChanged {
                     activity_id: reasoning,

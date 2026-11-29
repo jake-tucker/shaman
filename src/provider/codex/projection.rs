@@ -3564,6 +3564,7 @@ fn project_tool_use_completed(
         activity_id,
         status: outcome.status,
         omitted_parts: outcome.omitted_parts,
+        pictures: crate::provider::ToolCallPictures::new(),
     });
     attributed(&attribution, projected)
 }
@@ -3941,6 +3942,7 @@ mod tests {
                     activity_id: ProviderActivityId::new(ITEM),
                     status: ProviderToolCallStatus::Completed,
                     omitted_parts: 0,
+                    pictures: Default::default(),
                 },
             ],
             "the search settles with no output"
@@ -3982,6 +3984,7 @@ mod tests {
                     activity_id: ProviderActivityId::new(ITEM),
                     status: ProviderToolCallStatus::Completed,
                     omitted_parts: 1,
+                    pictures: Default::default(),
                 },
             ]
         );
@@ -4006,6 +4009,7 @@ mod tests {
                     activity_id: ProviderActivityId::new(ITEM),
                     status: ProviderToolCallStatus::Completed,
                     omitted_parts: 0,
+                    pictures: Default::default(),
                 },
             ]
         );

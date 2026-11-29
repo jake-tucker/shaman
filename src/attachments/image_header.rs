@@ -74,6 +74,16 @@ pub(crate) fn read(bytes: &[u8]) -> Result<ImageHeader, HeaderError> {
     })
 }
 
+/// How many of an image's first bytes tell which of the four formats it
+/// begins as, if any.
+pub(crate) const SNIFFED_BYTES: usize = 12;
+
+/// Whether `head`, an image's first bytes, begins as one of the four
+/// formats, whatever follows.
+pub(crate) fn begins_as_admitted(head: &[u8]) -> bool {
+    sniff(head).is_some()
+}
+
 fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(ImageFormat::Png)

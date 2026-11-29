@@ -137,6 +137,32 @@ pub(super) fn tool_activity_id(tool_call_id: &str) -> ProviderActivityId {
     ProviderActivityId::new(format!("tool:{tool_call_id}"))
 }
 
+/// Copilot's built-in tool for looking at a file, which hands a picture to its Model alone: its
+/// result has no `contents`, only the copy made for the Model, shrunk past about 3 MiB or 2000
+/// pixels a side and a GIF made a PNG (ADR-0088).
+const VIEW_TOOL: &str = "view";
+
+/// Which copy of a picture a Tool Call's result returns is kept (ADR-0088).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PictureCopy {
+    /// The tool's own bytes, in `contents`: an MCP tool's, and any other's that sends some.
+    Tools,
+    /// The copy made for the Model, in `binaryResultsForLlm`, which is all the built-in `view`
+    /// sends.
+    Models,
+}
+
+impl PictureCopy {
+    /// The copy of the pictures `started` returns that is kept.
+    pub(super) fn of(started: &ToolExecutionStartData) -> Self {
+        if mcp_server(started).is_none() && started.tool_name == VIEW_TOOL {
+            Self::Models
+        } else {
+            Self::Tools
+        }
+    }
+}
+
 /// The MCP server hosting the Tool, when one does.
 fn mcp_server(started: &ToolExecutionStartData) -> Option<&str> {
     started

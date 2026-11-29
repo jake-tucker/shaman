@@ -1,5 +1,5 @@
 {
-  "protocol_version": 122,
+  "protocol_version": 123,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -1002,6 +1002,12 @@
               "type": "integer",
               "format": "uint32",
               "minimum": 0
+            },
+            "pictures": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PictureOutcome"
+              }
             },
             "kind": {
               "type": "string",
@@ -5361,6 +5367,31 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PictureOutcome": {
+      "type": "object",
+      "properties": {
+        "kept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachmentDescriptor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "not_kept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PictureNotKept"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
     "Position": {
       "type": "string"
     },
@@ -8846,6 +8877,12 @@
               "type": "integer",
               "format": "uint32",
               "minimum": 0
+            },
+            "pictures": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PictureOutcome"
+              }
             },
             "type": {
               "type": "string",

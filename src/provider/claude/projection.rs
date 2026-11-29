@@ -117,7 +117,7 @@ use crate::provider::{
     AttributedProviderEvent, ProviderActivityId, ProviderCommandStatus, ProviderError,
     ProviderEvent, ProviderEventAttribution, ProviderEventStream, ProviderFileChangeStatus,
     ProviderSubagentId, ProviderSubagentStatus, ProviderToolCallStatus, ProviderWatchId,
-    ProviderWatchOutcome, ReportedMetering, ToolCallInput,
+    ProviderWatchOutcome, ReportedMetering, ToolCallInput, ToolCallPictures,
 };
 
 /// The tool whose executions are Command Activity. Claude sends the command itself as the tool's
@@ -2692,6 +2692,7 @@ impl ClaudeProjection {
                         ProviderToolCallStatus::Completed
                     },
                     omitted_parts: omitted_result_parts(content),
+                    pictures: returned_pictures(content),
                 },
             ));
             return;
@@ -2938,6 +2939,8 @@ impl ClaudeProjection {
                     ProviderToolCallStatus::Failed
                 },
                 omitted_parts: 0,
+                // No result came back, so it returned no Picture.
+                pictures: ToolCallPictures::new(),
             });
         }
         // An edit of the loop's own whose block never closed never ran, and never had a row.
@@ -3137,17 +3140,50 @@ fn next_reasoning_activity(reasoning_blocks: &mut u64) -> ProviderActivityId {
     activity
 }
 
-/// How many parts of a tool result are not text — images, documents, resources — and so are left
-/// out of its output. A bare string is text entire.
+/// How many parts of a tool result are not text — pictures, documents, resources — and so are left
+/// out of its output, a Picture among them (ADR-0088). A bare string is text entire, and a
+/// `tool_reference` block is the CLI's plumbing, naming a deferred tool it loaded, and no part a
+/// reader was not shown.
 fn omitted_result_parts(content: &Value) -> u32 {
     let Value::Array(blocks) = content else {
         return 0;
     };
     let omitted = blocks
         .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) != Some("text"))
+        .filter(|block| {
+            !matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("text" | "tool_reference")
+            )
+        })
         .count();
     u32::try_from(omitted).unwrap_or(u32::MAX)
+}
+
+/// The pictures a tool result returned: each `image` block whose bytes ride inline, as base64, in
+/// the order the result holds them. An MCP tool's embedded resource whose blob is a picture reaches
+/// the result as such a block; a resource link, as text. The CLI writes the same bytes again beside
+/// the result, in the message's `tool_use_result`, which is never read (ADR-0088).
+fn returned_pictures(content: &Value) -> ToolCallPictures {
+    let mut pictures = ToolCallPictures::new();
+    let Value::Array(blocks) = content else {
+        return pictures;
+    };
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(source) = block.get("source") else {
+            continue;
+        };
+        if source.get("type").and_then(Value::as_str) != Some("base64") {
+            continue;
+        }
+        if let Some(encoded) = source.get("data").and_then(Value::as_str) {
+            pictures.push_image(encoded);
+        }
+    }
+    pictures
 }
 
 /// The text a tool result or a user message carries, in either shape the wire carries it: a bare
@@ -3167,6 +3203,9 @@ fn content_text(content: &Value) -> String {
 
 #[cfg(test)]
 mod file_change_diff_tests;
+
+#[cfg(test)]
+mod tool_call_picture_tests;
 
 #[cfg(test)]
 mod tests {

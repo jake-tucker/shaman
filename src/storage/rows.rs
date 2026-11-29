@@ -483,10 +483,11 @@ pub(super) struct StoredRows {
     /// spawn that creates the Session, and never moves after.
     pub(super) subagent_identity: Option<ProviderSubagentIdentityRow>,
     /// Every Attachment the inserted Prompts and Messages bind, and every
-    /// Picture the inserted and moved Messages keep, once each. A Prompt or
-    /// Message binds its Attachments as it is added and never after, so the
-    /// rows storage already holds have joined theirs; a Message keeps its
-    /// Pictures once it has stopped being written, which moves its row.
+    /// Picture the inserted and moved Messages and Tool Calls keep, once
+    /// each. A Prompt or Message binds its Attachments as it is added and
+    /// never after, so the rows storage already holds have joined theirs; a
+    /// Message keeps its Pictures once it has stopped being written, and a
+    /// Tool Call as it completes, each of which moves its row.
     pub(super) attachment_ids: Vec<String>,
     /// The diffs of each File Change whose diffs were replaced, or of every
     /// one the Session holds where it is written whole, each written in place
@@ -577,6 +578,22 @@ impl StoredRows {
             .iter()
             .filter(|_| !whole)
             .filter_map(|index| snapshot.messages.get(*index));
+        // A Tool Call's Pictures arrive with its completion, which moves its
+        // row, or with the row itself where storage held none of it yet.
+        let moved_activities = unsaved
+            .activities
+            .iter()
+            .filter(|_| !whole)
+            .filter_map(|index| snapshot.activities.get(*index));
+        let tool_call_pictures = new_activities
+            .iter()
+            .chain(moved_activities)
+            .filter_map(|activity| match activity {
+                Activity::ToolCall { pictures, .. } => Some(pictures),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|picture| picture.kept_picture());
         let attachment_ids = new_prompts
             .iter()
             .flat_map(|prompt| &prompt.attachments)
@@ -588,6 +605,7 @@ impl StoredRows {
                     .chain(moved_messages)
                     .flat_map(|message| &message.pictures)
                     .filter_map(|picture| picture.kept())
+                    .chain(tool_call_pictures)
                     .map(|kept| kept.id.as_str().to_owned()),
             )
             .collect::<std::collections::BTreeSet<_>>()
@@ -1686,6 +1704,11 @@ enum StoredActivityPayload<'a> {
         output: Cow<'a, str>,
         output_truncated: bool,
         omitted_parts: u32,
+        /// What became of each picture its result returned, once it settled;
+        /// absent where it returned none, and for every row written before a
+        /// Server kept any.
+        #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+        pictures: Cow<'a, [crate::protocol::PictureOutcome]>,
     },
     Reasoning {
         status: ActivityStatus,
@@ -1854,6 +1877,7 @@ impl StoredActivityPayload<'_> {
                 output,
                 output_truncated,
                 omitted_parts,
+                pictures,
             } => Activity::ToolCall {
                 id,
                 turn_id: turn_id?,
@@ -1865,6 +1889,7 @@ impl StoredActivityPayload<'_> {
                 output: output.into_owned(),
                 output_truncated,
                 omitted_parts,
+                pictures: pictures.into_owned(),
             },
             Self::Reasoning {
                 status,
@@ -2067,6 +2092,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output,
                 output_truncated,
                 omitted_parts,
+                pictures,
                 ..
             } => Self::ToolCall {
                 status: *status,
@@ -2077,6 +2103,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output: Cow::Borrowed(output),
                 output_truncated: *output_truncated,
                 omitted_parts: *omitted_parts,
+                pictures: Cow::Borrowed(pictures),
             },
             Activity::Reasoning {
                 status,

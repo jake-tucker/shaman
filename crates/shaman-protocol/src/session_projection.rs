@@ -470,11 +470,13 @@ impl ValidatedChanges {
                 SessionChange::ToolCallStatusChanged {
                     status,
                     omitted_parts,
+                    pictures,
                     ..
                 } => {
                     let Activity::ToolCall {
                         status: current_status,
                         omitted_parts: current_omitted_parts,
+                        pictures: current_pictures,
                         ..
                     } = &mut next.activities[resolved()]
                     else {
@@ -482,6 +484,7 @@ impl ValidatedChanges {
                     };
                     *current_status = *status;
                     *current_omitted_parts = *omitted_parts;
+                    current_pictures.clone_from(pictures);
                 }
                 SessionChange::ReasoningTitleChanged { title, .. } => {
                     let Activity::Reasoning {
