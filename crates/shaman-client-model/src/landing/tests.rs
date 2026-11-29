@@ -275,3 +275,60 @@ fn nowhere_to_begin_and_an_unavailable_directory_say_so() {
     model.adopt_landing(gone);
     assert_eq!(model.landing_readings(None)[1], LandingReading::Unavailable);
 }
+
+#[test]
+fn taking_a_created_session_clears_a_spent_worktree_intent() {
+    let prompt_snapshot = |prompt_id: shaman_protocol::PromptId, text: &str| {
+        let mut created = crate::fixtures::snapshot();
+        created.prompts.push(shaman_protocol::Prompt {
+            id: prompt_id,
+            text: text.to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: PromptDelivery::Steer,
+            admission_order: shaman_protocol::PromptOrder(1),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            refused_in: None,
+            taken: None,
+        });
+        created
+    };
+
+    // Open: the Session answering this claim clears the spent intent, while another Prompt's does not.
+    let (mut model, intent, attempt, prompt_id) = preparing();
+    let _ = model.take_checkout_prepared(attempt, prompt_id, made(&intent, &worktree_of_root()));
+    assert!(model.landing().new_worktree().is_some());
+
+    let other_snapshot = crate::fixtures::snapshot();
+    assert!(matches!(
+        model.take_created_session(&other_snapshot),
+        crate::submission::CreationTaken::AnswersAnotherClaim
+    ));
+    assert!(model.landing().new_worktree().is_some());
+
+    let created = prompt_snapshot(prompt_id, "begin");
+    assert!(matches!(
+        model.take_created_session(&created),
+        crate::submission::CreationTaken::Open { released: Some(_) }
+    ));
+    assert!(model.landing().new_worktree().is_none());
+
+    // Detached: a creation the reader walked away from also clears the spent intent.
+    let (mut detached, intent, attempt, prompt_id) = preparing();
+    let _ = detached.take_checkout_prepared(attempt, prompt_id, made(&intent, &worktree_of_root()));
+    let elsewhere =
+        shaman_protocol::SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+    act(
+        &mut detached,
+        ReaderAct::OpenSession(elsewhere, crate::fixtures::moment()),
+    );
+    assert!(detached.landing().new_worktree().is_some());
+    let late = prompt_snapshot(prompt_id, "begin");
+    assert!(matches!(
+        detached.take_created_session(&late),
+        crate::submission::CreationTaken::Detached
+    ));
+    assert!(detached.landing().new_worktree().is_none());
+}

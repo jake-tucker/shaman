@@ -625,6 +625,7 @@ impl ClientModel {
             return CreationTaken::AnswersAnotherClaim;
         }
         let released = self.release_claim();
+        self.landing.set_new_worktree(None);
         // Without a claim, the only creation this client could have walked away
         // from is the submission still waiting on an answer. A Session arriving
         // for anything else — a client that never drew a claim for it — is

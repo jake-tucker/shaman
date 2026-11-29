@@ -86,15 +86,9 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
-    /// Whether the window has ever asked.
-    pub(crate) fn has_asked(&self) -> bool {
-        self.asked > 0
-    }
-
-    /// Whether its Server has answered what it last asked.
-    #[cfg(test)]
+    /// Whether its Server has answered where the Landing stands.
     pub(crate) fn is_answered(&self) -> bool {
-        self.has_asked() && self.awaiting.is_none()
+        self.asked > 0 && self.awaiting.is_none()
     }
 
     /// Numbers a new ask, the one awaited.
@@ -400,9 +394,9 @@ impl Window {
         self.show_draft();
     }
 
-    /// The window's first run has attached: it asks its Server where its Landing stands, once.
+    /// A run has attached: until its Server has answered where the Landing stands, it asks.
     pub(crate) fn resolve_landing(&mut self) -> Option<Ask> {
-        if self.resolution.has_asked() || *self.model.outlook() != Outlook::Local {
+        if self.resolution.is_answered() || *self.model.outlook() != Outlook::Local {
             return None;
         }
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {

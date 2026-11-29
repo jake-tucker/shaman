@@ -8428,16 +8428,12 @@ impl Application {
         let claimed = self.state.model.provisional_reference();
         let claim = match self.state.model.take_created_session(&snapshot) {
             CreationTaken::AnswersAnotherClaim => return Ok(ApplicationTransition::Continue),
-            CreationTaken::Detached => {
-                self.state.model.landing_mut().set_new_worktree(None);
-                return Ok(ApplicationTransition::Continue);
-            }
+            CreationTaken::Detached => return Ok(ApplicationTransition::Continue),
             CreationTaken::Open { released } => released,
         };
         if claim.is_some() {
             self.state.let_go_of_claim(claimed);
         }
-        self.state.model.landing_mut().set_new_worktree(None);
         let title = snapshot.title.clone();
         let answered = claim.is_some();
         self.state.apply_session(SessionEvent::snapshot(snapshot))?;

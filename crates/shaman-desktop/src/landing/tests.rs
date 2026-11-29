@@ -474,19 +474,41 @@ fn begun_in_a_new_worktree(after_creation: AfterWorktreeCreation) -> (Runtime<Wi
 
 #[test]
 fn a_new_worktree_is_said_as_it_is_made_and_the_landing_returns_once_the_session_begins_in_it() {
-    let (rt, _) = begun_in_a_new_worktree(AfterWorktreeCreation::Return);
+    let (mut rt, _) = begun_in_a_new_worktree(AfterWorktreeCreation::Return);
     assert_eq!(
         rt.state.model.landing().execution_directory(),
         Some(repository_root().as_path())
+    );
+    assert!(
+        rt.state.model.landing().new_worktree().is_none(),
+        "the spent Worktree intent is cleared"
+    );
+    press(&mut rt, "new-session");
+    settled(&mut rt);
+    assert!(shown(&rt, "landing"));
+    assert!(
+        find(&rt, "reading-worktree-intent").is_none(),
+        "reopening the Landing shows no stale Worktree intent"
     );
 }
 
 #[test]
 fn under_stay_the_landing_stays_in_the_worktree_made() {
-    let (rt, made) = begun_in_a_new_worktree(AfterWorktreeCreation::Stay);
+    let (mut rt, made) = begun_in_a_new_worktree(AfterWorktreeCreation::Stay);
     assert_eq!(
         rt.state.model.landing().execution_directory(),
         Some(made.as_path())
+    );
+    assert!(
+        rt.state.model.landing().new_worktree().is_none(),
+        "the spent Worktree intent is cleared"
+    );
+    press(&mut rt, "new-session");
+    settled(&mut rt);
+    assert!(shown(&rt, "landing"));
+    assert!(
+        find(&rt, "reading-worktree-intent").is_none(),
+        "reopening the Landing shows no stale Worktree intent"
     );
 }
 
@@ -849,5 +871,84 @@ fn stop_while_the_session_is_asked_for_says_the_interrupt_is_held_and_offers_not
     assert_eq!(
         rt.state.model.provisional().map(|claim| claim.prompt().id),
         before.map(|claim| claim.prompt().id)
+    );
+}
+
+#[test]
+fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered() {
+    let resolution_id = |asks: Vec<crate::run::Ask>| {
+        asks.into_iter().find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                surface: WorkspaceResolutionSurface::Outlook,
+                request_id,
+                ..
+            }) => Some(request_id),
+            _ => None,
+        })
+    };
+    let Opened { mut rt, .. } = opened();
+    let mut first_replies = running(&mut rt);
+    let first = resolution_id(asked(&mut first_replies)).expect("run 1 asks for resolution");
+    assert!(!rt.state.resolution.is_answered());
+
+    // Run 1 ends before WorkspaceResolved arrives; run 2 asks again with a new request id.
+    rt.update(|window, _| window.end_run());
+    let mut second_replies = running(&mut rt);
+    let second = resolution_id(asked(&mut second_replies)).expect("run 2 asks again");
+    assert_ne!(second, first);
+
+    // A stale answer for run 1's request id is ignored.
+    let stale_root = repository_root().join("stale");
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id: first,
+            result: Ok(ResolvedWorkspace::directory(stale_root.clone())),
+        },
+    );
+    assert!(!rt.state.resolution.is_answered());
+    assert_ne!(
+        rt.state.model.landing().execution_directory(),
+        Some(stale_root.as_path())
+    );
+
+    // Run 2's answer is adopted, and a later run does not ask again.
+    let root = repository_root();
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id: second,
+            result: Ok(fixtures::in_a_repository(&root, &root, "main")),
+        },
+    );
+    assert!(rt.state.resolution.is_answered());
+    assert_eq!(
+        rt.state.model.landing().execution_directory(),
+        Some(root.as_path())
+    );
+
+    rt.update(|window, _| window.end_run());
+    let mut third_replies = running(&mut rt);
+    assert_eq!(
+        resolution_id(asked(&mut third_replies)),
+        None,
+        "already answered, so run 3 does not re-ask"
+    );
+}
+
+#[test]
+fn landing_remote_scene_shows_remote_checkout_state_and_worktree_intent() {
+    let mut rt = crate::testing::Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "landing-remote");
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "reading-remote-text"), "studio");
+    assert_eq!(text_of(&rt, "reading-checkout-text"), "main");
+    assert_eq!(
+        text_of(&rt, "reading-worktree-intent-text"),
+        NEW_WORKTREE_ON_SUBMIT
     );
 }

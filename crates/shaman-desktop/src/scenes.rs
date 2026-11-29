@@ -40,8 +40,8 @@ pub(crate) const SCENES: &[Scene] = &[
     ("landing-remote", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::landing_in_repository(w);
         fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        fixtures::landing_in_repository(w);
         w.model
             .landing_mut()
             .set_new_worktree(Some(fixtures::worktree_intent()));
@@ -75,7 +75,7 @@ pub(crate) const SCENES: &[Scene] = &[
             let _ = w.apply(ClientEvent::SessionCreationFailed {
                 prompt_id,
                 code: None,
-                error: "The Provider could not be reached".to_owned(),
+                error: "The provider could not be reached".to_owned(),
             });
         }
     }),
