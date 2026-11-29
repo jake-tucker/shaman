@@ -8717,7 +8717,13 @@ fn render_pending_prompts(
         .iter()
         .enumerate()
         .map(|(index, prompt)| {
-            let text = prompt.text.replace('\n', " ");
+            // A steer its Provider refused leads the box, saying so, where it
+            // waits for the turn to end and may be taken back (ADR 0087).
+            let text = if prompt.refused {
+                format!("Refused · {}", prompt.text.replace('\n', " "))
+            } else {
+                prompt.text.replace('\n', " ")
+            };
             let marker = if selected == Some(prompt.id) {
                 "› "
             } else {

@@ -36,6 +36,8 @@ use crate::draft::DraftKey;
 mod stop_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod waiting_steer_tests;
 
 /// One spawned preparation of a Worktree, distinct from the stable Prompt and
 /// Preparation identities so an interrupted task cannot answer a retry. It is
@@ -272,13 +274,18 @@ pub(crate) enum SubmissionTarget {
     AdmitPrompt(SessionReference, PromptDelivery),
 }
 
-/// A Prompt waiting to begin a Turn of its own, as the composer lists it.
+/// A Prompt waiting where the composer lists it, in the queue: one queued
+/// to begin a Turn of its own, or a steer its Provider refused that waits
+/// for the working Turn to end (ADR 0087).
 #[derive(Clone, Copy, Debug)]
 pub struct QueuedPrompt<'a> {
     pub id: PromptId,
     pub text: &'a str,
     /// Who sent it on the user's behalf; `None` for the user's own.
     pub author: Option<&'a shaman_protocol::Author>,
+    /// Whether it is a steer its Provider refused, which its writer may take
+    /// back and not promote, being a steer already.
+    pub refused: bool,
 }
 
 /// What the Server's answer to a Session this Client asked for came to.
@@ -855,8 +862,9 @@ impl Submissions {
     /// them back, so each goes to the client that wrote it:
     ///
     /// - one withdrawn because the requested Compaction it was held behind
-    ///   never completed (ADR 0041), which the Prompt says itself, so this
-    ///   client need not have seen it held;
+    ///   never completed (ADR 0041), or because the Turn it was sent to
+    ///   steer failed or was interrupted before taking it (ADR 0087), which
+    ///   the Prompt says itself, so this client need not have seen it wait;
     /// - one whose Server went away since the Session was last read afresh,
     ///   found by the fresh reading `fresh` says this is withdrawn, queued or
     ///   steering, or not held at all: a stop withdraws every Prompt still
@@ -889,7 +897,11 @@ impl Submissions {
             |followed, reading| {
                 let owed = match reading {
                     Some(Prompt {
-                        withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
+                        withdrawal:
+                            Some(
+                                PromptWithdrawal::CompactionUnfinished { .. }
+                                | PromptWithdrawal::TurnEndedFirst { .. },
+                            ),
                         ..
                     }) => true,
                     Some(prompt) => stranded && prompt.status == PromptStatus::Cancelled,

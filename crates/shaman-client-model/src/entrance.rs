@@ -689,7 +689,7 @@ impl ClientModel {
                 Applied::default()
             }
             ReaderAct::PromoteSelectedPrompt => Applied::asking(
-                self.take_selected_prompt()
+                self.take_selected_to_promote()
                     .map_or(ClientTransition::Continue, |(session, prompt_id)| {
                         ClientTransition::PromotePrompt { session, prompt_id }
                     }),

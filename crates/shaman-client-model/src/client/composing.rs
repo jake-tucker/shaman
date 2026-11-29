@@ -62,6 +62,19 @@ impl ClientModel {
         Some((session, selected))
     }
 
+    /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
+    /// a promotion to steer, answering nothing where the one selected is a
+    /// steer its Provider refused: it steers already, and is asked again only
+    /// by being taken back and sent anew (ADR 0087).
+    pub(crate) fn take_selected_to_promote(&mut self) -> Option<(SessionReference, PromptId)> {
+        let (session, selected) = self.take_selected_prompt()?;
+        let refused = self
+            .queued_prompts(session.session_id)
+            .iter()
+            .any(|prompt| prompt.id == selected && prompt.refused);
+        (!refused).then_some((session, selected))
+    }
+
     /// Whether Subagents keep the open Session going: the working Subagents
     /// its snapshot shows, or, while a Session is open, those of the Sessions
     /// the Client lists beneath it.

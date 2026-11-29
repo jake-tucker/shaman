@@ -5,8 +5,8 @@ use std::path::Path;
 
 use shaman_protocol::{
     AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
-    InitialPrompt, Outlook, PreparationPrompt, PromptDelivery, PromptId, PromptStatus,
-    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, Workspace,
+    InitialPrompt, Outlook, PreparationPrompt, Prompt, PromptDelivery, PromptId, PromptStatus,
+    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus, Workspace,
 };
 
 use super::ClientModel;
@@ -753,7 +753,9 @@ impl ClientModel {
     }
 
     /// The Prompts this Session draws in the Transcript's position as the user
-    /// Messages they will become: the steers waiting to be delivered.
+    /// Messages they will become: the steers waiting to be delivered, but for
+    /// one its Provider refused, which waits in the queue for the working
+    /// Turn to end (ADR 0087).
     ///
     /// A Prompt admitted to begin a Turn and not yet delivered is one of them
     /// for every client, read off the Session itself, so no reader waits on the
@@ -765,32 +767,33 @@ impl ClientModel {
     /// the moment it is admitted.
     pub fn pending_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
         let session = self.in_outlook(session_id);
+        let open = self
+            .open
+            .projection()
+            .filter(|projection| projection.session_id() == session_id)
+            .map(|projection| projection.snapshot());
+        let refused = open.map(refused_steers).unwrap_or_default();
         let mut prompts = self
             .submissions
             .steers_to(&session)
             .into_iter()
+            .filter(|prompt| !refused.iter().any(|steer| steer.id == prompt.id))
             .map(|prompt| PendingPrompt::users(prompt.clone()))
             .collect::<Vec<_>>();
-        let open = self
-            .open
-            .projection()
-            .filter(|projection| projection.session_id() == session_id);
         let admitted = open
             .into_iter()
-            .flat_map(|projection| &projection.snapshot().prompts)
-            .filter(|prompt| {
-                prompt.status == PromptStatus::Pending && prompt.delivery == PromptDelivery::Steer
-            })
-            .filter(|prompt| !prompts.iter().any(|drawn| drawn.prompt.id == prompt.id))
-            .filter(|prompt| {
-                self.open.projection().is_none_or(|projection| {
-                    !projection
-                        .snapshot()
-                        .turns
-                        .iter()
-                        .any(|turn| turn.prompt_id == Some(prompt.id))
+            .flat_map(|snapshot| {
+                snapshot.prompts.iter().filter(|prompt| {
+                    prompt.status == PromptStatus::Pending
+                        && prompt.delivery == PromptDelivery::Steer
+                        && !snapshot
+                            .turns
+                            .iter()
+                            .any(|turn| turn.prompt_id == Some(prompt.id))
                 })
             })
+            .filter(|prompt| !refused.iter().any(|steer| steer.id == prompt.id))
+            .filter(|prompt| !prompts.iter().any(|drawn| drawn.prompt.id == prompt.id))
             .map(|prompt| PendingPrompt {
                 prompt: initial_prompt(prompt),
                 author: prompt.author.clone(),
@@ -800,9 +803,11 @@ impl ClientModel {
         prompts
     }
 
-    /// The Prompts queued to begin Turns of their own in the open Session
-    /// `session_id`, in the order they were admitted, then the one this
-    /// Client is queueing there and has not seen admitted.
+    /// The Prompts waiting in the open Session `session_id`'s queue: each
+    /// steer its Provider refused, waiting for the working Turn to end,
+    /// first, then those queued to begin Turns of their own, each in the
+    /// order admitted, then the one this Client is queueing there and has
+    /// not seen admitted.
     pub fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
         let session_reference = self.in_outlook(session_id);
         let mut queued = self
@@ -810,8 +815,8 @@ impl ClientModel {
             .projection()
             .filter(|session| session.session_id() == session_id)
             .map(|session| {
-                let mut prompts = session
-                    .snapshot()
+                let snapshot = session.snapshot();
+                let mut prompts = snapshot
                     .prompts
                     .iter()
                     .filter(|prompt| {
@@ -820,12 +825,16 @@ impl ClientModel {
                     })
                     .collect::<Vec<_>>();
                 prompts.sort_unstable_by_key(|prompt| prompt.admission_order);
-                prompts
-                    .into_iter()
+                let refused = refused_steers(snapshot);
+                refused
+                    .iter()
+                    .copied()
+                    .chain(prompts)
                     .map(|prompt| QueuedPrompt {
                         id: prompt.id,
                         text: &prompt.text,
                         author: prompt.author.as_ref(),
+                        refused: refused.iter().any(|steer| steer.id == prompt.id),
                     })
                     .collect::<Vec<_>>()
             })
@@ -839,6 +848,7 @@ impl ClientModel {
                 id: pending.id,
                 text: &pending.text,
                 author: None,
+                refused: false,
             });
         }
         queued
@@ -908,4 +918,21 @@ impl ClientModel {
     pub(crate) fn pending_prompt_id(&self) -> Option<PromptId> {
         self.submissions.pending_prompt_id()
     }
+}
+
+/// The steers `snapshot`'s Provider refused that wait for its working Turn
+/// to end, in the order they were written (ADR 0087).
+fn refused_steers(snapshot: &SessionSnapshot) -> Vec<&Prompt> {
+    let active = snapshot
+        .turns
+        .iter()
+        .find(|turn| turn.status == TurnStatus::Active)
+        .map(|turn| turn.id);
+    let mut refused = snapshot
+        .prompts
+        .iter()
+        .filter(|prompt| prompt.waits_refused(active))
+        .collect::<Vec<_>>();
+    refused.sort_unstable_by_key(|prompt| prompt.admission_order);
+    refused
 }
