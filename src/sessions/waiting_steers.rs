@@ -252,6 +252,15 @@ impl SessionRecord {
             .collect()
     }
 
+    /// Every steer carried, the one owed the next Turn's start first.
+    #[cfg(test)]
+    pub(super) fn carried_ids(&self) -> Vec<PromptId> {
+        self.carried_steers
+            .iter()
+            .flat_map(|carried| std::iter::once(carried.opener).chain(carried.steers.clone()))
+            .collect()
+    }
+
     /// Whether `prompt_id` still waits to be delivered.
     fn is_waiting(&self, prompt_id: PromptId) -> bool {
         self.snapshot
