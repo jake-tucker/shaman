@@ -1,19 +1,25 @@
-//! What of the runtime's events the model's entrance takes as they stand, written once for every Client that drives
-//! [`shaman_client_model::client::ClientModel::apply`] from what the runtime hands it.
+//! What of the runtime's events the model's entrance takes as they stand,
+//! written once for every Client that drives
+//! [`shaman_client_model::client::ClientModel::apply`] from what the runtime
+//! hands it.
 //!
-//! Most of what the runtime hands out is something a Server said or answered, which the model takes as the same news
-//! in its own words. The rest a Client translates itself, since each is answered by something only that Client holds
-//! or decides: a listing, by the listing it keeps (the Sidebar's, a picker's); a stream's end, by asking for it again
-//! ([`crate::owed::after_stream_ended`]); a Worktree prepared, by where its Landing stands; and the answers of the
-//! surfaces still a Client's own. The TUI's `Application` wraps the model with events of its own and does not call
+//! Most of what the runtime hands out is something a Server said or answered,
+//! which the model takes as the same news in its own words. The rest a Client
+//! translates itself, since each is answered by something only that Client
+//! holds or decides: a listing, by the listing it keeps (the Sidebar's, a
+//! picker's); a stream's end, by asking for it again
+//! ([`crate::owed::after_stream_ended`]); a Worktree prepared, by where its
+//! Landing stands; and the answers of the surfaces still a Client's own. The
+//! TUI's `Application` wraps the model with events of its own and does not call
 //! this.
 
 use shaman_client_model::{entrance::ClientEvent, keys::Moment};
 
 use crate::RuntimeEvent;
 
-/// The model's own event for `event`, at `moment`, a lifecycle event arriving while the Landing intends a new Worktree
-/// where `worktree_intended`; or `event` back, where the model's entrance does not take it as it stands.
+/// The model's own event for `event`, at `moment`, a lifecycle event arriving
+/// while the Landing intends a new Worktree where `worktree_intended`; or
+/// `event` back, where the model's entrance does not take it as it stands.
 #[expect(
     clippy::result_large_err,
     reason = "the event handed back is the one handed in, unboxed as the runtime hands it out"
@@ -29,7 +35,8 @@ pub fn model_event(
             worktree_intended,
             moment,
         },
-        // A stream that failed for good says so as its Origin's catalog would, and lands as the catalog's news.
+        // A stream that failed for good says so as its Origin's catalog
+        // would, and lands as the catalog's news.
         RuntimeEvent::Catalog { origin, event }
         | RuntimeEvent::SessionStreamFailed { origin, event } => ClientEvent::Catalog {
             origin,
