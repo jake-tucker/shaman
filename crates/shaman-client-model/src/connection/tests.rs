@@ -139,6 +139,50 @@ fn a_loss_is_held_through_its_grace_and_presented_once_it_is_served() {
 }
 
 #[test]
+fn a_failed_recovery_attempt_records_its_error_across_retries_until_reattached() {
+    let mut connection = Connection::default();
+
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    assert_eq!(connection.local_recovery_error(), None);
+
+    // An error arriving before the grace elapses stays withheld with the overlay
+    // until the grace is served.
+    connection.take_lifecycle(
+        &Outlook::Local,
+        &ManagedEvent::RecoveryAttemptFailed(crate::events::RecoveryFailure::Exited),
+    );
+    assert_eq!(connection.local_recovery_error(), None);
+
+    connection.present_recovery(&Outlook::Local);
+    assert_eq!(
+        connection.local_recovery_error(),
+        Some(crate::events::RecoveryFailure::Exited)
+    );
+
+    // Subsequent retries keep the last error until a newer failure replaces it.
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(2)));
+    assert_eq!(
+        connection.local_recovery_error(),
+        Some(crate::events::RecoveryFailure::Exited)
+    );
+    connection.take_lifecycle(
+        &Outlook::Local,
+        &ManagedEvent::RecoveryAttemptFailed(crate::events::RecoveryFailure::TimedOut),
+    );
+    assert_eq!(
+        connection.local_recovery_error(),
+        Some(crate::events::RecoveryFailure::TimedOut)
+    );
+
+    // Answering clears the error with the recovery.
+    connection.take_lifecycle(
+        &Outlook::Local,
+        &ManagedEvent::Connected(health(SessionId::new())),
+    );
+    assert_eq!(connection.local_recovery_error(), None);
+}
+
+#[test]
 fn a_fatal_error_takes_the_loss_off_the_frame_and_a_served_grace_does_not_put_it_back() {
     let mut connection = Connection::default();
     connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));

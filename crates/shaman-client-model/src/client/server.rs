@@ -71,6 +71,9 @@ impl ClientModel {
             // A change passed over is the Origin's own news, whichever Outlook
             // the reader is turned toward.
             ManagedEvent::ChangeSkipped => {
+                if let Outlook::Remote(name) = origin {
+                    self.notices.receive_newer_remote(name);
+                }
                 return Applied {
                     newer: Some(origin.clone()).filter(|origin| *origin != Outlook::Local),
                     ..Applied::default()
@@ -229,13 +232,27 @@ impl ClientModel {
         match event {
             ManagedEvent::Connected(health) => {
                 if lifecycle_origin == &Outlook::Local {
+                    self.local_onboarded = Some(health.onboarded);
+                    if matches!(news.lifecycle, Some(Lifecycle::Replaced { asked: false })) {
+                        self.notices
+                            .receive_server_restarted(*health.instance_id.as_bytes());
+                    }
                     self.take_own_server_answering(&mut news);
                 }
                 news.landing_selection_taken =
                     self.take_server_landing_selection(health.landing_agent_selection.clone());
             }
+            ManagedEvent::Onboarded(onboarded) => {
+                if lifecycle_origin == &Outlook::Local
+                    && (*onboarded || self.local_onboarded != Some(true))
+                {
+                    self.local_onboarded = Some(*onboarded);
+                }
+            }
             ManagedEvent::SettingsSnapshot(snapshot) => {
-                news.diagnostics = Some(self.take_settings(snapshot.clone()));
+                let diagnostics = self.take_settings(snapshot.clone());
+                self.notices.receive_settings_diagnostics(&diagnostics);
+                news.diagnostics = Some(diagnostics);
                 news.file_change_diffs = self.reconcile_file_change_diffs();
             }
             ManagedEvent::SessionDeleted(deleted) => {
@@ -259,6 +276,7 @@ impl ClientModel {
     /// while it was away is judged now that it is known whether it is the
     /// instance that went.
     fn take_own_server_answering(&mut self, news: &mut Applied) {
+        let was_lost = self.own_loss.is_some();
         let replaced = matches!(news.lifecycle, Some(Lifecycle::Replaced { .. }));
         if replaced {
             self.server_replaced();
@@ -278,7 +296,12 @@ impl ClientModel {
         }
         news.reattach = owed
             .reattach
+            .or_else(|| replaced.then(|| self.open.route().cloned()).flatten())
             .filter(|route| news.ended.is_none() && self.open.route() == Some(route));
+        if was_lost || replaced {
+            news.file_change_diffs
+                .extend(self.retry_incomplete_file_change_diffs());
+        }
         news.transition = self
             .submissions
             .ask_interrupted_preparation_again(&self.outlook)

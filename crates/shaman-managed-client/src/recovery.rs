@@ -12,7 +12,7 @@ use crate::protocol::{
 };
 
 use super::{
-    ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, Upkeep,
+    ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryFailure, RecoveryStatus, Upkeep,
     event_stream::{self, StreamOutcome},
     launcher::{self, ConnectStage, StartupError, StartupFailure},
     lifecycle::{self, Registration},
@@ -419,9 +419,11 @@ async fn run_managed_client(
                         leave_for_another_release(&config, &events, "recovery", &server).await;
                         return;
                     }
-                    ConnectionWait::TimedOut => {
-                        Err(anyhow!("compatible Shaman server is not ready"))
-                    }
+                    ConnectionWait::TimedOut => Err(launcher::startup_error(
+                        &config,
+                        StartupFailure::TimedOut,
+                        "compatible Shaman server is not ready",
+                    )),
                 }
             };
             match recovery {
@@ -450,13 +452,43 @@ async fn run_managed_client(
                         leave_on_manual_stop(&events, stopped.instance_id).await;
                         return;
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(
+                            attempt,
+                            "managed server recovery attempt failed: {error:#}"
+                        );
+                        if events
+                            .send(ManagedEvent::RecoveryAttemptFailed(recovery_failure(
+                                &error,
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                         attempt = attempt.saturating_add(1);
                         retry_in = backoff.next();
                     }
                 },
             }
         }
+    }
+}
+
+/// Maps a failed recovery attempt's error to its Client-agnostic
+/// [`RecoveryFailure`] so each Client renders its own wording.
+fn recovery_failure(error: &anyhow::Error) -> RecoveryFailure {
+    let Some(startup) = error.downcast_ref::<StartupError>() else {
+        return RecoveryFailure::Unreachable;
+    };
+    match startup.failure() {
+        StartupFailure::Unidentified => RecoveryFailure::Unidentified,
+        StartupFailure::Unlaunchable => RecoveryFailure::Unlaunchable,
+        StartupFailure::Exited => RecoveryFailure::Exited,
+        StartupFailure::TimedOut => RecoveryFailure::TimedOut,
+        StartupFailure::ReportedFailed => RecoveryFailure::ReportedFailed,
+        StartupFailure::StreamsDidNotOpen => RecoveryFailure::StreamsDidNotOpen,
+        StartupFailure::WireDiffers => RecoveryFailure::WireDiffers,
     }
 }
 
@@ -625,5 +657,32 @@ mod tests {
         );
         assert_eq!(INITIAL_RECOVERY_BACKOFF, Duration::from_millis(50));
         assert_eq!(MAX_RECOVERY_BACKOFF, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn recovery_failure_maps_every_startup_failure_and_falls_back_to_unreachable() {
+        let cases = [
+            (StartupFailure::Unidentified, RecoveryFailure::Unidentified),
+            (StartupFailure::Unlaunchable, RecoveryFailure::Unlaunchable),
+            (StartupFailure::Exited, RecoveryFailure::Exited),
+            (StartupFailure::TimedOut, RecoveryFailure::TimedOut),
+            (
+                StartupFailure::ReportedFailed,
+                RecoveryFailure::ReportedFailed,
+            ),
+            (
+                StartupFailure::StreamsDidNotOpen,
+                RecoveryFailure::StreamsDidNotOpen,
+            ),
+            (StartupFailure::WireDiffers, RecoveryFailure::WireDiffers),
+        ];
+        for (startup, expected) in cases {
+            let error = anyhow::Error::new(StartupError::standing_in(startup, "raw error"));
+            assert_eq!(recovery_failure(&error), expected);
+        }
+        assert_eq!(
+            recovery_failure(&anyhow!("unexpected io error")),
+            RecoveryFailure::Unreachable
+        );
     }
 }

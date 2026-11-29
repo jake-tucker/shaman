@@ -263,6 +263,21 @@ impl FileDiffStore {
         }
     }
 
+    /// Clears cached entries that were still loading or had failed so they are
+    /// requested afresh once this machine's Server answers again after a loss.
+    pub(crate) fn clear_incomplete(&mut self) {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            !matches!(
+                entry.state,
+                DiffState::Loading { .. } | DiffState::Failed { .. }
+            )
+        });
+        if self.entries.len() != before {
+            self.bump();
+        }
+    }
+
     /// Clears cached diffs if they belong to a removed Remote.
     pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
         if self

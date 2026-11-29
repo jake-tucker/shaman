@@ -617,6 +617,14 @@ impl ClientModel {
                     .then(|| self.provisional().cloned())
                     .flatten();
                 let taken = self.take_landing(event)?;
+                // The open Session is on the Server the Outlook names; an
+                // update passing over an unknown change says that Server is
+                // newer than this build, whether or not the rest of it lands.
+                if taken.passed_over_a_change
+                    && let Outlook::Remote(name) = self.outlook().clone()
+                {
+                    self.notices_mut().receive_newer_remote(&name);
+                }
                 self.settle_landing(&taken, moment);
                 self.reconcile_approvals();
                 let file_change_diffs = if taken.landed {
@@ -681,10 +689,15 @@ impl ClientModel {
                 self.reconcile_approvals();
                 news
             }
-            ClientEvent::SettingsReported(snapshot) => Applied {
-                diagnostics: Some(self.take_settings(*snapshot)),
-                ..Applied::default()
-            },
+            ClientEvent::SettingsReported(snapshot) => {
+                let diagnostics = self.take_settings(*snapshot);
+                self.notices_mut()
+                    .receive_settings_diagnostics(&diagnostics);
+                Applied {
+                    diagnostics: Some(diagnostics),
+                    ..Applied::default()
+                }
+            }
             ClientEvent::GraceElapsed(origin) => {
                 self.present_recovery(&origin);
                 Applied::default()
@@ -941,7 +954,11 @@ impl ClientModel {
             ReaderAct::OpenSession(target, moment) => {
                 Applied::releasing(self.open_session(target, moment.now))
             }
-            ReaderAct::TurnOutlook(outlook) => self.turn_outlook(outlook),
+            ReaderAct::TurnOutlook(outlook) => {
+                let applied = self.turn_outlook(outlook);
+                self.note_left_behind_attachments(&applied.left_behind.in_draft);
+                applied
+            }
             ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
             ReaderAct::MoveTo {
                 session,

@@ -333,6 +333,39 @@ impl ClientModel {
             .retry_waiting_for_remote(&session, snapshot, origin, allow_active)
     }
 
+    /// Re-fetches any displayed File Change diff whose previous read was cut
+    /// off or failed when this machine's Server went away.
+    pub(crate) fn retry_incomplete_file_change_diffs(&mut self) -> Vec<FileChangeDiffRequest> {
+        self.file_diffs.clear_incomplete();
+        self.reconcile_file_change_diffs()
+    }
+
+    /// Keeps the open Diff Sheet's selected Activity valid after a fresh
+    /// snapshot hydrates the same Session (for example on reattach): falls
+    /// back to the first Activity in the Turn's side list, or closes the sheet
+    /// if the Turn holds no work Activities.
+    pub(crate) fn reconcile_diff_sheet_selection(&mut self) {
+        let Some(selected) = self.diff_sheet.as_ref().map(|sheet| sheet.selected) else {
+            return;
+        };
+        let ids: Vec<ActivityId> = self
+            .diff_sheet_side_list()
+            .into_iter()
+            .map(Activity::id)
+            .collect();
+        if ids.contains(&selected) {
+            return;
+        }
+        match ids.first().copied() {
+            Some(first) => {
+                if let Some(sheet) = self.diff_sheet.as_mut() {
+                    sheet.selected = first;
+                }
+            }
+            None => self.diff_sheet = None,
+        }
+    }
+
     /// Clears cached File Change diffs and closes the Diff Sheet when the
     /// open Session is left or replaced.
     pub(crate) fn clear_file_change_diffs(&mut self) {

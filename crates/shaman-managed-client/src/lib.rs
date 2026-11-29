@@ -59,7 +59,7 @@ pub use shaman_client::{
 // Server (ADR-0084); it is named here too, where a Client has always found it.
 pub use shaman_client_model::{
     another_release::AnotherRelease,
-    events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
+    events::{ManagedEvent, RecoveryFailure, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     session::SessionProjection,
 };
 

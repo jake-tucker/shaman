@@ -25,6 +25,7 @@ use crate::{
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::Keys,
     moves::MovesInFlight,
+    notice::ModelNotices,
     remotes::{
         KnownRemotes, OutlookRemoved, OutlookRenamed, RemoteRenames, removed_from_this_machine,
     },
@@ -161,6 +162,11 @@ pub struct ClientModel {
     /// The Directory Browser's state, shared between the TUI and the desktop
     /// app.
     pub(crate) directory_browser: DirectoryBrowser,
+    /// Shared Notices raised by the model about Shaman's own behavior.
+    notices: ModelNotices,
+    /// Whether this machine's own Server has been onboarded, as its health and
+    /// lifecycle stream last reported.
+    local_onboarded: Option<bool>,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -206,6 +212,8 @@ impl ClientModel {
             dismissed_interventions: HashMap::new(),
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
+            notices: ModelNotices::default(),
+            local_onboarded: None,
         }
     }
 
@@ -348,6 +356,7 @@ impl ClientModel {
                 applied.released = turned.released;
             }
             applied.left_behind = turned.left_behind;
+            self.note_left_behind_attachments(&applied.left_behind.in_draft);
             self.settle_remote_failure(message);
         }
         for name in &changed.removed {
@@ -392,6 +401,7 @@ impl ClientModel {
             .retain(|reference, _| reference.origin != *origin);
         self.workspace_picker.forget_origin(origin);
         self.forget_own_loss_origin(origin);
+        self.notices.forget_origin(origin);
     }
 
     /// Re-keys every model state held under renamed Remotes in one atomic
@@ -419,6 +429,7 @@ impl ClientModel {
         self.workspace_picker.rename_origins(renames);
         self.worktree_picker.rename_origins(renames);
         self.directory_browser.rename_origins(renames);
+        self.notices.rename_origins(renames);
     }
 
     /// The listing the Sidebar draws.
@@ -461,6 +472,44 @@ impl ClientModel {
     /// How the Client's own Server and every Origin it reads stand.
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Shared Notices raised by the model about Shaman's own behavior.
+    pub fn notices(&self) -> &ModelNotices {
+        &self.notices
+    }
+
+    /// Shared Notices raised by the model, to dismiss one or withdraw one.
+    pub fn notices_mut(&mut self) -> &mut ModelNotices {
+        &mut self.notices
+    }
+
+    /// Records a Notice when turning the Outlook demoted Attachment labels in
+    /// the current draft to plain text.
+    pub(crate) fn note_left_behind_attachments(
+        &mut self,
+        in_draft: &[crate::text_binding::BoundAttachment],
+    ) {
+        if in_draft.is_empty() {
+            return;
+        }
+        let names: Vec<String> = in_draft
+            .iter()
+            .map(|bound| {
+                bound
+                    .label()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_owned()
+            })
+            .collect();
+        self.notices.receive_left_behind_attachments(&names);
+    }
+
+    /// Whether this machine's own Server has been onboarded, or `None` before
+    /// any Server has answered.
+    pub fn local_onboarded(&self) -> Option<bool> {
+        self.local_onboarded
     }
 
     /// The Session the main view has open.
@@ -694,6 +743,8 @@ impl ClientModel {
                 self.clear_file_change_diffs();
                 self.approvals.close();
                 self.intervention_armed_until = None;
+            } else {
+                self.reconcile_diff_sheet_selection();
             }
             self.hold_view(hydrated.reference.clone());
             self.renew_transcript();

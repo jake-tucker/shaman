@@ -2350,7 +2350,9 @@ impl TuiState {
                 }
             }
             ManagedEvent::SessionCatalogReconciled(_) => {}
-            ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_) => {}
+            ManagedEvent::Fatal(_)
+            | ManagedEvent::AnotherRelease(_)
+            | ManagedEvent::RecoveryAttemptFailed(_) => {}
         }
     }
 

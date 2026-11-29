@@ -1028,3 +1028,106 @@ fn the_leader_stands_across_a_replaced_server() {
 
     assert_eq!(model.composer_mode(), ComposerMode::Leader);
 }
+
+#[test]
+fn an_unasked_replacement_asks_reattach_and_raises_the_restart_notice_while_an_asked_one_does_not()
+{
+    let session = snapshot();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+
+    let applied = replace_own_server(&mut model);
+    assert_eq!(applied.reattach, Some(reference.clone()));
+    assert_eq!(
+        model.notices().showing().map(|n| n.text.as_str()),
+        Some(crate::notice::SERVER_RESTARTED)
+    );
+
+    // Dismissing and then asking for a replacement raises no restart notice.
+    let id = model.notices().showing().unwrap().identity.clone();
+    model.notices_mut().dismiss(&id);
+    assert!(model.notices().showing().is_none());
+
+    model.note_new_instance_asked();
+    let asked = replace_own_server(&mut model);
+    assert_eq!(asked.reattach, Some(reference));
+    assert!(model.notices().showing().is_none());
+}
+
+#[test]
+fn local_onboarded_tracks_health_and_is_monotonic_within_a_connection() {
+    let mut model = model();
+    assert_eq!(model.local_onboarded(), None);
+
+    own_server_answers(&mut model, SessionId::new());
+    assert_eq!(model.local_onboarded(), Some(false));
+
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Onboarded(true)),
+            moment: moment(),
+        },
+    );
+    assert_eq!(model.local_onboarded(), Some(true));
+
+    // Within the same connection, a late Onboarded(false) does not revert true.
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Onboarded(false)),
+            moment: moment(),
+        },
+    );
+    assert_eq!(model.local_onboarded(), Some(true));
+
+    // A fresh Server connection can report false again.
+    own_server_answers(&mut model, SessionId::new());
+    assert_eq!(model.local_onboarded(), Some(false));
+}
+
+#[test]
+fn a_remote_session_update_skipping_an_unknown_change_raises_the_newer_remote_notice() {
+    let mut model = turned_to_studio(SessionId::new());
+    let session = snapshot();
+    let reference = model.in_outlook(session.session.id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            moment: moment(),
+        },
+    );
+    assert!(model.notices().showing().is_none());
+
+    // An update from the Remote containing an unknown change raises NewerRemote
+    // even if the update is stale and does not land.
+    let update = shaman_protocol::SessionUpdate {
+        session_id: session.session.id,
+        revision: session.revision,
+        changes: vec![shaman_protocol::SessionChange::Unknown],
+    };
+    apply(
+        &mut model,
+        ClientEvent::Session {
+            event: crate::events::SessionEvent::Updated(update),
+            moment: moment(),
+        },
+    );
+    let notice = model
+        .notices()
+        .showing()
+        .expect("NewerRemote notice raised");
+    assert_eq!(
+        notice.kind,
+        crate::notice::NoticeKind::NewerRemote("studio".to_owned())
+    );
+    assert_eq!(
+        notice.text,
+        "studio runs a newer Shaman; some things may not show."
+    );
+}

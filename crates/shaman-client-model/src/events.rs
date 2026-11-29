@@ -74,6 +74,30 @@ pub enum SubagentTreeEvent {
     ChangeSkipped,
 }
 
+/// Why an attempt to recover this machine's own Server failed outright.
+///
+/// Each Client renders this in its own words (the TUI for a terminal, the
+/// desktop app for its window).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryFailure {
+    /// The Server's executable could not be read to tell its build.
+    Unidentified,
+    /// The Server's executable could not be launched.
+    Unlaunchable,
+    /// The launched Server exited before becoming ready.
+    Exited,
+    /// No Server became ready within the startup timeout.
+    TimedOut,
+    /// The Channel's Server reported that its start failed.
+    ReportedFailed,
+    /// The Channel's Server was ready and did not open the streams a Client attaches by.
+    StreamsDidNotOpen,
+    /// The Channel's Server speaks a wire other than this Client's.
+    WireDiffers,
+    /// The Server could not be reached for another reason.
+    Unreachable,
+}
+
 /// What the managed Client tells a Client of its own Server's lifecycle and,
 /// stamped with the Origin it came from, of a Server's Session catalog.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +115,10 @@ pub enum ManagedEvent {
     /// invalidation. Every attached client receives the same state transition.
     SkillCatalogUpdated(SkillCatalog),
     Recovering(RecoveryStatus),
+    /// A recovery attempt for this machine's own Server failed outright (for
+    /// example, the launched `shaman` exited or did not become ready in time)
+    /// while recovery goes on retrying.
+    RecoveryAttemptFailed(RecoveryFailure),
     /// The Server's Relays and how each stands: pushed after the Model
     /// Catalog on every connect, and again whenever any of them changes, so a
     /// client follows them without asking. The lifecycle stream is the local

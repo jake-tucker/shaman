@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use shaman_protocol::{Outlook, ServerIdentity, ShutdownReason, UnreachableReason};
 
 use crate::another_release::AnotherRelease;
-use crate::events::{ManagedEvent, RecoveryStatus};
+use crate::events::{ManagedEvent, RecoveryFailure, RecoveryStatus};
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +32,9 @@ struct OriginRecovery {
     /// back up by the next grace to come due. A fresh loss is a fresh entry,
     /// and is served afresh.
     served: bool,
+    /// Why the latest attempt failed outright, once an attempt has failed
+    /// while this loss goes on retrying.
+    last_error: Option<RecoveryFailure>,
 }
 
 /// How the Client's own Server and every Origin it reads stand, as their
@@ -175,6 +178,12 @@ impl Connection {
                 self.another_release = None;
                 Lifecycle::Unmoved
             }
+            ManagedEvent::RecoveryAttemptFailed(failure) => {
+                if let Some(held) = self.recovering.get_mut(&Outlook::Local) {
+                    held.last_error = Some(*failure);
+                }
+                Lifecycle::Unmoved
+            }
             ManagedEvent::RemoteRecovered => {
                 self.end_recovery(&Outlook::Local);
                 Lifecycle::Unmoved
@@ -221,16 +230,19 @@ impl Connection {
     /// being drawn goes on being drawn across the attempts that follow, so the
     /// grace period is served once per loss rather than once per retry.
     pub(crate) fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
-        let (presented, served) = self
+        let (presented, served, last_error) = self
             .recovering
             .get(&origin)
-            .map_or((false, false), |held| (held.presented, held.served));
+            .map_or((false, false, None), |held| {
+                (held.presented, held.served, held.last_error)
+            });
         self.recovering.insert(
             origin,
             OriginRecovery {
                 status,
                 presented,
                 served,
+                last_error,
             },
         );
     }
@@ -308,6 +320,16 @@ impl Connection {
     /// to itself.
     pub fn local_loss_presented(&self) -> bool {
         self.presented_recovery(&Outlook::Local).is_some()
+    }
+
+    /// Why the latest recovery attempt for this machine's own Server failed
+    /// outright once its loss is presented, or `None` while the first attempt
+    /// is still under way or no loss is presented.
+    pub fn local_recovery_error(&self) -> Option<RecoveryFailure> {
+        self.recovering
+            .get(&Outlook::Local)
+            .filter(|held| held.presented)
+            .and_then(|held| held.last_error)
     }
 
     /// Whether this Origin is the thing the glossary calls Unreachable: a
