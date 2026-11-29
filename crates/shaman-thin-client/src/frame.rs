@@ -165,9 +165,10 @@ pub(crate) struct Local {
     /// The Prompts a stop whose answer was lost may have withdrawn, whose
     /// text is owed back to the composer once the Server shows one withdrawn.
     pub owed: Vec<(PromptId, String)>,
-    /// Every Prompt this screen sent, so a steer withdrawn because the Turn
-    /// it was to steer ended first is owed back here only where this screen
-    /// wrote it (ADR 0087).
+    /// Every Prompt this screen sent while it stood, so a steer withdrawn
+    /// because the Turn it was to steer ended first is owed back here only
+    /// where this screen wrote it (ADR 0087). It is held only for as long as
+    /// the screen is, and is not kept with the drafts.
     pub sent: HashSet<PromptId>,
     /// The Session's own Interventions pending as it last read, which a
     /// dismissal takes in.
@@ -205,6 +206,16 @@ impl Local {
     /// Notes which Prompts a stop would withdraw as `snapshot` stands, and
     /// takes out each owed Prompt it shows settled: answering the text of
     /// those it shows withdrawn, which are owed back to the composer.
+    ///
+    /// A steer the Session withdrew because the Turn it was to steer ended
+    /// first comes back only where it is among [`Self::sent`], since it is
+    /// its writer's and not whoever stopped (ADR 0087). So two steers this
+    /// device did write come back nowhere, which is the lesser failure than
+    /// handing one writer's words to another: one written in an earlier run
+    /// of the screen, as what it sent is held only while it stands; and one
+    /// the Server holds under an identity this screen never sent, as the
+    /// Prompt it restores under a new one after its Agent Selection was
+    /// rejected, then promoted from here.
     pub fn reconcile(&mut self, snapshot: &SessionSnapshot) -> Vec<String> {
         self.pending = intervention::pending(snapshot)
             .into_iter()
