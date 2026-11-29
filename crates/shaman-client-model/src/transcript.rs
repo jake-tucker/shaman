@@ -1102,8 +1102,19 @@ impl TurnFolding {
         // Activity of no Turn) or to another Turn's. The first run is the
         // marker's own, and each later one begins a row of its own where it
         // happened, there open or shut.
+        //
+        // A Turn is read only from its marker to its last covered entry, so
+        // a plan of a long Transcript walks each entry against the few Turns
+        // whose work stands around it, not against every Turn before it.
+        let reading = snapshot.transcript_in_reading_order();
+        let mut last_covered = HashMap::new();
+        for (read, (at, _)) in reading.iter().enumerate() {
+            if let Some(&turn_id) = covered_by.get(at) {
+                last_covered.insert(turn_id, read);
+            }
+        }
         let mut runs: HashMap<TurnId, (bool, bool)> = HashMap::new();
-        for (at, item) in snapshot.transcript_in_reading_order() {
+        for (read, (at, item)) in reading.into_iter().enumerate() {
             if let Some(marker) = markers.get(&at) {
                 // Not broken yet, and no run begun.
                 runs.insert(marker.turn_id, (false, false));
@@ -1137,6 +1148,12 @@ impl TurnFolding {
                     );
                 }
                 *in_run = true;
+            }
+            // Past its last covered entry a Turn has no run left to begin.
+            if let Some(turn_id) = covering
+                && last_covered.get(&turn_id) == Some(&read)
+            {
+                runs.remove(&turn_id);
             }
         }
         Self {
