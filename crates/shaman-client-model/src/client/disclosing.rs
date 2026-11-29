@@ -2,13 +2,32 @@
 //! unit by unit and posture by posture. Which unit a press on screen falls
 //! on is the Client's to resolve; what pressing it does is the model's.
 
+use shaman_protocol::Activity;
+
 use super::ClientModel;
 use crate::{
-    transcript::Grouping,
+    transcript::{FoldStep, Grouping, TranscriptFolds, resolved_fold_step},
     view::{PressedUnit, SessionView, Unfolding},
 };
 
 impl ClientModel {
+    /// The step `activity`, of the open Session, presents at under the
+    /// reader's disclosure: what a Client reads to draw it open or shut, and
+    /// what a row's revision already moves with.
+    pub fn fold_step(&self, activity: &Activity) -> FoldStep {
+        match self
+            .open
+            .reference()
+            .and_then(|reference| self.views.get(reference))
+        {
+            Some(view) => view.read(|folds, _, _| resolved_fold_step(folds, activity)),
+            None => resolved_fold_step(
+                &TranscriptFolds::opening_at(self.settings.transcript.default_fold_posture),
+                activity,
+            ),
+        }
+    }
+
     /// Carries out `unfolding` on the open Session's view.
     pub(crate) fn disclose(&mut self, unfolding: Unfolding) {
         if unfolding == Unfolding::ToggleGroupPosture

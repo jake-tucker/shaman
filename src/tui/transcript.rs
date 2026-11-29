@@ -39,17 +39,18 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use shaman_client_model::status::{StatusRole, WorkStanding};
 pub(super) use shaman_client_model::transcript::{
     ActivityVisibility, FoldStep, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds,
     TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, UnitKey,
 };
 use shaman_client_model::transcript::{
-    GroupableKind, SettledTurn, TranscriptUnit, TurnMarker, WorkKind, reasoning_heading,
-    resolved_fold_step,
+    GroupableKind, OUTPUT_TRUNCATED, RunColour, RunStyle, SettledTurn, TranscriptUnit, TurnMarker,
+    WorkKind, output_lines, reasoning_heading, resolved_fold_step,
 };
 
 use crate::{
-    ansi::{AnsiScanner, FragmentRole, sgr_parameter_code, sgr_parameters},
+    ansi::{AnsiScanner, FragmentRole},
     protocol::{
         Activity, AttachmentDescriptor, Author, Delegator, FileChange, Message, MessageId,
         MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId, RouteDecision,
@@ -153,7 +154,7 @@ impl CappedStream {
     const fn truncation_marker(self) -> &'static str {
         match self {
             Self::Message => "[Message truncated]",
-            Self::CommandOutput | Self::ToolCallOutput => "[output truncated]",
+            Self::CommandOutput | Self::ToolCallOutput => OUTPUT_TRUNCATED,
             Self::ToolCallInput => "[input truncated]",
             Self::Reasoning => "[Reasoning truncated]",
             Self::CompactionSummary => "[Summary truncated]",
@@ -222,10 +223,7 @@ fn model_name<'a>(
 ) -> &'a str {
     names
         .and_then(|names| names.catalog.model(names.outlook, Some(provider), model))
-        .unwrap_or_else(|| match model.as_str() {
-            "auto" => "Auto",
-            id => id,
-        })
+        .unwrap_or_else(|| shaman_client_model::working::model_named(model))
 }
 
 pub(super) fn model_display_name(
@@ -2134,30 +2132,25 @@ fn provisional_fingerprint(provisional: &[&PendingPrompt]) -> u64 {
 
 enum ContentToken {
     Text(String),
-    Sgr(String),
-    LinkStart(String),
-    LinkEnd,
     Tab,
     LineBreak,
 }
 
-/// Reduces Session content to printable text, layout controls, and supported
-/// style/link transitions. Every escape/control sequence omitted here stays
-/// invisible in both the strip-only and styled rendering paths.
+/// Reduces Session content to printable text and layout controls. Every
+/// escape/control sequence omitted here stays invisible in the strip-only
+/// rendering path, as the styled one ([`output_lines`]) leaves it too.
 fn content_tokens(text: &str) -> impl Iterator<Item = ContentToken> {
     AnsiScanner::default()
         .feed(text)
         .into_iter()
         .filter_map(|fragment| match fragment.into_role() {
             FragmentRole::Text(text) => Some(ContentToken::Text(text)),
-            FragmentRole::Sgr(sequence) => Some(ContentToken::Sgr(sequence)),
-            FragmentRole::Hyperlink(hyperlink) => Some(match hyperlink.target() {
-                Some(target) => ContentToken::LinkStart(target.to_owned()),
-                None => ContentToken::LinkEnd,
-            }),
             FragmentRole::Tab => Some(ContentToken::Tab),
             FragmentRole::LineBreak => Some(ContentToken::LineBreak),
-            FragmentRole::CarriageReturn | FragmentRole::Invisible => None,
+            FragmentRole::Sgr(_)
+            | FragmentRole::Hyperlink(_)
+            | FragmentRole::CarriageReturn
+            | FragmentRole::Invisible => None,
         })
 }
 
@@ -2178,7 +2171,6 @@ fn sanitize_content(text: &str) -> std::borrow::Cow<'_, str> {
             ContentToken::Text(text) => out.push_str(&text),
             ContentToken::Tab => out.push_str("    "),
             ContentToken::LineBreak => out.push('\n'),
-            ContentToken::Sgr(_) | ContentToken::LinkStart(_) | ContentToken::LinkEnd => {}
         }
     }
     std::borrow::Cow::Owned(out)
@@ -2819,12 +2811,21 @@ fn member_summary(member: &Activity, workspace: &Path) -> String {
     summary.line_of(&sanitize_content(summary.text()))
 }
 
+/// The style a Transcript paints a status role in where it marks how work
+/// stands, the model's mapping giving the role: work under way in the
+/// Theme's accent, as its Spinner turns.
+fn role_style(role: StatusRole, theme: &Theme) -> Style {
+    match role {
+        StatusRole::Info => theme.accent.primary,
+        StatusRole::Success => theme.feedback.success,
+        StatusRole::Warning => theme.feedback.warning,
+        StatusRole::Error => theme.feedback.error,
+    }
+}
+
 /// The style a Group's members settled short `way` are drawn in.
 fn cut_short_style(way: CutShort, theme: &Theme) -> Style {
-    match way {
-        CutShort::Failed => theme.feedback.error,
-        CutShort::Stopped => theme.feedback.warning,
-    }
+    role_style(WorkStanding::Short(way).role(), theme)
 }
 
 /// The Marker a settled Group wears for how its members settled: the failure
@@ -2873,8 +2874,12 @@ fn render_work_group(
     let tally = SettledTally::of(members);
     let running = running_member(members);
     let (marker, marker_style) = match running {
-        Some(_) => (spinner::MARKER, theme.accent.primary),
-        None => cut_short_marker(tally, theme).unwrap_or(("✓ ", theme.feedback.success)),
+        Some(_) => (
+            spinner::MARKER,
+            role_style(WorkStanding::Running.role(), theme),
+        ),
+        None => cut_short_marker(tally, theme)
+            .unwrap_or(("✓ ", role_style(WorkStanding::Done.role(), theme))),
     };
     let mut row = vec![SlotText::new(format!("  {marker}"), marker_style)];
     for (index, count) in WorkTally::of(members.iter().copied())
@@ -3043,11 +3048,11 @@ fn push_reasoning_section(
 /// closed it reports as holding content back; open it is the header the Turn
 /// folds back from, exactly as a Group's header is.
 fn render_turn_fold(lines: &mut Vec<StyledLine>, marker: TurnMarker, theme: &Theme) -> UnitAnchor {
-    let (glyph, style) = match marker.outcome {
-        SettledTurn::Completed => ("✓ ", theme.feedback.success),
-        SettledTurn::Interrupted => ("× ", theme.feedback.warning),
-        SettledTurn::Failed => ("× ", theme.feedback.error),
+    let glyph = match marker.outcome {
+        SettledTurn::Completed => "✓ ",
+        SettledTurn::Interrupted | SettledTurn::Failed => "× ",
     };
+    let style = role_style(WorkStanding::of_turn(marker.outcome).role(), theme);
     lines.push(StyledLine::from(vec![
         StyledSpan::chrome(format!("  {glyph}"), style),
         StyledSpan::text(marker.label(), theme.action.primary),
@@ -3258,15 +3263,16 @@ fn push_output_fold(
         output_truncation,
         mut notes,
     } = fold;
-    let (marker, style) = match status {
-        ActivityStatus::Active => (spinner::MARKER, theme.accent.primary),
-        ActivityStatus::Completed => ("✓ ", theme.feedback.success),
-        ActivityStatus::Failed => ("× ", theme.feedback.error),
-        // Cut off by an interrupt: the face an interrupted Turn wears, so the
-        // stop reads as a stop rather than as the work going wrong.
-        ActivityStatus::Interrupted => ("× ", theme.feedback.warning),
-        ActivityStatus::Unknown => ("? ", theme.text.subdued),
+    let marker = match status {
+        ActivityStatus::Active => spinner::MARKER,
+        ActivityStatus::Completed => "✓ ",
+        ActivityStatus::Failed | ActivityStatus::Interrupted => "× ",
+        ActivityStatus::Unknown => "? ",
     };
+    // The model's role for it, a stop taking the face an interrupted Turn
+    // wears; one of a status this build does not know is drawn subdued.
+    let style =
+        StatusRole::of_status(status).map_or(theme.text.subdued, |role| role_style(role, theme));
     if step == FoldStep::Folded {
         let mut anchor = push_folded_output_row(
             projection.lines,
@@ -4635,7 +4641,8 @@ struct ContentGutter<'a> {
 }
 
 /// Projects Activity content one source line per rendered line, keeping the
-/// style and link transitions the stream carried.
+/// style and link transitions the stream carried, as the model reads them
+/// ([`output_lines`]): each run painted from the Theme against `base_style`.
 fn push_styled_prefixed_lines(
     projection: &mut ActivityProjection<'_>,
     gutter: ContentGutter<'_>,
@@ -4645,116 +4652,62 @@ fn push_styled_prefixed_lines(
 ) {
     #[cfg(test)]
     tests::count_content_projection();
-    let mut style = SgrStyle::new(base_style);
-    let mut hyperlink_active: Option<String> = None;
-    let mut spans = vec![StyledSpan::chrome(gutter.lead, base_style)];
-    let mut line_has_content = false;
-
-    for token in content_tokens(content) {
-        match token {
-            ContentToken::Text(text) if !text.is_empty() => {
-                spans.push(
-                    StyledSpan::text(
-                        text,
-                        activity_content_style(style.rendered, hyperlink_active.is_some(), theme),
-                    )
-                    .with_target(hyperlink_active.as_deref()),
-                );
-                line_has_content = true;
-            }
-            ContentToken::Sgr(sequence) => apply_sgr(&sequence, &mut style, base_style, theme),
-            ContentToken::LinkStart(target) => {
-                hyperlink_active =
-                    super::clipboard::safe_hyperlink_target(&target).map(ToOwned::to_owned);
-            }
-            ContentToken::LinkEnd => hyperlink_active = None,
-            ContentToken::Tab => {
-                spans.push(
-                    StyledSpan::text(
-                        "    ",
-                        activity_content_style(style.rendered, hyperlink_active.is_some(), theme),
-                    )
-                    .with_target(hyperlink_active.as_deref()),
-                );
-                line_has_content = true;
-            }
-            ContentToken::LineBreak => {
-                if !line_has_content {
-                    spans.push(StyledSpan::text("", base_style));
-                }
-                super::hyperlink::link_bare_urls(&mut spans);
-                projection
-                    .lines
-                    .push(StyledLine::from(std::mem::take(&mut spans)));
-                spans.push(StyledSpan::chrome(gutter.indent, base_style));
-                line_has_content = false;
-            }
-            ContentToken::Text(_) => {}
+    for (index, line) in output_lines(content).into_iter().enumerate() {
+        let lead = if index == 0 {
+            gutter.lead
+        } else {
+            gutter.indent
+        };
+        let mut spans = vec![StyledSpan::chrome(lead, base_style)];
+        if line.runs.is_empty() {
+            spans.push(StyledSpan::text("", base_style));
         }
-    }
-    if line_has_content {
+        for run in line.runs {
+            let link = run
+                .link
+                .as_deref()
+                .and_then(super::clipboard::safe_hyperlink_target);
+            let style = activity_content_style(
+                painted_run(run.style, base_style, theme),
+                link.is_some(),
+                theme,
+            );
+            spans.push(StyledSpan::text(run.text, style).with_target(link));
+        }
         super::hyperlink::link_bare_urls(&mut spans);
         projection.lines.push(StyledLine::from(spans));
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum AnsiForeground {
-    Normal(u16),
-    Bright,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SgrStyle {
-    rendered: Style,
-    ansi_foreground: Option<AnsiForeground>,
-    bold_active: bool,
-}
-
-impl SgrStyle {
-    fn new(base_style: Style) -> Self {
-        Self {
-            rendered: base_style,
-            ansi_foreground: None,
-            bold_active: false,
+/// A run of output's style painted from the Theme over `base_style`, what the
+/// output did not say standing as the base has it.
+fn painted_run(run: RunStyle, base_style: Style, theme: &Theme) -> Style {
+    let painted = |colour: RunColour| match colour {
+        RunColour::Ansi(number) => theme.ansi.color(u16::from(number % 8), number >= 8),
+        RunColour::Indexed(index) => Some(Color::Indexed(index)),
+        RunColour::Rgb(red, green, blue) => Some(Color::Rgb(red, green, blue)),
+    };
+    let mut style = base_style;
+    if let Some(colour) = run.foreground {
+        style.fg = painted(colour);
+    }
+    if let Some(colour) = run.background {
+        style.bg = painted(colour);
+    }
+    for (set, modifier) in [
+        (run.bold, Modifier::BOLD),
+        (run.dim, Modifier::DIM),
+        (run.italic, Modifier::ITALIC),
+        (run.underline, Modifier::UNDERLINED),
+        (run.reversed, Modifier::REVERSED),
+    ] {
+        match set {
+            Some(true) => style = style.add_modifier(modifier),
+            Some(false) => style = style.remove_modifier(modifier),
+            None => {}
         }
     }
-
-    fn reset(&mut self, base_style: Style) {
-        *self = Self::new(base_style);
-    }
-
-    fn set_bold(&mut self, theme: &Theme) {
-        self.bold_active = true;
-        self.rendered = self.rendered.add_modifier(Modifier::BOLD);
-        if let Some(AnsiForeground::Normal(index)) = self.ansi_foreground {
-            self.rendered.fg = theme.ansi.color(index, true);
-        }
-    }
-
-    fn reset_intensity(&mut self, theme: &Theme) {
-        self.bold_active = false;
-        self.rendered = self
-            .rendered
-            .remove_modifier(Modifier::BOLD | Modifier::DIM);
-        if let Some(AnsiForeground::Normal(index)) = self.ansi_foreground {
-            self.rendered.fg = theme.ansi.color(index, false);
-        }
-    }
-
-    fn set_normal_foreground(&mut self, index: u16, theme: &Theme) {
-        self.ansi_foreground = Some(AnsiForeground::Normal(index));
-        self.rendered.fg = theme.ansi.color(index, self.bold_active);
-    }
-
-    fn set_bright_foreground(&mut self, index: u16, theme: &Theme) {
-        self.ansi_foreground = Some(AnsiForeground::Bright);
-        self.rendered.fg = theme.ansi.color(index, true);
-    }
-
-    fn clear_ansi_foreground(&mut self) {
-        self.ansi_foreground = None;
-    }
+    style
 }
 
 fn activity_content_style(style: Style, hyperlink_active: bool, theme: &Theme) -> Style {
@@ -4763,150 +4716,6 @@ fn activity_content_style(style: Style, hyperlink_active: bool, theme: &Theme) -
     } else {
         style
     }
-}
-
-fn apply_sgr(sequence: &str, style: &mut SgrStyle, base_style: Style, theme: &Theme) {
-    let Some(parameters) = sgr_parameters(sequence) else {
-        return;
-    };
-    let parameters: Vec<&str> = parameters.collect();
-    let mut index = 0;
-    while index < parameters.len() {
-        if parameters[index].contains(':') {
-            if parameters[index].starts_with("38:") {
-                style.clear_ansi_foreground();
-            }
-            apply_colon_color(parameters[index], &mut style.rendered);
-            index += 1;
-            continue;
-        }
-        let Some(parameter) = sgr_parameter_code(parameters[index]) else {
-            index += 1;
-            continue;
-        };
-        match parameter {
-            0 => style.reset(base_style),
-            1 => style.set_bold(theme),
-            2 => style.rendered = style.rendered.add_modifier(Modifier::DIM),
-            3 => style.rendered = style.rendered.add_modifier(Modifier::ITALIC),
-            4 => style.rendered = style.rendered.add_modifier(Modifier::UNDERLINED),
-            7 => style.rendered = style.rendered.add_modifier(Modifier::REVERSED),
-            22 => style.reset_intensity(theme),
-            23 => style.rendered = style.rendered.remove_modifier(Modifier::ITALIC),
-            24 => style.rendered = style.rendered.remove_modifier(Modifier::UNDERLINED),
-            27 => style.rendered = style.rendered.remove_modifier(Modifier::REVERSED),
-            30..=37 => style.set_normal_foreground(parameter - 30, theme),
-            38 => {
-                style.clear_ansi_foreground();
-                index = apply_extended_color(&parameters, index, &mut style.rendered.fg);
-                continue;
-            }
-            39 => {
-                style.clear_ansi_foreground();
-                style.rendered.fg = base_style.fg;
-            }
-            40..=47 => style.rendered.bg = theme.ansi.color(parameter - 40, false),
-            48 => {
-                index = apply_extended_color(&parameters, index, &mut style.rendered.bg);
-                continue;
-            }
-            49 => style.rendered.bg = base_style.bg,
-            90..=97 => style.set_bright_foreground(parameter - 90, theme),
-            100..=107 => style.rendered.bg = theme.ansi.color(parameter - 100, true),
-            _ => {}
-        }
-        index += 1;
-    }
-}
-
-fn apply_extended_color(parameters: &[&str], index: usize, target: &mut Option<Color>) -> usize {
-    match parameters
-        .get(index + 1)
-        .and_then(|parameter| sgr_parameter_code(parameter))
-    {
-        Some(5) => {
-            if let Some(value) = parameters
-                .get(index + 2)
-                .and_then(|parameter| sgr_parameter_code(parameter))
-                .and_then(|value| u8::try_from(value).ok())
-            {
-                *target = Some(Color::Indexed(value));
-            }
-            (index + 3).min(parameters.len())
-        }
-        Some(2) => {
-            if let (Some(red), Some(green), Some(blue)) = (
-                parameters.get(index + 2).copied().and_then(sgr_byte),
-                parameters.get(index + 3).copied().and_then(sgr_byte),
-                parameters.get(index + 4).copied().and_then(sgr_byte),
-            ) {
-                *target = Some(Color::Rgb(red, green, blue));
-            }
-            (index + 5).min(parameters.len())
-        }
-        Some(_) => (index + 2).min(parameters.len()),
-        None => index + 1,
-    }
-}
-
-fn apply_colon_color(parameter: &str, style: &mut Style) {
-    let parameters: Vec<Option<u16>> = parameter
-        .split(':')
-        .map(|parameter| {
-            if parameter.is_empty() {
-                None
-            } else {
-                parameter.parse().ok()
-            }
-        })
-        .collect();
-    let [
-        Some(color_target @ (38 | 48)),
-        Some(color_kind),
-        values @ ..,
-    ] = parameters.as_slice()
-    else {
-        return;
-    };
-    let color = match color_kind {
-        5 => values
-            .first()
-            .copied()
-            .flatten()
-            .and_then(|value| u8::try_from(value).ok())
-            .map(Color::Indexed),
-        2 => {
-            let rgb = if values.len() >= 4 {
-                &values[1..]
-            } else {
-                values
-            };
-            let (red, green, blue) = (
-                rgb.first().copied().flatten(),
-                rgb.get(1).copied().flatten(),
-                rgb.get(2).copied().flatten(),
-            );
-            match (red, green, blue) {
-                (Some(red), Some(green), Some(blue)) => {
-                    match (u8::try_from(red), u8::try_from(green), u8::try_from(blue)) {
-                        (Ok(red), Ok(green), Ok(blue)) => Some(Color::Rgb(red, green, blue)),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    match (*color_target, color) {
-        (38, Some(color)) => style.fg = Some(color),
-        (48, Some(color)) => style.bg = Some(color),
-        _ => {}
-    }
-}
-
-fn sgr_byte(parameter: &str) -> Option<u8> {
-    parameter.parse().ok()
 }
 
 /// Lays out one projected source line at the view width. A line the cap

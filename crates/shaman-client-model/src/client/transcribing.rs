@@ -93,7 +93,7 @@ impl ClientModel {
     /// how far each entry has moved, the Prompts not yet delivered, and the
     /// reader's disclosure under the Settings in force. `None` until the
     /// Session the main view has open has landed.
-    fn reading_transcript<'a, T>(
+    pub(super) fn reading_transcript<'a, T>(
         &'a self,
         read: impl FnOnce(
             &'a SessionSnapshot,

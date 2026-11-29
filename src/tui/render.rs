@@ -19,6 +19,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::sidebar::words::{self as sidebar_words, Feedback, standing_presentation};
+use shaman_client_model::working::{WorkingIndicator, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -28,7 +29,7 @@ use crate::{
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
         MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, RelayState, ServerIdentity,
-        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, WatchSummary, Way,
+        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
     },
     shown_text::short_fingerprint,
     theme::Theme,
@@ -7134,6 +7135,9 @@ enum SessionTail {
         interrupt: Option<WorkingIndicatorInterrupt>,
         /// What a Monitoring Session waits on, already worded.
         watching: Option<String>,
+        /// The Model its Provider last saw working in the Turn under way, as
+        /// the model reads it; absent in a claim.
+        executing: Option<crate::protocol::ModelAttribution>,
     },
     /// A refusal this client draws itself: transcript-shaped, and never part of
     /// the Transcript.
@@ -7196,6 +7200,7 @@ fn render_provisional_session(
                 }
             },
             working_since: None,
+            executing: None,
             // An interrupt the reader has already confirmed says so until the
             // Session it is waiting for arrives to take it.
             interrupt: Some(if *interrupt_intent {
@@ -7255,57 +7260,30 @@ fn render_session(
     // false gesture — until only its Watches are left, which Escape there
     // stops as it does anywhere (ADR 0030).
     let subagent_view = snapshot.session.parent.is_some();
-    let tail = if let Some(since) = snapshot.working_since() {
-        // Working is waiting on Subagents once the Turn has settled with them
-        // still at work, and while the Turn's only work is its Agent's wait on
-        // them; the time counted and the interrupt offered stay Working's.
-        SessionTail::Working {
-            state: if snapshot.session.status == SessionStatus::Active
-                && !snapshot.only_waiting_on_subagents()
-            {
-                WorkingIndicatorState::Working
-            } else {
-                WorkingIndicatorState::WaitingForSubagents
+    // What the indicator says is the model's; what it offers to stop the work
+    // is the TUI's. Working and waiting on Subagents offer one interrupt, as
+    // the time they count is one; a stop of the Watches the reader has
+    // confirmed says so until they settle, since that is when the Session
+    // stops Monitoring; and a Move the Server has and has not answered offers
+    // nothing, since the ask is already the Server's.
+    let tail = match WorkingIndicator::of(snapshot, state.is_moving(session_reference)) {
+        None => SessionTail::Quiet,
+        Some(indicator) => SessionTail::Working {
+            state: indicator.state,
+            working_since: indicator.since,
+            interrupt: match (indicator.state, indicator.since) {
+                (WorkingIndicatorState::Monitoring, Some(since))
+                    if state.watch_stop_requested(session_reference, since) =>
+                {
+                    Some(WorkingIndicatorInterrupt::Requested)
+                }
+                (WorkingIndicatorState::Monitoring, _) => Some(interrupt_guidance(state)),
+                (WorkingIndicatorState::Moving, _) => None,
+                _ => (!subagent_view).then(|| interrupt_guidance(state)),
             },
-            working_since: Some(since),
-            interrupt: (!subagent_view).then(|| interrupt_guidance(state)),
-            watching: None,
-        }
-    } else if let Some(since) = snapshot.monitoring_since() {
-        // A stop the reader has confirmed says so until the Watches settle,
-        // since that is when the Session stops Monitoring.
-        let interrupt = if state.watch_stop_requested(session_reference, since) {
-            WorkingIndicatorInterrupt::Requested
-        } else {
-            interrupt_guidance(state)
-        };
-        SessionTail::Working {
-            state: WorkingIndicatorState::Monitoring,
-            working_since: Some(since),
-            interrupt: Some(interrupt),
-            watching: watching_subject(&snapshot.watches),
-        }
-    } else if state.is_moving(session_reference) {
-        // The Server has the Move and has not answered: a Worktree being made
-        // and the Agent resumed in it take a while, and nothing else on screen
-        // says the Move was heard.
-        SessionTail::Working {
-            state: WorkingIndicatorState::Moving,
-            working_since: None,
-            interrupt: None,
-            watching: None,
-        }
-    } else if snapshot.session.pending_move.is_some() {
-        // Nothing reads as at work, so this is where the reader learns why the
-        // Move has not happened, and that they can stop it waiting.
-        SessionTail::Working {
-            state: WorkingIndicatorState::WaitingToMove,
-            working_since: None,
-            interrupt: (!subagent_view).then(|| interrupt_guidance(state)),
-            watching: None,
-        }
-    } else {
-        SessionTail::Quiet
+            watching: indicator.watching,
+            executing: indicator.executing,
+        },
     };
     render_session_surface(
         frame,
@@ -7384,6 +7362,7 @@ fn render_session_surface(
             working_since,
             interrupt,
             watching,
+            executing,
         } => {
             let context = WorkingIndicatorSlotContext {
                 session_id,
@@ -7392,36 +7371,21 @@ fn render_session_surface(
                 working_since: *working_since,
                 interrupt: *interrupt,
                 watching: watching.clone(),
-                current_model: if *indicator_state == WorkingIndicatorState::Working {
-                    snapshot.current_model.as_ref().and_then(|current| {
-                        let DraftKey::Session(reference) = &key else {
-                            return None;
-                        };
-                        snapshot
-                            .turns
-                            .iter()
-                            .any(|turn| {
-                                turn.id == current.turn_id
-                                    && turn.status == crate::protocol::TurnStatus::Active
-                            })
-                            .then(|| {
-                                let names = TranscriptModelNames {
-                                    catalog: state.model_picker.catalog_names(),
-                                    outlook: &reference.origin,
-                                    revision: state
-                                        .model_picker
-                                        .catalog_revision(&reference.origin),
-                                };
-                                model_display_name(
-                                    Some(names),
-                                    &current.model.provider,
-                                    &current.model.actual,
-                                )
-                            })
-                    })
-                } else {
-                    None
-                },
+                current_model: executing.as_ref().and_then(|current| {
+                    let DraftKey::Session(reference) = &key else {
+                        return None;
+                    };
+                    let names = TranscriptModelNames {
+                        catalog: state.model_picker.catalog_names(),
+                        outlook: &reference.origin,
+                        revision: state.model_picker.catalog_revision(&reference.origin),
+                    };
+                    Some(model_display_name(
+                        Some(names),
+                        &current.provider,
+                        &current.actual,
+                    ))
+                }),
             };
             let default = working_indicator_line(
                 &context,
@@ -7429,7 +7393,7 @@ fn render_session_surface(
                 binding_label(&CommandId::RequestInterrupt),
                 state
                     .shimmer_clock
-                    .frame(working_indicator_label(context.state), state.spinner_frame),
+                    .frame(context.state.label(), state.spinner_frame),
                 theme,
                 truecolor,
             );
@@ -7925,28 +7889,6 @@ fn footer_cost(total: CostTotal) -> Option<String> {
     }
 }
 
-fn working_indicator_label(state: WorkingIndicatorState) -> &'static str {
-    match state {
-        WorkingIndicatorState::CreatingWorktree => "Creating worktree",
-        WorkingIndicatorState::Working => "Working",
-        WorkingIndicatorState::WaitingForSubagents => "Waiting for subagents",
-        WorkingIndicatorState::Monitoring => "Monitoring",
-        WorkingIndicatorState::WaitingToMove => "Waiting to move",
-        WorkingIndicatorState::Moving => "Moving session",
-    }
-}
-
-/// How the Working Indicator names what a Monitoring Session waits on: its one
-/// Watch by the description its Provider gave it, or several by how many there
-/// are, so the line stays one line however many there are.
-fn watching_subject(watches: &[WatchSummary]) -> Option<String> {
-    match watches {
-        [] => None,
-        [watch] => Some(watch.description.clone()),
-        several => Some(format!("{} watches", several.len())),
-    }
-}
-
 fn working_indicator_line(
     context: &WorkingIndicatorSlotContext,
     now: u64,
@@ -7955,7 +7897,7 @@ fn working_indicator_line(
     theme: &Theme,
     truecolor: bool,
 ) -> Line<'static> {
-    let label = working_indicator_label(context.state);
+    let label = context.state.label();
     // A Provisional Session carries no elapsed time: only the Server knows when
     // Working began, and it has not said so yet. The guidance stands either way,
     // so elapsed time is a prefix to it rather than a case of its own.
@@ -8032,23 +7974,9 @@ pub(super) fn shimmered_label_spans(
         .collect()
 }
 
-/// Codex's compact elapsed form: seconds, then zero-padded seconds below an
-/// hour, then zero-padded minutes and seconds once hours are present.
+/// Codex's compact elapsed form, as the model words it ([`working_elapsed`]).
 fn working_indicator_elapsed(since: SessionTimestamp, now: u64) -> String {
-    let seconds = now.saturating_sub(since.0) / 1_000;
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return format!("{minutes}m {:02}s", seconds % 60);
-    }
-    format!(
-        "{}h {:02}m {:02}s",
-        minutes / 60,
-        minutes % 60,
-        seconds % 60
-    )
+    working_elapsed(since, SessionTimestamp(now))
 }
 
 /// The open Session's header, as the model reads it ([`SessionHeader`]), laid

@@ -1717,11 +1717,18 @@ impl WorkKind {
     }
 }
 
+mod opening;
+mod output;
 mod rows;
 #[cfg(test)]
 mod tests;
 mod words;
 
+pub use opening::{
+    ChangedPath, FileRead, LIVE_TAIL_LINES, OUTPUT_TRUNCATED, Opening, Output, PEEK_LINES,
+    PathChange, ShownOutput, earlier_lines, show_all_lines,
+};
+pub use output::{OutputLine, OutputRun, RunColour, RunStyle, output_lines};
 pub use rows::{KeysVersion, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
     CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, humanized_duration,

@@ -121,25 +121,8 @@ pub(super) struct PromptFooterSlotContext {
     pub(super) width: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WorkingIndicatorState {
-    CreatingWorktree,
-    Working,
-    /// Working spent on Subagents rather than the Agent's own work: its Turn
-    /// has settled with Subagents still working, or the Turn's only work is
-    /// the Agent waiting on them through the Broker.
-    WaitingForSubagents,
-    /// Nothing is Working, but Watches the Agent left running may still wake
-    /// it (ADR 0030). Interrupting stops them rather than any Turn.
-    Monitoring,
-    /// Nothing reads as at work, but a pending Move waits on what its Provider
-    /// owes the Agent (ADR 0059). Interrupting gives up waiting.
-    WaitingToMove,
-    /// This Client asked the Session's Server to Move it and has not heard
-    /// back: a Worktree being made, or the Agent resuming where it now works.
-    /// Nothing is offered to interrupt, since the ask is already the Server's.
-    Moving,
-}
+/// Which kind of work a Working Indicator stands for, as the model reads it.
+pub(super) use shaman_client_model::working::WorkingState as WorkingIndicatorState;
 
 /// Where the interrupt gesture stands, as the Working Indicator offers it:
 /// the model's reading, which the desktop app says too.
