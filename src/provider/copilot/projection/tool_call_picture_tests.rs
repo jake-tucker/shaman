@@ -1,6 +1,19 @@
 //! What Copilot sends for a picture a Tool Call returned, run through the adapter (ADR-0088): the
 //! probe of jake-tucker/shaman#807's captures, each a live CLI's events for one Turn cut down to
 //! the tool and model events, with their pictures restored as [`crate::pictures::captures`] says.
+//!
+//! Sixteen of the probe's twenty-four Copilot captures run here. Each of the other eight holds
+//! nothing one run here does not:
+//!
+//! - `mcp-1mib` and `mcp-6mib`: an MCP picture kept as the tool's own bytes beside the Model's
+//!   copy, as `mcp-3mib`'s is.
+//! - `mcp-under-10mib`: MCP pictures of 7.5 to 10.2 MB kept whole, as `mcp-edge-10mib`'s are.
+//! - `view-6mib`: `view` of a large file, the Model's shrunk copy, as `view-3mib`'s.
+//! - `view-edge-3mib`: `view` of a file just under 3 MiB, its own bytes, as `view-common`'s and
+//!   the 1 MiB one of `view-1mib-and-4000px` are.
+//! - `resume-cold`, `resume-warm` and `cli-1.0.116-resume-cold`: what streamed before each resume
+//!   is the shapes of `mcp-common` and `view-common`; the resume streamed no tool event; and the
+//!   rest is history read with `session.getMessages`, which Shaman never asks.
 
 use copilot_sdk::SessionEvent;
 use serde_json::Value;
@@ -247,6 +260,10 @@ fn a_failed_tool_calls_picture_is_kept() {
     assert_eq!(first.lengths(), [("image/png".to_owned(), 8290)]);
 }
 
+/// The seam this runs at is the one every event Copilot sends reaches: what the SDK delivers and
+/// what the event drain hands back after the SDK dropped it go through the same forwarding, which
+/// reads an event for its context report and queues it for [`project_session_event`]. The drain
+/// itself only holds an event's identity and the event, reading nothing of what it carries.
 #[test]
 fn the_three_model_events_that_repeat_a_picture_are_never_read() {
     for name in [
@@ -291,5 +308,192 @@ fn the_three_model_events_that_repeat_a_picture_are_never_read() {
             pictures(&without),
             "{name}: the Tool Calls' pictures are their completions' alone"
         );
+    }
+}
+
+#[test]
+fn another_model_sees_the_same_shapes_kept_the_same_way() {
+    let events = capture("copilot/luna-mixed");
+    let said = tool_calls(&events)
+        .iter()
+        .map(|settled| {
+            (
+                settled.name.clone(),
+                settled.lengths(),
+                settled.omitted_parts,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [
+            ("view".to_owned(), vec![("image/png".to_owned(), 8290)], 1),
+            (
+                "picture".to_owned(),
+                vec![("image/png".to_owned(), 8290)],
+                1
+            ),
+            (
+                "two_pictures".to_owned(),
+                vec![
+                    ("image/png".to_owned(), 8290),
+                    ("image/jpeg".to_owned(), 1699)
+                ],
+                2
+            ),
+        ]
+    );
+}
+
+#[test]
+fn views_webp_is_kept_and_an_mcp_webp_never_arrives() {
+    let events = capture("copilot/webp-64px");
+    let said = tool_calls(&events)
+        .iter()
+        .map(|settled| {
+            (
+                settled.name.clone(),
+                settled.lengths(),
+                settled.omitted_parts,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [
+            ("view".to_owned(), vec![("image/webp".to_owned(), 1572)], 1),
+            ("picture".to_owned(), vec![], 0),
+        ]
+    );
+}
+
+#[test]
+fn a_picture_whose_claimed_type_is_not_its_own_is_told_by_its_first_bytes() {
+    // Copilot drops every MCP picture whose bytes are not what it was called, so none of the
+    // probe's mislabelled pictures arrives.
+    let events = capture("copilot/mcp-mislabelled");
+    let calls = tool_calls(&events);
+    assert_eq!(calls.len(), 5);
+    for settled in &calls {
+        assert!(settled.pictures.is_empty(), "{settled:?}");
+        assert_eq!(settled.omitted_parts, 0);
+    }
+    // A picture that did arrive, its claimed type made another's: what it is comes of its bytes.
+    let mut events = capture("copilot/mcp-common");
+    for event in &mut events {
+        if event["type"] == "tool.execution_complete" {
+            for part in event["data"]["result"]["contents"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                part["mimeType"] = Value::String("image/gif".to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        tool_calls(&events)[0].lengths(),
+        [("image/png".to_owned(), 8290)]
+    );
+}
+
+#[test]
+fn a_picture_past_ten_mebibytes_never_arrives_and_holds_no_entry() {
+    for name in ["copilot/mcp-over-10mib", "copilot/mcp-20mib"] {
+        let events = capture(name);
+        let [dropped] = &tool_calls(&events)[..] else {
+            panic!("{name}: one Tool Call");
+        };
+        assert!(
+            dropped.pictures.is_empty(),
+            "{name}: Copilot dropped the part"
+        );
+        assert_eq!(dropped.omitted_parts, 0, "{name}");
+        assert_eq!(dropped.status, ProviderToolCallStatus::Completed, "{name}");
+    }
+    for name in ["copilot/view-edge-10mib", "copilot/view-20mib"] {
+        let events = capture(name);
+        let refused = tool_calls(&events)
+            .into_iter()
+            .filter(|settled| settled.status == ProviderToolCallStatus::Failed)
+            .collect::<Vec<_>>();
+        let [refused] = &refused[..] else {
+            panic!("{name}: `view` refuses one file past 10 MiB");
+        };
+        assert!(refused.pictures.is_empty(), "{name}");
+        assert_eq!(refused.omitted_parts, 0, "{name}");
+    }
+    let events = capture("copilot/view-edge-10mib");
+    let kept = tool_calls(&events)
+        .into_iter()
+        .filter(|settled| settled.status == ProviderToolCallStatus::Completed)
+        .map(|settled| settled.lengths())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept,
+        [vec![("image/png".to_owned(), 3_140_913)]],
+        "a file of exactly 10 MiB, its Model's copy"
+    );
+}
+
+#[test]
+fn views_picture_of_many_pixels_is_the_models_smaller_copy() {
+    let events = capture("copilot/view-1mib-and-4000px");
+    let kept = tool_calls(&events)
+        .into_iter()
+        .filter(|settled| !settled.pictures.is_empty())
+        .map(|settled| {
+            (
+                settled.name.clone(),
+                settled.lengths(),
+                settled.omitted_parts,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept,
+        [
+            (
+                "view".to_owned(),
+                vec![("image/png".to_owned(), 1_048_817)],
+                1
+            ),
+            // The 4000 px square of 56,332 bytes, as the 2000 px copy the Model was sent.
+            ("view".to_owned(), vec![("image/png".to_owned(), 63_638)], 1),
+        ]
+    );
+}
+
+#[test]
+fn views_picture_left_out_or_sent_elsewhere_could_not_be_read() {
+    // No capture holds one: `view-common`'s first result, its picture as the SDK says Copilot may
+    // send it, left out for its size, or as a reference to bytes sent once in an event of their
+    // own.
+    for standing in [
+        serde_json::json!({
+            "type": "image", "mimeType": "image/png", "byteLength": 8290,
+            "omittedReason": "too_large",
+        }),
+        serde_json::json!({
+            "type": "image", "mimeType": "image/png", "byteLength": 8290,
+            "assetId": "sha256:eebf856e016f41071cf75022c381da134f0749e5a8cf753eeedfcb3888f2946c",
+        }),
+    ] {
+        let mut events = capture("copilot/view-common");
+        let first = events
+            .iter_mut()
+            .find(|event| {
+                event["type"] == "tool.execution_complete"
+                    && event["data"]["result"]["binaryResultsForLlm"].is_array()
+            })
+            .expect("a view's completion");
+        first["data"]["result"]["binaryResultsForLlm"] = serde_json::json!([standing]);
+        let first = &tool_calls(&events)[0];
+        assert_eq!(
+            first.pictures.as_read(),
+            [Err(crate::protocol::PictureNotKept::Unreadable)],
+            "{standing}"
+        );
+        assert_eq!(first.omitted_parts, 1);
     }
 }

@@ -228,13 +228,24 @@ async fn a_tool_calls_pictures_are_kept_before_its_completion_is_published_and_g
     server.shutdown().await.expect("shut down server");
 }
 
+/// A native Subagent's Tool Call keeps its Pictures in the Subagent's own
+/// Session: its row stands there alone, and the Picture is joined to the
+/// Session tree, so it outlives its grace across a restart, whose sweep takes
+/// every Attachment no Session is joined to, and goes when the tree is
+/// deleted. That it is the Subagent's Session and not its parent's the tree
+/// is joined through is held by storage's own test, which tells the two
+/// apart where the routes cannot: a Subagent's Session goes only with its
+/// parent's (`a_tool_calls_pictures_join_the_session_holding_it_and_no_other`).
 #[tokio::test]
 async fn a_native_subagents_tool_call_keeps_its_pictures_in_the_subagents_own_session() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let (clock, hand) = ServerClock::manual();
     let fixture = working_turn_with_timings(
         state_dir.path(),
         "tool-call-pictures-subagent-test",
-        ServerTimings::default(),
+        ServerTimings::default()
+            .with_attachment_grace(HOUR)
+            .with_clock(clock),
     )
     .await;
     let subagent = ProviderSubagentId::new("task-1");
@@ -285,10 +296,7 @@ async fn a_native_subagents_tool_call_keeps_its_pictures_in_the_subagents_own_se
     .await;
     let (_, _, pictures) = the_tool_call(&child);
     assert_eq!(pictures.len(), 1);
-    assert_eq!(
-        fetched(fixture.server.descriptor(), &pictures[0]).await.0,
-        StatusCode::OK
-    );
+    let pictures = pictures.to_vec();
     let parent = read_session(fixture.server.descriptor(), fixture.session_id).await;
     assert!(
         !parent
@@ -298,8 +306,54 @@ async fn a_native_subagents_tool_call_keeps_its_pictures_in_the_subagents_own_se
         "the Tool Call stands in the Subagent's Session alone"
     );
 
-    drop(fixture.provider_session);
-    fixture.server.shutdown().await.expect("shut down server");
+    let parent_id = fixture.session_id;
+    let WorkingTurn {
+        server,
+        provider_session,
+        ..
+    } = fixture;
+    drop(provider_session);
+    server.shutdown().await.expect("shut down server");
+
+    // Past the Picture's grace, a restart sweeps every Attachment no Session
+    // is joined to.
+    let (clock, hand_again) = ServerClock::manual();
+    drop(hand);
+    hand_again.advance(HOUR + Duration::from_secs(60));
+    let server = server::spawn_with_provider_and_timings(
+        ServerConfig::new(state_dir.path(), "tool-call-pictures-subagent-test")
+            .expect("configure server"),
+        Arc::new(FailingProviderRuntime),
+        ServerTimings::default()
+            .with_attachment_grace(HOUR)
+            .with_clock(clock),
+    )
+    .await
+    .expect("spawn the server again");
+    let descriptor = server.descriptor().clone();
+    assert_eq!(
+        the_tool_call(&read_session(&descriptor, child_id).await).2,
+        &pictures[..]
+    );
+    assert_eq!(
+        fetched(&descriptor, &pictures[0]).await.0,
+        StatusCode::OK,
+        "a joined Picture outlives its grace"
+    );
+
+    let deleted = crate::support::loopback_client()
+        .delete(format!("{}/v1/sessions/{parent_id}", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("delete the Session tree");
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        fetched(&descriptor, &pictures[0]).await.0,
+        StatusCode::NOT_FOUND,
+        "a Picture goes with the Session it is joined to"
+    );
+    server.shutdown().await.expect("shut down server");
 }
 
 #[tokio::test]

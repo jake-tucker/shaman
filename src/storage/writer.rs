@@ -1721,6 +1721,117 @@ mod tests {
         assert_eq!(reloaded.snapshot, held.snapshot);
     }
 
+    /// A Tool Call's Pictures are joined to the Session whose rows hold it,
+    /// and to no other: as its completion moves its row, and as a Session
+    /// holding one already is written whole (ADR-0088). The join is what
+    /// keeps a Picture past its grace, and what a Session's deletion takes.
+    #[tokio::test]
+    async fn a_tool_calls_pictures_join_the_session_holding_it_and_no_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(directory.path()).await.unwrap();
+        let picture = |width: u8| {
+            let bytes = [b"GIF89a".as_slice(), &[width, 0, 1, 0, 0, 0, 0, 0]].concat();
+            let descriptor = crate::attachments::describe_picture(&bytes).unwrap();
+            (descriptor, bytes)
+        };
+        let (completed, completed_bytes) = picture(1);
+        let (written_whole, written_whole_bytes) = picture(2);
+        for (descriptor, bytes) in [
+            (completed.clone(), completed_bytes),
+            (written_whole.clone(), written_whole_bytes),
+        ] {
+            repository
+                .store_attachment(descriptor, bytes)
+                .await
+                .unwrap();
+        }
+        // The fixture's Session, with a Tool Call running in its working Turn.
+        let with_tool_call = || {
+            let mut persisted = session(directory.path());
+            let activity = Activity::ToolCall {
+                id: ActivityId::new(),
+                turn_id: persisted.snapshot.turns[1].id,
+                status: ActivityStatus::Active,
+                name: "screenshot".to_owned(),
+                server: Some("browser".to_owned()),
+                input: String::new(),
+                input_truncated: false,
+                output: String::new(),
+                output_truncated: false,
+                omitted_parts: 0,
+                pictures: Vec::new(),
+            };
+            persisted
+                .snapshot
+                .transcript
+                .push(TranscriptItem::Activity {
+                    activity_id: activity.id(),
+                });
+            persisted.snapshot.activities.push(activity);
+            persisted
+        };
+        let tool_call_at = |persisted: &PersistedSession| {
+            persisted
+                .snapshot
+                .activities
+                .iter()
+                .position(|activity| matches!(activity, Activity::ToolCall { .. }))
+                .expect("the Session holds a Tool Call")
+        };
+        let joined = |session_id: SessionId| {
+            let mut connection = super::super::connect(&repository.database_path).unwrap();
+            super::super::attachment_table::session_attachment_ids(
+                &mut connection,
+                &session_id.to_string(),
+            )
+            .unwrap()
+        };
+
+        let beside = stored(&repository, with_tool_call()).await;
+        let mut held = stored(&repository, with_tool_call()).await;
+        let tool_call = held.snapshot.activities[tool_call_at(&held)].id();
+        let (writer, sink) = StorageWriter::spawn(repository.clone());
+        let holder = Held::hydrated(&sink, held.clone(), Vec::new());
+        commit_and_check(
+            &repository,
+            &sink,
+            &holder,
+            &mut held,
+            vec![SessionChange::ToolCallStatusChanged {
+                activity_id: tool_call,
+                status: ActivityStatus::Completed,
+                omitted_parts: 2,
+                pictures: vec![
+                    crate::protocol::PictureOutcome::kept(completed.clone()),
+                    crate::protocol::PictureOutcome::not_kept(
+                        crate::protocol::PictureNotKept::TooMany,
+                    ),
+                ],
+            }],
+        )
+        .await;
+        writer.shutdown().await.unwrap();
+        assert_eq!(joined(held.snapshot.session.id), [completed.id.as_str()]);
+        assert!(joined(beside.snapshot.session.id).is_empty());
+
+        let mut whole = with_tool_call();
+        let at = tool_call_at(&whole);
+        let Activity::ToolCall {
+            status, pictures, ..
+        } = &mut whole.snapshot.activities[at]
+        else {
+            unreachable!()
+        };
+        *status = ActivityStatus::Completed;
+        *pictures = vec![crate::protocol::PictureOutcome::kept(written_whole.clone())];
+        let whole = stored(&repository, whole).await;
+        assert_eq!(
+            joined(whole.snapshot.session.id),
+            [written_whole.id.as_str()]
+        );
+        assert_eq!(joined(held.snapshot.session.id), [completed.id.as_str()]);
+    }
+
     /// The Session as storage reads it back: what is stored of the Session
     /// held in memory, without the Approvals standing open in it, which are
     /// derived again at every read.

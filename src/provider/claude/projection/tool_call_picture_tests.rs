@@ -1,6 +1,17 @@
 //! What Claude's CLI sends for a picture a Tool Call returned, run through the adapter (ADR-0088):
 //! the probe of jake-tucker/shaman#807's captures, each a live CLI's stream-json for one or more
 //! Turns, with their pictures restored as [`crate::pictures::captures`] says.
+//!
+//! Sixteen of the probe's twenty-five Claude captures run here. Each of the other nine holds
+//! nothing one run here does not:
+//!
+//! - `mcp-big-picture-1` and `mcp-big-picture-3`: a large MCP picture the CLI re-encoded as a
+//!   JPEG, as `mcp-big-picture-6` is.
+//! - `mcp-picture-bmp`, `mcp-picture-heic` and `mcp-picture-svg`: a kind no picture may be, which
+//!   the CLI turns into a line of text naming a saved file, as `mcp-picture-tiff` does.
+//! - `read-noise-1mib`, `read-noise-3mib` and `read-noise-6mib`: a large file `Read` arrives as a
+//!   JPEG the CLI made, as the larger two of `read-noise-100-250-500-750kib` do.
+//! - `resume-mcp-two-pictures`: a resume that replays nothing, as `resume-read-png` is.
 
 use std::path::PathBuf;
 
@@ -333,4 +344,140 @@ fn a_tool_call_that_never_completes_holds_no_picture() {
     };
     assert_ne!(unanswered.status, ProviderToolCallStatus::Completed);
     assert!(unanswered.pictures.is_empty());
+}
+
+#[test]
+fn a_notebooks_picture_is_the_block_in_the_tool_result_and_its_cells_copy_is_not_read() {
+    let mut events = capture("claude/read-notebook-tiny");
+    let block = |result: &Value| {
+        result["message"]["content"][0]["content"][1]["source"]["data"]
+            .as_str()
+            .expect("the cell's picture rides inline in the result")
+            .to_owned()
+    };
+    let mut in_result = None;
+    for result in tool_results(&mut events) {
+        let inline = block(result);
+        let beside =
+            &mut result["tool_use_result"]["file"]["cells"][0]["outputs"][0]["image"]["image_data"];
+        assert_eq!(beside.as_str(), Some(inline.as_str()));
+        // The copy beside the result, made another picture, so a reading of it would show.
+        *beside = json!("R0lGODlhAQABAAAAACw=");
+        in_result = Some(inline);
+    }
+    let in_result = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        in_result.expect("the notebook's result"),
+    )
+    .unwrap();
+
+    let [read] = &settled(&events)[..] else {
+        panic!("one Tool Call");
+    };
+    assert_eq!(
+        read.kept(),
+        [(
+            AttachmentId::of_bytes(&in_result),
+            "image/png".to_owned(),
+            in_result.len() as u64
+        )]
+    );
+    assert_eq!(read.omitted_parts, 1);
+}
+
+#[test]
+fn a_notebook_whose_output_is_too_large_for_the_cli_returns_no_picture() {
+    let events = capture("claude/read-notebook");
+    let [read] = &settled(&events)[..] else {
+        panic!("one Tool Call");
+    };
+    assert!(
+        read.pictures.is_empty(),
+        "the CLI sent a sentence in its place"
+    );
+    assert_eq!(read.omitted_parts, 0);
+}
+
+#[test]
+fn two_reads_of_one_message_each_keep_their_own_picture() {
+    let name = "claude/read-two-in-one-message";
+    let events = capture(name);
+    let said = settled(&events)
+        .iter()
+        .map(|settled| settled.kept())
+        .collect::<Vec<_>>();
+    assert_eq!(said.len(), 2, "two Tool Calls: {said:?}");
+    let mut kept = said.concat();
+    kept.sort();
+    let mut expected = vec![
+        (id_of(name, "eebf856e"), "image/png".to_owned(), 8290),
+        (id_of(name, "b0abb1fd"), "image/jpeg".to_owned(), 1699),
+    ];
+    expected.sort();
+    assert_eq!(kept, expected);
+    assert!(said.iter().all(|kept| kept.len() == 1));
+}
+
+#[test]
+fn a_picture_scaled_down_is_what_arrived_and_the_note_after_it_settles_nothing() {
+    let name = "claude/read-wide-png";
+    let events = capture(name);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "user" && event["isSynthetic"] == true),
+        "the CLI notes the scaling in a message of its own"
+    );
+    let [read] = &settled(&events)[..] else {
+        panic!("one Tool Call");
+    };
+    assert_eq!(
+        read.kept(),
+        [(id_of(name, "9447b8cc"), "image/png".to_owned(), 19_448)],
+        "the 1932 px copy the CLI sent, not the 154,352-byte file"
+    );
+}
+
+#[test]
+fn a_file_read_whole_below_the_clis_threshold_and_as_its_jpeg_past_it() {
+    let events = capture("claude/read-noise-100-250-500-750kib");
+    let said = settled(&events)
+        .iter()
+        .map(|settled| {
+            let [(_, kind, length)] = &settled.kept()[..] else {
+                panic!("each Read returns one picture: {settled:?}");
+            };
+            (kind.clone(), *length)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [
+            ("image/png".to_owned(), 101_850),
+            ("image/png".to_owned(), 256_227),
+            ("image/jpeg".to_owned(), 155_618),
+            ("image/jpeg".to_owned(), 232_179),
+        ]
+    );
+}
+
+#[test]
+fn a_resume_replays_no_picture() {
+    let events = capture("claude/resume-read-png");
+    assert!(settled(&events).is_empty());
+}
+
+#[test]
+fn an_image_block_whose_bytes_are_not_inline_is_a_picture_that_could_not_be_read() {
+    // No capture holds one: the Read's result with its picture standing by an address instead.
+    let mut events = capture("claude/read-png");
+    for result in tool_results(&mut events) {
+        result["message"]["content"][0]["content"][0]["source"] =
+            json!({"type": "url", "url": "https://example.com/small.png"});
+    }
+    let [read] = &settled(&events)[..] else {
+        panic!("one Tool Call");
+    };
+    assert_eq!(read.read(), [Err(PictureNotKept::Unreadable)]);
+    assert_eq!(read.omitted_parts, 1);
 }
