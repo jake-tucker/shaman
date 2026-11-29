@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rune::{Chord, El, Key, KeyEvent, KeyPlatform, Mods, ScrollSpec, Tx, col, el, row, text};
+use rune::{Chord, El, Key, KeyEvent, KeyPlatform, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::approval::{
     self, APPROVAL_DETAIL_TRUNCATED, DECISIONS, desktop_detail_lines, subject_description,
@@ -25,6 +25,7 @@ use shaman_client_model::transcript::transcript_path;
 use shaman_client_runtime::owed;
 use shaman_protocol::{Activity, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision};
 
+use crate::composer::{bare, keys_of};
 use crate::diff_sheet;
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
@@ -82,18 +83,6 @@ fn approval_id_of(activity: &Activity) -> Option<ApprovalId> {
     match activity {
         Activity::Approval { approval, .. } => Some(approval.id),
         _ => None,
-    }
-}
-
-fn bare(mods: Mods) -> bool {
-    !(mods.shift || mods.alt || mods.ctrl || mods.cmd || mods.logo)
-}
-
-fn keys_platform(platform: Platform) -> KeyPlatform {
-    match platform {
-        Platform::Mac => KeyPlatform::Mac,
-        Platform::Windows => KeyPlatform::Windows,
-        Platform::Linux => KeyPlatform::Linux,
     }
 }
 
@@ -412,13 +401,9 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // ⌘Return (Mac) / Ctrl+Return (Windows & Linux) opens the gated File Change's diff in the Diff Sheet.
-    if Chord::parse("mod+enter")
-        .is_ok_and(|chord| chord.matches_on(ev, keys_platform(window.platform)))
-    {
-        return window.open_approval_diff_sheet();
-    }
 
+    let open_diff =
+        Chord::parse("mod+enter").is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)));
     let step_up = (bare(ev.mods) && ev.key == Key::Up)
         || (window.platform == Platform::Mac
             && Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)));
@@ -438,14 +423,20 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     let choose = bare(ev.mods) && ev.key == Key::Enter;
 
-    // While the self-presentation guard stands, swallow every key the panel would act on so a mid-keystroke
-    // reader cannot decide by accident.
+    // While the self-presentation guard stands, swallow every key the panel would act on (including ⌘Return /
+    // Ctrl+Return, which is also a composer newline chord) so a mid-keystroke reader cannot decide or open a
+    // modal by accident.
     if window.approval_is_arming() {
         let swallowed_space = bare(ev.mods) && matches!(&ev.key, Key::Text(s) if s == " ");
-        if step_up || step_down || number_cmd.is_some() || choose || swallowed_space {
+        if open_diff || step_up || step_down || number_cmd.is_some() || choose || swallowed_space {
             return true;
         }
         return false;
+    }
+
+    // ⌘Return (Mac) / Ctrl+Return (Windows & Linux) opens the gated File Change's diff in the Diff Sheet.
+    if open_diff {
+        return window.open_approval_diff_sheet();
     }
 
     if step_up {
@@ -524,6 +515,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         } else if was.is_some()
             && !sheet_open
             && !window.sidebar.search.focused
+            && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
             && matches!(window.server, ServerStanding::Attached)
         {
@@ -543,6 +535,7 @@ impl Window {
         !matches!(self.server, ServerStanding::Attached)
             || self.model.diff_sheet().is_some()
             || self.sidebar.search.focused
+            || self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
     }
 
@@ -588,7 +581,15 @@ impl Window {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenIntervention));
         self.sync_diffs();
         self.reply(owed::owed(applied));
-        self.model.open_approval().is_some()
+        if self.model.open_approval().is_some() {
+            // Force focus onto the Approval panel on the next poll even when the same Approval was already
+            // standing while focus had moved elsewhere (e.g. Sidebar search).
+            self.approval_focused = None;
+            self.sidebar.search.focused = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Opens a specific pending Approval (e.g. from its Transcript row), clearing any guard.
@@ -597,6 +598,10 @@ impl Window {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenApproval(id)));
         self.sync_diffs();
         self.reply(owed::owed(applied));
+        if self.model.open_approval().is_some() {
+            self.approval_focused = None;
+            self.sidebar.search.focused = false;
+        }
     }
 
     /// Dismisses the standing Approval (Esc), leaving its way back on the composer line.
@@ -624,9 +629,10 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Opens the gated File Change's proposed diff in the Diff Sheet (`⌘Return` / `Ctrl+Return` or button press).
+    /// Opens the gated File Change's proposed diff in the Diff Sheet (`⌘Return` / `Ctrl+Return` or button press),
+    /// ignored while the self-presentation guard stands.
     pub(crate) fn open_approval_diff_sheet(&mut self) -> bool {
-        if !self.model.open_approval_can_open_diff_sheet() {
+        if self.approval_is_arming() || !self.model.open_approval_can_open_diff_sheet() {
             return false;
         }
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenApprovalDiffSheet));

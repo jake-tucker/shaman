@@ -148,21 +148,9 @@ impl ClientModel {
     /// Whether `activity_id` in the open Session is currently gated by a live
     /// (pending or submitting) Approval.
     pub fn is_gated_by_live_approval(&self, activity_id: ActivityId) -> bool {
-        let Some(snapshot) = self.open.snapshot() else {
-            return false;
-        };
-        snapshot.activities.iter().any(|activity| {
-            matches!(
-                activity,
-                Activity::Approval {
-                    approval,
-                    tool_activity_id: Some(gated),
-                    ..
-                } if *gated == activity_id
-                    && (snapshot.pending_approvals.contains(&approval.id)
-                        || snapshot.submitting_approvals.contains(&approval.id))
-            )
-        })
+        self.open
+            .snapshot()
+            .is_some_and(|snapshot| approval::is_gated_by_live_approval(snapshot, activity_id))
     }
 
     /// Reconciles the Approval panel and dismissed Interventions against the
@@ -357,11 +345,21 @@ impl ClientModel {
         let mut diffs = Vec::new();
         if let Some(snapshot) = snapshot {
             if self.open.reference() == Some(&session)
-                && self
-                    .open
-                    .projection()
-                    .is_some_and(|current| current.snapshot().revision.0 > snapshot.revision.0)
+                && let Some(current) = self.open.snapshot().cloned()
+                && current.revision.0 > snapshot.revision.0
             {
+                // A newer snapshot arrived on the live stream while the
+                // authoritative read was in flight: reconcile against the
+                // newer snapshot so the panel does not stay wedged in
+                // Submitting, and surface the error if the Approval is still
+                // live.
+                self.approvals.reconcile_submission(&session, id, &current);
+                let still_live = current.pending_approvals.contains(&id)
+                    || current.submitting_approvals.contains(&id);
+                if still_live {
+                    self.set_composer_line(error);
+                }
+                self.reconcile_approvals();
                 return Ok(diffs);
             }
             self.approvals.reconcile_submission(&session, id, &snapshot);

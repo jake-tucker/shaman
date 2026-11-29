@@ -91,24 +91,26 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
 }
 
 /// The foot of an open Session's content column: queued Prompts stacked above either the standing Approval panel
-/// (when one takes the composer's place) or the composer itself.
+/// (with the composer status line above it so submission errors remain visible) or the composer itself.
 pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
     let kit = &styles.kit;
     let mut stack = col().key("session-foot").w_full().max_w(COLUMN).gap(6.0);
     if let Some(queue) = queued_prompts(window, kit) {
         stack = stack.child(queue);
     }
-    let surface = if window.model.open_approval().is_some() {
-        crate::approval::view(window, styles)
+    if window.model.open_approval().is_some() {
+        stack = stack
+            .child(line(window, kit))
+            .child(crate::approval::view(window, styles));
     } else {
-        composer(window, kit)
-    };
+        stack = stack.child(composer(window, kit));
+    }
     col()
         .w_full()
         .px(INSET)
         .pb(INSET)
         .items_center()
-        .child(stack.child(surface))
+        .child(stack)
 }
 
 /// The open Session's queued Prompts, stacked directly above whichever foot surface stands (the composer or a
@@ -358,7 +360,7 @@ fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
 }
 
 /// Whether no modifier is held with the key.
-fn bare(mods: Mods) -> bool {
+pub(crate) fn bare(mods: Mods) -> bool {
     !(mods.shift || mods.alt || mods.ctrl || mods.cmd || mods.logo)
 }
 

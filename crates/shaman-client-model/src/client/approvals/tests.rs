@@ -399,3 +399,61 @@ fn desktop_detail_lines_include_command_facts_and_relative_paths() {
     assert!(lines.contains(&"Path: src".to_owned()));
     assert!(lines.contains(&"Reason: Run tests".to_owned()));
 }
+
+#[test]
+fn stale_revision_reconciliation_unblocks_submitting_and_surfaces_error_while_live() {
+    let t0 = Instant::now();
+    let turn_id = TurnId::new();
+    let (approval_id, activity) = command_approval(turn_id, "cargo test");
+    let stale_snapshot = make_snapshot(vec![activity], vec![approval_id], turn_id);
+    let (mut model, session) = open_model(stale_snapshot.clone(), t0);
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenIntervention))
+        .unwrap();
+    model
+        .apply(ClientEvent::Reader(ReaderAct::ApprovalCommand(
+            SemanticCommandId::ApprovalAccept,
+        )))
+        .unwrap();
+    assert!(model.approval_panel().awaits_confirmation());
+    assert!(model.approval_panel().is_submitting());
+
+    // Before the authoritative read returns, the live stream advances the Session to revision 2
+    // with the Approval still Pending.
+    let mut newer_snapshot = stale_snapshot.clone();
+    newer_snapshot.revision = SessionRevision(2);
+    model
+        .apply(ClientEvent::Session {
+            event: crate::events::SessionEvent::snapshot(newer_snapshot),
+            moment: moment(t0 + Duration::from_millis(50)),
+        })
+        .unwrap();
+    // Still awaiting confirmation until the authoritative read lands.
+    assert!(model.approval_panel().awaits_confirmation());
+    assert!(model.approval_panel().is_submitting());
+
+    // Authoritative read returns revision 1 (older than live rev 2) with an error:
+    // the panel must reconcile against the newer snapshot instead of wedging in Submitting,
+    // and surface the error on the composer line.
+    model
+        .apply(ClientEvent::ApprovalSubmissionReconciled {
+            session,
+            id: approval_id,
+            snapshot: Some(Box::new(stale_snapshot)),
+            error: Some("Decision was not delivered. Review and retry.".to_owned()),
+            moment: moment(t0 + Duration::from_millis(100)),
+        })
+        .unwrap();
+    assert!(!model.approval_panel().awaits_confirmation());
+    assert!(!model.approval_panel().is_submitting());
+    assert_eq!(
+        model.open().snapshot().map(|s| s.revision),
+        Some(SessionRevision(2)),
+        "newer snapshot is kept"
+    );
+    assert_eq!(
+        model.composer_line(),
+        Some("Decision was not delivered. Review and retry.")
+    );
+}

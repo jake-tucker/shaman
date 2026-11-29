@@ -305,18 +305,7 @@ impl ClientModel {
             step == FoldStep::Expanded
         };
         let allow_active = |activity_id: ActivityId| {
-            snapshot.activities.iter().any(|activity| {
-                matches!(
-                    activity,
-                    Activity::Approval {
-                        approval,
-                        tool_activity_id: Some(gated),
-                        ..
-                    } if *gated == activity_id
-                        && (snapshot.pending_approvals.contains(&approval.id)
-                            || snapshot.submitting_approvals.contains(&approval.id))
-                )
-            })
+            crate::approval::is_gated_by_live_approval(snapshot, activity_id)
         };
         self.file_diffs.reconcile_summaries(
             &session,
@@ -338,18 +327,7 @@ impl ClientModel {
         };
         let session = session.clone();
         let allow_active = |activity_id: ActivityId| {
-            snapshot.activities.iter().any(|activity| {
-                matches!(
-                    activity,
-                    Activity::Approval {
-                        approval,
-                        tool_activity_id: Some(gated),
-                        ..
-                    } if *gated == activity_id
-                        && (snapshot.pending_approvals.contains(&approval.id)
-                            || snapshot.submitting_approvals.contains(&approval.id))
-                )
-            })
+            crate::approval::is_gated_by_live_approval(snapshot, activity_id)
         };
         self.file_diffs
             .retry_waiting_for_remote(&session, snapshot, origin, allow_active)

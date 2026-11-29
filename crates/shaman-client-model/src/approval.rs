@@ -268,6 +268,26 @@ pub fn pending_interventions(snapshot: &SessionSnapshot) -> Vec<InterventionId> 
         .collect()
 }
 
+/// Whether `activity_id` in `snapshot` is gated by a live (pending or
+/// submitting) Approval.
+pub(crate) fn is_gated_by_live_approval(
+    snapshot: &SessionSnapshot,
+    activity_id: ActivityId,
+) -> bool {
+    snapshot.activities.iter().any(|activity| {
+        matches!(
+            activity,
+            Activity::Approval {
+                approval,
+                tool_activity_id: Some(gated),
+                ..
+            } if *gated == activity_id
+                && (snapshot.pending_approvals.contains(&approval.id)
+                    || snapshot.submitting_approvals.contains(&approval.id))
+        )
+    })
+}
+
 /// Human-readable wording for a recorded Decision.
 pub const fn decision_text(decision: Decision) -> &'static str {
     match decision {

@@ -979,3 +979,224 @@ fn approval_scenes_pose_and_draw_cleanly() {
     assert!(find(&rt, APPROVAL_WAY_BACK_KEY).is_some());
     assert!(find(&rt, "composer").is_some());
 }
+
+#[test]
+fn submission_failure_and_unconfirmed_errors_remain_visible_above_approval_panel() {
+    let (mut snapshot, turn_id) = working_snapshot();
+    let (approval_id, _) = fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        None,
+    );
+
+    let (mut rt, mut replies, reference) = open_session(&snapshot);
+    rt.frame(0.3);
+    let _ = asked(&mut replies);
+
+    // Submit Accept once -> panel enters Submitting state.
+    send_key(&mut rt, Key::Text("1".to_owned()), BARE);
+    assert_eq!(
+        submitted_decisions(&mut replies),
+        vec![(approval_id, Decision::Accept)]
+    );
+
+    // Case 1: authoritative read failed (`snapshot: None`) with unconfirmed error.
+    let unconfirmed = "Decision status is unconfirmed. Reconnect to check before retrying.";
+    hand(
+        &mut rt,
+        RuntimeEvent::ApprovalSubmissionReconciled {
+            session: reference.clone(),
+            id: approval_id,
+            snapshot: None,
+            error: Some(unconfirmed.to_owned()),
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_some(),
+        "Approval panel stays open while status is unconfirmed"
+    );
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        unconfirmed,
+        "unconfirmed-status error is visible on composer-line while Approval panel stands"
+    );
+    assert!(
+        rect(&rt, "composer-status").bottom() <= rect(&rt, APPROVAL_PANEL_KEY).y,
+        "composer status line stands directly above the Approval panel"
+    );
+
+    // Case 2: authoritative read returns Pending with delivery-rejected error -> error visible and retry unlocked.
+    let retry_msg = "Decision was not delivered. Review and retry.";
+    snapshot.revision = SessionRevision(2);
+    hand(
+        &mut rt,
+        RuntimeEvent::ApprovalSubmissionReconciled {
+            session: reference,
+            id: approval_id,
+            snapshot: Some(Box::new(snapshot)),
+            error: Some(retry_msg.to_owned()),
+        },
+    );
+    rt.frame(0.0);
+    assert!(find(&rt, APPROVAL_PANEL_KEY).is_some());
+    assert_eq!(text_of(&rt, "composer-line"), retry_msg);
+    assert!(!rt.state.model.approval_panel().is_submitting());
+    send_key(&mut rt, Key::Text("1".to_owned()), BARE);
+    assert_eq!(
+        submitted_decisions(&mut replies),
+        vec![(approval_id, Decision::Accept)],
+        "reader can retry once Pending reconciliation unlocks submission"
+    );
+}
+
+#[test]
+fn approval_does_not_steal_focus_while_sidebar_scope_menu_holds_input() {
+    let (mut snapshot, turn_id) = working_snapshot();
+    let (mut rt, _, _) = open_session(&snapshot);
+    rt.update(|window, _| {
+        window.sidebar.choosing_scope = true;
+        window.composer.focused = false;
+    });
+    rt.frame(0.0);
+
+    fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        None,
+    );
+    snapshot.revision = SessionRevision(2);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(snapshot)),
+    );
+    rt.frame(0.0);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Approval does not present while Sidebar scope menu holds input"
+    );
+
+    rt.update(|window, _| window.sidebar.choosing_scope = false);
+    rt.frame(0.0);
+    assert!(find(&rt, APPROVAL_PANEL_KEY).is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.focused && e.key.as_deref() == Some(APPROVAL_PANEL_KEY)),
+        "Approval takes focus once Sidebar scope menu closes"
+    );
+}
+
+#[test]
+fn diff_sheet_chord_and_button_are_blocked_by_arming_guard() {
+    let (mut snapshot, turn_id) = working_snapshot();
+    let file = "src/transcript.rs";
+    let file_path = fixtures::workspace().join(file);
+    let edit_id = fixtures::act(&mut snapshot, fixtures::proposed_edit(turn_id, file));
+    fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::FileChange {
+            paths: vec![file_path.clone()],
+            grant_root: None,
+        },
+        Some(edit_id),
+        None,
+    );
+
+    let (mut rt, _, reference) = open_session(&snapshot);
+    hand(
+        &mut rt,
+        RuntimeEvent::FileChangeDiffsRead {
+            session: reference,
+            activity_id: edit_id,
+            revision: 1,
+            result: Ok(FileChangeDiffs {
+                revision: 1,
+                files: vec![FileDiff {
+                    path: file_path,
+                    patch: fixtures::edit_patch(file),
+                }],
+            }),
+        },
+    );
+    rt.frame(0.1);
+    assert!(rt.state.approval_is_arming());
+
+    // Inside the 250 ms arming guard: neither ⌘Return / Ctrl+Return nor clicking the button opens the Diff Sheet.
+    let platform = rt.state.platform;
+    send_primary_enter(&mut rt, platform);
+    rt.frame(0.0);
+    assert!(
+        find(&rt, DIFF_SHEET_KEY).is_none(),
+        "⌘Return / Ctrl+Return must not open Diff Sheet while arming"
+    );
+    press(&mut rt, APPROVAL_OPEN_DIFF_SHEET_KEY);
+    rt.frame(0.0);
+    assert!(
+        find(&rt, DIFF_SHEET_KEY).is_none(),
+        "Diff Sheet button must not open Diff Sheet while arming"
+    );
+
+    // Past the guard: ⌘Return / Ctrl+Return opens the Diff Sheet.
+    rt.frame(0.2);
+    assert!(!rt.state.approval_is_arming());
+    send_primary_enter(&mut rt, platform);
+    rt.frame(0.0);
+    assert!(find(&rt, DIFF_SHEET_KEY).is_some());
+}
+
+#[test]
+fn primary_i_refocuses_already_standing_approval_from_sidebar_search() {
+    let (mut snapshot, turn_id) = working_snapshot();
+    let (approval_id, _) = fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        None,
+    );
+
+    let (mut rt, _, _) = open_session(&snapshot);
+    rt.frame(0.3);
+    assert_eq!(rt.state.model.approval_panel().id(), Some(approval_id));
+
+    // Focus moves away to the Sidebar search box while the single Approval remains standing.
+    press(&mut rt, "sidebar-search");
+    rt.frame(0.0);
+    assert!(rt.state.sidebar.search.focused);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.focused && e.key.as_deref() == Some(APPROVAL_PANEL_KEY)),
+        "Approval panel no longer holds focus while Sidebar search is focused"
+    );
+
+    // Pressing ⌘I / Ctrl+I returns focus directly to the standing Approval panel.
+    let platform = rt.state.platform;
+    send_primary_i(&mut rt, platform);
+    rt.frame(0.0);
+    assert!(!rt.state.sidebar.search.focused);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.focused && e.key.as_deref() == Some(APPROVAL_PANEL_KEY)),
+        "⌘I / Ctrl+I refocuses the standing Approval panel from Sidebar search"
+    );
+}
