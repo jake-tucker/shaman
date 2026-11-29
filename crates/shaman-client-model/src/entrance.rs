@@ -663,6 +663,7 @@ impl ClientModel {
                     self.open_mut().stop_loading();
                 }
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
+                self.take_workspace_news(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event);
                 self.settle_composer_mode(moment);
                 self.reconcile_approvals();
@@ -674,6 +675,7 @@ impl ClientModel {
                 moment,
             } => {
                 self.take_checkouts_and_paths(&origin, &event);
+                self.take_workspace_news(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event);
                 self.settle_composer_mode(moment);
                 self.reconcile_approvals();

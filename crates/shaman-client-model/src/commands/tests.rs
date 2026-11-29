@@ -296,7 +296,7 @@ fn a_draft_spelling_no_command_is_refused_unless_it_reads_as_a_path() {
 }
 
 #[test]
-fn a_window_reaches_new_session_by_the_primary_modifier_and_n_on_every_platform() {
+fn a_window_reaches_new_session_and_switch_workspace_by_their_chords_on_every_platform() {
     use crate::chord::{Key, Modifiers};
     for (platform, held) in [
         (Platform::MacOs, Modifiers::COMMAND),
@@ -304,20 +304,16 @@ fn a_window_reaches_new_session_by_the_primary_modifier_and_n_on_every_platform(
         (Platform::Linux, Modifiers::CONTROL),
     ] {
         let chords: Vec<_> = window_chords(platform).collect();
-        assert!(
-            chords.contains(&(
-                SemanticCommandId::SessionNew,
-                Chord::new(Key::Char('n'), held)
-            )),
-            "{platform:?}: {chords:?}"
-        );
-        assert!(
-            chords.contains(&(
-                SemanticCommandId::ApprovalOpen,
-                Chord::new(Key::Char('i'), held)
-            )),
-            "{platform:?}: {chords:?}"
-        );
+        for (id, key) in [
+            (SemanticCommandId::SessionNew, Key::Char('n')),
+            (SemanticCommandId::WorkspaceList, Key::Char('o')),
+            (SemanticCommandId::ApprovalOpen, Key::Char('i')),
+        ] {
+            assert!(
+                chords.contains(&(id, Chord::new(key, held))),
+                "{platform:?}: {id:?} in {chords:?}"
+            );
+        }
         let distinct: HashSet<_> = chords.iter().map(|(_, chord)| *chord).collect();
         assert_eq!(
             distinct.len(),

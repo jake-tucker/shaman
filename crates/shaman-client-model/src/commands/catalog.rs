@@ -628,7 +628,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('w'), "Ctrl+X W")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('o'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceBrowse,

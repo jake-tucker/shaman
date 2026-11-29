@@ -19,6 +19,7 @@ use crate::{
     approval::{ApprovalPanel, INTERVENTION_ARMING_DELAY, InterventionId},
     checkouts_and_paths::CheckoutsAndPaths,
     connection::{Connection, Lifecycle},
+    directory_browser::DirectoryBrowser,
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
@@ -32,6 +33,8 @@ use crate::{
     submission::Submissions,
     transcript::TranscriptPlanner,
     view::{LiveOutputs, SessionView},
+    workspace_picker::WorkspacePicker,
+    worktree_picker::{CheckoutRemovalId, WorktreePicker},
 };
 
 mod approvals;
@@ -147,6 +150,15 @@ pub struct ClientModel {
     /// When a self-presented Intervention starts taking input, or `None` once
     /// armed or when explicitly asked for.
     intervention_armed_until: Option<Instant>,
+    /// The Workspace Picker's state, shared between the TUI and the desktop
+    /// app.
+    pub(crate) workspace_picker: WorkspacePicker,
+    /// The Worktree Selector's state, shared between the TUI and the desktop
+    /// app.
+    pub(crate) worktree_picker: WorktreePicker,
+    /// The Directory Browser's state, shared between the TUI and the desktop
+    /// app.
+    pub(crate) directory_browser: DirectoryBrowser,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -160,6 +172,9 @@ impl ClientModel {
         let current_workspace = current_workspace.into();
         Self {
             landing: crate::landing::Landing::at(current_workspace.path.clone()),
+            workspace_picker: WorkspacePicker::new(current_workspace.clone()),
+            worktree_picker: WorktreePicker::default(),
+            directory_browser: DirectoryBrowser::default(),
             outlook: Outlook::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
@@ -189,6 +204,91 @@ impl ClientModel {
             dismissed_interventions: HashMap::new(),
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
+        }
+    }
+
+    /// The Workspace Picker's state.
+    pub fn workspace_picker(&self) -> &WorkspacePicker {
+        &self.workspace_picker
+    }
+
+    /// The Workspace Picker's state, to drive.
+    pub fn workspace_picker_mut(&mut self) -> &mut WorkspacePicker {
+        &mut self.workspace_picker
+    }
+
+    /// The Worktree Selector's state.
+    pub fn worktree_picker(&self) -> &WorktreePicker {
+        &self.worktree_picker
+    }
+
+    /// The Worktree Selector's state, to drive.
+    pub fn worktree_picker_mut(&mut self) -> &mut WorktreePicker {
+        &mut self.worktree_picker
+    }
+
+    /// Applies the Server's answer to a Worktree removal preview or removal
+    /// request, marking the Landing unavailable if the removed Worktree held
+    /// it.
+    pub fn take_checkout_removal_result(
+        &mut self,
+        request_id: CheckoutRemovalId,
+        result: Result<shaman_protocol::RemoveCheckoutResult, String>,
+    ) -> bool {
+        self.worktree_picker.take_removal_result(
+            request_id,
+            result,
+            &mut self.landing,
+            &self.outlook,
+        )
+    }
+
+    /// The Directory Browser's state.
+    pub fn directory_browser(&self) -> &DirectoryBrowser {
+        &self.directory_browser
+    }
+
+    /// The Directory Browser's state, to drive.
+    pub fn directory_browser_mut(&mut self) -> &mut DirectoryBrowser {
+        &mut self.directory_browser
+    }
+
+    /// Takes what an event of `origin`'s says of Workspaces and their Icons,
+    /// Descriptions, and path facts.
+    pub(crate) fn take_workspace_news(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        match event {
+            ManagedEvent::WorkspaceListing(listing) => {
+                self.workspace_picker.hear(origin.clone(), listing.clone());
+            }
+            ManagedEvent::WorkspaceIconChanged(changed) => {
+                self.workspace_picker.set_workspace_icon_origin(
+                    origin.clone(),
+                    &changed.workspace_id,
+                    changed.icon.clone(),
+                );
+                if origin == &self.outlook && self.landing.workspace().id == changed.workspace_id {
+                    self.landing.workspace_mut().icon = changed.icon.clone();
+                }
+            }
+            ManagedEvent::WorkspaceDescriptionChanged(changed) => {
+                self.workspace_picker.set_workspace_description_origin(
+                    origin.clone(),
+                    &changed.workspace_id,
+                    changed.description.clone(),
+                );
+                if origin == &self.outlook && self.landing.workspace().id == changed.workspace_id {
+                    self.landing.workspace_mut().description = changed.description.clone();
+                }
+            }
+            ManagedEvent::Connected(health) if origin == &self.outlook => {
+                self.workspace_picker
+                    .adopt_workspace_paths(health.workspace_paths.clone());
+            }
+            ManagedEvent::SessionCatalogReconciled(snapshot) if origin == &self.outlook => {
+                self.workspace_picker
+                    .adopt_workspace_paths(snapshot.workspace_paths.clone());
+            }
+            _ => {}
         }
     }
 

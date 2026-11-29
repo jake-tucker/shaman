@@ -127,6 +127,49 @@ impl CheckoutsAndPaths {
         self.paths_for(origin)
             .map_or_else(|| workspace_name(path), |paths| paths.name(path))
     }
+
+    /// `path` spelled as `origin`'s Server presents it, or as a plain path
+    /// where `origin` has not answered yet.
+    pub fn workspace_label(&self, origin: &Outlook, path: &Path) -> String {
+        self.paths_for(origin).map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |paths| paths.label(path),
+        )
+    }
+
+    /// Where a Worktree at `root` stands, in `origin`'s own syntax, shortened
+    /// relative to `presented_root` or its managed container.
+    pub fn worktree_location(
+        &self,
+        origin: &Outlook,
+        root: &Path,
+        presented_root: Option<&Path>,
+    ) -> String {
+        self.paths_for(origin).map_or_else(
+            || root.to_string_lossy().into_owned(),
+            |paths| paths.worktree_location(root, presented_root),
+        )
+    }
+}
+
+/// The glyph a Workspace stands beside wherever Icons are drawn: its chosen or
+/// derived Icon, the Sidekick Workspace's standing robot where it carries no
+/// other, and the plain folder otherwise.
+pub fn workspace_icon(
+    workspace: &shaman_protocol::Workspace,
+    paths: Option<&WorkspacePaths>,
+) -> char {
+    workspace
+        .icon
+        .as_deref()
+        .and_then(shaman_icons::glyph)
+        .or_else(|| {
+            paths
+                .is_some_and(|paths| paths.is_sidekick_workspace(&workspace.path))
+                .then(|| shaman_icons::glyph(shaman_icons::SIDEKICK_ICON))
+                .flatten()
+        })
+        .unwrap_or(shaman_icons::FOLDER)
 }
 
 /// The Workspace as a Sidebar row names it where its Server's path facts are

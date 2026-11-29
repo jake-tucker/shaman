@@ -566,6 +566,8 @@ impl ClientModel {
     pub fn stand_landing_in(&mut self, context: ResolvedWorkspace) {
         let outlook = self.outlook().clone();
         self.landing.stand_in(&outlook, context);
+        self.workspace_picker
+            .adopt_workspace(self.landing.workspace().clone());
     }
 
     /// Stands the Landing in `context`, which the reader chose or the Client
