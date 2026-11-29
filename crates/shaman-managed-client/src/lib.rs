@@ -422,8 +422,15 @@ impl ManagedClient {
     /// does while its Server stands, with every request it sends failing.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fed_by(capacity: usize) -> (mpsc::Sender<ManagedEvent>, Self) {
+        Self::fed_reaching("http://127.0.0.1:9", capacity)
+    }
+
+    /// [`Self::fed_by`], its requests going to whatever answers at
+    /// `base_url`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fed_reaching(base_url: &str, capacity: usize) -> (mpsc::Sender<ManagedEvent>, Self) {
         let (feed, events) = mpsc::channel(capacity);
-        (feed, Self::reaching_fed("http://127.0.0.1:9", events))
+        (feed, Self::reaching_fed(base_url, events))
     }
 
     #[cfg(any(test, feature = "test-support"))]

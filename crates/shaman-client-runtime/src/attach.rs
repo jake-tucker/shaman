@@ -21,7 +21,7 @@ use shaman_protocol::SessionReference;
 /// failure, so a result names the attempt it belongs to rather than only the
 /// Session it is for — which is what tells the reader's second attempt at a
 /// Session apart from the first one they abandoned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct AttachOperationId(u64);
 
 /// Whether a finished attach is still the one the reader is waiting on.
@@ -54,6 +54,9 @@ pub(crate) struct SessionAttach {
 /// Attach work in flight, and the identity its result has to match.
 struct PendingAttach {
     operation: AttachOperationId,
+    /// The Session attached, which the runtime's own tests read.
+    #[cfg(test)]
+    target: SessionReference,
     task: JoinHandle<()>,
 }
 
@@ -79,14 +82,29 @@ impl SessionAttach {
     ) {
         self.operations += 1;
         let operation = AttachOperationId(self.operations);
+        #[cfg(test)]
+        let attached = target.clone();
         let task = spawn(target, operation);
-        self.pending = Some(PendingAttach { operation, task });
+        self.pending = Some(PendingAttach {
+            operation,
+            #[cfg(test)]
+            target: attached,
+            task,
+        });
     }
 
     /// Lets go of a pending attach, stopping the work and invalidating its
     /// result. What the reader is on is theirs to say, and they have said it.
     pub(crate) fn abandon(&mut self) {
         self.pending = None;
+    }
+
+    /// The attach waited on, and the Session it is of, for a test.
+    #[cfg(test)]
+    pub(crate) fn awaited(&self) -> Option<(AttachOperationId, &SessionReference)> {
+        self.pending
+            .as_ref()
+            .map(|pending| (pending.operation, &pending.target))
     }
 
     /// Whether a finished attach is still the one waited on, forgetting

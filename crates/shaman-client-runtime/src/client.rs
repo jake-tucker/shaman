@@ -40,7 +40,12 @@ pub trait Client: Send + 'static {
     fn carry_out(&mut self, request: Self::Request, context: OwnRequestContext<'_, Self::Answer>);
 
     /// Sees an answer to one of its own requests before it is handed out,
-    /// to let go of what it held for the request.
+    /// to let go of what it held for the request. `whereabouts` is where the
+    /// Client was as its last reply carried out said, which for a Client
+    /// driven by [`crate::Runtime::run`] may be behind its model: what it
+    /// lets go of is by its own request, and whether the model still awaits
+    /// the answer is its model's to say as it takes it, since an answer to a
+    /// Client's own request is never refused.
     fn answered(&mut self, _answer: &Self::Answer, _standing: &Whereabouts) {}
 
     /// Reads the host clipboard for a paste, off the runtime's thread,

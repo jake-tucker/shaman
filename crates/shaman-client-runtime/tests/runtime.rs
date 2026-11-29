@@ -214,15 +214,16 @@ async fn an_act_made_before_an_event_is_taken_is_carried_out_before_its_reply() 
 /// An attach the reader walked away from before the model took its answer
 /// is no answer to them: the model refuses it, having replied since it was
 /// judged, and the runtime, judging it again once the reader's leaving is
-/// carried out, drops it. The Landing stays open, and no stream of the
-/// Session left is held.
+/// carried out, drops it. The Landing stays open. That no stream of the
+/// Session left is held is the runtime's own test's to say
+/// (`a_refused_attach_is_judged_again_as_it_goes_out_again`), where the
+/// stream held can be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
     let server = TestServer::start("runtime-attach-left").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let workspace = workspace(&holder);
     let session = server.begin(&workspace, "Draw the invite").await;
-    let script = server.script_after(0).await;
     let client = TestClient::start(server.connect().await, &workspace);
     client.act(|held| held.list()).await;
     client
@@ -239,17 +240,8 @@ async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
         })
         .await;
 
-    // Were the stream of the Session left held, what it says next would be
-    // handed over before what is asked after it.
-    say(
-        &script,
-        [
-            ProviderEvent::AgentMessageStarted,
-            ProviderEvent::AgentMessageDelta {
-                content: "Still here.".to_owned(),
-            },
-        ],
-    );
+    // Whatever the refusal leads to is carried out before what is asked
+    // after it.
     client
         .act(|held| {
             held.ticking = true;
@@ -272,8 +264,8 @@ async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
         .await;
     assert_eq!((route, snapshot), (None, false), "the Landing stays open");
     assert!(
-        !taken.contains(&"attached") && !taken.contains(&"session"),
-        "nothing of the Session left was taken: {taken:?}"
+        !taken.contains(&"attached"),
+        "the attach left behind was not taken: {taken:?}"
     );
     client.stop().await;
 }

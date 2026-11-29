@@ -33,6 +33,12 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct SessionTasks {
     pub(crate) subscription: Option<SessionSubscription>,
+    /// The Session the live subscription is of, where the runtime was told.
+    stream_of: Option<SessionReference>,
+    /// Which stream is held, counted afresh each time one is adopted or let
+    /// go, so an event of a stream let go of since is told from one of the
+    /// stream held.
+    pub(crate) stream: u64,
     subscribing: Option<(SessionReference, JoinHandle<()>)>,
     /// The Session attach the reader is waiting on, correlated so that
     /// only their newest choice can land.
@@ -63,6 +69,8 @@ impl SessionTasks {
     /// running: the Session itself is still current.
     pub(crate) fn end_subscription(&mut self) {
         self.subscription = None;
+        self.stream_of = None;
+        self.stream = self.stream.wrapping_add(1);
     }
 
     /// Drops the live subscription along with any attempt to re-establish it,
@@ -301,8 +309,26 @@ impl SessionTasks {
     }
 
     /// Takes over a subscription a spawned task established.
-    pub(crate) fn adopt(&mut self, subscription: SessionSubscription) {
+    pub(crate) fn adopt(
+        &mut self,
+        of: Option<SessionReference>,
+        subscription: SessionSubscription,
+    ) {
         self.subscription = Some(subscription);
+        self.stream_of = of;
+        self.stream = self.stream.wrapping_add(1);
+    }
+
+    /// The Session the live subscription is of, for a test.
+    #[cfg(test)]
+    pub(crate) fn stream_of(&self) -> Option<&SessionReference> {
+        self.stream_of.as_ref()
+    }
+
+    /// The Session the attach awaited is of, for a test.
+    #[cfg(test)]
+    pub(crate) fn attaching(&self) -> Option<(AttachOperationId, &SessionReference)> {
+        self.session_attach.awaited()
     }
 
     /// Subscribes to `reference`, abandoning any subscription attempt already

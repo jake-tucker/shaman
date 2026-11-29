@@ -86,14 +86,17 @@ pub struct Runtime<C: Client> {
     taking: Taking,
     /// The event handed out last, and what its reply settles.
     answering: Option<Answering>,
-    /// An event a Client refused, judged again and still awaited, to be
-    /// handed out again before anything else is taken.
+    /// An event a Client refused, to be judged again as it is handed out
+    /// again, before anything else is taken.
     again: Option<(Event<C>, Taking)>,
     /// How many events have been handed out, which numbers each ticket.
     handed: u64,
-    /// How many replies have been carried out, which is what an event judged
-    /// still awaited was judged against.
+    /// How many replies that move what answers are judged by have been
+    /// carried out ([`crate::asks::moves_judgments`]), which is what an
+    /// event judged still awaited was judged against.
     carried: u64,
+    /// Whether any reply has been carried out yet.
+    replied: bool,
 }
 
 /// Why an answer is still awaited, judged as it is taken against where the
@@ -109,6 +112,33 @@ enum Judgment {
     /// The answer to this attach, awaited while no other has superseded it
     /// and the reader has not left for elsewhere.
     Attach(AttachOperationId),
+    /// What the stream counted so sent, awaited while it is still the
+    /// stream held: neither let go of nor replaced since.
+    Stream(u64),
+}
+
+/// What lets [`Runtime::run`] hand out an event: none goes out while the one
+/// before it is unanswered, so the one event awaiting its answer is the one
+/// whose answer settles what it left.
+#[derive(Default)]
+pub(crate) struct Gate {
+    unanswered: Option<Ticket>,
+}
+
+impl Gate {
+    pub(crate) fn open(&self) -> bool {
+        self.unanswered.is_none()
+    }
+
+    pub(crate) fn handed(&mut self, ticket: Ticket) {
+        self.unanswered = Some(ticket);
+    }
+
+    pub(crate) fn replied<C: Client>(&mut self, reply: &Reply<C>) {
+        if reply.answers.is_some() && reply.answers == self.unanswered {
+            self.unanswered = None;
+        }
+    }
 }
 
 /// What the event being taken leaves for the reply that answers it.
@@ -188,6 +218,7 @@ impl<C: Client> Runtime<C> {
             again: None,
             handed: 0,
             carried: 0,
+            replied: false,
         }
     }
 
@@ -217,7 +248,15 @@ impl<C: Client> Runtime<C> {
     /// It fails where the managed Client stops, or the open Session's stream
     /// fails in a way no recovery mends.
     pub async fn next(&mut self) -> Result<Handed<C>> {
-        if let Some((event, taking)) = self.again.take() {
+        // A refused event is judged afresh as it goes out again, so the count
+        // it is stamped with is the one it was judged against; one no longer
+        // awaited is dropped whole.
+        if let Some((event, taking)) = self.again.take()
+            && taking
+                .judgment
+                .as_ref()
+                .is_none_or(|judgment| self.still_awaited(judgment))
+        {
             self.taking = taking;
             return Ok(self.hand_out(event));
         }
@@ -265,7 +304,14 @@ impl<C: Client> Runtime<C> {
     /// — then each ask, and last what it wants kept, where it says. It breaks
     /// at [`Ask::Exit`], carrying out nothing after it.
     pub fn carry_out(&mut self, reply: Reply<C>) -> ControlFlow<()> {
-        self.carried = self.carried.wrapping_add(1);
+        if crate::asks::moves_judgments(
+            self.replied.then_some(&self.whereabouts),
+            &reply.whereabouts,
+            &reply.asks,
+        ) {
+            self.carried = self.carried.wrapping_add(1);
+        }
+        self.replied = true;
         self.whereabouts = reply.whereabouts;
         if let Some(answered) = reply.answers {
             match self
@@ -297,17 +343,26 @@ impl<C: Client> Runtime<C> {
     /// order. No event is handed out while the one before it is unanswered,
     /// so what an event leaves is settled by its own reply.
     ///
-    /// What the runtime drops as no longer awaited — an answer from a Server
-    /// the Outlook has turned from, one for a Session left, an attach the
-    /// reader moved on from — it judges as it takes the answer, against the
-    /// replies it has carried out; its model may have replied since. So the
-    /// model takes a handed event only where its [`crate::Replier`] says the
-    /// judgment still holds, and otherwise refuses it
-    /// ([`crate::Reply::refusing`]); the runtime judges a refused event again
-    /// once the replies before the refusal are carried out, handing it out
-    /// again where it is still awaited and dropping it whole where it is not.
-    /// No take-time judgment is acted on but one made against every reply
-    /// the model had made when it took the event.
+    /// The rule that keeps this sound with the model elsewhere: an answer is
+    /// judged still awaited at one moment only, as it is handed out — an
+    /// answer from a Server the Outlook has turned from, one for a Session
+    /// left, an attach the reader moved on from, what a stream let go of or
+    /// replaced sent — against the replies carried out by then, and goes out
+    /// stamped with how many of those moved what answers are judged by. The
+    /// model takes it only where its [`crate::Replier`] has made no such
+    /// reply since, and otherwise refuses it ([`crate::Reply::refusing`]); a
+    /// refused answer waits, and is judged afresh, and stamped afresh, as it
+    /// goes out again, or dropped whole where it is no longer awaited. So
+    /// whatever the model takes was judged against everything its reader had
+    /// done, and a drop is the one the TUI, driving the runtime inline, would
+    /// have made had the answer arrived at the moment the runtime judged it.
+    ///
+    /// A refusal asks for nothing back: whatever the model wants kept rides on
+    /// the reply that answers the event, or on any other, and a reply that
+    /// only says what is wanted, or that the Client is where it was, moves
+    /// nothing an answer is judged by, so it never makes the model refuse
+    /// again. Only what the reader does can, and a refused answer goes out
+    /// again as soon as the reader is still.
     ///
     /// It ends when `hand` says the model is gone, a reply says so, or
     /// `replies` closes.
@@ -316,12 +371,12 @@ impl<C: Client> Runtime<C> {
         mut hand: impl FnMut(Handed<C>) -> bool,
         mut replies: Replies<C>,
     ) -> Result<()> {
-        let mut unanswered = None;
+        let mut gate = Gate::default();
         let ended = loop {
             let flow = tokio::select! {
-                handed = self.next(), if unanswered.is_none() => match handed {
+                handed = self.next(), if gate.open() => match handed {
                     Ok(handed) => {
-                        unanswered = Some(handed.ticket);
+                        gate.handed(handed.ticket);
                         if hand(handed) {
                             ControlFlow::Continue(())
                         } else {
@@ -332,9 +387,7 @@ impl<C: Client> Runtime<C> {
                 },
                 reply = replies.next() => match reply {
                     Some(reply) => {
-                        if reply.answers.is_some() && reply.answers == unanswered {
-                            unanswered = None;
-                        }
+                        gate.replied(&reply);
                         self.carry_out(reply)
                     }
                     None => ControlFlow::Break(()),
@@ -357,7 +410,7 @@ impl<C: Client> Runtime<C> {
     /// what a Client does with a stream already in hand.
     #[cfg(any(test, feature = "test-support"))]
     pub fn adopt_for_tests(&mut self, subscription: SessionSubscription) {
-        self.tasks.adopt(subscription);
+        self.tasks.adopt(None, subscription);
     }
 
     /// The open Session's stream, where one is held, for a test to read.
@@ -403,21 +456,15 @@ impl<C: Client> Runtime<C> {
 
     /// Settles what an event answered left: where its Client took it, the
     /// attach it answers is let go of and its stream adopted, or the Session
-    /// it made subscribed to, as the reply says the Client stands; where its
-    /// Client refused it, having replied since it was judged, it is judged
-    /// again against where the Client now stands, and handed out again if it
-    /// is still awaited or dropped whole if it is not.
+    /// it made subscribed to, as the reply says the Client is; where its
+    /// Client refused it, having made a reply since it was judged, it waits
+    /// to be judged afresh as it is handed out again.
     fn answered(&mut self, answering: Answering, refused: Option<Event<C>>) {
         let Answering {
             judgment, settling, ..
         } = answering;
         if let Some(event) = refused {
-            if judgment
-                .as_ref()
-                .is_none_or(|judgment| self.still_awaited(judgment))
-            {
-                self.again = Some((event, Taking { judgment, settling }));
-            }
+            self.again = Some((event, Taking { judgment, settling }));
             return;
         }
         if let Some(Judgment::Attach(operation)) = judgment {
@@ -435,6 +482,7 @@ impl<C: Client> Runtime<C> {
             Judgment::Outlook(outlook) => &self.whereabouts.outlook == outlook,
             Judgment::Session(session) => self.whereabouts.session.as_ref() == Some(session),
             Judgment::Attach(operation) => self.tasks.awaits_attach(*operation),
+            Judgment::Stream(stream) => self.tasks.stream == *stream,
         }
     }
 
@@ -459,7 +507,7 @@ impl<C: Client> Runtime<C> {
                 subscription,
             } => {
                 if self.whereabouts.session.as_ref() == Some(&reference) {
-                    self.tasks.adopt(subscription);
+                    self.tasks.adopt(Some(reference), subscription);
                     self.tasks.abort_subscribing();
                 }
             }
@@ -591,8 +639,14 @@ impl<C: Client> Runtime<C> {
         &mut self,
         event: Option<Result<SessionEvent, SessionStreamError>>,
     ) -> Result<Option<Event<C>>> {
+        self.taking = Taking::default();
         let event = match event {
-            Some(Ok(event)) => RuntimeEvent::Session(event),
+            Some(Ok(event)) => {
+                // What a stream sends is awaited while it is the stream held,
+                // which the reader's leaving or opening another Session ends.
+                self.taking.judgment = Some(Judgment::Stream(self.tasks.stream));
+                RuntimeEvent::Session(event)
+            }
             Some(Err(error)) => {
                 if let Some(event) = remote_failure_from_session_error(&error) {
                     RuntimeEvent::SessionStreamFailed {
@@ -624,6 +678,9 @@ impl<C: Client> Runtime<C> {
     /// restarted.
     fn recover_session_stream(&mut self) -> RuntimeEvent {
         self.tasks.end_subscription();
+        // Its end is still news for the Session open while no other stream
+        // has been adopted since, as an attach of another Session would.
+        self.taking.judgment = Some(Judgment::Stream(self.tasks.stream));
         RuntimeEvent::SessionStreamEnded
     }
 
@@ -667,7 +724,7 @@ impl<C: Client> Runtime<C> {
             } => {
                 self.tasks.finish_subscribing(&reference);
                 if self.whereabouts.session.as_ref() == Some(&reference) {
-                    self.tasks.adopt(subscription);
+                    self.tasks.adopt(Some(reference), subscription);
                 }
                 return None;
             }

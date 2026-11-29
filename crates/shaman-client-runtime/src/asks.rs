@@ -98,7 +98,28 @@ pub struct Ticket(pub(crate) u64);
 /// in the order the model made them.
 pub fn replies<C: Client>() -> (Replier<C>, Replies<C>) {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    (Replier { sender, made: 0 }, Replies(receiver))
+    (
+        Replier {
+            sender,
+            made: 0,
+            last: None,
+        },
+        Replies(receiver),
+    )
+}
+
+/// Whether a reply moves what the runtime judges an answer still awaited
+/// by: it asks something, or says the Client is elsewhere than the reply
+/// before it said. A reply that only says what the Client wants kept, or
+/// refuses an event, moves nothing an answer is judged by. Both ends count
+/// the replies that do the same way, the [`Replier`] as each is made and the
+/// runtime as each is carried out.
+pub(crate) fn moves_judgments<C: Client>(
+    before: Option<&Whereabouts>,
+    whereabouts: &Whereabouts,
+    asks: &[Ask<C>],
+) -> bool {
+    !asks.is_empty() || before != Some(whereabouts)
 }
 
 /// Where a Client's model sends every reply it makes, counting them. There
@@ -107,22 +128,29 @@ pub fn replies<C: Client>() -> (Replier<C>, Replies<C>) {
 /// only this count tells the model whether that judgment is still true.
 pub struct Replier<C: Client> {
     sender: tokio::sync::mpsc::UnboundedSender<Reply<C>>,
+    /// How many replies it has made that move what answers are judged by.
     made: u64,
+    /// Where the reply made last said the Client is.
+    last: Option<Whereabouts>,
 }
 
 impl<C: Client> Replier<C> {
     /// Sends a reply the model made, answering whether the runtime is still
     /// there to carry it out.
     pub fn send(&mut self, reply: Reply<C>) -> bool {
-        self.made = self.made.wrapping_add(1);
+        if moves_judgments(self.last.as_ref(), &reply.whereabouts, &reply.asks) {
+            self.made = self.made.wrapping_add(1);
+        }
+        self.last = Some(reply.whereabouts.clone());
         self.sender.send(reply).is_ok()
     }
 
     /// Whether the model may take `handed` as it now stands: it may, unless
     /// the runtime judged the answer still awaited before carrying out a
-    /// reply the model has made since — the reader having turned the
-    /// Outlook, left the Session or opened another meanwhile. Where it may
-    /// not, the model answers it with [`Reply::refusing`].
+    /// reply the model has made since that asks something or says the Client
+    /// is elsewhere — the reader having turned the Outlook, left the Session
+    /// or opened another meanwhile. Where it may not, the model answers it
+    /// with [`Reply::refusing`], and sends nothing on that account.
     pub fn takes(&self, handed: &crate::Handed<C>) -> bool {
         handed
             .judged_after
@@ -137,6 +165,19 @@ pub struct Replies<C: Client>(tokio::sync::mpsc::UnboundedReceiver<Reply<C>>);
 impl<C: Client> Replies<C> {
     pub(crate) async fn next(&mut self) -> Option<Reply<C>> {
         self.0.recv().await
+    }
+
+    /// A reply already made, if any, for a test that carries replies out at
+    /// moments of its own choosing.
+    #[cfg(test)]
+    pub(crate) fn ready(&mut self) -> Option<Reply<C>> {
+        self.0.try_recv().ok()
+    }
+
+    /// Whether no reply is waiting, for the same test.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 

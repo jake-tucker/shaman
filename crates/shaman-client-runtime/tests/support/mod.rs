@@ -404,6 +404,8 @@ pub struct Held {
     pub ticking: bool,
     /// How many ticks the model has been handed.
     pub ticks: usize,
+    /// What of a stream the model could not take, and passed over.
+    pub passed_over: Vec<String>,
     /// The one route every reply the model makes takes back to the runtime.
     replier: Replier<Supplied>,
 }
@@ -424,12 +426,15 @@ impl Held {
             taken: Vec::new(),
             ticking: false,
             ticks: 0,
+            passed_over: Vec::new(),
             replier,
         }
     }
 
     /// Hands the runtime what the reader's act asks, on the route the
-    /// model's every reply takes.
+    /// model's every reply takes, with what is wanted kept. It is the only
+    /// reply but an answer the test Client makes: a refusal is sent on its
+    /// own and asks for nothing back.
     fn reply(&mut self, asks: Vec<TestAsk>) {
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         let _ = self.replier.send(reply);
@@ -500,7 +505,16 @@ impl Held {
             }
             RuntimeEvent::Session(event) => {
                 self.taken.push("session");
-                self.apply(ClientEvent::Session { event, moment })
+                // A stream's change the model cannot take is the model's to
+                // pass over, as a stream that runs on past a Session left may
+                // send one: what it was is kept to read, and nothing asked.
+                match self.model.apply(ClientEvent::Session { event, moment }) {
+                    Ok(applied) => applied,
+                    Err(refused) => {
+                        self.passed_over.push(format!("{refused:?}"));
+                        return Vec::new();
+                    }
+                }
             }
             RuntimeEvent::SessionStreamEnded => {
                 self.taken.push("session ended");

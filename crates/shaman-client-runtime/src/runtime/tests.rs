@@ -9,7 +9,11 @@ use shaman_protocol::{
     SessionReference,
 };
 
+use futures_util::FutureExt as _;
+
 use super::Runtime;
+
+mod interleaving;
 use crate::{
     Client, Event, OwnRequestContext, Reply, RuntimeEvent, RuntimeTimings, Ticket, Whereabouts,
     attach::AttachOperationId,
@@ -254,4 +258,64 @@ async fn run_hands_out_the_next_event_only_once_the_one_before_is_answered() {
         .await
         .expect("the runtime's task ends")
         .expect("the runtime ends cleanly");
+}
+
+/// A refused answer is judged afresh as it goes out again, against every
+/// reply carried out by then: the reader having left after refusing an
+/// attach, its answer is dropped whole rather than handed out stamped with
+/// a count it was never judged against, and no stream of the Session left is
+/// held.
+#[tokio::test]
+async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
+    let session = SessionReference::new(Outlook::Local, SessionId::new());
+    let (_lifecycle, managed) = ManagedClient::fed_by(1);
+    let mut runtime = Runtime::new(
+        managed,
+        Nothing,
+        Whereabouts::default(),
+        RuntimeTimings::default(),
+    );
+    let (_feed, subscription) = SessionSubscription::fed_by(1);
+    let operation = attach_awaited(&mut runtime, &session);
+    let (mut replier, mut replies) = crate::replies::<Nothing>();
+    let open = Whereabouts {
+        outlook: Outlook::Local,
+        session: Some(session.clone()),
+    };
+
+    // The reader asks something while the attach's answer is on its way.
+    replier.send(Reply::asking(
+        open.clone(),
+        [crate::Ask::Runtime(crate::RuntimeRequest::OpenLink(
+            "https://example.invalid".to_owned(),
+        ))],
+    ));
+    runtime
+        .arrivals
+        .send(Arrival::Picker(ListingOrAttach::Attached {
+            reference: session.clone(),
+            operation,
+            snapshot: Box::new(snapshot_of(session.session_id)),
+            subscription,
+        }))
+        .expect("the runtime takes answers");
+    let handed = runtime.next().await.expect("handed out");
+    assert!(!replier.takes(&handed), "the model has replied since");
+    replier.send(Reply::refusing(handed, open));
+    // And leaves, right after refusing it.
+    replier.send(Reply::asking(
+        Whereabouts::default(),
+        [crate::Ask::Runtime(crate::RuntimeRequest::LeaveSession)],
+    ));
+    for _ in 0..3 {
+        let reply = replies.ready().expect("a reply made");
+        let _ = runtime.carry_out(reply);
+    }
+
+    assert!(
+        runtime.next().now_or_never().is_none(),
+        "the attach left behind is not handed out again"
+    );
+    assert!(runtime.subscription_for_tests().is_none());
+    assert!(!runtime.tasks.awaits_attach(operation));
 }

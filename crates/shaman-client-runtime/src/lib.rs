@@ -12,7 +12,8 @@
 //! did. A Client whose model lives on another thread is driven by
 //! [`Runtime::run`], its replies coming back through a [`Replier`] on one
 //! route in the order its model made them, and its model refusing an answer
-//! the runtime judged still awaited before a reply it has made since; the
+//! the runtime judged still awaited before a reply it has made since, which
+//! the runtime judges afresh as it hands it out again; the
 //! TUI, whose model is beside its loop and so never moves on unseen, calls
 //! the two in that loop between reading its terminal and drawing, and says
 //! what it wants kept ([`Wants`]) on the reply it makes once it has drawn.
