@@ -26,7 +26,8 @@ use std::time::Instant;
 
 use rune::{TextEdit, Tx};
 use shaman_client_model::{
-    entrance::{Applied, ClientEvent, ReaderAct},
+    commands::SemanticCommandId,
+    entrance::{Applied, ClientEvent, ReaderAct, SemanticSessionCommand},
     events::ManagedEvent,
     keys::Moment,
     listing::SessionListSurface,
@@ -218,6 +219,15 @@ impl Window {
             owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(session.clone()))));
         asks.push(owed::opening(session));
         self.reply(asks);
+        self.show_draft();
+    }
+
+    /// Leaves the Session the main view has open for the list, as the reader beginning anew does, with no run to tell:
+    /// the next run begins with nothing open.
+    pub(crate) fn leave_session(&mut self) {
+        self.apply(ClientEvent::Reader(ReaderAct::Command(
+            SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
+        )));
         self.show_draft();
     }
 

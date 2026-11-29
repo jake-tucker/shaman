@@ -135,9 +135,11 @@ pub enum Cause {
     Startup(StartupFailure),
     /// The Server attached to was lost, or said nothing for the attach limit, before its Settings arrived.
     Lost,
-    /// The run ended once attached, its client having stopped or the open Session's stream having failed past
-    /// mending, which [`StartFailure::error`] says.
+    /// The run ended once attached, its client having stopped, which [`StartFailure::error`] says.
     Ended,
+    /// The run ended once attached as the open Session's own stream failed in a way no recovery mends: it sent what
+    /// this app cannot read, which [`StartFailure::error`] says. Trying again leaves that Session.
+    SessionUnreadable,
     /// The Channel's Server is of another release, as the connect told it, where the window says so as a failure: in a
     /// development build, whose `shaman` was built apart from it.
     AnotherRelease(AnotherRelease),

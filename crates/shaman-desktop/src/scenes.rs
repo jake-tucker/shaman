@@ -59,6 +59,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("run-ended", |w| {
         failed(w, Cause::Ended, false);
     }),
+    // A run that ended once attached as its open Session's stream sent what this app cannot read.
+    ("session-unreadable", |w| {
+        failed(w, Cause::SessionUnreadable, false);
+    }),
     // A development build whose `shaman` was built from other source than the app.
     ("start-failed-wire", |w| {
         failed(w, Cause::AnotherRelease(AnotherRelease::Updated), false);

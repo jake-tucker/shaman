@@ -614,3 +614,43 @@ fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again(
         "The window draws the rows the model keeps, again"
     );
 }
+
+#[test]
+fn after_a_run_ends_as_its_session_cannot_be_read_try_again_goes_back_to_the_list() {
+    let (snapshot, _) = conversation("Unreadable", 1);
+    let (mut rt, _) = reading(&snapshot);
+
+    crate::testing::land(
+        &mut rt,
+        crate::start::StartEvent::Failed(crate::start::StartFailure {
+            cause: crate::start::Cause::SessionUnreadable,
+            error: Some("Session event stream failed: unreadable".to_owned()),
+            log: None,
+            log_tail: None,
+        }),
+    );
+    assert_eq!(
+        text_of(&rt, "failure-title"),
+        crate::whole_window::SESSION_UNREADABLE
+    );
+    press(&mut rt, "try-again");
+    let mut replies = running(&mut rt);
+
+    let asks = asked(&mut replies);
+    assert!(
+        !asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(_) | RuntimeRequest::Subscribe(_))
+        )),
+        "the Session that could not be read is not read again by itself"
+    );
+    assert!(
+        find(&rt, "choose-session").is_some(),
+        "the reader is on the list"
+    );
+    assert!(
+        asks.iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListSessions(_)))),
+        "which is listed afresh, to open it again from"
+    );
+}

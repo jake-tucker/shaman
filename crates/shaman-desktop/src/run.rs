@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shaman_client_model::attachments::ClipboardRead;
 use shaman_client_model::events::ManagedEvent;
 use shaman_client_runtime::{Client, Event, OwnRequestContext, Runtime, RuntimeEvent, Whereabouts};
-use shaman_managed_client::ManagedClient;
+use shaman_managed_client::{ManagedClient, SessionStreamError};
 
 use crate::start::{Cause, Land, StartConfig, StartEvent, StartFailure};
 
@@ -64,14 +64,22 @@ pub type Ask = shaman_client_runtime::Ask<Desktop>;
 /// Runs the runtime over `client`, which has just attached, until the window ends it, the start fails, a Manual stop
 /// or a Server of another release ends it, or it fails, landing each event with `land`.
 pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) {
-    let (replier, replies) = shaman_client_runtime::replies();
     let runtime = Runtime::new(client, Desktop, Whereabouts::default(), config.runtime);
+    drive(runtime, config, land).await;
+}
+
+/// Drives `runtime` as [`run`] says: a test hands it one standing as the test needs.
+async fn drive(runtime: Runtime<Desktop>, config: StartConfig, land: Land) {
+    let (replier, replies) = shaman_client_runtime::replies();
     land(StartEvent::Running(replier));
     let attached = AtomicBool::new(false);
+    let mut attaching = Attaching::default();
     let lost = || StartEvent::Failed(StartFailure::new(Cause::Lost, None, Some(&config.client)));
     let hand = |handed: Handed| {
-        let was_attached = attached.load(Ordering::Acquire);
-        match judged(&handed.event, was_attached) {
+        if let Some(event) = lifecycle_of(&handed.event) {
+            attaching.hear(event);
+        }
+        match judged(&handed.event, attached.load(Ordering::Acquire)) {
             Judged::Ends(ended) => {
                 land(ended);
                 false
@@ -80,8 +88,8 @@ pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) 
                 land(lost());
                 false
             }
-            Judged::Hand { attaches } => {
-                if attaches {
+            Judged::Hand => {
+                if attaching.attached() {
                     attached.store(true, Ordering::Release);
                 }
                 land(StartEvent::Handed(Box::new(handed)));
@@ -99,10 +107,9 @@ pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) 
     tokio::select! {
         ended = runtime.run(hand, replies) => {
             if let Err(error) = ended {
-                // The managed client stopped, or the open Session's stream failed in a way no recovery mends.
                 land(if attached.load(Ordering::Acquire) {
                     StartEvent::Failed(StartFailure::new(
-                        Cause::Ended,
+                        ended_by(&error),
                         Some(format!("{error:#}")),
                         Some(&config.client),
                     ))
@@ -117,6 +124,48 @@ pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) 
     }
 }
 
+/// Why a run that had attached ended with `error`: the open Session's own stream failed in a way no recovery mends,
+/// or, for anything else, the client stopped.
+fn ended_by(error: &anyhow::Error) -> Cause {
+    if error.downcast_ref::<SessionStreamError>().is_some() {
+        Cause::SessionUnreadable
+    } else {
+        Cause::Ended
+    }
+}
+
+/// The lifecycle event of this machine's Server that `event` is, where it is one.
+pub(crate) fn lifecycle_of(event: &Event<Desktop>) -> Option<&ManagedEvent> {
+    match event {
+        Event::Runtime(RuntimeEvent::Lifecycle(event)) => Some(event),
+        _ => None,
+    }
+}
+
+/// How far a start has come toward attaching: the one place that decides when it has, which is once the Server has
+/// answered and its Settings have arrived.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Attaching {
+    answered: bool,
+    settings: bool,
+}
+
+impl Attaching {
+    /// Takes what the Server said of its own life.
+    pub(crate) fn hear(&mut self, event: &ManagedEvent) {
+        match event {
+            ManagedEvent::Connected(_) => self.answered = true,
+            ManagedEvent::SettingsSnapshot(_) => self.settings = true,
+            _ => {}
+        }
+    }
+
+    /// Whether the start has attached.
+    pub(crate) fn attached(self) -> bool {
+        self.answered && self.settings
+    }
+}
+
 /// What an event the run hands out comes to for the start.
 #[derive(Debug)]
 enum Judged {
@@ -124,24 +173,22 @@ enum Judged {
     Ends(StartEvent),
     /// The Server's stream failed before its Settings arrived, which fails the start as lost.
     Lost,
-    /// It is the window's, and its Settings attach the window where `attaches`.
-    Hand { attaches: bool },
+    /// It is the window's.
+    Hand,
 }
 
 /// What `event` comes to for a start that has `attached`, or has not yet.
 fn judged(event: &Event<Desktop>, attached: bool) -> Judged {
-    let Event::Runtime(RuntimeEvent::Lifecycle(event)) = event else {
-        return Judged::Hand { attaches: false };
-    };
-    match event {
+    match lifecycle_of(event) {
         // The only stop a client is told of: a replacement is followed to the Server that replaces it, and one whose
         // wire matches is attached to as after any restart.
-        ManagedEvent::ServerShutdown(_) => Judged::Ends(StartEvent::Stopped),
-        ManagedEvent::AnotherRelease(release) => Judged::Ends(StartEvent::AnotherRelease(*release)),
+        Some(ManagedEvent::ServerShutdown(_)) => Judged::Ends(StartEvent::Stopped),
+        Some(ManagedEvent::AnotherRelease(release)) => {
+            Judged::Ends(StartEvent::AnotherRelease(*release))
+        }
         // What a lost stream says is a client's words for an engineer: the window says it in its own.
-        ManagedEvent::Fatal(_) if !attached => Judged::Lost,
-        ManagedEvent::SettingsSnapshot(_) => Judged::Hand { attaches: true },
-        _ => Judged::Hand { attaches: false },
+        Some(ManagedEvent::Fatal(_)) if !attached => Judged::Lost,
+        _ => Judged::Hand,
     }
 }
 

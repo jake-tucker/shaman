@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use rune::{El, Span, Tx, col, rich, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, Kit};
-use shaman_client_runtime::{Event, RuntimeEvent};
-use shaman_managed_client::{AnotherRelease, ConnectStage, ManagedEvent, StartupFailure};
+use shaman_managed_client::{AnotherRelease, ConnectStage, StartupFailure};
 
 use crate::lasting::DoesNotLast;
 use crate::platform::Platform;
+use crate::run::{Attaching, lifecycle_of};
 use crate::start::{Cause, StartEvent, StartFailure, StartRequest};
 use crate::window::Window;
 
@@ -25,10 +25,15 @@ pub(crate) const START_FAILED: &str = "Shaman couldn't start its server";
 /// What a run that ended once attached says first: the server started, and what was lost is the app's hold on it.
 pub(crate) const RUN_ENDED: &str = "Shaman lost its connection to its server";
 
+/// What a run that ended as its open Session's stream could not be read says first: the server is there, and what
+/// failed is that one Session.
+pub(crate) const SESSION_UNREADABLE: &str = "Shaman couldn't go on reading this session";
+
 /// What a failure says first, by its cause.
 fn failure_title(cause: &Cause) -> &'static str {
     match cause {
         Cause::Ended => RUN_ENDED,
+        Cause::SessionUnreadable => SESSION_UNREADABLE,
         _ => START_FAILED,
     }
 }
@@ -116,13 +121,6 @@ impl WholeWindow {
     }
 }
 
-/// What a start under way hears of its Server that moves it toward attaching.
-#[derive(Clone, Copy)]
-enum Heard {
-    Answered,
-    Settings,
-}
-
 /// A start under way.
 #[derive(Debug, Default)]
 pub(crate) struct Starting {
@@ -132,10 +130,8 @@ pub(crate) struct Starting {
     since: Option<f64>,
     /// Whether the start has run past its quiet half second, and says so.
     pub(crate) shown: bool,
-    /// Whether the Server has answered.
-    answered: bool,
-    /// Whether its Settings have arrived.
-    settings_arrived: bool,
+    /// How far it has come toward attaching.
+    attaching: Attaching,
 }
 
 impl Starting {
@@ -163,8 +159,9 @@ impl ServerStanding {
         ServerStanding::WholeWindow(WholeWindow::Starting(Starting::default()))
     }
 
-    /// Whether a start still has the Server to lose, so that a Manual stop or a Server of another release moves the
-    /// window: while it starts, and once attached. A state that waits on a reader has no start under way.
+    /// Whether a start still has the Server to lose, so that a Manual stop, a Server of another release, or a start or
+    /// run that fails moves the window: while it starts, and once attached. A state that waits on a reader has no
+    /// start under way, and none of those is news to it.
     fn has_a_start(&self) -> bool {
         matches!(
             self,
@@ -182,25 +179,16 @@ impl Window {
             // What the Server says lands in the model however the window stands, and its first answer and Settings
             // attach a window that is starting.
             StartEvent::Handed(handed) => {
-                let heard = match &handed.event {
-                    Event::Runtime(RuntimeEvent::Lifecycle(event)) => match event {
-                        ManagedEvent::Connected(_) => Some(Heard::Answered),
-                        ManagedEvent::SettingsSnapshot(_) => Some(Heard::Settings),
-                        _ => None,
-                    },
-                    _ => None,
+                let attaches = match (lifecycle_of(&handed.event), &mut self.server) {
+                    (Some(event), ServerStanding::WholeWindow(WholeWindow::Starting(starting))) => {
+                        starting.attaching.hear(event);
+                        starting.attaching.attached()
+                    }
+                    _ => false,
                 };
                 self.answer(tx, *handed);
-                if let (Some(heard), ServerStanding::WholeWindow(WholeWindow::Starting(starting))) =
-                    (heard, &mut self.server)
-                {
-                    match heard {
-                        Heard::Answered => starting.answered = true,
-                        Heard::Settings => starting.settings_arrived = true,
-                    }
-                    if starting.answered && starting.settings_arrived {
-                        self.server = ServerStanding::Attached;
-                    }
+                if attaches {
+                    self.server = ServerStanding::Attached;
                 }
                 return;
             }
@@ -259,6 +247,13 @@ impl Window {
     /// Asks the process's start for a fresh start, and stands starting again: what "Try again" and "Start server"
     /// press, the second a launch made after the stop.
     fn start_again(&mut self) {
+        // A run that ended as its open Session could not be read leaves that Session, which would only fail the same
+        // way again: the next run begins on the list, from which the reader may open it again.
+        if let ServerStanding::WholeWindow(WholeWindow::StartFailed(failed)) = &self.server
+            && failed.failure.cause == Cause::SessionUnreadable
+        {
+            self.leave_session();
+        }
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -601,6 +596,11 @@ pub(crate) fn cause(cause: &Cause, development: bool) -> String {
         Cause::Unconfigured => "Shaman couldn't work out how to start its server here.".to_owned(),
         Cause::Lost => "The server stopped answering before it was ready.".to_owned(),
         Cause::Ended => "Something unexpected ended it: the details say what.".to_owned(),
+        Cause::SessionUnreadable => {
+            "Its server sent something this app couldn't read: the details say what. Trying again goes back to your \
+             sessions."
+                .to_owned()
+        }
         Cause::Unexplained => "Something unexpected stopped it: the details say what.".to_owned(),
     }
 }
@@ -644,6 +644,7 @@ fn details(failure: &StartFailure, development: bool) -> String {
 mod tests {
     use rune::Runtime;
     use shaman_managed_client::ManagedClientConfig;
+    use shaman_managed_client::ManagedEvent;
     use shaman_managed_client::channel::Channel;
     use shaman_protocol::SettingsSnapshot;
 

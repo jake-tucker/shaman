@@ -57,6 +57,8 @@ shaman-managed-client = { path = "../shaman-managed-client", features = ["test-s
 # An event handed the window as the runtime would hand it, and the replies the window made, read with no runtime.
 shaman-client-runtime = { path = "../shaman-client-runtime", features = ["test-support"] }
 uuid = "1.18.1"
+# `SessionSubscription::fed_by` and a stream that fails past mending, which the run's own tests hand its runtime.
+shaman-client = { path = "../shaman-client", features = ["test-support"] }
 # What the Server-backed tests' scripted Provider streams its events as.
 futures-util = "0.3.31"
 

@@ -5696,6 +5696,7 @@ dependencies = [
  "serde_json",
  "shaman",
  "shaman-build-id",
+ "shaman-client",
  "shaman-client-model",
  "shaman-client-runtime",
  "shaman-managed-client",
