@@ -163,7 +163,7 @@ pub(super) async fn ensure_server(
                 LifecycleState::Ready
                     if registration.health.build_identity != launching_build_identity =>
                 {
-                    spawned = None;
+                    let _ = spawned.take();
                     registration_seen = true;
                     // Order: read, stop, launch — read the shell's environment while
                     // the old Server still serves so the Channel is not left empty
@@ -181,6 +181,25 @@ pub(super) async fn ensure_server(
                         *deadline,
                     )
                     .await?;
+                    baseline.ensure_not_stopped(config)?;
+                    // Launch the replacement at once so the Channel is not left empty
+                    // for an attached Client or Keeper.
+                    spawned = Some(
+                        spawn_detached(
+                            config,
+                            baseline.0,
+                            resolved_environment.as_deref().unwrap_or(&[]),
+                        )
+                        .map_err(|spawn_error| {
+                            startup_error(
+                                config,
+                                StartupFailure::Unlaunchable,
+                                &format!(
+                                    "could not launch the detached Shaman server: {spawn_error:#}"
+                                ),
+                            )
+                        })?,
+                    );
                     anyhow!("registered Shaman server is being replaced")
                 }
                 LifecycleState::Ready
@@ -289,6 +308,176 @@ pub(super) async fn ensure_server(
                 StartupFailure::TimedOut,
                 &format!(
                     "detached Shaman server did not become ready within {:?}: {error:#}",
+                    config.startup_timeout
+                ),
+            ));
+        }
+        poll_interval = poll_interval
+            .saturating_mul(2)
+            .min(config.max_readiness_interval);
+    }
+}
+
+/// Restarts the Channel's Server as a replacement: reads the configured
+/// [`crate::ServerEnvironmentSource`] while the old Server still serves, stops
+/// the old Server with [`ShutdownReason::Replacement`] (recording no Manual
+/// stop, so attached Clients follow and a Keeper starts none of its own), and
+/// launches `config`'s Server executable at once, waiting until its successor
+/// is ready.
+pub(super) async fn restart_server(
+    config: &ManagedClientConfig,
+    stages: RestartStages<'_>,
+) -> Result<crate::protocol::Health> {
+    let launching_build_identity = build_identity::for_executable(&config.server_executable)
+        .map_err(|error| {
+            startup_error(
+                config,
+                StartupFailure::Unidentified,
+                &format!("could not identify the Shaman server executable: {error:#}"),
+            )
+        })?;
+    let baseline = StopBaseline::read(config);
+
+    // Order: read, stop, launch — read the shell's environment while the old
+    // Server still serves so the Channel is not left empty while a profile runs.
+    let resolved_environment = if let Some(source) = &config.server_environment_source {
+        stages(RestartStage::ReadingEnvironment);
+        let environment = source.0.read().await;
+        baseline.ensure_not_stopped(config)?;
+        environment
+    } else {
+        Vec::new()
+    };
+
+    // Announce the transition before stopping the old Server so the calling
+    // Client puts up its overlay and notes the replacement before any successor
+    // can answer.
+    stages(RestartStage::Restarting);
+    let deadline = tokio::time::Instant::now() + config.startup_timeout;
+
+    let replaced_instance_id = match lifecycle::inspect_registration(config).await? {
+        lifecycle::RegistrationInspection::Live(registration) => {
+            let old_id = registration.health.instance_id;
+            baseline.ensure_not_stopped(config)?;
+            lifecycle::shutdown_registered_instance(
+                config,
+                &registration,
+                ShutdownReason::Replacement,
+                deadline,
+            )
+            .await?;
+            Some(old_id)
+        }
+        lifecycle::RegistrationInspection::Missing
+        | lifecycle::RegistrationInspection::Stale(_)
+        | lifecycle::RegistrationInspection::Unreachable(_) => None,
+    };
+    baseline.ensure_not_stopped(config)?;
+
+    let mut spawned = Some(
+        spawn_detached(config, baseline.0, &resolved_environment).map_err(|spawn_error| {
+            startup_error(
+                config,
+                StartupFailure::Unlaunchable,
+                &format!("could not launch the detached Shaman server: {spawn_error:#}"),
+            )
+        })?,
+    );
+
+    let mut poll_interval = config.initial_readiness_interval;
+    loop {
+        let probe_deadline =
+            (tokio::time::Instant::now() + config.health_check_timeout).min(deadline);
+        let probe_result =
+            match tokio::time::timeout_at(probe_deadline, lifecycle::probe(config)).await {
+                Ok(result) => result,
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    return Err(startup_error(
+                        config,
+                        StartupFailure::TimedOut,
+                        &format!(
+                            "restarted Shaman server did not become ready within {:?}",
+                            config.startup_timeout
+                        ),
+                    ));
+                }
+                Err(_) => Err(anyhow!("authenticated health check timed out")),
+            };
+        baseline.ensure_not_stopped(config)?;
+        let error = match probe_result {
+            Ok(registration) => {
+                if Some(registration.health.instance_id) == replaced_instance_id {
+                    anyhow!("previous Shaman server is still shutting down")
+                } else {
+                    match registration.health.lifecycle {
+                        LifecycleState::Ready
+                            if registration.health.protocol_version != PROTOCOL_VERSION =>
+                        {
+                            let release = AnotherRelease::between(
+                                Some(&launching_build_identity),
+                                &registration.health.identity,
+                            );
+                            return Err(StartupError {
+                                failure: StartupFailure::WireDiffers,
+                                message: release.in_a_terminal().to_owned(),
+                                another_release: Some(release),
+                            }
+                            .into());
+                        }
+                        LifecycleState::Ready => return Ok(registration.health),
+                        LifecycleState::Starting => {
+                            anyhow!("restarted Shaman server is still starting")
+                        }
+                        LifecycleState::Stopping => {
+                            anyhow!("restarted Shaman server is stopping")
+                        }
+                        LifecycleState::Failed => {
+                            return Err(startup_error(
+                                config,
+                                StartupFailure::ReportedFailed,
+                                "restarted Shaman server reported failed startup",
+                            ));
+                        }
+                        LifecycleState::Unknown => {
+                            anyhow!(
+                                "restarted Shaman server stands in a state this build does not know"
+                            )
+                        }
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        let spawned_exit = match spawned.as_mut() {
+            Some(process) => process
+                .try_wait()
+                .context("inspect detached server process")?,
+            None => None,
+        };
+        if spawned_exit.is_some() {
+            baseline.ensure_not_stopped(config)?;
+        }
+        if let Some(status) = spawned_exit {
+            if lifecycle::channel_is_owned(config).unwrap_or(false) {
+                spawned = None;
+            } else {
+                return Err(startup_error(
+                    config,
+                    StartupFailure::Exited,
+                    &format!(
+                        "restarted Shaman server exited before becoming ready ({})",
+                        describe_exit(status)
+                    ),
+                ));
+            }
+        }
+        tokio::time::sleep_until((tokio::time::Instant::now() + poll_interval).min(deadline)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(startup_error(
+                config,
+                StartupFailure::TimedOut,
+                &format!(
+                    "restarted Shaman server did not become ready within {:?}: {error:#}",
                     config.startup_timeout
                 ),
             ));
@@ -457,6 +646,21 @@ pub enum ConnectStage {
 
 /// Where a connect reports its stages.
 pub(super) type Stages<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
+
+/// How far [`crate::restart_server`] has come, for a client that keeps its
+/// confirmation button busy while the shell is read and puts up its overlay
+/// with no grace once the old Server is being replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartStage {
+    /// Asking the configured [`crate::ServerEnvironmentSource`] for a Server's
+    /// environment while the old Server still serves.
+    ReadingEnvironment,
+    /// Stopping the old Server as a replacement and launching its successor.
+    Restarting,
+}
+
+/// Where [`restart_server`] reports its stages.
+pub(super) type RestartStages<'a> = &'a (dyn Fn(RestartStage) + Send + Sync);
 
 /// Why a connect found no Server to attach to, for a client that says so in its own words. Every
 /// connect that fails for one of these fails with a [`StartupError`].
@@ -873,16 +1077,25 @@ mod tests {
         let baseline = StopBaseline::read(&config);
         let mut deadline = tokio::time::Instant::now() + config.startup_timeout;
         let stages = Mutex::new(Vec::new());
-        let _ = ensure_server(&config, &mut deadline, baseline, &|stage| {
+        let error = ensure_server(&config, &mut deadline, baseline, &|stage| {
             stages.lock().unwrap().push(stage);
         })
-        .await;
+        .await
+        .err()
+        .expect("non-executable fake binary fails at launch");
         server_task.abort();
 
         assert_eq!(
             *order.lock().unwrap(),
             ["read", "stop"],
             "environment must be read while the old Server still serves, then stopped"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<StartupError>()
+                .map(StartupError::failure),
+            Some(StartupFailure::Unlaunchable),
+            "launch must be attempted immediately after the replacement stop"
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -893,5 +1106,209 @@ mod tests {
             *stages.lock().unwrap(),
             [ConnectStage::ReadingEnvironment, ConnectStage::Starting]
         );
+    }
+
+    #[tokio::test]
+    async fn restart_server_reads_environment_while_old_server_serves_then_stops_as_replacement_and_launches()
+     {
+        use crate::protocol::ServerShutdown;
+
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-889-restart-order")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(250));
+        config.create_private_runtime_dir().unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let stop_reasons = Arc::new(Mutex::new(Vec::<ShutdownReason>::new()));
+        let old_instance = uuid::Uuid::new_v4();
+        let old_identity = ServerIdentity {
+            instance_id: old_instance,
+            pid: std::process::id(),
+            protocol_version: PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:same-build".to_owned(),
+        };
+        let health = Health::new(old_identity.clone(), LifecycleState::Ready);
+
+        #[derive(Clone)]
+        struct MockState {
+            health: Health,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            stop_reasons: Arc<Mutex<Vec<ShutdownReason>>>,
+            stopped: Arc<AtomicUsize>,
+            descriptor_path: PathBuf,
+        }
+
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let app_state = MockState {
+            health,
+            order: Arc::clone(&order),
+            stop_reasons: Arc::clone(&stop_reasons),
+            stopped: Arc::clone(&stopped),
+            descriptor_path: config.descriptor_path(),
+        };
+        let app = Router::new()
+            .route(
+                "/health",
+                routing::get(|State(state): State<MockState>| async move {
+                    if state.stopped.load(Ordering::SeqCst) > 0 {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::to_value(&state.health).unwrap()),
+                    )
+                }),
+            )
+            .route(
+                "/v1/server/stop",
+                routing::post(
+                    |State(state): State<MockState>, Json(body): Json<ServerShutdown>| async move {
+                        state.order.lock().unwrap().push("stop");
+                        state.stop_reasons.lock().unwrap().push(body.reason);
+                        state.stopped.fetch_add(1, Ordering::SeqCst);
+                        let _ = std::fs::remove_file(&state.descriptor_path);
+                        axum::http::StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(app_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let descriptor = RuntimeDescriptor::new(
+            format!("http://{addr}"),
+            "test-token".to_owned(),
+            old_identity,
+        );
+        crate::channel::publish_runtime_file(
+            &config.descriptor_path(),
+            "runtime descriptor",
+            &serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let order_for_read = Arc::clone(&order);
+        let stopped_during_read = Arc::clone(&stopped);
+        let saw_serving_during_read = Arc::new(AtomicUsize::new(0));
+        let saw_serving_clone = Arc::clone(&saw_serving_during_read);
+        let source = Arc::new(DelayedSource {
+            delay: Duration::from_millis(10),
+            calls: Arc::clone(&calls),
+            on_read: Some(Arc::new(move || {
+                order_for_read.lock().unwrap().push("read");
+                if stopped_during_read.load(Ordering::SeqCst) == 0 {
+                    saw_serving_clone.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            entries: vec![(OsString::from("FROM_SHELL"), OsString::from("fresh"))],
+        });
+        let fake_exe = state.path().join("fake-shaman");
+        std::fs::write(&fake_exe, b"not-a-real-binary").unwrap();
+        let config = config
+            .with_server_executable(&fake_exe)
+            .with_server_environment_source(source);
+
+        let stages = Mutex::new(Vec::new());
+        let error = restart_server(&config, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .expect_err("non-executable fake binary fails at launch after stop");
+        server_task.abort();
+
+        assert_eq!(saw_serving_during_read.load(Ordering::SeqCst), 1);
+        assert_eq!(*order.lock().unwrap(), ["read", "stop"]);
+        assert_eq!(
+            *stop_reasons.lock().unwrap(),
+            [ShutdownReason::Replacement],
+            "restart must stop the old Server as a Replacement, never Manual"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<StartupError>()
+                .map(StartupError::failure),
+            Some(StartupFailure::Unlaunchable),
+            "launch must be attempted immediately after stop"
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [RestartStage::ReadingEnvironment, RestartStage::Restarting]
+        );
+        assert_eq!(
+            config.runtime.last_stop().unwrap().stopped_instance(),
+            None,
+            "a replacement must record no Manual stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_server_without_env_source_emits_restarting_without_reading_environment() {
+        let state = tempfile::tempdir().unwrap();
+        let fake_exe = state.path().join("fake-shaman");
+        std::fs::write(&fake_exe, b"not-a-real-binary").unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-889-no-env")
+            .unwrap()
+            .with_server_executable(&fake_exe)
+            .with_startup_timeout(Duration::from_millis(200));
+
+        let stages = Mutex::new(Vec::new());
+        let error = restart_server(&config, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .expect_err("fake binary cannot be launched");
+
+        assert_eq!(*stages.lock().unwrap(), [RestartStage::Restarting]);
+        assert_eq!(
+            error
+                .downcast_ref::<StartupError>()
+                .map(StartupError::failure),
+            Some(StartupFailure::Unlaunchable)
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_server_honours_manual_stop_recorded_during_environment_read() {
+        let state = tempfile::tempdir().unwrap();
+        let fake_exe = state.path().join("fake-shaman");
+        std::fs::write(&fake_exe, b"not-a-real-binary").unwrap();
+        let config = ManagedClientConfig::new(state.path(), "issue-889-stopped-mid-read")
+            .unwrap()
+            .with_server_executable(&fake_exe);
+        config.create_private_runtime_dir().unwrap();
+        let stop_path = config.runtime.last_stop_path();
+        let stopped_id = uuid::Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(DelayedSource {
+            delay: Duration::ZERO,
+            calls: Arc::clone(&calls),
+            on_read: Some(Arc::new(move || {
+                crate::channel::record_stop(&stop_path, stopped_id).unwrap();
+            })),
+            entries: Vec::new(),
+        });
+        let config = config.with_server_environment_source(source);
+
+        let stages = Mutex::new(Vec::new());
+        let error = restart_server(&config, &|stage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .expect_err("manual stop during read must end the restart");
+
+        let stopped = error
+            .downcast_ref::<StoppedDuringLaunch>()
+            .expect("StoppedDuringLaunch");
+        assert_eq!(stopped.instance_id, stopped_id);
+        assert_eq!(*stages.lock().unwrap(), [RestartStage::ReadingEnvironment]);
     }
 }

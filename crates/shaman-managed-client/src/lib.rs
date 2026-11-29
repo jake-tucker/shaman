@@ -52,7 +52,7 @@ pub use administration::Administration;
 pub use keeper::{KeeperTimings, keep_server};
 #[doc(hidden)]
 pub use launcher::launch_detached;
-pub use launcher::{ConnectStage, StartupError, StartupFailure, StoppedDuringLaunch};
+pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use shaman_client::{
     NotReached, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
     SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
@@ -1403,6 +1403,19 @@ pub async fn start_server(config: &ManagedClientConfig) -> Result<Health> {
     launcher::ensure_server(config, &mut deadline, baseline, &|_| {})
         .await
         .map(|registration| registration.health)
+}
+
+/// Restarts the Channel's Server as a replacement: reads the configured
+/// [`ServerEnvironmentSource`] while the old Server still serves, stops the
+/// old Server with [`ShutdownReason::Replacement`] (recording no Manual stop,
+/// so attached Clients follow and a Keeper launches none of its own), and
+/// launches `config`'s Server executable at once, reporting each
+/// [`RestartStage`] to `stages`.
+pub async fn restart_server(
+    config: &ManagedClientConfig,
+    stages: impl Fn(RestartStage) + Send + Sync,
+) -> Result<Health> {
+    launcher::restart_server(config, &stages).await
 }
 
 pub async fn server_status(config: &ManagedClientConfig) -> Result<ServerStatus> {
