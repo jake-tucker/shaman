@@ -111,9 +111,11 @@ pub fn replies<C: Client>() -> (Replier<C>, Replies<C>) {
 /// Whether a reply moves what the runtime judges an answer still awaited
 /// by: it asks something, or says the Client is elsewhere than the reply
 /// before it said. A reply that only says what the Client wants kept, or
-/// refuses an event, moves nothing an answer is judged by. Both ends count
-/// the replies that do the same way, the [`Replier`] as each is made and the
-/// runtime as each is carried out.
+/// refuses an event, is not counted. Both ends count the replies that do the
+/// same way, the [`Replier`] as each is made and the runtime as each is
+/// carried out. An uncounted reply answering an event may still settle what
+/// that event left, which is sound only because [`crate::Runtime::run`]
+/// hands nothing else out while that event is unanswered.
 pub(crate) fn moves_judgments<C: Client>(
     before: Option<&Whereabouts>,
     whereabouts: &Whereabouts,
@@ -155,6 +157,23 @@ impl<C: Client> Replier<C> {
         handed
             .judged_after
             .is_none_or(|carried| carried == self.made)
+    }
+
+    /// Takes `handed` where the model may, answering its ticket and event
+    /// for the model to apply and answer with [`Reply::answering`]; where it
+    /// may not, sends its refusal, the Client being where `whereabouts`
+    /// says, and answers `None`. This keeps the contract without the Client
+    /// having to: nothing is taken that [`Self::takes`] would not allow.
+    pub fn take(
+        &mut self,
+        handed: crate::Handed<C>,
+        whereabouts: Whereabouts,
+    ) -> Option<(Ticket, crate::Event<C>)> {
+        if self.takes(&handed) {
+            return Some((handed.ticket, handed.event));
+        }
+        self.send(Reply::refusing(handed, whereabouts));
+        None
     }
 }
 

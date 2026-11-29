@@ -37,7 +37,7 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::{
     Ask, Client, Event, Handed, OwnRequestContext, Replier, Reply, Runtime, RuntimeEvent,
-    RuntimeRequest, RuntimeTimings, Ticket, Wants, Whereabouts,
+    RuntimeRequest, RuntimeTimings, Ticket, Wants, Whereabouts, owed,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -445,12 +445,11 @@ impl Held {
     /// it, to be judged again.
     fn answer(&mut self, handed: Handed<Supplied>) {
         self.handed.push(kind(&handed.event));
-        let reply = if self.replier.takes(&handed) {
-            self.take(handed.ticket, handed.event)
-        } else {
-            Reply::refusing(handed, self.whereabouts())
-        };
-        let _ = self.replier.send(reply);
+        let whereabouts = self.whereabouts();
+        if let Some((ticket, event)) = self.replier.take(handed, whereabouts) {
+            let reply = self.take(ticket, event);
+            let _ = self.replier.send(reply);
+        }
     }
 
     pub fn whereabouts(&self) -> Whereabouts {
@@ -488,10 +487,8 @@ impl Held {
                     worktree_intended: false,
                     moment,
                 });
-                let mut asks = asks_of(applied);
-                if self.model.open().reference().is_none() {
-                    asks.push(Ask::Runtime(RuntimeRequest::Detach));
-                }
+                let mut asks = owed::owed(applied);
+                asks.extend(owed::after_lifecycle(&self.whereabouts()));
                 return asks;
             }
             RuntimeEvent::Catalog { origin, event }
@@ -518,12 +515,7 @@ impl Held {
             }
             RuntimeEvent::SessionStreamEnded => {
                 self.taken.push("session ended");
-                return self
-                    .model
-                    .open()
-                    .reference()
-                    .cloned()
-                    .map(|open| Ask::Runtime(RuntimeRequest::Subscribe(open)))
+                return owed::after_stream_ended(&self.whereabouts())
                     .into_iter()
                     .collect();
             }
@@ -576,7 +568,7 @@ impl Held {
             }
             _ => return Vec::new(),
         };
-        asks_of(applied)
+        owed::owed(applied)
     }
 
     fn apply(&mut self, event: ClientEvent) -> Applied {
@@ -601,17 +593,17 @@ impl Held {
             .expect("the Session is listed")
             .reference()
             .clone();
-        let mut asks = asks_of(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
         ))));
-        asks.push(Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)));
+        asks.push(owed::opening(reference));
         asks
     }
 
     /// Leaves the Session open for the Landing, as a reader beginning a new
     /// Session would.
     pub fn leave(&mut self) -> Vec<TestAsk> {
-        asks_of(self.apply(ClientEvent::Reader(ReaderAct::Command(
+        owed::owed(self.apply(ClientEvent::Reader(ReaderAct::Command(
             shaman_client_model::entrance::SemanticSessionCommand::on_view(
                 shaman_client_model::commands::SemanticCommandId::SessionNew,
             ),
@@ -620,10 +612,8 @@ impl Held {
 
     /// Turns the Client toward `outlook`, following no Remote's catalog.
     pub fn turn_outlook(&mut self, outlook: shaman::protocol::Outlook) -> Vec<TestAsk> {
-        let mut asks = asks_of(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
-        asks.push(Ask::Runtime(RuntimeRequest::TurnOutlook {
-            catalog_origins: Default::default(),
-        }));
+        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
+        asks.push(owed::turning(Default::default()));
         asks
     }
 
@@ -634,7 +624,7 @@ impl Held {
         let draft = self.model.drafts_mut().draft_mut(key);
         let end = draft.text().len();
         draft.replace(end..end, text).expect("the end is a span");
-        asks_of(self.apply(ClientEvent::Reader(ReaderAct::Submit {
+        owed::owed(self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery: shaman::protocol::PromptDelivery::Steer,
             landing: shaman_client_model::submission::LandingPlace {
                 execution_directory: Some(workspace.to_owned()),
@@ -659,21 +649,6 @@ impl Held {
             })
             .unwrap_or_default()
     }
-}
-
-/// What to ask of a Server for what the model said an event came to.
-fn asks_of(applied: Applied) -> Vec<TestAsk> {
-    let mut asks = Vec::new();
-    if applied.ended.is_some() {
-        asks.push(Ask::Runtime(RuntimeRequest::EndSubscription));
-    }
-    if applied.left {
-        asks.push(Ask::Runtime(RuntimeRequest::LeaveSession));
-    }
-    if applied.transition != shaman_client_model::entrance::ClientTransition::Continue {
-        asks.push(Ask::Model(applied.transition));
-    }
-    asks
 }
 
 fn moment() -> Moment {

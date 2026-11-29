@@ -1,0 +1,70 @@
+//! What a Client owes the runtime for what its model came to, once, for
+//! every Client whose model is [`shaman_client_model::client::ClientModel`]
+//! to ask by: a reply asks these, besides whatever else the Client asks of
+//! its own.
+//!
+//! - What the model's entrance says an event or an act came to ([`owed`]):
+//!   a Session it ended asks [`RuntimeRequest::EndSubscription`], one the
+//!   reader left [`RuntimeRequest::LeaveSession`], and what it asks of a
+//!   Server [`Ask::Model`].
+//! - Opening a Session asks [`opening`]; turning the Outlook asks
+//!   [`turning`], with the Remotes whose catalogs the Client follows.
+//! - A lifecycle event answered with no Session open asks
+//!   [`after_lifecycle`]; a stream's end answered asks [`after_stream_ended`]
+//!   for the Session still open.
+//!
+//! The TUI owes the same and asks it from its own transitions, which still
+//! carry surfaces the model has not taken (ADR-0084), so it does not call
+//! these; a Client driving the model's entrance does.
+
+use std::collections::HashSet;
+
+use shaman_client_model::entrance::{Applied, ClientTransition};
+use shaman_protocol::{Outlook, SessionReference};
+
+use crate::{Ask, Client, RuntimeRequest, Whereabouts};
+
+/// What a reply owes for what the model's entrance said an event or an act
+/// came to, in the order they are carried out.
+pub fn owed<C: Client>(applied: Applied) -> Vec<Ask<C>> {
+    let mut asks = Vec::new();
+    if applied.ended.is_some() {
+        asks.push(Ask::Runtime(RuntimeRequest::EndSubscription));
+    }
+    if applied.left {
+        asks.push(Ask::Runtime(RuntimeRequest::LeaveSession));
+    }
+    if applied.transition != ClientTransition::Continue {
+        asks.push(Ask::Model(applied.transition));
+    }
+    asks
+}
+
+/// What opening `session` owes: its attach, and its reporting Viewed.
+pub fn opening<C: Client>(session: SessionReference) -> Ask<C> {
+    Ask::Runtime(RuntimeRequest::ViewAndAttach(session))
+}
+
+/// What turning the Outlook owes, the catalogs of `catalog_origins` kept.
+pub fn turning<C: Client>(catalog_origins: HashSet<Outlook>) -> Ask<C> {
+    Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })
+}
+
+/// What answering a lifecycle event owes where the Client is as
+/// `whereabouts` says: with no Session open, nothing of a Session's stream
+/// is kept.
+pub fn after_lifecycle<C: Client>(whereabouts: &Whereabouts) -> Option<Ask<C>> {
+    whereabouts
+        .session
+        .is_none()
+        .then_some(Ask::Runtime(RuntimeRequest::Detach))
+}
+
+/// What answering a stream's end owes where the Client is as `whereabouts`
+/// says: the stream of the Session still open, asked for again.
+pub fn after_stream_ended<C: Client>(whereabouts: &Whereabouts) -> Option<Ask<C>> {
+    whereabouts
+        .session
+        .clone()
+        .map(|session| Ask::Runtime(RuntimeRequest::Subscribe(session)))
+}

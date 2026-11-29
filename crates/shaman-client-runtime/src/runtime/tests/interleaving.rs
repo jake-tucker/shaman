@@ -7,12 +7,29 @@
 //! and an event goes first, and what the model's thread and the Server do
 //! meanwhile, is chosen here by a seeded schedule, many times over.
 //!
-//! After each schedule the run is let settle, and what the reader last asked
-//! for is what stands: the model has a Session open only where the runtime
-//! holds or is subscribing its stream, and only the one asked for; nothing
-//! is open, held, attached or subscribed for a Session left; no answer was
-//! taken twice; no handed event was one the model could not take; and the
-//! run settled rather than going round for ever.
+//! At every quiet moment, and once the run is let settle, what the reader
+//! last asked for is what stands: the model has a Session open only where
+//! the runtime holds or is subscribing its stream, and only the one asked
+//! for; a route still loading has its attach awaited; nothing is open,
+//! held, attached or subscribed for a Session left; no answer was taken
+//! twice; no handed event was one the model could not take; and the run
+//! settled rather than going round for ever.
+//!
+//! What a schedule does: the reader opens either of two Sessions, begins a
+//! new Session, turns the Outlook away and back (from the Landing sometimes
+//! telling the runtime only where it now is, a reply that asks nothing),
+//! begins a Session from the Landing and follows a link; the Server answers
+//! an attach or fails it, answers a creation, connects a subscription asked
+//! for, sends a change on every open stream of a Session or ends one, says
+//! how it stands on the lifecycle stream and something of its catalog; and
+//! one of the Client's own requests is answered.
+//!
+//! What it does not do, and so does not hold: say what is wanted kept on a
+//! reply, and so no tick, grace or loading delay; fail a stream with an
+//! error, or delete a Session; answer for a Session judged by the Session
+//! (an Agent Selection's); answer a creation from the second Outlook; list
+//! Sessions or Workspaces; or take a run of a stream's events at once
+//! through `ready_session_event`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -35,7 +52,7 @@ use tokio::sync::mpsc::Sender;
 use super::{Nothing, snapshot_of};
 use crate::{
     Ask, Event, Handed, Replier, Replies, Reply, RuntimeEvent, RuntimeRequest, RuntimeTimings,
-    Whereabouts,
+    Whereabouts, owed,
     runtime::{Gate, Runtime},
     spawn::{Arrival, ListingOrAttach, SubmissionResult},
 };
@@ -105,7 +122,7 @@ struct Feed {
 struct Schedule {
     choices: Choices,
     runtime: Runtime<Nothing>,
-    _lifecycle: Sender<shaman_managed_client::ManagedEvent>,
+    lifecycle: Sender<shaman_managed_client::ManagedEvent>,
     gate: Gate,
     replies: Replies<Nothing>,
     // The model's side.
@@ -121,6 +138,10 @@ struct Schedule {
     answered_subscribing: HashSet<SessionReference>,
     creations: Vec<shaman_protocol::InitialPrompt>,
     created: HashMap<PromptId, SessionId>,
+    /// How many times the Outlook had turned when each creation was asked.
+    creation_asked_at: HashMap<PromptId, usize>,
+    /// How many times the reader has turned the Outlook.
+    outlook_turns: usize,
     answers: usize,
     // What happened.
     taken_answers: HashSet<String>,
@@ -132,7 +153,7 @@ struct Schedule {
 
 impl Schedule {
     fn new(seed: u64, base_url: &str) -> Self {
-        let (lifecycle, managed) = ManagedClient::fed_reaching(base_url, 1);
+        let (lifecycle, managed) = ManagedClient::fed_reaching(base_url, 64);
         let runtime = Runtime::new(
             managed,
             Nothing,
@@ -146,7 +167,7 @@ impl Schedule {
             choices,
             acts_asked,
             runtime,
-            _lifecycle: lifecycle,
+            lifecycle,
             gate: Gate::default(),
             replies,
             model: ClientModel::new(shaman_protocol::Workspace::directory(std::env::temp_dir())),
@@ -163,6 +184,8 @@ impl Schedule {
             answered_subscribing: HashSet::new(),
             creations: Vec::new(),
             created: HashMap::new(),
+            creation_asked_at: HashMap::new(),
+            outlook_turns: 0,
             answers: 0,
             taken_answers: HashSet::new(),
             acts: 0,
@@ -249,13 +272,16 @@ impl Schedule {
         if self.answers >= ANSWERS {
             return false;
         }
-        let start = self.choices.below(4);
-        for offset in 0..4 {
-            let answered = match (start + offset) % 4 {
+        let start = self.choices.below(7);
+        for offset in 0..7 {
+            let answered = match (start + offset) % 7 {
                 0 => self.answer_attach(),
                 1 => self.answer_creation(),
                 2 => self.answer_subscribing(),
-                _ => self.speak_on_a_stream(),
+                3 => self.speak_on_a_stream(),
+                4 => self.speak_of_its_life(),
+                5 => self.speak_of_its_catalog(),
+                _ => self.answer_the_clients_own(),
             };
             if answered {
                 self.answers += 1;
@@ -394,6 +420,51 @@ impl Schedule {
         true
     }
 
+    /// The Client's own Server says how it stands, which a Client answers
+    /// with nothing of a Session's stream kept where none is open.
+    fn speak_of_its_life(&mut self) -> bool {
+        use shaman_managed_client::{ManagedEvent, RecoveryStatus};
+        let event = match self.choices.below(3) {
+            0 => ManagedEvent::Connecting,
+            1 => ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::ZERO,
+                unreachable: None,
+            }),
+            _ => ManagedEvent::ChangeSkipped,
+        };
+        self.log.push(format!("the Server says {event:?}"));
+        self.lifecycle.try_send(event).is_ok()
+    }
+
+    /// A Server's catalog says something of a Session, which a Client takes
+    /// whichever Session is open.
+    fn speak_of_its_catalog(&mut self) -> bool {
+        let session_id = self.sessions[self.choices.below(2)].session_id;
+        let event = if self.choices.below(2) == 0 {
+            shaman_managed_client::ManagedEvent::SessionCatalogInvalidated { session_id }
+        } else {
+            shaman_managed_client::ManagedEvent::ChangeSkipped
+        };
+        self.log.push("the catalog speaks".to_owned());
+        self.arrive(Arrival::Catalog {
+            origin: Outlook::Local,
+            event,
+        });
+        true
+    }
+
+    /// One of the Client's own requests is answered, which no judgment
+    /// holds back.
+    fn answer_the_clients_own(&mut self) -> bool {
+        self.log.push("the Client's own is answered".to_owned());
+        self.runtime
+            .answers
+            .send(())
+            .expect("the runtime takes the Client's own answers");
+        true
+    }
+
     /// A stream of `session` the Server holds open, for an answer to carry.
     fn open_stream(&mut self, session: SessionId) -> SessionSubscription {
         let (sender, subscription) = SessionSubscription::fed_by(64);
@@ -432,15 +503,12 @@ impl Schedule {
                 self.replier.send(Reply::asking(whereabouts, asks));
             }
             Input::Handed(handed) => {
-                let handed = *handed;
-                if !self.replier.takes(&handed) {
+                let whereabouts = self.whereabouts();
+                let Some((ticket, event)) = self.replier.take(*handed, whereabouts) else {
                     self.log.push("refused".to_owned());
-                    let whereabouts = self.whereabouts();
-                    self.replier.send(Reply::refusing(handed, whereabouts));
                     return Ok(true);
-                }
-                let ticket = handed.ticket;
-                let asks = self.take(handed.event)?;
+                };
+                let asks = self.take(event)?;
                 let whereabouts = self.whereabouts();
                 self.replier
                     .send(Reply::answering(ticket, whereabouts, asks));
@@ -461,16 +529,16 @@ impl Schedule {
                 self.log
                     .push(format!("reader opens {}", self.name(&reference)));
                 self.asked = Asked::Session(reference.clone());
-                let mut asks = asks_of(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+                let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
                     reference.clone(),
                 ))));
-                asks.push(Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)));
+                asks.push(owed::opening(reference));
                 asks
             }
             2 | 3 => {
                 self.log.push("reader begins a new Session".to_owned());
                 self.asked = Asked::Landing;
-                asks_of(self.apply(ClientEvent::Reader(ReaderAct::Command(
+                owed::owed(self.apply(ClientEvent::Reader(ReaderAct::Command(
                     SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
                 ))))
             }
@@ -483,13 +551,22 @@ impl Schedule {
                 if self.model.outlook() == &outlook {
                     return Vec::new();
                 }
-                self.log.push(format!("reader turns to {outlook:?}"));
                 self.asked = Asked::Landing;
+                self.outlook_turns += 1;
+                // On the Landing with nothing to leave, a Client may tell the
+                // runtime only where it now is: a reply that moves what an
+                // answer is judged by and asks nothing.
+                if self.model.open().route().is_none() && self.choices.below(2) == 0 {
+                    self.log
+                        .push(format!("reader turns to {outlook:?}, saying only so"));
+                    return owed::owed(
+                        self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))),
+                    );
+                }
+                self.log.push(format!("reader turns to {outlook:?}"));
                 let mut asks =
-                    asks_of(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
-                asks.push(Ask::Runtime(RuntimeRequest::TurnOutlook {
-                    catalog_origins: HashSet::new(),
-                }));
+                    owed::owed(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
+                asks.push(owed::turning(HashSet::new()));
                 asks
             }
             // Something that moves nothing an answer is judged by, but asks
@@ -524,10 +601,12 @@ impl Schedule {
                     self.log
                         .push("reader begins a Session from the Landing".to_owned());
                     self.asked = Asked::Created(request.prompt.id);
+                    self.creation_asked_at
+                        .insert(request.prompt.id, self.outlook_turns);
                     self.creations.push(request.prompt.clone());
                 }
                 let _ = moment;
-                asks_of(applied)
+                owed::owed(applied)
             }
         }
     }
@@ -552,13 +631,26 @@ impl Schedule {
                 ClientEvent::SessionCreated { snapshot, moment }
             }
             RuntimeEvent::Session(event) => ClientEvent::Session { event, moment },
-            RuntimeEvent::SessionStreamEnded => {
-                return Ok(self
+            RuntimeEvent::Lifecycle(event) => {
+                let applied = self
                     .model
-                    .open()
-                    .reference()
-                    .cloned()
-                    .map(|open| Ask::Runtime(RuntimeRequest::Subscribe(open)))
+                    .apply(ClientEvent::Lifecycle {
+                        event: Box::new(event),
+                        worktree_intended: false,
+                        moment,
+                    })
+                    .map_err(|refused| format!("a lifecycle event was refused: {refused:?}"))?;
+                let mut asks = owed::owed(applied);
+                asks.extend(owed::after_lifecycle(&self.whereabouts()));
+                return Ok(asks);
+            }
+            RuntimeEvent::Catalog { origin, event } => ClientEvent::Catalog {
+                origin,
+                event: Box::new(event),
+                moment,
+            },
+            RuntimeEvent::SessionStreamEnded => {
+                return Ok(owed::after_stream_ended(&self.whereabouts())
                     .into_iter()
                     .collect());
             }
@@ -569,7 +661,7 @@ impl Schedule {
             }
         };
         match self.model.apply(event) {
-            Ok(applied) => Ok(asks_of(applied)),
+            Ok(applied) => Ok(owed::owed(applied)),
             Err(refused) => Err(format!(
                 "the model could not take what it was handed: {refused:?}; {:?}",
                 self.log
@@ -646,13 +738,18 @@ impl Schedule {
             .attaching()
             .map(|(_, reference)| reference.clone());
         if let Some(open) = &open {
-            // A Session the reader began from the Landing opens whenever its
-            // Server answers, once the claim it answers is let go of, by the
-            // model's own rule, and the TUI's as it always was, whatever the
-            // reader has done since; any other is open only as the reader's
-            // last act asked.
-            let created = self.created.values().any(|made| *made == open.session_id);
-            let asked = created || matches!(&self.asked, Asked::Session(asked) if asked == open);
+            // Open only as the reader's last act asked, but for one rule of
+            // the model's own, which predates the runtime: turning the
+            // Outlook forgets the creation on its way (`turn_outlook`), so
+            // `take_created_session` takes its late answer as a creation no
+            // claim waits on and opens it, whatever the reader has done
+            // since. A Session the reader began is excused that alone, and
+            // only where the Outlook has turned since it was asked for.
+            let asked = match &self.asked {
+                Asked::Session(asked) => asked == open,
+                Asked::Created(prompt) => self.created.get(prompt) == Some(&open.session_id),
+                Asked::Landing => false,
+            } || self.opened_by_late_creation(open);
             if &open.origin != self.model.outlook() {
                 return broken(&format!(
                     "{} is open from a Server the Outlook is turned from",
@@ -672,6 +769,18 @@ impl Schedule {
                     self.name(open)
                 ));
             }
+        }
+        // A route still loading, with nothing saying it could not, has the
+        // attach that loads it awaiting its answer: none is lost.
+        if let Some(route) = &route
+            && open.is_none()
+            && self.model.open().opening_error().is_none()
+            && attaching.as_ref() != Some(route)
+        {
+            return broken(&format!(
+                "{} is loading with no attach awaited for it: attaching {attaching:?}",
+                self.name(route)
+            ));
         }
         if route.is_none() {
             if held.is_some() || subscribing.is_some() || attaching.is_some() {
@@ -693,7 +802,7 @@ impl Schedule {
         // that is the model's to answer, and is the same driven inline.
         let opened_by_creation = open
             .as_ref()
-            .is_some_and(|open| self.created.values().any(|made| *made == open.session_id));
+            .is_some_and(|open| self.opened_by_late_creation(open));
         if let Some(attaching) = &attaching
             && route.as_ref() != Some(attaching)
             && !opened_by_creation
@@ -719,6 +828,18 @@ impl Schedule {
         Ok(())
     }
 
+    /// Whether `open` is a Session the reader began from the Landing, opened
+    /// by its late answer after the Outlook turned since it was asked for.
+    fn opened_by_late_creation(&self, open: &SessionReference) -> bool {
+        self.created.iter().any(|(prompt, made)| {
+            *made == open.session_id
+                && self
+                    .creation_asked_at
+                    .get(prompt)
+                    .is_some_and(|turns| *turns < self.outlook_turns)
+        })
+    }
+
     fn name(&self, reference: &SessionReference) -> String {
         match self
             .sessions
@@ -730,22 +851,6 @@ impl Schedule {
             None => format!("created {}", reference.session_id),
         }
     }
-}
-
-/// What to ask of a Server for what the model said an event came to, as the
-/// test Client asks it.
-fn asks_of(applied: Applied) -> Vec<Ask<Nothing>> {
-    let mut asks = Vec::new();
-    if applied.ended.is_some() {
-        asks.push(Ask::Runtime(RuntimeRequest::EndSubscription));
-    }
-    if applied.left {
-        asks.push(Ask::Runtime(RuntimeRequest::LeaveSession));
-    }
-    if applied.transition != ClientTransition::Continue {
-        asks.push(Ask::Model(applied.transition));
-    }
-    asks
 }
 
 fn moment() -> Moment {

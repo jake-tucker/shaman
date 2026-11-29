@@ -359,10 +359,35 @@ impl<C: Client> Runtime<C> {
     ///
     /// A refusal asks for nothing back: whatever the model wants kept rides on
     /// the reply that answers the event, or on any other, and a reply that
-    /// only says what is wanted, or that the Client is where it was, moves
-    /// nothing an answer is judged by, so it never makes the model refuse
-    /// again. Only what the reader does can, and a refused answer goes out
-    /// again as soon as the reader is still.
+    /// only says what is wanted, or that the Client is where it was, is not
+    /// counted, so it never makes the model refuse again. Only what the
+    /// reader does can, and a refused answer goes out again as soon as the
+    /// reader is still. An uncounted reply that answers an event does move
+    /// something — it adopts the stream an attach brought, or lets go of the
+    /// attach — and that is sound because of the gate: nothing else is out
+    /// while the event it answers is, so nothing else was judged before it.
+    ///
+    /// What a Client driven so owes the runtime, which nothing here can
+    /// check for it:
+    ///
+    /// - **Every reply through its one [`crate::Replier`]**, and each act of
+    ///   the reader's replied to as it is applied, before its model takes
+    ///   anything else: a reply put off lets the `Replier` say an answer
+    ///   judged before the act may still be taken.
+    /// - **Each handed event taken through [`crate::Replier::take`]**, which
+    ///   answers the event to apply or sends its refusal; a Client asking
+    ///   [`crate::Replier::takes`] itself refuses with
+    ///   [`crate::Reply::refusing`] where it says no.
+    /// - **The asks each of its model's outcomes owes** ([`crate::owed`]): a
+    ///   Session ended, `EndSubscription`; one left, `LeaveSession`; one
+    ///   opened, `ViewAndAttach`; the Outlook turned, `TurnOutlook`; a
+    ///   lifecycle event answered with no Session open, `Detach`; a stream's
+    ///   end answered, `Subscribe` for the Session still open; and what the
+    ///   entrance asks of a Server.
+    /// - **What it wants kept on the reply that answers an event**, as well
+    ///   as on any other: a one-shot deadline that has fired is otherwise
+    ///   armed again by a reply made before the model took its firing, and
+    ///   fires once more.
     ///
     /// It ends when `hand` says the model is gone, a reply says so, or
     /// `replies` closes.

@@ -109,6 +109,11 @@ async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
     for kind in ["lifecycle", "listed", "attached", "session", "admitted"] {
         assert!(taken.contains(&kind), "{kind} was taken: {taken:?}");
     }
+    let passed_over = client.read(|held| held.passed_over.clone()).await;
+    assert!(
+        passed_over.is_empty(),
+        "nothing of the Session read live was passed over: {passed_over:?}"
+    );
     client.stop().await;
 }
 

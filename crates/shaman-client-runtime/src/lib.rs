@@ -18,6 +18,13 @@
 //! the two in that loop between reading its terminal and drawing, and says
 //! what it wants kept ([`Wants`]) on the reply it makes once it has drawn.
 //!
+//! A Client driven by [`Runtime::run`] owes it what its docs list, and
+//! nothing here checks: every reply through its one [`Replier`], each act
+//! of the reader's replied to as it is applied and before its model takes
+//! anything else; each handed event taken through [`Replier::take`]; the
+//! asks each of its model's outcomes owes, which [`owed`] states once; and
+//! what it wants kept on the reply that answers an event.
+//!
 //! A Client supplies what only its platform can do ([`Client`]): reading the
 //! clipboard, opening a link, turning an image's bytes into something it can
 //! draw, and carrying out its own requests. Being handed an event is what
@@ -39,6 +46,7 @@ mod asks;
 mod attach;
 mod client;
 mod events;
+pub mod owed;
 mod runtime;
 mod spawn;
 mod tasks;
