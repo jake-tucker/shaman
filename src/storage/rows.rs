@@ -1693,6 +1693,9 @@ enum StoredActivityPayload<'a> {
         output: Cow<'a, str>,
         output_truncated: bool,
         exit_status: Option<i32>,
+        /// The file it reads, as its Provider said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<Cow<'a, crate::protocol::FileRead>>,
     },
     FileChange {
         status: ActivityStatus,
@@ -1714,6 +1717,9 @@ enum StoredActivityPayload<'a> {
         /// Server kept any.
         #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
         pictures: Cow<'a, [crate::protocol::PictureOutcome]>,
+        /// The file it reads, as its Provider said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<Cow<'a, crate::protocol::FileRead>>,
     },
     Reasoning {
         status: ActivityStatus,
@@ -1852,8 +1858,9 @@ impl StoredActivityPayload<'_> {
                 output,
                 output_truncated,
                 exit_status,
+                read,
             } => Activity::Command {
-                read: None,
+                read: read.map(Cow::into_owned),
                 id,
                 turn_id: turn_id?,
                 status,
@@ -1884,8 +1891,9 @@ impl StoredActivityPayload<'_> {
                 output_truncated,
                 omitted_parts,
                 pictures,
+                read,
             } => Activity::ToolCall {
-                read: None,
+                read: read.map(Cow::into_owned),
                 id,
                 turn_id: turn_id?,
                 status,
@@ -2067,6 +2075,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output,
                 output_truncated,
                 exit_status,
+                read,
                 ..
             } => Self::Command {
                 status: *status,
@@ -2075,6 +2084,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output: Cow::Borrowed(output),
                 output_truncated: *output_truncated,
                 exit_status: *exit_status,
+                read: read.as_ref().map(Cow::Borrowed),
             },
             Activity::FileChange {
                 status,
@@ -2100,6 +2110,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output_truncated,
                 omitted_parts,
                 pictures,
+                read,
                 ..
             } => Self::ToolCall {
                 status: *status,
@@ -2111,6 +2122,7 @@ impl<'a> StoredActivityPayload<'a> {
                 output_truncated: *output_truncated,
                 omitted_parts: *omitted_parts,
                 pictures: Cow::Borrowed(pictures),
+                read: read.as_ref().map(Cow::Borrowed),
             },
             Activity::Reasoning {
                 status,

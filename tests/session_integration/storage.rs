@@ -527,7 +527,10 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
         .succeed();
     for event in [
         ProviderEvent::CommandStarted {
-            read: None,
+            read: Some(shaman::protocol::FileRead {
+                path: "src/lib.rs".into(),
+                layout: shaman::protocol::ReadLayout::Numbered,
+            }),
             activity_id: ProviderActivityId::new("persisted-command"),
             command: "cargo test".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -647,6 +650,17 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
         .await
         .expect("decode reopened Session");
     assert_eq!(reopened, completed);
+    let Activity::Command { read, .. } = &reopened.activities[0] else {
+        panic!("the Provider command projects as command Activity");
+    };
+    assert_eq!(
+        read.as_ref().map(|read| (read.path.as_path(), read.layout)),
+        Some((
+            std::path::Path::new("src/lib.rs"),
+            shaman::protocol::ReadLayout::Numbered
+        )),
+        "the file a command read stays known across a restart"
+    );
     let Activity::Command {
         output_truncated, ..
     } = &reopened.activities[1]
@@ -754,7 +768,10 @@ async fn tool_calls_are_readable_after_a_server_restart() {
     let search = ProviderActivityId::new("persisted-search");
     for event in [
         ProviderEvent::ToolCallStarted {
-            read: None,
+            read: Some(shaman::protocol::FileRead {
+                path: "src/lib.rs".into(),
+                layout: shaman::protocol::ReadLayout::Plain,
+            }),
             activity_id: read.clone(),
             name: "Read".to_owned(),
             server: None,
@@ -947,6 +964,14 @@ async fn tool_calls_are_readable_after_a_server_restart() {
     assert_eq!(
         reopened, completed,
         "the Tool Calls load back exactly as they were recorded"
+    );
+    let Activity::ToolCall { read, .. } = &reopened.activities[0] else {
+        panic!("the Read is a Tool Call");
+    };
+    assert_eq!(
+        read.as_ref().map(|read| read.path.as_path()),
+        Some(std::path::Path::new("src/lib.rs")),
+        "the file a Tool Call read stays known across a restart"
     );
 
     replacement
