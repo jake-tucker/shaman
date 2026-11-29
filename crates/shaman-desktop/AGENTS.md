@@ -83,8 +83,8 @@ To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
-(`fold-shut`, `fold-open`, `group-open`, `opening-loading`, `opening-failed`), the Sidebar is pictured at each row
-density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
+(`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `opening-loading`, `opening-failed`), the
+Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`) and a row's menu (`sidebar-menu`), and each layout of the panes is one (`landing`, `band-remote`,
 `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session open with its
 header in the band. The OS's form (light or dark) is

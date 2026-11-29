@@ -127,6 +127,42 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         w.press_group(built, true);
     }),
+    // That Group's members open in place: the file read whole, highlighted; the command onto its last lines; the edit
+    // onto its path.
+    ("activity-open", |w| {
+        let turn = worked(w);
+        w.toggle_turn(turn);
+        let work = w
+            .model
+            .open()
+            .snapshot()
+            .expect("the worked Session is open")
+            .activities
+            .iter()
+            .filter(|activity| activity.turn_id() == Some(turn))
+            .map(shaman_protocol::Activity::id)
+            .collect::<Vec<_>>();
+        w.press_group(work[0], true);
+        for activity in work {
+            open_activity(w, activity);
+        }
+    }),
+    // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
+    // `--theme light` and `--theme dark` picture it in both forms.
+    ("command-colours", |w| {
+        attached(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.transcript.groups = shaman_protocol::GroupPosture::Off;
+        }));
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp::now());
+        let coloured = fixtures::act(&mut snapshot, fixtures::coloured(working));
+        fixtures::open(w, snapshot);
+        open_activity(w, coloured);
+        open_activity(w, coloured);
+    }),
     // A Session on its way open past its quiet time: the band names it from the listing, the main view says so.
     ("opening-loading", |w| {
         attached(w, Platform::current());
@@ -276,6 +312,32 @@ fn worked(window: &mut Window) -> shaman_protocol::TurnId {
     let (turn, _) = fixtures::worked(&mut snapshot);
     fixtures::open(window, snapshot);
     turn
+}
+
+/// Moves `activity`'s Fold one step open, as a press on its shut line does, and from a Peek all the way, as its "Show
+/// all" does.
+fn open_activity(window: &mut Window, activity: shaman_protocol::ActivityId) {
+    use shaman_client_model::transcript::FoldStep;
+    use shaman_client_model::view::{FoldDisclosure, UnitPress};
+    let Some(fold) = window
+        .model
+        .open()
+        .snapshot()
+        .and_then(|snapshot| snapshot.activities.iter().find(|a| a.id() == activity))
+        .and_then(|found| crate::transcript::disclosure(found, window.model.fold_step(found)))
+    else {
+        return;
+    };
+    let peek = fold == FoldDisclosure::Staged(FoldStep::Peek);
+    window.press_activity(
+        activity,
+        fold,
+        UnitPress {
+            on_marker: peek,
+            on_header: !peek,
+            hides_content: true,
+        },
+    );
 }
 
 /// Lists a Session for each of [`TITLES`], answering the first.

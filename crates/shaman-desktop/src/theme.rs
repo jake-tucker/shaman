@@ -14,6 +14,8 @@
 use rune::{Color, oklch};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, MarkdownStyle};
+use shaman_client_model::status::StatusRole;
+use shaman_client_model::transcript::RunColour;
 use shaman_protocol::AppearanceMode;
 
 /// A form of a theme: light or dark.
@@ -70,21 +72,10 @@ pub(crate) struct Styles {
     /// Rune's kit, whole: its palette's roles, its type and the rest, which Rune's components take as they are.
     pub(crate) kit: Kit,
     /// The colours of code, a diff's lines among them, derived from the kit.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Transcript, still to come, draws code")
-    )]
     pub(crate) syntax: SyntaxTheme,
     /// How a Message's Markdown is drawn, derived from the kit.
     pub(crate) markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Transcript, still to come, draws a Command's output"
-        )
-    )]
     pub(crate) ansi: Ansi,
 }
 
@@ -128,6 +119,7 @@ pub(crate) fn pinned(mode: Option<AppearanceMode>) -> Option<Form> {
 /// [`GREY_STEP`] apart. So any theme's colours read without its choosing them, wherever some lightness reads against
 /// both its surfaces; where none does, each colour stands at that end of the range, which reads best of all there is,
 /// and the greys meet there.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Ansi([Color; 16]);
 
 /// The hues of red, green, yellow, blue, magenta and cyan, in OKLCH degrees.
@@ -229,15 +221,50 @@ impl Ansi {
     }
 
     /// The colour numbered `number`, 0 to 15.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Transcript, still to come, draws a Command's output"
-        )
-    )]
     pub(crate) fn color(&self, number: u8) -> Color {
         self.0[usize::from(number)]
+    }
+
+    /// The colour a run of a Command's output names, as a terminal paints it: one of the 16 by its number from these,
+    /// and so the first 16 a terminal indexes; the rest of the 256 from the cube and the ramp of greys every terminal
+    /// shares; and one given outright as given. Only the 16 are the theme's.
+    pub(crate) fn painted(&self, colour: RunColour) -> Color {
+        match colour {
+            RunColour::Ansi(number) | RunColour::Indexed(number @ 0..16) => self.color(number % 16),
+            RunColour::Indexed(index @ 16..232) => {
+                // The 6 by 6 by 6 cube, each step's level as xterm gives it.
+                let level = |step: u8| if step == 0 { 0 } else { 55 + 40 * step };
+                let at = index - 16;
+                srgb(level(at / 36), level(at / 6 % 6), level(at % 6))
+            }
+            RunColour::Indexed(index) => {
+                let grey = 8 + 10 * (index - 232);
+                srgb(grey, grey, grey)
+            }
+            RunColour::Rgb(red, green, blue) => srgb(red, green, blue),
+        }
+    }
+}
+
+/// A colour given in 8-bit sRGB, as a terminal names one.
+fn srgb(red: u8, green: u8, blue: u8) -> Color {
+    let linear = |channel: u8| rune::color::srgb_decode(f32::from(channel) / 255.0);
+    Color {
+        r: linear(red),
+        g: linear(green),
+        b: linear(blue),
+        a: 1.0,
+    }
+}
+
+/// The colour a status role is painted in, as an icon or a mark shows it: the kit's own for each.
+pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
+    let c = &kit.c;
+    match role {
+        StatusRole::Info => c.info.icon,
+        StatusRole::Warning => c.warning.icon,
+        StatusRole::Error => c.danger.icon,
+        StatusRole::Success => c.success.icon,
     }
 }
 
@@ -457,6 +484,39 @@ pub(crate) mod tests {
                             "{name} {form:?}: {a} and {b} are painted alike"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_is_painted_from_the_16_by_its_number_and_any_other_colour_as_given() {
+        for (name, theme) in THEMES {
+            for form in FORMS {
+                let ansi = styles(theme, form).ansi;
+                for number in 0..16 {
+                    assert_eq!(ansi.painted(RunColour::Ansi(number)), ansi.color(number));
+                    assert_eq!(
+                        ansi.painted(RunColour::Indexed(number)),
+                        ansi.color(number),
+                        "{name} {form:?}: the first 16 a terminal indexes are the theme's"
+                    );
+                }
+                // The rest are every terminal's, whatever the theme.
+                for (colour, given) in [
+                    (RunColour::Rgb(12, 34, 56), "#0c2238ff"),
+                    (RunColour::Indexed(16), "#000000ff"),
+                    (RunColour::Indexed(196), "#ff0000ff"),
+                    (RunColour::Indexed(110), "#87afd7ff"),
+                    (RunColour::Indexed(231), "#ffffffff"),
+                    (RunColour::Indexed(232), "#080808ff"),
+                    (RunColour::Indexed(255), "#eeeeeeff"),
+                ] {
+                    assert_eq!(
+                        ansi.painted(colour).hex(),
+                        given,
+                        "{name} {form:?}: {colour:?}"
+                    );
                 }
             }
         }

@@ -17,7 +17,7 @@ use super::*;
 use crate::testing::{rect, server, within};
 
 /// A Session titled "Folded" whose one Turn worked for 48 seconds and settled.
-fn worked() -> (SessionSnapshot, TurnId, [ActivityId; 3]) {
+pub(super) fn worked() -> (SessionSnapshot, TurnId, [ActivityId; 3]) {
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Folded");
     let (turn, work) = fixtures::worked(&mut snapshot);
@@ -25,19 +25,19 @@ fn worked() -> (SessionSnapshot, TurnId, [ActivityId; 3]) {
 }
 
 /// A window reading `snapshot` under the default Settings, with what it asks of the OS.
-fn read(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies, Recorded) {
+pub(super) fn read(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies, Recorded) {
     reading_under(snapshot, |_| ())
 }
 
-fn fold_key(turn: TurnId) -> String {
+pub(super) fn fold_key(turn: TurnId) -> String {
     UnitKey::TurnFold(turn).to_string()
 }
 
-fn group_key(first: ActivityId) -> String {
+pub(super) fn group_key(first: ActivityId) -> String {
     UnitKey::Group(first).to_string()
 }
 
-fn activity_key(activity: ActivityId) -> String {
+pub(super) fn activity_key(activity: ActivityId) -> String {
     UnitKey::Activity(activity).to_string()
 }
 
@@ -48,12 +48,22 @@ fn heights(rt: &Runtime<Window>, key: &str) -> (f32, f32) {
 }
 
 /// Whether anything keyed `key` is drawn, and not on its way out.
-fn drawn(rt: &Runtime<Window>, key: &str) -> bool {
+pub(super) fn drawn(rt: &Runtime<Window>, key: &str) -> bool {
     find(rt, key).is_some()
 }
 
+/// What the line of the Activity keyed `key` names itself to a screen reader, as the button it opens by, and whether
+/// it says it stands open.
+pub(super) fn line_name(rt: &Runtime<Window>, key: &str) -> (String, Option<bool>) {
+    let line = element(rt, &line_key(key));
+    assert_eq!(line.role, "button", "{key:?} opens by its line");
+    (line.label.expect("a line names itself"), line.expanded)
+}
+
 /// The keys of the rows the model keeps, in reading order, and their version.
-fn row_keys(rt: &Runtime<Window>) -> (Vec<RowKey>, shaman_client_model::transcript::KeysVersion) {
+pub(super) fn row_keys(
+    rt: &Runtime<Window>,
+) -> (Vec<RowKey>, shaman_client_model::transcript::KeysVersion) {
     let rows = rt.state.model.transcript_rows().expect("a Session is open");
     (
         rows.rows().iter().map(|row| row.key).collect(),
@@ -155,8 +165,8 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     rt.frame(0.25);
     assert_eq!(heights(&rt, &fold).0, there, "and rests");
 
-    // Its Group opens in place onto its members, each found by its key and saying what it is, and nothing of being
-    // open: nothing opens a member yet.
+    // Its Group opens in place onto its members, each found by its key and saying what it is, and shut: each opens in
+    // place by its line.
     press(&mut rt, &marker_key(&group_key(tool)));
     assert_eq!(
         element(&rt, &marker_key(&group_key(tool))).expanded,
@@ -170,12 +180,12 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     for (member, said) in [
         (
             tool,
-            "Tool call, read_file src/transcript.rs, completed".to_owned(),
+            "Tool call, read_file path=src/transcript.rs, completed".to_owned(),
         ),
         (command, "Command, cargo test, completed".to_owned()),
         (edit, format!("File change, {edited}, completed")),
     ] {
-        assert_eq!(group_name(&rt, &activity_key(member)), (said, None));
+        assert_eq!(line_name(&rt, &activity_key(member)), (said, Some(false)));
     }
     assert_eq!(row_keys(&rt), shut_rows, "all of it in the fold's one row");
 
@@ -434,9 +444,9 @@ fn the_transcript_reads_the_settings_both_clients_share() {
         "the command is a row of its own"
     );
     assert_eq!(
-        group_name(&rt, &activity_key(built)),
-        ("Command, cargo build, completed".to_owned(), None),
-        "a lone Activity says what it is"
+        line_name(&rt, &activity_key(built)),
+        ("Command, cargo build, completed".to_owned(), Some(false)),
+        "a lone Activity says what it is, and that it stands shut"
     );
 
     // Groups expanded: a Group stands open onto its members. The fold posture expanded: a member's Fold stands open,

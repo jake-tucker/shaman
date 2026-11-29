@@ -4,13 +4,14 @@
 //! the model it draws from among it.
 
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::{App, AppSpec, Cx, El, TextEdit, Titlebar, Tx, col, row, text};
 use rune_kit::shell::{SidebarPeek, SplitView, TOOLBAR_HEIGHT};
 
 use shaman_client_model::{client::ClientModel, draft::DraftKey, sidebar::SidebarListingScope};
 use shaman_managed_client::channel::Channel;
-use shaman_protocol::Workspace;
+use shaman_protocol::{SessionTimestamp, Workspace};
 
 use crate::layout::{self, Opening, Panes, Size};
 use crate::os::{Paths, Services};
@@ -83,6 +84,33 @@ pub(crate) struct Window {
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
     pub(crate) titled: bool,
+    /// The wall clock the open Session's own moments are read against: how long the work its Working Indicator
+    /// stands for has been under way.
+    pub(crate) session_clock: SessionClock,
+    /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
+    /// moves and not otherwise.
+    pub(crate) counted: Option<String>,
+}
+
+/// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
+#[derive(Clone)]
+pub(crate) struct SessionClock(Rc<dyn Fn() -> SessionTimestamp>);
+
+impl SessionClock {
+    /// The system's clock.
+    pub(crate) fn system() -> SessionClock {
+        SessionClock(Rc::new(SessionTimestamp::now))
+    }
+
+    /// A clock that reads `now`, in milliseconds since the epoch, as a test moves it.
+    #[cfg(test)]
+    pub(crate) fn at(now: Rc<std::cell::Cell<u64>>) -> SessionClock {
+        SessionClock(Rc::new(move || SessionTimestamp(now.get())))
+    }
+
+    pub(crate) fn now(&self) -> SessionTimestamp {
+        (self.0)()
+    }
 }
 
 impl Window {
@@ -133,6 +161,8 @@ impl Window {
             armed: None,
             sidebar: sessions::Sidebar::default(),
             titled: false,
+            session_clock: SessionClock::system(),
+            counted: None,
         }
     }
 
@@ -181,8 +211,8 @@ pub(crate) fn app(window: Window) -> App<Window> {
 
 /// What the window does at the start of every frame, and again after any handler that changed its state: names its
 /// Channel in its title once, takes note of what the reader did to the panes, lets an interrupt armed too long ago
-/// lapse, draws the Sidebar again where its live work's durations have moved, then waits on what a whole-window state
-/// waits on.
+/// lapse, draws the Sidebar again where its live work's durations have moved, waits on what a whole-window state
+/// waits on, and counts the time the open Session's work has been under way.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     // Where Rune's `AppSpec::title` took a `String`, the title would be the spec's and this would go: see `titled`.
     if !window.titled {
@@ -192,7 +222,9 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.panes.settle();
     let lapsed = crate::composer::poll(window, clock, tx);
     let ticked = sessions::poll(window, clock, tx);
-    whole_window::poll(window, clock, tx) || lapsed || ticked
+    let whole = whole_window::poll(window, clock, tx);
+    let counted = transcript::poll(window, tx);
+    whole || lapsed || ticked || counted
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.

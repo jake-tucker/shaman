@@ -281,6 +281,60 @@ pub(crate) fn tool_call(turn_id: TurnId, name: &str, input: &str) -> Activity {
     }
 }
 
+/// A Tool Call of `turn_id`'s reading the file `file`, as the Tool fixtures and MCP's filesystem server name, that read
+/// what `content` says.
+pub(crate) fn read(turn_id: TurnId, file: &str, content: &str) -> Activity {
+    let mut read = tool_call(turn_id, "read_file", &format!("path={file}"));
+    if let Activity::ToolCall { output, .. } = &mut read {
+        *output = content.to_owned();
+    }
+    read
+}
+
+/// A command of `turn_id`'s, settled, whose output names colours every way a terminal's may: the 16 ANSI colours by
+/// number, plain and then bright and bold, the backgrounds, one of the other 240, and one given outright, with italic,
+/// underline, dim and reversed text.
+pub(crate) fn coloured(turn_id: TurnId) -> Activity {
+    let mut ran = command(
+        turn_id,
+        "cargo test --color always",
+        ActivityStatus::Completed,
+    );
+    let names = [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ];
+    let mut said = String::new();
+    for (shift, form) in [(30, "plain"), (90, "bright")] {
+        said.push_str(&format!("{form:<7}"));
+        for (n, name) in names.iter().enumerate() {
+            said.push_str(&format!(" \x1b[{}m{name}\x1b[0m", shift + n));
+        }
+        said.push('\n');
+    }
+    said.push_str("bold   ");
+    for (n, name) in names.iter().enumerate() {
+        said.push_str(&format!(" \x1b[1;{}m{name}\x1b[0m", 30 + n));
+    }
+    said.push('\n');
+    said.push_str("back   ");
+    for n in 0..8 {
+        said.push_str(&format!(" \x1b[{}m  {n}  \x1b[0m", 40 + n));
+    }
+    said.push('\n');
+    said.push_str(concat!(
+        "\x1b[38;5;208m208 of the 256\x1b[0m \x1b[38;2;64;160;255mgiven outright\x1b[0m ",
+        "\x1b[3mitalic\x1b[0m \x1b[4munderlined\x1b[0m \x1b[2mdim\x1b[0m \x1b[7mreversed\x1b[0m\n",
+        "\x1b[1;32mtest result: ok.\x1b[0m 12 passed; \x1b[31m0 failed\x1b[0m\n",
+    ));
+    if let Activity::Command { output, .. } = &mut ran {
+        *output = said;
+    }
+    ran
+}
+
+/// What the fixtures' file read reads: a Rust file's head.
+pub(crate) const READ: &str = "//! The Transcript.\n\nuse std::rc::Rc;\n\n/// The widest the column grows.\npub(crate) const COLUMN: f32 = 760.0;\n";
+
 /// A File Change of `turn_id`'s editing the file `file` in the fixtures' Workspace, settled.
 pub(crate) fn edit(turn_id: TurnId, file: &str) -> Activity {
     Activity::FileChange {
@@ -309,10 +363,7 @@ pub(crate) fn worked(snapshot: &mut SessionSnapshot) -> (TurnId, [ActivityId; 3]
         "Fold the Turn's work away",
     );
     let work = [
-        act(
-            snapshot,
-            tool_call(settled.id, "read_file", "src/transcript.rs"),
-        ),
+        act(snapshot, read(settled.id, "src/transcript.rs", READ)),
         act(
             snapshot,
             command(settled.id, "cargo test", ActivityStatus::Completed),

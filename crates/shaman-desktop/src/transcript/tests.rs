@@ -1004,4 +1004,5 @@ fn a_keystroke_elsewhere_in_the_draft_keeps_what_the_draft_binds() {
     assert_eq!(draft.bindings().iter().count(), 1, "the label stays bound");
 }
 
+mod opening;
 mod reading;

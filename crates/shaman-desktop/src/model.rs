@@ -14,9 +14,10 @@
 //! [`shaman_client_runtime::taking::model_event`]. The rest is the window's, as it is any Client's that drives the
 //! model's entrance: a listing into the Sidebar's listing the model holds, a stream that ended into a new subscription,
 //! a lifecycle event's Session catalog into that listing. What the model does not hold yet the window leaves: the
-//! Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows on are the TUI's still, and
-//! the window draws none of them. The timers the window waits on with the model are the runtime's, asked for in what
-//! the window wants: when a Session on its way open is to say it is loading, the model keeps.
+//! Subagent tree and a Remote's loss held back for a grace are the TUI's still, and the window draws neither. The
+//! timers the window waits on with the model are the runtime's, asked for in what the window wants: when a Session on
+//! its way open is to say it is loading, and the ticks a running command the reader can see grows into its live tail
+//! on, both of which the model keeps.
 //!
 //! The composer's text, caret and selection are the window's own; the draft it edits is the model's, kept under the
 //! Session in view. Each edit is handed to that draft as it is made, and the composer shows that draft afresh whenever
@@ -74,10 +75,13 @@ impl Window {
     }
 
     /// What the run is to keep as the window stands: the timer that ends the quiet time of a Session on its way open,
-    /// and nothing else: nothing the window draws moves of its own accord, waits on a grace or follows a Subagent tree.
+    /// and ticks while a running command or Tool Call the reader can see is still owed its growth into its live tail,
+    /// which `transcript.commandAutoExpand` gives it on a tick past its delay; nothing else the window draws waits on
+    /// a grace or follows a Subagent tree, and what else moves of its own accord, Rune moves.
     fn wants(&self) -> Wants {
         Wants {
             opening_loading: self.model.open().loading_deadline(),
+            ticking: self.model.owes_live_output_growth(),
             ..Wants::default()
         }
     }
