@@ -66,6 +66,11 @@ const PROGRESS_DEADLINE: Duration = Duration::from_secs(20);
 const EXIT_VARIABLE: &str = "SHAMAN_DESKTOP_TEST_SERVER_EXITS";
 const EXIT_MESSAGE: &str = "this shaman exits before it serves";
 
+/// Set in a launched Server's environment on Unix, writes its NUL-delimited `KEY=VALUE` environment
+/// to that path before serving so tests can inspect what the launched Server inherited.
+#[cfg(unix)]
+const DUMP_ENV_VARIABLE: &str = "SHAMAN_DESKTOP_TEST_DUMP_ENV";
+
 const TESTS: &[(&str, fn())] = &[
     (
         "attaches_to_a_server_of_its_own_build_without_replacing_it",
@@ -94,6 +99,21 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_failed_recovery_attempt_reports_its_error_and_keeps_retrying",
         a_failed_recovery_attempt_reports_its_error_and_keeps_retrying,
+    ),
+    #[cfg(unix)]
+    (
+        "attaching_to_a_running_server_does_not_read_the_shell_environment",
+        attaching_to_a_running_server_does_not_read_the_shell_environment,
+    ),
+    #[cfg(unix)]
+    (
+        "starting_a_server_overlays_shell_env_keeps_unset_app_vars_and_reads_afresh_on_second_start",
+        starting_a_server_overlays_shell_env_keeps_unset_app_vars_and_reads_afresh_on_second_start,
+    ),
+    #[cfg(unix)]
+    (
+        "startup_timeout_counts_from_after_the_shell_environment_read",
+        startup_timeout_counts_from_after_the_shell_environment_read,
     ),
 ];
 
@@ -195,6 +215,18 @@ fn run(arguments: &[String]) -> ExitCode {
 
 /// Serves the Channel the launcher names, as `shaman __server` does, until the Server is stopped.
 fn serve(arguments: &[String]) -> ExitCode {
+    #[cfg(unix)]
+    if let Some(dump_path) = std::env::var_os(DUMP_ENV_VARIABLE) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+        std::fs::write(dump_path, bytes).expect("write dumped server environment");
+    }
     if std::env::var_os(EXIT_VARIABLE).is_some() {
         eprintln!("{EXIT_MESSAGE}");
         return ExitCode::FAILURE;
@@ -458,12 +490,16 @@ struct Started {
 impl Started {
     fn on(config: ManagedClientConfig) -> Started {
         let carried = std::env::current_exe().expect("this executable");
+        Started::with_start_config(StartConfig::new(config, carried))
+    }
+
+    fn with_start_config(start_config: StartConfig) -> Started {
         let (requests, received) = StartRequests::channel();
         let (landed, events) = mpsc::channel();
         let landed = std::sync::Mutex::new(landed);
         let replier = std::sync::Mutex::new(None::<Replier>);
         let start = ServerStart::spawn(
-            Ok(StartConfig::new(config, carried)),
+            Ok(start_config),
             received,
             Arc::new(move |event| match event {
                 StartEvent::Running(route) => *replier.lock().unwrap() = Some(route),
@@ -501,16 +537,31 @@ impl Started {
 
     /// The stages reported until the Server answered and its Settings arrived, and what it answered.
     fn until_attached(&self) -> (Vec<ConnectStage>, Health) {
+        let (stages, health, _) = self.until_attached_with_shell_env();
+        (stages, health)
+    }
+
+    /// Like [`Self::until_attached`], also returning any shell-environment outcomes reported during
+    /// the start.
+    fn until_attached_with_shell_env(
+        &self,
+    ) -> (
+        Vec<ConnectStage>,
+        Health,
+        Vec<shaman_desktop::shell_env::ShellEnvOutcome>,
+    ) {
         let mut stages = Vec::new();
+        let mut outcomes = Vec::new();
         let mut answered = None;
         loop {
             match self.next() {
                 Said::Start(StartEvent::Stage(stage)) => stages.push(stage),
+                Said::Start(StartEvent::ShellEnvironment(outcome)) => outcomes.push(outcome),
                 Said::Server(event) => match *event {
                     ManagedEvent::Connected(health) => answered = Some(health),
                     ManagedEvent::SettingsSnapshot(_) => {
                         let health = answered.expect("the Server answered before its Settings");
-                        return (stages, health);
+                        return (stages, health, outcomes);
                     }
                     _ => {}
                 },
@@ -1126,5 +1177,242 @@ fn a_failed_recovery_attempt_reports_its_error_and_keeps_retrying() {
                 | shaman::managed_client::RecoveryFailure::TimedOut
         ),
         "unexpected recovery failure: {failure:?}"
+    );
+}
+
+#[cfg(unix)]
+fn write_stand_in_shell(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn read_dumped_env(path: &Path) -> std::collections::HashMap<String, String> {
+    let bytes = std::fs::read(path).expect("dumped env file exists");
+    let mut map = std::collections::HashMap::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if let Some(eq) = entry.iter().position(|&b| b == b'=') {
+            let key = String::from_utf8_lossy(&entry[..eq]).into_owned();
+            let val = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+/// Case 12 (ticket #783): Attaching to a Server already running does not run the shell reader.
+#[cfg(unix)]
+fn attaching_to_a_running_server_does_not_read_the_shell_environment() {
+    let channel = Channel::new("desktop-test-shell-env-running");
+    let config = channel.client_config();
+    let mut existing = SpawnedServer::spawn(&channel);
+    let _ready = existing.wait_ready(&config);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("shell-was-run");
+    let shell = write_stand_in_shell(
+        scratch.path(),
+        "zsh",
+        &format!("touch '{}'\nexit 1", marker.display()),
+    );
+    let shell_env = shaman_desktop::shell_env::ShellEnvConfig::system()
+        .with_shell_env(Some(shell))
+        .with_passwd_shell(None)
+        .with_home_dir(Some(scratch.path().to_owned()))
+        .with_is_terminal(false);
+    let carried = std::env::current_exe().expect("this executable");
+    let start_config = StartConfig::new(config, carried).with_shell_env(shell_env);
+
+    let started = Started::with_start_config(start_config);
+    let (stages, _health, outcomes) = started.until_attached_with_shell_env();
+    assert_eq!(stages, [ConnectStage::Finding, ConnectStage::Attaching]);
+    assert!(outcomes.is_empty());
+    assert!(
+        !marker.exists(),
+        "attaching to an already-running Server must not invoke the shell"
+    );
+}
+
+/// Cases 1, 13, 14, 15 (ticket #783): Starting a Server overlays the shell's environment, drops
+/// SHLVL/PWD/OLDPWD/_/control vars, leaves variables omitted by the profile as the app had them,
+/// and reads afresh on a second start in the same run.
+#[cfg(unix)]
+fn starting_a_server_overlays_shell_env_keeps_unset_app_vars_and_reads_afresh_on_second_start() {
+    let channel = Channel::new("desktop-test-shell-env-start");
+    let scratch = tempfile::tempdir().unwrap();
+    let counter_file = scratch.path().join("count");
+    let dump_file = scratch.path().join("dumped-env");
+    let shell = write_stand_in_shell(
+        scratch.path(),
+        "zsh",
+        &format!(
+            r#"cmd=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-c" ]; then shift; cmd="$1"; break; fi
+    shift
+done
+mark=$(printf '%s' "$cmd" | sed 's/^printf \([^;]*\);.*/\1/')
+n=0
+if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi
+n=$((n + 1))
+printf '%s' "$n" > '{counter}'
+printf '%s' "$mark"
+printf 'PATH=/stand-in/providers/bin:/usr/bin\0'
+printf 'SHELL_GENERATION=run-%s\0' "$n"
+printf 'SHLVL=99\0'
+printf 'PWD=/fake/shell/pwd\0'
+printf 'OLDPWD=/fake/shell/oldpwd\0'
+printf '_=/usr/bin/env\0'
+printf 'SHAMAN_RESOLVING_ENVIRONMENT=1\0'
+printf 'DISABLE_AUTO_UPDATE=true\0'
+printf '%s' "$mark"
+"#,
+            counter = counter_file.display()
+        ),
+    );
+    let shell_env = shaman_desktop::shell_env::ShellEnvConfig::system()
+        .with_shell_env(Some(shell))
+        .with_passwd_shell(None)
+        .with_home_dir(Some(scratch.path().to_owned()))
+        .with_is_terminal(false);
+    let client_config = channel
+        .client_config()
+        .with_server_env(DUMP_ENV_VARIABLE, &dump_file);
+    let _stop = Launched(client_config.clone());
+    let carried = std::env::current_exe().expect("this executable");
+    let start_config = StartConfig::new(client_config.clone(), carried).with_shell_env(shell_env);
+
+    // Start #1: no Server running -> shell is read and overlaid.
+    let started = Started::with_start_config(start_config);
+    let (stages, first_health, outcomes) = started.until_attached_with_shell_env();
+    assert_eq!(
+        stages,
+        [
+            ConnectStage::Finding,
+            ConnectStage::ReadingEnvironment,
+            ConnectStage::Starting,
+            ConnectStage::Attaching,
+        ]
+    );
+    assert_eq!(
+        outcomes,
+        [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
+    );
+    let env1 = read_dumped_env(&dump_file);
+    assert_eq!(
+        env1.get("PATH").map(String::as_str),
+        Some("/stand-in/providers/bin:/usr/bin")
+    );
+    assert_eq!(
+        env1.get("SHELL_GENERATION").map(String::as_str),
+        Some("run-1")
+    );
+    // Case 14: dropped names are not applied from the shell's output.
+    assert!(!env1.contains_key("SHAMAN_RESOLVING_ENVIRONMENT"));
+    assert!(!env1.contains_key("DISABLE_AUTO_UPDATE"));
+    assert_ne!(env1.get("SHLVL").map(String::as_str), Some("99"));
+    assert_ne!(env1.get("PWD").map(String::as_str), Some("/fake/shell/pwd"));
+    assert_ne!(
+        env1.get("OLDPWD").map(String::as_str),
+        Some("/fake/shell/oldpwd")
+    );
+    // Case 15: a variable the profile omitted (HOME, present in the app) stays as the app had it.
+    if let Ok(app_home) = std::env::var("HOME") {
+        assert_eq!(env1.get("HOME"), Some(&app_home));
+    }
+
+    // Stop Server #1 manually and ask for a second start in the same run (Case 13).
+    assert!(matches!(
+        runtime().block_on(stop_server(&client_config)),
+        Ok(ServerStop::Stopped(_))
+    ));
+    loop {
+        if matches!(started.next(), Said::Start(StartEvent::Stopped)) {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&dump_file);
+    started.requests.ask(StartRequest::Start);
+    let (stages2, second_health, outcomes2) = started.until_attached_with_shell_env();
+    assert_ne!(
+        second_health.identity.instance_id,
+        first_health.identity.instance_id
+    );
+    assert_eq!(
+        stages2,
+        [
+            ConnectStage::Finding,
+            ConnectStage::ReadingEnvironment,
+            ConnectStage::Starting,
+            ConnectStage::Attaching,
+        ]
+    );
+    assert_eq!(
+        outcomes2,
+        [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
+    );
+    let env2 = read_dumped_env(&dump_file);
+    assert_eq!(
+        env2.get("SHELL_GENERATION").map(String::as_str),
+        Some("run-2"),
+        "second start in one run must read the shell environment afresh"
+    );
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
+}
+
+/// The startup timeout counts from after the shell environment read completes, so a shell read
+/// longer than the startup timeout still leaves the full startup timeout for the Server itself.
+#[cfg(unix)]
+fn startup_timeout_counts_from_after_the_shell_environment_read() {
+    let channel = Channel::new("desktop-test-shell-env-timeout");
+    let scratch = tempfile::tempdir().unwrap();
+    // Stand-in shell takes 1.2s (> 1.0s startup_timeout) before answering cleanly.
+    let shell = write_stand_in_shell(
+        scratch.path(),
+        "zsh",
+        r#"cmd=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-c" ]; then shift; cmd="$1"; break; fi
+    shift
+done
+mark=$(printf '%s' "$cmd" | sed 's/^printf \([^;]*\);.*/\1/')
+sleep 1.2
+printf '%s' "$mark"
+printf 'PATH=/after/slow/read/bin:/usr/bin\0'
+printf '%s' "$mark"
+"#,
+    );
+    let shell_env = shaman_desktop::shell_env::ShellEnvConfig::system()
+        .with_shell_env(Some(shell))
+        .with_passwd_shell(None)
+        .with_home_dir(Some(scratch.path().to_owned()))
+        .with_is_terminal(false)
+        .with_interactive_timeout(Duration::from_secs(5));
+    let client_config = channel
+        .client_config()
+        .with_startup_timeout(Duration::from_millis(1000));
+    let _stop = Launched(client_config.clone());
+    let carried = std::env::current_exe().expect("this executable");
+    let start_config = StartConfig::new(client_config, carried).with_shell_env(shell_env);
+
+    let started = Started::with_start_config(start_config);
+    let (stages, _health, outcomes) = started.until_attached_with_shell_env();
+    assert_eq!(
+        stages,
+        [
+            ConnectStage::Finding,
+            ConnectStage::ReadingEnvironment,
+            ConnectStage::Starting,
+            ConnectStage::Attaching,
+        ]
+    );
+    assert_eq!(
+        outcomes,
+        [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
     );
 }

@@ -29,6 +29,7 @@ use shaman_managed_client::{
 use tokio::sync::mpsc;
 
 use crate::run::{Handed, Replier};
+use crate::shell_env::ShellEnvOutcome;
 
 /// How long a start waits, once a Server has been attached to, for its Settings: as long as the connect waits for a
 /// Server to be ready.
@@ -41,6 +42,8 @@ pub struct StartConfig {
     carried: PathBuf,
     pub(crate) attach_limit: Duration,
     pub(crate) runtime: RuntimeTimings,
+    #[cfg(unix)]
+    shell_env: Option<crate::shell_env::ShellEnvConfig>,
 }
 
 impl StartConfig {
@@ -54,7 +57,17 @@ impl StartConfig {
             carried,
             attach_limit: ATTACH_LIMIT,
             runtime: RuntimeTimings::default(),
+            #[cfg(unix)]
+            shell_env: None,
         }
+    }
+
+    /// Reads the user's shell environment with `shell_env` before each Server launch or replacement
+    /// (macOS and Linux only).
+    #[cfg(unix)]
+    pub fn with_shell_env(mut self, shell_env: crate::shell_env::ShellEnvConfig) -> StartConfig {
+        self.shell_env = Some(shell_env);
+        self
     }
 
     /// Bounds how long a start waits, once its connect has returned, for the Server's Settings, past which it fails;
@@ -90,6 +103,8 @@ pub enum StartEvent {
     /// Where this Channel's `server.log` lives, for surfaces that offer "Show log" while attached (such as the
     /// reconnect overlay once an attempt has failed outright, or a startup diagnostics Notice).
     ServerLog(PathBuf),
+    /// Outcome of reading the user's shell environment before launching or replacing a Server.
+    ShellEnvironment(ShellEnvOutcome),
     /// An event the run hands the window, to be taken and answered through the route [`StartEvent::Running`] brought.
     Handed(Box<Handed>),
 }
@@ -106,6 +121,10 @@ impl std::fmt::Debug for StartEvent {
                 .finish(),
             StartEvent::Running(_) => formatter.write_str("Running"),
             StartEvent::ServerLog(log) => formatter.debug_tuple("ServerLog").field(log).finish(),
+            StartEvent::ShellEnvironment(outcome) => formatter
+                .debug_tuple("ShellEnvironment")
+                .field(outcome)
+                .finish(),
             StartEvent::Handed(handed) => formatter
                 .debug_tuple("Handed")
                 .field(&handed.event)
@@ -293,7 +312,7 @@ async fn serve(
     loop {
         if attached.as_ref().is_none_or(|task| task.is_finished()) {
             attached = match &config {
-                Ok(config) => match attach(config, &*land).await {
+                Ok(config) => match attach(config, land.clone()).await {
                     // The client that has just attached is the run's, which lasts until the window ends it, the
                     // start fails, or the Server leaves it nothing to draw from.
                     Ok(client) => Some(tokio::spawn(crate::run::run(
@@ -322,10 +341,7 @@ async fn serve(
 /// One start: the Channel's Server attached to, started first where none is ready, its stages landed as the connect
 /// reaches each. Where it attaches to none, what it came to instead: [`StartEvent::Failed`], [`StartEvent::Stopped`]
 /// or [`StartEvent::AnotherRelease`].
-pub async fn attach(
-    config: &StartConfig,
-    land: &(dyn Fn(StartEvent) + Send + Sync),
-) -> Result<ManagedClient, StartEvent> {
+pub async fn attach(config: &StartConfig, land: Land) -> Result<ManagedClient, StartEvent> {
     if !config.carried.is_file() {
         let cause = Cause::Missing {
             carried: config.carried.clone(),
@@ -336,7 +352,21 @@ pub async fn attach(
             Some(&config.client),
         )));
     }
-    ManagedClient::connect_reporting(config.client.clone(), |stage| {
+    #[cfg_attr(
+        not(unix),
+        allow(unused_mut, reason = "only Unix attaches a shell environment source")
+    )]
+    let mut client = config.client.clone();
+    #[cfg(unix)]
+    if let Some(shell_env) = &config.shell_env {
+        let report_land = land.clone();
+        client = client.with_server_environment_source(Arc::new(
+            crate::shell_env::DesktopShellEnvironment::new(shell_env.clone(), move |outcome| {
+                report_land(StartEvent::ShellEnvironment(outcome));
+            }),
+        ));
+    }
+    ManagedClient::connect_reporting(client, |stage| {
         land(StartEvent::Stage(stage));
     })
     .await
@@ -355,15 +385,19 @@ mod tests {
         let client = ManagedClientConfig::new(state.path(), "issue-858-missing").unwrap();
         let carried = state.path().join("no-shaman-here");
         let config = StartConfig::new(client, &carried);
-        let stages = std::sync::Mutex::new(Vec::new());
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let stages_for_land = Arc::clone(&stages);
         let ended = runtime
-            .block_on(attach(&config, &|event| {
-                stages.lock().unwrap().push(format!("{event:?}"));
-            }))
+            .block_on(attach(
+                &config,
+                Arc::new(move |event| {
+                    stages_for_land.lock().unwrap().push(format!("{event:?}"));
+                }),
+            ))
             .err()
             .expect("nothing to start");
         let StartEvent::Failed(failure) = ended else {

@@ -5706,6 +5706,7 @@ dependencies = [
  "shaman-protocol",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
  "winresource",
 ]

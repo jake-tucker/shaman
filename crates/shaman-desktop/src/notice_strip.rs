@@ -28,6 +28,7 @@ pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
 pub(crate) enum StripNoticeKind {
     Model(NoticeKind),
     NotOnboarded,
+    ShellEnvironment,
     #[cfg(test)]
     Custom(&'static str),
 }
@@ -38,6 +39,7 @@ pub(crate) enum StripNoticeKind {
 pub(crate) enum StripNoticeId {
     Model(NoticeIdentity),
     NotOnboarded,
+    ShellEnvironment(u64),
     #[cfg(test)]
     Custom(&'static str, u64),
 }
@@ -173,6 +175,32 @@ impl Window {
     pub(crate) fn sync_notices(&mut self) {
         let has_log = self.server_log.is_some();
         self.notices.sync_from_model(&self.model, has_log);
+    }
+
+    /// Updates the notice strip for the outcome of a shell environment read.
+    ///
+    /// A read that fell short raises one warning notice in the strip, replacing any earlier
+    /// shell-environment notice; a clean or skipped read raises nothing and withdraws any prior
+    /// shell-environment notice. Issue #889 wires the "Restart server" action onto this notice
+    /// once the Restart command exists.
+    pub(crate) fn land_shell_environment(&mut self, outcome: crate::shell_env::ShellEnvOutcome) {
+        match outcome.notice_text() {
+            Some(text) => {
+                self.shell_env_notices = self.shell_env_notices.saturating_add(1);
+                let id = self.shell_env_notices;
+                self.notices.raise(StripNotice {
+                    kind: StripNoticeKind::ShellEnvironment,
+                    id: StripNoticeId::ShellEnvironment(id),
+                    severity: NoticeSeverity::Warning,
+                    text,
+                    action: None,
+                });
+            }
+            None => {
+                self.notices
+                    .withdraw_kind(&StripNoticeKind::ShellEnvironment);
+            }
+        }
     }
 
     /// Closes the Notice currently standing in the notice strip.
@@ -343,6 +371,8 @@ mod tests {
             "notice-strip",
             "notice-strip-not-onboarded",
             "notice-strip-action",
+            "notice-strip-shell-fallback",
+            "notice-strip-shell-failed",
         ] {
             let Opened { mut rt, .. } = Opening::new().open();
             pose(&mut rt, scene);
@@ -598,6 +628,60 @@ mod tests {
 
         // When the user finishes onboarding in a terminal, Onboarded(true) withdraws the notice.
         land(&mut rt, server(ManagedEvent::Onboarded(true)));
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
+    fn shell_environment_shortfalls_raise_one_notice_in_both_grades_and_clean_reads_say_nothing() {
+        use crate::shell_env::{ShellEnvCause, ShellEnvGrade, ShellEnvOutcome};
+
+        let Opened { mut rt, .. } = Opening::new().open();
+
+        // A shortfall landing during the Starting state stands in the notice strip once attached.
+        let first_grade = ShellEnvOutcome::FellShort {
+            grade: ShellEnvGrade::LoginFallback,
+            cause: ShellEnvCause::TimedOut,
+        };
+        land(
+            &mut rt,
+            crate::start::StartEvent::ShellEnvironment(first_grade.clone()),
+        );
+        let _replies = running(&mut rt);
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            first_grade.notice_text().unwrap()
+        );
+
+        // Dismissing it clears the strip.
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+
+        // A later start's second-grade shortfall raises a fresh notice even after the first was dismissed.
+        let second_grade = ShellEnvOutcome::FellShort {
+            grade: ShellEnvGrade::Failed,
+            cause: ShellEnvCause::ShellNotSupported(Some("nushell".to_owned())),
+        };
+        land(
+            &mut rt,
+            crate::start::StartEvent::ShellEnvironment(second_grade.clone()),
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            second_grade.notice_text().unwrap()
+        );
+
+        // A subsequent clean read withdraws the notice and raises nothing.
+        land(
+            &mut rt,
+            crate::start::StartEvent::ShellEnvironment(ShellEnvOutcome::Clean),
+        );
+        assert!(find(&rt, "notice-strip-text").is_none());
+
+        // A skipped read (attached to a terminal) also raises nothing.
+        land(
+            &mut rt,
+            crate::start::StartEvent::ShellEnvironment(ShellEnvOutcome::Skipped),
+        );
         assert!(find(&rt, "notice-strip-text").is_none());
     }
 }

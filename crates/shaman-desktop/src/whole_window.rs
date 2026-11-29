@@ -41,6 +41,10 @@ fn failure_title(cause: &Cause) -> &'static str {
 /// What the window says once a start has run for longer than [`Timings::quiet_start`].
 pub(crate) const STARTING: &str = "Starting Shaman…";
 
+/// What the window says once reading the shell's environment has run for longer than
+/// [`Timings::reading_environment`].
+pub(crate) const READING_ENVIRONMENT: &str = "Reading your shell's environment…";
+
 /// What the window says after a Manual stop, and what it offers.
 pub(crate) const STOPPED: &str = "Shaman's server was stopped";
 pub(crate) const STOPPED_SAYS: &str = "Sessions are kept. Start the server to carry on.";
@@ -74,6 +78,8 @@ pub(crate) struct Timings {
     /// How long a start draws nothing but the band before saying it is starting, since attaching to a running
     /// Server takes milliseconds.
     pub(crate) quiet_start: Duration,
+    /// How long reading the shell's environment runs before the starting state names it.
+    pub(crate) reading_environment: Duration,
     /// How often live work on show is drawn again so the durations it counts move: a Sidebar listing live work, and at
     /// most as long before the open Session's Working Indicator wakes to tick its elapsed time.
     pub(crate) live_work_tick: Duration,
@@ -85,6 +91,7 @@ impl Default for Timings {
     fn default() -> Timings {
         Timings {
             quiet_start: Duration::from_millis(500),
+            reading_environment: Duration::from_millis(1500),
             live_work_tick: Duration::from_secs(1),
             intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
         }
@@ -137,6 +144,10 @@ pub(crate) struct Starting {
     since: Option<f64>,
     /// Whether the start has run past its quiet half second, and says so.
     pub(crate) shown: bool,
+    /// When [`ConnectStage::ReadingEnvironment`] was first polled, on the app's clock.
+    reading_since: Option<f64>,
+    /// Whether reading the shell's environment has run past [`Timings::reading_environment`].
+    pub(crate) reading_shown: bool,
     /// How far it has come toward attaching.
     attaching: Attaching,
 }
@@ -147,6 +158,17 @@ impl Starting {
     pub(crate) fn shown() -> Starting {
         Starting {
             shown: true,
+            ..Starting::default()
+        }
+    }
+
+    /// A start whose shell environment read has run past [`Timings::reading_environment`].
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn reading_environment() -> Starting {
+        Starting {
+            stage: Some(ConnectStage::ReadingEnvironment),
+            shown: true,
+            reading_shown: true,
             ..Starting::default()
         }
     }
@@ -186,6 +208,10 @@ impl Window {
             StartEvent::ServerLog(log) => {
                 self.server_log = Some(log);
                 self.sync_notices();
+                return;
+            }
+            StartEvent::ShellEnvironment(outcome) => {
+                self.land_shell_environment(outcome);
                 return;
             }
             // What the Server says lands in the model however the window stands, and its first answer and Settings
@@ -228,7 +254,14 @@ impl Window {
                 if let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) =
                     &mut self.server
                 {
+                    let was_reading = starting.stage == Some(ConnectStage::ReadingEnvironment);
                     starting.stage = Some(stage);
+                    if (stage == ConnectStage::ReadingEnvironment && !was_reading)
+                        || stage != ConnectStage::ReadingEnvironment
+                    {
+                        starting.reading_since = None;
+                        starting.reading_shown = false;
+                    }
                     // A start that launches a Server asked for the instance it brings, whose answering tells the
                     // reader of no restart; one that finds a Server running brings one this window did not ask for.
                     if stage == ConnectStage::Starting {
@@ -241,6 +274,7 @@ impl Window {
             | StartEvent::Failed(_)
             | StartEvent::Running(_)
             | StartEvent::ServerLog(_)
+            | StartEvent::ShellEnvironment(_)
             | StartEvent::Handed(_) => {}
         }
     }
@@ -272,6 +306,8 @@ impl Window {
         {
             self.leave_session();
         }
+        self.notices
+            .withdraw_kind(&crate::notice_strip::StripNoticeKind::ShellEnvironment);
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -303,20 +339,51 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     let quiet = window.timings.quiet_start.as_secs_f64();
+    let reading_delay = window.timings.reading_environment.as_secs_f64();
     let ServerStanding::WholeWindow(WholeWindow::Starting(starting)) = &mut window.server else {
         return false;
     };
-    if starting.shown {
-        return false;
+    let mut changed = false;
+    let mut wake_in: Option<Duration> = None;
+    let mut schedule_wake = |remaining: f64| {
+        let remaining = Duration::from_secs_f64(remaining.max(0.0));
+        wake_in = Some(match wake_in {
+            Some(earlier) => earlier.min(remaining),
+            None => remaining,
+        });
+    };
+    if !starting.shown {
+        let since = *starting.since.get_or_insert(clock);
+        let waited = clock - since;
+        if waited >= quiet {
+            starting.shown = true;
+            changed = true;
+        } else {
+            schedule_wake(quiet - waited);
+        }
     }
-    let since = *starting.since.get_or_insert(clock);
-    let waited = clock - since;
-    if waited >= quiet {
-        starting.shown = true;
-        return true;
+    if starting.stage == Some(ConnectStage::ReadingEnvironment) {
+        if !starting.reading_shown {
+            let since = *starting.reading_since.get_or_insert(clock);
+            let waited = clock - since;
+            if waited >= reading_delay {
+                starting.reading_shown = true;
+                changed = true;
+            } else {
+                schedule_wake(reading_delay - waited);
+            }
+        }
+    } else {
+        starting.reading_since = None;
+        if starting.reading_shown {
+            starting.reading_shown = false;
+            changed = true;
+        }
     }
-    tx.wake_after(Duration::from_secs_f64(quiet - waited));
-    false
+    if let Some(delay) = wake_in {
+        tx.wake_after(delay);
+    }
+    changed
 }
 
 /// Draws `state`, which stands for the whole window beneath the band.
@@ -336,7 +403,7 @@ pub(crate) fn view(window: &Window, state: &WholeWindow, kit: &Kit) -> El {
                 return whole;
             }
             whole = whole.child(
-                text(starting_line(starting.stage))
+                text(starting_line(starting))
                     .key("starting")
                     .font(kit.ty.body)
                     .color(kit.c.text_muted),
@@ -462,17 +529,13 @@ pub(crate) fn does_not_last_words(platform: Platform, why: &DoesNotLast) -> (Str
     }
 }
 
-/// What the starting state says at `stage`. Every stage of a connect says the same; reading the shell's environment,
-/// a stage still to come, will say otherwise.
-fn starting_line(stage: Option<ConnectStage>) -> &'static str {
-    match stage {
-        None
-        | Some(
-            ConnectStage::Finding
-            | ConnectStage::ReadingEnvironment
-            | ConnectStage::Starting
-            | ConnectStage::Attaching,
-        ) => STARTING,
+/// What the starting state says: "Starting Shaman…", becoming "Reading your shell's environment…"
+/// once reading the shell's environment has run past [`Timings::reading_environment`].
+fn starting_line(starting: &Starting) -> &'static str {
+    if starting.stage == Some(ConnectStage::ReadingEnvironment) && starting.reading_shown {
+        READING_ENVIRONMENT
+    } else {
+        STARTING
     }
 }
 
@@ -734,6 +797,7 @@ mod tests {
         assert_eq!(starting(&rt).stage, None);
         for stage in [
             ConnectStage::Finding,
+            ConnectStage::ReadingEnvironment,
             ConnectStage::Starting,
             ConnectStage::Attaching,
         ] {
@@ -742,6 +806,50 @@ mod tests {
         }
         rt.frame(1.0);
         assert_eq!(text_of(&rt, "starting"), STARTING);
+    }
+
+    #[test]
+    fn reading_environment_names_the_read_once_it_has_run_one_and_a_half_seconds() {
+        let Opened { mut rt, .. } = opened();
+        land(&mut rt, StartEvent::Stage(ConnectStage::Finding));
+        rt.frame(0.2);
+        land(&mut rt, StartEvent::Stage(ConnectStage::ReadingEnvironment));
+        // Past the 0.5s quiet start, still under 1.5s of shell reading.
+        rt.frame(0.4);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+        // 1.49s into the shell read -> still "Starting Shaman…".
+        rt.frame(1.09);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+        // 1.50s into the shell read -> switches to "Reading your shell's environment…".
+        rt.frame(0.02);
+        assert_eq!(
+            text_of(&rt, "starting"),
+            "Reading your shell's environment…"
+        );
+        // Once the shell read finishes and the Server begins launching, it returns to "Starting Shaman…".
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+    }
+
+    #[test]
+    fn the_reading_environment_threshold_is_injectable_and_fast_reads_never_name_it() {
+        let Opened { mut rt, .. } = opened();
+        rt.state.timings.quiet_start = Duration::from_millis(100);
+        rt.state.timings.reading_environment = Duration::from_millis(300);
+        land(&mut rt, StartEvent::Stage(ConnectStage::ReadingEnvironment));
+        rt.frame(0.15);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+        // A fast read finishing before the injected threshold never names the shell read.
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
+        rt.frame(1.0);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+
+        // Entering ReadingEnvironment again times freshly from the injected threshold.
+        land(&mut rt, StartEvent::Stage(ConnectStage::ReadingEnvironment));
+        rt.frame(0.29);
+        assert_eq!(text_of(&rt, "starting"), STARTING);
+        rt.frame(0.02);
+        assert_eq!(text_of(&rt, "starting"), READING_ENVIRONMENT);
     }
 
     #[test]
@@ -1014,7 +1122,11 @@ mod tests {
         for said in causes
             .iter()
             .flat_map(|c| [cause(c, true), cause(c, false)])
-            .chain([START_FAILED.to_owned(), STARTING.to_owned()])
+            .chain([
+                START_FAILED.to_owned(),
+                STARTING.to_owned(),
+                READING_ENVIRONMENT.to_owned(),
+            ])
         {
             assert!(!said.to_lowercase().contains("version"), "{said}");
             for term in ["Server", "Channel", "Client"] {
@@ -1081,6 +1193,10 @@ mod tests {
         assert!(find(&rt, "whole-window").is_some());
         assert!(find(&rt, "starting").is_none());
         assert_eq!(text_of(&drawn("starting"), "starting"), STARTING);
+        assert_eq!(
+            text_of(&drawn("starting-reading-environment"), "starting"),
+            READING_ENVIRONMENT
+        );
         let rt = drawn("start-failed");
         assert_eq!(text_of(&rt, "failure-title"), START_FAILED);
         assert!(find(&rt, "failure-log").is_none());

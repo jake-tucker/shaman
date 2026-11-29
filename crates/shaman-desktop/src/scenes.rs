@@ -492,6 +492,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("starting", |w| {
         w.server = ServerStanding::WholeWindow(WholeWindow::Starting(Starting::shown()));
     }),
+    // Reading the shell's environment past 1.5 seconds.
+    ("starting-reading-environment", |w| {
+        w.server =
+            ServerStanding::WholeWindow(WholeWindow::Starting(Starting::reading_environment()));
+    }),
     ("start-failed", |w| {
         failed(w, Cause::Startup(StartupFailure::Exited), false);
     }),
@@ -618,6 +623,22 @@ pub(crate) const SCENES: &[Scene] = &[
                 snapshot,
             )),
             moment: crate::model::moment(),
+        });
+    }),
+    // Shell environment read fell back to the login shell alone (first grade).
+    ("notice-strip-shell-fallback", |w| {
+        working(w, Platform::current());
+        w.land_shell_environment(crate::shell_env::ShellEnvOutcome::FellShort {
+            grade: crate::shell_env::ShellEnvGrade::LoginFallback,
+            cause: crate::shell_env::ShellEnvCause::TimedOut,
+        });
+    }),
+    // Shell environment read failed completely (second grade).
+    ("notice-strip-shell-failed", |w| {
+        working(w, Platform::current());
+        w.land_shell_environment(crate::shell_env::ShellEnvOutcome::FellShort {
+            grade: crate::shell_env::ShellEnvGrade::Failed,
+            cause: crate::shell_env::ShellEnvCause::ShellNotSupported(Some("nushell".to_owned())),
         });
     }),
 ];

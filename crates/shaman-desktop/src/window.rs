@@ -104,6 +104,8 @@ pub(crate) struct Window {
     pub(crate) diffs: diff_sheet::DiffViews,
     /// The notice strip standing across the top of the main view beneath the band.
     pub(crate) notices: notice_strip::NoticeStrip,
+    /// Monotonic counter giving each shell-environment shortfall notice a fresh identity across starts.
+    pub(crate) shell_env_notices: u64,
     /// Where this Channel's `server.log` lives, once the run reports it.
     pub(crate) server_log: Option<PathBuf>,
 }
@@ -186,6 +188,7 @@ impl Window {
             counted: None,
             diffs: diff_sheet::DiffViews::default(),
             notices: notice_strip::NoticeStrip::default(),
+            shell_env_notices: 0,
             server_log: None,
         }
     }

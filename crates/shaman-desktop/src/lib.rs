@@ -53,6 +53,8 @@ mod scenes;
 mod served;
 mod sessions;
 #[doc(hidden)]
+pub mod shell_env;
+#[doc(hidden)]
 pub mod start;
 #[cfg(test)]
 mod testing;
@@ -168,7 +170,10 @@ fn start_config(
     let executable = executable?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
-    Ok(StartConfig::new(client, carried))
+    let config = StartConfig::new(client, carried);
+    #[cfg(unix)]
+    let config = config.with_shell_env(shell_env::ShellEnvConfig::system());
+    Ok(config)
 }
 
 /// Where the app's own executable is, through any link it was launched by.

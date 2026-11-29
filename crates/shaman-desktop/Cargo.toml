@@ -35,9 +35,14 @@ tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
 # Resolves the path the app runs from, and its user's temporary directory, as the root package resolves a path,
 # naming a Windows path as it was named rather than as a verbatim `\\?\` one.
 dunce = "1.0.5"
+# Logs the shell environment read's outcome, timing, exit status and stderr head (never a value).
+tracing = "0.1"
+# Fresh random marks for each shell environment read (and test ids).
+uuid = { version = "1.18.1", features = ["v4"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# `statfs`, which says where the volume holding the app is mounted, to ask Disk Arbitration whether it is a disk image.
+[target.'cfg(unix)'.dependencies]
+# On macOS: `statfs` for Disk Arbitration. On macOS and Linux: `setsid`, `kill`, `getpwuid_r` and `geteuid` for reading
+# the user's shell environment before starting a Server.
 libc = "0.2"
 
 [dev-dependencies]
@@ -58,7 +63,6 @@ tempfile = "3.21.0"
 shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
 # An event handed the window as the runtime would hand it, and the replies the window made, read with no runtime.
 shaman-client-runtime = { path = "../shaman-client-runtime", features = ["test-support"] }
-uuid = "1.18.1"
 # `SessionSubscription::fed_by` and a stream that fails past mending, which the run's own tests hand its runtime.
 shaman-client = { path = "../shaman-client", features = ["test-support"] }
 # What the Server-backed tests' scripted Provider streams its events as.
