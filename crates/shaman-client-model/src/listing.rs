@@ -67,14 +67,15 @@ impl SessionListScope {
     }
 }
 
-/// Which surface a Session listing answers. Both list Sessions at once — the
-/// Session picker over the main view and the Sidebar beside it — so every
-/// request names its own, and neither can take the other's reply for one of
-/// its own.
+/// Which surface a Session listing answers. The Session picker over the main
+/// view, the Sidebar beside it, and the model's whole-catalog notification
+/// tracker can each list Sessions at once, so every request names its own, and
+/// none can take another's reply for one of its own.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SessionListSurface {
     SessionPicker,
     Sidebar,
+    Notifications,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -637,6 +638,25 @@ impl SessionListing {
         is_current
     }
 
+    /// Takes a fresh listing after an Origin outage (Server restart, reattach,
+    /// or Remote recovery) as the whole truth, without merging pre-outage
+    /// pending-intervention revisions that may not survive a Server stop.
+    pub(crate) fn load_authoritative(
+        &mut self,
+        request: &SessionListRequest,
+        mut sessions: Vec<SessionListItem>,
+    ) -> bool {
+        let is_current = request.outlook() == &self.outlook;
+        let Some(origin) = self.awaited_origin_mut(request) else {
+            return false;
+        };
+        Self::order(&mut sessions);
+        origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
+        origin.loading = false;
+        origin.pending_request = None;
+        is_current
+    }
+
     /// Whether a reply the server sent would move anything this listing holds.
     /// A catch-up after a change the client had already taken in place is
     /// answered with the listing already drawn, and an idle TUI must not pay a
@@ -1042,6 +1062,14 @@ impl SessionListing {
     pub fn sessions(&self) -> &[ListedSession] {
         self.current_origin()
             .map_or(&[], |origin| origin.sessions.as_slice())
+    }
+
+    /// Rows held for `origin`, regardless of which Origin the listing is
+    /// currently turned toward.
+    pub fn sessions_for(&self, origin: &Outlook) -> &[ListedSession] {
+        self.origins
+            .get(origin)
+            .map_or(&[], |listing| listing.sessions.as_slice())
     }
 
     /// Rows held for the named Origins, in Origin order. Surfaces merging

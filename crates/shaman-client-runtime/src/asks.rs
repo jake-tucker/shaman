@@ -423,6 +423,10 @@ pub struct Wants {
     /// When the Subagent tree still arriving is to say so, answered with
     /// [`crate::RuntimeEvent::TreeLoadingDelayElapsed`].
     pub tree_loading: Option<Instant>,
+    /// When the earliest held outcome Notification (`Failed` or `Finished`) is
+    /// due to fire, answered with
+    /// [`crate::RuntimeEvent::NotificationHoldElapsed`].
+    pub notification_hold: Option<Instant>,
     /// Whether anything the Client shows moves of its own accord, which a
     /// [`crate::RuntimeEvent::Tick`] answers each period while it does.
     pub ticking: bool,

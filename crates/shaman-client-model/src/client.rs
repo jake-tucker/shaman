@@ -24,8 +24,10 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::Keys,
+    listing::SessionListRequest,
     moves::MovesInFlight,
     notice::ModelNotices,
+    notifications::{NotificationChange, Notifications},
     remotes::{
         KnownRemotes, OutlookRemoved, OutlookRenamed, RemoteRenames, removed_from_this_machine,
     },
@@ -169,6 +171,9 @@ pub struct ClientModel {
     pub(crate) directory_browser: DirectoryBrowser,
     /// Shared Notices raised by the model about Shaman's own behavior.
     notices: ModelNotices,
+    /// Which top-level Sessions call a reader who is not looking, with the
+    /// model's whole-Server Session listing(s).
+    notifications: Notifications,
     /// Whether this machine's own Server has been onboarded, as its health and
     /// lifecycle stream last reported.
     local_onboarded: Option<bool>,
@@ -206,7 +211,7 @@ impl ClientModel {
             pinned_settings: Vec::new(),
             views: HashMap::new(),
             transcript_plan: TranscriptPlanner::default(),
-            sidebar: SidebarListing::new(current_workspace),
+            sidebar: SidebarListing::new(current_workspace.clone()),
             drafts: Drafts::default(),
             submissions: Submissions::default(),
             selections: AgentSelections::default(),
@@ -227,6 +232,7 @@ impl ClientModel {
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
             notices: ModelNotices::default(),
+            notifications: Notifications::new(current_workspace),
             local_onboarded: None,
         }
     }
@@ -374,13 +380,15 @@ impl ClientModel {
             self.settle_remote_failure(message);
         }
         for name in &changed.removed {
-            self.purge_removed_origin(&Outlook::Remote(name.clone()));
+            applied
+                .notifications
+                .extend(self.purge_removed_origin(&Outlook::Remote(name.clone())));
         }
         let renames = RemoteRenames::from_renamed(&changed.renamed);
         if !renames.is_empty() {
             let previous_outlook = self.outlook.clone();
             let outlook_moved = renames.renamed_origin(&previous_outlook).is_some();
-            self.rename_origins(&renames);
+            applied.notifications.extend(self.rename_origins(&renames));
             if outlook_moved {
                 changed.outlook_renamed = Some(OutlookRenamed {
                     from: previous_outlook,
@@ -390,12 +398,17 @@ impl ClientModel {
                 });
             }
         }
+        applied.notifications.extend(
+            self.notifications
+                .reconcile_known_remotes(self.remotes.listed()),
+        );
         applied.remotes = Some(changed);
         applied
     }
 
-    /// Purges every model store entry belonging to a removed Remote.
-    fn purge_removed_origin(&mut self, origin: &Outlook) {
+    /// Purges every model store entry belonging to a removed Remote, returning
+    /// any Notification withdrawals owed for that Remote's Sessions.
+    fn purge_removed_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
         self.sidebar.end_origin(origin);
         self.landing.forget(origin);
         self.forget_checkouts_and_paths(origin);
@@ -420,13 +433,14 @@ impl ClientModel {
         self.subagent_picker.forget_origin(origin);
         self.aside_focus.forget_origin(origin);
         self.reconcile_subagent_picker();
+        self.notifications.purge_origin(origin)
     }
 
     /// Re-keys every model state held under renamed Remotes in one atomic
     /// pass, preserving the Outlook, Landing memories, open Session, drafts,
     /// submissions, views, selections, moves, recovery state, Checkout States,
-    /// and Sidebar listing in place.
-    fn rename_origins(&mut self, renames: &RemoteRenames) {
+    /// Sidebar listing, and Notifications in place.
+    fn rename_origins(&mut self, renames: &RemoteRenames) -> Vec<NotificationChange> {
         renames.apply_origin(&mut self.outlook);
         self.connection.rename_origins(renames);
         self.open.rename_origins(renames);
@@ -451,6 +465,7 @@ impl ClientModel {
         self.subagent_tree.rename_origins(renames);
         self.subagent_picker.rename_origins(renames);
         self.aside_focus.rename_origins(renames);
+        self.notifications.rename_origins(renames)
     }
 
     /// The listing the Sidebar draws.
@@ -503,6 +518,57 @@ impl ClientModel {
     /// Shared Notices raised by the model, to dismiss one or withdraw one.
     pub fn notices_mut(&mut self) -> &mut ModelNotices {
         &mut self.notices
+    }
+
+    /// The model's notification decision state and whole-Server catalog.
+    pub fn notifications(&self) -> &Notifications {
+        &self.notifications
+    }
+
+    /// The model's notification decision state, to configure or drain.
+    pub(crate) fn notifications_mut(&mut self) -> &mut Notifications {
+        &mut self.notifications
+    }
+
+    /// Sets how long outcome Notifications (`Failed` and `Finished`) are held
+    /// before raising so another Client's Viewed report can land first.
+    pub fn set_notification_hold_delay(&mut self, delay: Duration) {
+        self.notifications.set_outcome_hold_delay(delay);
+    }
+
+    /// Asks the model to hold every paired Remote's catalog (or stops asking):
+    /// the desktop app turns this on while it runs, and the TUI leaves it off.
+    /// Turning it on queues initial listing requests for any already-known
+    /// non-Revoked Remotes not yet loaded.
+    pub fn hold_paired_remote_catalogs(&mut self, hold: bool) {
+        let listed = self.remotes.listed().to_vec();
+        self.notifications
+            .set_hold_paired_remote_catalogs(hold, &listed);
+    }
+
+    /// Remote catalog streams the runtime should keep open for notifications:
+    /// empty until [`Self::hold_paired_remote_catalogs`] is enabled, and then
+    /// every paired non-Revoked Remote.
+    pub fn notification_catalog_origins(&self) -> HashSet<Outlook> {
+        self.notifications.catalog_origins(self.remotes.listed())
+    }
+
+    /// Hands over every pending `ListSessions` ask queued for the model's
+    /// whole-Server catalog (`SessionListSurface::Notifications`), once each.
+    pub fn take_notification_listing_requests(&mut self) -> Vec<SessionListRequest> {
+        self.notifications.take_listing_requests()
+    }
+
+    /// Earliest deadline at which a held outcome Notification is due to fire,
+    /// or `None` when no outcome is held.
+    pub fn next_notification_deadline(&self) -> Option<Instant> {
+        self.notifications.next_deadline()
+    }
+
+    /// Withdraws every currently standing Notification and drops all held
+    /// outcomes (for example, when the desktop app quits).
+    pub fn withdraw_all_notifications(&mut self) -> Vec<NotificationChange> {
+        self.notifications.withdraw_all()
     }
 
     /// Records a Notice when turning the Outlook demoted Attachment labels in
@@ -572,9 +638,12 @@ impl ClientModel {
     /// Takes a freshly pushed effective-settings snapshot as the whole truth
     /// about what every Setting is worth, which is what makes an edit's round
     /// trip — and not the keystroke that started it — move what a Setting
-    /// governs. Answers the problems the Server found in its configuration,
-    /// which are the reader's to be told of.
-    pub(crate) fn take_settings(&mut self, snapshot: SettingsSnapshot) -> Vec<SettingsDiagnostic> {
+    /// governs. Answers the problems the Server found in its configuration and
+    /// any Notification withdrawals owed by `notifications.events` narrowing.
+    pub(crate) fn take_settings(
+        &mut self,
+        snapshot: SettingsSnapshot,
+    ) -> (Vec<SettingsDiagnostic>, Vec<NotificationChange>) {
         // Session views already open keep the posture they opened at: a
         // default is what a view starts from, not something that reaches back
         // and moves what the reader is looking at. An Active Command no longer
@@ -593,7 +662,10 @@ impl ClientModel {
                 view.clear_automatic_promotions();
             }
         }
-        snapshot.diagnostics
+        let withdrawals = self
+            .notifications
+            .reconcile_setting(self.settings.notifications.events);
+        (snapshot.diagnostics, withdrawals)
     }
 
     /// The Session view `session` names, where this Client holds one.
@@ -721,6 +793,9 @@ impl ClientModel {
     /// Leaves the Session the main view had open, and answers whether there
     /// was one.
     pub(crate) fn leave_route(&mut self) -> bool {
+        if let Some(left) = self.open.route().cloned() {
+            self.notifications.on_leave_session(&left);
+        }
         self.clear_file_change_diffs();
         self.approvals.close();
         self.intervention_armed_until = None;

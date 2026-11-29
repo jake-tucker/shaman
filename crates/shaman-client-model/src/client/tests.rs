@@ -413,7 +413,7 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
         message: "unknown key".to_owned(),
     });
 
-    let diagnostics = model.take_settings(snapshot);
+    let (diagnostics, _) = model.take_settings(snapshot);
 
     assert!(model.settings_received());
     assert_eq!(model.settings().transcript.groups, GroupPosture::Off);

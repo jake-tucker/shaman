@@ -51,8 +51,8 @@ use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
     CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, MoveDestination,
     MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
-    SessionErrorCode, SessionReference, SessionSnapshot, SettingsDiagnostic, TurnId,
-    UpdateAgentSelectionRequest,
+    SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot, SettingsDiagnostic,
+    TurnId, UpdateAgentSelectionRequest,
 };
 
 use crate::{
@@ -65,6 +65,8 @@ use crate::{
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::{DiffLayout, FileChangeDiffFailure, FileChangeDiffRequest},
     keys::{Interrupted, Moment, QueuedPromptStep},
+    listing::SessionListRequest,
+    notifications::NotificationChange,
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
     submission::{
         CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
@@ -109,6 +111,26 @@ pub enum ClientEvent {
     },
     /// The quiet time of the Subagent tree still arriving may have ended.
     TreeLoadingDelayElapsed,
+    /// The Client gained or lost the reader's attention (for example, window
+    /// focus): gaining attention with a Session open withdraws any standing
+    /// Notification that would open that Session.
+    AttentionChanged(bool),
+    /// The hold on a pending outcome Notification (`Failed` or `Finished`) may
+    /// have elapsed at the moment given.
+    NotificationHoldElapsed(Moment),
+    /// A whole-Server Session listing answered a request of the model's
+    /// notification catalog (`SessionListSurface::Notifications`).
+    SessionsListed {
+        request: SessionListRequest,
+        sessions: Vec<SessionListItem>,
+        moment: Moment,
+    },
+    /// A whole-Server Session listing asked for by the model's notification
+    /// catalog failed.
+    SessionListingFailed {
+        request: SessionListRequest,
+        error: String,
+    },
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -568,6 +590,10 @@ pub struct Applied {
     /// Whether this event restored an awaited queued-Prompt edit into the
     /// open Session's composer once the Server confirmed cancellation.
     pub edited_prompt: bool,
+    /// Typed Notification calls raised (replacing any earlier call for that
+    /// top-level Session) and standing Notifications withdrawn by this event.
+    /// The TUI ignores these.
+    pub notifications: Vec<NotificationChange>,
 }
 
 /// What an event that may end the open Session came to: the Session it
@@ -640,7 +666,15 @@ impl ClientModel {
             ClientEvent::Reader(act) => self.apply_act(act),
             ClientEvent::Tick(moment) => {
                 self.take_tick(moment);
-                Applied::default()
+                let open_route = self.open().route().cloned();
+                let setting = self.settings().notifications.events;
+                let notifications =
+                    self.notifications_mut()
+                        .flush_held(moment.now, open_route.as_ref(), setting);
+                Applied {
+                    notifications,
+                    ..Applied::default()
+                }
             }
             ClientEvent::Session { event, moment } => {
                 let released = self
@@ -665,12 +699,25 @@ impl ClientModel {
                 } else {
                     Vec::new()
                 };
-                Applied {
+                let hydrated = taken.hydrated.is_some();
+                let mut applied = Applied {
                     released,
                     file_change_diffs,
                     edited_prompt,
                     ..Applied::landed(taken)
+                };
+                if let ClientTransition::ViewSession(ref session) = applied.transition
+                    && !self.notifications().has_attention()
+                    && self.open().route() == Some(session)
+                {
+                    self.notifications_mut().note_own_unfocused_view(session);
                 }
+                if hydrated && let Some(open) = self.open().route().cloned() {
+                    applied
+                        .notifications
+                        .extend(self.notifications_mut().on_open_session(&open, None));
+                }
+                applied
             }
             ClientEvent::SessionAttached { snapshot, moment } => {
                 let released = self.provisional().cloned();
@@ -684,12 +731,25 @@ impl ClientModel {
                 } else {
                     Vec::new()
                 };
-                Applied {
+                let hydrated = taken.hydrated.is_some();
+                let mut applied = Applied {
                     released: released.filter(|_| self.provisional().is_none()),
                     file_change_diffs,
                     edited_prompt,
                     ..Applied::landed(taken)
+                };
+                if let ClientTransition::ViewSession(ref session) = applied.transition
+                    && !self.notifications().has_attention()
+                    && self.open().route() == Some(session)
+                {
+                    self.notifications_mut().note_own_unfocused_view(session);
                 }
+                if hydrated && let Some(open) = self.open().route().cloned() {
+                    applied
+                        .notifications
+                        .extend(self.notifications_mut().on_open_session(&open, None));
+                }
+                applied
             }
             ClientEvent::SessionAttachFailed(failure) => {
                 let mut applied = Applied::default();
@@ -706,6 +766,50 @@ impl ClientModel {
                 Applied::default()
             }
             ClientEvent::TreeLoadingDelayElapsed => Applied::default(),
+            ClientEvent::AttentionChanged(has_attention) => {
+                let open_route = self.open().route().cloned();
+                let notifications = self
+                    .notifications_mut()
+                    .set_attention(has_attention, open_route.as_ref());
+                Applied {
+                    notifications,
+                    ..Applied::default()
+                }
+            }
+            ClientEvent::NotificationHoldElapsed(moment) => {
+                let open_route = self.open().route().cloned();
+                let setting = self.settings().notifications.events;
+                let notifications =
+                    self.notifications_mut()
+                        .flush_held(moment.now, open_route.as_ref(), setting);
+                Applied {
+                    notifications,
+                    ..Applied::default()
+                }
+            }
+            ClientEvent::SessionsListed {
+                request,
+                sessions,
+                moment,
+            } => {
+                let open_route = self.open().route().cloned();
+                let setting = self.settings().notifications.events;
+                let notifications = self.notifications_mut().take_sessions_listed(
+                    &request,
+                    sessions,
+                    open_route.as_ref(),
+                    setting,
+                    moment.now,
+                );
+                Applied {
+                    notifications,
+                    ..Applied::default()
+                }
+            }
+            ClientEvent::SessionListingFailed { request, error } => {
+                self.notifications_mut().fail_listing(&request, error);
+                Applied::default()
+            }
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.
             ClientEvent::Lifecycle { event, moment } => {
@@ -715,7 +819,7 @@ impl ClientModel {
                 }
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 self.take_workspace_news(&Outlook::Local, &event);
-                let news = self.take_lifecycle_event(&event);
+                let news = self.take_lifecycle_event(&event, moment.now);
                 self.settle_composer_mode(moment);
                 self.reconcile_approvals();
                 news
@@ -733,11 +837,12 @@ impl ClientModel {
                 news
             }
             ClientEvent::SettingsReported(snapshot) => {
-                let diagnostics = self.take_settings(*snapshot);
+                let (diagnostics, notifications) = self.take_settings(*snapshot);
                 self.notices_mut()
                     .receive_settings_diagnostics(&diagnostics);
                 Applied {
                     diagnostics: Some(diagnostics),
+                    notifications,
                     ..Applied::default()
                 }
             }
@@ -752,7 +857,11 @@ impl ClientModel {
             ClientEvent::PairingEnded(origin) => {
                 self.forget_checkouts_and_paths(&origin);
                 self.end_pairing(&origin);
-                Applied::default()
+                let notifications = self.notifications_mut().purge_origin(&origin);
+                Applied {
+                    notifications,
+                    ..Applied::default()
+                }
             }
             ClientEvent::RemoteLeft { origin, message } => {
                 let (left, released) = self.leave_remote(&origin, &message);
@@ -818,10 +927,17 @@ impl ClientModel {
                 self.note_open_snapshot_for_subagents();
                 self.reconcile_approvals();
                 let transition = self.send_held_interrupt(claim.as_ref());
+                let notifications = self
+                    .open()
+                    .route()
+                    .cloned()
+                    .map(|open| self.notifications_mut().on_open_session(&open, None))
+                    .unwrap_or_default();
                 Applied {
                     transition,
                     released: claim,
                     taken: Some(taken),
+                    notifications,
                     ..Applied::default()
                 }
             }
@@ -1032,8 +1148,15 @@ impl ClientModel {
                 }
             }
             ReaderAct::OpenSession(target, moment) => {
+                let previous = self.open().route().cloned();
+                let notifications = self
+                    .notifications_mut()
+                    .on_open_session(&target, previous.as_ref());
                 self.note_subagent_tree_opened(&target, moment.now);
-                Applied::releasing(self.open_session(target, moment.now))
+                Applied {
+                    notifications,
+                    ..Applied::releasing(self.open_session(target, moment.now))
+                }
             }
             ReaderAct::TurnOutlook(outlook) => {
                 self.subagent_picker.close();

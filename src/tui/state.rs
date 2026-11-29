@@ -5576,6 +5576,7 @@ impl Application {
                         .model
                         .sidebar_mut()
                         .load_everywhere_remotes(request, remotes.clone()),
+                    SessionListSurface::Notifications => None,
                 };
                 if requests.is_some() {
                     self.state.know_remote_icons(&remotes);
@@ -5602,6 +5603,7 @@ impl Application {
                             .sidebar_mut()
                             .fail_everywhere_remotes(request, error);
                     }
+                    SessionListSurface::Notifications => {}
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6115,6 +6117,7 @@ impl Application {
                             open.as_ref(),
                         );
                     }
+                    SessionListSurface::Notifications => {}
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -6126,6 +6129,7 @@ impl Application {
                     SessionListSurface::Sidebar => {
                         self.state.model.sidebar_mut().fail_listing(&request, error)
                     }
+                    SessionListSurface::Notifications => {}
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -12355,6 +12359,7 @@ impl Application {
                 .model
                 .sidebar()
                 .accepts_everywhere_remotes(request),
+            SessionListSurface::Notifications => false,
         }
     }
 
@@ -12377,6 +12382,7 @@ impl Application {
                 self.state.session_picker.would_move(request, sessions)
             }
             SessionListSurface::Sidebar => self.state.model.sidebar().would_move(request, sessions),
+            SessionListSurface::Notifications => false,
         }
     }
 
@@ -12387,6 +12393,7 @@ impl Application {
         match request.surface() {
             SessionListSurface::SessionPicker => self.state.session_picker.awaits_listing(request),
             SessionListSurface::Sidebar => self.state.model.sidebar().listing().awaits(request),
+            SessionListSurface::Notifications => false,
         }
     }
 

@@ -135,6 +135,7 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
             ClientEvent::SubagentTree { through, event }
         }
         RuntimeEvent::TreeLoadingDelayElapsed => ClientEvent::TreeLoadingDelayElapsed,
+        RuntimeEvent::NotificationHoldElapsed => ClientEvent::NotificationHoldElapsed(moment),
         other => return Err(other),
     })
 }

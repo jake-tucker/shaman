@@ -68,7 +68,7 @@ impl ClientModel {
     }
 
     /// Takes an event of the Client's own Server's lifecycle stream.
-    pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent) -> Applied {
+    pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent, now: Instant) -> Applied {
         // The Remotes are the Client's own Server's to say, whichever
         // Outlook is turned to, and what they changed is the Client's to
         // carry out.
@@ -79,14 +79,27 @@ impl ClientModel {
         self.take_departure(&Outlook::Local, event);
         self.take_server_loss(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
-        // what the Sidebar lists of it, which the Sidebar takes itself.
-        if self.outlook != Outlook::Local
+        // what the Sidebar lists of it and what Notifications track of its
+        // whole catalog.
+        let mut news = if self.outlook != Outlook::Local
             && (event.moves_the_session_catalog()
                 || matches!(event, ManagedEvent::SkillCatalogUpdated(_)))
         {
-            return Applied::default();
-        }
-        self.take_news(&Outlook::Local, event)
+            Applied::default()
+        } else {
+            self.take_news(&Outlook::Local, event)
+        };
+        let open_route = self.open.route().cloned();
+        let setting = self.settings.notifications.events;
+        news.notifications
+            .extend(self.notifications_mut().take_origin_event(
+                &Outlook::Local,
+                event,
+                open_route.as_ref(),
+                setting,
+                now,
+            ));
+        news
     }
 
     /// Takes an event of `origin`'s catalog stream.
@@ -96,6 +109,7 @@ impl ClientModel {
         event: &ManagedEvent,
         now: Instant,
     ) -> Applied {
+        let mut notifications = Vec::new();
         match event {
             // A change passed over is the Origin's own news, whichever Outlook
             // the reader is turned toward.
@@ -117,12 +131,33 @@ impl ClientModel {
             // say.
             ManagedEvent::RemoteRemoved => {
                 self.end_recovery(origin);
-                return Applied::default();
+                let open_route = self.open.route().cloned();
+                let setting = self.settings.notifications.events;
+                notifications.extend(self.notifications_mut().take_origin_event(
+                    origin,
+                    event,
+                    open_route.as_ref(),
+                    setting,
+                    now,
+                ));
+                return Applied {
+                    notifications,
+                    ..Applied::default()
+                };
             }
             _ => {}
         }
         self.take_departure(origin, event);
         self.take_server_loss(origin, event);
+        let open_route = self.open.route().cloned();
+        let setting = self.settings.notifications.events;
+        notifications.extend(self.notifications_mut().take_origin_event(
+            origin,
+            event,
+            open_route.as_ref(),
+            setting,
+            now,
+        ));
         // Reachability is the Origin's own, whether or not the Outlook is
         // turned toward it: a Remote that stops answering blocks what goes to
         // that Remote and nothing else.
@@ -165,6 +200,7 @@ impl ClientModel {
             return Applied {
                 reattach,
                 file_change_diffs,
+                notifications,
                 ..Applied::default()
             };
         }
@@ -172,6 +208,7 @@ impl ClientModel {
             return Applied {
                 reattach,
                 file_change_diffs,
+                notifications,
                 ..Applied::default()
             };
         }
@@ -180,6 +217,7 @@ impl ClientModel {
             applied.reattach = reattach;
         }
         applied.file_change_diffs.extend(file_change_diffs);
+        applied.notifications.extend(notifications);
         applied
     }
 
@@ -282,9 +320,10 @@ impl ClientModel {
                 }
             }
             ManagedEvent::SettingsSnapshot(snapshot) => {
-                let diagnostics = self.take_settings(snapshot.clone());
+                let (diagnostics, withdrawals) = self.take_settings(snapshot.clone());
                 self.notices.receive_settings_diagnostics(&diagnostics);
                 news.diagnostics = Some(diagnostics);
+                news.notifications.extend(withdrawals);
                 news.file_change_diffs = self.reconcile_file_change_diffs();
             }
             ManagedEvent::SessionDeleted(deleted) => {

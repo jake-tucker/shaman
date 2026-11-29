@@ -278,6 +278,8 @@ pub enum RuntimeEvent {
     OpeningLoadingDelayElapsed,
     /// The Subagent tree still arriving is to say so.
     TreeLoadingDelayElapsed,
+    /// A held outcome Notification's hold window has elapsed.
+    NotificationHoldElapsed,
     /// A period of what moves of its own accord has passed.
     Tick,
     /// What a Server listed of a directory the Directory Browser opened.

@@ -464,6 +464,7 @@ impl RunLoop {
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
+            notification_hold: None,
             ticking: application.wants_spinner(),
         };
         let reply = Reply::asking(whereabouts_of(application), after_frame).wanting(wants);
@@ -1367,6 +1368,7 @@ impl RunLoop {
             // The frame reads Loading off the presentation clock, so the
             // wakeup only has to draw it.
             RuntimeEvent::TreeLoadingDelayElapsed => self.needs_redraw = true,
+            RuntimeEvent::NotificationHoldElapsed => {}
             RuntimeEvent::Tick => {
                 self.needs_redraw = true;
                 let transition = self

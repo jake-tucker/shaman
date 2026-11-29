@@ -83,6 +83,8 @@ pub struct Runtime<C: Client> {
     opening_loading: Option<(Instant, Pin<Box<Sleep>>)>,
     /// The Subagent tree's one-shot quiet-period wakeup, with its deadline.
     tree_loading: Option<(Instant, Pin<Box<Sleep>>)>,
+    /// The earliest held outcome Notification's one-shot wakeup, with its deadline.
+    notification_hold: Option<(Instant, Pin<Box<Sleep>>)>,
     /// Armed only while the Client is ticking, so a Client still costs no
     /// wakeups (ADR 0009). Re-armed on every fire.
     tick: Option<Pin<Box<Sleep>>>,
@@ -186,6 +188,7 @@ enum Source<C: Client> {
     Grace(Outlook),
     OpeningLoading,
     TreeLoading,
+    NotificationHold,
     Tick,
     Session(Option<Result<SessionEvent, SessionStreamError>>),
     Arrival(Option<Arrival>),
@@ -221,6 +224,7 @@ impl<C: Client> Runtime<C> {
             grace: Vec::new(),
             opening_loading: None,
             tree_loading: None,
+            notification_hold: None,
             tick: None,
             taking: Taking::default(),
             answering: None,
@@ -276,6 +280,7 @@ impl<C: Client> Runtime<C> {
                 outlook = wait_for_reconnect_grace(&mut self.grace) => Source::Grace(outlook),
                 () = wait_for_deadline(&mut self.opening_loading) => Source::OpeningLoading,
                 () = wait_for_deadline(&mut self.tree_loading) => Source::TreeLoading,
+                () = wait_for_deadline(&mut self.notification_hold) => Source::NotificationHold,
                 () = wait_for_tick(&mut self.tick) => Source::Tick,
                 event = next_session_event(&mut self.tasks.subscription) => Source::Session(event),
                 arrival = self.arrived.recv() => Source::Arrival(arrival),
@@ -592,6 +597,7 @@ impl<C: Client> Runtime<C> {
         );
         sync_deadline(&mut self.opening_loading, wants.opening_loading);
         sync_deadline(&mut self.tree_loading, wants.tree_loading);
+        sync_deadline(&mut self.notification_hold, wants.notification_hold);
         if !wants.ticking {
             self.tick = None;
         } else if self.tick.is_none() {
@@ -621,6 +627,10 @@ impl<C: Client> Runtime<C> {
             Source::TreeLoading => {
                 self.tree_loading = None;
                 Some(Event::Runtime(RuntimeEvent::TreeLoadingDelayElapsed))
+            }
+            Source::NotificationHold => {
+                self.notification_hold = None;
+                Some(Event::Runtime(RuntimeEvent::NotificationHoldElapsed))
             }
             Source::Tick => {
                 self.tick = Some(Box::pin(tokio::time::sleep(self.timings.tick)));

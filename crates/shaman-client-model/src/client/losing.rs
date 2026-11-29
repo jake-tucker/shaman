@@ -86,6 +86,7 @@ impl ClientModel {
         loss.away = true;
         loss.unjudged.extend(cut_off);
         self.submissions.note_server_gone(&Outlook::Local);
+        self.notifications_mut().note_own_server_lost();
     }
 
     /// Notes that this Client lost its own Server, with whatever was in

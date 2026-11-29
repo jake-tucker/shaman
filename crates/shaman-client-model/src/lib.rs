@@ -75,6 +75,7 @@ pub mod matching;
 pub mod metrics;
 pub mod moves;
 pub mod notice;
+pub mod notifications;
 pub mod promotion;
 pub mod remotes;
 pub mod session;
