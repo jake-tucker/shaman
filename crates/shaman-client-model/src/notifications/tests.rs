@@ -2189,3 +2189,345 @@ fn pairing_ended_and_catalog_reconcile_deletion_withdraw_standing_notifications(
         ))]
     );
 }
+
+#[test]
+fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_or_is_suppressed() {
+    let now = start();
+    let case1_id = SessionId::new();
+    let case1_sub = SessionId::new();
+    let case2_id = SessionId::new();
+    let case2_sub = SessionId::new();
+    let mut model = connected_model(
+        vec![
+            summary(case1_id, "Case 1", "app"),
+            summary(case2_id, "Case 2", "app"),
+        ],
+        now,
+    );
+
+    // Case 1: Subagent owes Approval (`prev_owed = true`), then parent Turn fails
+    // and replaces standing Notification with `Failed`.
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: case1_id,
+            inputs: SessionStandingInputs {
+                subagent_interventions: vec![SubagentInterventions {
+                    session_id: case1_sub,
+                    via_session_id: case1_sub,
+                    revision: SessionRevision(1),
+                    pending_questionnaires: Vec::new(),
+                    submitting_questionnaires: Vec::new(),
+                    pending_approvals: vec![ApprovalId::new()],
+                    submitting_approvals: Vec::new(),
+                }],
+                ..SessionStandingInputs::default()
+            },
+        }),
+        now,
+    );
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: case1_id,
+            inputs: SessionStandingInputs {
+                subagent_interventions: vec![SubagentInterventions {
+                    session_id: case1_sub,
+                    via_session_id: case1_sub,
+                    revision: SessionRevision(1),
+                    pending_questionnaires: Vec::new(),
+                    submitting_questionnaires: Vec::new(),
+                    pending_approvals: vec![ApprovalId::new()],
+                    submitting_approvals: Vec::new(),
+                }],
+                latest_turn: Some(LatestTurnStatus {
+                    status: TurnStatus::Failed,
+                    settled_at: Some(SessionTimestamp(20)),
+                }),
+                ..SessionStandingInputs::default()
+            },
+        }),
+        now,
+    );
+
+    // Case 2: `case2_id` settles `Failed` (`prev_owed = false`) while `case2_sub`
+    // is open and focused.
+    act(
+        &mut model,
+        ReaderAct::OpenSession(local_ref(case2_sub), moment_at(now)),
+    );
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: case2_id,
+            inputs: SessionStandingInputs {
+                latest_turn: Some(LatestTurnStatus {
+                    status: TurnStatus::Failed,
+                    settled_at: Some(SessionTimestamp(20)),
+                }),
+                ..SessionStandingInputs::default()
+            },
+        }),
+        now,
+    );
+    assert_eq!(flush(&mut model, now + HOLD).len(), 2);
+    assert_eq!(
+        model
+            .notifications()
+            .standing_for(&local_ref(case1_id))
+            .unwrap()
+            .kind,
+        NotificationKind::Failed
+    );
+    assert_eq!(
+        model
+            .notifications()
+            .standing_for(&local_ref(case2_id))
+            .unwrap()
+            .kind,
+        NotificationKind::Failed
+    );
+
+    // Outage and reattach.
+    lifecycle(
+        &mut model,
+        ManagedEvent::Recovering(recovering(1)),
+        now + HOLD,
+    );
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+        now + HOLD,
+    );
+
+    // Reconciled listing:
+    // - Case 1: Subagent Approval was answered (`owes_now = false`) AND another
+    //   Client Viewed `case1_id` (`viewed_at = 30 >= 20`).
+    // - Case 2: Another Client Viewed `case2_id` (`viewed_at = 30 >= 20`) AND
+    //   `case2_sub` newly owes an Approval (suppressed because `case2_sub` is open & focused).
+    let mut c1_after = summary(case1_id, "Case 1", "app");
+    c1_after.standing_inputs.latest_turn = Some(LatestTurnStatus {
+        status: TurnStatus::Failed,
+        settled_at: Some(SessionTimestamp(20)),
+    });
+    c1_after.standing_inputs.viewed_at = Some(SessionTimestamp(30));
+
+    let mut c2_after = summary(case2_id, "Case 2", "app");
+    c2_after.standing_inputs.latest_turn = Some(LatestTurnStatus {
+        status: TurnStatus::Failed,
+        settled_at: Some(SessionTimestamp(20)),
+    });
+    c2_after.standing_inputs.viewed_at = Some(SessionTimestamp(30));
+    c2_after.standing_inputs.subagent_interventions = vec![SubagentInterventions {
+        session_id: case2_sub,
+        via_session_id: case2_sub,
+        revision: SessionRevision(1),
+        pending_questionnaires: Vec::new(),
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: vec![ApprovalId::new()],
+        submitting_approvals: Vec::new(),
+    }];
+
+    let reconciled = deliver_all_listings(
+        &mut model,
+        &[(Outlook::Local, vec![c1_after, c2_after])],
+        now + HOLD,
+    );
+    assert_eq!(reconciled.len(), 2);
+    assert!(reconciled.contains(&NotificationChange::Withdraw(local_ref(case1_id))));
+    assert!(reconciled.contains(&NotificationChange::Withdraw(local_ref(case2_id))));
+    assert!(model.notifications().standing().is_empty());
+}
+
+#[test]
+fn own_unfocused_view_cleared_on_outage_does_not_swallow_other_clients_viewed_after_recovery() {
+    let now = start();
+    let id = SessionId::new();
+    let mut s = summary(id, "Open", "app");
+    s.session.working_since = Some(SessionTimestamp(10));
+    let mut model = connected_model(vec![s.clone()], now);
+
+    // Open `id` while unfocused, and emit `ViewSession(id)` right before an outage
+    // so that `ViewSession` never echoes back from the Server.
+    let mut snap = snapshot();
+    snap.session.id = id;
+    let turn_id = TurnId::new();
+    snap.turns.push(Turn {
+        id: turn_id,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: TurnStatus::Active,
+        started_at: Some(SessionTimestamp(10)),
+        settled_at: None,
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    });
+    let next_revision = SessionRevision(snap.revision.0 + 1);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(local_ref(id), moment_at(now)),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(snap),
+            moment: moment_at(now),
+        },
+    );
+    apply(&mut model, ClientEvent::AttentionChanged(false));
+
+    let applied = apply(
+        &mut model,
+        ClientEvent::Session {
+            event: SessionEvent::Updated(SessionUpdate {
+                session_id: id,
+                revision: next_revision,
+                changes: vec![SessionChange::TurnStatusChanged {
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    settled_at: Some(SessionTimestamp(20)),
+                }],
+            }),
+            moment: moment_at(now),
+        },
+    );
+    assert_eq!(
+        applied.transition,
+        ClientTransition::ViewSession(local_ref(id))
+    );
+
+    // Outage happens before the ViewSession echo arrives; then Server recovers.
+    lifecycle(&mut model, ManagedEvent::Recovering(recovering(1)), now);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+        now,
+    );
+    s.standing_inputs.latest_turn = Some(LatestTurnStatus {
+        status: TurnStatus::Completed,
+        settled_at: Some(SessionTimestamp(20)),
+    });
+    deliver_all_listings(&mut model, &[(Outlook::Local, vec![s])], now);
+
+    // After recovery (still unfocused), a new Turn fails and ANOTHER Client Views it
+    // during the hold. Because the stale pre-outage `own_unfocused_views` was cleared,
+    // the other Client's Viewed report cancels the held outcome instead of being swallowed.
+    let t2 = now + Duration::from_millis(10);
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: id,
+            inputs: SessionStandingInputs {
+                latest_turn: Some(LatestTurnStatus {
+                    status: TurnStatus::Failed,
+                    settled_at: Some(SessionTimestamp(40)),
+                }),
+                ..SessionStandingInputs::default()
+            },
+        }),
+        t2,
+    );
+    assert!(model.next_notification_deadline().is_some());
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: id,
+            inputs: SessionStandingInputs {
+                latest_turn: Some(LatestTurnStatus {
+                    status: TurnStatus::Failed,
+                    settled_at: Some(SessionTimestamp(40)),
+                }),
+                viewed_at: Some(SessionTimestamp(41)),
+                ..SessionStandingInputs::default()
+            },
+        }),
+        t2 + Duration::from_millis(5),
+    );
+    assert!(
+        model.next_notification_deadline().is_none(),
+        "other Client's Viewed report after recovery must cancel held outcome"
+    );
+    assert!(flush(&mut model, t2 + HOLD).is_empty());
+}
+
+#[test]
+fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new_name() {
+    let now = start();
+    let mut model = connected_model(Vec::new(), now);
+    model.hold_paired_remote_catalogs(true);
+
+    // 1. Queued in `awaiting_dispatch` (not yet dispatched) when renamed `studio -> desk`.
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("studio", "aa", RemoteStatus::Available)]),
+        now,
+    );
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("desk", "aa", RemoteStatus::Available)]),
+        now,
+    );
+    let reqs = model.take_notification_listing_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].outlook(), &Outlook::Remote("desk".to_owned()));
+
+    // 2. Now `desk` is dispatched (in flight, NOT in `awaiting_dispatch`) when renamed
+    //    `desk -> study` before the reply lands!
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("study", "aa", RemoteStatus::Available)]),
+        now,
+    );
+    let reqs_after_inflight_rename = model.take_notification_listing_requests();
+    assert_eq!(reqs_after_inflight_rename.len(), 1);
+    assert_eq!(
+        reqs_after_inflight_rename[0].outlook(),
+        &Outlook::Remote("study".to_owned())
+    );
+
+    // Deliver the re-queued initial listing under `study`: transitions `study` to Live
+    // (raising nothing at start), and subsequent live events raise normally!
+    let remote_id = SessionId::new();
+    assert!(
+        apply(
+            &mut model,
+            ClientEvent::SessionsListed {
+                request: reqs_after_inflight_rename[0].clone(),
+                sessions: vec![item(summary(remote_id, "Study work", "r"))],
+                moment: moment_at(now),
+            },
+        )
+        .notifications
+        .is_empty()
+    );
+    let raised = catalog(
+        &mut model,
+        Outlook::Remote("study".to_owned()),
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: remote_id,
+            inputs: SessionStandingInputs {
+                pending_approvals: vec![ApprovalId::new()],
+                pending_approvals_revision: SessionRevision(1),
+                ..SessionStandingInputs::default()
+            },
+        }),
+        now,
+    );
+    assert_eq!(
+        raised,
+        vec![NotificationChange::raise(NotificationCall {
+            session: remote_ref("study", remote_id),
+            title: "Study work".to_owned(),
+            workspace: workspace("r"),
+            kind: NotificationKind::NeedsReader {
+                intervention: InterventionKind::Approval,
+                target: remote_ref("study", remote_id),
+            },
+        })]
+    );
+}

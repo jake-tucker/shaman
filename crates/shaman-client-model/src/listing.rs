@@ -1254,6 +1254,13 @@ impl SessionListing {
             == Some(request)
     }
 
+    /// Whether `origin` currently has any listing request in flight.
+    pub(crate) fn has_pending_request(&self, origin: &Outlook) -> bool {
+        self.origins
+            .get(origin)
+            .is_some_and(|origin| origin.pending_request.is_some())
+    }
+
     fn awaited_origin_mut(&mut self, request: &SessionListRequest) -> Option<&mut OriginListing> {
         self.origins
             .get_mut(request.outlook())

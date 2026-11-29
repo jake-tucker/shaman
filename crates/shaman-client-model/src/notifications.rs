@@ -432,6 +432,7 @@ impl Notifications {
             }
         }
         self.held.clear();
+        self.own_unfocused_views.clear();
     }
 
     /// Takes an event of `origin`'s lifecycle or catalog stream.
@@ -450,6 +451,8 @@ impl Notifications {
                 if *sync == OriginSync::Live {
                     *sync = OriginSync::Reconciling;
                     self.held.retain(|session, _| session.origin != *origin);
+                    self.own_unfocused_views
+                        .retain(|session, _| session.origin != *origin);
                 }
                 self.queue_listing(Outlook::Local);
             }
@@ -459,6 +462,8 @@ impl Notifications {
                 {
                     *sync = OriginSync::Reconciling;
                     self.held.retain(|session, _| session.origin != *origin);
+                    self.own_unfocused_views
+                        .retain(|session, _| session.origin != *origin);
                 }
             }
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
@@ -468,12 +473,16 @@ impl Notifications {
                     *sync = OriginSync::Reconciling;
                 }
                 self.held.retain(|session, _| session.origin != *origin);
+                self.own_unfocused_views
+                    .retain(|session, _| session.origin != *origin);
             }
             ManagedEvent::RemoteRecovered => {
                 if let Some(sync) = self.origin_sync.get_mut(origin)
                     && *sync == OriginSync::Live
                 {
                     *sync = OriginSync::Reconciling;
+                    self.own_unfocused_views
+                        .retain(|session, _| session.origin != *origin);
                 }
                 if self.tracks_origin_for_listing(origin) {
                     self.queue_listing(origin.clone());
@@ -758,6 +767,21 @@ impl Notifications {
         if renames.is_empty() {
             return Vec::new();
         }
+        let mut requeue: Vec<Outlook> = self
+            .origin_sync
+            .iter()
+            .filter_map(|(origin, sync)| {
+                let new_origin = renames.renamed_origin(origin)?;
+                (self.hold_paired_remote_catalogs
+                    && (*sync != OriginSync::Live
+                        || self.awaiting_dispatch.contains_key(origin)
+                        || self.listing.has_pending_request(origin)))
+                .then_some(new_origin)
+            })
+            .collect();
+        requeue.sort();
+        requeue.dedup();
+
         self.listing.rename_origins(renames);
         renames.rekey_origin_map(&mut self.origin_sync);
         renames.rekey_reference_map(&mut self.tracked);
@@ -765,6 +789,9 @@ impl Notifications {
         renames.rekey_reference_map(&mut self.own_unfocused_views);
         self.awaiting_dispatch
             .retain(|origin, _| renames.renamed_origin(origin).is_none());
+        for origin in requeue {
+            self.queue_listing(origin);
+        }
 
         let mut moved: Vec<(SessionReference, NotificationCall)> = Vec::new();
         let old_standing = std::mem::take(&mut self.standing);
@@ -952,6 +979,7 @@ impl Notifications {
         let owes_now = intervention.is_some();
         let viewed_at = summary.standing_inputs.viewed_at;
 
+        let mut raised = false;
         if !prev_owed && let Some((kind, target)) = intervention {
             let call = NotificationCall {
                 session: reference.clone(),
@@ -974,15 +1002,19 @@ impl Notifications {
                     },
                 );
                 out.push(NotificationChange::raise(call));
+                raised = true;
             }
-        } else if prev_owed && !owes_now {
-            if self.standing.get(reference).is_some_and(|entry| {
+        } else if prev_owed
+            && !owes_now
+            && self.standing.get(reference).is_some_and(|entry| {
                 matches!(entry.call.kind, NotificationKind::NeedsReader { .. })
-            }) {
-                self.standing.remove(reference);
-                out.push(NotificationChange::Withdraw(reference.clone()));
-            }
-        } else if let Some(entry) = self.standing.get(reference) {
+            })
+        {
+            self.standing.remove(reference);
+            out.push(NotificationChange::Withdraw(reference.clone()));
+        }
+
+        if !raised && let Some(entry) = self.standing.get(reference) {
             let viewed = match &entry.call.kind {
                 NotificationKind::Failed | NotificationKind::Finished => {
                     viewed_at.is_some_and(|viewed| {
