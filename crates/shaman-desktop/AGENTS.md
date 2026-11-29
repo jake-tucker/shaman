@@ -86,7 +86,8 @@ holds Sessions with no Server behind them and puts them in the model as their Se
 (`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`), a row's menu (`sidebar-menu`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
-`provisional`, `provisional-worktree`, `provisional-refused`), Approval states (`approval-file-change`,
+`provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
+`queued-prompts-refused-steer`), Approval states (`approval-file-change`,
 `approval-paths-only`, `approval-command`, `approval-dismissed`), reconnect and notice strip states
 (`reconnecting`, `reconnecting-failed`, `reconnecting-over-sheet`, `notice-strip`,
 `notice-strip-not-onboarded`, `notice-strip-action`, `notice-strip-shell-fallback`,

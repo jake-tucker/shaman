@@ -80,6 +80,8 @@ pub(crate) struct Window {
     pub(crate) composing: Option<DraftKey>,
     /// An interrupt armed, as the window times its lapse on the frame clock.
     pub(crate) armed: Option<crate::composer::Armed>,
+    /// Hover and focus state for the open Session's queued Prompt cards.
+    pub(crate) queue: crate::composer::QueueView,
     /// A self-presented Approval's arming guard, timed on the frame clock.
     pub(crate) approval_arming: Option<crate::approval::ApprovalArming>,
     /// The Approval that last held focus, so focus moves cleanly into the Approval panel and back to the composer.
@@ -184,6 +186,7 @@ impl Window {
             composer: TextEdit::new(""),
             composing: None,
             armed: None,
+            queue: crate::composer::QueueView::default(),
             approval_arming: None,
             approval_focused: None,
             sidebar: sessions::Sidebar::default(),

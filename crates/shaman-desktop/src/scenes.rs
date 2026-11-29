@@ -470,6 +470,82 @@ pub(crate) const SCENES: &[Scene] = &[
     ("sidekick-subsession", |w| {
         pose_sidekick_tree(w, true);
     }),
+    // Queued Prompts stacked as cards over the composer, with the pointer resting over the first so its actions
+    // ("Steer now", "Edit", cancel cross) stand on show.
+    ("queued-prompts", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::still_working(&mut snapshot);
+        let first = shaman_protocol::PromptId::new();
+        let second = shaman_protocol::PromptId::new();
+        snapshot.prompts.push(shaman_protocol::Prompt {
+            id: first,
+            text: "Run cargo clippy across all targets after the tests pass".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: shaman_protocol::PromptDelivery::Queue,
+            admission_order: shaman_protocol::PromptOrder(1),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: None,
+        });
+        snapshot.prompts.push(shaman_protocol::Prompt {
+            id: second,
+            text: "Check the changelog entry for the new settings".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: shaman_protocol::PromptDelivery::Queue,
+            admission_order: shaman_protocol::PromptOrder(2),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: None,
+        });
+        fixtures::open(w, snapshot);
+        w.queue.hovered = Some(first);
+    }),
+    // A steer its Provider refused standing first among the cards ("Waiting for this turn to end", offering "Edit"
+    // and the cancel cross, and no "Steer now") ahead of a normal queued Prompt card.
+    ("queued-prompts-refused-steer", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        let refused = shaman_protocol::PromptId::new();
+        let queued = shaman_protocol::PromptId::new();
+        snapshot.prompts.push(shaman_protocol::Prompt {
+            id: queued,
+            text: "Summarize the diff once the build is green".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: shaman_protocol::PromptDelivery::Queue,
+            admission_order: shaman_protocol::PromptOrder(1),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: None,
+        });
+        snapshot.prompts.push(shaman_protocol::Prompt {
+            id: refused,
+            text: "Keep the existing key names in composer.rs".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: shaman_protocol::PromptDelivery::Steer,
+            admission_order: shaman_protocol::PromptOrder(2),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: Some(working),
+        });
+        fixtures::open(w, snapshot);
+        w.queue.hovered = Some(refused);
+    }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
     ("command-colours", |w| {

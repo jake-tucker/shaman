@@ -9,7 +9,11 @@
 //! looks, and the window is let go of, ending its run and the client with it, before the Server stops.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use rune::{Key, KeyEvent, Mods, Runtime};
@@ -188,6 +192,11 @@ impl TestServer {
         self.provider.decisions.lock().unwrap().clone()
     }
 
+    /// Configures whether the scripted Provider refuses steer attempts.
+    fn set_refuse_steers(&self, refuse: bool) {
+        self.provider.refuse_steers.store(refuse, Ordering::Relaxed);
+    }
+
     /// What the Session the Server started first hears from its Provider.
     pub(crate) fn script(&self) -> Option<Script> {
         self.provider.scripts.lock().unwrap().first().cloned()
@@ -301,6 +310,7 @@ struct Scripted {
     scripts: Arc<Mutex<Vec<Script>>>,
     prompts: Arc<Mutex<Vec<String>>>,
     decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
+    refuse_steers: Arc<AtomicBool>,
 }
 
 impl ProviderRuntime for Scripted {
@@ -327,6 +337,7 @@ impl ProviderRuntime for Scripted {
         let scripts = self.scripts.clone();
         let prompts = self.prompts.clone();
         let decisions = self.decisions.clone();
+        let refuse_steers = self.refuse_steers.clone();
         Box::pin(async move {
             let (script, events) = tokio_mpsc::unbounded_channel();
             scripts.lock().unwrap().push(script.clone());
@@ -348,6 +359,7 @@ impl ProviderRuntime for Scripted {
                     script,
                     prompts,
                     decisions,
+                    refuse_steers,
                 }),
                 events,
             ))
@@ -376,6 +388,7 @@ struct ScriptedSession {
     script: Script,
     prompts: Arc<Mutex<Vec<String>>>,
     decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
+    refuse_steers: Arc<AtomicBool>,
 }
 
 impl ProviderSession for ScriptedSession {
@@ -412,7 +425,14 @@ impl ProviderSession for ScriptedSession {
     }
 
     fn steer_turn(&self, _input: ProviderSteerInput) -> ProviderFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+        let refuse = self.refuse_steers.load(Ordering::Relaxed);
+        Box::pin(async move {
+            if refuse {
+                Err(ProviderError::new("turn cannot take a steer right now"))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn interrupt_turn(&self) -> ProviderFuture<'_, ProviderInterruption> {
@@ -1266,4 +1286,211 @@ fn reconnecting_after_server_loss_shows_overlay_keeps_open_session_and_draft_and
 
     served.close();
     drop(server2);
+}
+
+#[test]
+fn several_queued_prompts_come_back_to_one_composer_when_the_server_stops() {
+    let tokio = runtime();
+    let server1 = tokio.block_on(TestServer::start("desktop-queued-return-served"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let session = tokio.block_on(server1.begin(&workspace(&holder), "Hold the first turn"));
+    let mut served = Served::on(&server1);
+
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens with an active Turn", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        snapshot
+            .turns
+            .iter()
+            .any(|turn| turn.status == shaman::protocol::TurnStatus::Active)
+            .then_some(())
+    });
+
+    // Queue three Prompts while Turn 1 is still working.
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    for (index, prompt_text) in ["First queued", "Second queued", "Third queued"]
+        .into_iter()
+        .enumerate()
+    {
+        press(&mut served.rt, "composer");
+        served.rt.key(KeyEvent {
+            key: Key::Text(prompt_text.to_owned()),
+            mods: Mods::default(),
+        });
+        served.rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: alt,
+        });
+        served.until("the queued Prompt is admitted as a card", |rt| {
+            let queued = rt.state.model.queued_prompts(session);
+            (queued.len() == index + 1 && queued.iter().all(|entry| entry.admitted)).then_some(())
+        });
+    }
+    assert!(
+        find(&served.rt, crate::composer::queue::QUEUED_PROMPTS_KEY).is_some(),
+        "queued cards stand over the composer"
+    );
+    assert_eq!(served.rt.state.composer.text, "");
+
+    // Stop Server #1 and start Server #2 on the same Channel and SQLite database: Server #2 withdraws
+    // every Prompt still waiting, and all three come back to the one composer (first into the empty
+    // draft, the others into Prompt history).
+    let (state, config_root, data_dir, channel) = tokio.block_on(server1.stop_for_replacement());
+    served.until("the reconnect overlay stands after grace", |rt| {
+        find(rt, "reconnect-overlay")
+    });
+    let server2 = tokio.block_on(TestServer::start_in(state, config_root, data_dir, channel));
+
+    served.until(
+        "the overlay clears and the earliest Prompt returns to the empty composer",
+        |rt| {
+            (find(rt, "reconnect-overlay").is_none()
+                && rt.state.model.queued_prompts(session).is_empty()
+                && rt.state.composer.text == "First queued")
+                .then_some(())
+        },
+    );
+    assert!(
+        server2.prompts().is_empty(),
+        "none of the returned Prompts is sent again by itself"
+    );
+
+    // The remaining two Prompts wait in Prompt history (latest nearest when pressing ↑).
+    served.rt.update(|window, _| {
+        window.composer.focused = true;
+        window.composer.set_caret(0);
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(served.rt.state.composer.text, "Third queued");
+    served.rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(served.rt.state.composer.text, "Second queued");
+
+    served.close();
+    drop(server2);
+}
+
+#[test]
+fn refused_steers_stand_first_in_queue_and_several_return_to_one_composer_when_turn_fails() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-refused-steers-served"));
+    server.set_refuse_steers(true);
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let session = tokio.block_on(server.begin(&workspace(&holder), "Hold turn for refused steers"));
+    let mut served = Served::on(&server);
+
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens with an active Turn", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        snapshot
+            .turns
+            .iter()
+            .any(|turn| turn.status == shaman::protocol::TurnStatus::Active)
+            .then_some(())
+    });
+    let script = served.until("the Session's Provider starts", |_| server.script());
+
+    // Queue one Prompt first, then send two steers that the Provider refuses.
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    press(&mut served.rt, "composer");
+    served.rt.key(KeyEvent {
+        key: Key::Text("Queued after".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: alt,
+    });
+    served.until("the queued Prompt is admitted", |rt| {
+        let queued = rt.state.model.queued_prompts(session);
+        (queued.len() == 1 && queued[0].admitted).then_some(())
+    });
+
+    for (expected_refused, text) in [(1, "First refused steer"), (2, "Second refused steer")] {
+        press(&mut served.rt, "composer");
+        served.rt.key(KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods::default(),
+        });
+        served.rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        served.until(
+            "the refused steer moves into the queue ahead of queued Prompts",
+            |rt| {
+                let queued = rt.state.model.queued_prompts(session);
+                let refused_count = queued.iter().filter(|entry| entry.refused).count();
+                (refused_count == expected_refused).then_some(())
+            },
+        );
+    }
+
+    let queued = served.rt.state.model.queued_prompts(session);
+    assert_eq!(queued.len(), 3);
+    assert!(queued[0].refused && queued[0].text == "First refused steer");
+    assert!(queued[1].refused && queued[1].text == "Second refused steer");
+    assert!(!queued[2].refused && queued[2].text == "Queued after");
+    assert_eq!(
+        text_of(
+            &served.rt,
+            &crate::composer::queue::card_status_key(queued[0].id)
+        ),
+        crate::composer::queue::WAITING_FOR_TURN
+    );
+
+    // Fail the active Turn: both refused steers come back to the composer (first in the draft, second
+    // in Prompt history) and the composer line says once why they were not sent.
+    say(
+        &script,
+        [ProviderEvent::TurnFailed {
+            message: "provider error".to_owned(),
+        }],
+    );
+    served.until(
+        "both steers return to the composer and the composer line explains once",
+        |rt| {
+            (rt.state.composer.text == "First refused steer" && find(rt, "composer-line").is_some())
+                .then_some(())
+        },
+    );
+    let line = text_of(&served.rt, "composer-line");
+    assert!(
+        line.contains("were not sent")
+            && line.contains("the turn failed first")
+            && line.contains("prompt history"),
+        "composer line explains returned steers: {line}"
+    );
+    served.rt.update(|window, _| {
+        window.composer.focused = true;
+        window.composer.set_caret(0);
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(served.rt.state.composer.text, "Second refused steer");
+
+    served.close();
+    drop(server);
 }

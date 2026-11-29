@@ -548,6 +548,10 @@ impl Window {
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
+            || matches!(
+                self.model.composer_mode(),
+                shaman_client_model::keys::ComposerMode::QueuedPrompts { .. }
+            )
     }
 
     /// Whether the standing Approval is still inside its self-presentation guard.

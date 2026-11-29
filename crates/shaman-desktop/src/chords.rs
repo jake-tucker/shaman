@@ -91,6 +91,10 @@ impl Window {
                 self.open_sidekick();
                 true
             }
+            SemanticCommandId::QueuedPromptsOpen => {
+                self.open_queued_prompts();
+                true
+            }
             _ => false,
         }
     }

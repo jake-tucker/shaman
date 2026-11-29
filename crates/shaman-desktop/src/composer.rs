@@ -48,8 +48,13 @@ use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
 use crate::window::Window;
 
+pub(crate) mod queue;
+#[cfg(test)]
+mod queue_tests;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use queue::QueueView;
 
 /// What the composer says while it is empty.
 pub(crate) const PLACEHOLDER: &str = "Write a prompt";
@@ -97,7 +102,7 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
     let kit = &styles.kit;
     let mut stack = col().key("session-foot").w_full().max_w(COLUMN).gap(6.0);
     if !window.model.is_subagent_session()
-        && let Some(queue) = queued_prompts(window, kit)
+        && let Some(queue) = queue::queued_prompts(window, kit)
     {
         stack = stack.child(queue);
     }
@@ -121,54 +126,6 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
         .pb(INSET)
         .items_center()
         .child(stack)
-}
-
-/// The open Session's queued Prompts, stacked directly above whichever foot surface stands (the composer or a
-/// standing Intervention).
-fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
-    let session_id = window.model.open().reference()?.session_id;
-    let queued = window.model.queued_prompts(session_id);
-    if queued.is_empty() {
-        return None;
-    }
-    let mut list = col()
-        .key("queued-prompts")
-        .role("list")
-        .label("Queued prompts")
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0);
-    for prompt in queued {
-        let mut card = row()
-            .key(format!("queued-prompt-{}", prompt.id))
-            .role("listitem")
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .radius(kit.radius.md)
-            .fill(kit.c.layer_02)
-            .border(1.0, kit.c.border_muted)
-            .child(
-                text(prompt.text.to_owned())
-                    .font(kit.ty.small)
-                    .color(kit.c.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        if prompt.refused {
-            card = card.child(
-                text("Waiting for this turn to end")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted),
-            );
-        }
-        list = list.child(card);
-    }
-    Some(list)
 }
 
 /// The composer as it stands wherever it stands, at a Session's foot or on the Landing, as wide as it is given: the
@@ -370,7 +327,7 @@ pub(crate) fn keys_of(platform: Platform) -> KeyPlatform {
 }
 
 /// Whether `ev` is `chord` as the window's platform says it.
-fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
+pub(super) fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
     Chord::parse(chord).is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)))
 }
 
@@ -477,12 +434,13 @@ pub(crate) struct Armed {
 /// settles the composer's mode at a moment dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
 /// the wall. Answers whether anything changed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    let queue_changed = queue::poll(window, tx);
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
         window.armed = None;
-        return false;
+        return queue_changed;
     };
     let Some(lapses_at) = window.model.interrupt_lapses_at() else {
-        return false;
+        return queue_changed;
     };
     let seen_at = match window.armed {
         Some(armed) if armed.lapses_at == lapses_at => armed.seen_at,
@@ -498,7 +456,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let left = seen_at + stands - clock;
     if left > 0.0 {
         tx.wake_after(Duration::from_secs_f64(left));
-        return false;
+        return queue_changed;
     }
     window.armed = None;
     // The composer's mode alone, settled at the lapse the model named; nothing else a tick moves.
