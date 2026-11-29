@@ -9,6 +9,7 @@ mod invite_qr;
 pub mod logging;
 pub mod login_start;
 mod memories;
+mod message_markdown;
 mod model_catalog;
 pub mod open_files;
 pub mod paths;

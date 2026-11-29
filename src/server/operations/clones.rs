@@ -74,8 +74,7 @@ use crate::{
     },
     server::{
         reads_apart::{NotRead, ReadsApart},
-        root_directories,
-        root_discovery::{self, expand},
+        root_directories, root_discovery,
     },
     sidekick::SidekickWorkspace,
     source_control::{CloneFailure, CloneLanding, without_credentials},
@@ -573,7 +572,7 @@ fn chosen_root<'r>(
             roots: roots.to_vec(),
         }),
         (_, Some(named)) => {
-            let directory = expand(named, home);
+            let directory = crate::paths::expand_home(named, home);
             let read = || {
                 directory
                     .as_ref()
@@ -581,15 +580,15 @@ fn chosen_root<'r>(
             };
             let spelled_alike = roots.iter().find(|root| {
                 root.as_str() == named
-                    || directory
-                        .as_ref()
-                        .is_some_and(|directory| expand(root, home).as_ref() == Some(directory))
+                    || directory.as_ref().is_some_and(|directory| {
+                        crate::paths::expand_home(root, home).as_ref() == Some(directory)
+                    })
             });
             spelled_alike
                 .or_else(|| {
                     let read = read()?;
                     roots.iter().find(|root| {
-                        expand(root, home)
+                        crate::paths::expand_home(root, home)
                             .and_then(|root| crate::paths::canonical(root).ok())
                             .is_some_and(|root| root == read)
                     })
@@ -610,7 +609,7 @@ fn readable_root(root: &str, home: Option<&Path>) -> Result<PathBuf, CloneRefusa
         root: root.to_owned(),
         reason,
     };
-    let directory = expand(root, home).ok_or_else(|| {
+    let directory = crate::paths::expand_home(root, home).ok_or_else(|| {
         unreadable("it begins with ~ but names no home this server knows".to_owned())
     })?;
     std::fs::read_dir(&directory).map_err(|error| unreadable(error.to_string()))?;

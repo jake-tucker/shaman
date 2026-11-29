@@ -2095,25 +2095,9 @@ fn route_as_meant(path: &str) -> Option<String> {
     Some(format!("/{}", segments.join("/")))
 }
 
-/// `text` with each `%XX` read as the byte it says.
+/// `text` with each `%XX` read as the byte it says, as text.
 fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let escape = (bytes[index] == b'%')
-            .then(|| text.get(index + 1..index + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        if let Some(byte) = escape {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
+    String::from_utf8_lossy(&crate::paths::percent_decoded(text)).into_owned()
 }
 
 fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {

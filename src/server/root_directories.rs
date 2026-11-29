@@ -16,7 +16,7 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 
-use super::{reads_apart::ReadsApart, root_discovery};
+use super::reads_apart::ReadsApart;
 
 /// How many Roots are resolved at once.
 const CONCURRENT_RESOLUTIONS: usize = 8;
@@ -106,7 +106,7 @@ pub(super) async fn resolve<'a>(
 ) -> HashMap<String, NamedDirectory> {
     let mut named = roots
         .map(|root| {
-            let written = root_discovery::expand(root, home)
+            let written = crate::paths::expand_home(root, home)
                 .map(|directory| directory.components().collect::<PathBuf>());
             (
                 root.clone(),

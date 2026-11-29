@@ -517,7 +517,7 @@ impl RootScan for RegistryScan {
     /// and never made; so is one naming Shaman's own data directory.
     async fn scan(&self, root: &str, commit: &Commit) {
         let began = std::time::Instant::now();
-        let Some(directory) = expand(root, self.home.as_deref()) else {
+        let Some(directory) = crate::paths::expand_home(root, self.home.as_deref()) else {
             tracing::warn!(
                 root,
                 "a Workspace Root beginning with ~ names a home this Server does not know, \
@@ -655,18 +655,6 @@ impl RootScan for RegistryScan {
             elapsed_ms = began.elapsed().as_millis(),
             "Workspace Root discovered"
         );
-    }
-}
-
-/// The directory the Workspace Root `root` names: beneath `home` where it
-/// begins with `~`, and as it is spelled where it is absolute. `None` for
-/// one beginning with `~` where no home is known, or naming another user's.
-/// A Clone reads the Root it goes in by this too.
-pub(super) fn expand(root: &str, home: Option<&Path>) -> Option<PathBuf> {
-    match Path::new(root).strip_prefix("~") {
-        Ok(beneath_home) => Some(home?.join(beneath_home)),
-        Err(_) if root.starts_with('~') => None,
-        Err(_) => Some(PathBuf::from(root)),
     }
 }
 
@@ -1185,20 +1173,27 @@ mod tests {
     #[test]
     fn a_root_beginning_with_a_tilde_is_read_beneath_the_home() {
         let home = absolute(&["home", "user"]);
-        assert_eq!(expand("~", Some(&home)), Some(home.clone()));
         assert_eq!(
-            expand(&format!("~{}src", std::path::MAIN_SEPARATOR), Some(&home)),
+            crate::paths::expand_home("~", Some(&home)),
+            Some(home.clone())
+        );
+        assert_eq!(
+            crate::paths::expand_home(&format!("~{}src", std::path::MAIN_SEPARATOR), Some(&home)),
             Some(home.join("src"))
         );
-        assert_eq!(expand("~/src", None), None, "no home is known");
         assert_eq!(
-            expand("~someone/src", Some(&home)),
+            crate::paths::expand_home("~/src", None),
+            None,
+            "no home is known"
+        );
+        assert_eq!(
+            crate::paths::expand_home("~someone/src", Some(&home)),
             None,
             "another user's home is not this Server's to read"
         );
         let projects = absolute(&["work", "projects"]);
         assert_eq!(
-            expand(projects.to_str().expect("UTF-8"), Some(&home)),
+            crate::paths::expand_home(projects.to_str().expect("UTF-8"), Some(&home)),
             Some(projects.clone())
         );
     }

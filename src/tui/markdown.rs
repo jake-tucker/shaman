@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 
 use crate::theme::Theme;
@@ -17,12 +17,7 @@ pub(super) mod copy;
 mod html;
 mod syntax;
 
-pub(super) fn options() -> Options {
-    Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-}
+pub(super) use crate::message_markdown::options;
 
 #[cfg(test)]
 pub(super) fn render(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {

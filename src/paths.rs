@@ -77,6 +77,42 @@ pub(crate) fn create_dir_beneath(root: &Path, name: &str) -> io::Result<PathBuf>
     }
 }
 
+/// The path `path` names: beneath `home` where it begins with `~`, and as it
+/// is spelled otherwise. `None` for one beginning with `~` where no home is
+/// known, or naming another user's, which is never this Server's to read. A
+/// Workspace Root, a Clone's destination and a name a Message gives a
+/// picture are all read so.
+pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match Path::new(path).strip_prefix("~") {
+        Ok(beneath_home) => Some(home?.join(beneath_home)),
+        Err(_) if path.starts_with('~') => None,
+        Err(_) => Some(PathBuf::from(path)),
+    }
+}
+
+/// The bytes `text` spells with each `%` and two hex digits read as the byte
+/// they say; a `%` with no two hex digits after it stands as written. What
+/// the bytes are read as is the caller's.
+pub(crate) fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = escape {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    decoded
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
