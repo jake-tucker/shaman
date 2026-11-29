@@ -321,7 +321,9 @@ impl Window {
             self.leave_aside();
         }
         if surface == FocusedSurface::Sidebar
-            && (self.sidebar.choosing_scope || self.sidebar.menu.is_some())
+            && (self.sidebar.choosing_scope
+                || self.sidebar.menu.is_some()
+                || self.sidebar.unreachable_menu.is_some())
         {
             return;
         }
@@ -435,6 +437,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         && !window.panes.sidebar.is_peeking()
         && !window.sidebar.choosing_scope
         && window.sidebar.menu.is_none()
+        && window.sidebar.unreachable_menu.is_none()
     {
         window.sidebar.search.focused = false;
         window.focus_main_foot(tx);

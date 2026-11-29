@@ -1011,7 +1011,11 @@ impl Window {
             .drafts()
             .text(&self.model.draft_in_view())
             .to_owned();
-        if self.model.refuse_slash_if_unreachable(&draft).is_some() {
+        if self
+            .model
+            .refuse_slash_if_unreachable(&draft, shaman_protocol::ClientKind::Desktop)
+            .is_some()
+        {
             self.show_draft();
             return;
         }

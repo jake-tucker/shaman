@@ -864,26 +864,35 @@ impl ClientModel {
         self.refuse_origin_if_unreachable(&origin)
     }
 
-    /// Refuses a Semantic Command whose reach is [`crate::commands::SemanticReach::Origin`]
-    /// when the current Outlook is an Unreachable Remote.
+    /// Refuses a Semantic Command offered to `client` whose reach is
+    /// [`crate::commands::SemanticReach::Origin`] when the current Outlook is
+    /// an Unreachable Remote. Commands owned by another Client (such as a
+    /// TUI-only command asked of the desktop app) are skipped so they keep
+    /// their client-ownership sentence instead.
     pub fn refuse_command_if_unreachable(
         &mut self,
         id: crate::commands::SemanticCommandId,
+        client: shaman_protocol::ClientKind,
     ) -> Option<String> {
-        if crate::commands::descriptor(id).reach == crate::commands::SemanticReach::Origin {
+        let command = crate::commands::descriptor(id);
+        if command.offered_to(client) && command.reach == crate::commands::SemanticReach::Origin {
             self.refuse_outlook_if_unreachable()
         } else {
             None
         }
     }
 
-    /// Refuses a submitted composer draft naming a slash command whose reach is
-    /// [`crate::commands::SemanticReach::Origin`] when the current Outlook is
-    /// an Unreachable Remote, reusing the catalog's canonical slash-command
-    /// matcher (ADR-0084).
-    pub fn refuse_slash_if_unreachable(&mut self, draft: &str) -> Option<String> {
+    /// Refuses a submitted composer draft naming a slash command offered to
+    /// `client` whose reach is [`crate::commands::SemanticReach::Origin`] when
+    /// the current Outlook is an Unreachable Remote, reusing the catalog's
+    /// canonical slash-command matcher (ADR-0084).
+    pub fn refuse_slash_if_unreachable(
+        &mut self,
+        draft: &str,
+        client: shaman_protocol::ClientKind,
+    ) -> Option<String> {
         let id = crate::commands::slash_command_invocation(draft)?;
-        self.refuse_command_if_unreachable(id)
+        self.refuse_command_if_unreachable(id, client)
     }
 
     /// Refuses attaching a dropped or pasted picture when the target Origin is

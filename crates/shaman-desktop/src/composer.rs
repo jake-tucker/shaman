@@ -115,6 +115,9 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
             .child(line(window, kit))
             .child(crate::approval::view(window, styles));
     } else if window.model.subagent_bar().is_some() {
+        if let Some(unreachable) = crate::unreachable::composer_banner(window, kit) {
+            stack = stack.child(unreachable);
+        }
         stack = stack
             .child(line(window, kit))
             .child(crate::subagent::bar_view(window, kit));

@@ -276,9 +276,12 @@ impl Window {
         self.model.refuse_open_session_if_unreachable().is_some()
     }
 
-    /// Refuses a Semantic Command whose reach is [`SemanticReach::Origin`] when the current Outlook is Unreachable.
+    /// Refuses a Semantic Command offered to the desktop app whose reach is [`SemanticReach::Origin`] when the current
+    /// Outlook is Unreachable.
     pub(crate) fn refuse_command_if_unreachable(&mut self, id: SemanticCommandId) -> bool {
-        self.model.refuse_command_if_unreachable(id).is_some()
+        self.model
+            .refuse_command_if_unreachable(id, shaman_protocol::ClientKind::Desktop)
+            .is_some()
     }
 
     /// Refuses dropping or pasting a picture when the target Origin is an Unreachable Remote, ending any remaining

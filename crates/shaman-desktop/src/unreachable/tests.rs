@@ -552,7 +552,8 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
             .is_some_and(|line| line.contains("studio"))
     );
 
-    // Open the Subagent's own Session: Stop on the Subagent bar is disabled where it stands.
+    // Open the Subagent's own Session: the standing unreachable line appears above the Subagent bar, and Stop on
+    // the Subagent bar is disabled where it stands.
     rt.update({
         let child = child.clone();
         move |w, _| {
@@ -562,6 +563,14 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
         }
     });
     settle(&mut rt);
+    assert!(
+        find(&rt, UNREACHABLE_LINE_KEY).is_some(),
+        "standing unreachable line appears on an open Subagent's Session"
+    );
+    assert_eq!(
+        text_of(&rt, UNREACHABLE_LINE_TEXT_KEY),
+        "studio is unreachable"
+    );
     assert!(is_disabled(&rt, SUBAGENT_BAR_STOP_KEY));
 }
 

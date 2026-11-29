@@ -1512,9 +1512,26 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
         "refused submit inside grace immediately reveals the standing line"
     );
 
-    // Refusing an Origin-reaching command sets the refusal on the composer line, and recovery clears it silently.
+    // Refusing an Origin-reaching command offered to the Client sets the refusal on the composer line, while a
+    // TUI-only command (such as `/metrics`) is skipped for Desktop so its client-ownership sentence stands instead.
+    assert_eq!(
+        model.refuse_command_if_unreachable(
+            SemanticCommandId::MetricsShow,
+            shaman_protocol::ClientKind::Desktop,
+        ),
+        None,
+        "TUI-only MetricsShow is skipped by Desktop unreachable refusal"
+    );
+    assert_eq!(
+        model.refuse_slash_if_unreachable("/metrics", shaman_protocol::ClientKind::Desktop),
+        None,
+        "TUI-only /metrics is skipped by Desktop unreachable refusal"
+    );
     let refusal = model
-        .refuse_command_if_unreachable(SemanticCommandId::WorkspaceList)
+        .refuse_command_if_unreachable(
+            SemanticCommandId::WorkspaceList,
+            shaman_protocol::ClientKind::Desktop,
+        )
         .expect("WorkspaceList reaches Origin");
     assert_eq!(
         refusal,
