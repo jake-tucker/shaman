@@ -498,17 +498,19 @@ impl Held {
             event => event,
         };
         let lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
+        let stream = matches!(event, RuntimeEvent::Session(_));
         let Ok(event) = taking::model_event(event, moment(), false) else {
             return Vec::new();
         };
-        // What the model cannot take is the model's to pass over, as a stream that runs on past a Session left may
-        // send a change: what it was is kept to read, and nothing asked.
         let applied = match self.model.apply(event) {
             Ok(applied) => applied,
-            Err(refused) => {
+            // A stream's change the model cannot take is the model's to pass over, as a stream that runs on past a
+            // Session left may send one: what it was is kept to read, and nothing asked.
+            Err(refused) if stream => {
                 self.passed_over.push(format!("{refused:?}"));
                 return Vec::new();
             }
+            Err(refused) => panic!("the event lands: {refused:?}"),
         };
         let mut asks = owed::owed(applied);
         if lifecycle {
