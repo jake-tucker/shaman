@@ -862,9 +862,9 @@ impl Submissions {
     /// them back, so each goes to the client that wrote it:
     ///
     /// - one withdrawn because the requested Compaction it was held behind
-    ///   never completed (ADR 0041), or because the Turn it was sent to
-    ///   steer failed or was interrupted before taking it (ADR 0087), which
-    ///   the Prompt says itself, so this client need not have seen it wait;
+    ///   never completed (ADR 0041), or because the Turn it was written to
+    ///   steer ended without taking it (ADR 0087), which the Prompt says
+    ///   itself, so this client need not have seen it wait;
     /// - one whose Server went away since the Session was last read afresh,
     ///   found by the fresh reading `fresh` says this is withdrawn, queued or
     ///   steering, or not held at all: a stop withdraws every Prompt still
@@ -880,7 +880,8 @@ impl Submissions {
     /// and only a fresh reading gives back what a stop withdrew.
     ///
     /// One this client also asked to withdraw comes back by that withdrawal
-    /// alone.
+    /// alone, but for a steer its Turn ended without taking, which comes back
+    /// here, to its writer, whoever interrupted.
     pub(crate) fn settle_followed(
         &mut self,
         session: &SessionReference,
@@ -897,11 +898,11 @@ impl Submissions {
             |followed, reading| {
                 let owed = match reading {
                     Some(Prompt {
-                        withdrawal:
-                            Some(
-                                PromptWithdrawal::CompactionUnfinished { .. }
-                                | PromptWithdrawal::TurnEndedFirst { .. },
-                            ),
+                        withdrawal: Some(PromptWithdrawal::TurnEndedFirst { .. }),
+                        ..
+                    }) => return true,
+                    Some(Prompt {
+                        withdrawal: Some(PromptWithdrawal::CompactionUnfinished { .. }),
                         ..
                     }) => true,
                     Some(prompt) => stranded && prompt.status == PromptStatus::Cancelled,
@@ -916,7 +917,9 @@ impl Submissions {
     /// settled, and answers those it cancelled, which are the reader's back,
     /// and those a fresh reading, as `fresh` says this is, finds not held at
     /// all after their Server went away: the withdrawal asked for never
-    /// landed, and the next Server does not hold the Prompt to withdraw.
+    /// landed, and the next Server does not hold the Prompt to withdraw. A
+    /// steer withdrawn because its Turn ended without taking it is its
+    /// writer's, not the interrupter's (ADR 0087), and answers nothing here.
     pub(crate) fn settle_withdrawals(
         &mut self,
         session: &SessionReference,
@@ -930,6 +933,10 @@ impl Submissions {
             session,
             snapshot,
             |_, reading| match reading {
+                Some(Prompt {
+                    withdrawal: Some(PromptWithdrawal::TurnEndedFirst { .. }),
+                    ..
+                }) => false,
                 Some(prompt) => prompt.status == PromptStatus::Cancelled,
                 // Gone from the Session, as a crash lost it from storage.
                 None => stranded,

@@ -223,7 +223,10 @@ async fn steers_waiting_as_their_turn_completes_begin_and_steer_the_next_ahead_o
         .deliver_prompt(session_id, refused, None, DeliveredTurnStatus::Active)
         .unwrap()
         .expect("the waiting steer begins a Turn");
-    assert_eq!(next.steers, 1, "the other is bound to steer it");
+    assert_eq!(
+        next.carried_steers_bound, 1,
+        "the other is bound to steer it"
+    );
     assert_eq!(
         store
             .next_pending_steer(session_id, next.turn_id)
@@ -380,24 +383,58 @@ async fn a_refused_steer_carried_to_the_next_turn_is_no_longer_taken_back() {
 }
 
 #[tokio::test]
-async fn an_interrupt_withdrawing_the_steer_owed_the_next_turn_takes_those_behind_it() {
+async fn an_interrupt_before_the_next_turn_withdraws_every_carried_steer_to_its_writer_in_one_commit()
+ {
     let directory = tempfile::tempdir().unwrap();
     let workspace = crate::paths::canonical(directory.path()).unwrap();
     let (writer, store, session_id, first) = working(&workspace).await;
     let opener = steer(&store, session_id, "B begins the next");
     let behind = steer(&store, session_id, "C steers it");
     settle(&store, session_id, first, TurnStatus::Completed);
+    let revision = store.snapshot(session_id).unwrap().revision;
+
+    assert!(
+        matches!(
+            store.interrupt_or_withdraw(session_id),
+            Ok(InterruptTarget::WithdrewSteers)
+        ),
+        "the interrupt names no Prompt for whoever interrupted to take back"
+    );
+
+    let stopped = store.snapshot(session_id).unwrap();
+    assert_eq!(stopped.revision.0, revision.0 + 1, "in one commit");
+    // Each was written to steer the Turn that completed without taking it.
+    withdrawn_because(&stopped, opener, first);
+    withdrawn_because(&stopped, behind, first);
+    assert_eq!(stopped.session.working_since, None);
+    assert_eq!(store.carried_steer_opener(session_id), None);
+    writer.shutdown().await.unwrap();
+}
+
+/// A Prompt owed a Turn that is no carried steer is withdrawn by an
+/// interrupt as before, a plain cancel for whoever interrupted (ADR 0024).
+#[tokio::test]
+async fn an_interrupt_withdraws_a_prompt_owed_a_turn_that_no_turn_left_waiting_as_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    settle(&store, session_id, first, TurnStatus::Completed);
+    let (owed, disposition) = send(
+        &store,
+        session_id,
+        "B sent to an idle Session",
+        PromptDelivery::Steer,
+    );
+    assert_eq!(disposition, PromptAdmissionDisposition::StartImmediately);
 
     let Ok(InterruptTarget::WithdrewPrompt(withdrawn)) = store.interrupt_or_withdraw(session_id)
     else {
         panic!("the interrupt withdraws the Prompt the Session works for");
     };
-    assert_eq!(withdrawn.id, opener);
-
+    assert_eq!(withdrawn.id, owed);
     let stopped = store.snapshot(session_id).unwrap();
-    withdrawn_because(&stopped, behind, first);
-    assert_eq!(stopped.session.working_since, None);
-    assert_eq!(store.carried_steer_opener(session_id), None);
+    assert_eq!(read(&stopped, owed).status, PromptStatus::Cancelled);
+    assert_eq!(read(&stopped, owed).withdrawal, None);
     writer.shutdown().await.unwrap();
 }
 
@@ -424,7 +461,7 @@ async fn a_turn_failed_as_it_is_delivered_withdraws_the_steers_carried_to_it() {
 
     let settled = store.snapshot(session_id).unwrap();
     withdrawn_because(&settled, behind, failed.turn_id);
-    assert_eq!(failed.steers, 0);
+    assert_eq!(failed.carried_steers_bound, 0);
     writer.shutdown().await.unwrap();
 }
 
@@ -462,7 +499,7 @@ async fn another_prompts_turn_delivered_first_leaves_the_carried_steers_for_the_
         .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
         .unwrap()
         .expect("the carried steer begins its Turn");
-    assert_eq!(next.steers, 1);
+    assert_eq!(next.carried_steers_bound, 1);
     assert_eq!(
         store
             .next_pending_steer(session_id, next.turn_id)

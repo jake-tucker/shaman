@@ -2407,9 +2407,14 @@ impl ProviderOrchestrator {
         session_id: SessionId,
     ) -> Result<InterruptOutcome, InterruptSessionError> {
         Ok(match self.stop_session(session_id).await? {
-            SessionStop::Turn | SessionStop::Subagents | SessionStop::Watches => {
-                InterruptOutcome::StoppedWork
-            }
+            // The steers a completed Turn left waiting to begin the next were
+            // withdrawn to their writers: what the interrupt stopped is that
+            // next Turn, and it names no Prompt for this client to take back
+            // (ADR 0087).
+            SessionStop::Turn
+            | SessionStop::Subagents
+            | SessionStop::Watches
+            | SessionStop::WithdrewSteers => InterruptOutcome::StoppedWork,
             SessionStop::WithdrewPrompt(prompt) => InterruptOutcome::WithdrewPrompt { prompt },
         })
     }
@@ -2431,6 +2436,7 @@ impl ProviderOrchestrator {
             // connection that finished starting stays where it is, idle,
             // exactly as a Session between Turns keeps its connection.
             InterruptTarget::WithdrewPrompt(prompt) => Ok(SessionStop::WithdrewPrompt(prompt)),
+            InterruptTarget::WithdrewSteers => Ok(SessionStop::WithdrewSteers),
             InterruptTarget::Turn(turn) => self
                 .with_work_beneath(
                     session_id,
@@ -2620,7 +2626,9 @@ impl ProviderOrchestrator {
             Ok(SessionStop::Turn) => Ok(BrokeredStop::StoppedWork),
             Ok(SessionStop::Subagents) => Ok(BrokeredStop::StoppedDelegatedWork),
             Ok(SessionStop::Watches) => Ok(BrokeredStop::StoppedWatches),
-            Ok(SessionStop::WithdrewPrompt(_)) => Ok(BrokeredStop::WithdrewPrompt),
+            Ok(SessionStop::WithdrewPrompt(_) | SessionStop::WithdrewSteers) => {
+                Ok(BrokeredStop::WithdrewPrompt)
+            }
             Err(InterruptSessionError::NothingToInterrupt) => Ok(BrokeredStop::NothingRunning),
             Err(InterruptSessionError::SessionNotFound) => {
                 Err("The Subagent's Session no longer exists on this Shaman server.".to_owned())
@@ -4024,7 +4032,7 @@ async fn run_provider_session(
             // waited for this Session's next Turn, stand at the head of its
             // input, ahead of the Prompt.
             let reports = sessions.take_turn_head(session_id);
-            let steers = delivered.steers;
+            let carried_steers_bound = delivered.carried_steers_bound;
             let (turn_id, input) =
                 provider_turn_start(delivered, delivered_attachments, posture, reports.clone());
             let started = tokio::select! {
@@ -4063,7 +4071,7 @@ async fn run_provider_session(
                 let _ = updates.apply(|| sessions.reports_delivered(session_id));
             }
             active = Some(ActiveProviderTurn::new(turn_id));
-            carried_steers_owed = steers;
+            carried_steers_owed = carried_steers_bound;
             subagents.continuation_answered();
             // A Prompt that won the race to a Watch's wake begins the Turn
             // in which the Agent hears of it.
@@ -5774,6 +5782,9 @@ enum SessionStop {
     /// The Prompt the Session was Working over but had not delivered, now
     /// Cancelled.
     WithdrewPrompt(Box<Prompt>),
+    /// The steers a completed Turn left waiting to begin the next, now each
+    /// withdrawn to whoever wrote it (ADR 0087).
+    WithdrewSteers,
 }
 
 /// What stopping one brokered Subagent did, so the Agent that asked is told

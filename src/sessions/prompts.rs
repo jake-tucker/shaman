@@ -112,7 +112,7 @@ pub(crate) struct DeliveredTurn {
     pub(crate) agent: Option<AgentIdentity>,
     /// How many steers a completed Turn left waiting this Turn's delivery
     /// bound to it, each owed a steer of it once it works (ADR 0087).
-    pub(crate) steers: usize,
+    pub(crate) carried_steers_bound: usize,
 }
 
 pub(crate) enum DeliveredTurnStatus {
@@ -979,7 +979,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
         record.steer_targets.remove(&prompt_id);
-        delivered.steers = record.bind_carried_steers(prompt_id, delivered.turn_id);
+        delivered.carried_steers_bound = record.bind_carried_steers(prompt_id, delivered.turn_id);
         if record.selection_retry_prompt == Some(prompt_id) {
             record.selection_retry_prompt = None;
         }
@@ -1583,7 +1583,7 @@ pub(super) fn prepare_prompt_delivery(
             prompt,
             turn_id,
             agent,
-            steers: 0,
+            carried_steers_bound: 0,
         },
         changes,
     )

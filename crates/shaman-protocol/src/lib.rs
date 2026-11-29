@@ -6482,11 +6482,14 @@ pub enum PromptWithdrawal {
     /// before the Compaction completed does, or Shaman stopping with nothing
     /// left to deliver it (ADR 0073).
     CompactionUnfinished { turn_id: TurnId },
-    /// The Prompt was sent to steer `turn_id`, which failed or was
-    /// interrupted before its Agent took it, a lost connection among the
-    /// ways: written for work that did not finish, it goes back to its
-    /// writer to choose again (ADR 0087). A client that does not know this
-    /// reason reads the Prompt cancelled and gives nothing back.
+    /// The Prompt was written to steer `turn_id`, which ended without its
+    /// Agent taking it: that Turn failed or was interrupted, a lost
+    /// connection among the ways, or it completed and an interrupt then
+    /// stopped the next Turn the steer was waiting to begin or steer.
+    /// Written for work that did not go on, it goes back to its writer, and
+    /// not to whoever interrupted, to choose again (ADR 0087). A client that
+    /// does not know this reason reads the Prompt cancelled and gives
+    /// nothing back.
     TurnEndedFirst { turn_id: TurnId },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
@@ -6504,7 +6507,10 @@ pub enum PromptWithdrawal {
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum InterruptOutcome {
     /// The interrupt stopped work already under way: an active Turn, or the
-    /// Subagents that outlived one.
+    /// Subagents that outlived one. So too where it stopped the Turn that
+    /// steers a completed Turn left waiting were owed, withdrawing each to
+    /// whoever wrote it, which names no Prompt for the client that asked
+    /// (ADR 0087).
     StoppedWork,
     /// The interrupt withdrew a Prompt that had been admitted to begin a Turn
     /// and never delivered. The Prompt is carried as it now stands, Cancelled.

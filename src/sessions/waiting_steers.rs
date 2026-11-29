@@ -72,18 +72,17 @@ impl SessionRecord {
         turn_id: TurnId,
         status: TurnStatus,
     ) -> WaitingSteerSettlement {
-        let waiting = self.steers_waiting_for(turn_id);
         if status != TurnStatus::Completed {
             return WaitingSteerSettlement {
-                withdrawals: waiting
-                    .iter()
-                    .map(|prompt| withdrawal(prompt.id, turn_id))
-                    .collect(),
+                withdrawals: self.withdraw_waiting_steers(turn_id),
                 opener: None,
                 carried: None,
             };
         }
-        let mut ids = waiting.iter().map(|prompt| prompt.id);
+        let mut ids = self
+            .steers_waiting_for(turn_id)
+            .into_iter()
+            .map(|prompt| prompt.id);
         let Some(opener) = ids.next() else {
             return WaitingSteerSettlement {
                 withdrawals: Vec::new(),
@@ -102,6 +101,17 @@ impl SessionRecord {
         }
     }
 
+    /// The withdrawal of every steer waiting for `turn_id`, which is
+    /// settling without completing: each goes back to whoever wrote it.
+    pub(super) fn withdraw_waiting_steers(&self, turn_id: TurnId) -> Vec<SessionChange> {
+        self.withdrawals(
+            self.steers_waiting_for(turn_id)
+                .into_iter()
+                .map(|prompt| prompt.id),
+            turn_id,
+        )
+    }
+
     /// Keeps what `settlement` carried to the next Turn, once the commit
     /// settling the Turn it was read for has landed.
     pub(super) fn carry_steers(&mut self, settlement: WaitingSteerSettlement) {
@@ -117,6 +127,14 @@ impl SessionRecord {
         self.is_waiting(opener).then_some(opener)
     }
 
+    /// What a completed Turn carried, where `opener` is the steer it left
+    /// owed the next Turn's start.
+    fn carried_behind(&self, opener: PromptId) -> Option<&CarriedSteers> {
+        self.carried_steers
+            .as_ref()
+            .filter(|carried| carried.opener == opener)
+    }
+
     /// The withdrawal of every steer carried behind `delivered`, where it is
     /// the carried steer owed the next Turn's start and its Turn, `turn_id`,
     /// was settled as failed as it was delivered: the steers that Turn was
@@ -127,14 +145,36 @@ impl SessionRecord {
         delivered: PromptId,
         turn_id: TurnId,
     ) -> Vec<SessionChange> {
-        self.carried_steers
-            .iter()
-            .filter(|carried| carried.opener == delivered)
-            .flat_map(|carried| carried.steers.iter())
-            .copied()
-            .filter(|prompt_id| self.is_waiting(*prompt_id))
-            .map(|prompt_id| withdrawal(prompt_id, turn_id))
-            .collect()
+        self.carried_behind(delivered)
+            .map(|carried| self.withdrawals(carried.steers.iter().copied(), turn_id))
+            .unwrap_or_default()
+    }
+
+    /// The withdrawal of every steer a completed Turn carried, `withdrawn`
+    /// among them, where `withdrawn` is the one it left owed the next
+    /// Turn's start, which an interrupt is withdrawing: what the reader
+    /// stopped is not begun again with words written for the work before
+    /// it, and each steer, the first as much as the rest, is one the Turn
+    /// it was written to steer ended without taking, so each goes back to
+    /// whoever wrote it and none to whoever interrupted (ADR 0087). `None`
+    /// where `withdrawn` is no such steer, which the interrupt withdraws as
+    /// it would any Prompt owed a Turn (ADR 0024). [`Self::forget_carried`]
+    /// lets go of them once the withdrawal has landed.
+    pub(super) fn carried_withdrawals_at_interrupt(
+        &self,
+        withdrawn: PromptId,
+    ) -> Option<Vec<SessionChange>> {
+        self.carried_behind(withdrawn).map(|carried| {
+            self.withdrawals(
+                std::iter::once(carried.opener).chain(carried.steers.iter().copied()),
+                carried.from,
+            )
+        })
+    }
+
+    /// Lets go of every steer a completed Turn carried, all withdrawn.
+    pub(super) fn forget_carried(&mut self) {
+        self.carried_steers = None;
     }
 
     /// Binds every steer carried behind `delivered` to `turn_id`, the Turn
@@ -143,17 +183,12 @@ impl SessionRecord {
     /// carried steer owed the next Turn's start; any other Prompt's Turn,
     /// one begun ahead of it, binds none, and they wait on for its own.
     pub(super) fn bind_carried_steers(&mut self, delivered: PromptId, turn_id: TurnId) -> usize {
-        if self
+        let Some(carried) = self
             .carried_steers
-            .as_ref()
-            .is_none_or(|carried| carried.opener != delivered)
-        {
+            .take_if(|carried| carried.opener == delivered)
+        else {
             return 0;
-        }
-        let carried = self
-            .carried_steers
-            .take()
-            .expect("the carried steers were just read");
+        };
         let mut bound = 0;
         for prompt_id in carried.steers {
             if self.is_waiting(prompt_id) {
@@ -164,28 +199,17 @@ impl SessionRecord {
         bound
     }
 
-    /// The withdrawal of the steers carried behind `withdrawn`, the steer a
-    /// completed Turn left owed the next Turn's start, which an interrupt
-    /// has just withdrawn: what the reader stopped is not begun again with
-    /// words written for it, so each goes back to whoever wrote it, as from
-    /// a Turn interrupted under them. Lets go of what was carried.
-    pub(super) fn withdraw_carried_behind(&mut self, withdrawn: PromptId) -> Vec<SessionChange> {
-        if self
-            .carried_steers
-            .as_ref()
-            .is_none_or(|carried| carried.opener != withdrawn)
-        {
-            return Vec::new();
-        }
-        let carried = self
-            .carried_steers
-            .take()
-            .expect("the carried steers were just read");
-        carried
-            .steers
+    /// The withdrawal of each of `steers` still waiting, the Turn it was
+    /// written to steer, `turn_id`, having ended without taking it.
+    fn withdrawals(
+        &self,
+        steers: impl IntoIterator<Item = PromptId>,
+        turn_id: TurnId,
+    ) -> Vec<SessionChange> {
+        steers
             .into_iter()
             .filter(|prompt_id| self.is_waiting(*prompt_id))
-            .map(|prompt_id| withdrawal(prompt_id, carried.from))
+            .map(|prompt_id| withdrawal(prompt_id, turn_id))
             .collect()
     }
 
@@ -198,8 +222,8 @@ impl SessionRecord {
     }
 }
 
-/// The withdrawal of the steer `prompt_id`, whose Turn `turn_id` ended
-/// before its Agent took it.
+/// The withdrawal of the steer `prompt_id`, written to steer `turn_id`,
+/// which ended before its Agent took it.
 fn withdrawal(prompt_id: PromptId, turn_id: TurnId) -> SessionChange {
     SessionChange::PromptWithdrawn {
         prompt_id,

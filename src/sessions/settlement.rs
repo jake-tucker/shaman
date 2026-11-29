@@ -65,6 +65,13 @@ pub(crate) enum InterruptTarget {
     /// decision and the mutation are one act under the store lock, so a
     /// delivery that wins the race is seen as a Turn to stop instead.
     WithdrewPrompt(Box<Prompt>),
+    /// The Session was Working only because a Turn that completed left a
+    /// steer owed the next Turn's start, so the interrupt withdrew it and
+    /// every steer carried behind it, each to whoever wrote it: they are
+    /// steers no Turn took, which go back to their writers rather than to
+    /// whoever interrupted (ADR 0087). They are withdrawn by the time this
+    /// is returned, and nothing is left to ask a Provider.
+    WithdrewSteers,
 }
 
 /// What the store sees when it is asked what an interrupt should reach, before
@@ -205,11 +212,7 @@ impl SessionStore {
         // Prompt waiting, naming no reason, as the next Server reads it
         // (ADR 0029).
         if interventions == OpenInterventions::TurnEnded {
-            changes.extend(
-                record
-                    .settle_waiting_steers(turn_id, TurnStatus::Failed)
-                    .withdrawals,
-            );
+            changes.extend(record.withdraw_waiting_steers(turn_id));
         }
         state.commit(&self.storage, session_id, changes)
     }
@@ -391,17 +394,31 @@ impl SessionStore {
             InterruptReading::UndeliveredPrompt(prompt) => prompt,
         };
         let prompt_id = prompt.id;
-        let mut changes = vec![SessionChange::PromptStatusChanged {
-            prompt_id,
-            status: PromptStatus::Cancelled,
-        }];
-        // The steer a completed Turn left owed the next Turn's start takes
-        // the steers waiting behind it with it (ADR 0087).
-        if let Some(record) = state.sessions.get_mut(&session_id) {
-            changes.extend(record.withdraw_carried_behind(prompt_id));
+        // The steer a completed Turn left owed the next Turn's start goes,
+        // with the steers waiting behind it, to whoever wrote each, and is
+        // handed to no one who interrupted (ADR 0087).
+        if let Some(withdrawals) = state
+            .sessions
+            .get(&session_id)
+            .and_then(|record| record.carried_withdrawals_at_interrupt(prompt_id))
+        {
+            state
+                .commit(&self.storage, session_id, withdrawals)
+                .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
+            if let Some(record) = state.sessions.get_mut(&session_id) {
+                record.forget_carried();
+            }
+            return Ok(InterruptTarget::WithdrewSteers);
         }
         state
-            .commit(&self.storage, session_id, changes)
+            .commit(
+                &self.storage,
+                session_id,
+                vec![SessionChange::PromptStatusChanged {
+                    prompt_id,
+                    status: PromptStatus::Cancelled,
+                }],
+            )
             .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
         let mut withdrawn = *prompt;
         withdrawn.status = PromptStatus::Cancelled;

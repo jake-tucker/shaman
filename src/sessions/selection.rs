@@ -264,11 +264,7 @@ impl SessionStore {
             );
             // A steer the rejected Turn never took goes back to whoever wrote
             // it, as from any Turn that failed under it (ADR 0087).
-            changes.extend(
-                record
-                    .settle_waiting_steers(turn_id, TurnStatus::Failed)
-                    .withdrawals,
-            );
+            changes.extend(record.withdraw_waiting_steers(turn_id));
             (
                 prompt.clone(),
                 mark_unavailable,

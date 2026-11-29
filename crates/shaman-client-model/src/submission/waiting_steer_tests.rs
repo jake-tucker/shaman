@@ -324,3 +324,93 @@ fn a_withdrawal_for_a_reason_the_client_does_not_know_shows_the_prompt_cancelled
         .map(|prompt| prompt.status);
     assert_eq!(shown, Some(PromptStatus::Cancelled));
 }
+
+/// A Session a completed Turn left owed the next Turn's start by a steer
+/// still waiting: Working, with no Turn at work.
+fn owed_by_a_carried_steer() -> SessionSnapshot {
+    let mut session = snapshot();
+    session.turns = vec![turn(None, TurnStatus::Completed)];
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
+    session
+}
+
+/// The reader interrupts the open Session, confirming it.
+fn interrupt(model: &mut ClientModel) -> ClientTransition {
+    let moment = crate::fixtures::moment();
+    act(model, ReaderAct::RequestInterrupt(moment));
+    act(model, ReaderAct::ConfirmInterrupt(moment)).transition
+}
+
+/// How many times the model has handed `key`'s draft something back.
+fn handed_back(model: &ClientModel, key: &DraftKey) -> u64 {
+    model
+        .drafts()
+        .get(key)
+        .map_or(0, |draft| draft.handed_back())
+}
+
+#[test]
+fn the_writer_who_interrupts_the_turn_its_carried_steer_was_owed_has_it_back_once() {
+    let session = owed_by_a_carried_steer();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (steer, held) = admit(&mut model, &session, "Change course", PromptDelivery::Steer);
+    assert!(matches!(
+        interrupt(&mut model),
+        ClientTransition::InterruptSession { .. }
+    ));
+    let before = handed_back(&model, &key);
+
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptWithdrawn {
+            prompt_id: steer.id,
+            withdrawal: PromptWithdrawal::TurnEndedFirst {
+                turn_id: held.turns[0].id,
+            },
+        }],
+    );
+
+    assert_eq!(model.drafts().text(&key), "Change course");
+    assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
+}
+
+#[test]
+fn an_interrupter_who_did_not_write_the_carried_steer_is_handed_nothing() {
+    let session = owed_by_a_carried_steer();
+    let elsewhere = InitialPrompt {
+        id: shaman_protocol::PromptId::new(),
+        text: "Written on another Client".to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let held = holding(
+        &session,
+        &elsewhere,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
+    );
+    let mut model = open_on(&held);
+    let key = draft_key(&model, &held);
+    assert!(matches!(
+        interrupt(&mut model),
+        ClientTransition::InterruptSession { .. }
+    ));
+
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptWithdrawn {
+            prompt_id: elsewhere.id,
+            withdrawal: PromptWithdrawal::TurnEndedFirst {
+                turn_id: held.turns[0].id,
+            },
+        }],
+    );
+
+    assert!(
+        model.drafts().is_empty(&key),
+        "a steer no Turn took is its writer's, not the interrupter's"
+    );
+}
