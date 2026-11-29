@@ -329,8 +329,10 @@ impl ClientModel {
     /// Gives the keys back to the draft where what held them no longer
     /// stands: a queued Prompt no longer queued gives way to the first still
     /// queued, and an interrupt's confirmation stands only while what it
-    /// would stop is still running and its time has not run out.
-    pub(crate) fn settle_composer_mode(&mut self, moment: Moment) {
+    /// would stop is still running and its time has not run out. A Client
+    /// whose clock comes round on an interrupt armed too long hands it the
+    /// moment, settling nothing else, as a tick would besides.
+    pub fn settle_composer_mode(&mut self, moment: Moment) {
         let queued = self.open.projection().map(|open| {
             self.queued_prompts(open.session_id())
                 .iter()

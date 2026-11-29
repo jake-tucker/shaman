@@ -4,8 +4,8 @@
 use shaman_protocol::{PromptDelivery, SessionTimestamp, TurnStatus};
 
 use crate::{
-    entrance::{ClientEvent, ReaderAct},
-    fixtures::{act, apply, model, moment, open_on, snapshot, start, submit, turn, write},
+    entrance::ReaderAct,
+    fixtures::{act, model, moment, open_on, snapshot, start, submit, turn, write},
     keys::{ComposerAct, ComposerButton, INTERRUPT_CONFIRMATION_TIMEOUT},
 };
 
@@ -98,10 +98,11 @@ fn an_armed_interrupt_says_so_and_lapses_when_the_model_says() {
         Some("esc again to interrupt")
     );
 
-    apply(
-        &mut model,
-        ClientEvent::Tick(crate::fixtures::moment_at(lapses)),
-    );
-    assert!(!model.interrupt_armed(), "a tick at the lapse lets it go");
+    model.settle_composer_mode(crate::fixtures::moment_at(
+        lapses - std::time::Duration::from_millis(1),
+    ));
+    assert!(model.interrupt_armed(), "it stands until the lapse");
+    model.settle_composer_mode(crate::fixtures::moment_at(lapses));
+    assert!(!model.interrupt_armed(), "settled at the lapse, it is gone");
     assert_eq!(model.interrupt_lapses_at(), None);
 }

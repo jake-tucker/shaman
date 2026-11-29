@@ -6,8 +6,15 @@
 //! ⌘Return on a Mac. Esc never leaves the field and never clears a draft: once, where there is something to interrupt,
 //! it arms the interrupt, which the composer line then says in the model's words; a second stops, held Esc repeats
 //! nothing, and any other key disarms. An armed interrupt lapses when the model says, timed on Rune's frame clock
-//! ([`poll`]). Nothing clears a draft by key. ⌘C or Ctrl+C with nothing selected in the field copies what is
-//! selected in the Transcript. Prompt history hangs on the
+//! ([`poll`]). Nothing clears a draft by key.
+//!
+//! The keys rest in the field while the reader reads, so a press on the Transcript leaves them there, and a selection
+//! made in the Transcript is the latest of the two: it collapses one in the field ([`Window::transcript_selected`]),
+//! and ⌘C or Ctrl+C with nothing selected in the field copies what is selected in the Transcript. ⌘A and Shift with an
+//! arrow act on the draft, not on a selection in the Transcript, since the field holds the keys; what a screen reader
+//! and the keyboard reach in the Transcript is E16's.
+//!
+//! Prompt history hangs on the
 //! draft's ends: ↑ with the caret at the very start recalls the Prompt before, ↓ at the very end the one after, since a
 //! hook is told the caret's offset and not the wrapped row it stands on, and Rune's editor takes the caret to the
 //! start on ↑ from the first row and to the end on ↓ from the last. PageUp and PageDown page the Transcript, and ⌘↓
@@ -238,7 +245,10 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let caret = window.composer.focus;
     let collapsed = window.composer.anchor == caret;
     // The keys rest in the field while the reader selects in the Transcript, so with nothing selected in the field the
-    // copy chord copies what is selected there, which the field would otherwise take and copy nothing of.
+    // copy chord copies what is selected there, which the field would otherwise take and copy nothing of. It copies the
+    // selection's text, as the Transcript's own "Copy" does: the HTML Rune writes beside it when it copies a selection
+    // itself is Rune's own (`RuntimeCore::copy_html`), and an app is handed none. Rune giving a selection's HTML to an
+    // app (on `TextSelection`, or a `Tx` act that copies the selection as Rune does) removes this difference.
     if collapsed
         && is(window, ev, "mod+c")
         && let Some(selected) = tx.text_selection()
@@ -284,8 +294,8 @@ pub(crate) struct Armed {
 }
 
 /// What the window does at the start of every frame for the composer, at `clock`, Rune's frame clock: an interrupt
-/// armed lapses as long after the window saw it armed as the model gives it, measured on that clock, when the model is
-/// handed a tick dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
+/// armed lapses as long after the window saw it armed as the model gives it, measured on that clock, when the model
+/// settles the composer's mode at a moment dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
 /// the wall. Answers whether anything changed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
@@ -312,14 +322,24 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         return false;
     }
     window.armed = None;
-    window.apply(ClientEvent::Tick(Moment {
+    // The composer's mode alone, settled at the lapse the model named; nothing else a tick moves.
+    window.model.settle_composer_mode(Moment {
         now: lapses_at,
         ..moment()
-    }));
+    });
     true
 }
 
 impl Window {
+    /// A selection began or moved in the Transcript: it is the latest, so a selection in the field collapses where its
+    /// caret stands, and the copy chord copies the Transcript's.
+    pub(crate) fn transcript_selected(&mut self) {
+        if self.composer.anchor != self.composer.focus {
+            let caret = self.composer.focus;
+            self.composer.set_caret(caret);
+        }
+    }
+
     /// Esc: the interrupt's first press arms it, where there is anything to stop, and its second carries it out.
     fn interrupt(&mut self) {
         let act = if self.model.interrupt_armed() {

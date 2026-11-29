@@ -472,6 +472,9 @@ fn the_keys_stay_in_the_composer_as_its_view_is_replaced_and_after_any_press() {
     assert!(in_composer(&rt), "a press on a button of the band");
 
     open(&mut rt, &first);
+    // Opening another Session puts the keys back in its composer whatever the row does, so the row pressed is the
+    // open Session's own, which opens nothing.
+    press(&mut rt, &crate::sessions::key_of(&reference(&first)));
     assert!(in_composer(&rt), "a press on a Sidebar row");
 }
 
@@ -741,7 +744,7 @@ fn the_button_steers_only_where_a_turn_is_at_work() {
 }
 
 #[test]
-fn the_copy_chord_copies_a_transcript_selection_and_a_selection_in_the_field_wins() {
+fn the_copy_chord_copies_the_latest_selection_the_transcripts_or_the_fields() {
     let idle = session("Copied", 1, false);
     let (mut rt, _, recorded) = reading_recorded(&[&idle]);
     let row = rt
@@ -767,11 +770,9 @@ fn the_copy_chord_copies_a_transcript_selection_and_a_selection_in_the_field_win
         "the copy chord copies the Transcript's selection"
     );
 
+    // A selection made in the field after the Transcript's is the latest, and the field's to copy.
     typed(&mut rt, "mine");
-    rt.update(|window, tx| {
-        window.composer.set_selection(0, 4);
-        tx.select_text(crate::transcript::text_key(&row), 0..8);
-    });
+    rt.update(|window, _| window.composer.set_selection(0, 4));
     rt.frame(0.0);
     rt.copy_request = None;
     chord(&mut rt, Key::Command('c'), PRIMARY);
@@ -785,4 +786,22 @@ fn the_copy_chord_copies_a_transcript_selection_and_a_selection_in_the_field_win
         .take()
         .map(|write| write.content().text().to_owned());
     assert_eq!(copied.as_deref(), Some("mine"));
+
+    // One made in the Transcript after it is the latest again: it collapses the field's, and is what is copied.
+    rt.update(|_, tx| tx.select_text(crate::transcript::text_key(&row), 0..5));
+    // Rune tells the Transcript of the change in the frame after the selection lands.
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(
+        (rt.state.composer.anchor, rt.state.composer.focus),
+        (4, 4),
+        "the field's selection collapses where its caret stood"
+    );
+    chord(&mut rt, Key::Command('c'), PRIMARY);
+    assert_eq!(
+        recorded.copied.borrow().last().map(String::as_str),
+        Some(&said[..5]),
+        "the Transcript's is copied"
+    );
+    assert_eq!(draft(&rt), "mine", "and the draft stands");
 }

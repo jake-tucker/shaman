@@ -225,10 +225,13 @@ it does not take, so a run it cannot honour fails rather than passing by running
   from are there (`Services` holds the ones a window reaches); Notifications and files dropped in join them. A menu a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
   (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. ⌘C
-  (Ctrl+C off a Mac) on a selection in the Transcript does not: Rune copies a selection on that chord itself, joining
-  its texts as a selection group joins them, and an app taking the chord in its own `on_key` would take it from every
-  text field too. A headless runtime never writes the system clipboard, and a test reads what a selection copies with
-  `Runtime::selected_text`. What the OS says of a
+  (Ctrl+C off a Mac) on a selection in the Transcript does too while the composer's field holds the keys, as it does
+  whenever nothing is over the window: a focused field takes the chord before Rune's own copy of a selection would, so
+  the composer's key hook copies the Transcript's selection, its text, where the field has none of its own selected
+  (`src/composer.rs` says why its HTML is not copied beside it). With no field focused Rune copies a selection on that
+  chord itself, joining its texts as a selection group joins them; an app taking the chord in its own `on_key` would
+  take it from every text field too. A headless runtime never writes the system clipboard, and a test reads what a
+  selection copies with `Runtime::selected_text`, or what the composer's hook copied from the recording clipboard. What the OS says of a
   path is only read, so its stand-in, `PosedPaths`, answers as a test poses it and records nothing.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window, its
   model among it. The process holds only what there is one of however many windows are open, such as the Server's

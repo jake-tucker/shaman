@@ -322,6 +322,12 @@ fn transcript(
         // A press on a row, or on the space between, leaves the keys in the composer, or puts them back there.
         .preserve_focus_on_press(true)
         .on_press(|window: &mut Window| window.composer.focused = true)
+        // A selection made here is the latest, over one in the composer.
+        .on_selection_change(|window: &mut Window, change, _| {
+            if change.selection().is_some() {
+                window.transcript_selected();
+            }
+        })
         .child(rows)
 }
 
