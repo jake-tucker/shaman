@@ -428,6 +428,10 @@ fn a_prompt_with_nothing_in_it_is_refused_and_says_why() {
         text_of(&rt, "composer-line"),
         "Prompt must contain non-whitespace text"
     );
+    assert!(
+        element(&rt, "composer-line").rect[1] < element(&rt, "composer").rect[1],
+        "the composer line stands over the composer"
+    );
 }
 
 /// Writes `text` into the composer, as the reader typing it would.
@@ -653,4 +657,35 @@ fn after_a_run_ends_as_its_session_cannot_be_read_try_again_goes_back_to_the_lis
             .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListSessions(_)))),
         "which is listed afresh, to open it again from"
     );
+}
+
+#[test]
+fn a_keystroke_elsewhere_in_the_draft_keeps_what_the_draft_binds() {
+    let (snapshot, _) = conversation("Bound", 1);
+    let (mut rt, _) = reading(&snapshot);
+    // A draft the model holds binding a picture's label, as one given back with its Attachment would.
+    rt.update(|window, _| {
+        let key = window.model.draft_in_view();
+        window
+            .model
+            .drafts_mut()
+            .draft_mut(key)
+            .insert_attachment(0..0, shaman_protocol::AttachmentId::of_bytes(b"a picture"))
+            .expect("the start is a span");
+        window.show_draft();
+    });
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "composer"), "[Image 1] ");
+
+    write(&mut rt, "look");
+
+    let draft = rt
+        .state
+        .model
+        .drafts()
+        .get(&rt.state.model.draft_in_view())
+        .expect("the draft is held");
+    assert!(draft.text().contains("[Image 1]"), "{:?}", draft.text());
+    assert!(draft.text().contains("look"), "{:?}", draft.text());
+    assert_eq!(draft.bindings().iter().count(), 1, "the label stays bound");
 }

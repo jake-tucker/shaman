@@ -290,7 +290,9 @@ async fn serve(
         if attached.as_ref().is_none_or(|task| task.is_finished()) {
             attached = match &config {
                 Ok(config) => match attach(config, &*land).await {
-                    Ok(client) => Some(tokio::spawn(serve_attached(
+                    // The client that has just attached is the run's, which lasts until the window ends it, the
+                    // start fails, or the Server leaves it nothing to draw from.
+                    Ok(client) => Some(tokio::spawn(crate::run::run(
                         client,
                         config.clone(),
                         land.clone(),
@@ -335,12 +337,6 @@ pub async fn attach(
     })
     .await
     .map_err(|error| of_connect(&error, &config.client))
-}
-
-/// Hands the client that has just attached to the run, which lasts until the window ends it, the start fails, or the
-/// Server leaves it nothing to draw from.
-async fn serve_attached(client: ManagedClient, config: StartConfig, land: Land) {
-    crate::run::run(client, config, land).await;
 }
 
 #[cfg(test)]

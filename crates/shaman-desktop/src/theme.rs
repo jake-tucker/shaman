@@ -46,18 +46,22 @@ impl Form {
 /// A theme: the kit each of its two forms builds. A later theme is another pair.
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
+    /// The theme's own name, which tells it from every other: what a drawing kept by the theme it was drawn in is kept
+    /// by.
+    name: &'static str,
     kit: fn(Form) -> Kit,
 }
 
 impl Theme {
     /// The app's one theme, Rune's neutral kit.
     pub(crate) const NEUTRAL: Theme = Theme {
+        name: "neutral",
         kit: |form| Kit::neutral(form.is_dark()),
     };
 
     /// What tells this theme from another, for a drawing kept by the theme it was drawn in.
-    pub(crate) fn identity(self) -> usize {
-        self.kit as usize
+    pub(crate) fn identity(self) -> &'static str {
+        self.name
     }
 }
 
@@ -275,18 +279,22 @@ pub(crate) mod tests {
     /// A second theme, which exists only in tests: three odd colours, its light form a pale lime under a deep purple
     /// and its dark form the other way about, with an orange accent. So the seam carries two themes.
     pub(crate) const ODD: Theme = Theme {
+        name: "odd",
         kit: |form| seeded(form, ["#d4ff3a", "#3b0a57"], ["#3b0a57", "#d4ff3a"]),
     };
 
     /// Themes whose text only just reads, which hold the ANSI rule where it has least room: Solarized's two pairs,
     /// greys at the edge of reading, and a dusk of cream and slate.
     const SOLARIZED: Theme = Theme {
+        name: "solarized",
         kit: |form| seeded(form, ["#fdf6e3", "#657b83"], ["#002b36", "#839496"]),
     };
     const EDGE_GREYS: Theme = Theme {
+        name: "edge-greys",
         kit: |form| seeded(form, ["#ffffff", "#6a6a6a"], ["#202020", "#909090"]),
     };
     const DUSK: Theme = Theme {
+        name: "dusk",
         kit: |form| seeded(form, ["#decfb4", "#494f67"], ["#494f67", "#decfb4"]),
     };
 
@@ -300,6 +308,14 @@ pub(crate) mod tests {
     ];
 
     const FORMS: [Form; 2] = [Form::Light, Form::Dark];
+
+    #[test]
+    fn each_theme_is_told_from_every_other() {
+        let mut identities = THEMES.map(|(_, theme)| theme.identity()).to_vec();
+        identities.sort_unstable();
+        identities.dedup();
+        assert_eq!(identities.len(), THEMES.len(), "{identities:?}");
+    }
 
     /// The `start-failed` scene drawn in `theme`, under an OS in `form`.
     fn drawn_in(theme: Theme, form: Form) -> Runtime<Window> {

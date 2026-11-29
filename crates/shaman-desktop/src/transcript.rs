@@ -288,8 +288,8 @@ fn activity_line(activity: &Activity) -> String {
     }
 }
 
-/// The composer: Return sends what it holds to the open Session, and the line beneath it says what became of that
-/// where the model has something to say.
+/// The composer: Return sends what it holds to the open Session, and the composer line over it says what became of
+/// that where the model has something to say.
 fn composer(window: &Window, kit: &Kit) -> El {
     let field = text_input(&window.composer, kit.ty.body)
         .key("composer")
@@ -309,8 +309,7 @@ fn composer(window: &Window, kit: &Kit) -> El {
         .w_full()
         .px(INSET)
         .pb(INSET)
-        .gap(6.0)
-        .child(field);
+        .gap(6.0);
     if let Some(said) = window.model.composer_line() {
         foot = foot.child(
             text(said.to_owned())
@@ -320,7 +319,7 @@ fn composer(window: &Window, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    foot
+    foot.child(field)
 }
 
 #[cfg(test)]

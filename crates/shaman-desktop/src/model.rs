@@ -231,12 +231,14 @@ impl Window {
         self.show_draft();
     }
 
-    /// Hands the model the composer's text as the reader has just edited it, as the draft of the Session in view.
+    /// Hands the model the composer's text as the reader has just edited it, as the draft of the Session in view: as
+    /// the span the edit changed, the text the two hold alike before and after it standing, so that what the draft
+    /// binds outside the edit (a picture's label, a paste) stands too, as the model's own edits keep it.
     pub(crate) fn composed(&mut self) {
         let key = self.model.draft_in_view();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
-        let end = draft.text().len();
-        draft.replace(0..end, &self.composer.text);
+        let (changed, written) = edited(draft.text(), &self.composer.text);
+        draft.replace(changed, written);
         self.composing = Some(key);
     }
 
@@ -266,5 +268,40 @@ impl Window {
         }));
         self.reply(owed::owed(applied));
         self.show_draft();
+    }
+}
+
+/// The span of `was` an edit that left `is` changed, and what it wrote there: the longest run the two begin with alike
+/// and the longest they end with alike, each on a character's boundary, stand.
+fn edited<'a>(was: &str, is: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let before = was
+        .char_indices()
+        .zip(is.chars())
+        .find(|((_, was), is)| was != is)
+        .map_or(was.len().min(is.len()), |((at, _), _)| at);
+    let after = was[before..]
+        .chars()
+        .rev()
+        .zip(is[before..].chars().rev())
+        .take_while(|(was, is)| was == is)
+        .map(|(was, _)| was.len_utf8())
+        .sum::<usize>();
+    (before..was.len() - after, &is[before..is.len() - after])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edited;
+
+    #[test]
+    fn an_edit_is_the_span_it_changed_and_what_it_wrote_there() {
+        assert_eq!(edited("abc", "abXc"), (2..2, "X"));
+        assert_eq!(edited("abc", "ac"), (1..2, ""));
+        assert_eq!(edited("abc", "abc"), (3..3, ""));
+        assert_eq!(edited("", "hello"), (0..0, "hello"));
+        assert_eq!(edited("aaa", "aaaa"), (3..3, "a"));
+        assert_eq!(edited("héllo", "hallo"), (1..3, "a"));
+        // Where the edit could be told more ways than one, the longest run alike before it stands.
+        assert_eq!(edited("one two", "one three two"), (5..5, "hree t"));
     }
 }
