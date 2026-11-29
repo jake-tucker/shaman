@@ -383,7 +383,10 @@ fn approval_body(
 /// Key handler for the Approval panel (`on_key_preview` so keys work whether the panel group or one of its buttons
 /// holds focus).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.model.open_approval().is_none() || window.model.diff_sheet().is_some() {
+    if window.model.open_approval().is_none()
+        || window.model.diff_sheet().is_some()
+        || window.has_picker_open()
+    {
         return false;
     }
     // Esc dismisses even during the arming guard (unless a submission is already in flight).
@@ -499,10 +502,10 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    // Keep focus on the Approval panel while it stands (unless the Diff Sheet is open on top of it), and return
-    // focus to the composer when the Approval leaves.
-    let sheet_open = window.model.diff_sheet().is_some();
-    let shown = (!sheet_open)
+    // Keep focus on the Approval panel while it stands (unless the Diff Sheet or a picker dialog is open on top of
+    // it), and return focus to the composer when the Approval leaves.
+    let overlay_open = window.model.diff_sheet().is_some() || window.has_picker_open();
+    let shown = (!overlay_open)
         .then(|| window.model.open_approval().and_then(approval_id_of))
         .flatten();
     if shown != window.approval_focused {
@@ -513,7 +516,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             tx.focus_when_shown(APPROVAL_PANEL_KEY, false);
             changed = true;
         } else if was.is_some()
-            && !sheet_open
+            && !overlay_open
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
@@ -534,6 +537,7 @@ impl Window {
     pub(crate) fn approval_presentation_blocked(&self) -> bool {
         !matches!(self.server, ServerStanding::Attached)
             || self.model.diff_sheet().is_some()
+            || self.has_picker_open()
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
@@ -571,7 +575,7 @@ impl Window {
     /// Opens the oldest pending Intervention, or cycles to the next pending Intervention when one is standing
     /// (`⌘I` / `Ctrl+I`).
     pub(crate) fn open_or_cycle_intervention(&mut self) -> bool {
-        if self.model.diff_sheet().is_some() {
+        if self.model.diff_sheet().is_some() || self.has_picker_open() {
             return false;
         }
         if self.model.pending_approval_count() == 0 {

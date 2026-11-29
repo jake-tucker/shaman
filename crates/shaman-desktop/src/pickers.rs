@@ -262,6 +262,13 @@ pub(super) fn badge(label: &str, danger: bool, kit: &Kit) -> El {
 }
 
 impl Window {
+    /// Whether any picker dialog (Workspace Picker, Worktree Selector, or Directory Browser) is open.
+    pub(crate) fn has_picker_open(&self) -> bool {
+        self.model.workspace_picker().is_open()
+            || self.model.worktree_picker().open
+            || self.model.directory_browser().is_open()
+    }
+
     /// Refuses an action bound for an Unreachable Remote, saying why on the composer line.
     fn refuse_if_unreachable(&mut self) -> bool {
         let outlook = self.model.outlook();
@@ -323,6 +330,7 @@ impl Window {
             .model
             .workspace_picker_mut()
             .open(DestinationPurpose::Landing);
+        self.composer.focused = false;
         self.pickers.workspace_search = TextEdit::new("");
         self.pickers.workspace_search.focused = true;
         asks.push(Ask::Runtime(RuntimeRequest::ListWorkspaces(request)));
@@ -350,6 +358,7 @@ impl Window {
             .model
             .directory_browser_mut()
             .open(outlook.clone(), start, provenance);
+        self.composer.focused = false;
         self.pickers.browser_path = TextEdit::new(self.model.directory_browser().field());
         self.pickers.browser_path.focused = true;
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListDirectory {
@@ -382,6 +391,7 @@ impl Window {
         if self.resolution.resolving_workspace().is_some() {
             return;
         }
+        self.composer.focused = false;
         self.pickers.workspace_menu = None;
         self.model.workspace_picker_mut().close();
         self.model.directory_browser_mut().close();

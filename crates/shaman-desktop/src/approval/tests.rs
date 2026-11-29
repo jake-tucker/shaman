@@ -854,6 +854,65 @@ fn approval_does_not_steal_focus_while_sidebar_search_holds_input() {
 }
 
 #[test]
+fn approval_does_not_steal_focus_while_a_picker_dialog_is_open() {
+    let (mut snapshot, turn_id) = working_snapshot();
+    let (mut rt, _, _) = open_session(&snapshot);
+
+    // Open the Workspace Picker; its search field takes focus.
+    rt.update(|window, _| window.open_workspace_picker());
+    rt.frame(0.0);
+    assert!(rt.state.model.workspace_picker().is_open());
+    assert!(rt.state.pickers.workspace_search.focused);
+
+    // An Approval arrives while the Workspace Picker is open: it must not present or steal focus.
+    fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        None,
+    );
+    snapshot.revision = SessionRevision(2);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(snapshot)),
+    );
+    rt.frame(0.0);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Approval must not present while a picker dialog is open"
+    );
+    assert!(rt.state.model.workspace_picker().is_open());
+    assert!(rt.state.pickers.workspace_search.focused);
+    assert!(!rt.state.composer.focused);
+
+    // Closing the picker lets the pending Approval present itself and take focus.
+    rt.update(|window, _| window.close_pickers_and_focus_composer());
+    rt.frame(0.0);
+    assert!(find(&rt, APPROVAL_PANEL_KEY).is_some());
+    assert!(!rt.state.composer.focused);
+    assert!(rt.state.approval_focused.is_some());
+
+    // Opening a picker over a standing Approval suspends Approval focus without returning focus to the composer.
+    rt.update(|window, _| window.open_workspace_picker());
+    rt.frame(0.0);
+    assert!(rt.state.model.workspace_picker().is_open());
+    assert!(rt.state.pickers.workspace_search.focused);
+    assert!(!rt.state.composer.focused);
+    assert!(rt.state.approval_focused.is_none());
+
+    // Closing the picker returns focus to the standing Approval, not the composer.
+    rt.update(|window, _| window.close_pickers_and_focus_composer());
+    rt.frame(0.0);
+    assert!(rt.state.approval_focused.is_some());
+    assert!(!rt.state.composer.focused);
+}
+
+#[test]
 fn another_sessions_approval_marks_its_sidebar_row_and_nothing_else_in_the_window() {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
