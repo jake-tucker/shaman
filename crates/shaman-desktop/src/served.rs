@@ -457,13 +457,31 @@ impl ProviderSession for ScriptedSession {
 /// executable's window is.
 struct Served {
     rt: Runtime<Window>,
+    recorded: crate::os::Recorded,
     landed: mpsc::Receiver<StartEvent>,
     _start: ServerStart,
 }
 
 impl Served {
     fn on(server: &TestServer) -> Served {
-        let opened = Opening::new().on(server.channel).open();
+        Self::from_opened(server, Opening::new().on(server.channel).open())
+    }
+
+    fn on_with_poster(
+        server: &TestServer,
+        poster: Arc<crate::notifications::NotificationPoster>,
+        recorded: crate::os::RecordedNotifications,
+    ) -> Served {
+        Self::from_opened(
+            server,
+            Opening::new()
+                .on(server.channel)
+                .with_poster(poster, recorded)
+                .open(),
+        )
+    }
+
+    fn from_opened(server: &TestServer, opened: crate::testing::Opened) -> Served {
         let (to_window, landed) = mpsc::channel();
         let to_window = Mutex::new(to_window);
         let config = StartConfig::new(
@@ -484,6 +502,7 @@ impl Served {
         .expect("the start's thread");
         Served {
             rt: opened.rt,
+            recorded: opened.recorded,
             landed,
             _start: start,
         }
@@ -513,7 +532,12 @@ impl Served {
     /// Lets the window go, as the app's closing does, and waits for its start to end with it, which lets go of the
     /// client: what the start says meanwhile is passed over.
     fn close(self) {
-        let Served { rt, landed, _start } = self;
+        let Served {
+            rt,
+            recorded: _,
+            landed,
+            _start,
+        } = self;
         drop(rt);
         let deadline = Instant::now() + PROGRESS_DEADLINE;
         while Instant::now() < deadline {
@@ -1493,4 +1517,198 @@ fn refused_steers_stand_first_in_queue_and_several_return_to_one_composer_when_t
 
     served.close();
     drop(server);
+}
+
+#[test]
+fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_holds_one() {
+    use crate::notifications::{NotificationPoster, notification_id};
+    use crate::os::{OsNotification, RecordingNotifications};
+    use shaman::protocol::Outlook;
+
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-notifications-two-models"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let session = tokio.block_on(server.begin(&workspace(&holder), "Shared turn finished"));
+    let session_ref = SessionReference::new(Outlook::Local, session);
+
+    let (backend, recorded) = RecordingNotifications::new();
+    let poster = NotificationPoster::new(Box::new(backend), false);
+
+    let mut first = Served::on_with_poster(&server, poster.clone(), recorded.clone());
+    let mut second = Served::on_with_poster(&server, poster.clone(), recorded.clone());
+    for served in [&mut first, &mut second] {
+        served.rt.update(|window, _| {
+            window
+                .model
+                .set_notification_hold_delay(Duration::from_millis(5));
+        });
+    }
+
+    // Wait until both models hold the initial baseline listing (raising nothing at start).
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        first.pump();
+        second.pump();
+        let ready = |served: &Served| {
+            served
+                .rt
+                .state
+                .model
+                .notifications()
+                .sessions_for(&Outlook::Local)
+                .iter()
+                .any(|item| item.id() == session)
+        };
+        if ready(&first) && ready(&second) && server.script().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both models to establish initial notification baseline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        recorded.standing().is_empty(),
+        "initial baseline raises nothing"
+    );
+
+    // Complete the Turn on the Server: both models receive the update, run their hold timer through
+    // `shaman-client-runtime`, and call into the ONE shared poster for the same Session.
+    let script = server.script().expect("scripted Provider started");
+    say(&script, [ProviderEvent::TurnCompleted]);
+
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        first.pump();
+        second.pump();
+        let first_standing = first
+            .rt
+            .state
+            .model
+            .notifications()
+            .standing_for(&session_ref)
+            .is_some();
+        let second_standing = second
+            .rt
+            .state
+            .model
+            .notifications()
+            .standing_for(&session_ref)
+            .is_some();
+        if first_standing && second_standing {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both models to raise Notification for the finished Turn"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The recording stand-in holds exactly ONE Notification for the Session.
+    assert_eq!(
+        recorded.standing(),
+        [OsNotification {
+            id: notification_id(&session_ref),
+            title: "Shared turn finished".to_owned(),
+            body: "Finished\nscripted".to_owned(),
+        }]
+    );
+
+    // Opening the Session in the first window reports it Viewed and withdraws the standing Notification.
+    let row = crate::sessions::key_of(&session_ref);
+    first.until("the Session row is drawn", |rt| find(rt, &row));
+    press(&mut first.rt, &row);
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        first.pump();
+        second.pump();
+        if recorded.standing().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Notification withdrawal after Viewing"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    first.close();
+    second.close();
+    drop(server);
+}
+
+#[test]
+fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook() {
+    use crate::notifications::notification_id;
+    use crate::os::{NotificationPress, OsNotification};
+    use shaman::protocol::Outlook;
+
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-notif-remote-local"));
+    let remote = tokio.block_on(TestServer::start("desktop-notif-remote-peer"));
+    let remote_addr = tokio.block_on(remote.enable_serving());
+    tokio.block_on(local.pair_with("studio", &remote, remote_addr));
+
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let remote_session = tokio.block_on(remote.begin(&workspace(&holder), "Remote build"));
+    let studio = Outlook::Remote("studio".to_owned());
+    let remote_ref = SessionReference::new(studio.clone(), remote_session);
+
+    let mut served = Served::on(&local);
+    served.rt.update(|window, _| {
+        window
+            .model
+            .set_notification_hold_delay(Duration::from_millis(5));
+    });
+
+    // Outlook stays Local; the paired Remote's catalog is held automatically for Notifications.
+    served.until("paired Remote notification baseline is loaded", |rt| {
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        rt.state
+            .model
+            .notifications()
+            .sessions_for(&studio)
+            .iter()
+            .any(|item| item.id() == remote_session)
+            .then_some(())
+    });
+    let script = served.until("Remote Provider started", |_| remote.script());
+    assert!(served.recorded.notifications.standing().is_empty());
+
+    // Complete the Turn on the Remote Server.
+    say(&script, [ProviderEvent::TurnCompleted]);
+    let expected = OsNotification {
+        id: notification_id(&remote_ref),
+        title: "Remote build".to_owned(),
+        body: "Finished\nstudio › scripted".to_owned(),
+    };
+    let recorded_notifs = served.recorded.notifications.clone();
+    served.until("Remote Notification is raised", |_| {
+        (recorded_notifs.standing() == [expected.clone()]).then_some(())
+    });
+
+    // Pressing the Notification brings the window forward, turns the Outlook to `studio`, and opens the Session.
+    let press_id = expected.id.clone();
+    served.rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id: press_id,
+            activation_token: None,
+        });
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(*served.recorded.brought_forward.borrow(), 1);
+    assert_eq!(served.rt.state.model.outlook(), &studio);
+    served.until("Remote Session opens", |rt| {
+        (rt.state.model.open().reference() == Some(&remote_ref)).then_some(())
+    });
+    assert!(
+        served.recorded.notifications.standing().is_empty(),
+        "opening the Session withdraws its standing Notification"
+    );
+
+    served.close();
+    drop(local);
+    drop(remote);
 }

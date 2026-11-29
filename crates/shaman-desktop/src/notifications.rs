@@ -264,3 +264,6 @@ impl Drop for WithdrawOnDrop {
         let _ = self.0.withdraw_all();
     }
 }
+
+#[cfg(test)]
+mod tests;
