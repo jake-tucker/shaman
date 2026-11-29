@@ -186,11 +186,11 @@ impl Resolution {
     }
 
     /// Drops every pending ask as the Outlook turns to another Server (the runtime's `TurnOutlook` aborts all
-    /// resolutions in flight).
+    /// resolutions in flight). Leaves `outlook_asked` intact so an already-resolved local Landing is not overwritten
+    /// by a fresh startup `launch_request()` on a subsequent reconnect.
     pub(crate) fn reset_for_outlook_turn(&mut self) {
         self.pending.clear();
         self.chosen_workspace = None;
-        self.outlook_asked = false;
     }
 }
 

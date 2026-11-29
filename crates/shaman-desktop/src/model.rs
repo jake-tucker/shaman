@@ -58,6 +58,18 @@ pub(crate) fn moment() -> Moment {
     }
 }
 
+/// How the Sidebar's scope and listing follow an Outlook turn.
+enum OutlookScopeUpdate {
+    /// Deliberate turn via "Look into": show the new Outlook under "All workspaces".
+    ResetToAllWorkspaces,
+    /// Opening a Session from Everywhere (or another surface): preserve Everywhere via `turn_listing`, otherwise
+    /// reset to "All workspaces" and revisit the new Outlook.
+    PreserveEverywhereFromRow,
+    /// The current Outlook's Remote was removed: keep Everywhere or All workspaces, reset a Workspace scope from the
+    /// removed Remote to All workspaces, and revisit Local.
+    RemovedRemoteToLocal,
+}
+
 impl Window {
     /// The form the window is pinned to paint in, or none, where it paints in the OS's: the one `appearance.mode`
     /// pins in the Server's Settings as the model holds them, and until they arrive the one the window opened pinned
@@ -427,31 +439,15 @@ impl Window {
             }
         }
         if changed.outlook_removed.is_some() {
-            self.model.landing_mut().take_new_worktree();
-            self.close_pickers_for_outlook_turn();
-            self.resolution.reset_for_outlook_turn();
-            self.model.landing_mut().turn_to(
-                &Outlook::Local,
+            self.finish_turning_outlook_surfaces(
+                Outlook::Local,
                 (
                     Workspace::directory(PathBuf::from(".")),
                     Some(PathBuf::from(".")),
                 ),
+                None,
+                OutlookScopeUpdate::RemovedRemoteToLocal,
             );
-            let workspace = self.model.landing().workspace().clone();
-            self.model
-                .workspace_picker_mut()
-                .adopt_workspace(workspace.clone());
-            self.model.sidebar_mut().adopt_workspace(workspace);
-            if matches!(
-                self.model.sidebar().scope(),
-                SidebarListingScope::Workspace(_)
-            ) {
-                self.model
-                    .sidebar_mut()
-                    .choose_scope(SidebarListingScope::AllWorkspaces);
-            }
-            self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
-            self.model.sidebar_mut().adopt_outlook(Outlook::Local, true);
             asks.push(owed::turning(self.catalog_origins()));
             asks.push(self.resolve_outlook_landing(Outlook::Local));
         }
@@ -500,6 +496,61 @@ impl Window {
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
         self.pickers.workspace_menu = None;
+    }
+
+    /// Completes turning desktop surfaces (Landing, pickers, Sidebar, pending resolutions) toward `outlook` after
+    /// the model's Outlook has moved there.
+    fn finish_turning_outlook_surfaces(
+        &mut self,
+        outlook: Outlook,
+        fallback: (Workspace, Option<PathBuf>),
+        remember_checkout: Option<ResolvedCheckout>,
+        scope_update: OutlookScopeUpdate,
+    ) {
+        self.model.landing_mut().take_new_worktree();
+        self.close_pickers_for_outlook_turn();
+        self.resolution.reset_for_outlook_turn();
+        self.model.landing_mut().turn_to(&outlook, fallback);
+        if let Some(checkout) = remember_checkout {
+            self.model.landing_mut().remember_as(&outlook, checkout);
+        }
+        let workspace = self.model.landing().workspace().clone();
+        self.model
+            .workspace_picker_mut()
+            .adopt_workspace(workspace.clone());
+        self.model.sidebar_mut().adopt_workspace(workspace);
+        match scope_update {
+            OutlookScopeUpdate::ResetToAllWorkspaces => {
+                self.model
+                    .sidebar_mut()
+                    .choose_scope(SidebarListingScope::AllWorkspaces);
+                self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                self.model.sidebar_mut().adopt_outlook(outlook, true);
+            }
+            OutlookScopeUpdate::PreserveEverywhereFromRow => {
+                if *self.model.sidebar().scope() == SidebarListingScope::Everywhere {
+                    self.model.sidebar_mut().turn_listing(outlook);
+                } else {
+                    self.model
+                        .sidebar_mut()
+                        .choose_scope(SidebarListingScope::AllWorkspaces);
+                    self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                    self.model.sidebar_mut().adopt_outlook(outlook, true);
+                }
+            }
+            OutlookScopeUpdate::RemovedRemoteToLocal => {
+                if matches!(
+                    self.model.sidebar().scope(),
+                    SidebarListingScope::Workspace(_)
+                ) {
+                    self.model
+                        .sidebar_mut()
+                        .choose_scope(SidebarListingScope::AllWorkspaces);
+                }
+                self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                self.model.sidebar_mut().adopt_outlook(outlook, true);
+            }
+        }
     }
 
     /// The listings the Sidebar's listing waits on, handed over once. Under Everywhere, feeds the paired Remotes this
@@ -551,29 +602,16 @@ impl Window {
         if *self.model.outlook() == outlook {
             return;
         }
-        self.model.landing_mut().take_new_worktree();
-        self.close_pickers_for_outlook_turn();
-        self.resolution.reset_for_outlook_turn();
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
-        self.model.landing_mut().turn_to(
-            &outlook,
+        self.finish_turning_outlook_surfaces(
+            outlook.clone(),
             (
                 Workspace::directory(PathBuf::from(".")),
                 Some(PathBuf::from(".")),
             ),
+            None,
+            OutlookScopeUpdate::ResetToAllWorkspaces,
         );
-        let workspace = self.model.landing().workspace().clone();
-        self.model
-            .workspace_picker_mut()
-            .adopt_workspace(workspace.clone());
-        self.model.sidebar_mut().adopt_workspace(workspace);
-        self.model
-            .sidebar_mut()
-            .choose_scope(SidebarListingScope::AllWorkspaces);
-        self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
-        self.model
-            .sidebar_mut()
-            .adopt_outlook(outlook.clone(), true);
         let mut asks = vec![owed::turning(self.catalog_origins())];
         asks.extend(owed::owed(turned));
         asks.extend(self.listing_asks());
@@ -601,43 +639,31 @@ impl Window {
                 .and_then(|listed| listed.readable())
                 .map(listed_context);
             let remembers = self.model.landing().remembers(&origin);
-            self.model.landing_mut().take_new_worktree();
-            self.close_pickers_for_outlook_turn();
-            self.resolution.reset_for_outlook_turn();
-            let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())));
-            if let Some(context) = context {
-                let checkout = ResolvedCheckout::of(&context);
-                let fallback = (
-                    context.workspace,
-                    context.execution_directory.map(|directory| directory.path),
-                );
-                self.model.landing_mut().turn_to(&origin, fallback);
-                if !remembers {
-                    self.model.landing_mut().remember_as(&origin, checkout);
-                }
+            let (fallback, remember_checkout) = if let Some(context) = context {
+                let checkout = (!remembers).then(|| ResolvedCheckout::of(&context));
+                (
+                    (
+                        context.workspace,
+                        context.execution_directory.map(|directory| directory.path),
+                    ),
+                    checkout,
+                )
             } else {
-                self.model.landing_mut().turn_to(
-                    &origin,
+                (
                     (
                         Workspace::directory(PathBuf::from(".")),
                         Some(PathBuf::from(".")),
                     ),
-                );
-            }
-            let workspace = self.model.landing().workspace().clone();
-            self.model
-                .workspace_picker_mut()
-                .adopt_workspace(workspace.clone());
-            self.model.sidebar_mut().adopt_workspace(workspace);
-            if *self.model.sidebar().scope() == SidebarListingScope::Everywhere {
-                self.model.sidebar_mut().turn_listing(origin);
-            } else {
-                self.model
-                    .sidebar_mut()
-                    .choose_scope(SidebarListingScope::AllWorkspaces);
-                self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
-                self.model.sidebar_mut().adopt_outlook(origin, true);
-            }
+                    None,
+                )
+            };
+            let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())));
+            self.finish_turning_outlook_surfaces(
+                origin,
+                fallback,
+                remember_checkout,
+                OutlookScopeUpdate::PreserveEverywhereFromRow,
+            );
             asks.push(owed::turning(self.catalog_origins()));
             asks.extend(owed::owed(turned));
         } else {

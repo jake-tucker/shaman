@@ -1053,7 +1053,7 @@ fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
         fixtures::before(now, 5 * fixtures::MINUTE);
 
     let local_settled_item = fixtures::set_aside(
-        fixtures::listed_at(&local_settled, "Local archived session", now),
+        fixtures::listed_at(&local_settled, "Local settled session", now),
         2,
         now,
     );

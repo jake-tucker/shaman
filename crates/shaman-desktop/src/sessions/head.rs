@@ -64,15 +64,15 @@ pub(crate) fn trigger_label(window: &Window) -> String {
     }
 }
 
-/// Whether `remote` should be marked unreachable in the "Look into" menu: live recovery state when its catalog stream
+/// Whether `remote` should be marked unreachable in the "Look into" menu: live recovery state while its catalog stream
 /// is followed, or the Server's last remembered status otherwise.
 fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
     let origin = Outlook::Remote(remote.name.clone());
-    if is_origin_unreachable(window, &origin) {
-        return true;
+    if window.catalog_origins().contains(&origin) {
+        is_origin_unreachable(window, &origin)
+    } else {
+        remote.status == RemoteStatus::Unavailable
     }
-    !window.model.sidebar().catalog_origins().contains(&origin)
-        && remote.status == RemoteStatus::Unavailable
 }
 
 /// The head: the search box, then the selector and the affordance beside it.
@@ -205,8 +205,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     {
         let origin = Outlook::Remote(remote.name.clone());
         let unreachable = remote_unreachable_in_menu(window, remote);
-        let incompatible = matches!(remote.status, RemoteStatus::Behind | RemoteStatus::Ahead);
-        let icon_color = if unreachable || incompatible {
+        let icon_color = if unreachable {
             c.icon_faint
         } else {
             c.icon_muted
@@ -218,18 +217,12 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 13.0,
                 icon_color,
             ))
-            .checked(*outlook == origin);
+            .checked(*outlook == origin)
+            .on_select(move |window: &mut Window| window.turn_outlook(origin.clone()));
         if unreachable {
             item = item
                 .badge(UNREACHABLE_BADGE)
                 .a11y_label(format!("{}, {UNREACHABLE_BADGE}", remote.name));
-        } else if remote.status == RemoteStatus::Behind {
-            item = item.badge("behind").disabled(true);
-        } else if remote.status == RemoteStatus::Ahead {
-            item = item.badge("ahead").disabled(true);
-        }
-        if !incompatible {
-            item = item.on_select(move |window: &mut Window| window.turn_outlook(origin.clone()));
         }
         menu = menu.item(item);
     }

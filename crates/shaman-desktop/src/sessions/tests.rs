@@ -1229,3 +1229,192 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
         Some("desk")
     );
 }
+
+#[test]
+fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_recovery() {
+    use shaman_client_runtime::RuntimeEvent;
+    use shaman_managed_client::{ManagedEvent, RecoveryStatus};
+    use shaman_protocol::{Outlook, RemoteStatus};
+
+    let (mut rt, mut replies) = running_posed("sidebar-remote");
+    let studio = Outlook::Remote("studio".to_owned());
+    let laptop = Outlook::Remote("laptop".to_owned());
+    crate::testing::land(
+        &mut rt,
+        crate::testing::server(ManagedEvent::Remotes(vec![
+            crate::fixtures::remote("studio", "aa", RemoteStatus::Available),
+            crate::fixtures::remote("laptop", "bb", RemoteStatus::Unavailable),
+            crate::fixtures::remote("older", "cc", RemoteStatus::Behind),
+        ])),
+    );
+    let _ = asked(&mut replies);
+
+    // While studio is followed (current Outlook), a live Recovering event marks it unreachable in "Look into".
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_millis(50),
+                unreachable: None,
+            }),
+        },
+    );
+    settle(&mut rt);
+    press(&mut rt, "sidebar-scope");
+    settle(&mut rt);
+    assert_eq!(
+        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        Some("studio, unreachable")
+    );
+    // An unfollowed Remote with RemoteStatus::Behind stays selectable without a bare "behind" badge.
+    let older = Outlook::Remote("older".to_owned());
+    assert_eq!(
+        element(&rt, &head::outlook_key(&older)).label.as_deref(),
+        Some("older")
+    );
+    assert!(
+        !rt.accessibility_tree()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("outlook-remote-older"))
+            .is_some_and(|(_, node)| node.is_disabled()),
+        "a paired Remote stays selectable in Look into"
+    );
+
+    // Turn back to This machine so studio is no longer followed in catalog_origins().
+    press(&mut rt, &head::outlook_key(&Outlook::Local));
+    settle(&mut rt);
+    assert!(!rt.state.catalog_origins().contains(&studio));
+
+    // Reopen "Look into": studio now reads its Server status (Available), while unfollowed laptop stays unreachable.
+    press(&mut rt, "sidebar-scope");
+    settle(&mut rt);
+    assert_eq!(
+        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        Some("studio"),
+        "an unfollowed Remote does not keep a stale unreachable mark"
+    );
+    assert_eq!(
+        element(&rt, &head::outlook_key(&laptop)).label.as_deref(),
+        Some("laptop, unreachable")
+    );
+}
+
+#[test]
+fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_reconnect() {
+    use shaman_client_model::workspaces::WorkspaceResolutionSurface;
+    use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
+    use shaman_protocol::{Outlook, RemoteStatus};
+
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    let asks = asked(&mut replies);
+    let request_id = asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                outlook: Outlook::Local,
+                surface: WorkspaceResolutionSurface::Outlook,
+                request_id,
+                ..
+            }) => Some(*request_id),
+            _ => None,
+        })
+        .expect("startup resolves the local Landing");
+
+    let chosen_path = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Users\someone\chosen")
+    } else {
+        std::path::PathBuf::from("/Users/someone/chosen")
+    };
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id,
+            result: Ok(crate::fixtures::in_a_repository(
+                &chosen_path,
+                &chosen_path,
+                "main",
+            )),
+        },
+    );
+    assert!(rt.state.resolution.is_answered());
+    assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
+
+    // Populate Everywhere with a local Session and a Remote Session.
+    let studio = Outlook::Remote("studio".to_owned());
+    let local_session = crate::fixtures::session();
+    let remote_session = crate::fixtures::session();
+    let local_ref = SessionReference::new(Outlook::Local, local_session.id);
+    let remote_ref = SessionReference::new(studio.clone(), remote_session.id);
+    rt.update({
+        let local_session = local_session.clone();
+        let remote_session = remote_session.clone();
+        let studio = studio.clone();
+        move |window, _| {
+            let now = window.sidebar.clock.now();
+            crate::fixtures::everywhere_listing(
+                window,
+                vec![crate::fixtures::remote(
+                    "studio",
+                    "aa",
+                    RemoteStatus::Available,
+                )],
+                vec![
+                    (
+                        Outlook::Local,
+                        vec![crate::fixtures::listed_at(
+                            &local_session,
+                            "Local work",
+                            now,
+                        )],
+                    ),
+                    (
+                        studio,
+                        vec![crate::fixtures::listed_at(
+                            &remote_session,
+                            "Studio work",
+                            now,
+                        )],
+                    ),
+                ],
+            );
+        }
+    });
+    settle(&mut rt);
+
+    // Open the Remote Session from Everywhere, then open the Local Session from Everywhere.
+    press(&mut rt, &key_of(&remote_ref));
+    settle(&mut rt);
+    assert_eq!(rt.state.model.outlook(), &studio);
+    press(&mut rt, &key_of(&local_ref));
+    settle(&mut rt);
+    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
+
+    // Reconnect the local run: startup resolution must not re-run launch_request() and clobber the remembered Workspace.
+    rt.update(|window, _| window.end_run());
+    let (replier, mut reconnected_replies) = shaman_client_runtime::replies();
+    crate::testing::land(&mut rt, crate::start::StartEvent::Running(replier));
+    let reconnect_asks = asked(&mut reconnected_replies);
+    assert!(
+        rt.state.resolution.is_answered(),
+        "local startup resolution stays answered across Outlook turns"
+    );
+    assert!(
+        !reconnect_asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                outlook: Outlook::Local,
+                surface: WorkspaceResolutionSurface::Outlook,
+                ..
+            })
+        )),
+        "reconnect must not re-run startup launch_request(): {reconnect_asks:?}"
+    );
+    assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
+}
