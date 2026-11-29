@@ -427,3 +427,49 @@ async fn a_turn_failed_as_it_is_delivered_withdraws_the_steers_carried_to_it() {
     assert_eq!(failed.steers, 0);
     writer.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn another_prompts_turn_delivered_first_leaves_the_carried_steers_for_the_turn_they_follow() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let (queued, _) = send(&store, session_id, "Q queued", PromptDelivery::Queue);
+    let opener = steer(&store, session_id, "B begins the next");
+    let behind = steer(&store, session_id, "C steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+
+    // A Move failing the queued Prompt at its delivery, say.
+    store
+        .deliver_prompt(
+            session_id,
+            queued,
+            None,
+            DeliveredTurnStatus::Failed {
+                message: "Destination Skills are unavailable".to_owned(),
+            },
+        )
+        .unwrap()
+        .expect("the queued Prompt is delivered into a failed Turn");
+    let after = store.snapshot(session_id).unwrap();
+    assert_eq!(
+        read(&after, behind).status,
+        PromptStatus::Pending,
+        "another Prompt's failed Turn was never the steer's to take"
+    );
+    assert_eq!(store.carried_steer_opener(session_id), Some(opener));
+
+    let next = store
+        .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("the carried steer begins its Turn");
+    assert_eq!(next.steers, 1);
+    assert_eq!(
+        store
+            .next_pending_steer(session_id, next.turn_id)
+            .unwrap()
+            .map(|prompt| prompt.id),
+        Some(behind),
+        "the rest steer the Turn the first began"
+    );
+    writer.shutdown().await.unwrap();
+}

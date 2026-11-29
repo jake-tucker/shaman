@@ -117,10 +117,11 @@ impl SessionRecord {
         self.is_waiting(opener).then_some(opener)
     }
 
-    /// The withdrawal of every steer carried to the Turn `delivered` was to
-    /// begin, `turn_id`, which was settled as failed as it was delivered:
-    /// the steers it was to take go back to whoever wrote them, as they
-    /// would from any Turn that failed under them.
+    /// The withdrawal of every steer carried behind `delivered`, where it is
+    /// the carried steer owed the next Turn's start and its Turn, `turn_id`,
+    /// was settled as failed as it was delivered: the steers that Turn was
+    /// to take go back to whoever wrote them, as from any Turn that failed
+    /// under them. Any other Prompt's delivery leaves them carried.
     pub(super) fn carried_steer_withdrawals(
         &self,
         delivered: PromptId,
@@ -128,24 +129,34 @@ impl SessionRecord {
     ) -> Vec<SessionChange> {
         self.carried_steers
             .iter()
+            .filter(|carried| carried.opener == delivered)
             .flat_map(|carried| carried.steers.iter())
             .copied()
-            .filter(|prompt_id| *prompt_id != delivered && self.is_waiting(*prompt_id))
+            .filter(|prompt_id| self.is_waiting(*prompt_id))
             .map(|prompt_id| withdrawal(prompt_id, turn_id))
             .collect()
     }
 
-    /// Binds every steer carried to the next Turn to `turn_id`, the Turn
-    /// just delivered for `delivered`, which they now steer, answering how
-    /// many were bound. Whatever Prompt began it, the carried steers are
-    /// spent by its delivery.
+    /// Binds every steer carried behind `delivered` to `turn_id`, the Turn
+    /// just delivered for it, which they now steer, answering how many were
+    /// bound, and lets go of what was carried, where `delivered` is the
+    /// carried steer owed the next Turn's start; any other Prompt's Turn,
+    /// one begun ahead of it, binds none, and they wait on for its own.
     pub(super) fn bind_carried_steers(&mut self, delivered: PromptId, turn_id: TurnId) -> usize {
-        let Some(carried) = self.carried_steers.take() else {
+        if self
+            .carried_steers
+            .as_ref()
+            .is_none_or(|carried| carried.opener != delivered)
+        {
             return 0;
-        };
+        }
+        let carried = self
+            .carried_steers
+            .take()
+            .expect("the carried steers were just read");
         let mut bound = 0;
         for prompt_id in carried.steers {
-            if prompt_id != delivered && self.is_waiting(prompt_id) {
+            if self.is_waiting(prompt_id) {
                 self.steer_targets.insert(prompt_id, turn_id);
                 bound += 1;
             }
