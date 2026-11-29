@@ -135,8 +135,8 @@ use copilot_sdk::{
         ModelCallFailureData, ModelCallFailureSource, OmittedBinaryType, PersistedBinaryImageType,
         PersistedBinaryResult, SessionAutoModeResolvedData, SessionAutoTierSwitchFailedData,
         SessionCompactionCompleteData, SessionErrorData, SessionEventType, SessionIdleData,
-        SessionModelChangeData, SubagentCompletedData, SubagentFailedData, SubagentStartedData,
-        SystemNotificationData, ToolExecutionCompleteContent,
+        SessionModelChangeData, SessionWarningData, SubagentCompletedData, SubagentFailedData,
+        SubagentStartedData, SystemNotificationData, ToolExecutionCompleteContent,
         ToolExecutionCompleteContentResourceDetails, ToolExecutionCompleteData,
         ToolExecutionStartData, ToolShellOutputData, UserMessageData, UserMessageDelivery,
     },
@@ -2164,10 +2164,23 @@ fn project_session_event(
         SessionEventType::SessionError if event.is_transient_error() => Ok(Vec::new()),
         SessionEventType::SessionError => {
             let failure: SessionErrorData = decode(&event)?;
-            let current = correlation.clear_current_model();
+            let mut projected = correlation
+                .clear_current_model()
+                .into_iter()
+                .collect::<Vec<_>>();
             correlation.project_session_error(&failure);
-            Ok(current.into_iter().collect())
+            if let Some(id) = failure.originating_message_id.as_deref() {
+                projected.extend(correlation.project_message_ended_untaken(id));
+            }
+            Ok(projected)
         }
+        // A prompt policy blocked is reported as a warning naming the message, and with no
+        // `user.message`: a steer blocked so is never taken up.
+        SessionEventType::SessionWarning => Ok(reported::<SessionWarningData>(&event)
+            .filter(|warning| warning.warning_type == POLICY_BLOCKED_WARNING)
+            .and_then(|warning| warning.originating_message_id)
+            .map(|id| correlation.project_message_ended_untaken(&id))
+            .unwrap_or_default()),
         SessionEventType::AssistantIdle | SessionEventType::SessionIdle => {
             let aborted = if event.parsed_type() == SessionEventType::AssistantIdle {
                 decode::<AssistantIdleData>(&event)?.aborted
@@ -2388,6 +2401,10 @@ fn project_session_event(
         _ => Ok(Vec::new()),
     }
 }
+
+/// The `warningType` Copilot gives a warning that a prompt was blocked by policy, which names the
+/// message it blocked and writes no `user.message` for it.
+const POLICY_BLOCKED_WARNING: &str = "policy_blocked";
 
 /// The `cause` Copilot gives a model change when the Model it was running declined a request and
 /// it switched to its configured refusal-fallback Model.
@@ -3622,17 +3639,12 @@ impl CopilotCorrelation {
                 Compacting::Ended { settles } => {
                     let settles = *settles;
                     self.compaction = Compacting::Idle;
-                    let Some(turn) = self.turn.as_ref() else {
+                    if self.turn.is_none() {
                         return Vec::new();
-                    };
-                    let idled = turn.idled.filter(|_| settles && turn.steers.is_empty());
+                    }
                     let mut projected = vec![attributed(None, event)];
-                    if let Some(aborted) = idled {
-                        projected.extend(
-                            self.settle_turn(aborted)
-                                .into_iter()
-                                .map(|settled| attributed(None, settled)),
-                        );
+                    if settles {
+                        projected.extend(self.settle_released());
                     }
                     return projected;
                 }
@@ -4020,21 +4032,35 @@ impl CopilotCorrelation {
             return;
         };
         if let Some(turn) = self.turn.as_mut()
-            && turn.steers.taken_up(&id)
+            && turn.steers.reported(&id)
         {
             turn.idled = None;
         }
     }
 
-    /// Settles the running stretch on the idle it held, once nothing holds it open any longer:
-    /// no compaction, and no steer Copilot has not taken up.
-    fn settle_released(&mut self) -> Vec<AttributedProviderEvent> {
-        let Some(aborted) = self
+    /// Reads Copilot's report that the message it accepted under `id` will never be taken up:
+    /// a prompt policy blocked, which writes no `user.message`, or a request that failed before
+    /// one was written. A steer of the running stretch that ends so begins no run, so the Turn
+    /// waits on it no longer, and settles now on the idle it held for it alone.
+    fn project_message_ended_untaken(&mut self, id: &str) -> Vec<AttributedProviderEvent> {
+        if !self
             .turn
-            .as_ref()
-            .filter(|turn| turn.steers.is_empty())
-            .and_then(|turn| turn.idled)
-        else {
+            .as_mut()
+            .is_some_and(|turn| turn.steers.reported(id))
+        {
+            return Vec::new();
+        }
+        self.settle_released()
+    }
+
+    /// Settles the running stretch on the idle it held, once nothing holds it open any longer:
+    /// no compaction, and no steer Copilot has not taken up — though an idle the reader's
+    /// interrupt ended in settles it whatever steer is outstanding.
+    fn settle_released(&mut self) -> Vec<AttributedProviderEvent> {
+        let Some(aborted) = self.turn.as_ref().and_then(|turn| {
+            turn.idled
+                .filter(|aborted| *aborted || turn.steers.is_empty())
+        }) else {
             return Vec::new();
         };
         if self.compaction.holds_stretch() {
@@ -10027,6 +10053,133 @@ mod tests {
         assert_eq!(
             project(&mut correlation, "session.idle", json!({})),
             [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn a_steer_policy_blocked_is_waited_on_no_longer() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert!(
+            project(
+                &mut correlation,
+                "session.warning",
+                json!({ "warningType": "mcp", "message": "A server is down", "originatingMessageId": "m-steer" }),
+            )
+            .is_empty(),
+            "only a policy block says the steer will never be taken up"
+        );
+        assert_eq!(
+            project(
+                &mut correlation,
+                "session.warning",
+                json!({ "warningType": "policy_blocked", "message": "Blocked by a hook", "originatingMessageId": "m-steer" }),
+            ),
+            [ProviderEvent::TurnCompleted],
+            "Copilot runs nothing for a steer it blocked, so the idle held for it settles the Turn"
+        );
+    }
+
+    #[test]
+    fn a_steer_blocked_while_the_loop_still_runs_leaves_the_turn_to_the_loops_idle() {
+        let mut correlation = with_untaken_steer();
+        assert!(
+            project(
+                &mut correlation,
+                "session.warning",
+                json!({ "warningType": "policy_blocked", "message": "Blocked by a hook", "originatingMessageId": "m-steer" }),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            project(&mut correlation, "session.idle", json!({})),
+            [ProviderEvent::TurnCompleted]
+        );
+    }
+
+    #[test]
+    fn a_steer_whose_request_failed_before_it_was_taken_up_fails_the_turn_it_held() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert_eq!(
+            project(
+                &mut correlation,
+                "session.error",
+                json!({ "errorType": "query", "message": "The request failed", "originatingMessageId": "m-steer" }),
+            ),
+            [ProviderEvent::TurnFailed {
+                message: "Copilot query error: The request failed".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_error_naming_another_message_leaves_the_steer_waited_on() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        assert!(
+            project(
+                &mut correlation,
+                "session.error",
+                json!({ "errorType": "query", "message": "The request failed", "originatingMessageId": "m-alpha" }),
+            )
+            .is_empty()
+        );
+        assert!(correlation.is_turn_running());
+    }
+
+    #[test]
+    fn an_aborted_idle_the_abort_owed_settles_on_a_compactions_end_whatever_steer_is_untaken() {
+        let mut correlation = with_untaken_steer();
+        project(
+            &mut correlation,
+            "session.compaction_start",
+            compaction_started(),
+        );
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        let scope = correlation.begin_interrupt();
+        assert!(scope.compacting);
+        // The cancel finds the compaction already over; its end is on the timeline, unread.
+        correlation.compaction_end_carried();
+        assert!(correlation.cancel_answered(scope, false).is_none());
+        assert!(correlation.finish_interrupt(scope, false).awaits_idle);
+        assert!(
+            correlation.abort_idle_missing(scope).is_empty(),
+            "the compaction's end is left to settle the Turn"
+        );
+        assert_eq!(
+            project(
+                &mut correlation,
+                "session.compaction_complete",
+                compaction_completed(),
+            ),
+            [compacted(), ProviderEvent::TurnInterrupted]
+        );
+    }
+
+    #[test]
+    fn an_aborted_idle_a_compaction_held_settles_at_its_end_whatever_steer_is_untaken() {
+        let mut correlation = with_untaken_steer();
+        assert!(project(&mut correlation, "session.idle", json!({})).is_empty());
+        let scope = correlation.begin_interrupt();
+        assert!(correlation.cancel_answered(scope, false).is_none());
+        assert!(correlation.finish_interrupt(scope, false).awaits_idle);
+        project(
+            &mut correlation,
+            "session.compaction_start",
+            compaction_started(),
+        );
+        assert!(
+            project(&mut correlation, "session.idle", json!({ "aborted": true })).is_empty(),
+            "the compaction holds the aborted idle"
+        );
+        assert_eq!(
+            project(
+                &mut correlation,
+                "session.compaction_complete",
+                compaction_completed(),
+            ),
+            [compacted(), ProviderEvent::TurnInterrupted]
         );
     }
 

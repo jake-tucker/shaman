@@ -49,10 +49,11 @@ impl UntakenSteers {
         }
     }
 
-    /// A loop has taken up the message Copilot accepted under `id`. Answers whether it is one
-    /// this stretch waits on, or may be once a send still out is answered: either way the loop
-    /// runs on it.
-    pub(super) fn taken_up(&mut self, id: &str) -> bool {
+    /// Copilot has reported what became of the message it accepted under `id`: a loop took it
+    /// up, or it was blocked or failed before any loop could. Answers whether it is one this
+    /// stretch waits on, or may be once a send still out is answered: either way it is waited on
+    /// no longer.
+    pub(super) fn reported(&mut self, id: &str) -> bool {
         if let Some(accepted) = self.accepted.iter().position(|accepted| accepted == id) {
             self.accepted.swap_remove(accepted);
             return true;
@@ -85,7 +86,7 @@ mod tests {
             !steers.is_empty(),
             "Copilot accepted it and has not taken it up"
         );
-        assert!(steers.taken_up("m-steer"));
+        assert!(steers.reported("m-steer"));
         assert!(steers.is_empty());
     }
 
@@ -93,7 +94,7 @@ mod tests {
     fn a_take_up_read_ahead_of_the_sends_answer_is_found_by_the_answer() {
         let mut steers = UntakenSteers::default();
         steers.admit();
-        assert!(steers.taken_up("m-steer"), "the send is still out");
+        assert!(steers.reported("m-steer"), "the send is still out");
         assert!(!steers.is_empty(), "the send has not been answered");
         steers.answered(Some("m-steer"));
         assert!(
@@ -116,10 +117,10 @@ mod tests {
     #[test]
     fn a_message_no_steer_of_the_stretch_was_sent_as_is_none_of_its_own() {
         let mut steers = UntakenSteers::default();
-        assert!(!steers.taken_up("m-prompt"));
+        assert!(!steers.reported("m-prompt"));
         steers.admit();
         steers.answered(Some("m-steer"));
-        assert!(!steers.taken_up("m-other"));
+        assert!(!steers.reported("m-other"));
         assert!(!steers.is_empty());
     }
 
@@ -127,16 +128,16 @@ mod tests {
     fn what_was_read_ahead_is_forgotten_once_no_send_is_out() {
         let mut steers = UntakenSteers::default();
         steers.admit();
-        steers.taken_up("m-unrelated");
+        steers.reported("m-unrelated");
         steers.answered(Some("m-steer"));
         steers.admit();
         steers.answered(Some("m-unrelated"));
-        assert!(steers.taken_up("m-steer"));
+        assert!(steers.reported("m-steer"));
         assert!(
             !steers.is_empty(),
             "an id read while the first send was out is not kept for a later one"
         );
-        assert!(steers.taken_up("m-unrelated"));
+        assert!(steers.reported("m-unrelated"));
         assert!(steers.is_empty());
     }
 
@@ -147,9 +148,9 @@ mod tests {
         steers.admit();
         steers.answered(Some("m-one"));
         steers.answered(Some("m-two"));
-        assert!(steers.taken_up("m-two"));
+        assert!(steers.reported("m-two"));
         assert!(!steers.is_empty());
-        assert!(steers.taken_up("m-one"));
+        assert!(steers.reported("m-one"));
         assert!(steers.is_empty());
     }
 }
