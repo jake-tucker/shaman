@@ -464,6 +464,27 @@ impl WorkspacePicker {
         self.close();
     }
 
+    /// Re-keys the picker's Outlook, purpose, cached Workspace listings, and
+    /// Description editor in one atomic pass when Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        renames.apply_origin(&mut self.listing.outlook);
+        renames.rekey_origin_map(&mut self.listing.heard);
+        if let Some(purpose) = &mut self.purpose {
+            purpose.rename_origins(renames);
+        }
+        if let Some(editor) = &mut self.description_editor {
+            renames.apply_origin(&mut editor.origin);
+        }
+    }
+
+    /// Drops cached Workspace listings held for a removed Remote.
+    pub fn forget_origin(&mut self, outlook: &Outlook) {
+        self.listing.heard.remove(outlook);
+    }
+
     pub fn load(&mut self, request: &WorkspaceListRequest, listing: WorkspaceListing) {
         if !self.listing.load(request, listing) {
             return;

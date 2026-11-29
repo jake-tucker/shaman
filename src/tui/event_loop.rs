@@ -744,6 +744,41 @@ impl RunLoop {
             Transition::CancelWorkspaceResolution(surface) => {
                 asks.push(runtime(RuntimeRequest::CancelWorkspaceResolution(surface)));
             }
+            Transition::ListDirectory {
+                outlook,
+                listing_id,
+                request,
+            } => asks.push(runtime(RuntimeRequest::ListDirectory {
+                outlook,
+                listing_id,
+                request,
+            })),
+            Transition::SetWorkspaceDescription {
+                origin,
+                workspace_id,
+                path,
+                description,
+            } => asks.push(runtime(RuntimeRequest::SetWorkspaceDescription {
+                origin,
+                workspace_id,
+                path,
+                description,
+            })),
+            Transition::PreviewCheckoutRemoval { request_id, target } => {
+                asks.push(runtime(RuntimeRequest::PreviewCheckoutRemoval {
+                    outlook: self.application.outlook().clone(),
+                    request_id,
+                    target,
+                }));
+            }
+            Transition::RemoveCheckout {
+                request_id,
+                request,
+            } => asks.push(runtime(RuntimeRequest::RemoveCheckout {
+                outlook: self.application.outlook().clone(),
+                request_id,
+                request,
+            })),
             Transition::CopyToClipboard(_) => {
                 unreachable!("clipboard output is handled before task dispatch")
             }
@@ -1127,6 +1162,43 @@ impl RunLoop {
                     asks,
                 )?;
             }
+            RuntimeEvent::DirectoryListed { listing_id, result } => {
+                self.needs_redraw = true;
+                self.apply(
+                    ApplicationEvent::DirectoryListed { listing_id, result },
+                    asks,
+                )?;
+            }
+            RuntimeEvent::WorkspaceDescriptionSaved {
+                origin,
+                workspace_id,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::WorkspaceDescriptionSaved {
+                        origin,
+                        workspace_id,
+                    })?;
+            }
+            RuntimeEvent::WorkspaceDescriptionSetFailed {
+                origin,
+                workspace_id,
+                error,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::WorkspaceDescriptionSetFailed {
+                        origin,
+                        workspace_id,
+                        error,
+                    })?;
+            }
+            RuntimeEvent::CheckoutRemoval { request_id, result } => {
+                self.needs_redraw = true;
+                let result = result.map(|outcome| *outcome);
+                self.application
+                    .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
+            }
             RuntimeEvent::LandingAgentSelectionConfirmed(selection) => {
                 self.needs_redraw = true;
                 let transition = self
@@ -1377,9 +1449,7 @@ impl RunLoop {
                 self.retries_waiting_on_relays(asks);
                 Ok(())
             }
-            TuiAnswer::Renamed(answer)
-            | TuiAnswer::Directory(answer)
-            | TuiAnswer::Providers(answer) => {
+            TuiAnswer::Renamed(answer) | TuiAnswer::Providers(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }
@@ -1393,20 +1463,6 @@ impl RunLoop {
     ) -> Result<()> {
         self.needs_redraw = true;
         match submission {
-            OwnSubmissionResult::CheckoutRemoval {
-                outlook,
-                request_id,
-                result,
-            } => {
-                let outlook = self.application.resolve_origin(&outlook);
-                if self.application.outlook() == &outlook {
-                    self.application
-                        .handle_event(ApplicationEvent::CheckoutRemoval {
-                            request_id,
-                            result: *result,
-                        })?;
-                }
-            }
             OwnSubmissionResult::QuestionnaireReconciled {
                 session,
                 id,
@@ -1488,33 +1544,6 @@ impl RunLoop {
                 let asked_from = self.application.session_reference();
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
-            }
-            OwnSubmissionResult::WorkspaceDescriptionSaved {
-                origin,
-                workspace_id,
-            } => {
-                let origin = self.application.resolve_origin(&origin);
-                self.application
-                    .handle_event(ApplicationEvent::WorkspaceDescriptionSaved {
-                        origin,
-                        workspace_id,
-                    })?;
-            }
-            OwnSubmissionResult::WorkspaceDescriptionSetFailed {
-                origin,
-                workspace_id,
-                error,
-            } => {
-                let origin = self.application.resolve_origin(&origin);
-                if self.application.outlook() != &origin {
-                    return Ok(());
-                }
-                self.application
-                    .handle_event(ApplicationEvent::WorkspaceDescriptionSetFailed {
-                        origin,
-                        workspace_id,
-                        error,
-                    })?;
             }
         }
         Ok(())

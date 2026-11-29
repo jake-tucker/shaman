@@ -417,7 +417,7 @@ pub(super) fn render_with_slots(
     if state.session_picker.is_open() && !state.reconnect_overlay_visible() {
         render_session_picker(frame, state, main, theme);
     }
-    if state.workspace_picker.is_open() && !state.reconnect_overlay_visible() {
+    if state.model.workspace_picker().is_open() && !state.reconnect_overlay_visible() {
         render_workspace_picker(frame, state, main, theme);
         // A row's own context menu stands in front of the picker it was
         // opened on, the same way the Sidebar's own menu stands in front of
@@ -426,21 +426,21 @@ pub(super) fn render_with_slots(
         if state.workspace_picker.menu_is_open() {
             render_workspace_picker_menu(frame, state, theme);
         }
-        if state.workspace_picker.description_editor_is_open() {
+        if state.model.workspace_picker().description_editor_is_open() {
             render_workspace_description_editor(frame, state, main, theme);
         }
     }
     // A question the browser's choice led to stands in its place until it is
     // answered or taken back.
-    if state.directory_browser.is_open()
-        && !state.directory_browser.opened_from_list_editor()
-        && !state.directory_browser.opened_from_onboarding()
-        && !state.worktree_picker.asks_which()
+    if state.model.directory_browser().is_open()
+        && !state.model.directory_browser().opened_from_list_editor()
+        && !state.model.directory_browser().opened_from_onboarding()
+        && !state.model.worktree_picker().asks_which()
         && !state.reconnect_overlay_visible()
     {
         render_directory_browser(frame, state, main, theme);
     }
-    if state.worktree_picker.open && !state.reconnect_overlay_visible() {
+    if state.model.worktree_picker().open && !state.reconnect_overlay_visible() {
         render_worktree_picker(frame, state, main, theme);
     }
     if state.settings_panel.is_open() && !state.reconnect_overlay_visible() {
@@ -452,7 +452,7 @@ pub(super) fn render_with_slots(
             render_list_editor(frame, state, main, theme);
         }
         // Opened from the list editor, the browser stands over it.
-        if state.directory_browser.opened_from_list_editor() {
+        if state.model.directory_browser().opened_from_list_editor() {
             render_directory_browser(frame, state, main, theme);
         }
     }
@@ -461,7 +461,7 @@ pub(super) fn render_with_slots(
     if state.onboarding.is_open() && !state.reconnect_overlay_visible() {
         render_onboarding(frame, state, main, theme);
         // Opened from the Workspace Roots step, the browser stands over it.
-        if state.directory_browser.opened_from_onboarding() {
+        if state.model.directory_browser().opened_from_onboarding() {
             render_directory_browser(frame, state, main, theme);
         }
     }
@@ -508,8 +508,8 @@ pub(super) fn render_with_slots(
         state.attachment_previews.cover(frame.area());
         render_reconnect_overlay(frame, theme);
     } else if !state.session_picker.is_open()
-        && !state.workspace_picker.is_open()
-        && !state.directory_browser.is_open()
+        && !state.model.workspace_picker().is_open()
+        && !state.model.directory_browser().is_open()
         && !state.model_picker.is_open()
         && !state.approval_posture_picker.is_open()
         && !state.theme_picker.is_open()
@@ -2675,7 +2675,8 @@ fn render_session_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
 /// Checkout State and where it stands. Opened for a Move it says the same of
 /// the Session, and goes on to the ways out to another Workspace or directory.
 fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    let picker = &state.worktree_picker;
+    let picker = state.model.worktree_picker();
+    let view = &state.worktree_picker;
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(88),
@@ -2685,63 +2686,39 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let width = usize::from(area.width.saturating_sub(2));
     let mut lines = Vec::new();
     if let Some(preview) = &picker.removal {
-        lines.push(Line::styled(
-            format!(
-                "Remove linked worktree on {}?",
-                match state.model.outlook() {
-                    crate::protocol::Outlook::Local => "Local server",
-                    crate::protocol::Outlook::Remote(alias) => alias.as_str(),
-                }
-            ),
-            theme.text.primary,
-        ));
-        lines.push(Line::raw(state.workspace_label(
+        let paths = state.paths_for(state.model.outlook());
+        let reading = super::worktree_picker::CheckoutRemovalReading::of(
+            preview,
             state.model.outlook(),
-            &preview.target.checkout.root,
-        )));
-        lines.push(Line::raw(format!(
-            "{} affected sessions on this server · {} working",
-            preview.affected_sessions, preview.working_sessions
-        )));
-        if preview.pending_moves != 0 {
-            lines.push(Line::raw(format!(
-                "A pending move is bound here for {} of them; cancel or replace it with /move",
-                preview.pending_moves
-            )));
+            paths.as_ref(),
+            picker.loading,
+        );
+        lines.push(Line::styled(reading.heading, theme.text.primary));
+        lines.push(Line::raw(reading.location));
+        lines.push(Line::raw(reading.sessions));
+        if let Some(pending) = reading.pending_moves {
+            lines.push(Line::raw(pending));
         }
-        let facts = &preview.inspection;
-        lines.push(Line::raw(format!(
-            "Tracked changes: {} · untracked: {} · ignored: {}",
-            facts.tracked.len(),
-            facts.untracked.len(),
-            facts.ignored.len()
-        )));
-        if !facts.ignored.is_empty() {
-            lines.push(Line::raw(
-                "Ignored contents will also be deleted by ordinary removal",
-            ));
+        lines.push(Line::raw(reading.files));
+        if let Some(warning) = reading.ignored_warning {
+            lines.push(Line::raw(warning));
         }
-        if let Some(lock) = &facts.lock {
-            lines.push(Line::raw(format!("Locked: {lock}")));
+        if let Some(lock) = reading.lock {
+            lines.push(Line::raw(lock));
         }
-        if !facts.initialized_submodules.is_empty() {
-            lines.push(Line::raw("Initialized submodules will be removed"));
+        if let Some(submodules) = reading.submodules_warning {
+            lines.push(Line::raw(submodules));
         }
-        lines.push(Line::raw(format!(
-            "{}; session histories retained; uncommitted files cannot be recovered",
-            match preview.branch_outcome {
-                crate::protocol::CheckoutBranchOutcome::Deleted => "Branch will be deleted",
-                crate::protocol::CheckoutBranchOutcome::Retained => "Branch retained",
-                crate::protocol::CheckoutBranchOutcome::Unknown => "Branch outcome unknown",
-            }
-        )));
-        lines.push(Line::raw(if picker.loading {
+        lines.push(Line::raw(reading.branch));
+        lines.push(Line::raw(if reading.removing {
             "Removing…"
-        } else if preview.working_sessions != 0 {
-            "Working sessions block removal · Esc cancel"
-        } else if preview.pending_moves != 0 {
-            "A pending move blocks removal · Esc cancel"
-        } else if facts.requires_force() {
+        } else if let Some(blocked) = reading.blocked {
+            if blocked.starts_with("Working") {
+                "Working sessions block removal · Esc cancel"
+            } else {
+                "A pending move blocks removal · Esc cancel"
+            }
+        } else if reading.requires_force {
             "F Force remove · Esc cancel"
         } else {
             "Enter Remove · Esc cancel"
@@ -2751,33 +2728,14 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     } else if picker.context.is_some() || picker.offers_elsewhere() {
         let mut rows = Vec::new();
         if let Some(context) = &picker.context {
-            // Where the next Session stands today, which the reader reads
-            // rather than chooses: the Worktree it is in has a row of its own
-            // below. A bare Repository's has no such place, so it is asked.
             let presentation = context
                 .workspace
                 .repository
                 .as_ref()
                 .map(|repository| repository.presentation_path());
-            let heading = if picker.asks_which() {
-                format!(
-                    "Which worktree of {}?",
-                    state.workspace_name(state.model.outlook(), &context.workspace.path)
-                )
-            } else {
-                let current = context
-                    .execution_directory
-                    .as_ref()
-                    .map(|directory| {
-                        state.worktree_location(
-                            state.model.outlook(),
-                            &directory.path,
-                            presentation,
-                        )
-                    })
-                    .unwrap_or_else(|| "No working copy selected".to_owned());
-                format!("Current: {current}{}", picker.current_status())
-            };
+            let heading = picker
+                .current_heading(state.model.outlook(), state.model.checkouts_and_paths())
+                .unwrap_or_default();
             lines.push(Line::styled(
                 truncate_to_width(&heading, width),
                 theme.text.subdued,
@@ -2801,9 +2759,6 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                     }
                 });
                 rows.extend(context.checkouts.iter().map(|checkout| {
-                    // The Worktree the reader is already in is marked rather
-                    // than moved, so the rows keep the order the Repository
-                    // gives them.
                     let marker = if picker.current_checkout() == Some(&checkout.association.id) {
                         "* "
                     } else {
@@ -2826,7 +2781,7 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             rows.push("Browse…".to_owned());
         }
         let available_rows = capacity.saturating_sub(2).max(1);
-        let shown = picker
+        let shown = view
             .window
             .settle_rows(rows.len(), available_rows, Some(picker.selected));
         let inner = area.inner(ratatui::layout::Margin::new(1, 1));
@@ -2836,8 +2791,7 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             .skip(shown.start)
             .take(shown.len())
         {
-            picker
-                .targets
+            view.targets
                 .record_row(inner, inner.y + lines.len() as u16, index);
             lines.push(Line::styled(
                 truncate_to_width(
@@ -2892,6 +2846,7 @@ const WORKSPACE_DESCRIPTION_ROWS: usize = 2;
 const WORKSPACE_DESCRIPTION_MINIMUM_HEIGHT: usize = 8;
 
 fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    let picker = state.model.workspace_picker();
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(72),
@@ -2906,9 +2861,6 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
     let mut lines = Vec::with_capacity(content_height);
     let shows_search = content_height >= 3;
     let shows_footer = content_height >= 2;
-    // The Description's lines are kept whether or not the row the reader is
-    // on has one, so walking between rows never moves the footer, and a
-    // Workspace with no Description draws as readily as one with.
     let description_rows = if content_height >= WORKSPACE_DESCRIPTION_MINIMUM_HEIGHT {
         WORKSPACE_DESCRIPTION_ROWS
     } else {
@@ -2916,20 +2868,11 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
     };
     if shows_search {
         lines.push(Line::styled(
-            picker_search_line(state.workspace_picker.query(), content_width),
+            picker_search_line(picker.query(), content_width),
             theme.text.subdued,
         ));
     }
-    // Why the listing failed, and why the reader's last choice was refused,
-    // stand beneath the search line, above the rows, so the rows give way to
-    // them however short the box.
-    for error in [
-        state.workspace_picker.error(),
-        state.workspace_picker.refusal(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for error in [picker.error(), picker.refusal()].into_iter().flatten() {
         if lines.len() < content_height {
             lines.push(Line::styled(
                 truncate_to_width(&format!("Error: {error}"), content_width),
@@ -2937,12 +2880,12 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
             ));
         }
     }
-    if state.workspace_picker.is_loading() && lines.len() < content_height {
+    if picker.is_loading() && lines.len() < content_height {
         lines.push(Line::styled("Loading workspaces…", theme.text.subdued));
     } else {
         let footer_rows = usize::from(shows_footer);
         let capacity = content_height.saturating_sub(lines.len() + footer_rows + description_rows);
-        let visible_rows = state.workspace_picker.visible_rows(capacity);
+        let visible_rows = state.workspace_picker.visible_rows(picker, capacity);
         let content_x = area.x.saturating_add(1);
         let content_y = area.y.saturating_add(1);
         let row_columns =
@@ -2951,8 +2894,6 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                // A Workspace its Server cannot read now is greyed, beside
-                // the mark that says so.
                 let unavailable = matches!(
                     &row.kind,
                     WorkspacePickerRowKind::Workspace(workspace) if workspace.unavailable.is_some()
@@ -2992,21 +2933,14 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
             })
             .collect::<Vec<_>>();
         if rows.is_empty() && lines.len() < content_height.saturating_sub(footer_rows) {
-            // Only a query can empty the list — the Browse row and the
-            // Workspace the client works in always stand otherwise — and it is
-            // said in words, because an empty box would read as the reader
-            // having no Workspaces at all.
             lines.push(Line::styled("No workspaces found", theme.text.subdued));
         } else {
             lines.extend(rows);
         }
         if description_rows > 0 {
-            // The editor shows the Description it is changing, so the picker
-            // beneath it does not show the one it is replacing.
-            let description = state
-                .workspace_picker
+            let description = picker
                 .selected_description()
-                .filter(|_| !state.workspace_picker.description_editor_is_open())
+                .filter(|_| !picker.description_editor_is_open())
                 .unwrap_or_default();
             let mut described =
                 workspace_description_lines(&description, content_width, description_rows);
@@ -3019,9 +2953,11 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
         }
     }
     if shows_footer && lines.len() < content_height {
-        let footer = state
-            .workspace_picker
-            .footer_hint(state.reading_move_workspace(), content_width);
+        let footer = super::workspace_picker::WorkspacePickerView::footer_hint(
+            picker,
+            state.reading_move_workspace(),
+            content_width,
+        );
         lines.push(Line::styled(
             truncate_to_width(footer, content_width),
             theme.text.subdued,
@@ -3043,7 +2979,8 @@ fn render_workspace_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
 /// choice was refused, the tree itself, and the keys it answers. A tree wants
 /// height, so it stands taller than the other pickers.
 fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    let browser = &state.directory_browser;
+    let browser = state.model.directory_browser();
+    let view = &state.directory_browser;
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(80),
@@ -3114,15 +3051,15 @@ fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect,
     };
     // Each directory's row is recorded where it is drawn, so a press lands on
     // the row under it however the window has been scrolled.
-    browser.record_area(area);
+    view.record_area(area);
     let content_x = area.x.saturating_add(1);
     let row_columns =
         content_x..content_x.saturating_add(u16::try_from(content_width).unwrap_or(u16::MAX));
     let content_y = area.y.saturating_add(1);
-    for row in browser.visible_rows(capacity) {
+    for row in view.visible_rows(browser, capacity) {
         if let DirectoryBrowserRowKind::Directory { key, .. } = &row.kind {
             let line = content_y.saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX));
-            browser.record_row(line, row_columns.clone(), key.clone());
+            view.record_row(line, row_columns.clone(), key.clone());
         }
         lines.push(directory_browser_line(
             &row,
@@ -3474,7 +3411,7 @@ fn render_workspace_description_editor(
     main: Rect,
     theme: &Theme,
 ) {
-    let Some(editor) = state.workspace_picker.description_editor() else {
+    let Some(editor) = state.model.workspace_picker().description_editor() else {
         return;
     };
     let width = main.width.saturating_sub(4).min(72);

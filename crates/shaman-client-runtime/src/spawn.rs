@@ -1,13 +1,14 @@
 //! The work the runtime spawns to carry out what a Client asks, and the
 //! answers each comes back with.
 
-use std::future::Future;
+use std::{future::Future, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
     compaction::{CompactionRefusal, compaction_refusal_text},
     context::ContextBreakdownRefusal,
+    directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
@@ -15,6 +16,7 @@ use shaman_client_model::{
     session::AttachFailure,
     submission::{PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
+    worktree_picker::CheckoutRemovalId,
 };
 use shaman_managed_client::{
     NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands, SessionStreamError,
@@ -22,12 +24,13 @@ use shaman_managed_client::{
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
-    ApprovalId, ApprovalOutcome, AttachmentId, CompactSessionRequest, CreateSessionRequest,
-    Decision, InsightsQuery, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult,
-    PromptId, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem,
-    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest,
+    ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
+    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, MoveOutcome,
+    MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
+    SessionListItem, SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest,
     UpdateAgentSelectionRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
-    WorkspaceListing,
+    WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -144,6 +147,16 @@ pub(crate) enum SubmissionResult {
         id: ApprovalId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
+    },
+    WorkspaceDescriptionSetFailed {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+        error: String,
+    },
+    CheckoutRemoval {
+        outlook: Outlook,
+        request_id: CheckoutRemovalId,
+        result: Result<Box<RemoveCheckoutResult>, String>,
     },
 }
 
@@ -1066,6 +1079,99 @@ pub(crate) fn spawn_session_subscription(
             }
         }
     })
+}
+
+pub(crate) fn spawn_directory_listing(
+    commands: SessionCommands,
+    listing_id: DirectoryListingId,
+    request: ListDirectoryRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .list_directory(request)
+            .await
+            .map_err(|error| error.to_string());
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::DirectoryListed {
+            listing_id,
+            result,
+        }));
+    });
+}
+
+pub(crate) fn spawn_workspace_description_set(
+    commands: SessionCommands,
+    origin: Outlook,
+    workspace_id: WorkspaceId,
+    path: PathBuf,
+    description: String,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let arrival = match commands
+            .set_workspace_description(&workspace_id, Some(&path), &description)
+            .await
+        {
+            Ok(()) => Arrival::Answer(RuntimeEvent::WorkspaceDescriptionSaved {
+                origin,
+                workspace_id,
+            }),
+            Err(error) => Arrival::Submission(SubmissionResult::WorkspaceDescriptionSetFailed {
+                origin,
+                workspace_id,
+                error: error.to_string(),
+            }),
+        };
+        let _ = arrivals.send(arrival);
+    });
+}
+
+pub(crate) fn spawn_preview_checkout_removal(
+    commands: SessionCommands,
+    outlook: Outlook,
+    request_id: CheckoutRemovalId,
+    target: CheckoutRemovalTarget,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .preview_checkout_removal(target)
+            .await
+            .map(|preview| {
+                Box::new(RemoveCheckoutResult {
+                    preview,
+                    removed: false,
+                    error: None,
+                })
+            })
+            .map_err(|error| error.to_string());
+        let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
+            outlook,
+            request_id,
+            result,
+        }));
+    });
+}
+
+pub(crate) fn spawn_remove_checkout(
+    commands: SessionCommands,
+    outlook: Outlook,
+    request_id: CheckoutRemovalId,
+    request: RemoveCheckoutRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .remove_checkout(request)
+            .await
+            .map(Box::new)
+            .map_err(|error| error.to_string());
+        let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
+            outlook,
+            request_id,
+            result,
+        }));
+    });
 }
 
 /// What a Session stream's failure says of its Remote's Pairing, where it

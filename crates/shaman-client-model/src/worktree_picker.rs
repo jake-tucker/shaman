@@ -198,6 +198,17 @@ impl WorktreePicker {
         self.purpose.as_ref()
     }
 
+    /// Re-keys the picker's purpose (and any stacked Move question) when
+    /// Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if let Some(purpose) = &mut self.purpose {
+            purpose.rename_origins(renames);
+        }
+        if let Some(asked_over) = &mut self.asked_over {
+            asked_over.rename_origins(renames);
+        }
+    }
+
     pub fn close(&mut self) {
         let sequence = self.removal_sequence;
         *self = Self {

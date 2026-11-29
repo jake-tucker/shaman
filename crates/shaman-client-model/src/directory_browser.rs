@@ -245,6 +245,22 @@ impl DirectoryBrowser {
         &self.server
     }
 
+    /// Re-keys the browser's Server and provenance when Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        renames.apply_origin(&mut self.server);
+        if let Some(provenance) = &mut self.provenance {
+            match provenance {
+                DirectoryBrowserProvenance::Standalone(purpose)
+                | DirectoryBrowserProvenance::FromWorkspacePicker(purpose)
+                | DirectoryBrowserProvenance::FromMovePicker(purpose) => {
+                    purpose.rename_origins(renames);
+                }
+                DirectoryBrowserProvenance::FromListEditor
+                | DirectoryBrowserProvenance::FromOnboarding => {}
+            }
+        }
+    }
+
     pub fn field(&self) -> &str {
         &self.field
     }

@@ -26,9 +26,11 @@ use crate::{
         Arrival, ListingOrAttach, SessionOperation, SkillCatalogResult, SubmissionResult,
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
-        spawn_context_breakdown_read, spawn_file_change_diffs_read, spawn_insights_read,
-        spawn_landing_agent_selection_confirmation, spawn_prompt_admission, spawn_session_creation,
-        spawn_session_operation, spawn_session_view, spawn_thumbnail, spawn_usage_metrics_read,
+        spawn_context_breakdown_read, spawn_directory_listing, spawn_file_change_diffs_read,
+        spawn_insights_read, spawn_landing_agent_selection_confirmation,
+        spawn_preview_checkout_removal, spawn_prompt_admission, spawn_remove_checkout,
+        spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
+        spawn_usage_metrics_read, spawn_workspace_description_set,
     },
     tasks::SessionTasks,
     timers::{
@@ -799,7 +801,12 @@ impl<C: Client> Runtime<C> {
                 }
                 return None;
             }
-            Arrival::Answer(event) => event,
+            Arrival::Answer(mut event) => {
+                if let RuntimeEvent::WorkspaceDescriptionSaved { origin, .. } = &mut event {
+                    *origin = self.known_remotes.resolve_origin(origin);
+                }
+                event
+            }
         };
         Some(Event::Runtime(event))
     }
@@ -956,6 +963,28 @@ impl<C: Client> Runtime<C> {
                 snapshot,
                 error,
             },
+            SubmissionResult::WorkspaceDescriptionSetFailed {
+                origin,
+                workspace_id,
+                error,
+            } => {
+                let origin = self.known_remotes.resolve_origin(&origin);
+                self.judge(Judgment::Outlook(origin.clone()))?;
+                RuntimeEvent::WorkspaceDescriptionSetFailed {
+                    origin,
+                    workspace_id,
+                    error,
+                }
+            }
+            SubmissionResult::CheckoutRemoval {
+                outlook,
+                request_id,
+                result,
+            } => {
+                let outlook = self.known_remotes.resolve_origin(&outlook);
+                self.judge(Judgment::Outlook(outlook))?;
+                RuntimeEvent::CheckoutRemoval { request_id, result }
+            }
         })
     }
 
@@ -1327,6 +1356,51 @@ impl<C: Client> Runtime<C> {
                 );
             }
             RuntimeRequest::OpenLink(target) => self.client.open_link(&target),
+            RuntimeRequest::ListDirectory {
+                outlook,
+                listing_id,
+                request,
+            } => spawn_directory_listing(
+                self.commands_for(outlook),
+                listing_id,
+                request,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::SetWorkspaceDescription {
+                origin,
+                workspace_id,
+                path,
+                description,
+            } => spawn_workspace_description_set(
+                self.commands_for(origin.clone()),
+                origin,
+                workspace_id,
+                path,
+                description,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::PreviewCheckoutRemoval {
+                outlook,
+                request_id,
+                target,
+            } => spawn_preview_checkout_removal(
+                self.commands_for(outlook.clone()),
+                outlook,
+                request_id,
+                *target,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::RemoveCheckout {
+                outlook,
+                request_id,
+                request,
+            } => spawn_remove_checkout(
+                self.commands_for(outlook.clone()),
+                outlook,
+                request_id,
+                *request,
+                self.arrivals.clone(),
+            ),
         }
     }
 

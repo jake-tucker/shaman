@@ -92,9 +92,6 @@ pub(super) enum TuiAnswer {
     Renamed(ApplicationEvent),
     /// What the Client's own Server answered about its Relays and offers.
     Relay(ApplicationEvent),
-    /// What the Outlook's Server listed of a directory the Directory Browser
-    /// opened.
-    Directory(ApplicationEvent),
     /// What the Client's own Server read of every Provider for Onboarding.
     Providers(ApplicationEvent),
 }
@@ -223,7 +220,6 @@ impl TuiClient {
         context: &OwnRequestContext<'_, TuiAnswer>,
     ) {
         let managed = context.managed;
-        let outlook = || context.whereabouts.outlook.clone();
         let submissions = || Answers::to(context, TuiAnswer::Submission);
         let pairing = || Answers::to(context, TuiAnswer::Pairing);
         let relays = || Answers::to(context, TuiAnswer::Relay);
@@ -238,46 +234,6 @@ impl TuiClient {
             );
         };
         match transition {
-            ApplicationTransition::PreviewCheckoutRemoval { request_id, target } => {
-                let outlook = outlook();
-                let commands = managed.session_commands_for(outlook.clone());
-                let results = submissions();
-                tokio::spawn(async move {
-                    let result = commands
-                        .preview_checkout_removal(*target)
-                        .await
-                        .map(|preview| crate::protocol::RemoveCheckoutResult {
-                            preview,
-                            removed: false,
-                            error: None,
-                        })
-                        .map_err(|e| e.to_string());
-                    let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
-                        outlook,
-                        request_id,
-                        result: Box::new(result),
-                    });
-                });
-            }
-            ApplicationTransition::RemoveCheckout {
-                request_id,
-                request,
-            } => {
-                let outlook = outlook();
-                let commands = managed.session_commands_for(outlook.clone());
-                let results = submissions();
-                tokio::spawn(async move {
-                    let result = commands
-                        .remove_checkout(*request)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = results.send(OwnSubmissionResult::CheckoutRemoval {
-                        outlook,
-                        request_id,
-                        result: Box::new(result),
-                    });
-                });
-            }
             ApplicationTransition::SubmitQuestionnaire {
                 session,
                 id,
@@ -347,21 +303,6 @@ impl TuiClient {
             }
             ApplicationTransition::SetRemoteIcon { name, icon } => {
                 spawn_remote_icon_set(managed.administration(), name, icon, submissions());
-            }
-            ApplicationTransition::SetWorkspaceDescription {
-                origin,
-                workspace_id,
-                path,
-                description,
-            } => {
-                spawn_workspace_description_set(
-                    managed.session_commands_for(origin.clone()),
-                    origin,
-                    workspace_id,
-                    path,
-                    description,
-                    submissions(),
-                );
             }
             ApplicationTransition::ListModels(request) => {
                 let commands = managed.session_commands_for(request.outlook().clone());
@@ -495,18 +436,6 @@ impl TuiClient {
             } => {
                 spawn_invite_redemption(managed.administration(), request, redemption, pairing());
             }
-            ApplicationTransition::ListDirectory {
-                outlook,
-                listing_id,
-                request,
-            } => {
-                spawn_directory_listing(
-                    managed.session_commands_for(outlook),
-                    listing_id,
-                    request,
-                    Answers::to(context, TuiAnswer::Directory),
-                );
-            }
             // The loop's `asks_for` hands every other transition to the
             // runtime as its own or the model's, so none reaches here.
             other => unreachable!("{other:?} is the runtime's to carry out, not the TUI's own"),
@@ -518,11 +447,6 @@ impl TuiClient {
 /// answered, apart from what the runtime's own answer.
 #[derive(Debug)]
 pub(super) enum OwnSubmissionResult {
-    CheckoutRemoval {
-        outlook: Outlook,
-        request_id: uuid::Uuid,
-        result: Box<Result<crate::protocol::RemoveCheckoutResult, String>>,
-    },
     QuestionnaireReconciled {
         id: crate::protocol::QuestionnaireId,
         session: SessionReference,
@@ -559,18 +483,6 @@ pub(super) enum OwnSubmissionResult {
     RemoteIconSet { name: String, icon: String },
     /// A user's chosen Remote Icon was refused or could not be sent.
     RemoteIconSetFailed { error: String },
-    /// A Description the reader saved landed; the Description itself reaches
-    /// every client through the catalog stream.
-    WorkspaceDescriptionSaved {
-        origin: Outlook,
-        workspace_id: crate::protocol::WorkspaceId,
-    },
-    /// A Description the reader saved was refused or could not be sent.
-    WorkspaceDescriptionSetFailed {
-        origin: Outlook,
-        workspace_id: crate::protocol::WorkspaceId,
-        error: String,
-    },
 }
 
 #[derive(Debug)]
@@ -1211,25 +1123,6 @@ fn spawn_relay_notice_claim(
     ));
 }
 
-/// Asks the Server `commands` names for the children of the directory
-/// `request` names, answering as the Directory Browser's listing
-/// `listing_id`. Nothing aborts it: an answer the browser no longer awaits is
-/// told apart by its identity and moves nothing.
-fn spawn_directory_listing(
-    commands: SessionCommands,
-    listing_id: crate::tui::DirectoryListingId,
-    request: crate::protocol::ListDirectoryRequest,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = commands
-            .list_directory(request)
-            .await
-            .map_err(|error| error.to_string());
-        let _ = answers.send(ApplicationEvent::DirectoryListed { listing_id, result });
-    });
-}
-
 /// Asks the Client's own Server to re-read every Provider for Onboarding, the
 /// same refresh of them all the Model picker's listings end with. It runs to
 /// its answer apart from those listings, superseding none of them, and the
@@ -1519,37 +1412,6 @@ fn spawn_title_proposal(
             );
         let _ = answers.send(ApplicationEvent::TitleProposed { request, result });
     })
-}
-
-/// Sends a Description the reader saved to its Workspace's own Origin, as
-/// [`spawn_workspace_icon_set`] sends a chosen Icon, and reports how it went:
-/// the Description itself reaches every client through the catalog stream,
-/// while the editor holds the reader's draft until it hears whether it landed.
-fn spawn_workspace_description_set(
-    commands: SessionCommands,
-    origin: Outlook,
-    workspace_id: crate::protocol::WorkspaceId,
-    path: std::path::PathBuf,
-    description: String,
-    results: Answers<OwnSubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands
-            .set_workspace_description(&workspace_id, Some(&path), &description)
-            .await
-        {
-            Ok(()) => OwnSubmissionResult::WorkspaceDescriptionSaved {
-                origin,
-                workspace_id,
-            },
-            Err(error) => OwnSubmissionResult::WorkspaceDescriptionSetFailed {
-                origin,
-                workspace_id,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
 }
 
 /// Sends one Setting's typed edit to the server, which owns the Config

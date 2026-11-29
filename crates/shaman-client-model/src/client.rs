@@ -385,6 +385,7 @@ impl ClientModel {
         }
         self.dismissed_interventions
             .retain(|reference, _| reference.origin != *origin);
+        self.workspace_picker.forget_origin(origin);
         self.forget_own_loss_origin(origin);
     }
 
@@ -410,6 +411,9 @@ impl ClientModel {
         self.file_diffs.rename_origins(renames);
         self.approvals.rename_origins(renames);
         renames.rekey_reference_map(&mut self.dismissed_interventions);
+        self.workspace_picker.rename_origins(renames);
+        self.worktree_picker.rename_origins(renames);
+        self.directory_browser.rename_origins(renames);
     }
 
     /// The listing the Sidebar draws.

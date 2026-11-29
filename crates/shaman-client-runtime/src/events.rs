@@ -4,6 +4,7 @@
 use shaman_client_model::{
     attachments::{AttachmentCheckId, ClipboardRead, PasteId, ThumbnailRequest},
     context::ContextBreakdownRefusal,
+    directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
@@ -11,13 +12,14 @@ use shaman_client_model::{
     session::AttachFailure,
     submission::{PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
+    worktree_picker::CheckoutRemovalId,
 };
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
-    AttachmentId, ContextBreakdown, FileChangeDiffs, InsightsReport, MoveOutcome, Outlook,
-    PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionErrorCode, SessionListItem,
-    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport,
-    WorkspaceListing,
+    AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport, MoveOutcome,
+    Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutResult, ResolvedWorkspace,
+    SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot, SkillCatalog,
+    SkillCatalogRequest, UsageMetricsReport, WorkspaceId, WorkspaceListing,
 };
 
 use crate::Client;
@@ -272,4 +274,25 @@ pub enum RuntimeEvent {
     TreeLoadingDelayElapsed,
     /// A period of what moves of its own accord has passed.
     Tick,
+    /// What a Server listed of a directory the Directory Browser opened.
+    DirectoryListed {
+        listing_id: DirectoryListingId,
+        result: Result<DirectoryListing, String>,
+    },
+    /// A Workspace's Description landed on its Server.
+    WorkspaceDescriptionSaved {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+    },
+    /// A Workspace's Description did not land on its Server.
+    WorkspaceDescriptionSetFailed {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+        error: String,
+    },
+    /// What a Server answered for a Worktree removal preview or removal.
+    CheckoutRemoval {
+        request_id: CheckoutRemovalId,
+        result: Result<Box<RemoveCheckoutResult>, String>,
+    },
 }

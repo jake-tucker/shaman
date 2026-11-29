@@ -30,6 +30,13 @@ impl DestinationPurpose {
     pub const fn is_move(&self) -> bool {
         matches!(self, Self::Move { .. })
     }
+
+    /// Re-keys the Session origin when Remotes are renamed.
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if let Self::Move { session } = self {
+            renames.apply_reference(session);
+        }
+    }
 }
 
 /// Where the reader chose to go, as the picker they chose it in names it.

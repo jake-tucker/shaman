@@ -3,18 +3,22 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    path::PathBuf,
     time::Instant,
 };
 
 use shaman_client_model::{
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
+    directory_browser::DirectoryListingId,
     entrance::ClientTransition,
     listing::SessionListRequest,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
+    worktree_picker::CheckoutRemovalId,
 };
 use shaman_protocol::{
-    ActivityId, AttachmentId, InsightsQuery, Outlook, ResolveWorkspaceRequest, SessionReference,
-    SkillCatalogRequest, UsageMetricsQuery,
+    ActivityId, AttachmentId, CheckoutRemovalTarget, InsightsQuery, ListDirectoryRequest, Outlook,
+    RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference, SkillCatalogRequest,
+    UsageMetricsQuery, WorkspaceId,
 };
 
 use crate::Client;
@@ -366,6 +370,32 @@ pub enum RuntimeRequest {
     },
     /// Open `target`, through the Client.
     OpenLink(String),
+    /// Ask `outlook`'s Server for the children of the directory `request` names.
+    ListDirectory {
+        outlook: Outlook,
+        listing_id: DirectoryListingId,
+        request: ListDirectoryRequest,
+    },
+    /// Save `description` for `workspace_id` on `origin`'s Server.
+    SetWorkspaceDescription {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+        path: PathBuf,
+        description: String,
+    },
+    /// Inspect the linked Worktree `target` on `outlook`'s Server before
+    /// removing it.
+    PreviewCheckoutRemoval {
+        outlook: Outlook,
+        request_id: CheckoutRemovalId,
+        target: Box<CheckoutRemovalTarget>,
+    },
+    /// Remove the previewed linked Worktree on `outlook`'s Server.
+    RemoveCheckout {
+        outlook: Outlook,
+        request_id: CheckoutRemovalId,
+        request: Box<RemoveCheckoutRequest>,
+    },
 }
 
 /// What a Client wants the runtime to keep as things stand, handed on a

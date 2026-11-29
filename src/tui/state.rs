@@ -73,7 +73,7 @@ use super::{
     context_overlay::{ContextBreakdownRefusal, ContextOverlay},
     destination::{Destination, DestinationPurpose},
     directory_browser::{
-        DirectoryBrowser, DirectoryBrowserProvenance, DirectoryListingAsk, DirectoryListingId,
+        DirectoryBrowserProvenance, DirectoryBrowserView, DirectoryListingAsk, DirectoryListingId,
     },
     icon_picker::{IconPicker, IconPickerTarget},
     keymap::{
@@ -128,8 +128,11 @@ use super::{
         TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
         TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
-    workspace_picker::{WorkspacePicker, WorkspacePickerChoice},
-    worktree_picker::{WorktreeChoice, WorktreePickerRow},
+    workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
+    worktree_picker::{
+        CheckoutRemovalId, WorktreeChoice, WorktreePickerRow, WorktreePickerView,
+        WorktreeRemovalAsk,
+    },
 };
 
 #[cfg(test)]
@@ -491,7 +494,7 @@ pub struct TuiState {
     pub(super) text_selection: Cell<Option<TextSelection>>,
     pub(super) selection_frames: RefCell<Vec<SelectionFrame>>,
     pub(super) selection_overlay_area: Cell<Option<ratatui::layout::Rect>>,
-    pub(super) worktree_picker: super::worktree_picker::WorktreePicker,
+    pub(super) worktree_picker: WorktreePickerView,
     initial_context_resolved: bool,
     workspace_resolution_sequence: u64,
     pending_workspace_resolutions: HashMap<WorkspaceResolutionSurface, u64>,
@@ -588,8 +591,8 @@ pub struct TuiState {
     pub(super) approval_posture_picker: ApprovalPosturePicker,
     pub(super) theme_picker: ThemePicker,
     pub(super) session_picker: SessionPicker,
-    pub(super) workspace_picker: WorkspacePicker,
-    pub(super) directory_browser: DirectoryBrowser,
+    pub(super) workspace_picker: WorkspacePickerView,
+    pub(super) directory_browser: DirectoryBrowserView,
     pub(super) subagent_picker: SubagentPicker,
     pub(super) icon_picker: IconPicker,
     pub(super) rename_dialog: RenameDialog,
@@ -759,8 +762,8 @@ impl TuiState {
             approval_posture_picker: ApprovalPosturePicker::default(),
             theme_picker: ThemePicker::default(),
             session_picker: SessionPicker::new(workspace.clone()),
-            workspace_picker: WorkspacePicker::new(workspace.clone()),
-            directory_browser: DirectoryBrowser::default(),
+            workspace_picker: WorkspacePickerView::default(),
+            directory_browser: DirectoryBrowserView::default(),
             subagent_picker: SubagentPicker::default(),
             icon_picker: IconPicker::default(),
             rename_dialog: RenameDialog::default(),
@@ -838,7 +841,9 @@ impl TuiState {
     fn landing_moved(&mut self) {
         let workspace = self.model.landing().workspace().clone();
         self.session_picker.adopt_workspace(workspace.clone());
-        self.workspace_picker.adopt_workspace(workspace.clone());
+        self.model
+            .workspace_picker_mut()
+            .adopt_workspace(workspace.clone());
         self.model.sidebar_mut().adopt_workspace(workspace);
         self.sync_composer_completion();
     }
@@ -1033,7 +1038,7 @@ impl TuiState {
         // it showed of the Server turned from.
         self.metrics_view.turn_toward(&outlook);
         self.pending_workspace_resolutions.clear();
-        self.worktree_picker.close();
+        self.model.worktree_picker_mut().close();
         self.model
             .landing_mut()
             .turn_to(&outlook, (fallback_workspace, fallback_execution_directory));
@@ -1043,20 +1048,29 @@ impl TuiState {
         self.model_options = ModelOptions::default();
         self.pending_model_options = false;
         self.session_picker.adopt_workspace(workspace.clone());
-        self.workspace_picker.adopt_workspace(workspace.clone());
+        self.model
+            .workspace_picker_mut()
+            .adopt_workspace(workspace.clone());
         self.model.sidebar_mut().adopt_workspace(workspace);
         self.session_picker.adopt_outlook(outlook.clone());
-        self.workspace_picker.adopt_outlook(outlook.clone());
+        self.workspace_picker.close_menu();
+        self.model
+            .workspace_picker_mut()
+            .adopt_outlook(outlook.clone());
         // What it lists is another Server's, and nothing it awaits from the
         // one turned away from is an answer any longer.
-        self.directory_browser.close();
+        self.model.directory_browser_mut().close();
+        self.directory_browser.clear_pressed();
         if let Some(paths) = self
             .model
             .checkouts_and_paths()
             .workspace_paths()
             .get(&outlook)
+            .cloned()
         {
-            self.workspace_picker.adopt_workspace_paths(paths.clone());
+            self.model
+                .workspace_picker_mut()
+                .adopt_workspace_paths(paths);
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
         self.sync_composer_completion();
@@ -1162,24 +1176,26 @@ impl TuiState {
         }
         let moving =
             |purpose: Option<&DestinationPurpose>| purpose.is_some_and(DestinationPurpose::is_move);
-        if moving(self.worktree_picker.purpose()) {
-            self.worktree_picker.close();
+        if moving(self.model.worktree_picker().purpose()) {
+            self.model.worktree_picker_mut().close();
         }
-        if moving(self.workspace_picker.purpose()) {
-            self.workspace_picker.close();
+        if moving(self.model.workspace_picker().purpose()) {
+            self.workspace_picker.close_menu();
+            self.model.workspace_picker_mut().close();
         }
-        if moving(self.directory_browser.purpose()) {
-            self.directory_browser.close();
+        if moving(self.model.directory_browser().purpose()) {
+            self.model.directory_browser_mut().close();
+            self.directory_browser.clear_pressed();
         }
     }
 
     /// Says why what was chosen for a Move was refused, in whichever picker
     /// chose it: the browser stands over the Workspace Picker it came from.
     fn refuse_move_choice(&mut self, refusal: String) {
-        if self.directory_browser.is_open() {
-            self.directory_browser.refuse(refusal);
+        if self.model.directory_browser().is_open() {
+            self.model.directory_browser_mut().refuse(refusal);
         } else {
-            self.workspace_picker.refuse(refusal);
+            self.model.workspace_picker_mut().refuse(refusal);
         }
     }
 
@@ -1568,21 +1584,15 @@ impl TuiState {
         if let ManagedEvent::SessionCatalogReconciled(snapshot) = event
             && origin == self.model.outlook()
         {
-            self.workspace_picker
+            self.model
+                .workspace_picker_mut()
                 .adopt_workspace_paths(snapshot.workspace_paths.clone());
         }
     }
 
-    /// The Outlook's Workspaces as this client knows them, each once: every
-    /// one a listing it holds there has heard of from the Server — the
-    /// Sidebar's, and the Workspace listing the Workspace Picker last heard
-    /// from that Server, open or not — then the one it works in. A hidden
-    /// Sidebar never lists, so the picker's listing may be all the client
-    /// knows; and each is read for the Outlook in view alone, so turning
-    /// toward another Server leaves the last one's behind.
     pub(super) fn known_workspaces(&self) -> Vec<Workspace> {
         let sidebar = self.model.sidebar().listing().listed_workspaces();
-        let picker = self.workspace_picker.listed_workspaces();
+        let picker = self.model.workspace_picker().listed_workspaces();
         crate::protocol::distinct_workspaces(
             sidebar
                 .iter()
@@ -1706,8 +1716,7 @@ impl TuiState {
             }
             return;
         }
-        if let ManagedEvent::WorkspaceListing(listing) = event {
-            self.workspace_picker.hear(outlook.clone(), listing);
+        if let ManagedEvent::WorkspaceListing(_) = event {
             return;
         }
         self.adopt_workspace_paths(outlook, &event);
@@ -1884,8 +1893,6 @@ impl TuiState {
         if let Some(opening) = &mut self.opening_led {
             renames.apply_reference(&mut opening.session);
         }
-        self.worktree_picker.rename_origins(renames);
-        self.directory_browser.rename_origins(renames);
         self.sidebar.rename_origins(renames);
         self.session_picker.rename_origins(renames);
         self.workspace_picker.rename_origins(renames);
@@ -2217,7 +2224,8 @@ impl TuiState {
                 self.offers = crate::protocol::PairBackOffers::default();
                 self.connect_overlay.forget_offers();
                 if *self.model.outlook() == Outlook::Local {
-                    self.workspace_picker
+                    self.model
+                        .workspace_picker_mut()
                         .adopt_workspace_paths(health.workspace_paths.clone());
                 }
                 if let Lifecycle::Replaced { asked } = lifecycle {
@@ -2282,9 +2290,7 @@ impl TuiState {
             // The managed catalog stream is the local Server's, so the
             // listing it pushes is the Local Outlook's whichever Outlook is
             // on screen; a Remote's is taken in `apply_origin_catalog`.
-            ManagedEvent::WorkspaceListing(listing) => {
-                self.workspace_picker.hear(Outlook::Local, listing);
-            }
+            ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(state) => self.serving_listener = state,
             ManagedEvent::ShortCode(standing) => self.receive_short_code(standing),
@@ -2325,35 +2331,19 @@ impl TuiState {
             // the catalog announces moves nothing this client draws.
             ManagedEvent::SessionUsageChanged(_) => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
-                // Both listings already took this ahead of this match. What is
-                // left is the Landing's own current Workspace, the one it may
-                // still be waiting on, and the Workspace Picker.
+                // Both listings and the model's Workspace Picker already took this.
                 for workspace in self.landing_workspaces_mut() {
                     if workspace.id == changed.workspace_id {
                         workspace.icon = changed.icon.clone();
                     }
                 }
-                self.workspace_picker.set_workspace_icon_origin(
-                    self.model.outlook().clone(),
-                    &changed.workspace_id,
-                    changed.icon,
-                );
             }
-            // Only the Workspace Picker draws a Description, for the row the
-            // reader is on; the client's own current Workspace keeps it too,
-            // as it keeps its Icon, so every copy of a Workspace this client
-            // holds says what its server says.
             ManagedEvent::WorkspaceDescriptionChanged(changed) => {
                 for workspace in self.landing_workspaces_mut() {
                     if workspace.id == changed.workspace_id {
                         workspace.description = changed.description.clone();
                     }
                 }
-                self.workspace_picker.set_workspace_description_origin(
-                    self.model.outlook().clone(),
-                    &changed.workspace_id,
-                    changed.description,
-                );
             }
             ManagedEvent::SessionCatalogReconciled(_) => {}
             ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_) => {}
@@ -2387,23 +2377,6 @@ impl TuiState {
     /// in place for one Origin, and the Workspace Picker's share of them.
     fn apply_session_picker_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
         self.session_picker.take_catalog_event(outlook, event);
-        match event {
-            ManagedEvent::WorkspaceIconChanged(changed) => {
-                self.workspace_picker.set_workspace_icon_origin(
-                    outlook.clone(),
-                    &changed.workspace_id,
-                    changed.icon.clone(),
-                );
-            }
-            ManagedEvent::WorkspaceDescriptionChanged(changed) => {
-                self.workspace_picker.set_workspace_description_origin(
-                    outlook.clone(),
-                    &changed.workspace_id,
-                    changed.description.clone(),
-                );
-            }
-            _ => {}
-        }
     }
 
     /// Takes up a Settings snapshot the model has just taken as the whole
@@ -2520,8 +2493,9 @@ impl TuiState {
         if self.model_options.owner() == ModelOptionsOwner::OnboardingDerivation {
             self.model_options.close();
         }
-        if self.directory_browser.opened_from_onboarding() {
-            self.directory_browser.close();
+        if self.model.directory_browser().opened_from_onboarding() {
+            self.model.directory_browser_mut().close();
+            self.directory_browser.clear_pressed();
         }
     }
 
@@ -2947,10 +2921,12 @@ impl TuiState {
     fn wheel_at(&mut self, position: Position, direction: ScrollDirection) {
         // Over the Directory Browser the wheel moves its tree, and never
         // what the browser stands over.
-        if self
-            .directory_browser
-            .wheel_at(position, direction, WHEEL_SCROLL_ROWS)
-        {
+        if self.directory_browser.wheel_at(
+            self.model.directory_browser(),
+            position,
+            direction,
+            WHEEL_SCROLL_ROWS,
+        ) {
             return;
         }
         // Over the Aside the wheel moves its Sections, and never the
@@ -3325,8 +3301,8 @@ impl TuiState {
     /// Onboarding's Workspace Roots step, whose choice is an entry of a
     /// draft.
     fn browser_choice_lands(&self) -> bool {
-        !self.directory_browser.opened_from_list_editor()
-            && !self.directory_browser.opened_from_onboarding()
+        !self.model.directory_browser().opened_from_list_editor()
+            && !self.model.directory_browser().opened_from_onboarding()
     }
 
     /// The Title and Icon `session` goes by here: the open Session's own, or
@@ -3370,11 +3346,11 @@ impl TuiState {
             Some(SelectionSurface::Models)
         } else if self.model_options.is_open() {
             Some(SelectionSurface::ModelOptions)
-        } else if self.directory_browser.opened_from_onboarding() {
+        } else if self.model.directory_browser().opened_from_onboarding() {
             Some(SelectionSurface::DirectoryBrowser)
         } else if self.onboarding.is_open() {
             Some(SelectionSurface::Onboarding)
-        } else if self.directory_browser.opened_from_list_editor() {
+        } else if self.model.directory_browser().opened_from_list_editor() {
             Some(SelectionSurface::DirectoryBrowser)
         } else if self.settings_panel.numeric_editor_is_open() {
             Some(SelectionSurface::NumericEditor)
@@ -3382,15 +3358,15 @@ impl TuiState {
             Some(SelectionSurface::ListEditor)
         } else if self.settings_panel.is_open() {
             Some(SelectionSurface::Settings)
-        } else if self.worktree_picker.open {
+        } else if self.model.worktree_picker().open {
             Some(SelectionSurface::Worktrees)
-        } else if self.directory_browser.is_open() {
+        } else if self.model.directory_browser().is_open() {
             Some(SelectionSurface::DirectoryBrowser)
-        } else if self.workspace_picker.description_editor_is_open() {
+        } else if self.model.workspace_picker().description_editor_is_open() {
             Some(SelectionSurface::WorkspaceDescriptionEditor)
         } else if self.workspace_picker.menu_is_open() {
             Some(SelectionSurface::WorkspacePickerMenu)
-        } else if self.workspace_picker.is_open() {
+        } else if self.model.workspace_picker().is_open() {
             Some(SelectionSurface::Workspaces)
         } else if self.session_picker.is_open() {
             Some(SelectionSurface::Sessions)
@@ -3441,9 +3417,9 @@ impl TuiState {
             || self.model_options.is_open()
             || self.onboarding.is_open()
             || self.session_picker.is_open()
-            || self.workspace_picker.is_open()
-            || self.directory_browser.is_open()
-            || self.worktree_picker.open
+            || self.model.workspace_picker().is_open()
+            || self.model.directory_browser().is_open()
+            || self.model.worktree_picker().open
             || self.subagent_picker.is_open()
             || self.approvals.is_open(self.model.open().reference())
             || self.questionnaires.is_open(self.model.open().reference())
@@ -3788,7 +3764,7 @@ pub enum ApplicationEvent {
         error: String,
     },
     CheckoutRemoval {
-        request_id: uuid::Uuid,
+        request_id: CheckoutRemovalId,
         result: Result<crate::protocol::RemoveCheckoutResult, String>,
     },
     CheckoutPrepared {
@@ -4461,11 +4437,11 @@ pub enum ApplicationTransition {
     /// Both removal requests are boxed: each carries a whole Repository and
     /// Checkout, which would otherwise size every transition to them.
     PreviewCheckoutRemoval {
-        request_id: uuid::Uuid,
+        request_id: CheckoutRemovalId,
         target: Box<crate::protocol::CheckoutRemovalTarget>,
     },
     RemoveCheckout {
-        request_id: uuid::Uuid,
+        request_id: CheckoutRemovalId,
         request: Box<crate::protocol::RemoveCheckoutRequest>,
     },
     PrepareCheckout {
@@ -5457,7 +5433,8 @@ impl Application {
                 workspace_id,
             } => {
                 self.state
-                    .workspace_picker
+                    .model
+                    .workspace_picker_mut()
                     .description_saved(&origin, &workspace_id);
                 Ok(ApplicationTransition::Continue)
             }
@@ -5468,8 +5445,14 @@ impl Application {
                 workspace_id,
                 error,
             } => {
-                let picker = &mut self.state.workspace_picker;
-                if !picker.description_save_failed(&origin, &workspace_id, error.clone()) {
+                let recovered = self
+                    .state
+                    .model
+                    .workspace_picker_mut()
+                    .description_save_failed(&origin, &workspace_id, error.clone());
+                if recovered {
+                    self.state.workspace_picker.close_menu();
+                } else {
                     self.state.model.say(error);
                 }
                 Ok(ApplicationTransition::Continue)
@@ -5887,16 +5870,9 @@ impl Application {
                         match surface {
                             WorkspaceResolutionSurface::WorktreeList => {
                                 self.state.adopt_context(workspace.clone());
-                                self.state.worktree_picker.load(workspace);
+                                self.state.model.worktree_picker_mut().load(workspace);
                                 Ok(ApplicationTransition::Continue)
                             }
-                            // Following a Move is not the reader choosing
-                            // where to work, so it lets go of no claim nor
-                            // intent of theirs.
-                            // An answer to where the Client works that is still
-                            // on its way is older news than this, so it lands
-                            // nowhere; what the turn owed the Sidebar still
-                            // happens, and here the Sidebar reads the follow.
                             WorkspaceResolutionSurface::Move => {
                                 self.state.stand_in(workspace);
                                 if self.state.cancel_workspace_resolution(
@@ -5909,9 +5885,15 @@ impl Application {
                                 }
                                 Ok(ApplicationTransition::Continue)
                             }
-                            // Listing where a Session might Move adopts nothing.
                             WorkspaceResolutionSurface::MovePicker => {
-                                self.state.worktree_picker.take_move_reading(Ok(workspace));
+                                let before = self.state.model.worktree_picker().row_count();
+                                self.state
+                                    .model
+                                    .worktree_picker_mut()
+                                    .take_move_reading(Ok(workspace));
+                                if self.state.model.worktree_picker().row_count() != before {
+                                    self.state.worktree_picker.window.open();
+                                }
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::MoveWorkspace => {
@@ -5920,7 +5902,7 @@ impl Application {
                             WorkspaceResolutionSurface::WorktreeSelection => {
                                 self.state.model.landing_mut().forget_return();
                                 self.state.adopt_context(workspace);
-                                self.state.worktree_picker.close();
+                                self.state.model.worktree_picker_mut().close();
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::Outlook => {
@@ -5962,7 +5944,14 @@ impl Application {
                             // The ways out of the picker stand, so a Session
                             // whose directory has gone can still leave it.
                             WorkspaceResolutionSurface::MovePicker => {
-                                self.state.worktree_picker.take_move_reading(Err(error));
+                                let before = self.state.model.worktree_picker().row_count();
+                                self.state
+                                    .model
+                                    .worktree_picker_mut()
+                                    .take_move_reading(Err(error));
+                                if self.state.model.worktree_picker().row_count() != before {
+                                    self.state.worktree_picker.window.open();
+                                }
                             }
                             // Nothing Moved; the picker that chose says why.
                             WorkspaceResolutionSurface::MoveWorkspace => {
@@ -5977,7 +5966,7 @@ impl Application {
                             }
                             WorkspaceResolutionSurface::WorktreeList
                             | WorkspaceResolutionSurface::WorktreeSelection => {
-                                self.state.worktree_picker.fail(error);
+                                self.state.model.worktree_picker_mut().fail(error);
                             }
                             // The Landing the choice opened goes back to
                             // naming the Workspace the client still works in,
@@ -6004,13 +5993,20 @@ impl Application {
             // An answer to a listing the browser no longer awaits — one an
             // earlier opening asked for — moves nothing; a refusal of the
             // path field's leading part asks for the next shorter part.
-            ApplicationEvent::DirectoryListed { listing_id, result } => Ok(self
-                .state
-                .directory_browser
-                .load(listing_id, result)
-                .map_or(ApplicationTransition::Continue, |ask| {
+            ApplicationEvent::DirectoryListed { listing_id, result } => {
+                let before = self.state.model.directory_browser().focused().clone();
+                let ask = self
+                    .state
+                    .model
+                    .directory_browser_mut()
+                    .load(listing_id, result);
+                if self.state.model.directory_browser().focused() != &before {
+                    self.state.directory_browser.window.reveal();
+                }
+                Ok(ask.map_or(ApplicationTransition::Continue, |ask| {
                     self.list_directory(ask)
-                })),
+                }))
+            }
             ApplicationEvent::PromptAdmissionSucceeded { session, prompt_id } => {
                 self.apply_to_model(ClientEvent::PromptAdmitted { session, prompt_id })
             }
@@ -6024,63 +6020,9 @@ impl Application {
                 error,
             }),
             ApplicationEvent::CheckoutRemoval { request_id, result } => {
-                let picker = &mut self.state.worktree_picker;
-                if picker.removal_request == Some(request_id) {
-                    picker.removal_request = None;
-                    picker.loading = false;
-                    match result {
-                        Ok(result) if result.removed => {
-                            let checkout = &result.preview.target.checkout;
-                            let status = crate::protocol::ExecutionDirectoryStatus::Unavailable {
-                                reason: "Worktree removed; prompt a retained session to recover it"
-                                    .into(),
-                            };
-                            let outlook = self.state.model.outlook().clone();
-                            self.state.model.landing_mut().mark_removed(
-                                &outlook,
-                                &outlook,
-                                &checkout.repository.workspace_id(),
-                                &checkout.root,
-                                &status,
-                            );
-                            if let Some(context) = &mut picker.context {
-                                if context
-                                    .checkout
-                                    .as_ref()
-                                    .is_some_and(|current| current.id == checkout.id)
-                                {
-                                    context.execution_status = status;
-                                }
-                                for reading in &mut context.checkouts {
-                                    if reading.association.id == result.preview.target.checkout.id {
-                                        reading.revision = None;
-                                        reading.availability = crate::protocol::SourceControlAvailability::Unavailable { reason: "Worktree removed; prompt a retained session to recover it".into() };
-                                    }
-                                }
-                            }
-                            picker.removal = None;
-                            picker.error = Some(
-                                match result.preview.branch_outcome {
-                                    crate::protocol::CheckoutBranchOutcome::Deleted => {
-                                        "Worktree removed. Branch deleted; session histories retained"
-                                    }
-                                    crate::protocol::CheckoutBranchOutcome::Retained => {
-                                        "Worktree removed. Branch retained; session histories retained"
-                                    }
-                                    crate::protocol::CheckoutBranchOutcome::Unknown => {
-                                        "Worktree removed; session histories retained"
-                                    }
-                                }
-                                .into(),
-                            );
-                        }
-                        Ok(result) => {
-                            picker.removal = Some(result.preview);
-                            picker.error = result.error;
-                        }
-                        Err(error) => picker.error = Some(error),
-                    }
-                }
+                self.state
+                    .model
+                    .take_checkout_removal_result(request_id, result);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::CheckoutPrepared {
@@ -6184,11 +6126,17 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::WorkspacesListed { request, listing } => {
-                self.state.workspace_picker.load(&request, listing);
+                self.state
+                    .model
+                    .workspace_picker_mut()
+                    .load(&request, listing);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::WorkspaceListingFailed { request, error } => {
-                self.state.workspace_picker.fail_listing(&request, error);
+                self.state
+                    .model
+                    .workspace_picker_mut()
+                    .fail_listing(&request, error);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ModelsListed { request, catalog } => {
@@ -6516,7 +6464,7 @@ impl Application {
             CommandId::ClickAt { position } => self.handle_click(position),
             CommandId::OpenContextMenuAt { position } => {
                 self.state.composer_menu.close();
-                if self.state.workspace_picker.is_open() {
+                if self.state.model.workspace_picker().is_open() {
                     let show_icons = self.state.settings().appearance.show_icons;
                     self.state
                         .workspace_picker
@@ -6605,7 +6553,7 @@ impl Application {
             return false;
         }
         match command {
-            CommandId::SelectWorkspace => !self.state.workspace_picker.browse_is_selected(),
+            CommandId::SelectWorkspace => !self.state.model.workspace_picker().browse_is_selected(),
             CommandId::InvokeSemantic(SemanticCommandId::DirectoryBrowserChoose) => {
                 self.state.browser_choice_lands()
             }
@@ -6760,14 +6708,23 @@ impl Application {
         // Landing and keep the keys, so what either asked for is refused
         // inside it, where the reader is looking; the Landing goes on saying
         // it once that overlay closes.
-        if self.state.directory_browser.is_open() {
-            self.state.directory_browser.refuse(refusal.clone());
+        if self.state.model.directory_browser().is_open() {
+            self.state
+                .model
+                .directory_browser_mut()
+                .refuse(refusal.clone());
         }
-        if self.state.workspace_picker.is_open() {
-            self.state.workspace_picker.refuse(refusal.clone());
+        if self.state.model.workspace_picker().is_open() {
+            self.state
+                .model
+                .workspace_picker_mut()
+                .refuse(refusal.clone());
         }
-        if self.state.worktree_picker.open {
-            self.state.worktree_picker.refuse(refusal.clone());
+        if self.state.model.worktree_picker().open {
+            self.state
+                .model
+                .worktree_picker_mut()
+                .refuse(refusal.clone());
         }
         // The Usage Metrics view covers the whole frame, so it says so itself,
         // and leaves nothing behind for the screen it returns to.
@@ -7004,51 +6961,43 @@ impl Application {
         // and is refused exactly as Enter's is. A press anywhere else inside
         // its box moves nothing; one outside it never reaches here, since
         // `PointerClick` already turned it into the Escape that closes it.
-        if self.state.directory_browser.is_open() {
+        if self.state.model.directory_browser().is_open() {
             let repeats = self.state.last_click.is_some_and(|click| click.count >= 2);
-            return match self.state.directory_browser.press_at(position, repeats) {
+            return match self.state.directory_browser.press_at(
+                self.state.model.directory_browser_mut(),
+                position,
+                repeats,
+            ) {
                 Some(command) => self.invoke_semantic(command),
                 None => Ok(ApplicationTransition::Continue),
             };
         }
-        // The Description editor stands over the Workspace Picker and its
-        // menu while it is up, and a press inside its box moves nothing — one
-        // outside it never reaches here, since `PointerClick` already turned
-        // it into the Escape that closes the editor.
-        if self.state.workspace_picker.description_editor_is_open() {
+        if self
+            .state
+            .model
+            .workspace_picker()
+            .description_editor_is_open()
+        {
             return Ok(ApplicationTransition::Continue);
         }
-        // The Workspace Picker's own row menu stands over the picker while it
-        // is up, so it answers next: a press on one of its items acts on that
-        // item, the same command Enter invokes — a press outside the box
-        // never reaches here at all, since `PointerClick` already turned it
-        // into the Escape that closes the menu instead (see
-        // `active_selection_overlay_area`).
         if self.state.workspace_picker.menu_is_open() {
             if self.state.workspace_picker.menu_hit(position) {
                 return self.activate_workspace_picker_menu();
             }
             return Ok(ApplicationTransition::Continue);
         }
-        // The composer's own menu stands over the draft while it is up: a
-        // press on one of its items acts on that item, the same command
-        // Enter invokes, and one outside its box never reaches here, since
-        // `PointerClick` already turned it into the Escape that closes it.
         if self.state.composer_menu.is_open() {
             if self.state.composer_menu.hit(position) {
                 return self.activate_composer_menu();
             }
             return Ok(ApplicationTransition::Continue);
         }
-        // The Workspace Picker itself answers next: a press on one of its rows
-        // puts the reader on it and chooses it through the very path Enter
-        // takes, so it waits out a pending Agent Selection and is refused for
-        // an Unreachable Outlook exactly as Enter is. A press anywhere else
-        // inside its box moves nothing, never reaching what the picker covers;
-        // one outside the box never reaches here, since `PointerClick` already
-        // turned it into the Escape that closes the picker.
-        if self.state.workspace_picker.is_open() {
-            if self.state.workspace_picker.row_hit(position) {
+        if self.state.model.workspace_picker().is_open() {
+            if self
+                .state
+                .workspace_picker
+                .row_hit(self.state.model.workspace_picker_mut(), position)
+            {
                 return self.handle_command(CommandId::SelectWorkspace);
             }
             return Ok(ApplicationTransition::Continue);
@@ -7214,71 +7163,30 @@ impl Application {
     fn handle_worktree_command(&mut self, command: SemanticCommandId) -> ApplicationTransition {
         match command {
             SemanticCommandId::WorktreeRemove | SemanticCommandId::WorktreeForceRemove => {
-                if self.state.worktree_picker.loading
-                    || !self.state.worktree_picker.offers_removal()
+                let force = command == SemanticCommandId::WorktreeForceRemove;
+                match self
+                    .state
+                    .model
+                    .worktree_picker_mut()
+                    .request_removal(force, " (F)")
                 {
-                    return ApplicationTransition::Continue;
-                }
-                let picker = &mut self.state.worktree_picker;
-                let request_id = uuid::Uuid::new_v4();
-                if let Some(preview) = picker.removal.clone() {
-                    if preview.working_sessions != 0 {
-                        picker.error =
-                            Some("A session is working on this server; removal is blocked".into());
-                        return ApplicationTransition::Continue;
+                    Some(WorktreeRemovalAsk::Preview { request_id, target }) => {
+                        return ApplicationTransition::PreviewCheckoutRemoval {
+                            request_id,
+                            target,
+                        };
                     }
-                    if preview.pending_moves != 0 {
-                        picker.error = Some(
-                            "A pending move is bound here, so removal is blocked; cancel or \
-                                 replace it with /move"
-                                .into(),
-                        );
-                        return ApplicationTransition::Continue;
-                    }
-                    let force = command == SemanticCommandId::WorktreeForceRemove;
-                    if preview.inspection.requires_force() && !force {
-                        picker.error = Some(
-                            "These conditions require the distinct Force remove action (F)".into(),
-                        );
-                        return ApplicationTransition::Continue;
-                    }
-                    picker.loading = true;
-                    picker.removal_request = Some(request_id);
-                    return ApplicationTransition::RemoveCheckout {
+                    Some(WorktreeRemovalAsk::Remove {
                         request_id,
-                        request: Box::new(crate::protocol::RemoveCheckoutRequest {
-                            preview,
-                            force,
-                        }),
-                    };
+                        request,
+                    }) => {
+                        return ApplicationTransition::RemoveCheckout {
+                            request_id,
+                            request,
+                        };
+                    }
+                    None => {}
                 }
-                if command == SemanticCommandId::WorktreeForceRemove {
-                    return ApplicationTransition::Continue;
-                }
-                let checkout = match picker.choice() {
-                    Some(WorktreeChoice::Checkout(c)) => Some(c.association),
-                    _ => None,
-                };
-                if let Some(checkout) = checkout
-                    && checkout.kind == crate::protocol::CheckoutKind::Linked
-                    && let Some(repository) = picker
-                        .context
-                        .as_ref()
-                        .and_then(|c| c.workspace.repository.as_deref().cloned())
-                {
-                    picker.loading = true;
-                    picker.removal_request = Some(request_id);
-                    picker.error = None;
-                    return ApplicationTransition::PreviewCheckoutRemoval {
-                        request_id,
-                        target: Box::new(crate::protocol::CheckoutRemovalTarget {
-                            repository,
-                            checkout,
-                        }),
-                    };
-                }
-                picker.error =
-                    Some("Main checkout cannot be removed. Select a linked worktree".into());
             }
             SemanticCommandId::WorktreeList => {
                 if self.state.model.open().reference().is_some() {
@@ -7287,44 +7195,37 @@ impl Application {
                         .say("Start a new session before choosing a worktree".to_owned());
                     return ApplicationTransition::Continue;
                 }
-                // The Worktrees on offer are a Repository's, and the Landing
-                // waiting on its Workspace cannot yet say which.
                 if self.state.resolving_workspace().is_some() {
                     return ApplicationTransition::Continue;
                 }
-                self.state.worktree_picker.open(DestinationPurpose::Landing);
+                self.state
+                    .model
+                    .worktree_picker_mut()
+                    .open(DestinationPurpose::Landing);
+                self.state.worktree_picker.window.open();
                 self.state.close_composer_mode();
                 let request = self.current_workspace_request();
                 return self.resolve_worktree(WorkspaceResolutionSurface::WorktreeList, request);
             }
-            SemanticCommandId::WorktreePrevious => self.state.worktree_picker.move_by(-1),
-            SemanticCommandId::WorktreeNext => self.state.worktree_picker.move_by(1),
+            SemanticCommandId::WorktreePrevious => {
+                self.state.model.worktree_picker_mut().move_by(-1);
+                self.state.worktree_picker.window.reveal();
+            }
+            SemanticCommandId::WorktreeNext => {
+                self.state.model.worktree_picker_mut().move_by(1);
+                self.state.worktree_picker.window.reveal();
+            }
             SemanticCommandId::WorktreeClose => {
-                // Confirmation already sent is an operation in progress, not
-                // a cancellable preview. Keep its eventual result visible.
-                if self.state.worktree_picker.removal.is_some()
-                    && self.state.worktree_picker.loading
-                {
+                if self.state.model.worktree_picker_mut().cancel_removal() {
                     return ApplicationTransition::Continue;
                 }
-                if self.state.worktree_picker.removal.take().is_some()
-                    || self.state.worktree_picker.removal_request.take().is_some()
-                {
-                    self.state.worktree_picker.removal_request = None;
-                    self.state.worktree_picker.loading = false;
-                    self.state.worktree_picker.error = None;
-                    return ApplicationTransition::Continue;
-                }
-                // Asked which Worktree of a bare Repository, Esc goes back to
-                // whichever picker chose it: the browser where it still stands,
-                // and otherwise the Workspace Picker.
-                if self.state.worktree_picker.withdraw_question() {
-                    if !self.state.directory_browser.is_open() {
-                        self.state.workspace_picker.step_back();
+                if self.state.model.worktree_picker_mut().withdraw_question() {
+                    if !self.state.model.directory_browser().is_open() {
+                        self.state.model.workspace_picker_mut().step_back();
                     }
                     return ApplicationTransition::Continue;
                 }
-                self.state.worktree_picker.close();
+                self.state.model.worktree_picker_mut().close();
                 for surface in [
                     WorkspaceResolutionSurface::WorktreeList,
                     WorkspaceResolutionSurface::WorktreeSelection,
@@ -7336,27 +7237,24 @@ impl Application {
                 }
             }
             SemanticCommandId::WorktreeSelect => {
-                if self.state.worktree_picker.removal.is_some() {
+                if self.state.model.worktree_picker().removal.is_some() {
                     return self.handle_worktree_command(SemanticCommandId::WorktreeRemove);
                 }
-                let Some(purpose) = self.state.worktree_picker.purpose().cloned() else {
+                let Some(purpose) = self.state.model.worktree_picker().purpose().cloned() else {
                     return ApplicationTransition::Continue;
                 };
-                match self.state.worktree_picker.selected_row() {
+                match self.state.model.worktree_picker().selected_row() {
                     Some(WorktreePickerRow::Worktree(choice)) => {
                         return self.conclude(purpose, Destination::Worktree(choice));
                     }
-                    // Each stands in the picker's place, which Esc comes back
-                    // to, and concludes as the picker would have. The Workspace
-                    // Picker lists the Outlook's Server, which is this Session's
-                    // Origin: turning the Outlook leaves the Session it viewed.
                     Some(WorktreePickerRow::AnotherWorkspace) => {
-                        self.state.worktree_picker.step_aside();
+                        self.state.model.worktree_picker_mut().step_aside();
+                        self.state.workspace_picker.close_menu();
+                        self.state.workspace_picker.window.open();
                         return ApplicationTransition::ListWorkspaces(
-                            self.state.workspace_picker.open(purpose),
+                            self.state.model.workspace_picker_mut().open(purpose),
                         );
                     }
-                    // Reached through its command, ahead of this one.
                     Some(WorktreePickerRow::Browse) | None => {}
                 }
             }
@@ -7391,53 +7289,65 @@ impl Application {
         command: CommandId,
     ) -> Result<ApplicationTransition> {
         match command {
-            CommandId::InsertWorkspaceSearch(text) => self.state.workspace_picker.insert(&text),
-            CommandId::DeleteWorkspaceSearchBackward => {
-                self.state.workspace_picker.delete_backward();
+            CommandId::InsertWorkspaceSearch(text) => {
+                self.state.model.workspace_picker_mut().insert(&text);
+                self.state.workspace_picker.window.open();
             }
-            CommandId::SelectPreviousWorkspace => self.state.workspace_picker.select_previous(),
-            CommandId::SelectNextWorkspace => self.state.workspace_picker.select_next(),
-            CommandId::PagePreviousWorkspaces => self.state.workspace_picker.page_previous(),
-            CommandId::PageNextWorkspaces => self.state.workspace_picker.page_next(),
+            CommandId::DeleteWorkspaceSearchBackward => {
+                self.state.model.workspace_picker_mut().delete_backward();
+                self.state.workspace_picker.window.open();
+            }
+            CommandId::SelectPreviousWorkspace => {
+                self.state.model.workspace_picker_mut().select_previous();
+                self.state.workspace_picker.window.reveal();
+            }
+            CommandId::SelectNextWorkspace => {
+                self.state.model.workspace_picker_mut().select_next();
+                self.state.workspace_picker.window.reveal();
+            }
+            CommandId::PagePreviousWorkspaces => {
+                self.state.model.workspace_picker_mut().page_previous();
+                self.state.workspace_picker.window.reveal();
+            }
+            CommandId::PageNextWorkspaces => {
+                self.state.model.workspace_picker_mut().page_next();
+                self.state.workspace_picker.window.reveal();
+            }
             CommandId::CloseWorkspacePicker => {
                 let moving = self
                     .state
-                    .workspace_picker
+                    .model
+                    .workspace_picker()
                     .purpose()
                     .is_some_and(DestinationPurpose::is_move);
-                self.state.workspace_picker.close();
-                // Opened from the Move picker's row, Esc goes back to that row,
-                // and lets go of any Workspace still being read for the Move.
+                self.state.workspace_picker.close_menu();
+                self.state.model.workspace_picker_mut().close();
                 if moving {
-                    self.state.worktree_picker.step_back();
+                    self.state.model.worktree_picker_mut().step_back();
                     let surface = WorkspaceResolutionSurface::MoveWorkspace;
                     if self.state.cancel_workspace_resolution(surface) {
                         return Ok(ApplicationTransition::CancelWorkspaceResolution(surface));
                     }
                 }
             }
-            // Choosing a Workspace concludes as the purpose the picker was
-            // opened for says. Before the listing arrives
-            // no row is the reader's, so there is nothing to choose and the
-            // picker stands on its loading line. Choosing the Browse row opens
-            // the Directory Browser in the picker's place, as the picker's own
-            // key does.
-            CommandId::SelectWorkspace => match self.state.workspace_picker.offer_selected() {
-                Some(WorkspacePickerChoice::Browse) => {
-                    return self.invoke_semantic(SemanticCommandId::WorkspaceBrowse);
-                }
-                // A Workspace its Server cannot read now opens nothing; the
-                // picker stays on it, saying why.
-                Some(WorkspacePickerChoice::Refused(refusal)) => {
-                    self.state.workspace_picker.refuse(refusal);
-                }
-                Some(WorkspacePickerChoice::Workspace(workspace)) => {
-                    if let Some(purpose) = self.state.workspace_picker.purpose().cloned() {
-                        return Ok(self.conclude(purpose, Destination::Workspace(workspace)));
+            CommandId::SelectWorkspace => {
+                match self.state.model.workspace_picker().offer_selected() {
+                    Some(WorkspacePickerChoice::Browse) => {
+                        return self.invoke_semantic(SemanticCommandId::WorkspaceBrowse);
                     }
+                    Some(WorkspacePickerChoice::Refused(refusal)) => {
+                        self.state.model.workspace_picker_mut().refuse(refusal);
+                    }
+                    Some(WorkspacePickerChoice::Workspace(workspace)) => {
+                        if let Some(purpose) =
+                            self.state.model.workspace_picker().purpose().cloned()
+                        {
+                            return Ok(self.conclude(purpose, Destination::Workspace(workspace)));
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
-            },
+            }
             _ => {}
         }
         Ok(ApplicationTransition::Continue)
@@ -7495,19 +7405,20 @@ impl Application {
         choice: WorktreeChoice,
     ) -> ApplicationTransition {
         if let WorktreeChoice::Checkout(checkout) = &choice
-            && self.state.worktree_picker.current_checkout() == Some(&checkout.association.id)
+            && self.state.model.worktree_picker().current_checkout()
+                == Some(&checkout.association.id)
             && let Some(directory) = self.state.open_session_directory()
         {
             return self.issue_move_to(session, directory);
         }
-        if let Some(reason) = self.state.worktree_picker.refusal(&choice) {
-            self.state.worktree_picker.refuse(reason);
+        if let Some(reason) = self.state.model.worktree_picker().refusal(&choice) {
+            self.state.model.worktree_picker_mut().refuse(reason);
             return ApplicationTransition::Continue;
         }
         match choice {
             WorktreeChoice::New => {
-                // The refusal above speaks for a picker with no Repository.
-                let Some(directory) = self.state.worktree_picker.repository_directory() else {
+                let Some(directory) = self.state.model.worktree_picker().repository_directory()
+                else {
                     return ApplicationTransition::Continue;
                 };
                 self.issue_move(
@@ -7521,11 +7432,6 @@ impl Application {
         }
     }
 
-    /// Takes the Server's reading of what was chosen for a Move, which says
-    /// where in it that is: the Client's last Execution Directory there, or its
-    /// main Worktree. A bare Repository has neither, and a Move there could
-    /// only be refused, so it asks which Worktree first, over the Workspace
-    /// Picker or the Directory Browser that chose it.
     fn move_to_resolved_workspace(
         &mut self,
         context: crate::protocol::ResolvedWorkspace,
@@ -7533,19 +7439,23 @@ impl Application {
         use crate::protocol::ExecutionDirectoryStatus;
         let Some(DestinationPurpose::Move { session }) = self
             .state
-            .directory_browser
+            .model
+            .directory_browser()
             .purpose()
-            .or(self.state.workspace_picker.purpose())
+            .or(self.state.model.workspace_picker().purpose())
             .cloned()
         else {
             return ApplicationTransition::Continue;
         };
         match (&context.execution_status, &context.execution_directory) {
             (ExecutionDirectoryStatus::RequiresWorkingCopy, _) => {
-                self.state.workspace_picker.step_aside();
+                self.state.workspace_picker.close_menu();
+                self.state.model.workspace_picker_mut().step_aside();
                 self.state
-                    .worktree_picker
+                    .model
+                    .worktree_picker_mut()
                     .ask_which(DestinationPurpose::Move { session }, context);
+                self.state.worktree_picker.window.open();
                 ApplicationTransition::Continue
             }
             (ExecutionDirectoryStatus::Unavailable { reason }, _) => {
@@ -7620,7 +7530,8 @@ impl Application {
         match destination {
             Destination::Worktree(choice) => self.land_in_worktree(choice),
             Destination::Workspace(workspace) => {
-                self.state.workspace_picker.close();
+                self.state.workspace_picker.close_menu();
+                self.state.model.workspace_picker_mut().close();
                 let request =
                     self.workspace_landing_request(self.state.model.outlook(), &workspace);
                 self.land_in_chosen_workspace(workspace, request)
@@ -7644,22 +7555,24 @@ impl Application {
         // to stay put: there is nothing to resolve, and a pending intention to
         // make another one is what the reader has just taken back.
         if let WorktreeChoice::Checkout(checkout) = &choice
-            && self.state.worktree_picker.current_checkout() == Some(&checkout.association.id)
+            && self.state.model.worktree_picker().current_checkout()
+                == Some(&checkout.association.id)
         {
             self.state.model.landing_mut().forget_return();
             self.state.cancel_worktree_intent();
-            self.state.worktree_picker.close();
+            self.state.model.worktree_picker_mut().close();
             return ApplicationTransition::Continue;
         }
-        if let Some(reason) = self.state.worktree_picker.refusal(&choice) {
-            self.state.worktree_picker.fail(reason);
+        if let Some(reason) = self.state.model.worktree_picker().refusal(&choice) {
+            self.state.model.worktree_picker_mut().fail(reason);
             return ApplicationTransition::Continue;
         }
         match choice {
             WorktreeChoice::New => {
                 let Some(selection) = self.state.model.landing_agent_selection() else {
                     self.state
-                        .worktree_picker
+                        .model
+                        .worktree_picker_mut()
                         .fail("Choose an agent first".to_owned());
                     return ApplicationTransition::Continue;
                 };
@@ -7679,7 +7592,7 @@ impl Application {
                         .landing_mut()
                         .set_new_worktree(Some(intent));
                 }
-                self.state.worktree_picker.close();
+                self.state.model.worktree_picker_mut().close();
                 ApplicationTransition::Continue
             }
             WorktreeChoice::Checkout(checkout) => {
@@ -7690,7 +7603,7 @@ impl Application {
                     base: None,
                     path: self.state.model.landing().workspace().path.clone(),
                 };
-                self.state.worktree_picker.loading = true;
+                self.state.model.worktree_picker_mut().loading = true;
                 self.resolve_worktree(WorkspaceResolutionSurface::WorktreeSelection, request)
             }
         }
@@ -7730,17 +7643,17 @@ impl Application {
     /// leaves the Session it viewed.
     fn open_directory_browser(&mut self) -> ApplicationTransition {
         let outlook = self.state.model.outlook().clone();
-        let provenance = if self.state.worktree_picker.open
-            && self.state.worktree_picker.is_moving()
-            && let Some(purpose) = self.state.worktree_picker.purpose().cloned()
+        let provenance = if self.state.model.worktree_picker().open
+            && self.state.model.worktree_picker().is_moving()
+            && let Some(purpose) = self.state.model.worktree_picker().purpose().cloned()
         {
-            self.state.worktree_picker.step_aside();
+            self.state.model.worktree_picker_mut().step_aside();
             DirectoryBrowserProvenance::FromMovePicker(purpose)
-        } else if self.state.workspace_picker.is_open()
-            && let Some(purpose) = self.state.workspace_picker.purpose().cloned()
+        } else if self.state.model.workspace_picker().is_open()
+            && let Some(purpose) = self.state.model.workspace_picker().purpose().cloned()
         {
-            self.state.workspace_picker.step_aside();
-            // Browsing instead is letting go of any Workspace being read.
+            self.state.workspace_picker.close_menu();
+            self.state.model.workspace_picker_mut().step_aside();
             self.state
                 .cancel_workspace_resolution(WorkspaceResolutionSurface::MoveWorkspace);
             DirectoryBrowserProvenance::FromWorkspacePicker(purpose)
@@ -7754,77 +7667,117 @@ impl Application {
             .then(|| self.state.open_session_directory())
             .flatten()
             .unwrap_or_else(|| self.state.browse_root(&outlook));
-        let ask = self
-            .state
-            .directory_browser
-            .open(outlook, execution_directory, provenance);
+        let ask =
+            self.state
+                .model
+                .directory_browser_mut()
+                .open(outlook, execution_directory, provenance);
+        self.state.directory_browser.clear_pressed();
+        self.state.directory_browser.window.open();
         self.state.close_composer_mode();
         self.list_directory(ask)
     }
 
-    /// Handles the Directory Browser's commands while it is open; any other
-    /// command, or one arriving with the browser closed, leaves it alone.
     fn handle_directory_browser_command(
         &mut self,
         command: SemanticCommandId,
         subject: SemanticSubject,
     ) -> ApplicationTransition {
-        let browser = &mut self.state.directory_browser;
-        if !browser.is_open() {
+        if !self.state.model.directory_browser().is_open() {
             return ApplicationTransition::Continue;
         }
         let ask = match command {
             SemanticCommandId::DirectoryBrowserPrevious => {
-                browser.select_previous();
+                self.state.model.directory_browser_mut().select_previous();
+                self.state.directory_browser.window.reveal();
                 None
             }
             SemanticCommandId::DirectoryBrowserNext => {
-                browser.select_next();
+                self.state.model.directory_browser_mut().select_next();
+                self.state.directory_browser.window.reveal();
                 None
             }
-            SemanticCommandId::DirectoryBrowserRowToggle => browser.toggle_focused(),
-            SemanticCommandId::DirectoryBrowserRowEnter => browser.enter_focused(),
-            SemanticCommandId::DirectoryBrowserRowParent => browser.focus_parent(),
+            SemanticCommandId::DirectoryBrowserRowToggle => {
+                let before = self.state.model.directory_browser().focused().clone();
+                let was_drive_list = self.state.model.directory_browser().stands_on_drive_list();
+                let ask = self.state.model.directory_browser_mut().toggle_focused();
+                if was_drive_list && !self.state.model.directory_browser().stands_on_drive_list() {
+                    let after = self.state.model.directory_browser().focused().clone();
+                    self.state.directory_browser.note_rerooted(&before, &after);
+                }
+                ask
+            }
+            SemanticCommandId::DirectoryBrowserRowEnter => {
+                let before = self.state.model.directory_browser().focused().clone();
+                let ask = self.state.model.directory_browser_mut().enter_focused();
+                if self.state.model.directory_browser().focused() != &before {
+                    self.state.directory_browser.window.reveal();
+                }
+                ask
+            }
+            SemanticCommandId::DirectoryBrowserRowParent => {
+                let ask = self.state.model.directory_browser_mut().focus_parent();
+                self.state.directory_browser.window.reveal();
+                ask
+            }
             SemanticCommandId::DirectoryBrowserPathInsert => match subject {
-                SemanticSubject::Text(text) => browser.type_into_field(&text),
+                SemanticSubject::Text(text) => {
+                    let ask = self
+                        .state
+                        .model
+                        .directory_browser_mut()
+                        .type_into_field(&text);
+                    self.state.directory_browser.window.reveal();
+                    ask
+                }
                 _ => None,
             },
-            SemanticCommandId::DirectoryBrowserPathDeleteBackward => browser.delete_from_field(),
-            SemanticCommandId::DirectoryBrowserPathComplete => browser.complete_field(),
-            // A directory chosen to go to concludes as the purpose the browser
-            // was opened for says.
+            SemanticCommandId::DirectoryBrowserPathDeleteBackward => {
+                let ask = self.state.model.directory_browser_mut().delete_from_field();
+                self.state.directory_browser.window.reveal();
+                ask
+            }
+            SemanticCommandId::DirectoryBrowserPathComplete => {
+                let ask = self.state.model.directory_browser_mut().complete_field();
+                self.state.directory_browser.window.reveal();
+                ask
+            }
             SemanticCommandId::DirectoryBrowserChoose => {
-                // A Move to a bare Repository could only be refused, and the
-                // row already says that is what it is, so its Server is asked
-                // for its Worktrees with the browser standing for Esc to find.
-                if browser.purpose().is_some_and(DestinationPurpose::is_move)
-                    && browser.focused_is_bare()
+                if self
+                    .state
+                    .model
+                    .directory_browser()
+                    .purpose()
+                    .is_some_and(DestinationPurpose::is_move)
+                    && self.state.model.directory_browser().focused_is_bare()
                 {
                     let surface = WorkspaceResolutionSurface::MoveWorkspace;
+                    let outlook = self.state.model.directory_browser().server().clone();
+                    let request = self.state.model.directory_browser().focused_resolution();
                     return ApplicationTransition::ResolveWorkspace {
-                        outlook: browser.server().clone(),
+                        outlook,
                         surface,
-                        request: browser.focused_resolution(),
+                        request,
                         request_id: self.state.begin_workspace_resolution(surface),
                     };
                 }
-                let Some((provenance, chosen)) = browser.choose_focused() else {
+                let Some((provenance, chosen)) =
+                    self.state.model.directory_browser_mut().choose_focused()
+                else {
                     return ApplicationTransition::Continue;
                 };
+                self.state.directory_browser.clear_pressed();
                 let purpose = match provenance {
                     DirectoryBrowserProvenance::Standalone(purpose) => purpose,
-                    // A choice is done with the picker the browser was
-                    // opened from as well, so nothing is left to dismiss.
                     DirectoryBrowserProvenance::FromWorkspacePicker(purpose) => {
-                        self.state.workspace_picker.close();
+                        self.state.workspace_picker.close_menu();
+                        self.state.model.workspace_picker_mut().close();
                         purpose
                     }
                     DirectoryBrowserProvenance::FromMovePicker(purpose) => {
-                        self.state.worktree_picker.close();
+                        self.state.model.worktree_picker_mut().close();
                         purpose
                     }
-                    // A directory chosen for a list is an entry of its
-                    // draft, which lands nowhere until the list is saved.
                     DirectoryBrowserProvenance::FromListEditor => {
                         if let Some(editor) = self.state.settings_panel.edit_list() {
                             editor.choose_directory(chosen.path.to_string_lossy().into_owned());
@@ -7841,30 +7794,27 @@ impl Application {
                 return self.conclude(purpose, Destination::Directory(chosen));
             }
             SemanticCommandId::DirectoryBrowserClose => {
-                match browser.close() {
-                    // A browser opened standalone has nowhere to go back to,
-                    // so Esc closes it outright.
+                self.state.directory_browser.clear_pressed();
+                match self.state.model.directory_browser_mut().close() {
                     Some(DirectoryBrowserProvenance::Standalone(_)) | None => {}
                     Some(DirectoryBrowserProvenance::FromWorkspacePicker(_)) => {
-                        self.state.workspace_picker.step_back();
+                        self.state.model.workspace_picker_mut().step_back();
                     }
                     Some(DirectoryBrowserProvenance::FromMovePicker(_)) => {
-                        self.state.worktree_picker.step_back();
+                        self.state.model.worktree_picker_mut().step_back();
                     }
-                    // The list editor, or Onboarding's step, stood beneath
-                    // the browser all along, its draft as the reader left it.
                     Some(
                         DirectoryBrowserProvenance::FromListEditor
                         | DirectoryBrowserProvenance::FromOnboarding,
                     ) => {}
                 }
-                // Stepping back lets go of a Repository still being read.
                 self.state
                     .cancel_workspace_resolution(WorkspaceResolutionSurface::MoveWorkspace);
                 None
             }
             SemanticCommandId::DirectoryBrowserHiddenToggle => {
-                browser.toggle_hidden();
+                self.state.model.directory_browser_mut().toggle_hidden();
+                self.state.directory_browser.window.reveal();
                 None
             }
             _ => None,
@@ -7874,11 +7824,9 @@ impl Application {
         })
     }
 
-    /// The listing the Directory Browser asks for, of the Server whose
-    /// directories it lists.
     fn list_directory(&self, ask: DirectoryListingAsk) -> ApplicationTransition {
         ApplicationTransition::ListDirectory {
-            outlook: self.state.directory_browser.server().clone(),
+            outlook: self.state.model.directory_browser().server().clone(),
             listing_id: ask.listing_id,
             request: ask.request,
         }
@@ -8357,7 +8305,7 @@ impl Application {
         command: SemanticCommandId,
         subject: SemanticSubject,
     ) -> ApplicationTransition {
-        let picker = &mut self.state.workspace_picker;
+        let picker = self.state.model.workspace_picker_mut();
         if !picker.description_editor_is_open() {
             return ApplicationTransition::Continue;
         }
@@ -8730,8 +8678,10 @@ impl Application {
         self.state.model.clear_composer_line();
         let outlook = session.origin.clone();
         self.state
-            .worktree_picker
+            .model
+            .worktree_picker_mut()
             .open(DestinationPurpose::Move { session });
+        self.state.worktree_picker.window.open();
         self.read_move_picker(outlook)
     }
 
@@ -10440,7 +10390,11 @@ impl Application {
             // beneath the browser it opened over itself, whose choice would
             // then find no step to land on.
             SemanticCommandId::OnboardingNext | SemanticCommandId::OnboardingBack
-                if self.state.directory_browser.opened_from_onboarding() =>
+                if self
+                    .state
+                    .model
+                    .directory_browser()
+                    .opened_from_onboarding() =>
             {
                 Ok(ApplicationTransition::Continue)
             }
@@ -10815,10 +10769,10 @@ impl Application {
             // The Move picker's Browse row is the very command the Workspace
             // Picker's is, and is refused on the same terms.
             SemanticCommandId::WorktreeSelect
-                if self.state.worktree_picker.removal.is_none()
-                    && self.state.worktree_picker.purpose().is_some()
+                if self.state.model.worktree_picker().removal.is_none()
+                    && self.state.model.worktree_picker().purpose().is_some()
                     && matches!(
-                        self.state.worktree_picker.selected_row(),
+                        self.state.model.worktree_picker().selected_row(),
                         Some(WorktreePickerRow::Browse)
                     ) =>
             {
@@ -10832,9 +10786,12 @@ impl Application {
             | SemanticCommandId::WorktreeSelect
             | SemanticCommandId::WorktreeClose => Ok(self.handle_worktree_command(command)),
             SemanticCommandId::WorkspaceList => {
+                self.state.workspace_picker.close_menu();
+                self.state.workspace_picker.window.open();
                 let request = self
                     .state
-                    .workspace_picker
+                    .model
+                    .workspace_picker_mut()
                     .open(DestinationPurpose::Landing);
                 self.state.close_composer_mode();
                 Ok(ApplicationTransition::ListWorkspaces(request))
@@ -11258,12 +11215,16 @@ impl Application {
                         origin,
                         workspace_id,
                     } => Some((origin, workspace_id)),
-                    _ => self.state.workspace_picker.selected_target(),
+                    _ => self.state.model.workspace_picker().selected_target(),
                 };
-                if let Some((origin, workspace_id)) = target {
-                    self.state
-                        .workspace_picker
-                        .open_description_editor(origin, workspace_id);
+                if let Some((origin, workspace_id)) = target
+                    && self
+                        .state
+                        .model
+                        .workspace_picker_mut()
+                        .open_description_editor(origin, workspace_id)
+                {
+                    self.state.workspace_picker.close_menu();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -11601,11 +11562,14 @@ impl Application {
                     .edit_list()
                     .is_some_and(|editor| editor.names_directories())
                 {
-                    let ask = self.state.directory_browser.open(
+                    let root = self.state.browse_root(&Outlook::Local);
+                    let ask = self.state.model.directory_browser_mut().open(
                         Outlook::Local,
-                        self.state.browse_root(&Outlook::Local),
+                        root,
                         DirectoryBrowserProvenance::FromListEditor,
                     );
+                    self.state.directory_browser.clear_pressed();
+                    self.state.directory_browser.window.open();
                     return self.list_directory(ask);
                 }
             }
@@ -11656,11 +11620,14 @@ impl Application {
                 if !self.state.onboarding.browses_roots() {
                     return ApplicationTransition::Continue;
                 }
-                let ask = self.state.directory_browser.open(
+                let root = self.state.browse_root(&Outlook::Local);
+                let ask = self.state.model.directory_browser_mut().open(
                     Outlook::Local,
-                    self.state.browse_root(&Outlook::Local),
+                    root,
                     DirectoryBrowserProvenance::FromOnboarding,
                 );
+                self.state.directory_browser.clear_pressed();
+                self.state.directory_browser.window.open();
                 return self.list_directory(ask);
             }
             (SemanticCommandId::OnboardingRootsPrevious, _) => RootsEdit::Previous,
@@ -12234,10 +12201,10 @@ impl Application {
         if !std::mem::take(&mut self.state.move_picker_stale) {
             return ApplicationTransition::Continue;
         }
-        match self.state.worktree_picker.purpose() {
+        match self.state.model.worktree_picker().purpose() {
             Some(DestinationPurpose::Move { session }) => {
                 let origin = session.origin.clone();
-                self.state.worktree_picker.await_move_reading();
+                self.state.model.worktree_picker_mut().await_move_reading();
                 self.read_move_picker(origin)
             }
             _ => ApplicationTransition::Continue,
@@ -12333,7 +12300,7 @@ impl Application {
     /// it lands — so an awaited reply always moves the frame, and a
     /// straggler never does.
     pub fn awaits_workspace_listing(&self, request: &WorkspaceListRequest) -> bool {
-        self.state.workspace_picker.awaits_listing(request)
+        self.state.model.workspace_picker().awaits_listing(request)
     }
 
     /// Translates a terminal event through the active input mode. `None` means
@@ -12735,10 +12702,11 @@ impl Application {
             Some(PointerList::ApprovalPosture) => {
                 self.state.approval_posture_picker.point_at(position)
             }
-            Some(PointerList::Worktrees) => self.state.worktree_picker.point_at(position),
+            Some(PointerList::Worktrees) => self
+                .state
+                .worktree_picker
+                .point_at(self.state.model.worktree_picker_mut(), position),
             Some(PointerList::ModelOptions) => self.state.model_options.point_at(position),
-            // A panel still presenting itself takes no key the reader may have
-            // been mid-way through, and the pointer moves its choices no more.
             Some(PointerList::Questionnaire) => {
                 !self.state.intervention_is_arming() && self.state.questionnaires.point_at(position)
             }
@@ -12746,10 +12714,16 @@ impl Application {
             Some(PointerList::WorkspacePickerMenu) => {
                 self.state.workspace_picker.point_menu_at(position)
             }
-            Some(PointerList::Workspaces) => self.state.workspace_picker.point_at(position),
+            Some(PointerList::Workspaces) => self
+                .state
+                .workspace_picker
+                .point_at(self.state.model.workspace_picker_mut(), position),
             Some(PointerList::Subagents) => self.state.subagent_picker.point_at(position),
             Some(PointerList::Icons) => self.state.icon_picker.point_at(position),
-            Some(PointerList::DirectoryBrowser) => self.state.directory_browser.point_at(position),
+            Some(PointerList::DirectoryBrowser) => self
+                .state
+                .directory_browser
+                .point_at(self.state.model.directory_browser_mut(), position),
             Some(PointerList::Settings) => {
                 self.state.settings_panel.point_at(position.x, position.y)
             }
