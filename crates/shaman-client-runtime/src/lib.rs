@@ -49,6 +49,7 @@ mod events;
 pub mod owed;
 mod runtime;
 mod spawn;
+pub mod taking;
 mod tasks;
 mod timers;
 

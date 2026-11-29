@@ -37,7 +37,7 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::{
     Ask, Client, Event, Handed, OwnRequestContext, Replier, Reply, Runtime, RuntimeEvent,
-    RuntimeRequest, RuntimeTimings, Ticket, Wants, Whereabouts, owed,
+    RuntimeRequest, RuntimeTimings, Ticket, Wants, Whereabouts, owed, taking,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -478,97 +478,43 @@ impl Held {
     }
 
     fn take_runtime(&mut self, event: RuntimeEvent) -> Vec<TestAsk> {
-        let moment = moment();
-        let applied = match event {
-            RuntimeEvent::Lifecycle(event) => {
-                self.taken.push("lifecycle");
-                let applied = self.apply(ClientEvent::Lifecycle {
-                    event: Box::new(event),
-                    worktree_intended: false,
-                    moment,
-                });
-                let mut asks = owed::owed(applied);
-                asks.extend(owed::after_lifecycle(&self.whereabouts()));
-                return asks;
-            }
-            RuntimeEvent::Catalog { origin, event }
-            | RuntimeEvent::SessionStreamFailed { origin, event } => {
-                self.taken.push("catalog");
-                self.apply(ClientEvent::Catalog {
-                    origin,
-                    event: Box::new(event),
-                    moment,
-                })
-            }
-            RuntimeEvent::Session(event) => {
-                self.taken.push("session");
-                // A stream's change the model cannot take is the model's to
-                // pass over, as a stream that runs on past a Session left may
-                // send one: what it was is kept to read, and nothing asked.
-                match self.model.apply(ClientEvent::Session { event, moment }) {
-                    Ok(applied) => applied,
-                    Err(refused) => {
-                        self.passed_over.push(format!("{refused:?}"));
-                        return Vec::new();
-                    }
-                }
-            }
+        if let Some(kind) = taken_kind(&event) {
+            self.taken.push(kind);
+        }
+        let event = match event {
             RuntimeEvent::SessionStreamEnded => {
-                self.taken.push("session ended");
                 return owed::after_stream_ended(&self.whereabouts())
                     .into_iter()
                     .collect();
             }
-            RuntimeEvent::SessionAttached { snapshot, .. } => {
-                self.taken.push("attached");
-                self.apply(ClientEvent::SessionAttached { snapshot, moment })
-            }
-            RuntimeEvent::SessionAttachFailed { error, .. } => {
-                self.taken.push("attach failed");
-                self.apply(ClientEvent::SessionAttachFailed(error))
-            }
-            RuntimeEvent::SessionCreated(snapshot) => {
-                self.taken.push("created");
-                self.apply(ClientEvent::SessionCreated { snapshot, moment })
-            }
-            RuntimeEvent::SessionCreationFailed {
-                prompt_id,
-                code,
-                error,
-            } => self.apply(ClientEvent::SessionCreationFailed {
-                prompt_id,
-                code,
-                error,
-            }),
-            RuntimeEvent::PromptAdmitted { session, prompt_id } => {
-                self.taken.push("admitted");
-                self.apply(ClientEvent::PromptAdmitted { session, prompt_id })
-            }
-            RuntimeEvent::PromptAdmissionFailed {
-                session,
-                prompt_id,
-                error,
-            } => self.apply(ClientEvent::PromptAdmissionFailed {
-                session,
-                prompt_id,
-                error,
-            }),
             RuntimeEvent::SessionsListed { request, sessions } => {
-                self.taken.push("listed");
                 self.listing.load(&request, sessions);
                 return Vec::new();
             }
-            RuntimeEvent::SessionOperationFailed { asked_from, error } => {
-                self.apply(ClientEvent::SessionOperationFailed { asked_from, error })
-            }
             RuntimeEvent::Tick => {
-                self.taken.push("tick");
                 self.ticks += 1;
-                self.apply(ClientEvent::Tick(moment))
+                RuntimeEvent::Tick
             }
-            _ => return Vec::new(),
+            event => event,
         };
-        owed::owed(applied)
+        let lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
+        let Ok(event) = taking::model_event(event, moment(), false) else {
+            return Vec::new();
+        };
+        // What the model cannot take is the model's to pass over, as a stream that runs on past a Session left may
+        // send a change: what it was is kept to read, and nothing asked.
+        let applied = match self.model.apply(event) {
+            Ok(applied) => applied,
+            Err(refused) => {
+                self.passed_over.push(format!("{refused:?}"));
+                return Vec::new();
+            }
+        };
+        let mut asks = owed::owed(applied);
+        if lifecycle {
+            asks.extend(owed::after_lifecycle(&self.whereabouts()));
+        }
+        asks
     }
 
     fn apply(&mut self, event: ClientEvent) -> Applied {
@@ -662,6 +608,23 @@ fn moment() -> Moment {
 enum ToModel {
     Event(Box<Handed<Supplied>>),
     Do(Box<dyn FnOnce(&mut Held) + Send>),
+}
+
+/// What kind of event the model took, as a test says what reached it.
+fn taken_kind(event: &RuntimeEvent) -> Option<&'static str> {
+    Some(match event {
+        RuntimeEvent::Lifecycle(_) => "lifecycle",
+        RuntimeEvent::Catalog { .. } | RuntimeEvent::SessionStreamFailed { .. } => "catalog",
+        RuntimeEvent::Session(_) => "session",
+        RuntimeEvent::SessionStreamEnded => "session ended",
+        RuntimeEvent::SessionAttached { .. } => "attached",
+        RuntimeEvent::SessionAttachFailed { .. } => "attach failed",
+        RuntimeEvent::SessionCreated(_) => "created",
+        RuntimeEvent::PromptAdmitted { .. } => "admitted",
+        RuntimeEvent::SessionsListed { .. } => "listed",
+        RuntimeEvent::Tick => "tick",
+        _ => return None,
+    })
 }
 
 /// What kind of event the runtime handed over, as a test waits on it.
