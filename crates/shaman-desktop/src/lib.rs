@@ -41,6 +41,7 @@ mod launch;
 mod layout;
 mod model;
 mod notice_strip;
+mod notifications;
 mod os;
 mod pickers;
 mod platform;
@@ -108,7 +109,22 @@ pub fn main() -> ExitCode {
     ) {
         eprintln!("shaman-desktop could not set its icon: {error}");
     }
-    let (services, focus_slot) = os::Services::rune();
+    let poster = notifications::NotificationPoster::new(
+        Box::new(os::RuneNotifications),
+        cfg!(target_os = "linux"),
+    );
+    let _withdraw_on_quit = poster.withdraw_on_drop();
+    if serves {
+        let identity = notifications::identity(
+            platform::Platform::current(),
+            &channel,
+            executable.as_deref().ok(),
+        );
+        if let Err(error) = poster.register(&identity) {
+            tracing::warn!(%error, "shaman-desktop could not register notification identity");
+        }
+    }
+    let (services, focus_slot) = os::Services::rune(poster.clone());
     let (mut window, start) = opening(channel, serves, services, |channel| {
         start_config(channel, executable)
     });
@@ -118,8 +134,28 @@ pub fn main() -> ExitCode {
     let app = window::app(window);
     {
         let handle = app.handle();
-        focus_slot.bind(move || handle.focus());
+        focus_slot.bind(move |activation_token| {
+            if let Some(token) = activation_token {
+                handle.activate(token);
+            } else {
+                handle.focus();
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            rune_notify::bring_to_front();
+        });
     }
+    if serves {
+        let click_handle = app.handle();
+        os::install_notification_click_handler(move |press| {
+            click_handle.update(move |window, _tx| window.notification_pressed(press));
+        });
+    }
+    let app = if serves {
+        let ready_poster = poster.clone();
+        app.on_ready(move |_| ready_poster.mark_ready())
+    } else {
+        app
+    };
     let _start = match start {
         None => None,
         Some((config, received)) => {
@@ -138,6 +174,15 @@ pub fn main() -> ExitCode {
         }
     };
     app.run();
+    let withdrawn = poster.withdraw_all();
+    #[cfg(target_os = "linux")]
+    if withdrawn > 0 {
+        // `rune-notify`'s Linux backend sends `CloseNotification` over D-Bus on its worker thread; give it a brief
+        // moment to flush before the process exits.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = withdrawn;
     ExitCode::SUCCESS
 }
 

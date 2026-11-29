@@ -7,7 +7,11 @@ use shaman_managed_client::channel::Channel;
 use crate::lasting::DoesNotLast;
 use crate::os::{Claim, InstanceClaim};
 
-/// The app's id on the release Channel. Every other Channel's id is this with the Channel after it.
+/// The app's id on the release Channel: the macOS bundle id, the Windows `AppUserModelId`, the Linux app id and
+/// desktop entry, and the single-instance id. Every other Channel's id is this with the Channel after it.
+///
+/// Do not change this lightly: it identifies the app to the OS (notification settings, taskbar grouping, single
+/// instance, and desktop entries) across upgrades.
 const APP_ID: &str = "ai.shaman.desktop";
 
 /// What a launch comes to.
@@ -65,7 +69,7 @@ pub(crate) fn launch(
     if let Some(why) = does_not_last() {
         return Launch::DoesNotLast { channel, why };
     }
-    if instance.claim(&instance_id(&channel)) == Claim::HeldElsewhere {
+    if instance.claim(&app_id(&channel)) == Claim::HeldElsewhere {
         return Launch::Leave;
     }
     Launch::Open {
@@ -80,9 +84,10 @@ pub(crate) fn poses(headless: bool, scene: Option<&str>) -> bool {
     headless || scene.is_some()
 }
 
-/// The id a window of the app on `channel` claims, so a second launch finds only a window of its own Channel. A
+/// The app's id on `channel`: `ai.shaman.desktop` on the release Channel, and `ai.shaman.desktop.<channel>` on any
+/// other Channel. Shared by the single-instance claim, Windows' `AppUserModelId`, and Linux's desktop entry id. A
 /// Channel's name holds nothing an id may not.
-fn instance_id(channel: &Channel) -> String {
+pub(crate) fn app_id(channel: &Channel) -> String {
     if channel.is_release() {
         APP_ID.to_owned()
     } else {

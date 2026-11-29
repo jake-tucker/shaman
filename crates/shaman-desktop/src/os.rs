@@ -4,8 +4,8 @@
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, opening a link, the OS's light or dark
-//! appearance, quitting, and what the OS says of the path the app runs from are here; posting and withdrawing a
-//! Notification and a file dropped in follow them as the app reaches them. What the OS says of a path is only read,
+//! appearance, quitting, posting and withdrawing Notifications, and what the OS says of the path the app runs from are
+//! here; a file dropped in follows them as the app reaches it. What the OS says of a path is only read,
 //! never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and records nothing.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
@@ -13,6 +13,8 @@
 
 #[cfg(any(debug_assertions, test))]
 use std::cell::RefCell;
+#[cfg(any(debug_assertions, test))]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
@@ -20,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use rune::{ColorScheme, Env, Tx};
 
+use crate::notifications::NotificationPoster;
 use crate::theme::Form;
 
 /// The services a window and its handlers reach, each through its own interface.
@@ -30,10 +33,11 @@ pub(crate) struct Services {
     pub(crate) appearance: Box<dyn Appearance>,
     pub(crate) quit: Box<dyn Quit>,
     pub(crate) window: Box<dyn BringForward>,
+    pub(crate) notifications: Arc<NotificationPoster>,
 }
 
-/// A callback bound to the Rune window handle that brings the window forward.
-type FocusCallback = Box<dyn Fn() + Send>;
+/// A callback bound to the Rune window handle that brings the window forward, carrying any Linux XDG activation token.
+type FocusCallback = Box<dyn Fn(Option<String>) + Send>;
 
 /// A slot the app binds to its Rune window handle once the window is built, so [`Services::window`] can bring it
 /// forward (for example when a Notification is clicked).
@@ -41,14 +45,15 @@ type FocusCallback = Box<dyn Fn() + Send>;
 pub(crate) struct WindowFocusSlot(Arc<Mutex<Option<FocusCallback>>>);
 
 impl WindowFocusSlot {
-    pub(crate) fn bind(&self, focus: impl Fn() + Send + 'static) {
+    pub(crate) fn bind(&self, focus: impl Fn(Option<String>) + Send + 'static) {
         *self.0.lock().unwrap() = Some(Box::new(focus));
     }
 }
 
 impl Services {
-    /// The services as Rune and the OS give them, with a slot to bind the window handle once built.
-    pub(crate) fn rune() -> (Services, WindowFocusSlot) {
+    /// The services as Rune and the OS give them, sharing the process's one Notification `poster`, with a slot to bind
+    /// the window handle once built.
+    pub(crate) fn rune(poster: Arc<NotificationPoster>) -> (Services, WindowFocusSlot) {
         let slot = WindowFocusSlot::default();
         let services = Services {
             files: Box::new(RuneFiles),
@@ -57,6 +62,7 @@ impl Services {
             appearance: Box::new(RuneAppearance),
             quit: Box::new(RuneQuit),
             window: Box::new(RuneBringForward(slot.clone())),
+            notifications: poster,
         };
         (services, slot)
     }
@@ -68,6 +74,25 @@ impl Services {
         allow(dead_code, reason = "scenes take the window's own services")
     )]
     pub(crate) fn recording() -> (Services, Recorded) {
+        let (notifications, recorded_notifications) = RecordingNotifications::new();
+        let poster = NotificationPoster::new(Box::new(notifications), false);
+        Self::recording_with_poster(poster, recorded_notifications)
+    }
+
+    /// Recording stand-ins sharing an existing process Notification `poster` (so two windows over one Server call into
+    /// the same poster and stand-in).
+    #[cfg(any(debug_assertions, test))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only tests share one recording poster across windows"
+        )
+    )]
+    pub(crate) fn recording_with_poster(
+        poster: Arc<NotificationPoster>,
+        recorded_notifications: RecordedNotifications,
+    ) -> (Services, Recorded) {
         let files = RecordingFiles::default();
         let clipboard = RecordingClipboard::default();
         let links = RecordingLinks::default();
@@ -81,6 +106,8 @@ impl Services {
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
             brought_forward: window.brought_forward.clone(),
+            activation_tokens: window.activation_tokens.clone(),
+            notifications: recorded_notifications,
         };
         let services = Services {
             files: Box::new(files),
@@ -89,6 +116,7 @@ impl Services {
             appearance: Box::new(appearance),
             quit: Box::new(quit),
             window: Box::new(window),
+            notifications: poster,
         };
         (services, recorded)
     }
@@ -121,7 +149,7 @@ pub(crate) trait Quit {
 
 /// Bringing the app's window forward, restoring it if minimised, as clicking a Notification does.
 pub(crate) trait BringForward {
-    fn bring_forward(&mut self);
+    fn bring_forward(&mut self, activation_token: Option<&str>);
 }
 
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
@@ -179,13 +207,14 @@ impl Quit for RuneQuit {
     }
 }
 
-/// Bringing the window forward through Rune's `AppHandle::focus`, once bound after the app is constructed.
+/// Bringing the window forward through Rune's `AppHandle::focus` / `activate` (and `rune_notify::bring_to_front` on
+/// macOS and Windows), once bound after the app is constructed.
 struct RuneBringForward(WindowFocusSlot);
 
 impl BringForward for RuneBringForward {
-    fn bring_forward(&mut self) {
+    fn bring_forward(&mut self, activation_token: Option<&str>) {
         if let Some(focus) = self.0.0.lock().unwrap().as_ref() {
-            focus();
+            focus(activation_token.map(str::to_owned));
         }
     }
 }
@@ -228,6 +257,10 @@ pub(crate) struct Recorded {
     pub(crate) quits: Rc<RefCell<usize>>,
     /// How many times the window was asked to come forward.
     pub(crate) brought_forward: Rc<RefCell<usize>>,
+    /// Every activation token forwarded when bringing the window forward, in order.
+    pub(crate) activation_tokens: Rc<RefCell<Vec<Option<String>>>>,
+    /// Everything asked of the OS Notification backend stand-in.
+    pub(crate) notifications: RecordedNotifications,
 }
 
 /// What the appearance's stand-in was asked.
@@ -319,12 +352,16 @@ impl Quit for RecordingQuit {
 #[derive(Default)]
 struct RecordingBringForward {
     brought_forward: Rc<RefCell<usize>>,
+    activation_tokens: Rc<RefCell<Vec<Option<String>>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl BringForward for RecordingBringForward {
-    fn bring_forward(&mut self) {
+    fn bring_forward(&mut self, activation_token: Option<&str>) {
         *self.brought_forward.borrow_mut() += 1;
+        self.activation_tokens
+            .borrow_mut()
+            .push(activation_token.map(str::to_owned));
     }
 }
 
@@ -709,5 +746,224 @@ impl AppIconHandover for RecordingAppIcon {
     fn hand(&mut self, icon: AppIcon) -> Result<(), String> {
         self.handed.push(icon);
         Ok(())
+    }
+}
+
+/// Who the app's OS Notifications come from, handed to the OS at start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotificationIdentity {
+    /// Reverse-DNS id, per Channel (`ai.shaman.desktop`, or `ai.shaman.desktop.<channel>`).
+    pub(crate) id: String,
+    /// Display name shown on toasts and in Notification Settings (`Shaman`, or `Shaman · <channel>`).
+    pub(crate) name: String,
+    /// Windows toast icon path (`IconUri`): `app-icon-256.png` beside the executable. `None` elsewhere.
+    pub(crate) icon: Option<PathBuf>,
+}
+
+/// One silent, buttonless OS Notification posted (or replaced) under `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OsNotification {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) body: String,
+}
+
+/// A press on a standing OS Notification, carrying its `id` and any Linux XDG activation token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotificationPress {
+    pub(crate) id: String,
+    pub(crate) activation_token: Option<String>,
+}
+
+/// Posting and withdrawing OS Notifications, and registering the app's identity with the OS.
+pub(crate) trait OsNotifications: Send + Sync {
+    /// Gives this process its notification identity before any window opens.
+    ///
+    /// - **Windows**: writes `HKCU\Software\Classes\AppUserModelId\<id>` with `DisplayName` and `IconUri`, and sets
+    ///   the process's explicit `AppUserModelID`, with no activation scheme.
+    /// - **Linux**: records app name and `<id>.desktop` in memory without touching D-Bus.
+    /// - **macOS**: no-op (identity comes from the `.app` bundle).
+    fn register(&self, identity: &NotificationIdentity) -> Result<(), String>;
+
+    /// Posts `notification` silently and with no buttons, replacing any standing one with the same `id`.
+    ///
+    /// - **macOS**: asks permission on first post; outside a signed bundle or if refused, posts nothing and says
+    ///   nothing.
+    /// - **Windows**: shows a silent generic toast under the process's `AppUserModelID`.
+    /// - **Linux**: connects on first call (called only after the first frame); where no server answers, shows nothing
+    ///   and says nothing.
+    fn post(&self, notification: &OsNotification);
+
+    /// Withdraws the standing OS Notifications with these `ids`.
+    fn remove(&self, ids: &[&str]);
+}
+
+/// OS Notifications through `rune-notify`.
+pub(crate) struct RuneNotifications;
+
+impl OsNotifications for RuneNotifications {
+    fn register(&self, identity: &NotificationIdentity) -> Result<(), String> {
+        let mut built = rune_notify::Identity::new(&identity.id, &identity.name);
+        if let Some(icon) = &identity.icon {
+            built = built.icon(icon);
+        }
+        // No activation scheme in the first cut (E15).
+        rune_notify::register(&built)
+    }
+
+    fn post(&self, notification: &OsNotification) {
+        let built = rune_notify::Notification::new(&notification.id, &notification.title)
+            .body(&notification.body)
+            .sound(false);
+        let _ = rune_notify::post(&built);
+    }
+
+    fn remove(&self, ids: &[&str]) {
+        if !ids.is_empty() {
+            rune_notify::remove(ids);
+        }
+    }
+}
+
+/// Installs the process-wide click callback on `rune-notify`, forwarding each press to `on_press`.
+///
+/// Instant on every platform: on macOS installs the delegate only when running from a `.app` bundle (without asking
+/// permission); on Windows and Linux only stores the callback (without touching Linux D-Bus).
+pub(crate) fn install_notification_click_handler(
+    on_press: impl Fn(NotificationPress) + Send + Sync + 'static,
+) {
+    rune_notify::on_click(move |click| {
+        let activation_token = click.activation_token().map(str::to_owned);
+        on_press(NotificationPress {
+            id: click.id,
+            activation_token,
+        });
+    });
+}
+
+/// One call received by [`RecordingNotifications`], in order.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only tests read what the stand-in recorded")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationRecord {
+    Posted(OsNotification),
+    Removed(Vec<String>),
+}
+
+/// Shared state recorded by [`RecordingNotifications`], readable by tests even across multiple windows sharing one
+/// process poster.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only tests read what the stand-in recorded")
+)]
+#[derive(Clone, Default)]
+pub(crate) struct RecordedNotifications {
+    inner: Arc<Mutex<RecordedNotificationsInner>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordedNotificationsInner {
+    registered: Vec<NotificationIdentity>,
+    events: Vec<NotificationRecord>,
+    standing: BTreeMap<String, OsNotification>,
+}
+
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only tests read what the stand-in recorded")
+)]
+impl RecordedNotifications {
+    pub(crate) fn registered(&self) -> Vec<NotificationIdentity> {
+        self.inner.lock().unwrap().registered.clone()
+    }
+
+    pub(crate) fn events(&self) -> Vec<NotificationRecord> {
+        self.inner.lock().unwrap().events.clone()
+    }
+
+    pub(crate) fn standing(&self) -> Vec<OsNotification> {
+        self.inner
+            .lock()
+            .unwrap()
+            .standing
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn standing_by_id(&self, id: &str) -> Option<OsNotification> {
+        self.inner.lock().unwrap().standing.get(id).cloned()
+    }
+
+    pub(crate) fn clear_events(&self) {
+        self.inner.lock().unwrap().events.clear();
+    }
+}
+
+/// Recording stand-in for [`OsNotifications`].
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+pub(crate) struct RecordingNotifications {
+    recorded: RecordedNotifications,
+}
+
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+impl RecordingNotifications {
+    pub(crate) fn new() -> (Self, RecordedNotifications) {
+        let recorded = RecordedNotifications::default();
+        (
+            Self {
+                recorded: recorded.clone(),
+            },
+            recorded,
+        )
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl OsNotifications for RecordingNotifications {
+    fn register(&self, identity: &NotificationIdentity) -> Result<(), String> {
+        self.recorded
+            .inner
+            .lock()
+            .unwrap()
+            .registered
+            .push(identity.clone());
+        Ok(())
+    }
+
+    fn post(&self, notification: &OsNotification) {
+        let mut inner = self.recorded.inner.lock().unwrap();
+        inner
+            .standing
+            .insert(notification.id.clone(), notification.clone());
+        inner
+            .events
+            .push(NotificationRecord::Posted(notification.clone()));
+    }
+
+    fn remove(&self, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut inner = self.recorded.inner.lock().unwrap();
+        let removed: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        for id in &removed {
+            inner.standing.remove(id);
+        }
+        inner.events.push(NotificationRecord::Removed(removed));
     }
 }

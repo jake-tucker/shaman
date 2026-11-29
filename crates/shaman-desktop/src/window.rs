@@ -180,6 +180,7 @@ impl Window {
         // OS has no other place of its own.
         let home = paths.home().unwrap_or_default();
         let mut model = ClientModel::new(Workspace::directory(home));
+        model.hold_paired_remote_catalogs(true);
         model.sidebar_mut().seed_scope(opening.scope);
         Window {
             size: opening.size,
@@ -357,7 +358,9 @@ pub(crate) fn app(window: Window) -> App<Window> {
             view,
         )
     };
-    let app = App::new(spec).init(move || window);
+    let app = App::new(spec)
+        .init(move || window)
+        .on_focus(Window::focus_changed);
     // Where no frame of the system's stands above the band, Rune keeps the window's own controls over it.
     if Platform::current().keeps_system_frame() {
         app

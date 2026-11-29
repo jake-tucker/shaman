@@ -5026,6 +5026,22 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=07bf8c5d3b04d2291f5493392aee8e0694096ce5#07bf8c5d3b04d2291f5493392aee8e0694096ce5"
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=07bf8c5d3b04d2291f5493392aee8e0694096ce5#07bf8c5d3b04d2291f5493392aee8e0694096ce5"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-registry",
+ "zbus",
+]
+
+[[package]]
 name = "rune-spell"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=07bf8c5d3b04d2291f5493392aee8e0694096ce5#07bf8c5d3b04d2291f5493392aee8e0694096ce5"
@@ -5695,6 +5711,7 @@ dependencies = [
  "png 0.18.1",
  "rune",
  "rune-kit",
+ "rune-notify",
  "serde_json",
  "shaman",
  "shaman-build-id",

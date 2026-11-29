@@ -4,14 +4,18 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use rune::{ElementInfo, Env, Runtime};
 use shaman_managed_client::channel::Channel;
 use shaman_managed_client::{AnotherRelease, ManagedEvent};
 use shaman_protocol::{AppearanceMode, EffectiveSettings, Health, LifecycleState, ServerIdentity};
 
-use crate::os::{PosedPaths, Recorded, Services};
+use crate::notifications::NotificationPoster;
+use crate::os::{PosedPaths, Recorded, RecordedNotifications, Services};
 use crate::scenes;
 use crate::start::{ReceivedRequests, StartEvent, StartRequests};
 use crate::theme::{Form, Theme};
@@ -38,6 +42,7 @@ pub(crate) struct Opening {
     theme: Theme,
     os: Form,
     opened_as: Option<crate::layout::Opening>,
+    poster: Option<(Arc<NotificationPoster>, RecordedNotifications)>,
 }
 
 impl Opening {
@@ -47,6 +52,19 @@ impl Opening {
             theme: Theme::NEUTRAL,
             os: Form::Light,
             opened_as: None,
+            poster: None,
+        }
+    }
+
+    /// Shares an existing process [`NotificationPoster`] and its recorded stand-in with this window.
+    pub(crate) fn with_poster(
+        self,
+        poster: Arc<NotificationPoster>,
+        recorded: RecordedNotifications,
+    ) -> Opening {
+        Opening {
+            poster: Some((poster, recorded)),
+            ..self
         }
     }
 
@@ -74,7 +92,12 @@ impl Opening {
     /// The window as it opens, its runtime built from the app's real spec and framed once.
     pub(crate) fn open(self) -> Opened {
         let (start, requests) = StartRequests::channel();
-        let (services, recorded) = Services::recording();
+        let (services, recorded) = match self.poster {
+            Some((poster, recorded_notifications)) => {
+                Services::recording_with_poster(poster, recorded_notifications)
+            }
+            None => Services::recording(),
+        };
         let paths = PosedPaths {
             home: Some(absolute_root()),
             ..PosedPaths::temporary([])

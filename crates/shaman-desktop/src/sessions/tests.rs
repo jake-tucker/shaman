@@ -1283,12 +1283,29 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
         "a paired Remote stays selectable in Look into"
     );
 
-    // Turn back to This machine so studio is no longer followed in catalog_origins().
+    // Turn back to This machine: because the desktop app always holds every paired Remote's catalog for Notifications,
+    // `studio` remains followed in `catalog_origins()` and keeps reflecting live recovery until it answers again.
     press(&mut rt, &head::outlook_key(&Outlook::Local));
     settle(&mut rt);
-    assert!(!rt.state.catalog_origins().contains(&studio));
+    assert!(rt.state.catalog_origins().contains(&studio));
+    press(&mut rt, "sidebar-scope");
+    settle(&mut rt);
+    assert_eq!(
+        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        Some("studio, unreachable"),
+        "a followed Remote keeps showing live recovery even when Outlook turns back to This machine"
+    );
+    assert_eq!(
+        element(&rt, &head::outlook_key(&laptop)).label.as_deref(),
+        Some("laptop, unreachable")
+    );
+    press(&mut rt, "sidebar-scope");
+    settle(&mut rt);
 
-    // Reopen "Look into": studio now reads its Server status (Available), while unfollowed laptop stays unreachable.
+    // When a Remote is unfollowed, "Look into" falls back to its Server status rather than stale recovery.
+    rt.update(|window, _| window.model.hold_paired_remote_catalogs(false));
+    rt.frame(0.0);
+    assert!(!rt.state.catalog_origins().contains(&studio));
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
     assert_eq!(

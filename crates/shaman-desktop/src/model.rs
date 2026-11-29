@@ -36,6 +36,7 @@ use shaman_client_model::{
     keys::Moment,
     landing::ResolvedCheckout,
     listing::{SessionListSurface, listed_context},
+    notifications::NotificationChange,
     remotes::{RemoteRenames, RemotesChanged},
     sidebar::{SidebarListingScope, shelves::SETTLED_SHELF_OPENING},
 };
@@ -44,6 +45,7 @@ use shaman_client_runtime::{
 };
 use shaman_protocol::{Outlook, PromptDelivery, SessionReference, Workspace};
 
+use crate::os::NotificationPress;
 use crate::run::{Ask, Desktop, Handed, Replier};
 use crate::theme::{self, Form};
 use crate::window::Window;
@@ -120,19 +122,22 @@ impl Window {
                 })
                 .flatten(),
             subagent_tree: self.model.subagent_tree_request(),
+            notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
             ..Wants::default()
         }
     }
 
     /// Remote catalog streams the runtime must keep open for the window: every Remote the Sidebar's scope follows,
-    /// the current Outlook where it is a Remote, and any Remote carrying Sessions in the followed Subagent tree.
+    /// the current Outlook where it is a Remote, any Remote carrying Sessions in the followed Subagent tree, and every
+    /// paired non-Revoked Remote held for Notifications.
     pub(crate) fn catalog_origins(&self) -> HashSet<Outlook> {
         let mut origins = self.model.sidebar().catalog_origins();
         if matches!(self.model.outlook(), Outlook::Remote(_)) {
             origins.insert(self.model.outlook().clone());
         }
         origins.extend(self.model.subagent_tree().catalog_origins());
+        origins.extend(self.model.notification_catalog_origins());
         origins
     }
 
@@ -252,14 +257,31 @@ impl Window {
                     .collect();
             }
             RuntimeEvent::SessionsListed { request, sessions } => {
-                if request.surface() == SessionListSurface::Sidebar {
-                    self.model.sidebar_mut().load(&request, sessions);
+                match request.surface() {
+                    SessionListSurface::Sidebar => {
+                        self.model.sidebar_mut().load(&request, sessions);
+                    }
+                    SessionListSurface::Notifications => {
+                        let moment = self.window_moment();
+                        let _ = self.apply(ClientEvent::SessionsListed {
+                            request,
+                            sessions,
+                            moment,
+                        });
+                    }
+                    _ => {}
                 }
                 return self.listing_asks();
             }
             RuntimeEvent::SessionListingFailed { request, error } => {
-                if request.surface() == SessionListSurface::Sidebar {
-                    self.model.sidebar_mut().fail_listing(&request, error);
+                match request.surface() {
+                    SessionListSurface::Sidebar => {
+                        self.model.sidebar_mut().fail_listing(&request, error);
+                    }
+                    SessionListSurface::Notifications => {
+                        let _ = self.apply(ClientEvent::SessionListingFailed { request, error });
+                    }
+                    _ => {}
                 }
                 return Vec::new();
             }
@@ -645,6 +667,7 @@ impl Window {
             })
             .unwrap_or_default();
         requests.extend(sidebar.take_listing_requests());
+        requests.extend(self.model.take_notification_listing_requests());
         let catalog_origins = self.catalog_origins();
         if loaded_everywhere && !catalog_origins.is_empty() {
             vec![Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins {
@@ -667,8 +690,25 @@ impl Window {
         if applied.released.is_some() {
             self.model.return_landing();
         }
+        self.deliver_notifications(&applied.notifications);
         self.sync_notices();
         applied
+    }
+
+    /// Hands every Notification raise, replacement, or withdrawal decided by the model to the process's one poster.
+    pub(crate) fn deliver_notifications(&self, changes: &[NotificationChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        self.services.notifications.apply_changes(changes, |call| {
+            crate::notifications::format_place(self.model.checkouts_and_paths(), call)
+        });
+    }
+
+    /// Native window focus transition (`App::on_focus`): tells the model whether the window holds the reader's
+    /// attention, withdrawing any standing Notification for the open Session when focus returns.
+    pub(crate) fn focus_changed(&mut self, focused: bool, _tx: &mut Tx) {
+        self.apply_and_reply(ClientEvent::AttentionChanged(focused));
     }
 
     /// Turns the Outlook deliberately toward `outlook`, as the Sidebar's "Look into" menu asks: leaves the open
@@ -707,7 +747,7 @@ impl Window {
     /// from an Everywhere listing), the Outlook turns toward its Origin first, remembering its Workspace or adopting
     /// the opened Session's own while keeping Everywhere chosen.
     pub(crate) fn open_session(&mut self, session: SessionReference) {
-        self.open_session_inner(session, false);
+        self.open_session_inner(session, false, None);
     }
 
     /// Opens `session` from the Subagents Section, Subagent Picker, band trail,
@@ -717,10 +757,15 @@ impl Window {
     /// as themselves (`owed::opening`).
     pub(crate) fn open_tree_entry(&mut self, session: SessionReference) {
         let is_subagent = self.model.is_subagent_in_tree(&session);
-        self.open_session_inner(session, is_subagent);
+        self.open_session_inner(session, is_subagent, None);
     }
 
-    fn open_session_inner(&mut self, session: SessionReference, as_subagent: bool) {
+    fn open_session_inner(
+        &mut self,
+        session: SessionReference,
+        as_subagent: bool,
+        fallback_workspace: Option<Workspace>,
+    ) {
         self.leave_aside();
         self.model.close_subagent_picker();
         if self.model.open().settled_route() == Some(&session) {
@@ -734,6 +779,7 @@ impl Window {
                 .sidebar()
                 .listed_session(&session)
                 .and_then(|listed| listed.readable())
+                .or_else(|| self.model.notifications().listing().readable(&session))
                 .map(listed_context);
             let tree_workspace = self
                 .model
@@ -752,6 +798,9 @@ impl Window {
                 )
             } else if let Some(path) = tree_workspace {
                 ((Workspace::directory(path.clone()), Some(path)), None)
+            } else if let Some(workspace) = fallback_workspace {
+                let path = workspace.path.clone();
+                ((workspace, Some(path)), None)
             } else {
                 (
                     (
@@ -875,18 +924,56 @@ impl Window {
         self.show_draft();
     }
 
-    /// Handles a click on an OS Notification targeting `session`: always brings the window forward, and when attached
-    /// without the reconnect overlay standing closes any sheet and opens `session`. Under a whole-window state or the
-    /// reconnect overlay it does nothing else.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "OS Notification delivery arrives in E15; this seam enforces the overlay guard"
-        )
-    )]
+    /// Closes every sheet, picker, modal, and popover standing over the window as Esc would close it.
+    fn close_sheets_and_pickers(&mut self) {
+        self.cancel_restart_dialog();
+        if self.model.diff_sheet().is_some() {
+            self.close_diff_sheet();
+        }
+        if self.has_picker_open() {
+            self.close_pickers_and_focus_composer();
+        }
+        if self.model.subagent_picker().is_open() {
+            self.close_subagent_picker();
+        }
+        self.sidebar.choosing_scope = false;
+        self.sidebar.menu = None;
+        self.sidebar.resting_on = None;
+    }
+
+    /// Handles a press on a standing OS Notification (E15).
+    ///
+    /// A press that races a withdrawal (no longer standing in the process poster) opens nothing. Otherwise brings the
+    /// window forward, restores it if minimised, and when attached without the reconnect overlay or a busy restart
+    /// dialog standing, closes any sheet or picker as Esc would and opens the Session that owes the reader (a
+    /// Subagent's own Session for its Intervention, the top-level Session otherwise, turning the Outlook for a Remote).
+    pub(crate) fn notification_pressed(&mut self, press: NotificationPress) {
+        let Some(call) = self.services.notifications.standing_by_id(&press.id) else {
+            return;
+        };
+        self.open_from_notification(
+            call.target().clone(),
+            call.is_subagent(),
+            Some(call.workspace),
+            press.activation_token.as_deref(),
+        );
+    }
+
+    /// Handles a direct notification click in tests that exercise the reconnect/whole-window guard without raising
+    /// through the poster first.
+    #[cfg(test)]
     pub(crate) fn notification_clicked(&mut self, session: SessionReference) {
-        self.services.window.bring_forward();
+        self.open_from_notification(session, false, None, None);
+    }
+
+    fn open_from_notification(
+        &mut self,
+        target: SessionReference,
+        as_subagent: bool,
+        fallback_workspace: Option<Workspace>,
+        activation_token: Option<&str>,
+    ) {
+        self.services.window.bring_forward(activation_token);
         if !matches!(self.server, crate::whole_window::ServerStanding::Attached)
             || self.reconnect_overlay_open()
             || self
@@ -897,14 +984,8 @@ impl Window {
         {
             return;
         }
-        self.restart.dialog = None;
-        if self.model.diff_sheet().is_some() {
-            self.close_diff_sheet();
-        }
-        if self.has_picker_open() {
-            self.close_pickers_and_focus_composer();
-        }
-        self.open_session(session);
+        self.close_sheets_and_pickers();
+        self.open_session_inner(target, as_subagent, fallback_workspace);
     }
 }
 
