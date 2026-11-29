@@ -125,13 +125,19 @@ fn queued_and_steer_invocation_arm() -> &'static str {
 "#
 }
 
+/// A `session.send` arm that holds the first Prompt's Turn until the test releases it and idles
+/// every later one at once, writing, as the CLI does, the `user.message` each message became as a
+/// loop took it up: a steer into the held loop, and each Prompt as its own.
 fn held_then_queued_send_arm() -> &'static str {
     r#"    *'"method":"session.send"'*)
       sid=$(printf '%s' "$body" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       reply '{"jsonrpc":"2.0","id":'"$id"',"result":{"messageId":"fixture-message"}}'
       case "$body" in
-        *'"mode":"immediate"'*) ;;
+        *'"mode":"immediate"'*)
+          event "taken-$id" user.message '{"content":"","messageId":"fixture-message","delivery":"steering"}'
+          ;;
         *)
+          event "taken-$id" user.message '{"content":"","messageId":"fixture-message","delivery":"idle"}'
           sends=$(( ${sends:-0} + 1 ))
           if [ "$sends" -eq 1 ]; then
             (

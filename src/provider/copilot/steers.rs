@@ -3,10 +3,9 @@
 //! Copilot never refuses a steer. It answers `session.send` with the id of the message it
 //! accepted, and names that id again in the `user.message` it writes as a loop takes the message
 //! up. A steer that reaches it from the loop's final message on is taken up only after the loop
-//! has reported idle, in a run of its own that begins a few milliseconds later
-//! (docs/validation/0813-copilot-late-steer.md). So an idle that comes while a steer is still
-//! untaken does not end the Turn the steer joined: the run it begins is that Turn's, and its idle
-//! settles it. The Claude adapter keeps its Turn open the same way (`claude/turn_in_flight.rs`),
+//! has reported idle, in a run of its own that begins a few milliseconds later, as CLI 1.0.117
+//! was seen to do (#813). So an idle that comes while a steer is still untaken does not end the
+//! Turn the steer joined: the run it begins is that Turn's, and its idle settles it. The Claude adapter keeps its Turn open the same way (`claude/turn_in_flight.rs`),
 //! but there Shaman mints the id it writes the message under, so the message is waited on from
 //! the moment it is written. Here the id is Copilot's, and it comes back on the send's answer,
 //! which the SDK hands to Shaman apart from the timeline that names it again: a steer is waited

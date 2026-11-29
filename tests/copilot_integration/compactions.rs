@@ -107,12 +107,14 @@ fn cancel_compaction_arm(timeline: &str) -> String {
     )
 }
 
-/// A `session.send` arm playing `first` for the Session's first Prompt and `later` for each after.
+/// A `session.send` arm playing `first` for the Session's first Prompt and `later` for each after,
+/// each opened, as the CLI opens it, by the `user.message` the message became as a loop took it up.
 fn prompts_arm(first: &str, later: &str) -> String {
     format!(
         r#"    *'"method":"session.send"'*)
       sid=$(printf '%s' "$body" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       reply '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"messageId":"fixture-message"}}}}'
+      event "taken-$id" user.message '{{"content":"","messageId":"fixture-message"}}'
       prompts=$(( ${{prompts:-0}} + 1 ))
       if [ "$prompts" -eq 1 ]; then
 {first}      else
