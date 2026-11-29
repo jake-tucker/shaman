@@ -19,6 +19,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::sidebar::SidebarListing;
+use shaman_client_model::sidebar::words::{self as sidebar_words, Feedback, standing_presentation};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -5226,13 +5227,7 @@ fn relative_update_time(updated_at: SessionTimestamp, now: u64) -> String {
 }
 
 fn relative_update_time_compact(updated_at: SessionTimestamp, now: u64) -> String {
-    let elapsed_seconds = now.saturating_sub(updated_at.0) / 1_000;
-    match elapsed_seconds {
-        0..=59 => "now".to_owned(),
-        60..=3_599 => format!("{}m", elapsed_seconds / 60),
-        3_600..=86_399 => format!("{}h", elapsed_seconds / 3_600),
-        _ => format!("{}d", elapsed_seconds / 86_400),
-    }
+    sidebar_words::compact_age(updated_at, now)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5815,7 +5810,7 @@ fn paint_standing_rails(
     });
     let buffer = frame.buffer_mut();
     for rail in rails {
-        let feedback = standing_presentation(rail.standing).feedback.style(theme);
+        let feedback = feedback_style(standing_presentation(rail.standing).feedback, theme);
         let style = if rail.focused && feedback.fg == theme.selection.focused.bg {
             Style::default().fg(theme.selection.focused.fg.unwrap_or(Color::Reset))
         } else {
@@ -5861,65 +5856,18 @@ struct StandingRail {
     focused: bool,
 }
 
-#[derive(Clone, Copy)]
-struct StandingPresentation {
-    feedback: StandingFeedback,
-    slot: StandingSlot,
-}
-
-#[derive(Clone, Copy)]
-enum StandingFeedback {
-    Warning,
-    Info,
-    Error,
-    Success,
-}
-
-impl StandingFeedback {
-    const fn style(self, theme: &Theme) -> Style {
-        match self {
-            Self::Warning => theme.feedback.warning,
-            Self::Info => theme.feedback.info,
-            Self::Error => theme.feedback.error,
-            Self::Success => theme.feedback.success,
-        }
+/// The style a Standing's feedback is drawn in, from the TUI's theme.
+const fn feedback_style(feedback: Feedback, theme: &Theme) -> Style {
+    match feedback {
+        Feedback::Warning => theme.feedback.warning,
+        Feedback::Info => theme.feedback.info,
+        Feedback::Error => theme.feedback.error,
+        Feedback::Success => theme.feedback.success,
     }
 }
 
-#[derive(Clone, Copy)]
-enum StandingSlot {
-    WorkingDuration,
-    /// How long the Session has been waiting on its Watches, read the way a
-    /// Working duration is.
-    MonitoringDuration,
-    Word(&'static str),
-}
-
-/// How a Session in `standing` is presented.
-const fn standing_presentation(standing: SessionStanding) -> StandingPresentation {
-    match standing {
-        SessionStanding::NeedsIntervention => StandingPresentation {
-            feedback: StandingFeedback::Warning,
-            slot: StandingSlot::Word("Needs intervention"),
-        },
-        SessionStanding::Working => StandingPresentation {
-            feedback: StandingFeedback::Info,
-            slot: StandingSlot::WorkingDuration,
-        },
-        SessionStanding::Failed => StandingPresentation {
-            feedback: StandingFeedback::Error,
-            slot: StandingSlot::Word("Failed"),
-        },
-        SessionStanding::Monitoring => StandingPresentation {
-            feedback: StandingFeedback::Info,
-            slot: StandingSlot::MonitoringDuration,
-        },
-        SessionStanding::Done => StandingPresentation {
-            feedback: StandingFeedback::Success,
-            slot: StandingSlot::Word("Done"),
-        },
-    }
-}
+/// How long work has been running, as the model says it.
+pub(super) use sidebar_words::working_duration;
 
 /// Draws the context menu a reader opened on a Sidebar row, anchored at the
 /// cell they pointed at and pulled back inside the frame where the box would
@@ -6135,18 +6083,18 @@ fn tail_to_width(text: &str, width: usize) -> String {
 /// nothing about whether their query matches anything.
 fn sidebar_empty_reading(sidebar: &Sidebar, listed: &SidebarListing) -> Option<&'static str> {
     if listed.is_loading() {
-        return Some("Loading sessions…");
+        return Some(sidebar_words::LOADING);
     }
     if listed.listing().error().is_some() {
         return None;
     }
     Some(match (sidebar.query().is_empty(), listed.is_narrowed()) {
-        (false, _) => "No sessions match",
+        (false, _) => sidebar_words::NO_MATCH,
         // A reader who narrowed to one Workspace is told that Workspace is
         // empty rather than that they have no work, which would be a lie about
         // the rest of it.
-        (true, true) => "No sessions in this workspace",
-        (true, false) => "No sessions yet",
+        (true, true) => sidebar_words::NONE_IN_WORKSPACE,
+        (true, false) => sidebar_words::NONE_YET,
     })
 }
 
@@ -6187,9 +6135,9 @@ fn sidebar_entry_lines(
                         .remote_name()
                         .map_or(shaman_icons::MONITOR, |remote| remote_glyph(state, remote)),
                 },
-                sidebar_active_slot(
+                sidebar_words::active_slot(
                     row.standing,
-                    SidebarLiveness {
+                    sidebar_words::Liveness {
                         working_since,
                         monitoring_since,
                     },
@@ -6302,7 +6250,7 @@ fn sidebar_scope_line(
 /// The rule closing the active list and opening the settled shelf, named so a
 /// reader knows what the slim rows below it are.
 fn sidebar_divider_line(width: usize, theme: &Theme) -> Line<'static> {
-    const LABEL: &str = "Settled";
+    const LABEL: &str = sidebar_words::SETTLED_DIVIDER;
     let rule = "\u{2500}".repeat(width.saturating_sub(LABEL.width() + 1));
     Line::styled(
         truncate_to_width(&format!("{LABEL} {rule}"), width),
@@ -6320,7 +6268,7 @@ fn sidebar_show_more_line(
     theme: &Theme,
 ) -> Line<'static> {
     sidebar_plain_line(
-        &format!("Show {} more", more.count),
+        &sidebar_words::show_more(more.count),
         width,
         sidebar_focus_style(more.focused, driving, theme),
         theme.text.subdued,
@@ -6564,62 +6512,6 @@ fn sidebar_settled_row_line(
     sidebar_slotted_title_line(row, &slot, width, highlight, theme)
 }
 
-/// What an active row's right slot reads. Working comes first, because live
-/// work is what a reader scanning the column is looking for, and Monitoring
-/// reads the same way with how long the Session has been waiting; under them
-/// stands the compact time since the Session last moved, which is what a row
-/// says when there is nothing louder to say.
-///
-/// Viewed suppresses settled outcomes already seen by any Client. Approval and
-/// Input remain tied to the reserved Needs Intervention variant under issue #168
-/// (<https://github.com/jake-tucker/shaman/issues/168>).
-fn sidebar_active_slot(
-    standing: Option<SessionStanding>,
-    liveness: SidebarLiveness,
-    updated_at: SessionTimestamp,
-    now: u64,
-) -> String {
-    match standing
-        .map(standing_presentation)
-        .map(|reading| reading.slot)
-    {
-        Some(StandingSlot::WorkingDuration) => liveness.working_since.map_or_else(
-            || relative_update_time_compact(updated_at, now),
-            |since| format!("Working {}", working_duration(since, now)),
-        ),
-        Some(StandingSlot::MonitoringDuration) => liveness.monitoring_since.map_or_else(
-            || relative_update_time_compact(updated_at, now),
-            |since| format!("Monitoring {}", working_duration(since, now)),
-        ),
-        Some(StandingSlot::Word(word)) => word.to_owned(),
-        None => relative_update_time_compact(updated_at, now),
-    }
-}
-
-/// When a listed Session's live readings began: the durations its right slot
-/// counts from, whichever of them its Standing presents.
-#[derive(Clone, Copy)]
-struct SidebarLiveness {
-    working_since: Option<SessionTimestamp>,
-    monitoring_since: Option<SessionTimestamp>,
-}
-
-/// How long work has been running, read the way t3 reads it: seconds until
-/// there is a minute to say, then minutes, then hours and the minutes past
-/// them. Unlike the compact time beside it this is a duration rather than an
-/// age, so it is granular enough to be seen moving.
-pub(super) fn working_duration(since: SessionTimestamp, now: u64) -> String {
-    let seconds = now.saturating_sub(since.0) / 1_000;
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return format!("{minutes}m");
-    }
-    format!("{}h {}m", minutes / 60, minutes % 60)
-}
-
 /// A Sidebar line with a label down its left and its slot's reading in the
 /// right, the two held apart by the whole of what the column has left. Both
 /// shelves lay their right slot out this way, so both lay it out here: an
@@ -6671,9 +6563,6 @@ fn selection_style(selected: bool, focused: bool, theme: &Theme) -> Option<Style
     })
 }
 
-/// What a row says after the Title of a Session the client could not read.
-const UNREADABLE_MARKER: &str = "[unreadable]";
-
 /// What a Session is called in the Sidebar: its Icon, where it has one, and
 /// then its Title — followed, where the client could not read the Session, by
 /// the marker saying so. The marker's columns are held back before the Title
@@ -6690,7 +6579,7 @@ fn sidebar_title_parts(row: SidebarRow<'_>, width: usize) -> (String, Vec<String
         .into_iter()
         .collect::<Vec<_>>();
     if row.unreadable {
-        tags.push(UNREADABLE_MARKER.to_owned());
+        tags.push(sidebar_words::UNREADABLE_MARKER.to_owned());
     }
     let tags_width = tags.iter().map(|tag| tag.width() + 1).sum::<usize>();
     (

@@ -810,3 +810,26 @@ fn the_sessions_a_client_lists_beneath_the_open_one_keep_an_interrupt_standing_w
     apply(&mut model, ClientEvent::Tick(beneath(false)));
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
+
+#[test]
+fn settling_a_listed_session_asks_its_server_to_and_moves_nothing_until_the_catalog_says_so() {
+    let mut model = crate::fixtures::model();
+    let session = SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+    for settled in [true, false] {
+        let applied = crate::fixtures::act(
+            &mut model,
+            ReaderAct::Settle {
+                session: session.clone(),
+                settled,
+            },
+        );
+        assert_eq!(
+            applied.transition,
+            ClientTransition::SettleSession {
+                session: session.clone(),
+                settled,
+            }
+        );
+        assert!(model.open().route().is_none(), "nothing opens");
+    }
+}

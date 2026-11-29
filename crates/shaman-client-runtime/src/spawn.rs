@@ -742,6 +742,12 @@ pub(crate) enum SessionOperation {
         session_id: SessionId,
         request: MoveSessionRequest,
     },
+    /// Set a Session aside, or bring it back: what succeeded reaches every
+    /// Client on the Session catalog.
+    SettleSession {
+        session_id: SessionId,
+        settled: bool,
+    },
 }
 
 impl SessionOperation {
@@ -795,6 +801,16 @@ impl SessionOperation {
                     error: error.to_string(),
                 },
             },
+            Self::SettleSession {
+                session_id,
+                settled,
+            } => operation_result(
+                session,
+                commands
+                    .settle_session(session_id, settled)
+                    .await
+                    .map(|_| ()),
+            ),
         }
     }
 }

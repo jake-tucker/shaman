@@ -1,9 +1,10 @@
 //! The listing the Sidebar draws: the Sessions it holds for each Origin it
 //! ranges over, the population the reader chose for it, the asks for a fresh
 //! listing it owes whoever dispatches them, and which Origins are recovering
-//! or not yet read afresh. How a Client draws it — its shelves, its search,
-//! the row the reader is on and where the column is scrolled to — is each
-//! Client's.
+//! or not yet read afresh; which shelf each row stands on and in what order
+//! ([`shelves`]); and the words a row says ([`words`]). How a Client draws it
+//! — how much of a shelf is on show, its search box, the row the reader is on
+//! and where the column is scrolled to — is each Client's.
 
 use std::{collections::HashSet, path::Path};
 
@@ -20,8 +21,10 @@ use crate::{
     },
 };
 
+pub mod shelves;
 #[cfg(test)]
 mod tests;
+pub mod words;
 
 /// What the selector calls every Workspace on the current Outlook, as distinct
 /// from Everywhere's wider set of Origin servers.

@@ -507,6 +507,12 @@ impl Held {
                 self.ticks += 1;
                 RuntimeEvent::Tick
             }
+            // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
+            RuntimeEvent::Lifecycle(event) => {
+                self.listing
+                    .take_catalog_event(&shaman::protocol::Outlook::Local, &event);
+                RuntimeEvent::Lifecycle(event)
+            }
             event => event,
         };
         let lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
@@ -573,6 +579,20 @@ impl Held {
         ))));
         asks.push(owed::opening(reference));
         asks
+    }
+
+    /// Settles the Session the listing holds as `session`, or unsettles it, as
+    /// a reader choosing that from its row's menu would.
+    pub fn settle(&mut self, session: SessionId, settled: bool) -> Vec<TestAsk> {
+        let session = self
+            .listing
+            .sessions()
+            .iter()
+            .find(|listed| listed.reference().session_id == session)
+            .expect("the Session is listed")
+            .reference()
+            .clone();
+        owed::owed(self.apply(ClientEvent::Reader(ReaderAct::Settle { session, settled })))
     }
 
     /// Leaves the Session open for the Landing, as a reader beginning a new

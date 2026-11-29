@@ -403,3 +403,119 @@ fn a_hidden_sidebar_under_everywhere_keeps_its_merged_listing_warm() {
         "Everywhere asks though hidden"
     );
 }
+
+// ---- The shelves ----
+
+mod shelves {
+    use shaman_protocol::{AutoSettle, SessionId, SessionListItem, SessionTimestamp};
+
+    use super::{summary, workspace};
+    use crate::sidebar::{
+        SidebarListing, SidebarListingScope,
+        shelves::{Settlement, ended_at, title_carries},
+    };
+
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+
+    /// A Session titled `title`, rooted in `rooted_in`, created at `created`
+    /// and last moving at `updated`, set aside at `settled` where it was.
+    fn dated(
+        title: &str,
+        rooted_in: &str,
+        created: u64,
+        updated: u64,
+        settled: Option<u64>,
+    ) -> SessionListItem {
+        let mut item = summary(SessionId::new(), title, rooted_in);
+        let SessionListItem::Readable(summary) = &mut item else {
+            unreachable!("a summary is readable")
+        };
+        summary.created_at = SessionTimestamp(created);
+        summary.updated_at = SessionTimestamp(updated);
+        summary.settled_at = settled.map(SessionTimestamp);
+        item
+    }
+
+    fn holding(sessions: Vec<SessionListItem>) -> SidebarListing {
+        let mut listed = SidebarListing::new(workspace("here"));
+        listed.ask_for_sessions();
+        for request in listed.take_listing_requests() {
+            listed.load(&request, sessions.clone());
+        }
+        listed
+    }
+
+    fn titles<'a>(
+        rows: impl IntoIterator<Item = crate::listing::PresentedSession<'a>>,
+    ) -> Vec<&'a str> {
+        rows.into_iter().map(|row| row.session().title()).collect()
+    }
+
+    #[test]
+    fn active_rows_stand_newest_created_first_and_settled_ones_by_when_their_work_ended() {
+        let now = 10 * DAY;
+        let listed = holding(vec![
+            dated("older active", "a", 1, now - 1_000, None),
+            dated("newer active", "a", 2, now - 2_000, None),
+            dated("set aside early", "a", 3, now, Some(now - 2 * DAY)),
+            // Idle past the threshold, so it settles of itself, its work ending as it last moved.
+            dated("gone quiet", "a", 4, now - 5 * DAY, None),
+            dated("set aside late", "a", 5, now, Some(now - DAY)),
+        ]);
+        let settlement = Settlement::new(AutoSettle::Idle(3), SessionTimestamp(now));
+        assert_eq!(
+            titles(listed.active(settlement)),
+            ["newer active", "older active"]
+        );
+        assert_eq!(
+            titles(listed.settled(settlement)),
+            ["set aside late", "set aside early", "gone quiet"]
+        );
+        let off = Settlement::new(AutoSettle::Off, SessionTimestamp(now));
+        assert!(
+            titles(listed.active(off)).contains(&"gone quiet"),
+            "nothing settles of itself while auto-settle is off"
+        );
+    }
+
+    #[test]
+    fn a_settled_row_says_its_work_ended_when_it_was_set_aside_or_else_when_it_last_moved() {
+        assert_eq!(
+            ended_at(&dated("a", "a", 1, 50, Some(70))),
+            SessionTimestamp(70)
+        );
+        assert_eq!(
+            ended_at(&dated("a", "a", 1, 50, None)),
+            SessionTimestamp(50)
+        );
+    }
+
+    #[test]
+    fn the_selector_offers_everywhere_all_workspaces_then_each_workspace_by_path_and_the_scope_narrows()
+     {
+        let mut listed = holding(vec![
+            dated("in b", "b", 1, 1, None),
+            dated("in a", "a", 2, 2, None),
+        ]);
+        let scopes = listed.scopes();
+        let named = scopes
+            .iter()
+            .map(|scope| {
+                scope.label(&|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(named, ["Everywhere", "All workspaces", "a", "b", "here"]);
+        listed.choose_scope(scopes[3].clone());
+        let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
+        assert_eq!(titles(listed.active(settlement)), ["in b"]);
+        listed.choose_scope(SidebarListingScope::AllWorkspaces);
+        assert_eq!(titles(listed.active(settlement)), ["in a", "in b"]);
+    }
+
+    #[test]
+    fn a_search_keeps_the_titles_that_carry_it_whatever_their_case() {
+        assert!(title_carries("relay", "Migrate Relay storage"));
+        assert!(title_carries("", "anything"));
+        assert!(!title_carries("rly", "Migrate Relay storage"));
+    }
+}

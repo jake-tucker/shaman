@@ -1,7 +1,7 @@
 //! The Sidebar: the collapsible column beside the main view listing Sessions.
 
 use crate::tui::commands::InvokeOn as _;
-use std::{cell::RefCell, cmp::Reverse, collections::HashSet, ops::Range, path::Path};
+use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path};
 
 use ratatui::layout::Position;
 
@@ -12,8 +12,14 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{ListingChange, PresentedSession, listed_context, present},
-    sidebar::{ListingLanded, SidebarListing, SidebarListingScope},
+    listing::{ListingChange, PresentedSession, listed_context},
+    sidebar::{
+        ListingLanded, SidebarListing, SidebarListingScope,
+        shelves::{
+            SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, earliest, ended_at,
+            title_carries,
+        },
+    },
 };
 
 use super::{
@@ -122,14 +128,6 @@ struct DrawnBody {
 /// until git awareness gives it something to say
 /// (<https://github.com/jake-tucker/shaman/issues/169>).
 pub(super) const ACTIVE_ROW_LINES: usize = 3;
-
-/// The settled rows a shelf opens on. Recent history is what a reader looks
-/// back for, so that much is on show and the rest is theirs to ask for.
-const SETTLED_SHELF_OPENING: usize = 10;
-
-/// The settled rows one ask brings up, which is enough that a reader walking
-/// back through a long history is not asking over and over.
-const SETTLED_SHELF_BATCH: usize = 25;
 
 /// What the reader's keys are on in the Sidebar. Almost always that is a
 /// Session, named by its id so the focus follows the work rather than the row
@@ -1057,7 +1055,7 @@ impl Sidebar {
                 // The shelf item acts on the row's own Session, which stays
                 // settled while what its row carries holds it among the
                 // active.
-                let settled = self.settlement().settles(session);
+                let settled = Settlement::now(self.auto_settle).settles(session);
                 let unreadable = session.readable().is_none();
                 // A row the client could not read still gets its menu —
                 // deletion is how damaged work leaves the list — but never
@@ -1742,8 +1740,8 @@ impl Sidebar {
         name: &dyn Fn(&Path) -> String,
     ) -> SidebarSelectorView {
         SidebarSelectorView {
-            label: self
-                .scopes(listed)
+            label: listed
+                .scopes()
                 .into_iter()
                 .find(|scope| scope == listed.scope())
                 .unwrap_or_else(|| listed.scope().clone())
@@ -1953,17 +1951,13 @@ impl Sidebar {
         // The entries stand in place of both shelves, as the results of a query
         // do: a reader choosing where to look is not choosing what to open.
         if self.selector_open {
-            return self
-                .scopes(listed)
-                .into_iter()
-                .map(BodyEntry::Scope)
-                .collect();
+            return listed.scopes().into_iter().map(BodyEntry::Scope).collect();
         }
-        let settlement = self.settlement();
+        let settlement = Settlement::now(self.auto_settle);
         if !self.query.is_empty() {
             return self.results(listed, settlement);
         }
-        let mut body = active_session_entries(self.active(listed, settlement));
+        let mut body = active_session_entries(listed.active(settlement));
         // A Remote that has stopped answering stands at the foot of the active
         // list whichever scope is chosen: Everywhere has one such row per
         // Remote it ranges over, and a narrower scope has the Outlook's own.
@@ -1994,35 +1988,6 @@ impl Sidebar {
         body
     }
 
-    /// The selector offers Everywhere first, then every Workspace on the
-    /// Outlook collectively, then each such Workspace the listing has work
-    /// rooted in and the one this client itself runs in — which stands whether
-    /// or not there is work in it yet, being where the next Session will be.
-    ///
-    /// They are read off the whole listing rather than off the Sessions in
-    /// scope, so narrowing to one Workspace never takes the others off the
-    /// selector: a reader who narrowed has to be able to widen again, and to
-    /// step straight across to a third.
-    fn scopes(&self, listed: &SidebarListing) -> Vec<SidebarListingScope> {
-        // A Workspace holding nothing but Subsessions the reader hides is
-        // offered all the same: narrowing to it shows the Sidekick's row
-        // carrying them.
-        let mut workspaces = listed.listing().workspaces();
-        // Ordered by path, so the entries hold their places between one
-        // listing and the next. The Workspace Picker orders the same
-        // population by which held work most recently; the divergence is
-        // deliberate — a persistent list wants entries that stay put, a
-        // choose-and-dismiss picker wants the likeliest target near the top.
-        workspaces.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        [
-            SidebarListingScope::Everywhere,
-            SidebarListingScope::AllWorkspaces,
-        ]
-        .into_iter()
-        .chain(workspaces.into_iter().map(SidebarListingScope::Workspace))
-        .collect()
-    }
-
     /// What a query narrows the Sidebar to: the Sessions whose Titles carry it,
     /// as one flat list.
     ///
@@ -2039,12 +2004,14 @@ impl Sidebar {
         settlement: Settlement,
     ) -> Vec<BodyEntry<'a>> {
         let mut results = active_session_entries(
-            self.active(listed, settlement)
+            listed
+                .active(settlement)
                 .into_iter()
                 .filter(|row| title_carries(&self.query, row.title())),
         );
         results.extend(
-            self.settled(listed, settlement)
+            listed
+                .settled(settlement)
                 .into_iter()
                 .filter(|row| title_carries(&self.query, row.title()))
                 .map(|row| BodyEntry::Session(row, Standing::Settled)),
@@ -2057,7 +2024,7 @@ impl Sidebar {
     /// settled here and nowhere else, so the rows the arrows walk and the rows
     /// the frame draws can never disagree about where the shelf ends.
     fn shelf<'a>(&'a self, listed: &'a SidebarListing, settlement: Settlement) -> DrawnShelf<'a> {
-        let settled = self.settled(listed, settlement);
+        let settled = listed.settled(settlement);
         let mut on_show = settled
             .iter()
             .take(self.settled_on_show)
@@ -2122,87 +2089,6 @@ impl Sidebar {
             standing,
             shelf,
         })
-    }
-
-    /// What settles a Session as of now. Each pass over the listing takes one
-    /// reading and hands it to both shelves, so a Session whose threshold falls
-    /// between two readings of the clock cannot come out on both of them or on
-    /// neither.
-    fn settlement(&self) -> Settlement {
-        Settlement {
-            auto: self.auto_settle,
-            now: SessionTimestamp::now(),
-        }
-    }
-
-    /// The active Sessions in scope: newest created first, and never reordered
-    /// by activity, so a row a reader has their eye on holds its place while
-    /// the work behind it moves.
-    fn active<'a>(
-        &'a self,
-        listed: &'a SidebarListing,
-        settlement: Settlement,
-    ) -> Vec<PresentedSession<'a>> {
-        let mut rows = self
-            .in_scope(listed)
-            .filter(|row| !settlement.settles_row(row))
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|row| Reverse(row.created_at()));
-        rows
-    }
-
-    /// The Sessions in scope that are set aside, ordered by when the work ended
-    /// rather than by when it began, so what wrapped up most recently is
-    /// nearest the divider.
-    fn settled<'a>(
-        &'a self,
-        listed: &'a SidebarListing,
-        settlement: Settlement,
-    ) -> Vec<PresentedSession<'a>> {
-        let mut rows = self
-            .in_scope(listed)
-            .filter(|row| settlement.settles_row(row))
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|row| Reverse(ended_at(row.session())));
-        rows
-    }
-
-    /// The rows the selector's scope draws, which is every one the listing
-    /// presents until the reader narrows to a Workspace. Narrowing reads each
-    /// Session a row stands for by where that Session is rooted, so a
-    /// Sidekick's row stands in a Workspace its own Session is not rooted in
-    /// for the Subsessions it hides there (see [`PresentedSession::narrowed`]).
-    fn in_scope<'a>(
-        &'a self,
-        listed: &'a SidebarListing,
-    ) -> impl Iterator<Item = PresentedSession<'a>> {
-        self.presented(listed)
-            .into_iter()
-            .filter_map(|row| row.narrowed(|session| listed.scope().holds(session)))
-    }
-
-    /// Every row the listing presents, across every Origin the scope draws
-    /// from and before any narrowing: whether a Subsession is hidden turns on
-    /// its Sidekick's Session being listed, wherever that Session is rooted.
-    fn presented<'a>(&'a self, listed: &'a SidebarListing) -> Vec<PresentedSession<'a>> {
-        present(
-            listed.sessions_in_view(),
-            listed.owners(),
-            listed.hides_subsessions(),
-            |origin| !listed.is_recovering(origin) && !listed.is_unrefreshed(origin),
-        )
-    }
-
-    /// The row the Sidebar presents for `reference` in its scope: its own,
-    /// or — for a Subsession the reader hides — its Sidekick's.
-    fn row_for(
-        &self,
-        listed: &SidebarListing,
-        reference: &SessionReference,
-    ) -> Option<SessionReference> {
-        self.in_scope(listed)
-            .find(|row| row.stands_for(reference))
-            .map(|row| row.reference().clone())
     }
 
     /// Every row the reader can be on, in the order the Sidebar draws them,
@@ -2275,8 +2161,8 @@ impl Sidebar {
         // A Session that has gone into another row — a Subsession just hidden
         // — keeps the reader on the row standing for it.
         if let SidebarFocus::Session(reference) = &focus
-            && let Some(row) = self
-                .row_for(listed, reference)
+            && let Some(row) = listed
+                .row_for(reference)
                 .map(SidebarFocus::Session)
                 .filter(|row| focusable.contains(row))
         {
@@ -2310,7 +2196,7 @@ impl Sidebar {
         self.focus = None;
         let focusable = self.focusable(listed);
         self.focus = open
-            .and_then(|open| self.row_for(listed, open))
+            .and_then(|open| listed.row_for(open))
             .map(SidebarFocus::Session)
             .filter(|open| focusable.contains(open))
             .or_else(|| {
@@ -2419,59 +2305,6 @@ struct DrawnShelf<'a> {
     batch: Option<usize>,
 }
 
-/// What settles a Session, read at the moment the Sidebar lists one: the
-/// auto-settle Setting against one reading of the clock (see
-/// [`AutoSettle::settles`]).
-#[derive(Clone, Copy, Debug)]
-struct Settlement {
-    auto: AutoSettle,
-    now: SessionTimestamp,
-}
-
-impl Settlement {
-    /// Whether this Session would stand on the settled shelf as a row of its
-    /// own.
-    fn settles(&self, session: &SessionListItem) -> bool {
-        self.auto.settles(session, self.now)
-    }
-
-    /// Whether this row stands on the settled shelf. The Session the row
-    /// speaks for in its own right decides, as any Session's does — the
-    /// reader's say-so first — and a row standing in a narrowed listing only
-    /// for the Subsessions it hides there goes where they would go. Either
-    /// way a Subsession it carries with something to say holds it among the
-    /// active, so hidden work never sinks out of sight behind its Sidekick's
-    /// settling, and the Sidekick's Session itself stays settled.
-    fn settles_row(&self, row: &PresentedSession<'_>) -> bool {
-        let settles = if row.speaks_for_itself() {
-            self.settles(row.session())
-        } else {
-            row.subsessions()
-                .iter()
-                .all(|subsession| self.settles(subsession))
-        };
-        settles && !row.carries_standing()
-    }
-}
-
-/// The earliest of the moments a row's Sessions began some live reading,
-/// which is how long the row has been saying it.
-fn earliest(moments: impl Iterator<Item = Option<SessionTimestamp>>) -> Option<SessionTimestamp> {
-    moments.flatten().min()
-}
-
-/// When a Session's work ended, which is both where it sits on the settled
-/// shelf and what its row says. Both read this one function, so the order and
-/// the label can never disagree.
-///
-/// Settling by the reader's say-so is stamped with the moment it happened.
-/// Settling on its own carries no such stamp — nothing is stored for it at all
-/// — so the reading falls back to when the Session was last active, which is
-/// the moment the idle it settled for began.
-fn ended_at(session: &SessionListItem) -> SessionTimestamp {
-    session.settled_at().unwrap_or_else(|| session.updated_at())
-}
-
 /// Where the wheel may open the window: at the head of the body, at every
 /// entry that is not held to a blank above it, and past the body's end. A
 /// blank belongs with the entry it stands above, so the window never opens
@@ -2575,18 +2408,6 @@ fn first_row(focusable: &[SidebarFocus]) -> Option<SidebarFocus> {
         .iter()
         .find(|entry| !matches!(entry, SidebarFocus::Selector | SidebarFocus::NewSession))
         .cloned()
-}
-
-/// Whether this Title carries the query the reader typed: a plain
-/// case-insensitive substring, because they are searching by words they
-/// remember rather than spelling out a pattern.
-///
-/// The session picker matches the same Titles more loosely, by subsequence,
-/// and rightly: it is a jump-to that a reader opens, narrows, and closes in one
-/// breath. The Sidebar is a list they read, and a match they cannot see the
-/// reason for is a row standing in the way of the ones they wanted.
-fn title_carries(query: &str, title: &str) -> bool {
-    title.to_lowercase().contains(&query.to_lowercase())
 }
 
 /// The Workspace as a Sidebar row names it where its Server's path facts are

@@ -119,6 +119,43 @@ async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
     client.stop().await;
 }
 
+/// A Client settles a listed Session and brings it back, and its listing
+/// follows as the Server's Session catalog reports each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_settles_a_session_and_unsettles_it() {
+    let server = TestServer::start("runtime-settle").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let workspace = workspace(&holder);
+    let session = server.begin(&workspace, "Set this aside").await;
+    let client = TestClient::start(server.connect().await, &workspace);
+    client.act(|held| held.list()).await;
+    let settled_at = move |held: &support::Held| {
+        held.listing
+            .sessions()
+            .iter()
+            .find(|listed| listed.reference().session_id == session)
+            .map(|listed| listed.settled_at())
+    };
+    client
+        .until("the Session is listed", move |held| settled_at(held))
+        .await;
+    client.act(move |held| held.settle(session, true)).await;
+    client
+        .until("the Session is settled", move |held| {
+            settled_at(held).flatten()
+        })
+        .await;
+    client.act(move |held| held.settle(session, false)).await;
+    client
+        .until("the Session is active again", move |held| {
+            settled_at(held)
+                .is_some_and(|at| at.is_none())
+                .then_some(())
+        })
+        .await;
+    client.stop().await;
+}
+
 /// A Session begun from the Landing is the one the Client opens on, and its
 /// stream is read from the Session the Server made.
 #[tokio::test(flavor = "multi_thread")]

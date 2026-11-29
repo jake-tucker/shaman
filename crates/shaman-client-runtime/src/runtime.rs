@@ -1030,6 +1030,16 @@ impl<C: Client> Runtime<C> {
                     },
                 );
             }
+            ClientTransition::SettleSession { session, settled } => {
+                let session_id = session.session_id;
+                self.operation(
+                    session,
+                    SessionOperation::SettleSession {
+                        session_id,
+                        settled,
+                    },
+                );
+            }
             ClientTransition::ViewSession(session) => {
                 spawn_session_view(self.commands_for(session.origin.clone()), session);
             }

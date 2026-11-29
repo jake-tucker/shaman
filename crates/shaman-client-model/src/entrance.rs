@@ -237,6 +237,14 @@ pub enum ReaderAct {
         session: SessionReference,
         destination: MoveDestination,
     },
+    /// Set `session` aside on the settled shelf, or bring it back among the
+    /// active where `settled` is false, as a Sidebar row's menu asks. The
+    /// listing moves as the Session catalog reports the change, to every
+    /// Client alike.
+    Settle {
+        session: SessionReference,
+        settled: bool,
+    },
 }
 
 /// A Semantic Command that acts on a Session, as a key, a Slash Command, the
@@ -382,6 +390,11 @@ pub enum ClientTransition {
     MoveSession {
         session: SessionReference,
         request: MoveSessionRequest,
+    },
+    /// Settle `session`, or unsettle it where `settled` is false.
+    SettleSession {
+        session: SessionReference,
+        settled: bool,
     },
     /// Report a root Session as Viewed, its Turn having Settled while it is
     /// open.
@@ -759,6 +772,9 @@ impl ClientModel {
                 session,
                 destination,
             } => Applied::asking(self.move_session(session, destination)),
+            ReaderAct::Settle { session, settled } => {
+                Applied::asking(ClientTransition::SettleSession { session, settled })
+            }
         }
     }
 

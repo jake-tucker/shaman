@@ -12986,6 +12986,9 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
         ClientTransition::MoveSession { session, request } => {
             ApplicationTransition::MoveSession { session, request }
         }
+        ClientTransition::SettleSession { session, settled } => {
+            ApplicationTransition::SettleSession { session, settled }
+        }
         ClientTransition::ViewSession(session) => ApplicationTransition::ViewSession(session),
         ClientTransition::ConfirmLandingAgentSelection(selection) => {
             ApplicationTransition::ConfirmLandingAgentSelection(selection)
