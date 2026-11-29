@@ -410,6 +410,8 @@ pub struct Held {
     /// this Client did not ask for, as a Client would tell its reader in a
     /// Notice.
     pub restarts: usize,
+    /// Every attach the runtime said failed, as it said why.
+    pub attach_failures: Vec<shaman_client_model::session::AttachFailure>,
     /// The one route every reply the model makes takes back to the runtime.
     replier: Replier<Supplied>,
 }
@@ -432,6 +434,7 @@ impl Held {
             ticks: 0,
             passed_over: Vec::new(),
             restarts: 0,
+            attach_failures: Vec::new(),
             replier,
         }
     }
@@ -487,6 +490,10 @@ impl Held {
             self.taken.push(kind);
         }
         let event = match event {
+            RuntimeEvent::SessionAttachFailed { ref failure, .. } => {
+                self.attach_failures.push(failure.clone());
+                event
+            }
             RuntimeEvent::SessionStreamEnded => {
                 return owed::after_stream_ended(&self.whereabouts())
                     .into_iter()
@@ -551,6 +558,15 @@ impl Held {
             .expect("the Session is listed")
             .reference()
             .clone();
+        self.open_reference(reference)
+    }
+
+    /// Opens the Session `reference` names, listed or not, as a reader
+    /// following a link to it would.
+    pub fn open_reference(
+        &mut self,
+        reference: shaman::protocol::SessionReference,
+    ) -> Vec<TestAsk> {
         let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
         ))));

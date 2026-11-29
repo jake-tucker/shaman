@@ -31,7 +31,7 @@ use shaman_client_model::{
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, Moment, QueuedPromptStep},
-    session::{Hydrated, SessionEventTaken, SessionProjection},
+    session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, Prepared},
     view::{PressedUnit, SessionView, UnitPress},
@@ -704,6 +704,10 @@ pub struct TuiState {
     /// that Session is in hand or cannot be. The Transcript the reader asked
     /// from stays on show meanwhile, and stays if it cannot be opened.
     opening_led: Option<LedOpening>,
+    /// What the Client's own Server answering asked again of what its loss
+    /// cut off, waiting for the Client to take it beside the transition
+    /// that event answered.
+    asked_again: Vec<ApplicationTransition>,
     pub(super) connect_overlay: ConnectOverlay,
     pub(super) serve_overlay: ServeOverlay,
     /// How the Server's Serving listener stands, as it last pushed it, which
@@ -854,6 +858,7 @@ impl TuiState {
             pointable_readings: RefCell::new(Vec::new()),
             remote_icons: HashMap::new(),
             opening_led: None,
+            asked_again: Vec::new(),
             connect_overlay: ConnectOverlay::default(),
             serve_overlay: ServeOverlay::default(),
             serving_listener: ListenerState::default(),
@@ -1050,15 +1055,18 @@ impl TuiState {
     }
 
     /// Keeps the optimistic route open while replacing its progress feedback
-    /// with the client-local reason it could not hydrate, its Server saying
-    /// it does not hold the Session where `missing`. Answers whether the
-    /// model left the route instead, for a Session the Server now running
-    /// does not hold.
-    fn fail_opening_session(&mut self, error: String, missing: bool) -> bool {
+    /// with the client-local reason it could not hydrate, as `failure` says.
+    /// Answers whether the model left the route instead, for a Session the
+    /// Server now running does not hold, giving up what the TUI kept of it.
+    fn fail_opening_session(&mut self, failure: AttachFailure) -> bool {
         self.stop_opening_loading();
-        self.apply_letting_go(ClientEvent::SessionAttachFailed { error, missing })
-            .ended
-            .is_some()
+        let applied = self.apply_letting_go(ClientEvent::SessionAttachFailed(failure));
+        let Some(reference) = &applied.ended else {
+            return false;
+        };
+        self.questionnaires.discard_session(reference);
+        self.session_ended(reference);
+        true
     }
 
     fn turn_outlook(&mut self, outlook: Outlook) {
@@ -2288,6 +2296,14 @@ impl TuiState {
         let outlook = self.model.outlook().clone();
         self.apply_sidebar_catalog_event(&outlook, &event);
         self.session_picker.take_catalog_event(&outlook, &event);
+        // Whichever event ended the open Session, the TUI gives up what it
+        // kept of it: a Server's answer ends one its catalog reported
+        // missing while it was away, as a deletion or a reconciled catalog
+        // ends one at once.
+        if let Some(reference) = &applied.ended {
+            self.questionnaires.discard_session(reference);
+            self.session_ended(reference);
+        }
         // What the event says of this machine's own Server's life, and of the
         // open Session, the model took first.
         let lifecycle = applied.lifecycle.unwrap_or(Lifecycle::Unmoved);
@@ -2391,9 +2407,6 @@ impl TuiState {
                     origin: self.model.outlook().clone(),
                     session_id: deleted.session_id,
                 });
-                if let Some(reference) = &applied.ended {
-                    self.session_ended_by_deletion(reference);
-                }
             }
             // Both listings took these above, pending Questionnaires among
             // them, without moving the picker's selection.
@@ -2438,12 +2451,7 @@ impl TuiState {
                     changed.description,
                 );
             }
-            ManagedEvent::SessionCatalogReconciled(_) => {
-                if let Some(reference) = &applied.ended {
-                    self.questionnaires.discard_session(reference);
-                    self.session_ended_by_deletion(reference);
-                }
-            }
+            ManagedEvent::SessionCatalogReconciled(_) => {}
             ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_) => {}
         }
     }
@@ -2623,10 +2631,10 @@ impl TuiState {
         ApplicationTransition::MarkOnboarded
     }
 
-    /// What the TUI gives up as the model ends the open Session `reference`
-    /// because it was deleted: the interaction kept for it, and what its own
-    /// surfaces held of the route.
-    fn session_ended_by_deletion(&mut self, reference: &SessionReference) {
+    /// What the TUI gives up as the model ends the open Session `reference`,
+    /// deleted or not held by the Server now running: the interaction kept
+    /// for it, and what its own surfaces held of the route.
+    fn session_ended(&mut self, reference: &SessionReference) {
         self.session_interactions.remove(reference);
         self.forget_route_resolutions();
         self.opening_led = None;
@@ -3973,8 +3981,7 @@ pub enum ApplicationEvent {
     /// does not hold the Session where `missing`.
     OriginSessionAttachFailed {
         reference: SessionReference,
-        error: String,
-        missing: bool,
+        failure: AttachFailure,
     },
     SessionDeletionFailed {
         reference: SessionReference,
@@ -5405,26 +5412,23 @@ impl Application {
                 {
                     // The target remains the route and the refusal belongs to
                     // its main content, not to the listing that led there.
-                    Ok(self.fail_open_session_attach(error, false))
+                    Ok(self.fail_open_session_attach(AttachFailure::other(error)))
                 } else {
                     Ok(Self::session_picker_listing_transition(
                         self.state.session_picker.fail_attach(error),
                     ))
                 }
             }
-            ApplicationEvent::OriginSessionAttachFailed {
-                reference,
-                error,
-                missing,
-            } => {
+            ApplicationEvent::OriginSessionAttachFailed { reference, failure } => {
                 if let Some(opening) = self
                     .state
                     .opening_led
                     .take_if(|opening| opening.session == reference)
                 {
-                    self.state
-                        .model
-                        .say(format!("Could not open {}: {error}", opening.named));
+                    self.state.model.say(format!(
+                        "Could not open {}: {}",
+                        opening.named, failure.error
+                    ));
                     return Ok(ApplicationTransition::Continue);
                 }
                 if reference.origin != *self.state.model.outlook() {
@@ -5433,10 +5437,10 @@ impl Application {
                 if self.state.model.open().route() == Some(&reference)
                     && self.state.model.open().projection().is_none()
                 {
-                    Ok(self.fail_open_session_attach(error, missing))
+                    Ok(self.fail_open_session_attach(failure))
                 } else {
                     Ok(Self::session_picker_listing_transition(
-                        self.state.session_picker.fail_attach(error),
+                        self.state.session_picker.fail_attach(failure.error),
                     ))
                 }
             }
@@ -9398,6 +9402,19 @@ impl Application {
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
                 let applied = self.state.apply(event);
+                // What a Server answering asks again of what its loss cut
+                // off goes beside whatever this event's own transition is,
+                // for the Client to take after it.
+                if applied.transition != ClientTransition::Continue {
+                    self.state
+                        .asked_again
+                        .push(application_transition(applied.transition));
+                }
+                if let Some(route) = applied.reattach {
+                    self.state
+                        .asked_again
+                        .push(ApplicationTransition::AttachSession(route));
+                }
                 if resolve_launch {
                     self.state.initial_context_resolved = true;
                     let request_id = self
@@ -9422,13 +9439,6 @@ impl Application {
                 }
                 if had_session && self.state.model.open().projection().is_none() {
                     Ok(ApplicationTransition::SessionEnded)
-                } else if applied.transition != ClientTransition::Continue {
-                    // The listing's ask, if any, waits for the Client to
-                    // take it after this one, and a route cut off with its
-                    // attach is attached again as the stream reads it.
-                    Ok(application_transition(applied.transition))
-                } else if let Some(route) = applied.reattach {
-                    Ok(ApplicationTransition::AttachSession(route))
                 } else {
                     Ok(self.take_session_listing_transition())
                 }
@@ -9567,8 +9577,8 @@ impl Application {
         ))
     }
 
-    fn fail_open_session_attach(&mut self, error: String, missing: bool) -> ApplicationTransition {
-        let left = self.state.fail_opening_session(error, missing);
+    fn fail_open_session_attach(&mut self, failure: AttachFailure) -> ApplicationTransition {
+        let left = self.state.fail_opening_session(failure);
         self.state.sidebar.fail_attach();
         if left {
             ApplicationTransition::DetachSession
@@ -12273,6 +12283,14 @@ impl Application {
             .relay_notices_claiming
             .extend(claims.iter().cloned());
         claims
+    }
+
+    /// What the Client's own Server answering asked again of what its loss
+    /// cut off, beside the transition the event answered: a Worktree
+    /// preparation in progress, and the route whose attach it cut off. Each
+    /// is asked once.
+    pub fn take_asked_again(&mut self) -> Vec<ApplicationTransition> {
+        std::mem::take(&mut self.state.asked_again)
     }
 
     /// Every Remote out of reach for want of a login at a Relay the Client

@@ -32,16 +32,6 @@ impl ClientModel {
         self.connection.note_new_instance_asked();
     }
 
-    /// Notes that this Client lost its own Server unheard by its streams, as
-    /// a desktop app's run that ends does: what it holds waiting there is
-    /// judged as after a loss when next read, the Session open among them,
-    /// and a Worktree preparation in progress, whose answer is lost with the
-    /// run, is asked again as a Server answers.
-    pub fn note_own_server_lost(&mut self) {
-        self.submissions.note_server_gone(&Outlook::Local);
-        self.submissions.interrupt_preparation(None);
-    }
-
     /// Takes an event of the Client's own Server's lifecycle stream.
     pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent) -> Applied {
         self.take_departure(&Outlook::Local, event);
@@ -79,14 +69,6 @@ impl ClientModel {
         // turned toward it: a Remote that stops answering blocks what goes to
         // that Remote and nothing else.
         self.take_origin_reachability(origin, event);
-        if *origin != Outlook::Local
-            && matches!(
-                event,
-                ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_)
-            )
-        {
-            self.submissions.server_answered(origin, false);
-        }
         if matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
@@ -102,11 +84,19 @@ impl ClientModel {
     /// What `event` says of `origin`'s Server going away, stopping or no
     /// longer answering, which a Prompt this Client follows there may not
     /// outlive: the next fresh reading of its Session says whether it did.
+    /// It is noted once for each loss: this machine's own Server's by the
+    /// record of its loss, and a Remote's where it was not unreachable
+    /// already, before its reachability is taken.
     fn take_server_loss(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        if matches!(
+        if !matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
         ) {
+            return;
+        }
+        if *origin == Outlook::Local {
+            self.lose_own_server();
+        } else if !self.connection.is_unreachable(origin) {
             self.submissions.note_server_gone(origin);
         }
     }
@@ -142,7 +132,7 @@ impl ClientModel {
     pub(crate) fn note_remotes_no_longer_followed(&mut self) {
         let followed = self.remotes_followed_now();
         for remote in self.remotes_followed.difference(&followed) {
-            self.submissions.note_server_gone_unheard(remote);
+            self.submissions.note_server_gone(remote);
         }
         self.remotes_followed = followed;
     }
@@ -205,21 +195,15 @@ impl ClientModel {
             // whatever its stream lost, nothing stopped.
             self.submissions.forget_loss(&Outlook::Local);
         }
-        self.submissions.server_answered(&Outlook::Local, replaced);
-        if let Some(reference) = self
-            .missing_while_away
-            .take()
+        let owed = self.own_server_answered(replaced);
+        if let Some(reference) = owed
+            .missing
             .filter(|missing| self.open.reference() == Some(missing))
         {
-            (news.ended, news.released) = if replaced {
-                self.session_not_held(reference)
-            } else {
-                self.session_deleted(reference)
-            };
+            (news.ended, news.released) = self.judge_missing(reference);
         }
-        news.reattach = self
-            .reattach_on_answer
-            .take()
+        news.reattach = owed
+            .reattach
             .filter(|route| news.ended.is_none() && self.open.route() == Some(route));
         news.transition = self
             .submissions
@@ -259,8 +243,7 @@ impl ClientModel {
     /// of this machine's has nothing left to stop.
     fn server_replaced(&mut self) {
         // The loss its stream told of already, where it did.
-        self.submissions.note_server_gone(&Outlook::Local);
-        self.submissions.interrupt_preparation(None);
+        self.cut_off_with_own_server();
         if let Some(reference) = self.open.reference().cloned() {
             self.selections.forget_selections_of(&reference);
             if reference.origin == Outlook::Local {
@@ -269,35 +252,32 @@ impl ClientModel {
         }
     }
 
-    /// The route's attach failed, for `error`, the Server saying it does not
-    /// hold the Session where `missing`. Where this machine's own Server,
-    /// which every request goes through, is away, the attach is asked again
-    /// as it answers; where the Session is one the Server now answering
-    /// does not hold, its reader goes to the Landing with their draft; and
-    /// otherwise the route stands, saying why it could not load.
+    /// The route's attach failed, as `failure` says. Where this machine's
+    /// own Server, which every request goes through, is away, the attach is
+    /// asked again as it answers; where the Session is one the Server now
+    /// answering does not hold, its reader goes to the Landing with their
+    /// draft; and otherwise the route stands, saying why it could not load.
     pub(crate) fn take_attach_failure(
         &mut self,
-        error: &str,
-        missing: bool,
+        failure: &crate::session::AttachFailure,
     ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
         let Some(route) = self.open.route().cloned() else {
             return (None, None);
         };
-        if self.submissions.server_away(&Outlook::Local) {
-            self.reattach_on_answer = Some(route);
-        } else if missing && self.submissions.not_held(&route) {
+        if self.own_server_away() {
+            self.reattach_on_answer(route);
+        } else if failure.session_not_found && self.not_held(&route) {
+            self.judged_since_loss(&route);
             return self.session_not_held(route);
         }
-        self.fail_opening(error);
+        self.fail_opening(&failure.error);
         (None, None)
     }
 
     /// The open Session, where it is `session_id` on the Server the Outlook
     /// is turned toward, is not held there. One of this machine's own
     /// reported so while its Server is away is judged as that Server
-    /// answers; one the Server now answering does not hold, having answered
-    /// as another instance since the Session was read, sends its reader to
-    /// the Landing with their draft; and any other was deleted.
+    /// answers; any other is judged now.
     fn session_missing(
         &mut self,
         session_id: shaman_protocol::SessionId,
@@ -310,11 +290,23 @@ impl ClientModel {
         else {
             return (None, None);
         };
-        if reference.origin == Outlook::Local && self.submissions.server_away(&Outlook::Local) {
-            self.missing_while_away = Some(reference);
+        if reference.origin == Outlook::Local && self.own_server_away() {
+            self.hold_missing_until_answer(reference);
             return (None, None);
         }
-        if self.submissions.not_held(&reference) {
+        self.judge_missing(reference)
+    }
+
+    /// The open Session `reference` is missing from the Server answering:
+    /// one it does not hold ([`Self::not_held`]) sends its reader to the
+    /// Landing with their draft, and any other was deleted.
+    fn judge_missing(
+        &mut self,
+        reference: SessionReference,
+    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+        let not_held = self.not_held(&reference);
+        self.judged_since_loss(&reference);
+        if not_held {
             self.session_not_held(reference)
         } else {
             self.session_deleted(reference)

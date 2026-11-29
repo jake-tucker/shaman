@@ -363,9 +363,7 @@ impl ClientModel {
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
             return Applied::default();
         }
-        if self.submissions.server_away(&Outlook::Local)
-            && self.submissions.interrupt_preparation(Some(attempt))
-        {
+        if self.own_server_away() && self.submissions.interrupt_preparation(Some(attempt)) {
             return Applied {
                 answered: true,
                 ..Applied::default()
@@ -677,6 +675,7 @@ impl ClientModel {
         self.reconcile_withdrawn_prompts(fresh);
         if fresh && let Some(session) = self.open.reference().cloned() {
             self.submissions.read_afresh(&session);
+            self.judged_since_loss(&session);
         }
         self.forget_delivered_drafts();
     }

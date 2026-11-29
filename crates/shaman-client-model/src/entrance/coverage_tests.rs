@@ -318,10 +318,10 @@ fn an_attach_that_failed_keeps_the_route_and_says_why() {
 
     apply(
         &mut model,
-        ClientEvent::SessionAttachFailed {
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "no such session".to_owned(),
-            missing: true,
-        },
+            session_not_found: true,
+        }),
     );
 
     assert_eq!(model.open().route(), Some(&target));

@@ -38,12 +38,14 @@ struct OriginRecovery {
 /// streams last said.
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
+    /// The Server this Client is connected to, or last was: forgotten as it
+    /// connects afresh, and kept past a Manual stop as what it last knew.
     identity: Option<ServerIdentity>,
-    /// The instance this Client last heard answer, kept as it connects
-    /// afresh, as a desktop app's every start after a stop does: the next to
-    /// answer is judged against it, so one that is another instance replaced
-    /// it however this Client came to it.
-    last_heard: Option<ServerIdentity>,
+    /// The instance the next Server to answer is judged against: whichever
+    /// last answered, kept as this Client connects afresh, as a desktop
+    /// app's every start after a stop does, so one that is another instance
+    /// replaced it however this Client came to it.
+    replacement_baseline: Option<ServerIdentity>,
     /// What each Origin's connection is presently recovering from, keyed by
     /// the Origin whose Server stopped answering. `Outlook::Local` is this
     /// machine's own Server, whose loss stands the whole frame down (ADR
@@ -85,8 +87,8 @@ pub enum Lifecycle {
 }
 
 impl Connection {
-    /// The identity of the Server this Client last heard answer, kept past a
-    /// manual stop as what it last knew.
+    /// The identity of the Server this Client is connected to, or last was
+    /// before a Manual stop; none as it connects afresh.
     pub fn identity(&self) -> Option<&ServerIdentity> {
         self.identity.as_ref()
     }
@@ -145,11 +147,11 @@ impl Connection {
                 // whichever instance that is.
                 let asked = std::mem::take(&mut self.new_instance_asked);
                 let replaced = self
-                    .last_heard
+                    .replacement_baseline
                     .as_ref()
                     .is_some_and(|heard| heard.instance_id != health.instance_id);
                 self.identity = Some(health.identity.clone());
-                self.last_heard = Some(health.identity.clone());
+                self.replacement_baseline = Some(health.identity.clone());
                 self.end_recovery(&Outlook::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;

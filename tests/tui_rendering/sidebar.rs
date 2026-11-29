@@ -8667,8 +8667,10 @@ fn fail_opening_session(application: &mut Application, target: SessionId, error:
     application
         .handle_event(ApplicationEvent::OriginSessionAttachFailed {
             reference: local_session(target),
-            error: error.to_owned(),
-            missing: false,
+            failure: shaman::tui::AttachFailure {
+                error: error.to_owned(),
+                session_not_found: false,
+            },
         })
         .expect("fail the optimistic session attach");
 }
@@ -8686,14 +8688,11 @@ fn an_opening_cut_off_with_this_machines_server_is_attached_again_as_one_answers
 
     crate::tui_rendering::support::own_server_stops_answering(&mut application);
     fail_opening_session(&mut application, target, "connection reset");
-    let transition = crate::tui_rendering::support::own_server_answers_as(
-        &mut application,
-        uuid::Uuid::new_v4(),
-    );
+    crate::tui_rendering::support::own_server_answers_as(&mut application, uuid::Uuid::new_v4());
 
     assert_eq!(
-        transition,
-        ApplicationTransition::AttachSession(local_session(target))
+        application.take_asked_again(),
+        [ApplicationTransition::AttachSession(local_session(target))]
     );
 }
 

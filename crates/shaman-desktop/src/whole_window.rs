@@ -217,6 +217,11 @@ impl Window {
                     &mut self.server
                 {
                     starting.stage = Some(stage);
+                    // A start that launches a Server asked for the instance it brings, whose answering tells the
+                    // reader of no restart; one that finds a Server running brings one this window did not ask for.
+                    if stage == ConnectStage::Starting {
+                        self.note_new_instance_asked();
+                    }
                 }
             }
             StartEvent::Stopped
@@ -254,7 +259,6 @@ impl Window {
         {
             self.leave_session();
         }
-        self.note_new_instance_asked();
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -1220,13 +1224,18 @@ mod tests {
     }
 
     #[test]
-    fn start_server_notes_the_instance_it_brings_as_one_the_window_asked_for() {
+    fn start_server_that_launches_a_server_asked_for_the_instance_it_brings() {
         let Opened { mut rt, .. } = attached();
         land(&mut rt, StartEvent::Stopped);
-        assert!(!new_instance_asked(&rt));
-
         press(&mut rt, "start-server");
-        assert!(new_instance_asked(&rt), "the start is the window's own");
+        assert!(!new_instance_asked(&rt), "nothing launched yet");
+
+        land(&mut rt, StartEvent::Stage(ConnectStage::Finding));
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
+        assert!(
+            new_instance_asked(&rt),
+            "the start launched the Server it brings"
+        );
         running_as(&mut rt, uuid::Uuid::new_v4());
         assert!(
             !new_instance_asked(&rt),
@@ -1235,11 +1244,26 @@ mod tests {
     }
 
     #[test]
-    fn try_again_notes_the_instance_it_brings_as_one_the_window_asked_for() {
+    fn try_again_that_launches_a_server_asked_for_the_instance_it_brings() {
         let Opened { mut rt, .. } = attached();
         land(&mut rt, failed(exited()));
         press(&mut rt, "try-again");
+        land(&mut rt, StartEvent::Stage(ConnectStage::Starting));
         assert!(new_instance_asked(&rt));
+    }
+
+    /// Someone else's replacement ended the run; "Try again" finds the Server that replaced it running, which this
+    /// window did not start, so its answering tells the reader that work in progress was stopped.
+    #[test]
+    fn try_again_that_finds_a_server_running_did_not_ask_for_it() {
+        let Opened { mut rt, .. } = attached();
+        land(&mut rt, failed(exited()));
+        press(&mut rt, "try-again");
+        land(&mut rt, StartEvent::Stage(ConnectStage::Finding));
+        land(&mut rt, StartEvent::Stage(ConnectStage::Attaching));
+        assert!(!new_instance_asked(&rt), "nothing this start launched");
+        running_as(&mut rt, uuid::Uuid::new_v4());
+        assert!(!new_instance_asked(&rt));
     }
 
     #[test]

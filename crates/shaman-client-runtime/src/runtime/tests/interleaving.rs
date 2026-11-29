@@ -309,8 +309,9 @@ impl Schedule {
             ListingOrAttach::AttachFailed {
                 reference,
                 operation,
-                error: "the Session could not be read".to_owned(),
-                missing: false,
+                failure: shaman_client_model::session::AttachFailure::other(
+                    "the Session could not be read",
+                ),
             }
         } else {
             let answer = format!("attach {}", self.answers);
@@ -625,8 +626,8 @@ impl Schedule {
                 self.taken(&snapshot.title)?;
                 ClientEvent::SessionAttached { snapshot, moment }
             }
-            RuntimeEvent::SessionAttachFailed { error, missing, .. } => {
-                ClientEvent::SessionAttachFailed { error, missing }
+            RuntimeEvent::SessionAttachFailed { failure, .. } => {
+                ClientEvent::SessionAttachFailed(failure)
             }
             RuntimeEvent::SessionCreated(snapshot) => {
                 self.taken(&snapshot.title)?;

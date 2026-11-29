@@ -153,6 +153,26 @@ pub struct MoveFailure {
     pub error: Option<String>,
 }
 
+/// Why an attach of the route failed, as its Server answered.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttachFailure {
+    /// Why, in the words the reader is shown.
+    pub error: String,
+    /// Whether the Server said it holds no Session by that id.
+    pub session_not_found: bool,
+}
+
+impl AttachFailure {
+    /// An attach that failed for `error`, where the Server did not say it
+    /// holds no such Session.
+    pub fn other(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            session_not_found: false,
+        }
+    }
+}
+
 /// A snapshot landed as the open Session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hydrated {

@@ -923,15 +923,10 @@ impl<C: Client> Runtime<C> {
             ListingOrAttach::AttachFailed {
                 reference,
                 operation,
-                error,
-                missing,
+                failure,
             } => {
                 self.judge(Judgment::Attach(operation))?;
-                RuntimeEvent::SessionAttachFailed {
-                    reference,
-                    error,
-                    missing,
-                }
+                RuntimeEvent::SessionAttachFailed { reference, failure }
             }
         })
     }

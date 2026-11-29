@@ -250,50 +250,23 @@ struct FollowedPrompt {
 /// admitted or asked to withdraw in the meantime, is judged by the same
 /// reading as the rest.
 ///
-/// A loss lasts from the Server's going away until it answers again: however
-/// many times its stream says so meanwhile, it is one loss, so a Session read
-/// afresh in between, as a new Server's stream may read it before the Client
-/// hears that Server answer, stays read.
+/// A loss is noted once, as its Server goes: whoever notes it knows whether
+/// that Server is already away, however many times its stream says so, so a
+/// Session read afresh in between, as a new Server's stream may read it
+/// before the Client hears that Server answer, stays read.
 #[derive(Clone, Debug, Default)]
 struct Losses {
     /// The Origins whose Server has gone away at least once.
     gone: HashSet<Outlook>,
-    /// The Origins whose Server has gone away and not answered since.
-    away: HashSet<Outlook>,
-    /// The Origins whose Server answered again, since it last went away, as
-    /// another instance than the one that went: this machine's own alone,
-    /// the only Server whose instance a Client hears.
-    replaced: HashSet<Outlook>,
     /// The Sessions of those Origins read afresh since their Server last
     /// went away.
     read_since: HashSet<SessionReference>,
 }
 
 impl Losses {
-    /// `origin`'s Server went away, as its stream says: a loss, unless it is
-    /// away already, which is the same loss.
     fn note(&mut self, origin: &Outlook) {
-        if !self.away.contains(origin) {
-            self.note_unheard(origin);
-        }
-    }
-
-    /// `origin`'s Server may have gone away unheard: a loss whatever was
-    /// noted before, since nothing heard it answer in between.
-    fn note_unheard(&mut self, origin: &Outlook) {
         self.gone.insert(origin.clone());
-        self.away.insert(origin.clone());
-        self.replaced.remove(origin);
         self.read_since.retain(|session| session.origin != *origin);
-    }
-
-    /// `origin`'s Server answers again, as another instance than the one
-    /// that went where `replaced`.
-    fn answered(&mut self, origin: &Outlook, replaced: bool) {
-        self.away.remove(origin);
-        if replaced {
-            self.replaced.insert(origin.clone());
-        }
     }
 
     fn read_afresh(&mut self, session: &SessionReference) {
@@ -310,8 +283,6 @@ impl Losses {
 
     fn forget(&mut self, origin: &Outlook) {
         self.gone.remove(origin);
-        self.away.remove(origin);
-        self.replaced.remove(origin);
         self.read_since.retain(|session| session.origin != *origin);
     }
 }
@@ -843,22 +814,10 @@ impl Submissions {
 
     /// The Server of `origin` has gone away, stopped or no longer answering:
     /// what this Client holds waiting there may not have outlived it, which
-    /// the next fresh reading of each of its Sessions says. While it is away,
-    /// this is the loss already noted.
+    /// the next fresh reading of each of its Sessions says. Noted once for
+    /// each loss, by whoever knows the Server was not away already.
     pub(crate) fn note_server_gone(&mut self, origin: &Outlook) {
         self.losses.note(origin);
-    }
-
-    /// The Server of `origin` may have gone away unheard, which counts as a
-    /// loss whatever was noted before.
-    pub(crate) fn note_server_gone_unheard(&mut self, origin: &Outlook) {
-        self.losses.note_unheard(origin);
-    }
-
-    /// The Server of `origin` answers again, as another instance than the one
-    /// that went where `replaced`.
-    pub(crate) fn server_answered(&mut self, origin: &Outlook, replaced: bool) {
-        self.losses.answered(origin, replaced);
     }
 
     /// The Server of `origin` answers again as the instance last heard, so
@@ -868,26 +827,22 @@ impl Submissions {
         self.losses.forget(origin);
     }
 
-    /// Whether the Server of `origin` has gone away and not answered since.
-    pub(crate) fn server_away(&self, origin: &Outlook) -> bool {
-        self.losses.away.contains(origin)
-    }
-
     /// `session` was read afresh, and what this Client holds waiting there
     /// has been settled against that reading.
     pub(crate) fn read_afresh(&mut self, session: &SessionReference) {
         self.losses.read_afresh(session);
     }
 
-    /// Whether `session` is one the Server answering now does not hold: this
-    /// machine's own, whose Server went away since the Session was last read
-    /// afresh and answered again as another instance. A Session missing from
-    /// the very Server it was read from was deleted there instead.
-    pub(crate) fn not_held(&self, session: &SessionReference) -> bool {
-        session.origin == Outlook::Local
-            && self.losses.unread_since_loss(session)
-            && self.losses.replaced.contains(&Outlook::Local)
-            && !self.losses.away.contains(&Outlook::Local)
+    /// The Sessions of `origin` this Client follows a Prompt in or awaits a
+    /// withdrawal from.
+    pub(crate) fn sessions_waited_on(&self, origin: &Outlook) -> HashSet<SessionReference> {
+        self.followed
+            .iter()
+            .map(|followed| &followed.session)
+            .chain(self.withdrawing.iter().map(|awaited| &awaited.session))
+            .filter(|session| session.origin == *origin)
+            .cloned()
+            .collect()
     }
 
     /// Lets go of every Prompt followed to `session`, and of every withdrawal

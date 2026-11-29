@@ -29,6 +29,7 @@ use crate::{
 mod composing;
 mod disclosing;
 mod landing;
+mod losing;
 mod selecting;
 mod sequences;
 mod server;
@@ -107,14 +108,9 @@ pub struct ClientModel {
     /// Where the Sessions of every Server the Client reads work: each
     /// Worktree's Checkout State and each Server's path facts.
     checkouts_and_paths: CheckoutsAndPaths,
-    /// The open Session, this machine's own, reported missing while its
-    /// Server was away: judged as that Server answers, since only then is it
-    /// known whether the Server it is missing from is the one it was read
-    /// from.
-    missing_while_away: Option<SessionReference>,
-    /// The route whose attach failed while this machine's own Server, which
-    /// every request goes through, was away: attached again as it answers.
-    reattach_on_answer: Option<SessionReference>,
+    /// The loss of this machine's own Server, where one stands, and what it
+    /// cut off.
+    own_loss: Option<losing::OwnServerLoss>,
 }
 
 impl ClientModel {
@@ -141,8 +137,7 @@ impl ClientModel {
             transcript_generation: 0,
             remotes_followed: HashSet::new(),
             checkouts_and_paths: CheckoutsAndPaths::default(),
-            missing_while_away: None,
-            reattach_on_answer: None,
+            own_loss: None,
         }
     }
 

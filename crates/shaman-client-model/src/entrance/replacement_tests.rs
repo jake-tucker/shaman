@@ -12,8 +12,8 @@
 
 use shaman_protocol::{
     Activity, ActivityId, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId, PromptStatus,
-    SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted, SessionId, SessionRevision,
-    SessionSnapshot, TranscriptItem, TurnStatus, WorkspacePaths,
+    SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted, SessionId, SessionReference,
+    SessionRevision, SessionSnapshot, TranscriptItem, TurnStatus, WorkspacePaths,
 };
 
 use super::*;
@@ -449,10 +449,10 @@ fn a_reopening_the_new_server_does_not_hold_sends_its_reader_to_the_landing() {
     own_server_answers(&mut model, SessionId::new());
     let applied = apply(
         &mut model,
-        ClientEvent::SessionAttachFailed {
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
-            missing: true,
-        },
+            session_not_found: true,
+        }),
     );
 
     assert_eq!(applied.ended, Some(reference));
@@ -476,10 +476,10 @@ fn a_reopening_the_same_server_does_not_hold_says_it_could_not_load() {
     own_server_answers(&mut model, instance);
     let applied = apply(
         &mut model,
-        ClientEvent::SessionAttachFailed {
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "Session not found".to_owned(),
-            missing: true,
-        },
+            session_not_found: true,
+        }),
     );
 
     assert!(applied.ended.is_none());
@@ -501,10 +501,10 @@ fn an_attach_cut_off_with_its_server_is_asked_again_as_a_server_answers() {
     lose_own_server(&mut model);
     apply(
         &mut model,
-        ClientEvent::SessionAttachFailed {
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "connection reset".to_owned(),
-            missing: false,
-        },
+            session_not_found: false,
+        }),
     );
     let applied = own_server_answers(&mut model, SessionId::new());
 
@@ -529,10 +529,10 @@ fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left()
     lose_own_server(&mut model);
     apply(
         &mut model,
-        ClientEvent::SessionAttachFailed {
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
             error: "connection reset".to_owned(),
-            missing: false,
-        },
+            session_not_found: false,
+        }),
     );
     act(
         &mut model,
@@ -544,6 +544,108 @@ fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left()
     let applied = own_server_answers(&mut model, SessionId::new());
 
     assert_eq!(applied.reattach, None);
+}
+
+/// The route `reference` the reader opens, whose attach fails, the Server
+/// saying it holds no such Session.
+fn open_not_found(model: &mut ClientModel, reference: &SessionReference) -> Applied {
+    act(model, ReaderAct::OpenSession(reference.clone()));
+    apply(
+        model,
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
+            error: "Session not found".to_owned(),
+            session_not_found: true,
+        }),
+    )
+}
+
+/// A Session this Client never read from the Server that went is no more
+/// than missing from the one that replaced it: its route stands, saying it
+/// could not load, as any opening that fails does.
+#[test]
+fn a_session_opened_after_a_replacement_that_is_not_found_stands_saying_it_could_not_load() {
+    let mut model = reading(&snapshot(), SessionId::new());
+    replace_own_server(&mut model);
+    let other = model.in_outlook(SessionId::new());
+
+    let applied = open_not_found(&mut model, &other);
+
+    assert!(applied.ended.is_none());
+    assert_eq!(model.open().route(), Some(&other));
+    assert_eq!(
+        model.open().opening_error(),
+        Some("Could not load session: Session not found")
+    );
+}
+
+/// The Session the reader stayed in, once read afresh from the Server that
+/// replaced its own, is judged held: a later opening of it that is not found
+/// says it could not load.
+#[test]
+fn a_session_read_afresh_after_a_replacement_is_judged_held_for_good() {
+    let session = snapshot();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+    replace_own_server(&mut model);
+    let mut read = session.clone();
+    read.revision = SessionRevision(session.revision.0 + 1);
+    land(&mut model, &read);
+    crate::fixtures::open_landing(&mut model);
+
+    let applied = open_not_found(&mut model, &reference);
+
+    assert!(applied.ended.is_none());
+    assert_eq!(model.open().route(), Some(&reference));
+}
+
+/// A Session this Client followed a Prompt in as its Server went, though not
+/// open, was read from that Server: opened after the replacement and not
+/// found, the new Server does not hold it, and the Prompt comes back with
+/// its reader's draft at the Landing.
+#[test]
+fn a_session_followed_as_its_server_went_and_not_found_after_is_not_held() {
+    let session = working();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+    queue(&mut model, &session, "Queued");
+    crate::fixtures::open_landing(&mut model);
+
+    replace_own_server(&mut model);
+    let applied = open_not_found(&mut model, &reference);
+
+    assert_eq!(applied.ended, Some(reference));
+    assert_eq!(
+        model.composer_line(),
+        Some("Session ended because the server now running does not hold it")
+    );
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "Queued");
+}
+
+/// The open Session's own stream, read again of the new Server after it is
+/// heard to answer, says the Session is missing: that lands as the catalog's
+/// news of this machine's Server, and the new Server does not hold it.
+#[test]
+fn a_session_its_own_stream_finds_missing_after_the_new_server_answers_is_not_held() {
+    let session = snapshot();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+    write(&mut model, "half written");
+
+    replace_own_server(&mut model);
+    let applied = catalog(
+        &mut model,
+        &Outlook::Local,
+        ManagedEvent::SessionDeleted(SessionDeleted {
+            session_id: session.session.id,
+        }),
+    );
+
+    assert_eq!(applied.ended, Some(reference));
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "half written");
+    assert_eq!(
+        model.composer_line(),
+        Some("Session ended because the server now running does not hold it")
+    );
 }
 
 /// The reader submits from the Landing with a new Worktree intended: a

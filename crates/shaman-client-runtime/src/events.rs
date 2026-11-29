@@ -155,12 +155,10 @@ pub enum RuntimeEvent {
         reference: SessionReference,
         snapshot: Box<SessionSnapshot>,
     },
-    /// The attach asked for failed, for `error`, its Server saying it does
-    /// not hold the Session where `missing`.
+    /// The attach asked for failed, as `failure` says why.
     SessionAttachFailed {
         reference: SessionReference,
-        error: String,
-        missing: bool,
+        failure: shaman_client_model::session::AttachFailure,
     },
     SessionsListed {
         request: SessionListRequest,

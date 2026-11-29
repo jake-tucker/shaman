@@ -1039,18 +1039,10 @@ impl RunLoop {
                     asks,
                 )?;
             }
-            RuntimeEvent::SessionAttachFailed {
-                reference,
-                error,
-                missing,
-            } => {
+            RuntimeEvent::SessionAttachFailed { reference, failure } => {
                 self.needs_redraw = true;
                 self.apply(
-                    ApplicationEvent::OriginSessionAttachFailed {
-                        reference,
-                        error,
-                        missing,
-                    },
+                    ApplicationEvent::OriginSessionAttachFailed { reference, failure },
                     asks,
                 )?;
             }
@@ -1262,13 +1254,9 @@ impl RunLoop {
             // Connecting resolves the exact launch context on its owning
             // Server before subsequent Workspace filters use its identity;
             // effective settings decide whether the Sidebar opens, and an
-            // open Sidebar asks for the Sessions it lists. A Server answering
-            // again is asked for a Worktree preparation, and the route's
-            // attach, cut off with the one before it.
+            // open Sidebar asks for the Sessions it lists.
             transition @ (ApplicationTransition::Continue
             | ApplicationTransition::SessionEnded
-            | ApplicationTransition::PrepareCheckout { .. }
-            | ApplicationTransition::AttachSession(_)
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }
@@ -1277,6 +1265,12 @@ impl RunLoop {
                 unreachable!("managed events cannot explicitly retry a remote")
             }
             other => unreachable!("managed events issue no other session command: {other:?}"),
+        }
+        // A Server answering asks again what its loss cut off, a Worktree
+        // preparation and the route's attach, beside the transition it
+        // answered, which may have ended the open Session.
+        for again in self.application.take_asked_again() {
+            self.asks_for(again, asks);
         }
         // The transition carries at most one Session command, and the Sidebar
         // can ask to catch up on an event that already produced another one.

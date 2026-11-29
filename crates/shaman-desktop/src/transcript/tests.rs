@@ -748,8 +748,10 @@ fn start_server_after_a_stop_sends_the_reader_to_the_list_where_the_session_is_n
         &mut rt,
         RuntimeEvent::SessionAttachFailed {
             reference,
-            error: "Session not found".to_owned(),
-            missing: true,
+            failure: shaman_client_model::session::AttachFailure {
+                error: "Session not found".to_owned(),
+                session_not_found: true,
+            },
         },
     );
 
@@ -770,6 +772,61 @@ fn start_server_after_a_stop_sends_the_reader_to_the_list_where_the_session_is_n
             .iter()
             .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::EndSubscription))),
         "what the run held of the Session is let go of"
+    );
+}
+
+/// The reopening's attach may answer before the run's Server is heard to answer, as both cross from the run apart:
+/// it is asked again once that Server answers, and judged against it then.
+#[test]
+fn a_reopening_that_fails_before_the_server_answers_is_asked_again_and_judged_then() {
+    let (snapshot, mut rt, _) = reading_at_work();
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+    write(&mut rt, "half written");
+    let not_found = || RuntimeEvent::SessionAttachFailed {
+        reference: reference.clone(),
+        failure: shaman_client_model::session::AttachFailure {
+            error: "Session not found".to_owned(),
+            session_not_found: true,
+        },
+    };
+
+    crate::testing::land(&mut rt, crate::start::StartEvent::Stopped);
+    press(&mut rt, "start-server");
+    let (replier, mut replies) = shaman_client_runtime::replies();
+    crate::testing::land(&mut rt, crate::start::StartEvent::Running(replier));
+    crate::testing::land(
+        &mut rt,
+        crate::testing::server(shaman_client_model::events::ManagedEvent::Connecting),
+    );
+    asked(&mut replies);
+    hand(&mut rt, not_found());
+    assert_eq!(
+        rt.state.model.open().route(),
+        Some(&reference),
+        "not judged before it is known which Server answers"
+    );
+
+    crate::testing::land(&mut rt, crate::testing::answered_as(uuid::Uuid::new_v4()));
+    crate::testing::land(
+        &mut rt,
+        crate::testing::settings(shaman_protocol::AppearanceMode::System),
+    );
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::Attach(asked)) if *asked == reference
+        )),
+        "the attach is asked again of the Server that answered"
+    );
+    hand(&mut rt, not_found());
+
+    assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
+    assert_eq!(
+        rt.state
+            .model
+            .drafts()
+            .text(&shaman_client_model::draft::DraftKey::Landing),
+        "half written"
     );
 }
 

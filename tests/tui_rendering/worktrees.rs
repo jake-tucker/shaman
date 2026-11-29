@@ -2645,15 +2645,19 @@ fn server_replacement_asks_the_same_worktree_preparation_again_by_itself() {
     };
 
     crate::tui_rendering::support::own_server_stops_answering(&mut app);
-    let ApplicationTransition::PrepareCheckout {
-        request: retry,
-        attempt_id,
-        prompt_id,
-    } = app
-        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            layout.health(uuid::Uuid::new_v4(), 43_424),
-        )))
-        .unwrap()
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+        layout.health(uuid::Uuid::new_v4(), 43_424),
+    )))
+    .unwrap();
+    let asked: [ApplicationTransition; 1] =
+        app.take_asked_again().try_into().expect("one ask again");
+    let [
+        ApplicationTransition::PrepareCheckout {
+            request: retry,
+            attempt_id,
+            prompt_id,
+        },
+    ] = asked
     else {
         panic!("the replaced server is asked for the preparation again")
     };
@@ -2685,6 +2689,55 @@ fn server_replacement_asks_the_same_worktree_preparation_again_by_itself() {
     };
     assert_eq!(create.preparation_id, Some(request.id));
     assert_eq!(create.prompt.text, "Original draft");
+}
+
+/// The reader submits with a new Worktree intended, then opens another local
+/// Session while the preparation runs; a replacement that does not hold that
+/// Session ends it as the new Server answers, and the preparation, cut off
+/// with the old one, is asked again beside that end all the same.
+#[test]
+fn a_preparation_is_asked_again_when_the_same_answer_ends_the_open_session() {
+    let layout = Layout::new();
+    let mut app = layout.app();
+    choose_new(&mut app, &layout);
+    type_terminal_text(&mut app, "Original draft");
+    let ApplicationTransition::PrepareCheckout { request, .. } = key(&mut app, KeyCode::Enter)
+    else {
+        panic!("prepare")
+    };
+    let other = crate::tui_rendering::support::navigable_session_snapshot(
+        SessionId::new(),
+        &layout.root,
+        1,
+    );
+    app.handle_event(ApplicationEvent::SessionAttached(other))
+        .expect("open another session while the worktree is prepared");
+
+    crate::tui_rendering::support::own_server_stops_answering(&mut app);
+    app.handle_event(ApplicationEvent::Managed(
+        ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
+            workspace_paths: WorkspacePaths::default(),
+            revision: SessionCatalogRevision::INITIAL,
+            session_ids: Vec::new(),
+            checkout_states: Vec::new(),
+        }),
+    ))
+    .expect("the new server's catalog holds none of the sessions");
+    let transition = app
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+            layout.health(uuid::Uuid::new_v4(), 43_424),
+        )))
+        .unwrap();
+
+    assert_eq!(transition, ApplicationTransition::SessionEnded);
+    let asked = app.take_asked_again();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [ApplicationTransition::PrepareCheckout { request: retry, .. }] if *retry == request
+        ),
+        "{asked:?}"
+    );
 }
 
 /// What the Worktree Selector's box holds, without the Landing beneath it.

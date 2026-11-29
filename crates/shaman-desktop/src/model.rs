@@ -104,8 +104,9 @@ impl Window {
         self.model.note_own_server_lost();
     }
 
-    /// Notes that the reader asked for a start, as "Start server" after a Manual stop and "Try again" do: the Server
-    /// the next run attaches to is one this window asked for, whose answering tells the reader of no restart.
+    /// Notes that a start of this window's launched a Server, as "Start server" after a Manual stop and "Try again" may:
+    /// the Server the next run attaches to is one this window asked for, whose answering tells the reader of no
+    /// restart.
     pub(crate) fn note_new_instance_asked(&mut self) {
         self.model.note_new_instance_asked();
     }

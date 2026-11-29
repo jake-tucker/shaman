@@ -388,3 +388,41 @@ fn the_landing_has_no_session_to_ask() {
         "{shown}"
     );
 }
+
+/// The open Session the Server that replaced this machine's own does not
+/// hold ends as that Server answers, its catalog having said so first: the
+/// overlay open over it goes with it, rather than standing over the Landing.
+#[test]
+fn a_session_the_new_server_does_not_hold_takes_its_overlay_with_it() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    crate::tui_rendering::support::own_server_answers_as(&mut application, Uuid::new_v4());
+    let session_id = enter_idle_session(&mut application, workspace.path(), None);
+    let request_id = ask(&mut application, session_id);
+    answer(&mut application, request_id, Ok(breakdown()));
+    assert!(screen(&application).contains(" Context "));
+
+    crate::tui_rendering::support::own_server_stops_answering(&mut application);
+    application
+        .handle_event(ApplicationEvent::Managed(
+            shaman::managed_client::ManagedEvent::SessionCatalogReconciled(
+                shaman::protocol::SessionCatalogSnapshot {
+                    workspace_paths: shaman::protocol::WorkspacePaths::default(),
+                    revision: shaman::protocol::SessionCatalogRevision::INITIAL,
+                    session_ids: Vec::new(),
+                    checkout_states: Vec::new(),
+                },
+            ),
+        ))
+        .expect("the new server's catalog holds none of the sessions");
+    let transition =
+        crate::tui_rendering::support::own_server_answers_as(&mut application, Uuid::new_v4());
+
+    assert_eq!(transition, ApplicationTransition::SessionEnded);
+    let shown = screen(&application);
+    assert!(!shown.contains(" Context "), "{shown}");
+    assert!(
+        shown.contains("Session ended because the server now running does not hold it"),
+        "{shown}"
+    );
+}

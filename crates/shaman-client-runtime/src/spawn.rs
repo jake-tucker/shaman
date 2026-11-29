@@ -158,9 +158,7 @@ pub(crate) enum ListingOrAttach {
     AttachFailed {
         reference: SessionReference,
         operation: AttachOperationId,
-        error: String,
-        /// Whether the Server said it does not hold the Session.
-        missing: bool,
+        failure: shaman_client_model::session::AttachFailure,
     },
 }
 
@@ -702,11 +700,14 @@ pub(crate) fn spawn_session_attach(
         .unwrap_or_else(|error| ListingOrAttach::AttachFailed {
             reference,
             operation,
-            missing: error
-                .chain()
-                .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
-                .any(|cause| cause.deleted_session().is_some()),
-            error: error.to_string(),
+            failure: shaman_client_model::session::AttachFailure {
+                // The Server says it holds no Session by this id.
+                session_not_found: error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
+                    .any(|cause| cause.deleted_session().is_some()),
+                error: error.to_string(),
+            },
         });
         let _ = arrivals.send(Arrival::Picker(result));
     })

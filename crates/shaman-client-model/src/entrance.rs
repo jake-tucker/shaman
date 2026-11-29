@@ -90,9 +90,8 @@ pub enum ClientEvent {
         snapshot: Box<SessionSnapshot>,
         moment: Moment,
     },
-    /// The route's Session could not be attached, for `error`, its Server
-    /// saying it does not hold the Session where `missing`.
-    SessionAttachFailed { error: String, missing: bool },
+    /// The route's Session could not be attached, as `0` says why.
+    SessionAttachFailed(crate::session::AttachFailure),
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -525,8 +524,8 @@ impl ClientModel {
                     ..Applied::landed(taken)
                 }
             }
-            ClientEvent::SessionAttachFailed { error, missing } => {
-                let (ended, released) = self.take_attach_failure(&error, missing);
+            ClientEvent::SessionAttachFailed(failure) => {
+                let (ended, released) = self.take_attach_failure(&failure);
                 Applied {
                     ended,
                     released,

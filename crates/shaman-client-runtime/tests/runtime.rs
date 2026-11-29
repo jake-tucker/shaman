@@ -453,6 +453,41 @@ async fn a_client_stays_in_its_session_when_its_server_is_replaced() {
     client.stop().await;
 }
 
+/// An attach of a Session the Server does not hold fails saying so, which is
+/// what lets the model tell a Session no Server holds from an attach that
+/// merely failed; the route stands, saying it could not load.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attach_of_a_session_its_server_does_not_hold_says_it_was_not_found() {
+    let server = TestServer::start("runtime-not-found").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let client = TestClient::start(server.connect().await, &workspace(&holder));
+    let reference = shaman_protocol::SessionReference::new(
+        shaman_protocol::Outlook::Local,
+        shaman_protocol::SessionId::new(),
+    );
+
+    let opened = reference.clone();
+    client.act(move |held| held.open_reference(opened)).await;
+    let failure = client
+        .until("the attach fails", |held| {
+            held.attach_failures.first().cloned()
+        })
+        .await;
+
+    assert!(failure.session_not_found, "{failure:?}");
+    let (route, error) = client
+        .read(|held| {
+            (
+                held.model.open().route().cloned(),
+                held.model.open().opening_error().map(str::to_owned),
+            )
+        })
+        .await;
+    assert_eq!(route, Some(reference));
+    assert!(error.is_some_and(|error| error.starts_with("Could not load session")));
+    client.stop().await;
+}
+
 /// What the Client wants kept reaches the runtime on its replies: while it
 /// looks at something that moves of its own accord it is handed a tick each
 /// period, and once it no longer does, none.
