@@ -62,8 +62,10 @@ impl ClientModel {
 
     /// What the composer's one button stands for and whether it can be
     /// pressed. With nothing typed it is Stop wherever there is something to
-    /// interrupt, as Esc is; otherwise it is what Return does with the draft:
-    /// it steers where a Turn is at work, and is sent otherwise. It cannot be
+    /// interrupt, as Esc is, and Retry where the Provisional Session was
+    /// refused, since Return asks for it again with the same Prompt; otherwise
+    /// it is what Return does with the draft: it steers where a Turn is at
+    /// work, and is sent otherwise. It cannot be
     /// pressed where a submission would send nothing: the Session in view is
     /// on its way or failed to open, is a Subagent's, or a Prompt is already
     /// on its way unanswered.
@@ -74,6 +76,12 @@ impl ClientModel {
                 act: ComposerAct::Stop {
                     armed: self.interrupt_armed(),
                 },
+                enabled: true,
+            };
+        }
+        if !typed && self.provisional().is_some_and(ProvisionalSession::refused) {
+            return ComposerButton {
+                act: ComposerAct::Retry,
                 enabled: true,
             };
         }

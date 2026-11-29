@@ -180,6 +180,9 @@ fn button(window: &Window, kit: &Kit) -> El {
                 })
                 .on_press(Window::stop)
         }
+        ComposerAct::Retry => Button::new("Try again")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
         ComposerAct::Steer => Button::new(STEER)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),

@@ -4,6 +4,7 @@
 use shaman_protocol::{PromptDelivery, SessionTimestamp, TurnStatus};
 
 use crate::{
+    draft::DraftKey,
     entrance::ReaderAct,
     fixtures::{act, model, moment, open_on, snapshot, start, submit, turn, write},
     keys::{ComposerAct, ComposerButton, INTERRUPT_CONFIRMATION_TIMEOUT},
@@ -76,6 +77,56 @@ fn the_button_cannot_be_pressed_where_a_submission_would_send_nothing() {
     submit(&mut model, PromptDelivery::Steer);
     write(&mut model, "second");
     assert!(!model.composer_button(false).enabled);
+}
+
+#[test]
+fn a_provisional_session_is_stopped_and_once_refused_is_tried_again_with_nothing_typed() {
+    let mut model = model();
+    write(&mut model, "begin here");
+    let applied = submit(&mut model, PromptDelivery::Steer);
+    let prompt = match applied.transition {
+        crate::entrance::ClientTransition::CreateSession(request) => request.prompt,
+        other => panic!("expected a creation, got {other:?}"),
+    };
+    assert_eq!(
+        model.composer_button(false),
+        button(ComposerAct::Stop { armed: false }),
+        "a claim on its way is stopped"
+    );
+    write(&mut model, "meanwhile");
+    assert_eq!(
+        model.composer_button(false),
+        ComposerButton {
+            act: ComposerAct::Send,
+            enabled: false
+        },
+        "a draft written to it waits"
+    );
+    model.drafts_mut().draft_mut(DraftKey::Landing).clear();
+
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionCreationFailed {
+            prompt_id: prompt.id,
+            code: None,
+            error: "no room".to_owned(),
+        },
+    );
+    assert_eq!(model.composer_button(false), button(ComposerAct::Retry));
+    write(&mut model, "another");
+    assert_eq!(
+        model.composer_button(false),
+        button(ComposerAct::Send),
+        "what is typed goes in its place"
+    );
+}
+
+#[test]
+fn a_refused_creation_is_said_in_the_models_words() {
+    assert_eq!(
+        crate::submission::creation_refused("no room"),
+        "Could not create session: no room"
+    );
 }
 
 #[test]

@@ -740,7 +740,7 @@ enum OutlookTurn {
 
 pub(super) use shaman_client_model::{
     keys::ComposerMode,
-    submission::{ClaimState, ProvisionalSessionPhase, QueuedPrompt},
+    submission::{ClaimState, QueuedPrompt},
 };
 
 impl Default for TuiState {

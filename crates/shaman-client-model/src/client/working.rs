@@ -6,10 +6,13 @@ use super::ClientModel;
 use crate::working::WorkingIndicator;
 
 impl ClientModel {
-    /// What the open Session's Working Indicator says, where it has one.
+    /// What the open Session's, or the Provisional Session's, Working
+    /// Indicator says, where it has one.
     pub fn working_indicator(&self) -> Option<WorkingIndicator> {
-        let reference = self.open.reference()?;
-        WorkingIndicator::of(self.open.snapshot()?, self.is_moving(reference))
+        if let Some(reference) = self.open.reference() {
+            return WorkingIndicator::of(self.open.snapshot()?, self.is_moving(reference));
+        }
+        WorkingIndicator::provisional(self.provisional()?)
     }
 
     /// Whether a running command or Tool Call the reader can see in the open

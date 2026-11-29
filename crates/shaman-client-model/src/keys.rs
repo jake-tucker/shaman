@@ -76,6 +76,9 @@ pub enum ComposerAct {
     /// Nothing is typed and there is something to interrupt; `armed` once the
     /// interrupt's first press stands.
     Stop { armed: bool },
+    /// Nothing is typed and the Session the Landing's Prompt asked for was
+    /// refused: Return asks for it again with the same Prompt.
+    Retry,
 }
 
 /// The composer's one button: what it stands for, and whether it can be

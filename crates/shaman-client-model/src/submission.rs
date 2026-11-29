@@ -115,6 +115,13 @@ pub enum ClaimState {
     Refused { error: String },
 }
 
+/// What a Provisional Session whose creation its Server refused says where
+/// its Working Indicator was, `error` being the Server's reason; each Client
+/// says after it how to retry in its own keys.
+pub fn creation_refused(error: &str) -> String {
+    format!("Could not create session: {error}")
+}
+
 /// What a Provisional Session that is still claimed waits on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProvisionalSessionPhase {

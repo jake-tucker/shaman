@@ -8,6 +8,8 @@ use shaman_protocol::{
     WatchSummary,
 };
 
+use crate::submission::{ClaimState, ProvisionalSession, ProvisionalSessionPhase};
+
 /// Which kind of work a Working Indicator stands for.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum WorkingState {
@@ -96,6 +98,27 @@ impl WorkingIndicator {
                 .then(|| watching_subject(&snapshot.watches))
                 .flatten(),
             model,
+        })
+    }
+
+    /// What a Provisional Session's Working Indicator says while its claim is
+    /// on its way: Creating worktree while a Worktree is being made, and
+    /// Working while the Server is being asked for the Session. None once
+    /// refused (a refusal stands in its place), and with no elapsed time,
+    /// since only the Server knows when Working began.
+    pub fn provisional(claim: &ProvisionalSession) -> Option<Self> {
+        let ClaimState::Claimed { .. } = claim.state() else {
+            return None;
+        };
+        let state = match claim.phase() {
+            ProvisionalSessionPhase::PreparingWorktree => WorkingState::CreatingWorktree,
+            ProvisionalSessionPhase::CreatingSession => WorkingState::Working,
+        };
+        Some(Self {
+            state,
+            since: None,
+            watching: None,
+            model: None,
         })
     }
 
@@ -258,6 +281,64 @@ mod tests {
             (moving.state.label(), moving.since, moving.working_model()),
             ("Moving session", None, None)
         );
+    }
+
+    #[test]
+    fn a_provisional_session_says_creating_worktree_or_working_with_no_elapsed_time() {
+        let mut model = fixtures::model();
+        fixtures::write(&mut model, "begin here");
+        let applied = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
+        let prompt_id = match applied.transition {
+            crate::entrance::ClientTransition::CreateSession(request) => request.prompt.id,
+            other => panic!("expected a creation, got {other:?}"),
+        };
+        let working = model.working_indicator().expect("provisional indicator");
+        assert_eq!(working.state, WorkingState::Working);
+        assert_eq!(working.state.label(), "Working");
+        assert_eq!(working.since, None);
+        assert_eq!(working.working_model(), None);
+
+        // Once refused, no indicator stands.
+        fixtures::apply(
+            &mut model,
+            crate::entrance::ClientEvent::SessionCreationFailed {
+                prompt_id,
+                code: None,
+                error: "no room".to_owned(),
+            },
+        );
+        assert_eq!(model.working_indicator(), None);
+
+        // While a Worktree is being prepared for the claim, it says Creating worktree.
+        let mut preparing = fixtures::model();
+        fixtures::write(&mut preparing, "begin in worktree");
+        let landing = crate::submission::LandingPlace {
+            new_worktree: Some(fixtures::intent()),
+            ..fixtures::landing()
+        };
+        fixtures::act(
+            &mut preparing,
+            crate::entrance::ReaderAct::Submit {
+                delivery: shaman_protocol::PromptDelivery::Steer,
+                landing,
+            },
+        );
+        let creating = preparing
+            .working_indicator()
+            .expect("creating worktree indicator");
+        assert_eq!(creating.state, WorkingState::CreatingWorktree);
+        assert_eq!(creating.state.label(), "Creating worktree");
+        assert_eq!(creating.since, None);
+
+        // Waiting on Subagents: a settled Session still working on them says so with no Model.
+        let mut subagents = fixtures::snapshot();
+        subagents.session.status = SessionStatus::Idle;
+        subagents.session.working_since = Some(SessionTimestamp(5_000));
+        let waiting = WorkingIndicator::of(&subagents, false).expect("waiting for subagents");
+        assert_eq!(waiting.state, WorkingState::WaitingForSubagents);
+        assert_eq!(waiting.state.label(), "Waiting for subagents");
+        assert_eq!(waiting.since, Some(SessionTimestamp(5_000)));
+        assert_eq!(waiting.working_model(), None);
     }
 
     #[test]

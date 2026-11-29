@@ -7190,26 +7190,26 @@ fn render_provisional_session(
         .expect("a provisional session projects the prompt it stands for");
     let tail = match claim.state() {
         ClaimState::Refused { error } => SessionTail::Refused(format!(
-            "Could not create session: {error} · Enter to retry, or type a new prompt"
+            "{} · Enter to retry, or type a new prompt",
+            shaman_client_model::submission::creation_refused(error)
         )),
-        ClaimState::Claimed { interrupt_intent } => SessionTail::Working {
-            state: match claim.phase() {
-                super::state::ProvisionalSessionPhase::PreparingWorktree => {
-                    WorkingState::CreatingWorktree
-                }
-                super::state::ProvisionalSessionPhase::CreatingSession => WorkingState::Working,
-            },
-            working_since: None,
-            model: None,
-            // An interrupt the reader has already confirmed says so until the
-            // Session it is waiting for arrives to take it.
-            interrupt: Some(if *interrupt_intent {
-                WorkingIndicatorInterrupt::Requested
-            } else {
-                interrupt_guidance(state)
-            }),
-            watching: None,
-        },
+        ClaimState::Claimed { interrupt_intent } => {
+            let indicator = WorkingIndicator::provisional(claim)
+                .expect("a claimed Provisional Session carries a Working Indicator");
+            SessionTail::Working {
+                state: indicator.state,
+                working_since: indicator.since,
+                model: indicator.model,
+                // An interrupt the reader has already confirmed says so until the
+                // Session it is waiting for arrives to take it.
+                interrupt: Some(if *interrupt_intent {
+                    WorkingIndicatorInterrupt::Requested
+                } else {
+                    interrupt_guidance(state)
+                }),
+                watching: indicator.watching,
+            }
+        }
     };
     render_session_surface(
         frame,
