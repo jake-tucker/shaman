@@ -386,6 +386,8 @@ mod tests {
             "notice-strip-action",
             "notice-strip-shell-fallback",
             "notice-strip-shell-failed",
+            "notice-strip-pairing-ended",
+            "notice-strip-remote-incompatible",
         ] {
             let Opened { mut rt, .. } = Opening::new().open();
             pose(&mut rt, scene);

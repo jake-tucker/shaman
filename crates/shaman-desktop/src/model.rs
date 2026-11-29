@@ -37,7 +37,7 @@ use shaman_client_model::{
     landing::ResolvedCheckout,
     listing::{SessionListSurface, listed_context},
     notifications::NotificationChange,
-    remotes::{RemoteRenames, RemotesChanged},
+    remotes::{OutlookLeftRemote, RemoteRenames, RemotesChanged},
     sidebar::{SidebarListingScope, shelves::SETTLED_SHELF_OPENING},
 };
 use shaman_client_runtime::{
@@ -250,6 +250,7 @@ impl Window {
             Event::Thumbnail { .. } | Event::Own(()) => return Vec::new(),
         };
         let mut catalog_was_unreachable: Option<Outlook> = None;
+        let mut remote_failed_origin: Option<Outlook> = None;
         let event = match event {
             RuntimeEvent::Lifecycle(event) => return self.take_lifecycle(tx, event),
             RuntimeEvent::SessionStreamEnded => {
@@ -407,8 +408,17 @@ impl Window {
                 if self.model.connection().is_unreachable(&origin) {
                     catalog_was_unreachable = Some(origin.clone());
                 }
+                if matches!(event, ManagedEvent::RemoteFailed { .. }) {
+                    remote_failed_origin = Some(origin.clone());
+                }
                 self.take_sidebar_catalog_event(&origin, &event);
                 RuntimeEvent::Catalog { origin, event }
+            }
+            RuntimeEvent::SessionStreamFailed { origin, event } => {
+                if matches!(event, ManagedEvent::RemoteFailed { .. }) {
+                    remote_failed_origin = Some(origin.clone());
+                }
+                RuntimeEvent::SessionStreamFailed { origin, event }
             }
             event => event,
         };
@@ -417,7 +427,8 @@ impl Window {
         let Ok(event) = taking::model_event(event, self.window_moment()) else {
             return Vec::new();
         };
-        let applied = self.apply(event);
+        let mut applied = self.apply(event);
+        let outlook_left_remote = applied.outlook_left_remote.take();
         if applied.edited_prompt {
             self.hand_draft_over(crate::composer::Caret::End);
             if !self.overlay_open()
@@ -435,6 +446,11 @@ impl Window {
             }
         }
         let mut asks = owed::owed(applied);
+        if let Some(left_remote) = outlook_left_remote {
+            self.finish_leaving_remote_to_local(tx, &left_remote, &mut asks);
+        } else if let Some(origin) = remote_failed_origin {
+            self.cleanup_desktop_remote_origin(&origin);
+        }
         if let Some(origin) = catalog_was_unreachable
             && !self.model.connection().is_unreachable(&origin)
         {
@@ -451,7 +467,10 @@ impl Window {
             && !asks.iter().any(|ask| {
                 matches!(
                     ask,
-                    Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins { .. })
+                    Ask::Runtime(
+                        RuntimeRequest::ReconcileCatalogOrigins { .. }
+                            | RuntimeRequest::TurnOutlook { .. }
+                    )
                 )
             })
         {
@@ -502,6 +521,7 @@ impl Window {
                 Err(_) => unreachable!("the model takes every lifecycle event"),
             };
         let remotes_changed = applied.remotes.take();
+        let outlook_left_remote = applied.outlook_left_remote.take();
         // The window opens under its Server's Settings as they first arrive.
         if !had_settings && self.model.settings_received() {
             self.take_opening();
@@ -518,11 +538,115 @@ impl Window {
         }
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {
-            self.finish_remotes_changed(changed, &before_origins, &mut asks);
+            self.finish_remotes_changed(
+                tx,
+                changed,
+                outlook_left_remote,
+                &before_origins,
+                &mut asks,
+            );
         }
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
         asks
+    }
+
+    /// Clears desktop-only UI state referencing `origin` once that Remote has
+    /// been removed, revoked, or marked incompatible.
+    fn cleanup_desktop_remote_origin(&mut self, origin: &Outlook) {
+        if self
+            .sidebar
+            .resting_on
+            .as_ref()
+            .is_some_and(|reference| reference.origin == *origin)
+        {
+            self.sidebar.resting_on = None;
+        }
+        if self
+            .sidebar
+            .highlighted
+            .as_ref()
+            .is_some_and(|reference| reference.origin == *origin)
+        {
+            self.sidebar.highlighted = None;
+        }
+        if self
+            .sidebar
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.session.origin == *origin)
+        {
+            self.sidebar.menu = None;
+        }
+        if self
+            .sidebar
+            .unreachable_menu
+            .as_ref()
+            .is_some_and(|menu| menu.origin == *origin)
+        {
+            self.sidebar.unreachable_menu = None;
+        }
+        self.resolution.remove_deferred_remote(origin);
+        if self
+            .composing
+            .as_ref()
+            .is_some_and(|key| matches!(key, DraftKey::Session(r) if r.origin == *origin))
+        {
+            self.composing = None;
+        }
+    }
+
+    /// Completes leaving a Remote for this machine's Landing after the model
+    /// closed any open Session, moved its draft to the Landing, turned the
+    /// Outlook to `Outlook::Local`, and raised the Notice for the strip: shuts
+    /// any standing overlays, pickers, menus, and palette, clears the composer
+    /// line so the Notice stands in the strip alone, reconciles Sidebar and
+    /// Landing surfaces, and returns focus to the Landing's composer.
+    fn finish_leaving_remote_to_local(
+        &mut self,
+        tx: &mut Tx,
+        left: &OutlookLeftRemote,
+        asks: &mut Vec<Ask>,
+    ) {
+        self.cleanup_desktop_remote_origin(&left.origin);
+        self.withdrawn_on_focus = None;
+        self.leave_aside();
+        self.approval_focused = None;
+        self.approval_arming = None;
+        self.armed = None;
+        self.queue.focused = false;
+        self.subagent_focus = crate::subagent::SubagentFocus::default();
+        if self.model.command_palette().is_open() {
+            self.palette.return_to = None;
+            self.palette.search.focused = false;
+            self.palette.search = rune::TextEdit::new("");
+            self.model.command_palette_mut().close();
+        }
+        self.sidebar.choosing_scope = false;
+        self.sidebar.menu = None;
+        self.sidebar.unreachable_menu = None;
+        self.sidebar.resting_on = None;
+        self.sidebar.search.focused = false;
+        // The desktop app states the cause in the notice strip, not duplicated
+        // on the composer line.
+        self.model.clear_composer_line();
+        self.finish_turning_outlook_surfaces(
+            Outlook::Local,
+            (
+                Workspace::directory(PathBuf::from(".")),
+                Some(PathBuf::from(".")),
+            ),
+            None,
+            OutlookScopeUpdate::RemovedRemoteToLocal,
+        );
+        asks.push(owed::turning(self.catalog_origins()));
+        asks.push(self.resolve_outlook_landing(Outlook::Local));
+        self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
+        self.synced_surface = None;
+        if !self.reconnect_overlay_open() && !self.restart_dialog_open() {
+            self.composer.focused = true;
+            tx.focus_when_shown("composer", false);
+        }
     }
 
     /// Carries a pushed `ManagedEvent::Remotes` update across desktop-only state and queues the catalog and listing
@@ -531,58 +655,20 @@ impl Window {
     /// Remote, and joins newly gained Remotes into Everywhere.
     fn finish_remotes_changed(
         &mut self,
+        tx: &mut Tx,
         changed: RemotesChanged,
+        outlook_left_remote: Option<OutlookLeftRemote>,
         before_origins: &HashSet<Outlook>,
         asks: &mut Vec<Ask>,
     ) {
         for name in &changed.removed {
-            let origin = Outlook::Remote(name.clone());
-            if self
-                .sidebar
-                .resting_on
-                .as_ref()
-                .is_some_and(|reference| reference.origin == origin)
-            {
-                self.sidebar.resting_on = None;
-            }
-            if self
-                .sidebar
-                .menu
-                .as_ref()
-                .is_some_and(|menu| menu.session.origin == origin)
-            {
-                self.sidebar.menu = None;
-            }
-            if self
-                .sidebar
-                .unreachable_menu
-                .as_ref()
-                .is_some_and(|menu| menu.origin == origin)
-            {
-                self.sidebar.unreachable_menu = None;
-            }
-            self.resolution.remove_deferred_remote(&origin);
-            if self
-                .composing
-                .as_ref()
-                .is_some_and(|key| matches!(key, DraftKey::Session(r) if r.origin == origin))
-            {
-                self.composing = None;
-            }
+            self.cleanup_desktop_remote_origin(&Outlook::Remote(name.clone()));
         }
-        if changed.outlook_removed.is_some() {
-            self.leave_aside();
-            self.finish_turning_outlook_surfaces(
-                Outlook::Local,
-                (
-                    Workspace::directory(PathBuf::from(".")),
-                    Some(PathBuf::from(".")),
-                ),
-                None,
-                OutlookScopeUpdate::RemovedRemoteToLocal,
-            );
-            asks.push(owed::turning(self.catalog_origins()));
-            asks.push(self.resolve_outlook_landing(Outlook::Local));
+        for (name, _) in &changed.status_failed {
+            self.cleanup_desktop_remote_origin(&Outlook::Remote(name.clone()));
+        }
+        if let Some(left_remote) = outlook_left_remote {
+            self.finish_leaving_remote_to_local(tx, &left_remote, asks);
         }
         let renames = RemoteRenames::from_renamed(&changed.renamed);
         if !renames.is_empty() {

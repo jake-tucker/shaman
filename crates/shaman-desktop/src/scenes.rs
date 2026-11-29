@@ -745,6 +745,66 @@ pub(crate) const SCENES: &[Scene] = &[
             cause: crate::shell_env::ShellEnvCause::ShellNotSupported(Some("nushell".to_owned())),
         });
     }),
+    // Left for this machine's Landing after a Remote removed this machine, with the Session's draft moved home.
+    ("notice-strip-pairing-ended", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        fixtures::turned(w, studio.clone());
+        let session = fixtures::session();
+        let snap = fixtures::snapshot(&session, "Deploy check");
+        let reference = shaman_protocol::SessionReference::new(studio.clone(), session.id);
+        fixtures::open(w, snap);
+        w.model
+            .drafts_mut()
+            .draft_mut(shaman_client_model::draft::DraftKey::Session(reference))
+            .replace(0..0, "Draft carried home from studio");
+        let _ = w.apply(ClientEvent::Catalog {
+            origin: studio,
+            event: Box::new(shaman_client_model::events::ManagedEvent::RemoteFailed {
+                status: shaman_protocol::RemoteStatus::Revoked,
+                message: "Remote revoked this pairing".to_owned(),
+            }),
+            moment: crate::model::moment(),
+        });
+        w.model.clear_composer_line();
+        w.show_draft();
+    }),
+    // Left for this machine's Landing because a Remote runs an older Shaman (its Pairing still stands).
+    ("notice-strip-remote-incompatible", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        fixtures::turned(w, studio.clone());
+        let _ = w.apply(ClientEvent::Catalog {
+            origin: studio,
+            event: Box::new(shaman_client_model::events::ManagedEvent::RemoteFailed {
+                status: shaman_protocol::RemoteStatus::Behind,
+                message: "Remote runs an older Shaman".to_owned(),
+            }),
+            moment: crate::model::moment(),
+        });
+        w.model.clear_composer_line();
+        w.show_draft();
+    }),
     // "Restart server" confirmation dialog (idle) with working Sessions that will be interrupted.
     ("restart-confirm", |w| {
         working(w, Platform::current());

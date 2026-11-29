@@ -44,6 +44,8 @@ mod model;
 mod notice_strip;
 mod notifications;
 mod os;
+#[cfg(test)]
+mod pairing_ended_tests;
 mod palette;
 mod pickers;
 mod platform;
