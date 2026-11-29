@@ -1064,7 +1064,6 @@ impl TuiState {
         let Some(reference) = &applied.ended else {
             return false;
         };
-        self.questionnaires.discard_session(reference);
         self.session_ended(reference);
         true
     }
@@ -2301,7 +2300,6 @@ impl TuiState {
         // missing while it was away, as a deletion or a reconciled catalog
         // ends one at once.
         if let Some(reference) = &applied.ended {
-            self.questionnaires.discard_session(reference);
             self.session_ended(reference);
         }
         // What the event says of this machine's own Server's life, and of the
@@ -2632,9 +2630,10 @@ impl TuiState {
     }
 
     /// What the TUI gives up as the model ends the open Session `reference`,
-    /// deleted or not held by the Server now running: the interaction kept
-    /// for it, and what its own surfaces held of the route.
+    /// deleted or not held by the Server now running: the Questionnaires and
+    /// interaction kept for it, and what its own surfaces held of the route.
     fn session_ended(&mut self, reference: &SessionReference) {
+        self.questionnaires.discard_session(reference);
         self.session_interactions.remove(reference);
         self.forget_route_resolutions();
         self.opening_led = None;
@@ -3979,8 +3978,7 @@ pub enum ApplicationEvent {
         error: String,
     },
     SessionAttachFailed(String),
-    /// The attach of `reference` failed, for `error`, its Server saying it
-    /// does not hold the Session where `missing`.
+    /// The attach of `reference` failed, as `failure` says why.
     OriginSessionAttachFailed {
         reference: SessionReference,
         failure: AttachFailure,

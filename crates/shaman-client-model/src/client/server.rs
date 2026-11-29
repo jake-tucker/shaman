@@ -11,11 +11,10 @@ use super::ClientModel;
 use crate::{
     connection::Lifecycle,
     draft::DraftKey,
-    entrance::{Applied, ClientTransition},
+    entrance::{Applied, ClientTransition, Ending},
     events::ManagedEvent,
     session::AttachFailure,
     sidebar::SidebarListingScope,
-    submission::ProvisionalSession,
 };
 
 /// The words the composer line says where the open Session is one the Server
@@ -176,13 +175,13 @@ impl ClientModel {
                 news.diagnostics = Some(self.take_settings(snapshot.clone()));
             }
             ManagedEvent::SessionDeleted(deleted) => {
-                (news.ended, news.released) = self.session_missing(deleted.session_id);
+                news.take_ending(self.session_missing(deleted.session_id));
             }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 if let Some(session_id) = self.open.projection().map(|open| open.session_id())
                     && !snapshot.session_ids.contains(&session_id)
                 {
-                    (news.ended, news.released) = self.session_missing(session_id);
+                    news.take_ending(self.session_missing(session_id));
                 }
             }
             _ => {}
@@ -210,7 +209,7 @@ impl ClientModel {
             .missing
             .filter(|missing| self.open.reference() == Some(missing))
         {
-            (news.ended, news.released) = self.judge_missing(reference);
+            news.take_ending(self.judge_missing(reference));
         }
         news.reattach = owed
             .reattach
@@ -267,12 +266,9 @@ impl ClientModel {
     /// asked again as it answers; where the Session is one the Server now
     /// answering does not hold, its reader goes to the Landing with their
     /// draft; and otherwise the route stands, saying why it could not load.
-    pub(crate) fn take_attach_failure(
-        &mut self,
-        failure: &AttachFailure,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    pub(crate) fn take_attach_failure(&mut self, failure: &AttachFailure) -> Ending {
         let Some(route) = self.open.route().cloned() else {
-            return (None, None);
+            return Ending::default();
         };
         if self.own_server_away() {
             self.reattach_on_answer(route);
@@ -281,28 +277,25 @@ impl ClientModel {
             return self.session_not_held(route);
         }
         self.fail_opening(&failure.error);
-        (None, None)
+        Ending::default()
     }
 
     /// The open Session, where it is `session_id` on the Server the Outlook
     /// is turned toward, is not held there. One of this machine's own
     /// reported so while its Server is away is judged as that Server
     /// answers; any other is judged now.
-    fn session_missing(
-        &mut self,
-        session_id: shaman_protocol::SessionId,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    fn session_missing(&mut self, session_id: shaman_protocol::SessionId) -> Ending {
         let Some(reference) = self
             .open
             .reference()
             .filter(|reference| reference.session_id == session_id)
             .cloned()
         else {
-            return (None, None);
+            return Ending::default();
         };
         if reference.origin == Outlook::Local && self.own_server_away() {
             self.hold_missing_until_answer(reference);
-            return (None, None);
+            return Ending::default();
         }
         self.judge_missing(reference)
     }
@@ -310,10 +303,7 @@ impl ClientModel {
     /// The open Session `reference` is missing from the Server answering:
     /// one it does not hold ([`Self::not_held`]) sends its reader to the
     /// Landing with their draft, and any other was deleted.
-    fn judge_missing(
-        &mut self,
-        reference: SessionReference,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    fn judge_missing(&mut self, reference: SessionReference) -> Ending {
         let not_held = self.not_held(&reference);
         self.judged_since_loss(&reference);
         if not_held {
@@ -325,10 +315,7 @@ impl ClientModel {
 
     /// The open Session `reference` was deleted: its draft, its view and
     /// what was asked of it go with it, and the reader is told why it ended.
-    fn session_deleted(
-        &mut self,
-        reference: SessionReference,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    fn session_deleted(&mut self, reference: SessionReference) -> Ending {
         self.drafts.discard_session(reference.clone());
         self.end_session(reference, "Session ended because it was deleted")
     }
@@ -337,10 +324,7 @@ impl ClientModel {
     /// answering does not hold: the reader goes to the Landing with what they
     /// had written, and the Prompts this Client followed waiting there, which
     /// no Server holds to deliver, come back to that draft first.
-    fn session_not_held(
-        &mut self,
-        reference: SessionReference,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    fn session_not_held(&mut self, reference: SessionReference) -> Ending {
         for prompt in self.submissions.give_back_waiting_in(&reference) {
             self.drafts
                 .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
@@ -351,11 +335,7 @@ impl ClientModel {
 
     /// Ends the open Session `reference`, its draft already seen to: its
     /// view and what was asked of it go, and the composer line says `why`.
-    fn end_session(
-        &mut self,
-        reference: SessionReference,
-        why: &str,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
+    fn end_session(&mut self, reference: SessionReference, why: &str) -> Ending {
         self.drop_view(&reference);
         self.submissions.forget_to(&reference);
         self.selections.forget_selections_of(&reference);
@@ -363,7 +343,10 @@ impl ClientModel {
         self.block_session_events();
         self.keys.close();
         self.say(why);
-        (Some(reference), released)
+        Ending {
+            ended: Some(reference),
+            released,
+        }
     }
 
     /// Everything held for a Remote whose Pairing has ended: its recovery is

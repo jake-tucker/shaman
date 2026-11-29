@@ -8667,10 +8667,7 @@ fn fail_opening_session(application: &mut Application, target: SessionId, error:
     application
         .handle_event(ApplicationEvent::OriginSessionAttachFailed {
             reference: local_session(target),
-            failure: shaman::tui::AttachFailure {
-                error: error.to_owned(),
-                session_not_found: false,
-            },
+            failure: shaman::tui::AttachFailure::other(error),
         })
         .expect("fail the optimistic session attach");
 }

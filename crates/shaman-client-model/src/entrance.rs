@@ -449,7 +449,21 @@ pub struct Applied {
     pub opens_move_picker: Option<SessionReference>,
 }
 
+/// What an event that may end the open Session came to: the Session it
+/// ended, where it ended one, and the claim it let go of, where one stood.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    pub(crate) ended: Option<SessionReference>,
+    pub(crate) released: Option<ProvisionalSession>,
+}
+
 impl Applied {
+    /// Takes what an event's ending of the open Session came to.
+    pub(crate) fn take_ending(&mut self, ending: Ending) {
+        self.ended = ending.ended;
+        self.released = ending.released;
+    }
+
     fn asking(transition: ClientTransition) -> Self {
         Self {
             transition,
@@ -529,12 +543,9 @@ impl ClientModel {
                 }
             }
             ClientEvent::SessionAttachFailed(failure) => {
-                let (ended, released) = self.take_attach_failure(&failure);
-                Applied {
-                    ended,
-                    released,
-                    ..Applied::default()
-                }
+                let mut applied = Applied::default();
+                applied.take_ending(self.take_attach_failure(&failure));
+                applied
             }
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.
