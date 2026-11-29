@@ -131,6 +131,8 @@ pub(crate) struct Window {
     pub(crate) restart: restart::RestartState,
     /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
     pub(crate) synced_surface: Option<KeySurface>,
+    /// The macOS menu bar snapshot last sent through [`Services::menu_bar`], so unchanged frames send nothing again.
+    pub(crate) menu_bar: Option<Vec<crate::menu_bar::MenuEntry>>,
     /// A Notification withdrawn solely because this window regained focus (`App::on_focus(true)`) while its target
     /// Session was already open, kept briefly so a macOS click whose `windowDidBecomeKey` landed ahead of
     /// `didReceiveNotificationResponse` still closes standing sheets and pickers.
@@ -226,6 +228,7 @@ impl Window {
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             synced_surface: None,
+            menu_bar: None,
             withdrawn_on_focus: None,
         }
     }
@@ -259,6 +262,14 @@ impl Window {
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
             || self.model.command_palette().is_open()
+    }
+
+    /// Whether anything currently stands over the window: a whole-window state (not attached to a Server), a modal
+    /// overlay ([`Window::overlay_open`]), or an open menu ([`Window::has_open_menu`]).
+    pub(crate) fn window_covered(&self) -> bool {
+        !matches!(self.server, ServerStanding::Attached)
+            || self.overlay_open()
+            || self.has_open_menu()
     }
 
     /// Tells the model which pane/surface holds the keyboard without altering Rune's focus inside it.
@@ -402,6 +413,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let diffs = window.sync_diffs();
     let focus = sync_focus(window, tx);
+    crate::menu_bar::sync(window);
     whole || lapsed || approval || ticked || aside_tick || subagent || counted || diffs || focus
 }
 

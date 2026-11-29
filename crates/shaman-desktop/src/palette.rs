@@ -31,7 +31,6 @@ use shaman_protocol::ClientKind;
 use crate::chords::{command_label, list_step, pressed, tooltip_with_chord};
 use crate::composer::bare;
 use crate::platform::Controls;
-use crate::whole_window::ServerStanding;
 use crate::window::{BAND, Window};
 
 #[cfg(test)]
@@ -562,9 +561,7 @@ impl Window {
 
     /// Whether the Command Palette may open right now: attached, with no overlay or menu standing over the window.
     pub(crate) fn can_open_palette(&self) -> bool {
-        matches!(self.server, ServerStanding::Attached)
-            && !self.overlay_open()
-            && !self.has_open_menu()
+        !self.window_covered()
     }
 
     /// Opens the Command Palette when nothing stands over the window, remembering where the keys rested.

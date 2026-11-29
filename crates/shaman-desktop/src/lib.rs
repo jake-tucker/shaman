@@ -39,6 +39,7 @@ mod landing;
 mod lasting;
 mod launch;
 mod layout;
+mod menu_bar;
 mod model;
 mod notice_strip;
 mod notifications;
@@ -129,7 +130,7 @@ pub fn main() -> ExitCode {
             tracing::warn!(%error, "shaman-desktop could not register notification identity");
         }
     }
-    let (services, focus_slot) = os::Services::rune(poster.clone());
+    let (services, slots) = os::Services::rune(poster.clone());
     let (mut window, start) = opening(channel, serves, services, |channel| {
         start_config(channel, executable)
     });
@@ -137,9 +138,11 @@ pub fn main() -> ExitCode {
         stand_where_it_does_not_last(&mut window, why);
     }
     let app = window::app(window);
+    #[cfg(target_os = "macos")]
+    let app = app.standard_menus();
     {
         let handle = app.handle();
-        focus_slot.bind(move |activation_token| {
+        slots.focus.bind(move |activation_token| {
             if let Some(token) = activation_token {
                 handle.activate(token);
             } else {
@@ -147,6 +150,21 @@ pub fn main() -> ExitCode {
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             rune_notify::bring_to_front();
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let menu_handle = app.handle();
+        slots.menu_bar.bind(move |entries| {
+            let items = menu_bar::to_rune_items(entries);
+            match menu_handle.set_menu(items) {
+                Ok(()) => true,
+                Err(rune::MenuError::NotRunning) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "shaman-desktop could not set macOS menu bar");
+                    true
+                }
+            }
         });
     }
     if serves {

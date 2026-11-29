@@ -235,11 +235,7 @@ impl Window {
             }
             return true;
         }
-        if !matches!(self.server, ServerStanding::Attached)
-            || self.overlay_open()
-            || self.has_open_menu()
-            || !self.model.key_surface().takes_window_chords()
-        {
+        if self.window_covered() || !self.model.key_surface().takes_window_chords() {
             return false;
         }
         if ev.key == RuneKey::Escape {

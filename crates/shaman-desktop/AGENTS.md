@@ -236,8 +236,9 @@ it does not take, so a run it cannot honour fails rather than passing by running
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
   revealing a file, the clipboard, opening a link in the system's browser, the OS's light or dark appearance (read for
-  "system", and forced on the native frame for a pinned form), quitting, posting and withdrawing Notifications (through
-  one process-wide `NotificationPoster` keyed by top-level Session, behind `OsNotifications`), and what the OS says of
+  "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
+  posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
+  behind `OsNotifications`), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read

@@ -4,9 +4,10 @@
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, opening a link, the OS's light or dark
-//! appearance, quitting, posting and withdrawing Notifications, and what the OS says of the path the app runs from are
-//! here; a file dropped in follows them as the app reaches it. What the OS says of a path is only read,
-//! never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and records nothing.
+//! appearance, quitting, updating the macOS menu bar, posting and withdrawing Notifications, and what the OS says of
+//! the path the app runs from are here; a file dropped in follows them as the app reaches it. What the OS says of a
+//! path is only read, never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and
+//! records nothing.
 //!
 //! A recording stand-in is compiled where the scenes are, into debug and test builds and never into a release, so a
 //! scene whose handlers reach a service can be handed one as a test is.
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use rune::{ColorScheme, Env, Tx};
 
+use crate::menu_bar::MenuEntry;
 use crate::notifications::NotificationPoster;
 use crate::theme::Form;
 
@@ -33,7 +35,15 @@ pub(crate) struct Services {
     pub(crate) appearance: Box<dyn Appearance>,
     pub(crate) quit: Box<dyn Quit>,
     pub(crate) window: Box<dyn BringForward>,
+    pub(crate) menu_bar: Box<dyn MenuBar>,
     pub(crate) notifications: Arc<NotificationPoster>,
+}
+
+/// Slots the app binds to its Rune `AppHandle` once the window is built.
+pub(crate) struct WindowSlots {
+    pub(crate) focus: WindowFocusSlot,
+    #[cfg(target_os = "macos")]
+    pub(crate) menu_bar: MenuBarSlot,
 }
 
 /// A callback bound to the Rune window handle that brings the window forward, carrying any Linux XDG activation token.
@@ -50,21 +60,49 @@ impl WindowFocusSlot {
     }
 }
 
+/// A callback bound to the Rune window handle on macOS that replaces the application menu bar's custom items.
+#[cfg(target_os = "macos")]
+type MenuBarCallback = Box<dyn Fn(&[MenuEntry]) -> bool + Send>;
+
+/// A slot the app binds to its Rune window handle on macOS so [`Services::menu_bar`] can call `AppHandle::set_menu`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+pub(crate) struct MenuBarSlot(Arc<Mutex<Option<MenuBarCallback>>>);
+
+#[cfg(target_os = "macos")]
+impl MenuBarSlot {
+    pub(crate) fn bind(&self, set: impl Fn(&[MenuEntry]) -> bool + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(set));
+    }
+}
+
 impl Services {
-    /// The services as Rune and the OS give them, sharing the process's one Notification `poster`, with a slot to bind
+    /// The services as Rune and the OS give them, sharing the process's one Notification `poster`, with slots to bind
     /// the window handle once built.
-    pub(crate) fn rune(poster: Arc<NotificationPoster>) -> (Services, WindowFocusSlot) {
-        let slot = WindowFocusSlot::default();
+    pub(crate) fn rune(poster: Arc<NotificationPoster>) -> (Services, WindowSlots) {
+        let focus = WindowFocusSlot::default();
+        #[cfg(target_os = "macos")]
+        let menu_bar_slot = MenuBarSlot::default();
+        #[cfg(target_os = "macos")]
+        let menu_bar: Box<dyn MenuBar> = Box::new(RuneMenuBar(menu_bar_slot.clone()));
+        #[cfg(not(target_os = "macos"))]
+        let menu_bar: Box<dyn MenuBar> = Box::new(NoopMenuBar);
         let services = Services {
             files: Box::new(RuneFiles),
             clipboard: Box::new(RuneClipboard),
             links: Box::new(RuneLinks),
             appearance: Box::new(RuneAppearance),
             quit: Box::new(RuneQuit),
-            window: Box::new(RuneBringForward(slot.clone())),
+            window: Box::new(RuneBringForward(focus.clone())),
+            menu_bar,
             notifications: poster,
         };
-        (services, slot)
+        let slots = WindowSlots {
+            focus,
+            #[cfg(target_os = "macos")]
+            menu_bar: menu_bar_slot,
+        };
+        (services, slots)
     }
 
     /// Recording stand-ins for every service, and what each records.
@@ -99,6 +137,7 @@ impl Services {
         let appearance = RecordingAppearance::default();
         let quit = RecordingQuit::default();
         let window = RecordingBringForward::default();
+        let menu_bar = RecordingMenuBar::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             copied: clipboard.copied.clone(),
@@ -107,6 +146,7 @@ impl Services {
             quits: quit.quits.clone(),
             brought_forward: window.brought_forward.clone(),
             activation_tokens: window.activation_tokens.clone(),
+            menus: menu_bar.menus.clone(),
             notifications: recorded_notifications,
         };
         let services = Services {
@@ -116,6 +156,7 @@ impl Services {
             appearance: Box::new(appearance),
             quit: Box::new(quit),
             window: Box::new(window),
+            menu_bar: Box::new(menu_bar),
             notifications: poster,
         };
         (services, recorded)
@@ -150,6 +191,13 @@ pub(crate) trait Quit {
 /// Bringing the app's window forward, restoring it if minimised, as clicking a Notification does.
 pub(crate) trait BringForward {
     fn bring_forward(&mut self, activation_token: Option<&str>);
+}
+
+/// Updating the macOS application menu bar (declared on macOS alone; a no-op on Windows and Linux).
+pub(crate) trait MenuBar {
+    /// Replaces the app's custom items in the menu bar with `entries`. Returns `true` once accepted, or `false` when
+    /// the native app host is not yet running so the window retries on the next poll.
+    fn set(&mut self, entries: &[MenuEntry]) -> bool;
 }
 
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
@@ -219,6 +267,33 @@ impl BringForward for RuneBringForward {
     }
 }
 
+/// Updating the macOS application menu bar through Rune's `AppHandle::set_menu`, once bound after the app is
+/// constructed.
+#[cfg(target_os = "macos")]
+struct RuneMenuBar(MenuBarSlot);
+
+#[cfg(target_os = "macos")]
+impl MenuBar for RuneMenuBar {
+    fn set(&mut self, entries: &[MenuEntry]) -> bool {
+        let guard = self.0.0.lock().unwrap();
+        match guard.as_ref() {
+            Some(set) => set(entries),
+            None => false,
+        }
+    }
+}
+
+/// Menu bar no-op on Windows and Linux, where no native menu bar is declared.
+#[cfg(not(target_os = "macos"))]
+struct NoopMenuBar;
+
+#[cfg(not(target_os = "macos"))]
+impl MenuBar for NoopMenuBar {
+    fn set(&mut self, _entries: &[MenuEntry]) -> bool {
+        true
+    }
+}
+
 /// Links as Rune opens them, through the OS once the frame is done: `NSWorkspace` on macOS, `ShellExecuteW` on
 /// Windows and the desktop portal on Linux.
 struct RuneLinks;
@@ -259,6 +334,8 @@ pub(crate) struct Recorded {
     pub(crate) brought_forward: Rc<RefCell<usize>>,
     /// Every activation token forwarded when bringing the window forward, in order.
     pub(crate) activation_tokens: Rc<RefCell<Vec<Option<String>>>>,
+    /// Every macOS menu bar list sent to the OS, in order.
+    pub(crate) menus: Rc<RefCell<Vec<Vec<MenuEntry>>>>,
     /// Everything asked of the OS Notification backend stand-in.
     pub(crate) notifications: RecordedNotifications,
 }
@@ -362,6 +439,20 @@ impl BringForward for RecordingBringForward {
         self.activation_tokens
             .borrow_mut()
             .push(activation_token.map(str::to_owned));
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingMenuBar {
+    menus: Rc<RefCell<Vec<Vec<MenuEntry>>>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl MenuBar for RecordingMenuBar {
+    fn set(&mut self, entries: &[MenuEntry]) -> bool {
+        self.menus.borrow_mut().push(entries.to_vec());
+        true
     }
 }
 
