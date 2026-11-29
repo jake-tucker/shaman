@@ -468,6 +468,39 @@ fn a_reopening_the_new_server_does_not_hold_sends_its_reader_to_the_landing() {
 }
 
 #[test]
+fn a_session_on_its_way_that_the_new_server_does_not_hold_ends_saying_nothing_of_loading() {
+    let session = snapshot();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+
+    model.note_own_server_lost();
+    model.note_new_instance_asked();
+    own_lifecycle(&mut model, ManagedEvent::Connecting);
+    own_server_answers(&mut model, SessionId::new());
+    // The reader opens it again, and it is on its way, quiet until it says so.
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
+    assert!(model.open().loading_deadline().is_some());
+    let applied = apply(
+        &mut model,
+        ClientEvent::SessionAttachFailed(crate::session::AttachFailure {
+            error: "Session not found".to_owned(),
+            session_not_found: true,
+        }),
+    );
+
+    assert_eq!(applied.ended, Some(reference), "ended, not held");
+    assert_eq!(
+        model.open().loading(),
+        crate::session::OpeningLoading::Quiet,
+        "nothing on its way says it is loading"
+    );
+    assert_eq!(model.open().loading_deadline(), None, "nothing to wake for");
+}
+
+#[test]
 fn a_reopening_the_same_server_does_not_hold_says_it_could_not_load() {
     let session = snapshot();
     let instance = SessionId::new();
