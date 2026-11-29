@@ -54,6 +54,12 @@ pub(super) struct Drawing<'w> {
     window: &'w Window,
     density: SidebarRowDensity,
     now: u64,
+    /// The Session whose Sidebar row should be filled (top-level Session when a
+    /// Subagent's Session is open, or Sidekick/Subsession when a Subsession is
+    /// open).
+    highlighted: Option<SessionReference>,
+    /// The Session currently open in the main view (for clearing Done/Failed
+    /// Standing on the open Session itself).
     open: Option<&'w SessionReference>,
     ranges_past_one: bool,
     everywhere: bool,
@@ -66,6 +72,7 @@ impl<'w> Drawing<'w> {
             window,
             density: window.model.settings().sidebar.row_density,
             now: settlement.at().0,
+            highlighted: window.model.sidebar_highlight(),
             open: window.model.open().route(),
             ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
             everywhere: *scope == SidebarListingScope::Everywhere,
@@ -136,7 +143,10 @@ impl Said {
             icon: session.icon().and_then(shaman_icons::glyph),
             unreadable: summary.is_none(),
             unreachable: is_origin_unreachable(drawing.window, &session.reference().origin),
-            open: drawing.open.is_some_and(|open| row.stands_for(open)),
+            open: drawing
+                .highlighted
+                .as_ref()
+                .is_some_and(|highlighted| row.stands_for(highlighted)),
             place: place(drawing.window, session),
             workspace_icon: session
                 .workspace()

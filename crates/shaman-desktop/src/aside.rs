@@ -1,57 +1,331 @@
 //! The Aside: the pane on the window's far side, beneath the band, which stands on the Landing too. It holds the
-//! Subagents Section and, under it, the Changes Section, each headed by its name and how many it counts.
+//! Subagents Section (headed `"Sessions"` for a tree a Sidekick heads) and, under it, the Changes Section, each headed
+//! by its name and how many it counts.
 //!
-//! On the Landing both stand empty, each saying "None yet". From the first Prompt the Subagents Section holds the
-//! Session's own entry, the Provisional Session's until the Server answers and then the Session's, under one key, so
-//! the one replaces the other in place and nothing beside the main view moves as a Prompt is sent or answered. The
-//! Subagent tree beneath that entry and the files the Session changed are their own issues', and until each comes its
-//! Section counts none.
+//! On the Landing both stand empty, each saying `"None yet"`. From the first Prompt the Subagents Section holds the
+//! Session's own entry, the Provisional Session's until the Server answers and then the Session's, under one key
+//! ([`OWN_ENTRY`]), until its per-tree subscription delivers the full tree. Once the tree arrives, the Section lists
+//! the top-level Session first, then every Subagent (and for a Sidekick tree, every Subsession and acted-on Session)
+//! depth-first, highlighting the open Session and offering a direct Stop control on every working stoppable entry.
+//!
+//! The Aside is one unified list across its Sections: when it holds focus, list keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a
+//! Mac alone) walk every entry across both Sections, `Return` opens, `X` stops a working stoppable entry without
+//! asking first, and `Esc` returns focus to the composer (or Subagent bar).
 
-use rune::{El, col, row, text};
-use rune_kit::Kit;
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::sidebar::words::working_duration;
+use shaman_client_model::status::{StatusRole, WorkStanding};
+use shaman_client_model::subagent_picker::AsideItemKey;
+use shaman_client_model::subagent_tree::{
+    SubagentTreeReading, SubagentTreeStatus, TreeEntry, TreeNode,
+};
+use shaman_client_model::transcript::humanized_duration;
+use shaman_client_model::working::model_named;
+use shaman_protocol::{
+    ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
+    SubagentTreeSession,
+};
+
+use crate::composer::bare;
+use crate::icons;
+use crate::subagent::{
+    NEEDS_INTERVENTION, SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_list_down, is_list_up,
+    is_stop_key,
+};
+use crate::theme;
+use crate::transcript::mark;
+use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
-/// Each Section the Aside holds, in the order it holds them: its key and its name.
+/// Each Section the Aside holds, in the order it holds them: its key and its default name.
 pub(crate) const SECTIONS: [(&str, &str); 2] = [
-    ("aside-subagents", "Subagents"),
+    ("aside-subagents", SUBAGENTS_LABEL),
     ("aside-changes", "Changes"),
 ];
 
 /// What a Section with nothing in it says.
 pub(crate) const NONE_YET: &str = "None yet";
 
-/// The key of the Session's own entry in the Subagents Section, the Provisional Session's or the Session's.
+/// The key of the Session's stand-in entry in the Subagents Section before its tree arrives.
 pub(crate) const OWN_ENTRY: &str = "aside-own-session";
 
-/// The Aside's contents: its Sections, one under another.
-pub(crate) fn view(window: &Window, kit: &Kit) -> El {
-    let own = own_entry(window);
-    let [(subagents, subagents_name), (changes, changes_name)] = SECTIONS;
-    col()
-        .key("aside")
-        .w_full()
-        .h_full()
-        .px(12.0)
-        .pt(4.0)
-        .gap(16.0)
-        .child(section(
-            subagents,
-            subagents_name,
-            own.map(|title| entry(title, kit)),
-            kit,
-        ))
-        .child(section(changes, changes_name, None, kit))
+/// What a settled entry says in place of its time while Monitoring.
+const MONITORING: &str = "monitoring";
+
+/// What an entry whose Remote does not answer says in place of its Model and time.
+pub(crate) const NOT_ANSWERING: &str = "not answering";
+
+/// What an entry whose Remote act is not yet confirmed says in place of its Model and time.
+pub(crate) const NOT_CONFIRMED: &str = "not confirmed";
+
+/// What a Remote's Session entry says beside its Model when some Subagents beneath it are omitted.
+const NOT_ALL_SHOWN: &str = "open for all subagents";
+
+/// The key of one entry in the Subagents Section, keyed by its Session id.
+pub(crate) fn entry_key(reference: &SessionReference) -> String {
+    format!("aside-session-{}", reference.session_id)
 }
 
-/// What the Session's own entry names it by, as the model reads its header: the Title its Prompt gives a Provisional
-/// Session, or the Session's, from its header once it has arrived and from its listing while it is on its way. None on
-/// the Landing.
-fn own_entry(window: &Window) -> Option<String> {
-    let model = &window.model;
-    if let Some(claimed) = crate::landing::claimed(window) {
-        return Some(model.header_of(model.outlook(), &claimed).title);
+/// The key of the Stop button on a working entry in the Subagents Section.
+pub(crate) fn stop_key(reference: &SessionReference) -> String {
+    format!("aside-stop-{}", reference.session_id)
+}
+
+/// The key of the `"Needs intervention"` marker on an entry in the Subagents Section.
+pub(crate) fn intervention_key(reference: &SessionReference) -> String {
+    format!("aside-session-{}-needs-intervention", reference.session_id)
+}
+
+/// What the window holds for the Aside's live duration ticks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AsideState {
+    pub(crate) ticked_at: Option<f64>,
+    pub(crate) shows_live_work: Cell<bool>,
+}
+
+/// One focusable entry across the Aside's Sections, in drawn order.
+#[derive(Clone, Debug)]
+enum AsideEntry {
+    Session {
+        reference: SessionReference,
+        can_open: bool,
+        can_stop: bool,
+    },
+    #[allow(dead_code)]
+    ChangedFile { path: PathBuf },
+}
+
+impl AsideEntry {
+    fn key(&self) -> AsideItemKey {
+        match self {
+            Self::Session { reference, .. } => AsideItemKey::Session(reference.clone()),
+            Self::ChangedFile { path } => AsideItemKey::ChangedFile(path.clone()),
+        }
     }
+}
+
+/// Collects every focusable entry across both Aside Sections in drawn order.
+fn unified_entries(window: &Window) -> Vec<AsideEntry> {
+    let mut items = Vec::new();
+    let Some(open) = window.model.open().route() else {
+        return items;
+    };
+    let Some(tree) = window.model.subagent_tree().tree_for(open) else {
+        return items;
+    };
+    let top_ref = tree.top_level_reference();
+    items.push(AsideEntry::Session {
+        reference: top_ref,
+        can_open: true,
+        can_stop: false,
+    });
+    for entry in tree.depth_first() {
+        let reference = tree
+            .reference_to(entry.node.origin(), entry.node.session_id())
+            .unwrap_or_else(|| {
+                SessionReference::new(tree.origin().clone(), entry.node.session_id())
+            });
+        match entry.node {
+            TreeNode::Subagent(subagent) => {
+                let reachable = tree
+                    .reference_to(subagent.origin.as_deref(), subagent.session_id)
+                    .is_some();
+                let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+                let can_open = reachable && !subagent.unanswered;
+                let can_stop = working && reachable && window.model.can_stop_entry(&reference);
+                items.push(AsideEntry::Session {
+                    reference,
+                    can_open,
+                    can_stop,
+                });
+            }
+            TreeNode::Session(session) => {
+                let reachable = tree
+                    .reference_to(session.origin.as_deref(), session.session_id)
+                    .is_some();
+                let silent = session.unanswered || session.unconfirmed;
+                let working = !silent && session.status == Some(ActivityStatus::Active);
+                let can_open = reachable && !silent;
+                let can_stop = working && reachable && window.model.can_stop_entry(&reference);
+                items.push(AsideEntry::Session {
+                    reference,
+                    can_open,
+                    can_stop,
+                });
+            }
+        }
+    }
+    items
+}
+
+/// The Aside's contents: its Sections, one under another, wrapped in a single
+/// focusable container whose keys walk every entry across both Sections as one
+/// list.
+pub(crate) fn view(window: &Window, kit: &Kit) -> El {
+    let [(subagents_key, default_name), (changes_key, changes_name)] = SECTIONS;
+    let (subagents_el, live) = subagents_section(window, subagents_key, default_name, kit);
+    let shown = window.panes.aside.is_open();
+    window.aside_state.shows_live_work.set(live && shown);
+    let changes_el = empty_section(changes_key, changes_name, kit);
+
+    col()
+        .key("aside")
+        .role("region")
+        .label("Aside")
+        .focusable(true)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .px(12.0)
+        .pt(4.0)
+        .pb(8.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default())
+        .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_aside(tx))
+        .on_key_preview(handle_key)
+        .child(subagents_el)
+        .child(changes_el)
+}
+
+/// Draws the Subagents Section (or `"Sessions"` for a Sidekick's tree).
+/// Answers the built element and whether any entry ticks a live duration.
+fn subagents_section(
+    window: &Window,
+    key: &str,
+    default_name: &'static str,
+    kit: &Kit,
+) -> (El, bool) {
+    let c = &kit.c;
+    // Landing: empty.
+    if window.model.open().route().is_none() {
+        if let Some(claimed) = crate::landing::claimed(window) {
+            let title = window
+                .model
+                .header_of(window.model.outlook(), &claimed)
+                .title;
+            return (
+                section_shell(
+                    key,
+                    default_name,
+                    Some(0),
+                    0,
+                    stand_in_entry(title, kit),
+                    kit,
+                ),
+                false,
+            );
+        }
+        return (empty_section(key, default_name, kit), false);
+    }
+
+    let open = window.model.open().route().expect("route checked above");
+    let status = window.model.subagent_tree().status(open, Instant::now());
+    match status {
+        SubagentTreeStatus::Ready(tree) => {
+            let name = if tree.is_sidekicks() {
+                SESSIONS_LABEL
+            } else {
+                default_name
+            };
+            let count = tree.entry_count();
+            let working = tree.working_count();
+            let now = window.session_clock.now();
+            let focused_key = window
+                .aside_focused
+                .then(|| window.model.aside_focus().focused())
+                .flatten();
+
+            let mut list = col()
+                .key("aside-subagents-list")
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0);
+            let mut any_live = false;
+
+            let top_ref = tree.top_level_reference();
+            let (top_el, top_live) = top_level_row(
+                window,
+                tree,
+                &top_ref,
+                *open == top_ref,
+                focused_key == Some(&AsideItemKey::Session(top_ref.clone())),
+                now,
+                kit,
+            );
+            any_live |= top_live;
+            list = list.child(top_el);
+
+            for entry in tree.depth_first() {
+                let reference = tree
+                    .reference_to(entry.node.origin(), entry.node.session_id())
+                    .unwrap_or_else(|| {
+                        SessionReference::new(tree.origin().clone(), entry.node.session_id())
+                    });
+                let is_open = *open == reference;
+                let is_focused = focused_key == Some(&AsideItemKey::Session(reference.clone()));
+                let (row_el, row_live) = match entry.node {
+                    TreeNode::Subagent(subagent) => subagent_row(
+                        window, tree, &entry, subagent, &reference, is_open, is_focused, now, kit,
+                    ),
+                    TreeNode::Session(session) => session_row(
+                        window, tree, &entry, session, &reference, is_open, is_focused, now, kit,
+                    ),
+                };
+                any_live |= row_live;
+                list = list.child(row_el);
+            }
+
+            (
+                section_shell(key, name, Some(count), working, list, kit),
+                any_live,
+            )
+        }
+        SubagentTreeStatus::Arriving { loading } => {
+            // Stand in with the open Session's own entry so Provisional -> real
+            // Session replaces in place without shifting layout.
+            if let Some(title) = own_entry_title(window) {
+                return (
+                    section_shell(
+                        key,
+                        default_name,
+                        Some(0),
+                        0,
+                        stand_in_entry(title, kit),
+                        kit,
+                    ),
+                    false,
+                );
+            }
+            let body = if loading {
+                text("Loading")
+                    .key("aside-subagents-loading")
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+            } else {
+                el()
+            };
+            (section_shell(key, default_name, None, 0, body, kit), false)
+        }
+        SubagentTreeStatus::Failed(message) => {
+            let body = text(format!("Error: Could not load subagents: {message}"))
+                .key("aside-subagents-error")
+                .font(kit.ty.small)
+                .color(c.danger.fg)
+                .wrap();
+            (section_shell(key, default_name, None, 0, body, kit), false)
+        }
+        SubagentTreeStatus::Gone => (section_shell(key, default_name, None, 0, el(), kit), false),
+    }
+}
+
+/// The open Session's Title for the stand-in entry before the tree lands.
+fn own_entry_title(window: &Window) -> Option<String> {
+    let model = &window.model;
     model.open().route()?;
     Some(
         model
@@ -62,38 +336,65 @@ fn own_entry(window: &Window) -> Option<String> {
     )
 }
 
-/// One Section, keyed `key`, headed `name` and the count of what it lists, which counts none yet: `own`, the
-/// Session's own entry where it holds one, or "None yet".
-fn section(key: &str, name: &'static str, own: Option<El>, kit: &Kit) -> El {
-    let count = 0;
-    let header = row()
+/// An empty Section saying `"None yet"`.
+fn empty_section(key: &str, name: &'static str, kit: &Kit) -> El {
+    let body = text(NONE_YET)
+        .key(format!("{key}-none"))
+        .font(kit.ty.small)
+        .color(kit.c.text_faint);
+    section_shell(key, name, Some(0), 0, body, kit)
+}
+
+/// One Section frame: header (name, optional count, optional active count) over
+/// `body`.
+fn section_shell(
+    key: &str,
+    name: &'static str,
+    count: Option<usize>,
+    working: usize,
+    body: El,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let label = match (count, working) {
+        (Some(count), w) if w > 0 => format!("{name} {count} ({w} active)"),
+        (Some(count), _) => format!("{name} {count}"),
+        (None, _) => name.to_owned(),
+    };
+    let mut header = row()
         .key(format!("{key}-head"))
         .w_full()
         .gap(6.0)
         .center_y()
         .role("heading")
-        .label(format!("{name} {count}"))
+        .label(label)
         .child(
             text(name)
                 .key(format!("{key}-header"))
                 .font(kit.ty.small_medium)
-                .color(kit.c.text_muted),
-        )
-        .child(
+                .color(c.text_muted),
+        );
+    if let Some(count) = count {
+        header = header.child(
             text(count.to_string())
                 .key(format!("{key}-count"))
                 .font(kit.ty.small)
-                .color(kit.c.text_faint),
+                .color(c.text_faint),
         );
-    let body = own.unwrap_or_else(|| {
-        text(NONE_YET)
-            .key(format!("{key}-none"))
-            .font(kit.ty.small)
-            .color(kit.c.text_faint)
-    });
+    }
+    if working > 0 {
+        header = header.child(
+            text(format!("({working} active)"))
+                .key(format!("{key}-active"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Info)),
+        );
+    }
     col()
         .key(key)
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .gap(6.0)
         .role("group")
         .label(name)
@@ -101,8 +402,8 @@ fn section(key: &str, name: &'static str, own: Option<El>, kit: &Kit) -> El {
         .child(body)
 }
 
-/// The Session's own entry, titled `title`.
-fn entry(title: String, kit: &Kit) -> El {
+/// The Session's stand-in entry before the tree arrives.
+fn stand_in_entry(title: String, kit: &Kit) -> El {
     row().key(OWN_ENTRY).w_full().min_w(0.0).py(2.0).child(
         text(title)
             .key(format!("{OWN_ENTRY}-title"))
@@ -111,4 +412,786 @@ fn entry(title: String, kit: &Kit) -> El {
             .truncate()
             .min_w(0.0),
     )
+}
+
+/// The top-level Session's entry in the Subagents Section.
+fn top_level_row(
+    window: &Window,
+    tree: &SubagentTreeReading,
+    reference: &SessionReference,
+    is_open: bool,
+    is_focused: bool,
+    now: SessionTimestamp,
+    kit: &Kit,
+) -> (El, bool) {
+    let top = tree.top_level();
+    let working = top.status == Some(ActivityStatus::Active);
+    let time = work_time(
+        working,
+        top.worked_ms,
+        top.own_working_since,
+        top.monitoring_since.is_some(),
+        now,
+    );
+    let needs_intervention =
+        top.needs_intervention && window.model.is_origin_reachable(&reference.origin);
+    let key = entry_key(reference);
+    let c = &kit.c;
+
+    let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y();
+    if let Some(standing) = top.status.and_then(WorkStanding::of_status) {
+        line1 = line1.child(mark(standing, kit).0);
+    }
+    line1 = line1.child(
+        text(top.title.clone())
+            .key(format!("{key}-title"))
+            .font(if is_open {
+                kit.ty.small_medium
+            } else {
+                kit.ty.small
+            })
+            .color(c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+
+    let mut content = col().grow(1.0).min_w(0.0).gap(2.0).child(line1);
+    if tree.is_sidekicks() && !top.workspace_path.as_os_str().is_empty() {
+        let ws_name = window
+            .model
+            .checkouts_and_paths()
+            .workspace_name(&reference.origin, &top.workspace_path);
+        let ws_icon = top
+            .workspace_icon
+            .as_deref()
+            .and_then(shaman_icons::glyph)
+            .unwrap_or(shaman_icons::FOLDER);
+        content = content.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .pl(18.0)
+                .gap(5.0)
+                .center_y()
+                .child(icons::glyph(ws_icon, 11.0, c.icon_muted))
+                .child(
+                    text(ws_name)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .truncate()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let detail = session_detail_line(
+        top.provider.as_ref(),
+        top.model.as_ref(),
+        top.status,
+        false,
+        needs_intervention,
+        time,
+        reference,
+        kit,
+    );
+    content = content.child(detail);
+
+    let opens = reference.clone();
+    let label = entry_spoken(&top.title, needs_intervention, None);
+    let row_el = selectable_row(
+        key,
+        label,
+        is_open,
+        is_focused,
+        true,
+        Some(opens),
+        None,
+        content,
+        kit,
+    );
+    (row_el, working && top.own_working_since.is_some())
+}
+
+/// A Subagent's two-line entry in the Subagents Section, with tree guides,
+/// Marker, name, confirmed Model, outcome/time/`"Needs intervention"`, and a
+/// sibling Stop button while working and stoppable.
+#[allow(clippy::too_many_arguments)]
+fn subagent_row(
+    window: &Window,
+    tree: &SubagentTreeReading,
+    entry: &TreeEntry<'_>,
+    subagent: &SubagentTreeEntry,
+    reference: &SessionReference,
+    is_open: bool,
+    is_focused: bool,
+    now: SessionTimestamp,
+    kit: &Kit,
+) -> (El, bool) {
+    let c = &kit.c;
+    let key = entry_key(reference);
+    let reachable = tree
+        .reference_to(subagent.origin.as_deref(), subagent.session_id)
+        .is_some();
+    let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+    let time = (!subagent.unanswered)
+        .then(|| {
+            work_time(
+                working,
+                subagent.worked_ms,
+                subagent.working_since,
+                subagent.monitoring_since.is_some(),
+                now,
+            )
+        })
+        .flatten();
+    let needs_intervention = !subagent.unanswered
+        && subagent.needs_intervention
+        && window.model.is_origin_reachable(&reference.origin);
+    let can_open = reachable && !subagent.unanswered;
+    let can_stop = working && reachable && window.model.can_stop_entry(reference);
+
+    let title_str = if subagent.unanswered && subagent.title.trim().is_empty() {
+        NOT_ANSWERING.to_owned()
+    } else {
+        subagent.title.clone()
+    };
+
+    let mut line1 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+        text(entry.guides())
+            .font(kit.ty.mono)
+            .color(c.text_faint)
+            .nowrap()
+            .a11y_hidden(),
+    );
+    if !subagent.unanswered
+        && let Some(standing) = WorkStanding::of_status(subagent.status)
+    {
+        line1 = line1.child(mark(standing, kit).0);
+    }
+    line1 = line1.child(
+        text(title_str.clone())
+            .key(format!("{key}-title"))
+            .font(if is_open {
+                kit.ty.small_medium
+            } else {
+                kit.ty.small
+            })
+            .color(if subagent.unanswered {
+                c.text_muted
+            } else {
+                c.text_base
+            })
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+
+    let mut line2 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+        text(entry.continuation_guides())
+            .font(kit.ty.mono)
+            .color(c.text_faint)
+            .nowrap()
+            .a11y_hidden(),
+    );
+    let mut left_meta = Vec::new();
+    if !subagent.name.is_empty() {
+        left_meta.push(subagent.name.clone());
+    }
+    if subagent.unanswered {
+        left_meta.push(NOT_ANSWERING.to_owned());
+    } else if let Some(model) = &subagent.model {
+        left_meta.push(model_named(model).to_owned());
+    }
+    line2 = line2.child(
+        text(left_meta.join(" · "))
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if !subagent.unanswered
+        && let Some((word, role)) = outcome_word(subagent.status)
+    {
+        line2 = line2.child(text(word).font(kit.ty.small).color(theme::role(kit, role)));
+    }
+    if let Some(slot) = right_slot(needs_intervention, time, reference, kit) {
+        line2 = line2.child(slot);
+    }
+
+    let content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(line1)
+        .child(line2);
+
+    let label = entry_spoken(
+        &title_str,
+        needs_intervention,
+        subagent.unanswered.then_some(NOT_ANSWERING),
+    );
+    let stop_target = can_stop.then(|| (reference.clone(), subagent.name.clone()));
+    let row_el = selectable_row(
+        key,
+        label,
+        is_open,
+        is_focused,
+        can_open,
+        can_open.then(|| reference.clone()),
+        stop_target,
+        content,
+        kit,
+    );
+    (row_el, working && subagent.working_since.is_some())
+}
+
+/// A Sidekick-tracked Session's three-line entry in the `"Sessions"` Section:
+/// Marker + Title, Remote + Workspace, Provider/Model + outcome/time or
+/// `"not answering"` / `"not confirmed"`. Unanswered/unconfirmed entries take
+/// no press.
+#[allow(clippy::too_many_arguments)]
+fn session_row(
+    window: &Window,
+    tree: &SubagentTreeReading,
+    entry: &TreeEntry<'_>,
+    session: &SubagentTreeSession,
+    reference: &SessionReference,
+    is_open: bool,
+    is_focused: bool,
+    now: SessionTimestamp,
+    kit: &Kit,
+) -> (El, bool) {
+    let c = &kit.c;
+    let key = entry_key(reference);
+    let reachable = tree
+        .reference_to(session.origin.as_deref(), session.session_id)
+        .is_some();
+    let silent = if session.unanswered {
+        Some(NOT_ANSWERING)
+    } else if session.unconfirmed {
+        Some(NOT_CONFIRMED)
+    } else {
+        None
+    };
+    let working = silent.is_none() && session.status == Some(ActivityStatus::Active);
+    let time = silent
+        .is_none()
+        .then(|| {
+            work_time(
+                working,
+                session.worked_ms,
+                session.working_since,
+                session.monitoring_since.is_some(),
+                now,
+            )
+        })
+        .flatten();
+    let needs_intervention = silent.is_none()
+        && session.needs_intervention
+        && window.model.is_origin_reachable(&reference.origin);
+    let can_open = reachable && silent.is_none();
+    let can_stop = working && reachable && window.model.can_stop_entry(reference);
+
+    let title_str = if let Some(s) = silent
+        && session.title.trim().is_empty()
+    {
+        s.to_owned()
+    } else {
+        session.title.clone()
+    };
+
+    // Line 1: guides + Marker + Title
+    let mut line1 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+        text(entry.guides())
+            .font(kit.ty.mono)
+            .color(c.text_faint)
+            .nowrap()
+            .a11y_hidden(),
+    );
+    if silent.is_none()
+        && let Some(standing) = session.status.and_then(WorkStanding::of_status)
+    {
+        line1 = line1.child(mark(standing, kit).0);
+    }
+    line1 = line1.child(
+        text(title_str.clone())
+            .key(format!("{key}-title"))
+            .font(if is_open {
+                kit.ty.small_medium
+            } else {
+                kit.ty.small
+            })
+            .color(if silent.is_some() {
+                c.text_muted
+            } else {
+                c.text_base
+            })
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+
+    // Line 2: guides + Remote (if any) + Workspace icon + Workspace name
+    let cont = entry.continuation_guides();
+    let mut line2 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+        text(cont.clone())
+            .font(kit.ty.mono)
+            .color(c.text_faint)
+            .nowrap()
+            .a11y_hidden(),
+    );
+    if let Some(remote) = &session.origin {
+        let remote_glyph = crate::sessions::remote_icon(window, remote);
+        line2 = line2
+            .child(icons::glyph(remote_glyph, 11.0, c.icon_muted))
+            .child(text(remote.clone()).font(kit.ty.small).color(c.text_muted))
+            .child(
+                text("·")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            );
+    }
+    if !session.workspace_path.as_os_str().is_empty() {
+        let ws_name = window
+            .model
+            .checkouts_and_paths()
+            .workspace_name(&reference.origin, &session.workspace_path);
+        let ws_icon = session
+            .workspace_icon
+            .as_deref()
+            .and_then(shaman_icons::glyph)
+            .unwrap_or(shaman_icons::FOLDER);
+        line2 = line2
+            .child(icons::glyph(ws_icon, 11.0, c.icon_muted))
+            .child(
+                text(ws_name)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            );
+    }
+
+    // Line 3: guides + silent note OR Provider/Model + outcome + right slot
+    let line3 = if let Some(silent_note) = silent {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .child(
+                text(cont)
+                    .font(kit.ty.mono)
+                    .color(c.text_faint)
+                    .nowrap()
+                    .a11y_hidden(),
+            )
+            .child(
+                text(silent_note)
+                    .key(format!("{key}-silent"))
+                    .font(kit.ty.small)
+                    .color(c.text_faint),
+            )
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .child(
+                text(cont)
+                    .font(kit.ty.mono)
+                    .color(c.text_faint)
+                    .nowrap()
+                    .a11y_hidden(),
+            )
+            .child(session_detail_line(
+                session.provider.as_ref(),
+                session.model.as_ref(),
+                session.status,
+                session.subagents_unshown,
+                needs_intervention,
+                time,
+                reference,
+                kit,
+            ))
+    };
+
+    let content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(line1)
+        .child(line2)
+        .child(line3);
+
+    let label = entry_spoken(&title_str, needs_intervention, silent);
+    let stop_target = can_stop.then(|| (reference.clone(), title_str));
+    let row_el = selectable_row(
+        key,
+        label,
+        is_open,
+        is_focused,
+        can_open,
+        can_open.then(|| reference.clone()),
+        stop_target,
+        content,
+        kit,
+    );
+    (row_el, working && session.working_since.is_some())
+}
+
+/// The Provider / Model / outcome / right-slot detail line shared by the
+/// top-level Session entry and Sidekick-tracked Session entries.
+#[allow(clippy::too_many_arguments)]
+fn session_detail_line(
+    provider: Option<&ProviderId>,
+    model: Option<&ModelId>,
+    status: Option<ActivityStatus>,
+    subagents_unshown: bool,
+    needs_intervention: bool,
+    time: Option<String>,
+    reference: &SessionReference,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let mut line = row().grow(1.0).min_w(0.0).gap(5.0).center_y();
+    if let Some(provider) = provider
+        && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
+    {
+        line = line.child(icons::glyph(glyph, 11.0, c.icon_muted));
+    }
+    let mut parts = Vec::new();
+    if let Some(provider) = provider {
+        parts.push(provider_display_name(provider));
+    }
+    if let Some(model) = model {
+        parts.push(model_named(model).to_owned());
+    }
+    if subagents_unshown {
+        parts.push(NOT_ALL_SHOWN.to_owned());
+    }
+    line = line.child(
+        text(parts.join(" · "))
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if let Some((word, role)) = status.and_then(outcome_word) {
+        line = line.child(text(word).font(kit.ty.small).color(theme::role(kit, role)));
+    }
+    if let Some(slot) = right_slot(needs_intervention, time, reference, kit) {
+        line = line.child(slot);
+    }
+    line
+}
+
+/// Wraps one entry's content with open-Session fill, keyboard focus border,
+/// optional click-to-open, and optional sibling Stop button (placed beside the
+/// clickable main area so clicking Stop never opens the entry).
+#[allow(clippy::too_many_arguments)]
+fn selectable_row(
+    key: String,
+    label: String,
+    is_open: bool,
+    is_focused: bool,
+    can_open: bool,
+    open_target: Option<SessionReference>,
+    stop_target: Option<(SessionReference, String)>,
+    content: El,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let mut inner = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(kit.radius.md)
+        .child(content);
+    if is_open {
+        inner = inner.fill(c.layer_03);
+    }
+    if is_focused {
+        inner = inner.border(1.0, c.border_focus);
+    }
+
+    let main_el = if let Some(target) = open_target
+        && can_open
+    {
+        kit.interactive(inner)
+            .key(key)
+            .role("button")
+            .label(label)
+            .focus_selected(is_open || is_focused)
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.open_tree_entry(target.clone());
+                window.focus_main_foot(tx);
+            })
+    } else {
+        inner.key(key).role("listitem").label(label).opacity(0.6)
+    };
+
+    let mut container = row().w_full().min_w(0.0).gap(4.0).center_y().child(main_el);
+
+    if let Some((target, name)) = stop_target {
+        let stop_btn_key = stop_key(&target);
+        let btn = Button::new(format!("{STOP_LABEL} {name}"))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
+            .on_press(move |window: &mut Window| {
+                window.stop_subagent(target.clone());
+            })
+            .build(kit)
+            .key(stop_btn_key)
+            .preserve_focus_on_press(true);
+        container = container.child(btn);
+    }
+
+    container
+}
+
+fn right_slot(
+    needs_intervention: bool,
+    time: Option<String>,
+    reference: &SessionReference,
+    kit: &Kit,
+) -> Option<El> {
+    if needs_intervention {
+        return Some(
+            text(NEEDS_INTERVENTION)
+                .key(intervention_key(reference))
+                .font(kit.ty.small_medium)
+                .color(theme::role(kit, StatusRole::Warning)),
+        );
+    }
+    time.map(|said| text(said).font(kit.ty.small).color(kit.c.text_faint))
+}
+
+fn outcome_word(status: ActivityStatus) -> Option<(&'static str, StatusRole)> {
+    match status {
+        ActivityStatus::Failed => Some(("Failed", StatusRole::Error)),
+        ActivityStatus::Interrupted => Some(("Stopped", StatusRole::Warning)),
+        ActivityStatus::Active | ActivityStatus::Completed | ActivityStatus::Unknown => None,
+    }
+}
+
+fn work_time(
+    working: bool,
+    worked_ms: Option<u64>,
+    working_since: Option<SessionTimestamp>,
+    monitoring: bool,
+    now: SessionTimestamp,
+) -> Option<String> {
+    if working {
+        working_since.map(|since| {
+            let earlier = worked_ms.unwrap_or(0);
+            working_duration(SessionTimestamp(since.0.saturating_sub(earlier)), now.0)
+        })
+    } else if monitoring {
+        Some(MONITORING.to_owned())
+    } else {
+        worked_ms.map(humanized_duration)
+    }
+}
+
+fn entry_spoken(title: &str, needs_intervention: bool, silent: Option<&str>) -> String {
+    if let Some(silent) = silent {
+        if title.is_empty() || title == silent {
+            return silent.to_owned();
+        }
+        return format!("{title}, {silent}");
+    }
+    if needs_intervention {
+        format!("{title}, {NEEDS_INTERVENTION}")
+    } else {
+        title.to_owned()
+    }
+}
+
+fn provider_display_name(provider: &ProviderId) -> String {
+    match provider.as_str() {
+        "claude" => "Claude".to_owned(),
+        "codex" => "Codex".to_owned(),
+        "copilot" => "Copilot".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Key handler for the Aside as one unified list across its Sections:
+/// - List keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a Mac alone) walk all entries.
+/// - `Return` opens the focused entry.
+/// - `X` stops the focused entry immediately if working and stoppable.
+/// - `Esc` returns focus to the composer (or Subagent bar).
+fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if window.reconnect_overlay_open()
+        || window.model.diff_sheet().is_some()
+        || window.has_picker_open()
+    {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        if !tx.key_repeat() {
+            if window.model.subagent_picker().is_open() {
+                window.close_subagent_picker();
+            } else {
+                window.focus_main_foot(tx);
+            }
+        }
+        return true;
+    }
+    let entries = unified_entries(window);
+    let keys: Vec<AsideItemKey> = entries.iter().map(AsideEntry::key).collect();
+    let current = window
+        .model
+        .open()
+        .route()
+        .cloned()
+        .map(AsideItemKey::Session);
+
+    if is_list_up(window.platform, ev) {
+        window.model.close_subagent_picker();
+        window.aside_focused = true;
+        window.composer.focused = false;
+        window
+            .model
+            .aside_focus_mut()
+            .move_selection(&keys, -1, current.as_ref());
+        return true;
+    }
+    if is_list_down(window.platform, ev) {
+        window.model.close_subagent_picker();
+        window.aside_focused = true;
+        window.composer.focused = false;
+        window
+            .model
+            .aside_focus_mut()
+            .move_selection(&keys, 1, current.as_ref());
+        return true;
+    }
+    if bare(ev.mods) && ev.key == Key::Enter {
+        if window.model.aside_focus().focused().is_none() {
+            window.model.aside_focus_mut().seed(&keys, current.as_ref());
+        }
+        if let Some(index) = window.model.aside_focus_mut().resolve(&keys)
+            && let Some(entry) = entries.get(index)
+        {
+            match entry {
+                AsideEntry::Session {
+                    reference,
+                    can_open: true,
+                    ..
+                } => {
+                    window.open_tree_entry(reference.clone());
+                    window.focus_main_foot(tx);
+                }
+                AsideEntry::Session {
+                    can_open: false, ..
+                } => {}
+                AsideEntry::ChangedFile { .. } => {}
+            }
+        }
+        return true;
+    }
+    if is_stop_key(ev) {
+        if window.model.aside_focus().focused().is_none() {
+            window.model.aside_focus_mut().seed(&keys, current.as_ref());
+        }
+        if let Some(index) = window.model.aside_focus_mut().resolve(&keys)
+            && let Some(AsideEntry::Session {
+                reference,
+                can_stop: true,
+                ..
+            }) = entries.get(index)
+        {
+            window.stop_subagent(reference.clone());
+        }
+        return true;
+    }
+    false
+}
+
+/// Polled on every frame: keeps `aside_focused` in sync when focus leaves the
+/// Aside or the Aside shuts, and wakes the window on `Timings::live_work_tick`
+/// while the Aside shows any working entry ticking its duration.
+pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    let attached = matches!(window.server, ServerStanding::Attached);
+    let mut changed = false;
+    if window.aside_focused {
+        let aside_closed = !window.panes.aside.is_open();
+        let lost_focus = !attached
+            || aside_closed
+            || window.composer.focused
+            || window.sidebar.search.focused
+            || window.reconnect_overlay_open()
+            || window.model.diff_sheet().is_some()
+            || window.has_picker_open()
+            || window.model.open_approval().is_some()
+            || window.model.subagent_picker().is_open();
+        if lost_focus {
+            window.leave_aside();
+            if aside_closed
+                && attached
+                && !window.reconnect_overlay_open()
+                && window.model.diff_sheet().is_none()
+                && !window.has_picker_open()
+                && window.model.open_approval().is_none()
+                && !window.model.subagent_picker().is_open()
+                && !window.sidebar.search.focused
+                && !window.sidebar.choosing_scope
+                && window.sidebar.menu.is_none()
+            {
+                window.focus_main_foot(tx);
+            }
+            changed = true;
+        }
+    }
+    if !attached || !window.aside_state.shows_live_work.get() {
+        window.aside_state.ticked_at = None;
+        return changed;
+    }
+    let tick = window.timings.live_work_tick.as_secs_f64();
+    let since = *window.aside_state.ticked_at.get_or_insert(clock);
+    let waited = clock - since;
+    let ticks = waited >= tick;
+    if ticks {
+        window.aside_state.ticked_at = Some(clock);
+    }
+    let left = if ticks { tick } else { tick - waited };
+    tx.wake_after(Duration::from_secs_f64(left));
+    changed || ticks
+}
+
+impl Window {
+    /// Clears Aside keyboard focus and unified list row selection.
+    pub(crate) fn leave_aside(&mut self) {
+        self.aside_focused = false;
+        self.model.aside_focus_mut().clear();
+    }
+
+    /// Gives the keys to the Aside, closing any open Subagent Picker and
+    /// seeding row focus on the open Session's entry (or the first entry
+    /// across its Sections).
+    pub(crate) fn focus_aside(&mut self, tx: &mut Tx) {
+        self.model.close_subagent_picker();
+        let entries = unified_entries(self);
+        let keys: Vec<AsideItemKey> = entries.iter().map(AsideEntry::key).collect();
+        let current = self
+            .model
+            .open()
+            .route()
+            .cloned()
+            .map(AsideItemKey::Session);
+        self.model.aside_focus_mut().seed(&keys, current.as_ref());
+        self.aside_focused = true;
+        self.composer.focused = false;
+        tx.focus_when_shown("aside", false);
+    }
 }

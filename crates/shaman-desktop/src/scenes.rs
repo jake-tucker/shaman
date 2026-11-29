@@ -447,6 +447,29 @@ pub(crate) const SCENES: &[Scene] = &[
         w.present_approval_if_unblocked();
         w.dismiss_approval();
     }),
+    // A Subagent's Session open: trail in the band, top-level filled in the Sidebar, Subagents Section highlighting
+    // the open Subagent with a nested grandchild needing intervention, and the Subagent bar in place of the composer.
+    ("subagent-session", |w| {
+        pose_subagent_tree(w, SubagentScenePose::ChildOpen);
+    }),
+    // A nested Subagent's Session with a pending Approval standing at its foot in the Subagent bar's place.
+    ("subagent-intervention", |w| {
+        pose_subagent_tree(w, SubagentScenePose::GrandchildIntervention);
+    }),
+    // The Subagent Picker docked over the composer, listing nested working Subagents as the tree they spawned in.
+    ("subagent-picker", |w| {
+        pose_subagent_tree(w, SubagentScenePose::TopLevelPicker);
+    }),
+    // A Sidekick's Session with its "Sessions" Aside (Subagent, local and Remote Subsessions, acted-on Session, and an
+    // unanswered Remote Session) and the Subagent Picker docked over the composer.
+    ("sidekick-subagent-picker", |w| {
+        pose_sidekick_tree(w, false);
+    }),
+    // A Sidekick's Subsession open with a composer under a band saying "begun by …", keeping the Sidekick's row filled
+    // in the Sidebar and the Sidekick's "Sessions" tree in the Aside.
+    ("sidekick-subsession", |w| {
+        pose_sidekick_tree(w, true);
+    }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
     ("command-colours", |w| {
@@ -1219,6 +1242,277 @@ fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
     }
     let snapshot = fixtures::snapshot(&local_active, "Local desktop polish");
     fixtures::open(window, snapshot);
+}
+
+#[derive(Clone, Copy)]
+enum SubagentScenePose {
+    ChildOpen,
+    GrandchildIntervention,
+    TopLevelPicker,
+}
+
+/// Poses a nested Subagent tree (`top` -> `scout` -> `tracer`, plus settled `verifier`) for visual inspection.
+fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
+    attached(window, Platform::current());
+    let top = listed(window);
+    let scout = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
+    let tracer = fixtures::subagent_session(scout.id, "claude", Some("claude-haiku-4-5"));
+    let verifier = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
+    let top_ref = SessionReference::new(Outlook::Local, top.id);
+
+    let mut tracer_entry = fixtures::tree_entry(
+        tracer.id,
+        scout.id,
+        0,
+        "Tracer",
+        "Trace subagent focus transitions",
+        shaman_protocol::ActivityStatus::Active,
+        Some("claude-haiku-4-5"),
+    );
+    tracer_entry.needs_intervention = true;
+    let tree = shaman_protocol::SubagentTreeSnapshot {
+        revision: shaman_protocol::SubagentTreeRevision::INITIAL,
+        top_level: fixtures::tree_top_level(
+            &top,
+            TITLES[0],
+            false,
+            Some("claude"),
+            Some(shaman_protocol::ActivityStatus::Active),
+        ),
+        subagents: vec![
+            fixtures::tree_entry(
+                scout.id,
+                top.id,
+                0,
+                "Scout",
+                "Inspect the Aside tree",
+                shaman_protocol::ActivityStatus::Active,
+                Some("claude-sonnet-4-6"),
+            ),
+            tracer_entry,
+            fixtures::tree_entry(
+                verifier.id,
+                top.id,
+                1,
+                "Verifier",
+                "Check cross-platform list keys",
+                shaman_protocol::ActivityStatus::Completed,
+                Some("claude-sonnet-4-6"),
+            ),
+        ],
+        sessions: Vec::new(),
+    };
+
+    match pose {
+        SubagentScenePose::ChildOpen => {
+            let mut snapshot = fixtures::snapshot(&scout, "Inspect the Aside tree");
+            snapshot.session.status = shaman_protocol::SessionStatus::Active;
+            snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(
+                window.session_clock.now().0.saturating_sub(34_000),
+            ));
+            let working = fixtures::turn(shaman_protocol::TurnStatus::Active);
+            let turn_id = working.id;
+            fixtures::say(
+                &mut snapshot,
+                turn_id,
+                shaman_protocol::MessageRole::User,
+                shaman_protocol::MessageStatus::Completed,
+                "Inspect the Aside tree and trace focus transitions.",
+            );
+            fixtures::act(
+                &mut snapshot,
+                fixtures::subagent_activity(
+                    turn_id,
+                    tracer.id,
+                    "Tracer",
+                    "Trace subagent focus transitions",
+                    shaman_protocol::ActivityStatus::Active,
+                    Some("claude-haiku-4-5"),
+                    false,
+                ),
+            );
+            snapshot.turns.push(working);
+            snapshot.current_model = Some(fixtures::working_model(
+                turn_id,
+                "claude",
+                "claude-sonnet-4-6",
+            ));
+            snapshot
+                .subagent_interventions
+                .push(fixtures::subagent_pending_intervention(
+                    tracer.id, tracer.id,
+                ));
+            fixtures::open(window, snapshot);
+            fixtures::subagent_tree(
+                window,
+                SessionReference::new(Outlook::Local, scout.id),
+                tree,
+            );
+        }
+        SubagentScenePose::GrandchildIntervention => {
+            let mut snapshot = fixtures::snapshot(&tracer, "Trace subagent focus transitions");
+            snapshot.session.status = shaman_protocol::SessionStatus::Active;
+            let (working, _) = fixtures::still_working(&mut snapshot);
+            snapshot.current_model = Some(fixtures::working_model(
+                working,
+                "claude",
+                "claude-haiku-4-5",
+            ));
+            fixtures::pending_approval(
+                &mut snapshot,
+                working,
+                shaman_protocol::ApprovalSubject::Command {
+                    command: "cargo nextest run -p shaman-desktop".to_owned(),
+                    cwd: Some(fixtures::workspace()),
+                    actions: Vec::new(),
+                },
+                None,
+                Some("Verify subagent focus handling"),
+            );
+            fixtures::open(window, snapshot);
+            fixtures::subagent_tree(
+                window,
+                SessionReference::new(Outlook::Local, tracer.id),
+                tree,
+            );
+            window.present_approval_if_unblocked();
+        }
+        SubagentScenePose::TopLevelPicker => {
+            let mut snapshot = fixtures::snapshot(&top, TITLES[0]);
+            snapshot.session.status = shaman_protocol::SessionStatus::Active;
+            snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(
+                window.session_clock.now().0.saturating_sub(52_000),
+            ));
+            let (working, _) = fixtures::still_working(&mut snapshot);
+            fixtures::act(
+                &mut snapshot,
+                fixtures::subagent_activity(
+                    working,
+                    scout.id,
+                    "Scout",
+                    "Inspect the Aside tree",
+                    shaman_protocol::ActivityStatus::Active,
+                    Some("claude-sonnet-4-6"),
+                    false,
+                ),
+            );
+            fixtures::open(window, snapshot);
+            fixtures::subagent_tree(window, top_ref, tree);
+            window.open_subagent_picker();
+        }
+    }
+}
+
+/// Poses a Sidekick's `"Sessions"` tree, either open on the Sidekick with the Subagent Picker docked (`open_subsession
+/// == false`) or open on one of its Subsessions under `"begun by Sidekick"` (`open_subsession == true`).
+fn pose_sidekick_tree(window: &mut Window, open_subsession: bool) {
+    attached(window, Platform::current());
+    let now = window.sidebar.clock.now();
+    let sidekick = fixtures::session();
+    let subagent = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
+    let local_subsession = fixtures::subsession(sidekick.id, "Sidekick");
+    let remote_subsession = fixtures::session();
+    let acted_on = fixtures::session();
+    let unreachable_session = fixtures::session();
+
+    fixtures::remotes(
+        window,
+        vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+            fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Unavailable),
+        ],
+    );
+    fixtures::listing(
+        window,
+        vec![
+            fixtures::standing(
+                fixtures::listed_at(&sidekick, "Sidekick", now),
+                SessionStanding::Working,
+                now,
+            ),
+            fixtures::standing(
+                fixtures::listed_at(&local_subsession, "Refactor client tree", now),
+                SessionStanding::Working,
+                now,
+            ),
+            fixtures::listed_at(&acted_on, "Triage flaky test", now),
+        ],
+    );
+
+    let mut unanswered = fixtures::tree_session(
+        unreachable_session.id,
+        Some("laptop"),
+        "Build macOS bundle",
+        true,
+        None,
+        false,
+    );
+    unanswered.unanswered = true;
+
+    let tree = shaman_protocol::SubagentTreeSnapshot {
+        revision: shaman_protocol::SubagentTreeRevision::INITIAL,
+        top_level: fixtures::tree_top_level(
+            &sidekick,
+            "Sidekick",
+            true,
+            Some("claude"),
+            Some(shaman_protocol::ActivityStatus::Active),
+        ),
+        subagents: vec![fixtures::tree_entry(
+            subagent.id,
+            sidekick.id,
+            0,
+            "Scout",
+            "Check open issues",
+            shaman_protocol::ActivityStatus::Active,
+            Some("claude-sonnet-4-6"),
+        )],
+        sessions: vec![
+            fixtures::tree_session(
+                local_subsession.id,
+                None,
+                "Refactor client tree",
+                true,
+                Some(shaman_protocol::ActivityStatus::Active),
+                false,
+            ),
+            fixtures::tree_session(
+                remote_subsession.id,
+                Some("studio"),
+                "Fix Windows focus",
+                true,
+                Some(shaman_protocol::ActivityStatus::Active),
+                true,
+            ),
+            fixtures::tree_session(
+                acted_on.id,
+                None,
+                "Triage flaky test",
+                false,
+                Some(shaman_protocol::ActivityStatus::Completed),
+                false,
+            ),
+            unanswered,
+        ],
+    };
+    let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
+
+    if open_subsession {
+        let mut snapshot = fixtures::snapshot(&local_subsession, "Refactor client tree");
+        fixtures::still_working(&mut snapshot);
+        fixtures::open(window, snapshot);
+        fixtures::subagent_tree(
+            window,
+            SessionReference::new(Outlook::Local, local_subsession.id),
+            tree,
+        );
+    } else {
+        let mut snapshot = fixtures::snapshot(&sidekick, "Sidekick");
+        fixtures::still_working(&mut snapshot);
+        fixtures::open(window, snapshot);
+        fixtures::subagent_tree(window, sidekick_ref, tree);
+        window.open_subagent_picker();
+    }
 }
 
 /// The scene named `name`.

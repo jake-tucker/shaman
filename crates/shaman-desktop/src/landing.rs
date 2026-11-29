@@ -444,7 +444,10 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
                 .items_center()
                 .scroll(ScrollSpec::stick_bottom())
                 .preserve_focus_on_press(true)
-                .on_press(|window: &mut Window| window.composer.focused = true)
+                .on_press(|window: &mut Window| {
+                    window.leave_aside();
+                    window.composer.focused = true;
+                })
                 .child(column),
         )
         .child(composer::view(window, kit))
@@ -507,6 +510,8 @@ impl Window {
     /// "New session", from its chord or the Sidebar's affordance: the Landing, with a cleared composer, whatever the
     /// main view held, a claim standing given up.
     pub(crate) fn new_session(&mut self) {
+        self.leave_aside();
+        self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),

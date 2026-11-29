@@ -553,6 +553,12 @@ pub(crate) fn settled(window: &mut Window, mode: AppearanceMode) {
     let _ = window
         .model
         .apply(settings_event(|settings| settings.appearance.mode = mode));
+    let hide_subsessions = window.model.settings().sidekick.hide_subsessions;
+    let shown = window.panes.sidebar.is_open() || window.panes.sidebar.is_peeking();
+    window
+        .model
+        .sidebar_mut()
+        .adopt_hide_subsessions(hide_subsessions, shown);
 }
 
 /// Settings as a Server pushes them, as `edit` leaves their defaults.
@@ -833,4 +839,202 @@ pub(crate) fn pending_approval(
     snapshot.pending_approvals_revision =
         SessionRevision(snapshot.pending_approvals_revision.0 + 1);
     (id, activity_id)
+}
+
+/// A Subagent's Session spawned by `parent`, configured with `provider` and
+/// optional confirmed `model`.
+pub(crate) fn subagent_session(parent: SessionId, provider: &str, model: Option<&str>) -> Session {
+    let mut s = session();
+    s.parent = Some(parent);
+    s.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new(provider),
+        model: shaman_protocol::ModelId::new(model.unwrap_or("claude-sonnet-4-6")),
+        options: Default::default(),
+    });
+    s
+}
+
+/// A Subsession begun by a Sidekick Session on the same Server.
+pub(crate) fn subsession(sidekick_id: SessionId, sidekick_title: &str) -> Session {
+    let mut s = session();
+    s.begun_by = Some(shaman_protocol::Author::Sidekick {
+        session_id: sidekick_id,
+        title: sidekick_title.to_owned(),
+    });
+    s
+}
+
+/// A `WorkingModel` confirming `model` on `provider` for `turn_id`.
+pub(crate) fn working_model(
+    turn_id: TurnId,
+    provider: &str,
+    model: &str,
+) -> shaman_protocol::WorkingModel {
+    shaman_protocol::WorkingModel {
+        turn_id,
+        model: shaman_protocol::ModelAttribution {
+            provider: shaman_protocol::ProviderId::new(provider),
+            selected: shaman_protocol::ModelId::new(model),
+            actual: shaman_protocol::ModelId::new(model),
+        },
+    }
+}
+
+/// A `SubagentInterventions` entry with one pending Approval for `session_id`
+/// reached via `via_session_id`.
+pub(crate) fn subagent_pending_intervention(
+    session_id: SessionId,
+    via_session_id: SessionId,
+) -> shaman_protocol::SubagentInterventions {
+    shaman_protocol::SubagentInterventions {
+        session_id,
+        via_session_id,
+        revision: SessionRevision::INITIAL,
+        pending_questionnaires: Vec::new(),
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: vec![ApprovalId::new()],
+        submitting_approvals: Vec::new(),
+    }
+}
+
+/// A Subagent spawn Activity in `turn_id` pointing at `child_id`.
+pub(crate) fn subagent_activity(
+    turn_id: TurnId,
+    child_id: SessionId,
+    name: &str,
+    description: &str,
+    status: ActivityStatus,
+    model: Option<&str>,
+    brokered: bool,
+) -> Activity {
+    Activity::Subagent {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        session_id: child_id,
+        name: name.to_owned(),
+        description: description.to_owned(),
+        model: model.map(shaman_protocol::ModelId::new),
+        brokered,
+        duration_ms: (status != ActivityStatus::Active).then_some(24_000),
+        delegated_at: Some(SessionTimestamp(1_000)),
+    }
+}
+
+/// A Subsession spawn Activity in a Sidekick's Transcript.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn subsession_activity(
+    turn_id: TurnId,
+    session_id: SessionId,
+    origin: Option<&str>,
+    title: &str,
+    prompt: &str,
+) -> Activity {
+    Activity::Subsession {
+        id: ActivityId::new(),
+        turn_id,
+        session_id,
+        origin: origin.map(str::to_owned),
+        origin_fingerprint: None,
+        title: title.to_owned(),
+        prompt: prompt.to_owned(),
+    }
+}
+
+/// A `SubagentTreeTopLevel` for `session` titled `title`.
+pub(crate) fn tree_top_level(
+    session: &Session,
+    title: &str,
+    sidekick: bool,
+    provider: Option<&str>,
+    status: Option<ActivityStatus>,
+) -> shaman_protocol::SubagentTreeTopLevel {
+    shaman_protocol::SubagentTreeTopLevel {
+        session_id: session.id,
+        title: title.to_owned(),
+        working_since: (status == Some(ActivityStatus::Active)).then_some(SessionTimestamp(1_000)),
+        monitoring_since: None,
+        status,
+        worked_ms: Some(12_000),
+        own_working_since: (status == Some(ActivityStatus::Active))
+            .then_some(SessionTimestamp(1_000)),
+        needs_intervention: false,
+        sidekick,
+        workspace_path: session.workspace.path.clone(),
+        workspace_icon: None,
+        provider: provider.map(shaman_protocol::ProviderId::new),
+        model: None,
+    }
+}
+
+/// A `SubagentTreeEntry` for a Subagent in a tree.
+pub(crate) fn tree_entry(
+    session_id: SessionId,
+    parent_session_id: SessionId,
+    spawn_order: u32,
+    name: &str,
+    title: &str,
+    status: ActivityStatus,
+    model: Option<&str>,
+) -> shaman_protocol::SubagentTreeEntry {
+    shaman_protocol::SubagentTreeEntry {
+        session_id,
+        origin: None,
+        origin_fingerprint: None,
+        unanswered: false,
+        parent_session_id,
+        spawn_order,
+        name: name.to_owned(),
+        title: title.to_owned(),
+        model: model.map(shaman_protocol::ModelId::new),
+        status,
+        worked_ms: Some(14_000),
+        working_since: (status == ActivityStatus::Active).then_some(SessionTimestamp(2_000)),
+        monitoring_since: None,
+        needs_intervention: false,
+    }
+}
+
+/// A `SubagentTreeSession` for a Session a Sidekick began or acted on.
+pub(crate) fn tree_session(
+    session_id: SessionId,
+    origin: Option<&str>,
+    title: &str,
+    subsession: bool,
+    status: Option<ActivityStatus>,
+    needs_intervention: bool,
+) -> shaman_protocol::SubagentTreeSession {
+    shaman_protocol::SubagentTreeSession {
+        session_id,
+        origin: origin.map(str::to_owned),
+        origin_fingerprint: None,
+        unanswered: false,
+        unconfirmed: false,
+        subagents_unshown: false,
+        title: title.to_owned(),
+        subsession,
+        workspace_path: workspace(),
+        workspace_icon: None,
+        provider: Some(shaman_protocol::ProviderId::new("claude")),
+        model: Some(shaman_protocol::ModelId::new("claude-sonnet-4-6")),
+        status,
+        worked_ms: Some(18_000),
+        working_since: (status == Some(ActivityStatus::Active)).then_some(SessionTimestamp(2_000)),
+        monitoring_since: None,
+        needs_intervention,
+        acted_at: SessionTimestamp(5_000),
+    }
+}
+
+/// Feeds a `SubagentTreeSnapshot` into `window`'s model as asked through `through`.
+pub(crate) fn subagent_tree(
+    window: &mut Window,
+    through: SessionReference,
+    snapshot: shaman_protocol::SubagentTreeSnapshot,
+) {
+    let _ = window.model.apply(ClientEvent::SubagentTree {
+        through,
+        event: shaman_client_model::events::SubagentTreeEvent::Snapshot(snapshot),
+    });
 }

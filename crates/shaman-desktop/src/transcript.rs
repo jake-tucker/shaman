@@ -52,7 +52,7 @@ use rune::{
     icon, memo, rich, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Button, ButtonVariant, Kit, Markdown, MarkdownStyle, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Spinner};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
@@ -149,6 +149,16 @@ pub(crate) fn show_all_key(unit: &str) -> String {
 
 /// The key of the Working Indicator, which stands after the latest row.
 pub(crate) const WORKING_INDICATOR: &str = "working-indicator";
+
+/// The key of the `"Subagents"` button on the Working Indicator while any
+/// Subagents (or Sidekick Sessions) work beneath the open Session.
+pub(crate) const WORKING_INDICATOR_SUBAGENTS: &str = "working-indicator-subagents";
+
+/// The key of the `"Needs intervention"` badge on a Subagent's row in the
+/// Transcript.
+pub(crate) fn subagent_intervention_key(unit: &str) -> String {
+    format!("{unit}-needs-intervention")
+}
 
 /// What the Transcript is drawn in, held once for every row the list builds.
 struct Drawing {
@@ -328,7 +338,15 @@ fn transcript(
                 if window.row_has_inline_diff(at) {
                     build()
                 } else {
-                    memo(key.clone(), (row.revision, version), build)
+                    let subagent_interventions = window
+                        .model
+                        .subagent_intervention_counts()
+                        .map(|c| (c.approvals, c.questionnaires));
+                    memo(
+                        key.clone(),
+                        (row.revision, version, subagent_interventions),
+                        build,
+                    )
                 }
             },
         )
@@ -343,9 +361,9 @@ fn transcript(
         .px(INSET)
         .items_center()
         .scroll(ScrollSpec::stick_bottom())
-        // A press on a row, or on the space between, leaves the keys in the composer, or puts them back there.
+        // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
-        .on_press(|window: &mut Window| window.composer.focused = true)
+        .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
         // A selection made here is the latest, over one in the composer.
         .on_selection_change(|window: &mut Window, change, _| {
             if change.selection().is_some() {
@@ -354,10 +372,12 @@ fn transcript(
         })
         .child(rows);
     if let Some(indicator) = window.model.working_indicator() {
-        column = column.child(working_indicator(
+        let show_subagents = window.model.has_working_subagents_for_picker();
+        column = column.child(working_indicator_row(
             &indicator,
             window.session_clock.now(),
             None,
+            show_subagents,
             &kit,
         ));
     }
@@ -373,6 +393,16 @@ pub(crate) fn working_indicator(
     indicator: &WorkingIndicator,
     now: SessionTimestamp,
     interrupting: Option<String>,
+    k: &Kit,
+) -> El {
+    working_indicator_row(indicator, now, interrupting, false, k)
+}
+
+fn working_indicator_row(
+    indicator: &WorkingIndicator,
+    now: SessionTimestamp,
+    interrupting: Option<String>,
+    show_subagents: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -419,6 +449,19 @@ pub(crate) fn working_indicator(
                 .color(c.text_muted)
                 .truncate()
                 .min_w(0.0),
+        );
+    }
+    if show_subagents {
+        line = line.child(
+            Button::new(crate::subagent::SUBAGENTS_LABEL)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|window: &mut Window| {
+                    window.open_subagent_picker();
+                })
+                .build(k)
+                .key(WORKING_INDICATOR_SUBAGENTS)
+                .preserve_focus_on_press(true),
         );
     }
     line
@@ -774,7 +817,7 @@ fn work_marker(members: &[&Activity], drawing: &Drawing) -> (El, El, String) {
 /// The mark how a piece of work stands is drawn as, and the colour it is drawn in, the role the model maps it to
 /// painted from the theme: the one place a standing becomes a glyph and a colour. Running, the Spinner; done, the
 /// tick; settled short, the cross of a stop or a failure.
-fn mark(standing: WorkStanding, k: &Kit) -> (El, rune::Color) {
+pub(crate) fn mark(standing: WorkStanding, k: &Kit) -> (El, rune::Color) {
     let tint = theme::role(k, standing.role());
     let glyph = match standing {
         WorkStanding::Running => {
@@ -859,7 +902,16 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
-        .child(crate::icons::glyph(kind_glyph(activity), 13.0, tint))
+        .child(match activity {
+            Activity::Subagent { status, .. } => {
+                mark(
+                    WorkStanding::of_status(*status).unwrap_or(WorkStanding::Done),
+                    k,
+                )
+                .0
+            }
+            _ => crate::icons::glyph(kind_glyph(activity), 13.0, tint),
+        })
         .child(
             text(what)
                 .key(text_key(key))
@@ -869,6 +921,77 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
                 .truncate()
                 .min_w(0.0),
         );
+    // A Subagent's row in its parent's Transcript opens the Subagent's Session,
+    // marks pending Interventions with "Needs intervention", and NEVER offers a
+    // Stop button (spec E8).
+    if let Activity::Subagent { session_id, .. } = activity {
+        let needs_intervention = !model.interventions_are_held()
+            && model.open().snapshot().is_some_and(|snapshot| {
+                snapshot.pending_approvals_in_subagent(*session_id) > 0
+                    || snapshot.pending_questionnaires_in_subagent(*session_id) > 0
+            });
+        if needs_intervention {
+            spoken.push(crate::subagent::NEEDS_INTERVENTION.to_owned());
+            line = line.child(
+                text(crate::subagent::NEEDS_INTERVENTION)
+                    .key(subagent_intervention_key(key))
+                    .font(k.ty.small_medium)
+                    .color(theme::role(k, StatusRole::Warning)),
+            );
+        }
+        let target = model
+            .open()
+            .reference()
+            .map(|open| SessionReference::new(open.origin.clone(), *session_id));
+        if let Some(target) = target {
+            return col().w_full().min_w(0.0).child(
+                k.interactive(line)
+                    .role("button")
+                    .label(spoken.join(", "))
+                    .preserve_focus_on_press(true)
+                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.open_tree_entry(target.clone());
+                        window.focus_main_foot(tx);
+                    }),
+            );
+        }
+        return col()
+            .w_full()
+            .min_w(0.0)
+            .child(line.role("group").label(spoken.join(", ")));
+    }
+    // A Subsession's row in a Sidekick's Transcript opens that Subsession.
+    if let Activity::Subsession {
+        session_id, origin, ..
+    } = activity
+    {
+        let target = model.open().reference().and_then(|open| match origin {
+            None => Some(SessionReference::new(open.origin.clone(), *session_id)),
+            Some(remote) if open.origin == shaman_protocol::Outlook::Local => {
+                Some(SessionReference::new(
+                    shaman_protocol::Outlook::Remote(remote.clone()),
+                    *session_id,
+                ))
+            }
+            Some(_) => None,
+        });
+        if let Some(target) = target {
+            return col().w_full().min_w(0.0).child(
+                k.interactive(line)
+                    .role("button")
+                    .label(spoken.join(", "))
+                    .preserve_focus_on_press(true)
+                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.open_tree_entry(target.clone());
+                        window.focus_main_foot(tx);
+                    }),
+            );
+        }
+        return col()
+            .w_full()
+            .min_w(0.0)
+            .child(line.role("group").label(spoken.join(", ")));
+    }
     if let Activity::FileChange {
         diff_summary: Some(summary),
         ..
@@ -1307,7 +1430,43 @@ pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) ->
         }
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
         Activity::Approval { .. } => crate::approval::transcript_row_text(activity, workspace),
-        Activity::Subagent { name, .. } => name.clone(),
+        Activity::Subagent {
+            name,
+            description,
+            duration_ms,
+            ..
+        } => {
+            let mut out = name.clone();
+            let desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !desc.is_empty() {
+                out.push_str(": ");
+                out.push_str(&desc);
+            }
+            if let Some(ms) = duration_ms {
+                out.push_str(" · ");
+                out.push_str(&shaman_client_model::transcript::humanized_duration(*ms));
+            }
+            out
+        }
+        Activity::Subsession {
+            title,
+            prompt,
+            origin,
+            ..
+        } => {
+            let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = one(title);
+            let prompt = one(prompt);
+            let mut out = match origin {
+                None => format!("Subsession: {title}"),
+                Some(remote) => format!("Subsession on {}: {title}", one(remote)),
+            };
+            if !prompt.is_empty() && prompt != title {
+                out.push_str(": ");
+                out.push_str(&prompt);
+            }
+            out
+        }
         Activity::Unknown { kind, .. } => unknown_activity(kind),
         _ => String::new(),
     }
@@ -1399,7 +1558,7 @@ impl Window {
     /// Asks again for the Session that failed to open, as "Try again" does.
     fn open_again(&mut self) {
         if let Some(route) = self.model.open().route().cloned() {
-            self.open_session(route);
+            self.open_tree_entry(route);
         }
     }
 

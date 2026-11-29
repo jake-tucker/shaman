@@ -16,6 +16,7 @@ use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
 use shaman_client_model::header::SessionHeader;
+use shaman_client_model::subagent_tree::{BegunByReading, TrailCrumb};
 use shaman_client_model::working::WorkingState;
 
 use crate::icons;
@@ -32,8 +33,22 @@ pub(crate) const ON: &str = "on";
 pub(crate) const SHOW_ASIDE: &str = "Show aside";
 pub(crate) const HIDE_ASIDE: &str = "Hide aside";
 
-/// What stands between the Remote a Session works on and its Workspace.
+/// What stands between the Remote a Session works on and its Workspace, and
+/// between steps in a Subagent's trail.
 const REMOTE_SEPARATOR: &str = "›";
+
+/// The key of the trail container drawn in the band while a Subagent's Session
+/// is open.
+pub(crate) const BAND_TRAIL_KEY: &str = "band-trail";
+
+/// The key of the `"begun by …"` link or label drawn in the band while a
+/// Sidekick's Subsession is open.
+pub(crate) const BAND_BEGUN_BY_KEY: &str = "band-begun-by";
+
+/// The key of ancestor `index` (0 = top-level Session) in the Subagent trail.
+pub(crate) fn trail_crumb_key(index: usize) -> String {
+    format!("band-trail-{index}")
+}
 
 /// The band above the main view and the Aside: the open Session's header, then the Aside's toggle, clear of the
 /// window's own controls at its trailing end. Rune's split view lays it out across the top of the two.
@@ -45,7 +60,13 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         .expanded(open)
         .label(label)
         .help(label)
-        .on_press(|window: &mut Window| window.panes.toggle_aside())
+        .on_press_tx(|window: &mut Window, tx| {
+            let was_aside_focused = window.aside_focused;
+            window.panes.toggle_aside();
+            if !window.panes.aside.is_open() && was_aside_focused {
+                window.focus_main_foot(tx);
+            }
+        })
         .build(kit)
         .key("aside-toggle")
         // A press leaves the keys where they were, in the composer as they rest.
@@ -114,12 +135,75 @@ fn header(window: &Window, kit: &Kit) -> El {
     // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
     // gives it, and nothing it cannot read yet.
     match window.model.session_header() {
-        Some(header) if open.opening_error().is_none() => session(window, line, &header, kit),
+        Some(header) if open.opening_error().is_none() => {
+            if window.model.is_subagent_session() {
+                subagent_trail(window, line, &header, kit)
+            } else {
+                session(window, line, &header, kit)
+            }
+        }
         _ => match window.model.listed_title() {
             Some(listed) => line.child(title(listed, kit)),
             None => line,
         },
     }
+}
+
+/// The band while a Subagent's Session is open: the trail of Sessions above it,
+/// each a way back, ending in the Subagent's own Title.
+fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
+    let c = &kit.c;
+    let crumbs: Vec<TrailCrumb> = window.model.band_trail();
+    let mut trail = row()
+        .key(BAND_TRAIL_KEY)
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink();
+    for (index, crumb) in crumbs.into_iter().enumerate() {
+        let target = crumb.reference;
+        let label = format!("Back to {}", crumb.title);
+        let btn = kit
+            .interactive(
+                row()
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(kit.radius.sm)
+                    .center_y()
+                    .child(
+                        text(crumb.title)
+                            .font(kit.ty.body)
+                            .color(c.text_muted)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            )
+            .key(trail_crumb_key(index))
+            .role("button")
+            .label(label)
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx| {
+                window.open_tree_entry(target.clone());
+                window.focus_main_foot(tx);
+            });
+        trail = trail.child(btn).child(
+            text(REMOTE_SEPARATOR)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .a11y_hidden(),
+        );
+    }
+    let own_title = if !header.title.is_empty() {
+        header.title.clone()
+    } else {
+        window
+            .model
+            .subagent_bar()
+            .map(|bar| bar.name)
+            .unwrap_or_else(|| "Subagent".to_owned())
+    };
+    trail = trail.child(title(own_title, kit));
+    line.child(trail)
 }
 
 /// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
@@ -140,6 +224,9 @@ fn session(window: &Window, mut line: El, header: &SessionHeader<'_>, kit: &Kit)
             line = line.child(icons::glyph(icon, 15.0, c.icon_base).key("band-icon"));
         }
         line = line.child(title(header.title.clone(), kit));
+    }
+    if let Some(begun_by) = window.model.band_begun_by() {
+        line = line.child(begun_by_view(begun_by, kit));
     }
     let mut place = row()
         .key("band-place")
@@ -176,6 +263,46 @@ fn session(window: &Window, mut line: El, header: &SessionHeader<'_>, kit: &Kit)
                 .min_w(0.0),
         );
     line.child(place).children(checkout(header, kit))
+}
+
+/// What the band says beside a Sidekick's Subsession's Title: `"begun by …"`,
+/// clickable to return to the Sidekick's Session where reachable.
+fn begun_by_view(begun_by: BegunByReading, kit: &Kit) -> El {
+    let c = &kit.c;
+    match begun_by {
+        BegunByReading::Clickable(crumb) => {
+            let said = format!("begun by {}", crumb.title);
+            let target = crumb.reference;
+            kit.interactive(
+                row()
+                    .px(5.0)
+                    .py(2.0)
+                    .radius(kit.radius.sm)
+                    .center_y()
+                    .child(
+                        text(said.clone())
+                            .font(kit.ty.small)
+                            .color(c.text_muted)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            )
+            .key(BAND_BEGUN_BY_KEY)
+            .role("button")
+            .label(said)
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx| {
+                window.open_tree_entry(target.clone());
+                window.focus_main_foot(tx);
+            })
+        }
+        BegunByReading::LabelOnly(who) => text(format!("begun by {who}"))
+            .key(BAND_BEGUN_BY_KEY)
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .truncate()
+            .min_w(0.0),
+    }
 }
 
 /// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.

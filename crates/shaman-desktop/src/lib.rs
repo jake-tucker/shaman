@@ -56,6 +56,7 @@ mod sessions;
 pub mod shell_env;
 #[doc(hidden)]
 pub mod start;
+mod subagent;
 #[cfg(test)]
 mod testing;
 mod theme;

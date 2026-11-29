@@ -43,7 +43,6 @@ use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
 
 use crate::approval::{APPROVAL_WAY_BACK_KEY, way_back_label, way_back_text};
-use crate::model::moment;
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
@@ -90,18 +89,29 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .child(composer(window, kit).max_w(COLUMN))
 }
 
-/// The foot of an open Session's content column: queued Prompts stacked above either the standing Approval panel
-/// (with the composer status line above it so submission errors remain visible) or the composer itself.
+/// The foot of an open Session's content column: queued Prompts (on non-Subagent
+/// Sessions) and the docked Subagent Picker (while open) stacked above the
+/// standing Approval panel (in the composer's or Subagent bar's place), the
+/// Subagent bar (for a Subagent's Session), or the composer itself.
 pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
     let kit = &styles.kit;
     let mut stack = col().key("session-foot").w_full().max_w(COLUMN).gap(6.0);
-    if let Some(queue) = queued_prompts(window, kit) {
+    if !window.model.is_subagent_session()
+        && let Some(queue) = queued_prompts(window, kit)
+    {
         stack = stack.child(queue);
+    }
+    if let Some(picker) = crate::subagent::picker_view(window, kit) {
+        stack = stack.child(picker);
     }
     if window.model.open_approval().is_some() {
         stack = stack
             .child(line(window, kit))
             .child(crate::approval::view(window, styles));
+    } else if window.model.subagent_bar().is_some() {
+        stack = stack
+            .child(line(window, kit))
+            .child(crate::subagent::bar_view(window, kit));
     } else {
         stack = stack.child(composer(window, kit));
     }
@@ -194,7 +204,10 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         // A press anywhere in the box puts the keys in the field: on its padding, beside the button, or on the button
         // disabled, which takes no press of its own.
         .preserve_focus_on_press(true)
-        .on_press(|window: &mut Window| window.composer.focused = true)
+        .on_press(|window: &mut Window| {
+            window.leave_aside();
+            window.composer.focused = true;
+        })
         .child(auto_grow(field, LINES.0, LINES.1))
         .child(foot);
     col()
@@ -221,7 +234,7 @@ fn line(window: &Window, kit: &Kit) -> El {
     // stands for; otherwise the model's own line.
     let said = window
         .model
-        .interrupt_armed_said(STOP_KEY, false)
+        .interrupt_armed_said(STOP_KEY, window.model.sessions_beneath_working())
         .or_else(|| window.model.interrupt_requested_said())
         .or_else(|| window.model.composer_line().map(str::to_owned));
     if let Some(said) = said {
@@ -281,7 +294,9 @@ fn line(window: &Window, kit: &Kit) -> El {
 /// work and Send where none is, disabled where the model would send nothing, as while the Session in view is on its way
 /// or failed to open. A press leaves the keys where they were.
 fn button(window: &Window, kit: &Kit) -> El {
-    let reading = window.model.composer_button(false);
+    let reading = window
+        .model
+        .composer_button(window.model.sessions_beneath_working());
     let button = match reading.act {
         ComposerAct::Stop { armed } => {
             let keys = if armed { STOP_ARMED } else { STOP_KEY }.to_owned();
@@ -366,12 +381,18 @@ pub(crate) fn bare(mods: Mods) -> bool {
 
 /// The composer's key hook, which Rune runs before its editor sees a key: whether the composer took it.
 pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // Esc never leaves the field and never clears the draft: the field takes it whether or not it has an interrupt to
-    // arm or carry out.
+    window.leave_aside();
+    // Esc never leaves the field and never clears the draft: shuts an open
+    // Subagent Picker first (E10 Esc priority #2), otherwise arms or carries
+    // out an interrupt.
     if ev.key == Key::Escape {
         // Held, it arms or stops nothing more: only a press does.
         if !tx.key_repeat() {
-            window.interrupt();
+            if window.model.subagent_picker().is_open() {
+                window.close_subagent_picker();
+            } else {
+                window.interrupt();
+            }
         }
         return true;
     }
@@ -417,7 +438,15 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Up if bare(ev.mods) && collapsed && caret == 0 => return window.recall(true),
-        Key::Down if bare(ev.mods) && at_end => return window.recall(false),
+        Key::Down if bare(ev.mods) && at_end => {
+            if window.recall(false) {
+                return true;
+            }
+            if window.composer.text.is_empty() {
+                return window.open_subagent_picker();
+            }
+            return false;
+        }
         _ => {}
     }
     // Follow latest, once the caret is at the draft's end; before then the chord takes the caret there, as the
@@ -475,7 +504,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     // The composer's mode alone, settled at the lapse the model named; nothing else a tick moves.
     window.model.settle_composer_mode(Moment {
         now: lapses_at,
-        ..moment()
+        ..window.window_moment()
     });
     true
 }
@@ -492,10 +521,11 @@ impl Window {
 
     /// Esc: the interrupt's first press arms it, where there is anything to stop, and its second carries it out.
     fn interrupt(&mut self) {
+        let now = self.window_moment();
         let act = if self.model.interrupt_armed() {
-            ReaderAct::ConfirmInterrupt(moment())
+            ReaderAct::ConfirmInterrupt(now)
         } else {
-            ReaderAct::RequestInterrupt(moment())
+            ReaderAct::RequestInterrupt(now)
         };
         let applied = self.apply(ClientEvent::Reader(act));
         self.reply(owed::owed(applied));
@@ -505,7 +535,8 @@ impl Window {
     /// Stop, pressed: the interrupt armed where it is not, and carried out, as Esc twice would.
     fn stop(&mut self) {
         if !self.model.interrupt_armed() {
-            self.apply(ClientEvent::Reader(ReaderAct::RequestInterrupt(moment())));
+            let now = self.window_moment();
+            self.apply(ClientEvent::Reader(ReaderAct::RequestInterrupt(now)));
         }
         self.interrupt();
     }

@@ -520,13 +520,14 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         } else if was.is_some()
             && !overlay_open
+            && !window.model.subagent_picker().is_open()
+            && !window.aside_focused
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
             && matches!(window.server, ServerStanding::Attached)
         {
-            window.composer.focused = true;
-            tx.focus_when_shown("composer", false);
+            window.focus_main_foot(tx);
             changed = true;
         }
     }
@@ -542,6 +543,8 @@ impl Window {
             || self.reconnect_overlay_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
+            || self.model.subagent_picker().is_open()
+            || self.aside_focused
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
@@ -594,9 +597,11 @@ impl Window {
         self.reply(owed::owed(applied));
         if self.model.open_approval().is_some() {
             // Force focus onto the Approval panel on the next poll even when the same Approval was already
-            // standing while focus had moved elsewhere (e.g. Sidebar search).
+            // standing while focus had moved elsewhere (e.g. Sidebar search or Aside).
             self.approval_focused = None;
             self.sidebar.search.focused = false;
+            self.leave_aside();
+            self.model.close_subagent_picker();
             true
         } else {
             false
@@ -612,6 +617,8 @@ impl Window {
         if self.model.open_approval().is_some() {
             self.approval_focused = None;
             self.sidebar.search.focused = false;
+            self.leave_aside();
+            self.model.close_subagent_picker();
         }
     }
 

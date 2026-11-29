@@ -13,11 +13,10 @@
 //! What the model's entrance takes as the runtime hands it is translated once, by
 //! [`shaman_client_runtime::taking::model_event`]. The rest is the window's, as it is any Client's that drives the
 //! model's entrance: a listing into the Sidebar's listing the model holds, a stream that ended into a new subscription,
-//! a lifecycle event's Session catalog into that listing. What the model does not hold yet the window leaves: the
-//! Subagent tree and a Remote's loss held back for a grace are the TUI's still, and the window draws neither. The
-//! timers the window waits on with the model are the runtime's, asked for in what the window wants: when a Session on
-//! its way open is to say it is loading, and the ticks a running command the reader can see grows into its live tail
-//! on, both of which the model keeps.
+//! a lifecycle event's Session catalog into that listing. The timers the window waits on with the model are the
+//! runtime's, asked for in what the window wants: the grace timers for recovering Origins, when a Session on its way
+//! open or a Subagent tree is to say it is loading, the per-tree Subagent subscription, and the ticks a running
+//! command the reader can see grows into its live tail on, all of which the model keeps.
 //!
 //! The composer's text, caret and selection are the window's own; the draft it edits is the model's, kept under the
 //! Session in view. Each edit is handed to that draft as it is made, and the composer shows that draft afresh whenever
@@ -49,8 +48,8 @@ use crate::run::{Ask, Desktop, Handed, Replier};
 use crate::theme::{self, Form};
 use crate::window::Window;
 
-/// The moment the model is handed with what it takes: now, with nothing listed beneath the open Session at work,
-/// since the window lists nothing beneath it.
+/// A neutral moment for debug scenes and tests that feed fixtures outside a live [`Window::window_moment`] call.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn moment() -> Moment {
     Moment {
         now: Instant::now(),
@@ -91,27 +90,49 @@ impl Window {
         }
     }
 
+    /// The moment the model is handed with what it takes: now, carrying whether any Sessions beneath the open Session
+    /// are currently working.
+    pub(crate) fn window_moment(&self) -> Moment {
+        Moment {
+            now: Instant::now(),
+            sessions_beneath_working: self.model.sessions_beneath_working(),
+        }
+    }
+
     /// What the run is to keep as the window stands: the 1-second grace timers for recovering Origins (including this
     /// machine's own Server, whose loss stands the reconnect overlay after its grace), the timer that ends the quiet
-    /// time of a Session on its way open, and ticks while a running command or Tool Call the reader can see is still
-    /// owed its growth into its live tail, which `transcript.commandAutoExpand` gives it on a tick past its delay;
-    /// what else moves of its own accord, Rune moves.
+    /// time of a Session on its way open, the per-tree subscription and its quiet-time deadline while the Aside stands
+    /// open, and ticks while a running command or Tool Call the reader can see is still owed its growth into its live
+    /// tail, which `transcript.commandAutoExpand` gives it on a tick past its delay; what else moves of its own
+    /// accord, Rune moves.
     fn wants(&self) -> Wants {
         Wants {
             awaiting_grace: self.model.connection().origins_awaiting_grace(),
             opening_loading: self.model.open().loading_deadline(),
+            tree_loading: self
+                .panes
+                .aside
+                .is_open()
+                .then(|| {
+                    self.model
+                        .subagent_tree()
+                        .loading_deadline(self.model.open().route(), Instant::now())
+                })
+                .flatten(),
+            subagent_tree: self.model.subagent_tree_request(),
             ticking: self.model.owes_live_output_growth(),
             ..Wants::default()
         }
     }
 
     /// Remote catalog streams the runtime must keep open for the window: every Remote the Sidebar's scope follows,
-    /// plus the current Outlook where it is a Remote.
+    /// the current Outlook where it is a Remote, and any Remote carrying Sessions in the followed Subagent tree.
     pub(crate) fn catalog_origins(&self) -> HashSet<Outlook> {
         let mut origins = self.model.sidebar().catalog_origins();
         if matches!(self.model.outlook(), Outlook::Remote(_)) {
             origins.insert(self.model.outlook().clone());
         }
+        origins.extend(self.model.subagent_tree().catalog_origins());
         origins
     }
 
@@ -142,7 +163,11 @@ impl Window {
             }));
         }
         if let Some(route) = self.model.open().route() {
-            asks.push(owed::opening(route.clone()));
+            if self.model.is_subagent_session() || self.model.is_subagent_in_tree(route) {
+                asks.push(owed::opening_subagent(route.clone()));
+            } else {
+                asks.push(owed::opening(route.clone()));
+            }
         }
         asks.extend(self.resolve_landing());
         self.reply(asks);
@@ -351,11 +376,26 @@ impl Window {
             event => event,
         };
         // What no surface of the first window asks for, or is still the TUI's to take, the model does not take.
-        let Ok(event) = taking::model_event(event, moment()) else {
+        let before_origins = self.catalog_origins();
+        let Ok(event) = taking::model_event(event, self.window_moment()) else {
             return Vec::new();
         };
         let mut asks = owed::owed(self.apply(event));
         asks.extend(self.listing_asks());
+        let after_origins = self.catalog_origins();
+        if after_origins != before_origins
+            && !asks.iter().any(|ask| {
+                matches!(
+                    ask,
+                    Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins { .. })
+                )
+            })
+        {
+            asks.push(Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins {
+                catalog_origins: after_origins,
+                requests: Vec::new(),
+            }));
+        }
         asks
     }
 
@@ -388,14 +428,21 @@ impl Window {
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
-        let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), moment()) {
-            Ok(event) => self.apply(event),
-            Err(_) => unreachable!("the model takes every lifecycle event"),
-        };
+        let mut applied =
+            match taking::model_event(RuntimeEvent::Lifecycle(event), self.window_moment()) {
+                Ok(event) => self.apply(event),
+                Err(_) => unreachable!("the model takes every lifecycle event"),
+            };
         let remotes_changed = applied.remotes.take();
         // The window opens under its Server's Settings as they first arrive.
         if !had_settings && self.model.settings_received() {
             self.take_opening();
+        } else if self.model.settings_received() {
+            let hide_subsessions = self.model.settings().sidekick.hide_subsessions;
+            let shown = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
+            self.model
+                .sidebar_mut()
+                .adopt_hide_subsessions(hide_subsessions, shown);
         }
         let pinned = self.pinned();
         if pinned != was {
@@ -600,6 +647,8 @@ impl Window {
     /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
     /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
     pub(crate) fn turn_outlook(&mut self, outlook: Outlook) {
+        self.leave_aside();
+        self.model.close_subagent_picker();
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
         self.sidebar.resting_on = None;
@@ -630,6 +679,22 @@ impl Window {
     /// from an Everywhere listing), the Outlook turns toward its Origin first, remembering its Workspace or adopting
     /// the opened Session's own while keeping Everywhere chosen.
     pub(crate) fn open_session(&mut self, session: SessionReference) {
+        self.open_session_inner(session, false);
+    }
+
+    /// Opens `session` from the Subagents Section, Subagent Picker, band trail,
+    /// `"begun by …"`, or a Transcript Subagent/Subsession row. Subagent
+    /// Sessions attach without being reported Viewed (`owed::opening_subagent`);
+    /// top-level Sessions, Subsessions, and Sessions a Sidekick acted on attach
+    /// as themselves (`owed::opening`).
+    pub(crate) fn open_tree_entry(&mut self, session: SessionReference) {
+        let is_subagent = self.model.is_subagent_in_tree(&session);
+        self.open_session_inner(session, is_subagent);
+    }
+
+    fn open_session_inner(&mut self, session: SessionReference, as_subagent: bool) {
+        self.leave_aside();
+        self.model.close_subagent_picker();
         if self.model.open().settled_route() == Some(&session) {
             return;
         }
@@ -642,6 +707,11 @@ impl Window {
                 .listed_session(&session)
                 .and_then(|listed| listed.readable())
                 .map(listed_context);
+            let tree_workspace = self
+                .model
+                .remote_tree_entry_workspace(&session)
+                .flatten()
+                .map(PathBuf::from);
             let remembers = self.model.landing().remembers(&origin);
             let (fallback, remember_checkout) = if let Some(context) = context {
                 let checkout = (!remembers).then(|| ResolvedCheckout::of(&context));
@@ -652,6 +722,8 @@ impl Window {
                     ),
                     checkout,
                 )
+            } else if let Some(path) = tree_workspace {
+                ((Workspace::directory(path.clone()), Some(path)), None)
             } else {
                 (
                     (
@@ -673,19 +745,43 @@ impl Window {
         } else {
             asks.extend(self.cancel_route_resolutions());
         }
+        let now = self.window_moment();
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
-            ReaderAct::OpenSession(session.clone(), moment()),
+            ReaderAct::OpenSession(session.clone(), now),
         ))));
-        asks.push(owed::opening(session));
+        if as_subagent {
+            asks.push(owed::opening_subagent(session));
+        } else {
+            asks.push(owed::opening(session));
+        }
         asks.extend(self.listing_asks());
         self.sync_diffs();
         self.reply(asks);
         self.show_draft();
     }
 
+    /// Returns from an open Subagent's Session to the Session that spawned it,
+    /// answering whether a Subagent's Session was open.
+    pub(crate) fn leave_subagent(&mut self) -> bool {
+        let Some(parent) = self.model.open_subagent_parent() else {
+            return false;
+        };
+        self.open_tree_entry(parent);
+        true
+    }
+
+    /// Stops one working Subagent (or working Sidekick-tracked Session) at
+    /// once, without asking first; the Server cascades the stop to any
+    /// Subagents it spawned.
+    pub(crate) fn stop_subagent(&mut self, session: SessionReference) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::StopSubagent(session)));
+    }
+
     /// Leaves the Session the main view has open for the Landing, as the reader beginning anew does, the new-Session
     /// affordance among them; with no run, the next run begins with nothing open.
     pub(crate) fn leave_session(&mut self) {
+        self.leave_aside();
+        self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::Command(SemanticSessionCommand::on_view(
@@ -700,6 +796,7 @@ impl Window {
     /// the span the edit changed, the text the two hold alike before and after it standing, so that what the draft
     /// binds outside the edit (a picture's label, a paste) stands too, as the model's own edits keep it.
     pub(crate) fn composed(&mut self) {
+        self.leave_aside();
         let key = self.model.draft_in_view();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
         let (changed, written) = edited(draft.text(), &self.composer.text);
@@ -718,6 +815,9 @@ impl Window {
             if self.model.diff_sheet().is_none()
                 && self.model.open_approval().is_none()
                 && !self.reconnect_overlay_open()
+                && !self.model.is_subagent_session()
+                && !self.model.subagent_picker().is_open()
+                && !self.aside_focused
             {
                 self.composer.focused |= replaced;
             }
