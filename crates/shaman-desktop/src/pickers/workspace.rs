@@ -1,0 +1,603 @@
+//! The Workspace Picker dialog and its inline Description editor.
+
+use rune::{
+    Cursor, El, Key, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, auto_grow, col, el, icon,
+    row, text, text_input,
+};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, MenuItem, Spinner, context_menu};
+use shaman_client_model::destination::DestinationPurpose;
+use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
+use shaman_client_model::workspace_picker::{
+    DescriptionEdit, WorkspacePickerChoice, WorkspacePickerRowKind,
+};
+use shaman_client_runtime::RuntimeRequest;
+use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
+
+use super::{DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog, list_step, sync_edit};
+use crate::icons;
+use crate::run::Ask;
+use crate::window::Window;
+
+/// What the Workspace Picker dialog is titled.
+pub(crate) const TITLE: &str = "Switch workspace";
+
+/// What the Browse row reads while no search query is typed.
+pub(crate) const BROWSE: &str = "Browse directories…";
+
+/// What the button and menu entry to edit a Workspace's Description read.
+pub(crate) const EDIT_DESCRIPTION: &str = "Edit description";
+
+/// Draws the Workspace Picker (or its Description editor while open) into `layer`.
+pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    let picker = window.model.workspace_picker();
+    let outlook = window.model.outlook().remote_name();
+    if let Some(editor) = picker.description_editor() {
+        let saving = editor.saving;
+        let over = editor.kept_chars > MAX_WORKSPACE_DESCRIPTION_CHARS;
+        let title = format!("Describe {}", editor.name);
+        let status = if let Some(error) = editor.error {
+            (error.to_owned(), kit.c.danger.fg)
+        } else if saving {
+            ("Saving…".to_owned(), kit.c.text_muted)
+        } else if editor.kept_chars == 0 {
+            (
+                "Save it blank to let Shaman describe it".to_owned(),
+                kit.c.text_muted,
+            )
+        } else if over {
+            (
+                format!(
+                    "{}/{MAX_WORKSPACE_DESCRIPTION_CHARS} · over the limit",
+                    editor.kept_chars
+                ),
+                kit.c.danger.fg,
+            )
+        } else {
+            (
+                format!("{}/{MAX_WORKSPACE_DESCRIPTION_CHARS}", editor.kept_chars),
+                kit.c.text_muted,
+            )
+        };
+
+        let field = text_input(&window.pickers.description_edit, kit.ty.body)
+            .key("workspace-description-input")
+            .label(title.clone())
+            .placeholder("Describe this workspace", kit.c.text_faint)
+            .color(kit.c.text_base)
+            .w_full()
+            .min_w(0.0)
+            .autofocus()
+            .on_edit(|window: &mut Window| &mut window.pickers.description_edit)
+            .on_input_change(|window: &mut Window, _| {
+                let text = window.pickers.description_edit.text.clone();
+                window
+                    .model
+                    .workspace_picker_mut()
+                    .set_description_text(&text);
+            });
+
+        let body = vec![
+            col()
+                .w_full()
+                .padding(16.0)
+                .gap(10.0)
+                .child(
+                    col()
+                        .w_full()
+                        .padding(10.0)
+                        .radius(8.0)
+                        .fill(kit.c.bg_base)
+                        .border(1.0, kit.c.border_base)
+                        .child(auto_grow(field, 2, 6)),
+                )
+                .child(
+                    text(status.0)
+                        .key("workspace-description-status")
+                        .font(kit.ty.small)
+                        .color(status.1)
+                        .wrap(),
+                ),
+        ];
+
+        let footer = row()
+            .key("workspace-description-footer")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(saving)
+                    .on_press(Window::cancel_workspace_description)
+                    .build(kit)
+                    .key("workspace-description-cancel"),
+            )
+            .child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(saving || over)
+                    .on_press(Window::save_workspace_description)
+                    .build(kit)
+                    .key("workspace-description-save"),
+            );
+
+        dialog(
+            DialogFrame {
+                prefix: "workspace-picker",
+                title: &title,
+                outlook,
+                height: None,
+                dismiss_disabled: saving,
+                dismiss: Window::cancel_workspace_description,
+                key_preview: Some(description_key),
+                body,
+                footer: Some(footer),
+            },
+            kit,
+            layer,
+        );
+        return;
+    }
+
+    let c = &kit.c;
+    let rows = picker.rows();
+
+    let search_field = text_input(&window.pickers.workspace_search, kit.ty.body)
+        .key("workspace-picker-search")
+        .label("Search workspaces")
+        .placeholder("Search workspaces", c.text_faint)
+        .color(c.text_base)
+        .w_full()
+        .min_w(0.0)
+        .autofocus()
+        .on_edit(|window: &mut Window| &mut window.pickers.workspace_search)
+        .on_input_change(|window: &mut Window, _| {
+            let query = window.pickers.workspace_search.text.clone();
+            window.model.workspace_picker_mut().set_query(&query);
+        });
+
+    let search_box = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(icon(kit.glyph.search, 14.0).color(c.icon_muted))
+        .child(search_field);
+
+    let mut body = vec![search_box];
+
+    if let Some(error) = picker.error() {
+        body.push(
+            row()
+                .key("workspace-picker-error")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .fill(c.danger.bg)
+                .child(
+                    text(error.to_owned())
+                        .font(kit.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                ),
+        );
+    }
+    if let Some(refusal) = picker.refusal() {
+        body.push(
+            row()
+                .key("workspace-picker-refusal")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .fill(c.danger.bg)
+                .child(
+                    text(refusal.to_owned())
+                        .font(kit.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                ),
+        );
+    }
+
+    let list_content = if picker.is_loading() {
+        row()
+            .key("workspace-picker-loading")
+            .w_full()
+            .padding(16.0)
+            .gap(8.0)
+            .center_y()
+            .child(Spinner::new().size(14.0).build(kit))
+            .child(
+                text("Loading workspaces…")
+                    .font(kit.ty.small)
+                    .color(c.text_muted),
+            )
+    } else if rows.is_empty() {
+        row()
+            .key("workspace-picker-empty")
+            .w_full()
+            .padding(16.0)
+            .child(
+                text("No workspaces found")
+                    .font(kit.ty.small)
+                    .color(c.text_muted),
+            )
+    } else {
+        let mut list = col().w_full().py(4.0).gap(2.0);
+        for (index, item) in rows.into_iter().enumerate() {
+            let selected = item.selected;
+            match item.kind {
+                WorkspacePickerRowKind::Browse => {
+                    let mut browse_row = row()
+                        .key("workspace-picker-browse")
+                        .role("option")
+                        .label(BROWSE)
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover_fill(c.hover)
+                        .cursor(Cursor::Pointer)
+                        .preserve_focus_on_press(true)
+                        .on_press(|window: &mut Window| {
+                            window.open_directory_browser(
+                                DirectoryBrowserProvenance::FromWorkspacePicker(
+                                    DestinationPurpose::Landing,
+                                ),
+                            );
+                        })
+                        .child(icons::glyph(shaman_icons::FOLDER, 14.0, c.icon_muted))
+                        .child(
+                            text(BROWSE)
+                                .font(kit.ty.ui_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .min_w(0.0),
+                        );
+                    if selected {
+                        browse_row = browse_row.fill(c.layer_02);
+                    }
+                    list = list.child(browse_row);
+                }
+                WorkspacePickerRowKind::Workspace(entry) => {
+                    let unavailable = entry.unavailable.is_some();
+                    let glyph = entry.icon.unwrap_or(shaman_icons::FOLDER);
+                    let id_press = entry.workspace_id.clone();
+                    let id_menu = entry.workspace_id.clone();
+                    let key = format!("workspace-picker-row-{index}");
+                    let name_color = if unavailable {
+                        c.text_muted
+                    } else {
+                        c.text_base
+                    };
+                    let mut line = row()
+                        .key(key.clone())
+                        .role("option")
+                        .label(entry.name.clone())
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover_fill(c.hover)
+                        .cursor(Cursor::Pointer)
+                        .preserve_focus_on_press(true)
+                        .on_press(move |window: &mut Window| {
+                            window
+                                .model
+                                .workspace_picker_mut()
+                                .select_workspace(&id_press);
+                            window.activate_workspace_picker_selection();
+                        })
+                        .on_secondary_press(move |window: &mut Window, at: PointerPress, _| {
+                            window
+                                .model
+                                .workspace_picker_mut()
+                                .select_workspace(&id_menu);
+                            window.pickers.workspace_menu = Some(WorkspaceRowMenu {
+                                workspace_id: id_menu.clone(),
+                                at: (at.x, at.y),
+                            });
+                        })
+                        .child(icons::glyph(glyph, 14.0, c.icon_muted))
+                        .child(
+                            text(entry.name.clone())
+                                .key(format!("{key}-name"))
+                                .font(kit.ty.ui_medium)
+                                .color(name_color)
+                                .truncate()
+                                .min_w(0.0),
+                        );
+                    if selected {
+                        line = line.fill(c.layer_02);
+                    }
+                    if entry.label != entry.name {
+                        line = line.child(
+                            text(entry.label.clone())
+                                .key(format!("{key}-root"))
+                                .font(kit.ty.small)
+                                .color(c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        );
+                    } else {
+                        line = line.child(el().grow(1.0));
+                    }
+                    if entry.current {
+                        line =
+                            line.child(badge("current", false, kit).key(format!("{key}-current")));
+                    }
+                    if entry.bare {
+                        line = line.child(badge("bare", false, kit).key(format!("{key}-bare")));
+                    }
+                    if unavailable {
+                        line = line.child(
+                            badge("unavailable", true, kit).key(format!("{key}-unavailable")),
+                        );
+                    }
+                    list = list.child(line);
+                }
+            }
+        }
+        list
+    };
+
+    let scrollable_list = col()
+        .key("workspace-picker-list")
+        .role("listbox")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(6.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list_content);
+
+    let list_with_menu = row_menu(window, scrollable_list, kit, layer);
+    body.push(list_with_menu);
+
+    let footer = if picker.selected_target().is_some() {
+        let description = picker.selected_description();
+        let (desc_text, desc_color) = match description {
+            Some(description) if !description.trim().is_empty() => (description, c.text_muted),
+            _ => ("No description".to_owned(), c.text_faint),
+        };
+        Some(
+            row()
+                .key("workspace-picker-description-section")
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                .child(
+                    text(desc_text)
+                        .key("workspace-picker-description")
+                        .font(kit.ty.small)
+                        .color(desc_color)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new(EDIT_DESCRIPTION)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(Window::open_workspace_description_editor)
+                        .build(kit)
+                        .key("workspace-picker-edit-description")
+                        .preserve_focus_on_press(true),
+                ),
+        )
+    } else {
+        None
+    };
+
+    dialog(
+        DialogFrame {
+            prefix: "workspace-picker",
+            title: TITLE,
+            outlook,
+            height: Some(420.0),
+            dismiss_disabled: false,
+            dismiss: Window::close_pickers_and_focus_composer,
+            key_preview: Some(picker_key),
+            body,
+            footer,
+        },
+        kit,
+        layer,
+    );
+}
+
+/// Wraps the Workspace Picker list with the secondary-press context menu ("Edit description").
+fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let menu = window.pickers.workspace_menu.as_ref();
+    let point = menu.map(|menu| PointerPress {
+        x: menu.at.0,
+        y: menu.at.1,
+    });
+    let mut built = context_menu("workspace-row-menu", list, point)
+        .label("Workspace")
+        .min_width(180.0)
+        // Dismissal through `on_close_tx`, as `sessions/menu.rs` does.
+        .on_close_tx(|window: &mut Window, _| window.pickers.workspace_menu = None);
+    if let Some(menu) = menu {
+        let workspace_id = menu.workspace_id.clone();
+        built = built.item(
+            MenuItem::new(EDIT_DESCRIPTION)
+                .key("workspace-row-menu-describe")
+                .on_select(move |window: &mut Window| {
+                    window.pickers.workspace_menu = None;
+                    window
+                        .model
+                        .workspace_picker_mut()
+                        .select_workspace(&workspace_id);
+                    window.open_workspace_description_editor();
+                }),
+        );
+    }
+    built
+        .build(kit, layer)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+}
+
+/// Keys while the Workspace Picker stands (search field holding focus).
+fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        if window.pickers.workspace_menu.is_some() {
+            window.pickers.workspace_menu = None;
+        } else {
+            window.close_pickers_and_focus_composer();
+        }
+        return true;
+    }
+    if let Some(delta) = list_step(window.platform, ev) {
+        if delta < 0 {
+            window.model.workspace_picker_mut().select_previous();
+        } else {
+            window.model.workspace_picker_mut().select_next();
+        }
+        return true;
+    }
+    if bare(ev.mods) {
+        match ev.key {
+            Key::PageUp => {
+                window.model.workspace_picker_mut().page_previous();
+                return true;
+            }
+            Key::PageDown => {
+                window.model.workspace_picker_mut().page_next();
+                return true;
+            }
+            Key::Enter => {
+                window.activate_workspace_picker_selection();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if chord(window, ev, "mod+e") {
+        window.open_workspace_description_editor();
+        return true;
+    }
+    if chord(window, ev, "mod+o") {
+        window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
+            DestinationPurpose::Landing,
+        ));
+        return true;
+    }
+    false
+}
+
+/// Keys while the Description editor stands inside the Workspace Picker dialog.
+fn description_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        window.cancel_workspace_description();
+        return true;
+    }
+    if ev.key == Key::Enter && bare(ev.mods) {
+        window.save_workspace_description();
+        return true;
+    }
+    false
+}
+
+impl Window {
+    /// Activates the currently highlighted row in the Workspace Picker.
+    pub(super) fn activate_workspace_picker_selection(&mut self) {
+        let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
+            return;
+        };
+        match choice {
+            WorkspacePickerChoice::Browse => {
+                self.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
+                    DestinationPurpose::Landing,
+                ));
+            }
+            WorkspacePickerChoice::Workspace(workspace) => {
+                let request = self
+                    .model
+                    .landing()
+                    .workspace_request(self.model.outlook(), &workspace);
+                self.land_in_chosen_workspace(workspace, request);
+            }
+            WorkspacePickerChoice::Refused(reason) => {
+                self.model.workspace_picker_mut().refuse(reason);
+            }
+        }
+    }
+
+    /// Opens the Description editor for the focused Workspace in the Workspace Picker.
+    pub(crate) fn open_workspace_description_editor(&mut self) {
+        self.pickers.workspace_menu = None;
+        let Some((origin, workspace_id)) = self.model.workspace_picker().selected_target() else {
+            return;
+        };
+        if self
+            .model
+            .workspace_picker_mut()
+            .open_description_editor(origin, workspace_id)
+        {
+            let initial = self
+                .model
+                .workspace_picker()
+                .description_editor()
+                .map(|editor| editor.text.to_owned())
+                .unwrap_or_default();
+            self.pickers.description_edit = TextEdit::new(initial);
+            self.pickers.description_edit.focused = true;
+        }
+    }
+
+    /// Cancels the Description editor unless a save is in flight, returning keys to the search field.
+    pub(crate) fn cancel_workspace_description(&mut self) {
+        self.model.workspace_picker_mut().cancel_description();
+        if !self.model.workspace_picker().description_editor_is_open() {
+            let query = self.model.workspace_picker().query().to_owned();
+            sync_edit(&mut self.pickers.workspace_search, &query);
+            self.pickers.workspace_search.focused = true;
+        }
+    }
+
+    /// Submits the Description editor draft to its Workspace's Origin.
+    pub(crate) fn save_workspace_description(&mut self) {
+        let Some(DescriptionEdit {
+            origin,
+            workspace_id,
+            path,
+            text: description,
+        }) = self.model.workspace_picker_mut().save_description()
+        else {
+            return;
+        };
+        self.reply(vec![Ask::Runtime(
+            RuntimeRequest::SetWorkspaceDescription {
+                origin,
+                workspace_id,
+                path,
+                description,
+            },
+        )]);
+    }
+}

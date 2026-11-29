@@ -22,9 +22,13 @@
 //!
 //! [`ComposerAct::Retry`]: shaman_client_model::keys::ComposerAct::Retry
 
-use rune::{El, ScrollSpec, col, icon, row, text};
+use std::collections::HashMap;
+
+use rune::{Cursor, El, ScrollSpec, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Spinner};
-use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
+use shaman_client_model::checkouts_and_paths::{
+    CheckoutStateForm, CheckoutStateLabel, workspace_icon,
+};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
 use shaman_client_model::landing::LandingReading;
@@ -35,7 +39,8 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot,
+    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot, Workspace,
+    WorkspacePaths,
 };
 
 use crate::run::Ask;
@@ -77,102 +82,198 @@ const INSET: f32 = 20.0;
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.
 const SIDES: f32 = 6.0;
 
-/// The window's asking its Server where its Landing stands: how many times it has asked, which numbers the next, and
-/// the answer it awaits.
+/// The window's pending workspace resolutions across surfaces, plus the Workspace chosen in a picker while its Server
+/// resolves it so the Landing can name it beside a Spinner and keep Send waiting.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Resolution {
     asked: u64,
-    awaiting: Option<u64>,
+    outlook_asked: bool,
+    pending: HashMap<WorkspaceResolutionSurface, u64>,
+    chosen_workspace: Option<(u64, Workspace)>,
 }
 
 impl Resolution {
-    /// Whether its Server has answered where the Landing stands.
+    /// Whether its Server has answered where the Landing stands on startup.
     pub(crate) fn is_answered(&self) -> bool {
-        self.asked > 0 && self.awaiting.is_none()
+        self.outlook_asked
+            && !self
+                .pending
+                .contains_key(&WorkspaceResolutionSurface::Outlook)
     }
 
-    /// Numbers a new ask, the one awaited.
-    fn ask(&mut self) -> u64 {
+    /// Numbers a new ask for `surface`, superseding any older ask on the same surface (and any superseded startup or
+    /// Workspace-choice ask).
+    pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
         self.asked += 1;
-        self.awaiting = Some(self.asked);
+        if surface == WorkspaceResolutionSurface::Outlook {
+            self.outlook_asked = true;
+        }
+        if !matches!(
+            surface,
+            WorkspaceResolutionSurface::Outlook | WorkspaceResolutionSurface::WorktreeList
+        ) {
+            self.pending.remove(&WorkspaceResolutionSurface::Outlook);
+        }
+        if surface != WorkspaceResolutionSurface::WorkspacePicker {
+            self.pending
+                .remove(&WorkspaceResolutionSurface::WorkspacePicker);
+            self.chosen_workspace = None;
+        }
+        self.pending.insert(surface, self.asked);
         self.asked
     }
 
-    /// Whether the answer numbered `request_id` is the one awaited, which it no longer is once answered.
-    fn answers(&mut self, request_id: u64) -> bool {
-        if self.awaiting == Some(request_id) {
-            self.awaiting = None;
+    /// Numbers a Workspace-choice resolution, remembering `workspace` so the Landing names it beside a Spinner until
+    /// its Server answers.
+    pub(crate) fn begin_workspace_choice(&mut self, workspace: Workspace) -> u64 {
+        let id = self.begin(WorkspaceResolutionSurface::WorkspacePicker);
+        self.chosen_workspace = Some((id, workspace));
+        id
+    }
+
+    /// Whether the answer numbered `request_id` is the one awaited for `surface`, which it no longer is once answered.
+    pub(crate) fn accept(&mut self, surface: WorkspaceResolutionSurface, request_id: u64) -> bool {
+        if self.pending.get(&surface) == Some(&request_id) {
+            self.pending.remove(&surface);
             return true;
         }
         false
     }
+
+    /// Takes the chosen Workspace remembered for `request_id`, where it matches.
+    pub(crate) fn take_chosen_workspace(&mut self, request_id: u64) -> Option<Workspace> {
+        if self
+            .chosen_workspace
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.chosen_workspace.take().map(|(_, workspace)| workspace)
+        } else {
+            None
+        }
+    }
+
+    /// The Workspace chosen in a picker whose Server has not answered yet, if any.
+    pub(crate) fn resolving_workspace(&self) -> Option<&Workspace> {
+        let (id, workspace) = self.chosen_workspace.as_ref()?;
+        (self
+            .pending
+            .get(&WorkspaceResolutionSurface::WorkspacePicker)
+            == Some(id))
+        .then_some(workspace)
+    }
+
+    /// Drops any pending ask for `surface`, answering whether one was awaited.
+    pub(crate) fn cancel(&mut self, surface: WorkspaceResolutionSurface) -> bool {
+        if surface == WorkspaceResolutionSurface::WorkspacePicker {
+            self.chosen_workspace = None;
+        }
+        self.pending.remove(&surface).is_some()
+    }
+
+    /// Drops every pending ask belonging to a route (leaving startup `Outlook` untouched) and returns the surfaces
+    /// cancelled so the runtime can abort them.
+    pub(crate) fn cancel_route(&mut self) -> Vec<WorkspaceResolutionSurface> {
+        [
+            WorkspaceResolutionSurface::WorkspacePicker,
+            WorkspaceResolutionSurface::Sidekick,
+            WorkspaceResolutionSurface::WorktreeSelection,
+            WorkspaceResolutionSurface::WorktreeList,
+        ]
+        .into_iter()
+        .filter(|surface| self.cancel(*surface))
+        .collect()
+    }
 }
 
-/// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with: the model's reading
-/// in the window's hand.
+/// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with and the command a press
+/// opens, if any: the model's reading in the window's hand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Reading {
     pub(crate) key: &'static str,
     pub(crate) glyph: Option<char>,
     pub(crate) text: String,
+    pub(crate) press: Option<SemanticCommandId>,
 }
 
 impl Reading {
-    fn new(key: &'static str, glyph: Option<char>, text: impl Into<String>) -> Reading {
+    fn new(
+        key: &'static str,
+        glyph: Option<char>,
+        text: impl Into<String>,
+        press: Option<SemanticCommandId>,
+    ) -> Reading {
         Reading {
             key,
             glyph,
             text: text.into(),
+            press,
         }
     }
 
     /// The model's `reading`, as the window draws it.
-    fn of(reading: LandingReading<'_>) -> Reading {
+    fn of(reading: LandingReading<'_>, paths: Option<&WorkspacePaths>) -> Reading {
+        let press = match &reading {
+            // In the desktop app, a bare Repository's reading opens the Worktree Selector directly.
+            LandingReading::ChooseWorkingCopy => Some(SemanticCommandId::WorktreeList),
+            // Remotes' connection dialog is a later issue; keep the Remote reading inert until it lands.
+            LandingReading::Remote(_) => None,
+            other => other.press(),
+        };
         match reading {
             LandingReading::Remote(remote) => {
-                Reading::new("reading-remote", Some(shaman_icons::MONITOR), remote)
+                Reading::new("reading-remote", Some(shaman_icons::MONITOR), remote, press)
             }
             LandingReading::Workspace { workspace, label } => Reading::new(
                 "reading-workspace",
-                Some(
-                    workspace
-                        .icon
-                        .as_deref()
-                        .and_then(shaman_icons::glyph)
-                        .unwrap_or(shaman_icons::FOLDER),
-                ),
+                Some(workspace_icon(workspace, paths)),
                 label,
+                press,
             ),
-            LandingReading::Resolving => Reading::new("reading-resolving", None, ""),
-            LandingReading::Unavailable => Reading::new("reading-unavailable", None, UNAVAILABLE),
+            LandingReading::Resolving => Reading::new("reading-resolving", None, "", press),
+            LandingReading::Unavailable => {
+                Reading::new("reading-unavailable", None, UNAVAILABLE, press)
+            }
             LandingReading::Checkout(reading) => Reading::new(
                 "reading-checkout",
                 reading.glyph(),
                 CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text(),
+                press,
             ),
-            LandingReading::Subdirectory(path) => {
-                Reading::new("reading-subdirectory", Some(shaman_icons::FOLDER), path)
-            }
+            LandingReading::Subdirectory(path) => Reading::new(
+                "reading-subdirectory",
+                Some(shaman_icons::FOLDER),
+                path,
+                press,
+            ),
             LandingReading::WorktreeIntent => Reading::new(
                 "reading-worktree-intent",
                 Some(shaman_icons::WORKTREE),
                 NEW_WORKTREE_ON_SUBMIT,
+                press,
             ),
-            LandingReading::ChooseWorkingCopy => {
-                Reading::new("reading-choose-working-copy", None, CHOOSE_WORKING_COPY)
-            }
+            LandingReading::ChooseWorkingCopy => Reading::new(
+                "reading-choose-working-copy",
+                None,
+                CHOOSE_WORKING_COPY,
+                press,
+            ),
         }
     }
 }
 
-/// The readings beneath the Landing's composer, as the model reads them: no Workspace is chosen in a picker here, so
-/// none is resolving.
+/// The readings beneath the Landing's composer, as the model reads them: naming a chosen Workspace beside a Spinner
+/// while its Server resolves it.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
+    let paths = window
+        .model
+        .checkouts_and_paths()
+        .paths_for(window.model.outlook());
     window
         .model
-        .landing_readings(None)
+        .landing_readings(window.resolution.resolving_workspace())
         .into_iter()
-        .map(Reading::of)
+        .map(|reading| Reading::of(reading, paths.as_ref()))
         .collect()
 }
 
@@ -232,17 +333,36 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
             .center_y()
             .min_w(0.0)
             .shrink()
-            .role("group")
             .label(reading.text.clone());
+        if let Some(command) = reading.press {
+            item = item
+                .role("button")
+                .cursor(Cursor::Pointer)
+                .radius(5.0)
+                .px(4.0)
+                .py(2.0)
+                .hover_fill(c.hover)
+                .preserve_focus_on_press(true)
+                .on_press(move |window: &mut Window| {
+                    let _ = window.run_command(command);
+                });
+        } else {
+            item = item.role("group");
+        }
         if let Some(glyph) = reading.glyph {
             item = item.child(icons::glyph(glyph, 13.0, c.icon_muted).a11y_hidden());
         }
+        let color = if reading.key == "reading-choose-working-copy" {
+            c.text_base
+        } else {
+            c.text_muted
+        };
         line = line.child(
             item.child(
                 text(reading.text)
                     .key(format!("{}-text", reading.key))
                     .font(kit.ty.small)
-                    .color(c.text_muted)
+                    .color(color)
                     .truncate()
                     .min_w(0.0),
             ),
@@ -379,9 +499,12 @@ impl Window {
     /// "New session", from its chord or the Sidebar's affordance: the Landing, with a cleared composer, whatever the
     /// main view held, a claim standing given up.
     pub(crate) fn new_session(&mut self) {
-        self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
+        let mut asks = self.cancel_route_resolutions();
+        let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));
+        asks.extend(owed::owed(applied));
+        self.reply(asks);
         self.show_draft();
         self.composer.focused = true;
     }
@@ -389,9 +512,28 @@ impl Window {
     /// "Try again" on a refused Provisional Session's row: the refused Prompt asked for again, whatever the composer
     /// holds, which stays where it is.
     pub(crate) fn try_again(&mut self) {
-        let landing = self.model.landing_place(None);
+        let landing = self.model.landing_place(self.resolving_workspace_name());
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryClaim { landing }));
         self.show_draft();
+    }
+
+    /// The name of the Workspace currently being resolved for the Landing, if any.
+    pub(crate) fn resolving_workspace_name(&self) -> Option<String> {
+        let workspace = self.resolution.resolving_workspace()?;
+        Some(
+            self.model
+                .checkouts_and_paths()
+                .workspace_name(self.model.outlook(), &workspace.path),
+        )
+    }
+
+    /// Cancels every route-bound workspace resolution and returns the runtime asks to abort them.
+    pub(crate) fn cancel_route_resolutions(&mut self) -> Vec<Ask> {
+        self.resolution
+            .cancel_route()
+            .into_iter()
+            .map(|surface| Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(surface)))
+            .collect()
     }
 
     /// A run has attached: until its Server has answered where the Landing stands, it asks.
@@ -402,28 +544,85 @@ impl Window {
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook: Outlook::Local,
             surface: WorkspaceResolutionSurface::Outlook,
-            request_id: self.resolution.ask(),
+            request_id: self.resolution.begin(WorkspaceResolutionSurface::Outlook),
             request: self.model.landing().launch_request(),
         }))
     }
 
-    /// What a resolution of where the Landing stands came to, where it is the one the window awaits: the Landing
-    /// stands there, as the reader choosing it would, or the composer line says why it could not.
+    /// What a resolution of a Workspace came to, across every surface the desktop window asks for.
     pub(crate) fn take_resolution(
         &mut self,
+        surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     ) {
-        if !self.resolution.answers(request_id) {
+        if !self.resolution.accept(surface, request_id) {
             return;
         }
-        match result {
-            Ok(resolved) => {
-                self.model.adopt_landing(resolved);
-                let workspace = self.model.landing().workspace().clone();
-                self.model.sidebar_mut().adopt_workspace(workspace);
+        match surface {
+            WorkspaceResolutionSurface::Outlook => match result {
+                Ok(resolved) => {
+                    self.model.adopt_landing(resolved);
+                    let workspace = self.model.landing().workspace().clone();
+                    self.model.sidebar_mut().adopt_workspace(workspace);
+                }
+                Err(error) => self.model.say(error),
+            },
+            WorkspaceResolutionSurface::WorkspacePicker => {
+                let chosen = self.resolution.take_chosen_workspace(request_id);
+                match result {
+                    Ok(resolved) => {
+                        self.model.adopt_landing(resolved);
+                        let workspace = self.model.landing().workspace().clone();
+                        self.model.sidebar_mut().adopt_workspace(workspace);
+                    }
+                    Err(error) => {
+                        let name = chosen.map(|workspace| {
+                            self.model
+                                .checkouts_and_paths()
+                                .workspace_name(self.model.outlook(), &workspace.path)
+                        });
+                        match name {
+                            Some(name) => self
+                                .model
+                                .say(format!("Could not open the {name} workspace: {error}")),
+                            None => self.model.say(error),
+                        }
+                    }
+                }
             }
-            Err(error) => self.model.say(error),
+            WorkspaceResolutionSurface::WorktreeList => match result {
+                Ok(resolved) => {
+                    self.model.adopt_landing(resolved.clone());
+                    let workspace = self.model.landing().workspace().clone();
+                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.model.worktree_picker_mut().load(resolved);
+                }
+                Err(error) => self.model.worktree_picker_mut().fail(error),
+            },
+            WorkspaceResolutionSurface::WorktreeSelection => match result {
+                Ok(resolved) => {
+                    self.model.landing_mut().forget_return();
+                    self.model.adopt_landing(resolved);
+                    let workspace = self.model.landing().workspace().clone();
+                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.close_pickers_and_focus_composer();
+                }
+                Err(error) => self.model.worktree_picker_mut().fail(error),
+            },
+            WorkspaceResolutionSurface::Sidekick => match result {
+                Ok(resolved) => {
+                    self.model.adopt_landing(resolved);
+                    let workspace = self.model.landing().workspace().clone();
+                    self.model.sidebar_mut().adopt_workspace(workspace);
+                    self.show_draft();
+                    self.composer.focused = true;
+                }
+                Err(error) => self.model.say(error),
+            },
+            WorkspaceResolutionSurface::Move
+            | WorkspaceResolutionSurface::MovePicker
+            | WorkspaceResolutionSurface::MoveWorkspace => {}
         }
     }
 

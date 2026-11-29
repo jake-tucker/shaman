@@ -7,6 +7,8 @@
 use rune::{ChordKey, ChordMod, KeyEvent};
 use shaman_client_model::chord::{self, Chord, Key, Modifiers};
 use shaman_client_model::commands::{SemanticCommandId, window_chords};
+use shaman_client_model::destination::DestinationPurpose;
+use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 
 use crate::platform::Platform;
 use crate::window::Window;
@@ -71,6 +73,24 @@ impl Window {
                 true
             }
             SemanticCommandId::ApprovalOpen => self.open_or_cycle_intervention(),
+            SemanticCommandId::WorkspaceList => {
+                self.open_workspace_picker();
+                true
+            }
+            SemanticCommandId::WorkspaceBrowse => {
+                self.open_directory_browser(DirectoryBrowserProvenance::Standalone(
+                    DestinationPurpose::Landing,
+                ));
+                true
+            }
+            SemanticCommandId::WorktreeList => {
+                self.open_worktree_picker();
+                true
+            }
+            SemanticCommandId::SessionSidekick => {
+                self.open_sidekick();
+                true
+            }
             _ => false,
         }
     }
@@ -96,22 +116,23 @@ mod tests {
     }
 
     #[test]
-    fn the_catalogs_chord_for_new_session_is_pressed_by_each_platforms_primary_modifier_and_n() {
+    fn the_catalogs_window_chords_match_each_platforms_primary_modifier() {
         for platform in Platform::ALL {
-            let ev = KeyEvent {
-                key: rune::Key::Command('n'),
-                mods: held(platform),
-            };
-            assert_eq!(
-                pressed(platform, &ev),
-                Some(SemanticCommandId::SessionNew),
-                "{platform:?}"
-            );
-            let bare = KeyEvent {
-                key: rune::Key::Text("n".to_owned()),
-                mods: Mods::default(),
-            };
-            assert_eq!(pressed(platform, &bare), None, "{platform:?}: n alone");
+            for (ch, expected) in [
+                ('n', SemanticCommandId::SessionNew),
+                ('o', SemanticCommandId::WorkspaceList),
+            ] {
+                let ev = KeyEvent {
+                    key: rune::Key::Command(ch),
+                    mods: held(platform),
+                };
+                assert_eq!(pressed(platform, &ev), Some(expected), "{platform:?}: {ch}");
+                let bare = KeyEvent {
+                    key: rune::Key::Text(ch.to_string()),
+                    mods: Mods::default(),
+                };
+                assert_eq!(pressed(platform, &bare), None, "{platform:?}: {ch} alone");
+            }
         }
     }
 

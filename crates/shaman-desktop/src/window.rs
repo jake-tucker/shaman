@@ -85,6 +85,8 @@ pub(crate) struct Window {
     pub(crate) approval_focused: Option<shaman_protocol::ApprovalId>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
+    /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
+    pub(crate) pickers: crate::pickers::Pickers,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
@@ -172,6 +174,7 @@ impl Window {
             approval_arming: None,
             approval_focused: None,
             sidebar: sessions::Sidebar::default(),
+            pickers: crate::pickers::Pickers::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
@@ -291,7 +294,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             .child(whole_window::view(window, state, kit)),
         ServerStanding::Attached => {
             let version = styles_version(window.theme, form);
-            // What stands over the panes: the Sidebar's card and menus.
+            // What stands over the panes: the Sidebar's card and menus, and any open picker dialog.
             let mut layer = Vec::new();
             let panes = panes(
                 window,
@@ -302,6 +305,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 &mut layer,
             );
             diff_sheet::view(window, &styles, &mut layer);
+            crate::pickers::view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }

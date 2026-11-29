@@ -33,7 +33,6 @@ use shaman_client_model::{
     events::ManagedEvent,
     keys::Moment,
     listing::SessionListSurface,
-    workspaces::WorkspaceResolutionSurface,
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
@@ -195,14 +194,80 @@ impl Window {
             }
             RuntimeEvent::WorkspaceResolved {
                 outlook,
-                surface: WorkspaceResolutionSurface::Outlook,
+                surface,
                 request_id,
                 result,
             } => {
                 if outlook == *self.model.outlook() {
-                    self.take_resolution(request_id, result);
+                    self.take_resolution(surface, request_id, result);
                 }
                 return self.listing_asks();
+            }
+            RuntimeEvent::WorkspacesListed { request, listing } => {
+                if request.outlook() == self.model.outlook() {
+                    self.model.workspace_picker_mut().load(&request, listing);
+                }
+                return Vec::new();
+            }
+            RuntimeEvent::WorkspaceListingFailed { request, error } => {
+                if request.outlook() == self.model.outlook() {
+                    self.model
+                        .workspace_picker_mut()
+                        .fail_listing(&request, error);
+                }
+                return Vec::new();
+            }
+            RuntimeEvent::DirectoryListed { listing_id, result } => {
+                let ask = self.model.directory_browser_mut().load(listing_id, result);
+                let field = self.model.directory_browser().field().to_owned();
+                if self.pickers.browser_path.text != field {
+                    let focused = self.pickers.browser_path.focused;
+                    self.pickers.browser_path = rune::TextEdit::new(field);
+                    self.pickers.browser_path.focused = focused;
+                }
+                let outlook = self.model.directory_browser().server().clone();
+                return ask
+                    .into_iter()
+                    .map(|ask| {
+                        Ask::Runtime(RuntimeRequest::ListDirectory {
+                            outlook: outlook.clone(),
+                            listing_id: ask.listing_id,
+                            request: ask.request,
+                        })
+                    })
+                    .collect();
+            }
+            RuntimeEvent::WorkspaceDescriptionSaved {
+                origin,
+                workspace_id,
+            } => {
+                let was_open = self.model.workspace_picker().description_editor_is_open();
+                self.model
+                    .workspace_picker_mut()
+                    .description_saved(&origin, &workspace_id);
+                if was_open && !self.model.workspace_picker().description_editor_is_open() {
+                    let query = self.model.workspace_picker().query().to_owned();
+                    self.pickers.workspace_search = rune::TextEdit::new(query);
+                    self.pickers.workspace_search.focused = true;
+                }
+                return Vec::new();
+            }
+            RuntimeEvent::WorkspaceDescriptionSetFailed {
+                origin,
+                workspace_id,
+                error,
+            } => {
+                if origin == *self.model.outlook() {
+                    self.model.workspace_picker_mut().description_save_failed(
+                        &origin,
+                        &workspace_id,
+                        error,
+                    );
+                }
+                return Vec::new();
+            }
+            RuntimeEvent::CheckoutRemoval { request_id, result } => {
+                return self.take_checkout_removal(request_id, result.map(|outcome| *outcome));
             }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
@@ -304,9 +369,9 @@ impl Window {
         if self.model.open().settled_route() == Some(&session) {
             return;
         }
-        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
-            session.clone(),
-            moment(),
+        let mut asks = self.cancel_route_resolutions();
+        asks.extend(owed::owed(self.apply(ClientEvent::Reader(
+            ReaderAct::OpenSession(session.clone(), moment()),
         ))));
         asks.push(owed::opening(session));
         self.sync_diffs();
@@ -317,9 +382,13 @@ impl Window {
     /// Leaves the Session the main view has open for the Landing, as the reader beginning anew does, the new-Session
     /// affordance among them; with no run, the next run begins with nothing open.
     pub(crate) fn leave_session(&mut self) {
-        self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
-            SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
-        )));
+        let mut asks = self.cancel_route_resolutions();
+        asks.extend(owed::owed(self.apply(ClientEvent::Reader(
+            ReaderAct::Command(SemanticSessionCommand::on_view(
+                SemanticCommandId::SessionNew,
+            )),
+        ))));
+        self.reply(asks);
         self.show_draft();
     }
 
@@ -364,7 +433,7 @@ impl Window {
     pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            landing: self.model.landing_place(None),
+            landing: self.model.landing_place(self.resolving_workspace_name()),
         }));
         self.reply(owed::owed(applied));
         self.show_draft();

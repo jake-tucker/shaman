@@ -46,6 +46,72 @@ pub(crate) const SCENES: &[Scene] = &[
             .landing_mut()
             .set_new_worktree(Some(fixtures::worktree_intent()));
     }),
+    // A bare Repository's Landing: "Choose a working copy to start a session" as a way in to the Worktree Selector.
+    ("landing-bare", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        let bare = bare_repository_resolved();
+        w.model.adopt_landing(bare);
+    }),
+    // A Workspace just chosen in a picker, named alone beside a Spinner while its Server resolves it.
+    ("landing-resolving", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let chosen = shaman_protocol::Workspace::directory(fixtures::workspace().join("api"));
+        w.resolution.begin_workspace_choice(chosen);
+    }),
+    // The Sidekick's Landing: reading "Sidekick" with its robot glyph and no Worktree reading.
+    ("landing-sidekick", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        pose_sidekick(w);
+    }),
+    // The Workspace Picker over the Landing: Browse row, current Workspace first, bare and unavailable marked, and the
+    // focused Workspace's Description beneath.
+    ("workspace-picker", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_workspace_picker(w);
+    }),
+    // The Workspace Picker turned toward a Remote: "on studio" in the dialog's header.
+    ("workspace-picker-remote", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        fixtures::landing_in_repository(w);
+        pose_workspace_picker(w);
+    }),
+    // The Description editor open inside the Workspace Picker dialog.
+    ("workspace-description", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_workspace_picker(w);
+        w.open_workspace_description_editor();
+    }),
+    // The Worktree Selector over the Landing: current location above, "New worktree" first, main and linked Worktrees.
+    ("worktree-picker", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_worktree_picker(w, false);
+    }),
+    // Removing a linked Worktree: the TUI's preview as confirmation in the same dialog.
+    ("worktree-removal", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_worktree_picker(w, true);
+    }),
+    // The Directory Browser over the Landing: path field with way up, indented tree, and "Start in …" button.
+    ("directory-browser", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_directory_browser(w);
+    }),
     // The first Prompt sent, the Server not answered yet: the Prompt a bubble, the Working Indicator after it with no
     // elapsed time, the composer at the column's foot with Stop.
     ("provisional", |w| {
@@ -653,6 +719,248 @@ pub(crate) fn start_failure(cause: Cause) -> StartFailure {
                 .to_owned(),
         ),
     }
+}
+
+/// A bare Repository resolution with no working copy yet.
+fn bare_repository_resolved() -> shaman_protocol::ResolvedWorkspace {
+    let root = fixtures::workspace().join("bare.git");
+    let repository = shaman_protocol::Repository {
+        id: shaman_protocol::RepositoryId("bare-repo".to_owned()),
+        system: "git".to_owned(),
+        metadata_directory: root.clone(),
+        location: shaman_protocol::RepositoryLocation::Bare { root: root.clone() },
+        availability: shaman_protocol::SourceControlAvailability::Available,
+        capabilities: shaman_protocol::SourceControlCapabilities {
+            create_checkout: shaman_protocol::SourceControlCapability::Available,
+            remove_checkout: shaman_protocol::SourceControlCapability::Available,
+            ..shaman_protocol::SourceControlCapabilities::discovery_only()
+        },
+    };
+    let mut workspace = shaman_protocol::Workspace::directory(root);
+    workspace.repository = Some(Box::new(repository));
+    workspace.source_control = shaman_protocol::SourceControlAvailability::Available;
+    shaman_protocol::ResolvedWorkspace {
+        execution_status: shaman_protocol::ExecutionDirectoryStatus::RequiresWorkingCopy,
+        workspace,
+        execution_directory: None,
+        checkout: None,
+        checkouts: Vec::new(),
+    }
+}
+
+/// Stands the Landing in the Sidekick Workspace, knowing its Server's paths so it reads "Sidekick".
+fn pose_sidekick(window: &mut Window) {
+    let home = fixtures::workspace()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(fixtures::workspace);
+    let sidekick_path = home.join(".shaman").join("sidekick");
+    let paths = shaman_protocol::WorkspacePaths {
+        home: Some(home.to_string_lossy().into_owned()),
+        sidekick_workspace: Some(sidekick_path.to_string_lossy().into_owned()),
+        ..shaman_protocol::WorkspacePaths::default()
+    };
+    let listing = shaman_protocol::WorkspaceListing {
+        revision: shaman_protocol::WorkspaceListingRevision {
+            run: Default::default(),
+            changes: 1,
+        },
+        workspace_paths: paths.clone(),
+        workspaces: Vec::new(),
+    };
+    let outlook = window.model.outlook().clone();
+    let _ = window.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
+            listing,
+        )),
+        moment: crate::model::moment(),
+    });
+    if outlook != Outlook::Local {
+        let _ = window.model.apply(ClientEvent::Catalog {
+            origin: outlook,
+            event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
+                shaman_protocol::WorkspaceListing {
+                    revision: shaman_protocol::WorkspaceListingRevision {
+                        run: Default::default(),
+                        changes: 1,
+                    },
+                    workspace_paths: paths,
+                    workspaces: Vec::new(),
+                },
+            )),
+            moment: crate::model::moment(),
+        });
+    }
+    let resolved = shaman_protocol::ResolvedWorkspace::directory(sidekick_path);
+    window.model.adopt_landing(resolved);
+}
+
+/// Opens the Workspace Picker populated with current, normal, bare, and unavailable Workspaces.
+fn pose_workspace_picker(window: &mut Window) {
+    let root = fixtures::workspace();
+    let home = root
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let mut current = window.model.landing().workspace().clone();
+    current.description = Some(shaman_protocol::WorkspaceDescription {
+        text: "Desktop client and shared protocol workspace".to_owned(),
+        set: true,
+    });
+    let mut bare = bare_repository_resolved().workspace;
+    bare.description = Some(shaman_protocol::WorkspaceDescription {
+        text: "Bare repository waiting for a working copy".to_owned(),
+        set: true,
+    });
+    let mut missing = shaman_protocol::Workspace::directory(home.join("archived"));
+    missing.unavailable = Some(shaman_protocol::WorkspaceUnavailability::Gone);
+    let listing = shaman_protocol::WorkspaceListing {
+        revision: shaman_protocol::WorkspaceListingRevision {
+            run: Default::default(),
+            changes: 1,
+        },
+        workspace_paths: shaman_protocol::WorkspacePaths {
+            home: Some(home.to_string_lossy().into_owned()),
+            ..shaman_protocol::WorkspacePaths::default()
+        },
+        workspaces: vec![current, bare, missing],
+    };
+    let request = window
+        .model
+        .workspace_picker_mut()
+        .open(shaman_client_model::destination::DestinationPurpose::Landing);
+    window.model.workspace_picker_mut().load(&request, listing);
+    window.model.workspace_picker_mut().select_next();
+}
+
+/// Opens the Worktree Selector with main + linked Worktrees, optionally showing the removal preview.
+fn pose_worktree_picker(window: &mut Window, with_removal_preview: bool) {
+    let root = fixtures::workspace();
+    let linked_root = root.parent().unwrap_or(&root).join("work-feature");
+    let mut resolved = fixtures::in_a_repository(&root, &root, "main");
+    if let Some(repo) = resolved.workspace.repository.as_deref_mut() {
+        repo.capabilities.create_checkout = shaman_protocol::SourceControlCapability::Available;
+        repo.capabilities.remove_checkout = shaman_protocol::SourceControlCapability::Available;
+    }
+    let linked_assoc = fixtures::worktree(linked_root.clone(), CheckoutKind::Linked);
+    let linked_summary = shaman_protocol::CheckoutSummary {
+        association: linked_assoc.clone(),
+        revision: Some(shaman_protocol::CheckoutRevision::Branch {
+            name: "feature/pickers".to_owned(),
+            commit: Some("abcdef0123456789".to_owned()),
+        }),
+        availability: shaman_protocol::SourceControlAvailability::Available,
+    };
+    resolved.checkouts.push(linked_summary.clone());
+    let repo = resolved
+        .workspace
+        .repository
+        .as_deref()
+        .cloned()
+        .expect("fixture repository");
+    window
+        .model
+        .worktree_picker_mut()
+        .open(shaman_client_model::destination::DestinationPurpose::Landing);
+    window.model.worktree_picker_mut().load(resolved);
+    if with_removal_preview {
+        window.model.worktree_picker_mut().select_index(2);
+        let ask = window
+            .model
+            .worktree_picker_mut()
+            .request_preview_for_selected()
+            .expect("linked worktree is removable");
+        let request_id = match ask {
+            shaman_client_model::worktree_picker::WorktreeRemovalAsk::Preview {
+                request_id,
+                ..
+            } => request_id,
+            _ => unreachable!(),
+        };
+        let preview = shaman_protocol::CheckoutRemovalPreview {
+            target: shaman_protocol::CheckoutRemovalTarget {
+                repository: repo,
+                checkout: linked_assoc,
+            },
+            inspection: shaman_protocol::CheckoutRemovalInspection {
+                checkout: linked_summary,
+                tracked: vec![
+                    "src/lib.rs".to_owned(),
+                    "src/main.rs".to_owned(),
+                    "Cargo.toml".to_owned(),
+                ],
+                untracked: vec!["notes.txt".to_owned()],
+                ignored: vec![
+                    "target/a".to_owned(),
+                    "target/b".to_owned(),
+                    "target/c".to_owned(),
+                    "target/d".to_owned(),
+                ],
+                lock: Some("pinned by release check".to_owned()),
+                initialized_submodules: Vec::new(),
+            },
+            branch_outcome: shaman_protocol::CheckoutBranchOutcome::Retained,
+            affected_sessions: 2,
+            working_sessions: 0,
+            pending_moves: 0,
+        };
+        let _ = window.model.take_checkout_removal_result(
+            request_id,
+            Ok(shaman_protocol::RemoveCheckoutResult {
+                preview,
+                removed: false,
+                error: None,
+            }),
+        );
+    }
+}
+
+/// Opens the Directory Browser with sample child directories loaded.
+fn pose_directory_browser(window: &mut Window) {
+    let root = fixtures::workspace();
+    let outlook = window.model.outlook().clone();
+    let ask = window.model.directory_browser_mut().open(
+        outlook,
+        root.clone(),
+        shaman_client_model::directory_browser::DirectoryBrowserProvenance::Standalone(
+            shaman_client_model::destination::DestinationPurpose::Landing,
+        ),
+    );
+    window.pickers.browser_path = rune::TextEdit::new(window.model.directory_browser().field());
+    let listing = shaman_protocol::DirectoryListing {
+        root: root.clone(),
+        parent: root.parent().map(PathBuf::from),
+        source_control: shaman_protocol::DirectorySourceControl::RepositoryRoot {
+            revision: Some(shaman_protocol::CheckoutRevision::Branch {
+                name: "main".to_owned(),
+                commit: None,
+            }),
+        },
+        children: vec![
+            shaman_protocol::ChildDirectory {
+                name: "crates".to_owned(),
+                path: root.join("crates"),
+                source_control: shaman_protocol::DirectorySourceControl::Plain,
+                hidden: false,
+            },
+            shaman_protocol::ChildDirectory {
+                name: "docs".to_owned(),
+                path: root.join("docs"),
+                source_control: shaman_protocol::DirectorySourceControl::Plain,
+                hidden: false,
+            },
+            shaman_protocol::ChildDirectory {
+                name: "mirror.git".to_owned(),
+                path: root.join("mirror.git"),
+                source_control: shaman_protocol::DirectorySourceControl::BareRepository,
+                hidden: false,
+            },
+        ],
+    };
+    let _ = window
+        .model
+        .directory_browser_mut()
+        .load(ask.listing_id, Ok(listing));
 }
 
 /// The scene named `name`.

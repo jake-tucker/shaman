@@ -41,6 +41,7 @@ mod launch;
 mod layout;
 mod model;
 mod os;
+mod pickers;
 mod platform;
 #[doc(hidden)]
 pub mod run;
