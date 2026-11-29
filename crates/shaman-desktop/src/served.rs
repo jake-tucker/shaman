@@ -2647,3 +2647,136 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     drop(studio);
     drop(local);
 }
+
+#[test]
+fn a_message_picture_is_kept_by_the_server_fetched_over_http_drawn_and_opened_in_the_viewer() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-pictures"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let ws = workspace(&holder);
+    let docs = ws.join("docs");
+    std::fs::create_dir_all(&docs).expect("make docs directory");
+
+    let inline_bytes = crate::pictures::assets::solid_png(200, 120, [52, 148, 212]);
+    let tile_bytes = crate::pictures::assets::solid_png(160, 160, [68, 172, 118]);
+    let inline_path = docs.join("inline.png");
+    let tile_path = docs.join("tile.png");
+    std::fs::write(&inline_path, &inline_bytes).expect("write inline.png");
+    std::fs::write(&tile_path, &tile_bytes).expect("write tile.png");
+
+    let session = tokio.block_on(server.begin(&ws, "Show the charts"));
+    let mut served = Served::on(&server);
+
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot()?;
+        row_saying(rt, "Show the charts")
+    });
+
+    let script = served.until("the Session's Provider starts", |_| server.script());
+    let content = "Here is the chart:\n\n![Inline chart](docs/inline.png)\n\nAlso see `docs/tile.png` and ![missing](docs/missing.png).";
+    say(
+        &script,
+        [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: content.to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+    );
+
+    // Wait for the Server to read and publish MessagePicturesRead on the Agent Message.
+    let (agent_row, inline_id, tile_id) = served.until(
+        "the Server publishes MessagePicturesRead for the completed Agent Message",
+        |rt| {
+            let snapshot = rt.state.model.open().snapshot()?;
+            let message = snapshot.messages.iter().find(|m| {
+                m.role == shaman::protocol::MessageRole::Agent && m.pictures.len() == 3
+            })?;
+            let inline_id = message
+                .pictures
+                .iter()
+                .find(|p| p.name() == "docs/inline.png")?
+                .kept()?
+                .id
+                .clone();
+            let tile_id = message
+                .pictures
+                .iter()
+                .find(|p| p.name() == "docs/tile.png")?
+                .kept()?
+                .id
+                .clone();
+            Some((
+                shaman_client_model::transcript::UnitKey::Message(message.id).to_string(),
+                inline_id,
+                tile_id,
+            ))
+        },
+    );
+
+    // Remove the original files from disk to confirm the desktop app reads bytes only from the Server.
+    std::fs::remove_file(&inline_path).expect("remove inline.png");
+    std::fs::remove_file(&tile_path).expect("remove tile.png");
+
+    // Wait until the desktop window fetches both pictures from the real Server and decodes them.
+    served.until(
+        "both pictures are fetched from the Server and decoded",
+        |rt| {
+            let inline_ready = rt
+                .state
+                .pictures
+                .image_for(&inline_id)
+                .is_some_and(|img| img.is_ready() && img.error().is_none());
+            let tile_ready = rt
+                .state
+                .pictures
+                .image_for(&tile_id)
+                .is_some_and(|img| img.is_ready() && img.error().is_none());
+            (inline_ready && tile_ready).then_some(())
+        },
+    );
+
+    let inline_key = crate::pictures::inline_image_key(&agent_row, 0);
+    let missing_key = crate::pictures::inline_image_key(&agent_row, 1);
+    let tile_key = crate::pictures::message_tile_key(&agent_row, 0);
+    assert_eq!(crate::testing::rect(&served.rt, &inline_key).w, 200.0);
+    assert_eq!(
+        crate::testing::rect(&served.rt, &tile_key).w,
+        crate::pictures::TILE_ALONE_WIDTH
+    );
+    assert_eq!(
+        crate::testing::said_by(&served.rt, &missing_key).as_deref(),
+        Some("Picture not found")
+    );
+
+    // Press the inline image to open the full-window viewer and step to the tile.
+    press(&mut served.rt, &inline_key);
+    assert!(served.rt.state.viewer_open());
+    assert_eq!(
+        text_of(&served.rt, crate::pictures::VIEWER_PILL_TEXT_KEY),
+        "Inline chart · 1 of 2"
+    );
+    served.rt.key(KeyEvent {
+        key: Key::Right,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    assert_eq!(
+        text_of(&served.rt, crate::pictures::VIEWER_PILL_TEXT_KEY),
+        "tile.png · 2 of 2"
+    );
+    served.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    assert!(!served.rt.state.viewer_open());
+
+    served.close();
+    drop(server);
+}

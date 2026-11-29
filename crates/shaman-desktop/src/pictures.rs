@@ -653,3 +653,6 @@ fn collect_unit_readable_pictures(
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;
