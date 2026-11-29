@@ -189,12 +189,17 @@ pub(crate) fn settled(window: &mut Window, mode: AppearanceMode) {
         .apply(settings_event(|settings| settings.appearance.mode = mode));
 }
 
-/// Settings as a Server pushes them, as `edit` leaves its defaults, for the model to take.
-pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> ClientEvent {
+/// Settings as a Server pushes them, as `edit` leaves their defaults.
+pub(crate) fn settings_pushed(edit: impl FnOnce(&mut EffectiveSettings)) -> ManagedEvent {
     let mut snapshot = SettingsSnapshot::default();
     edit(&mut snapshot.settings);
+    ManagedEvent::SettingsSnapshot(snapshot)
+}
+
+/// Settings as a Server pushes them, as `edit` leaves their defaults, for the model to take.
+pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> ClientEvent {
     ClientEvent::Lifecycle {
-        event: Box::new(ManagedEvent::SettingsSnapshot(snapshot)),
+        event: Box::new(settings_pushed(edit)),
         worktree_intended: false,
         moment: moment(),
     }

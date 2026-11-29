@@ -104,10 +104,10 @@ pub(crate) fn styles(theme: Theme, form: Form) -> Styles {
     }
 }
 
-/// The form the window paints in: the one `mode` pins, or, where it pins none (under "system", and before any
-/// Settings have arrived), the OS's, which `system` reads only then.
-pub(crate) fn form(mode: Option<AppearanceMode>, system: impl FnOnce() -> Form) -> Form {
-    pinned(mode).unwrap_or_else(system)
+/// The form the window paints in: the one `pinned`, or, where none is (under "system", and before any Settings have
+/// arrived where the window opened pinned to none), the OS's, which `system` reads only then.
+pub(crate) fn form(pinned: Option<Form>, system: impl FnOnce() -> Form) -> Form {
+    pinned.unwrap_or_else(system)
 }
 
 /// The form `mode` pins, where it pins one: what the native frame is forced into. "system", and no Settings yet, pin
@@ -486,7 +486,7 @@ pub(crate) mod tests {
             (AppearanceMode::Dark, Form::Dark),
         ] {
             assert_eq!(
-                super::form(Some(mode), || panic!("{mode:?} read the OS's form")),
+                super::form(pinned(Some(mode)), || panic!("{mode:?} read the OS's form")),
                 form
             );
             assert_eq!(pinned(Some(mode)), Some(form));
@@ -498,7 +498,7 @@ pub(crate) mod tests {
         for mode in [Some(AppearanceMode::System), None] {
             assert_eq!(pinned(mode), None, "{mode:?} forces nothing");
             for os in FORMS {
-                assert_eq!(form(mode, || os), os, "{mode:?}");
+                assert_eq!(form(pinned(mode), || os), os, "{mode:?}");
             }
         }
     }

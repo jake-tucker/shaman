@@ -345,3 +345,27 @@ pub(crate) fn submit_preparing(model: &mut crate::client::ClientModel) -> crate:
         },
     )
 }
+
+/// The reading of a Worktree `id` names, of the kind `kind`, whose HEAD its
+/// Server read as standing on `branch`.
+pub(crate) fn on_branch(
+    id: &str,
+    kind: shaman_protocol::CheckoutKind,
+    branch: &str,
+) -> shaman_protocol::CheckoutSummary {
+    shaman_protocol::CheckoutSummary {
+        association: shaman_protocol::CheckoutAssociation {
+            recovery_revision: None,
+            reclaim: None,
+            id: shaman_protocol::CheckoutId(id.to_owned()),
+            repository: shaman_protocol::RepositoryId("repository".to_owned()),
+            root: std::path::PathBuf::from(id),
+            kind,
+        },
+        revision: Some(shaman_protocol::CheckoutRevision::Branch {
+            name: branch.to_owned(),
+            commit: Some("0123456789".to_owned()),
+        }),
+        availability: shaman_protocol::SourceControlAvailability::Available,
+    }
+}

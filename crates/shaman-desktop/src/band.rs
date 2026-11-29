@@ -1,20 +1,19 @@
 //! The band: the strip above the main view and the Aside, which holds the open Session's header, with the Aside's
 //! toggle at its end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where
-//! its Origin is one, and its Checkout State; on the Landing it says "New session". Every value and word is the model's
-//! (`shaman-client-model`'s open Session and its `places`), which the TUI's Session header reads too.
+//! its Origin is one, and its Checkout State; on the Landing it says "New session". What it says, and by what rules,
+//! is the model's reading of the header ([`SessionHeader`]), which the TUI's Session header reads too; how it is laid
+//! out is the band's.
 //!
-//! Above the Sidebar the band is Rune's (`SplitView`'s): it holds the Sidebar's toggle, after the traffic lights on a
-//! Mac. Where the window's own controls stand over the band is the platform's (`src/platform.rs`): the traffic lights
-//! before the Sidebar's toggle on a Mac, the caption buttons over the band's trailing end on Windows, which the band
-//! keeps clear, and on Linux nothing, the system's frame standing above the band.
+//! Above the Sidebar the band is Rune's split view's: it holds the Sidebar's toggle, after the traffic lights on a Mac.
+//! Where the window's own controls stand over the band is the platform's (`src/platform.rs`): the traffic lights before
+//! the Sidebar's toggle on a Mac, the caption buttons over the band's trailing end on Windows, which the band keeps
+//! clear, and on Linux nothing, the system's frame standing above the band.
 
 use rune::{El, el, row, text};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
-use shaman_client_model::places::{
-    CheckoutMark, CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
-};
-use shaman_protocol::{SessionReference, SessionSnapshot};
+use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
+use shaman_client_model::header::SessionHeader;
 
 use crate::icons;
 use crate::platform::Controls;
@@ -31,8 +30,8 @@ pub(crate) const HIDE_ASIDE: &str = "Hide aside";
 const REMOTE_SEPARATOR: &str = "›";
 
 /// The band above the main view and the Aside: the open Session's header, then the Aside's toggle, clear of the
-/// window's own controls at its trailing end.
-pub(crate) fn toolbar(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
+/// window's own controls at its trailing end. Rune's split view lays it out across the top of the two.
+pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     let open = window.panes.aside.is_open();
     let label = if open { HIDE_ASIDE } else { SHOW_ASIDE };
     let toggle = IconButton::new(&shell::INSPECTOR)
@@ -59,42 +58,31 @@ fn header(window: &Window, kit: &Kit) -> El {
         .min_w(0.0)
         .shrink();
     let open = window.model.open();
-    let Some(route) = open.route() else {
+    if open.route().is_none() {
         return line.child(
             text(NEW_SESSION)
                 .key("band-title")
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base),
         );
-    };
-    match (open.opening_error(), open.reference(), open.snapshot()) {
-        (None, Some(reference), Some(snapshot)) => session(window, line, reference, snapshot, kit),
-        // On its way, or failed to open, as the main view beneath says: the band names nothing it cannot read now.
-        _ => line.label(route.session_id.to_string()),
+    }
+    // On its way, or failed to open, as the main view beneath says: the band names nothing it cannot read now, and
+    // is not named itself.
+    match window.model.session_header() {
+        Some(header) if open.opening_error().is_none() => session(line, &header, kit),
+        _ => line,
     }
 }
 
-/// The header of `snapshot`, the Session `reference` names.
-fn session(
-    window: &Window,
-    mut line: El,
-    reference: &SessionReference,
-    snapshot: &SessionSnapshot,
-    kit: &Kit,
-) -> El {
+/// The header the model reads of the open Session, laid out along the band.
+fn session(mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
     let c = &kit.c;
-    let title = snapshot
-        .title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    // The Icon draws only beside a Title it can stand beside, as in the TUI's header.
-    if !title.is_empty() {
-        if let Some(icon) = snapshot.icon.as_deref().and_then(shaman_icons::glyph) {
+    if !header.title.is_empty() {
+        if let Some(icon) = header.icon {
             line = line.child(icons::glyph(icon, 15.0, c.icon_base).key("band-icon"));
         }
         line = line.child(
-            text(title)
+            text(header.title.clone())
                 .key("band-title")
                 .font(kit.ty.body_medium)
                 .color(c.text_base)
@@ -109,11 +97,11 @@ fn session(
         .ml(4.0)
         .min_w(0.0)
         .shrink();
-    if let Some(remote) = reference.origin.remote_name() {
+    if let Some(remote) = &header.remote {
         place = place
             .child(icons::glyph(shaman_icons::MONITOR, 13.0, c.icon_muted))
             .child(
-                text(remote.to_owned())
+                text(remote.clone())
                     .key("band-remote")
                     .font(kit.ty.small)
                     .color(c.text_muted),
@@ -125,49 +113,26 @@ fn session(
                     .a11y_hidden(),
             );
     }
-    let workspace = &snapshot.session.workspace;
-    let workspace_icon = workspace
-        .icon
-        .as_deref()
-        .and_then(shaman_icons::glyph)
-        .unwrap_or(shaman_icons::FOLDER);
-    let name = window
-        .model
-        .places()
-        .workspace_name(&reference.origin, &workspace.path);
     place = place
-        .child(icons::glyph(workspace_icon, 13.0, c.icon_muted))
+        .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))
         .child(
-            text(name)
+            text(header.workspace_name.clone())
                 .key("band-workspace")
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .truncate()
                 .min_w(0.0),
         );
-    line.child(place)
-        .children(checkout(window, reference, snapshot, kit))
+    line.child(place).children(checkout(header, kit))
 }
 
-/// The Checkout State of the Worktree the open Session works in, as its Server last read it: the branch HEAD stands
-/// on, led by its glyph. A detached commit or an unreadable Worktree is not orientation, and the header names neither,
-/// as the TUI's does not.
-fn checkout(
-    window: &Window,
-    reference: &SessionReference,
-    snapshot: &SessionSnapshot,
-    kit: &Kit,
-) -> Option<El> {
-    let association = snapshot.session.checkout.as_ref()?;
-    let summary = window
-        .model
-        .places()
-        .checkout_state(&reference.origin, &association.id)?;
-    let reading = CheckoutStateReading::of(summary).filter(|reading| reading.on_a_branch())?;
+/// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.
+fn checkout(header: &SessionHeader<'_>, kit: &Kit) -> Option<El> {
+    let reading = header.checkout?;
     let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
     let mut line = row().key("band-checkout").gap(4.0).center_y().min_w(0.0);
-    if let Some(mark) = reading.mark() {
-        line = line.child(icons::glyph(mark_glyph(mark), 13.0, kit.c.icon_muted));
+    if let Some(glyph) = reading.glyph() {
+        line = line.child(icons::glyph(glyph, 13.0, kit.c.icon_muted));
     }
     Some(
         line.child(
@@ -179,15 +144,6 @@ fn checkout(
                 .min_w(0.0),
         ),
     )
-}
-
-/// The Icon Catalog's glyph for what HEAD stands on.
-const fn mark_glyph(mark: CheckoutMark) -> char {
-    match mark {
-        CheckoutMark::Branch => shaman_icons::GIT_BRANCH,
-        CheckoutMark::Worktree => shaman_icons::WORKTREE,
-        CheckoutMark::Commit => shaman_icons::GIT_COMMIT,
-    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@ test-support = []
 
 [dependencies]
 shaman-protocol = { path = "../shaman-protocol" }
+# The Icon Catalog and the glyphs beside it, which a reading names an Icon's glyph by for every Client. It holds no I/O
+# and builds wherever the thin Client's core does, which links it already.
+shaman-icons = { path = "../shaman-icons" }
 
 [dev-dependencies]
 # The protocol's fixtures, such as `Session::for_tests`, which the model's tests build Sessions from.

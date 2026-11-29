@@ -14,9 +14,10 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
-use shaman_client_model::places::{
-    CheckoutMark, CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
+use shaman_client_model::checkouts_and_paths::{
+    CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
+use shaman_client_model::header::SessionHeader;
 use shaman_client_model::sidebar::SidebarListing;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -6483,8 +6484,6 @@ trait CheckoutStateDrawing {
 
     /// `context`, cut from the middle of what HEAD stands on to fit `width`.
     fn context_cut_to(self, show_icons: bool, width: usize) -> String;
-
-    fn icon(self) -> Option<char>;
 }
 
 impl CheckoutStateDrawing for CheckoutStateReading<'_> {
@@ -6497,7 +6496,7 @@ impl CheckoutStateDrawing for CheckoutStateReading<'_> {
 
     fn context(self, show_icons: bool) -> String {
         let label = CheckoutStateLabel::spell(self, CheckoutStateForm::Standing);
-        match self.icon().filter(|_| show_icons) {
+        match self.glyph().filter(|_| show_icons) {
             Some(icon) => icon_label(true, icon, &label.state),
             None => label.text(),
         }
@@ -6505,7 +6504,7 @@ impl CheckoutStateDrawing for CheckoutStateReading<'_> {
 
     fn context_cut_to(self, show_icons: bool, width: usize) -> String {
         let label = CheckoutStateLabel::spell(self, CheckoutStateForm::Standing);
-        match self.icon().filter(|_| show_icons) {
+        match self.glyph().filter(|_| show_icons) {
             Some(icon) => {
                 let lead_width = icon_label(true, icon, "").width();
                 let state =
@@ -6514,19 +6513,6 @@ impl CheckoutStateDrawing for CheckoutStateReading<'_> {
             }
             None => label.truncated_in_middle(width),
         }
-    }
-
-    fn icon(self) -> Option<char> {
-        self.mark().map(checkout_mark_glyph)
-    }
-}
-
-/// The Icon Catalog's glyph for what HEAD stands on.
-pub(super) const fn checkout_mark_glyph(mark: CheckoutMark) -> char {
-    match mark {
-        CheckoutMark::Branch => shaman_icons::GIT_BRANCH,
-        CheckoutMark::Worktree => shaman_icons::WORKTREE,
-        CheckoutMark::Commit => shaman_icons::GIT_COMMIT,
     }
 }
 
@@ -8215,6 +8201,8 @@ fn working_indicator_elapsed(since: SessionTimestamp, now: u64) -> String {
     )
 }
 
+/// The open Session's header, as the model reads it ([`SessionHeader`]), laid
+/// out across the head of the main view.
 fn render_session_header(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -8223,23 +8211,25 @@ fn render_session_header(
     detail: ResponsiveDetail,
     theme: &Theme,
 ) {
+    // The open Session's, or the one a Provisional Session claims, which the
+    // Outlook's Server would make.
+    let origin = state
+        .model
+        .open()
+        .reference()
+        .map_or(state.model.outlook(), |reference| &reference.origin);
+    let header = state.model.header_of(origin, snapshot);
     let show_icons = state.settings().appearance.show_icons;
     let width = usize::from(area.width);
-    let orientation = header_orientation_readings(state, snapshot, detail, show_icons);
-    let title = snapshot
-        .title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let orientation = header_orientation_readings(state, &header, detail, show_icons);
+    let title = header.title.as_str();
     // The Icon leads the Title as a span of its own, apart from the Title
     // text, so a pointer press can later target it on its own (issue #360).
-    // It draws only beside a Title that has something to stand beside: an
-    // empty Title leaves the center blank, Icon included.
-    let icon_prefix = (!title.is_empty())
-        .then_some(snapshot.icon.as_deref())
-        .flatten()
+    // The model offers it only beside a Title that has something to stand
+    // beside: an empty Title leaves the center blank, Icon included.
+    let icon_prefix = header
+        .icon
         .filter(|_| show_icons)
-        .and_then(shaman_icons::glyph)
         .map(|icon| format!("{icon} "));
     let icon_width = icon_prefix.as_deref().map(str::width).unwrap_or(0);
     // Each side may always hold a third of the header, and whatever more a
@@ -8250,20 +8240,12 @@ fn render_session_header(
     let side_width = (width / 3).max(centered_side);
     let (orientation, orientation_presses) = fit_execution_readings(orientation, side_width);
     record_readings(state, area.y, area.x, orientation_presses);
-    let branch = detail
-        .shows_secondary()
-        .then(|| {
-            state
-                .model
-                .open()
-                .reference()
-                .zip(snapshot.session.checkout.as_ref())
-                .and_then(|(reference, checkout)| {
-                    state.checkout_state(&reference.origin, &checkout.id)
-                })
-                .and_then(|checkout| checkout_branch_context(checkout, show_icons, side_width))
-        })
-        .flatten()
+    // The branch its Worktree stands on, across from the Workspace: the model
+    // names none where there is no branch to name.
+    let branch = header
+        .checkout
+        .filter(|_| detail.shows_secondary())
+        .map(|reading| reading.context_cut_to(show_icons, side_width))
         .unwrap_or_default();
     // The Title has all the sides leave it, and gives up the center before it
     // gives up any of its text.
@@ -8273,7 +8255,7 @@ fn render_session_header(
     };
     let title_start = side_reach(&orientation);
     let title_room = width.saturating_sub(title_start + side_reach(&branch));
-    let title = truncate_to_width(&title, title_room.saturating_sub(icon_width));
+    let title = truncate_to_width(title, title_room.saturating_sub(icon_width));
     let spacing = " ".repeat(width.saturating_sub(orientation.width() + branch.width()));
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -8324,12 +8306,12 @@ fn render_session_header(
 /// stands for. The Workspace's name and the separator are not choices.
 fn header_orientation_readings(
     state: &TuiState,
-    snapshot: &SessionSnapshot,
+    header: &SessionHeader<'_>,
     detail: ResponsiveDetail,
     show_icons: bool,
 ) -> Vec<ExecutionReading> {
     let mut readings = Vec::new();
-    if let Some(remote) = state.model.outlook().remote_name() {
+    if let Some(remote) = header.remote.as_deref() {
         if show_icons {
             readings.push(ExecutionReading::pressable(
                 format!("{} ", remote_glyph(state, remote)),
@@ -8345,46 +8327,22 @@ fn header_orientation_readings(
         if !readings.is_empty() {
             readings.push(ExecutionReading::inert(" · "));
         }
-        let workspace = &snapshot.session.workspace;
         if show_icons {
-            let workspace_icon = workspace
-                .icon
-                .as_deref()
-                .and_then(shaman_icons::glyph)
-                .unwrap_or(shaman_icons::FOLDER);
-            let icon = format!("{workspace_icon} ");
+            let icon = format!("{} ", header.workspace_icon);
+            // A Session a Server has made offers its Workspace's Icon to
+            // choose; a claim's names one it has not yet been answered about.
             readings.push(match state.model.open().reference() {
                 Some(reference) => ExecutionReading::pressable(
                     icon,
                     SemanticCommandId::WorkspaceIconChoose
-                        .on_workspace(reference.origin.clone(), workspace.id.clone()),
+                        .on_workspace(reference.origin.clone(), header.workspace.id.clone()),
                 ),
                 None => ExecutionReading::inert(icon),
             });
         }
-        readings.push(ExecutionReading::inert(
-            state.workspace_name(state.model.outlook(), &workspace.path),
-        ));
+        readings.push(ExecutionReading::inert(header.workspace_name.clone()));
     }
     readings
-}
-
-/// A Session header names the branch its Worktree stands on across from the
-/// Workspace, and stays quiet where there is no branch to name: a detached
-/// commit or an unreadable Worktree is not orientation.
-fn checkout_branch_context(
-    checkout: &crate::protocol::CheckoutSummary,
-    show_icons: bool,
-    width: usize,
-) -> Option<String> {
-    use crate::protocol::{CheckoutRevision, SourceControlAvailability};
-
-    if checkout.availability != SourceControlAvailability::Available
-        || !matches!(checkout.revision, Some(CheckoutRevision::Branch { .. }))
-    {
-        return None;
-    }
-    CheckoutStateReading::of(checkout).map(|reading| reading.context_cut_to(show_icons, width))
 }
 
 fn agent_selection_context(state: &TuiState, detail: ResponsiveDetail) -> String {

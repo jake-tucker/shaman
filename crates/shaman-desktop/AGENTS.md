@@ -106,8 +106,9 @@ exe="$target/debug/shaman-desktop"
 ```
 
 How the panes give way to a window short of room is not a scene's but the window's size's: the panes are fitted to the
-window as it is laid out, which a picture takes only with `--settle` (`--size 1000x800` closes the Aside, `--size
-760x800` the Sidebar too).
+window as it is laid out, which a picture takes only with `--settle`. Where each pane gives way follows from
+`src/layout.rs`, the main view's floor beside the panes' widths: a window narrower than all three need closes the Aside,
+and one narrower than the main view and the Sidebar need closes the Sidebar too, as `760x800` above does.
 
 A picture needs a GPU adapter (on Linux, `mesa-vulkan-drivers` is one) and no display. Open the PNG to look at it (an
 agent reads it as an image). The smoke above takes every scene in both forms into `SHAMAN_DESKTOP_PICTURES` at once,

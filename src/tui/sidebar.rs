@@ -2591,7 +2591,7 @@ fn title_carries(query: &str, title: &str) -> bool {
 
 /// The Workspace as a Sidebar row names it where its Server's path facts are
 /// not known, as the model names it.
-pub(super) use shaman_client_model::places::workspace_name;
+pub(super) use shaman_client_model::checkouts_and_paths::workspace_name;
 
 #[cfg(test)]
 mod tests {

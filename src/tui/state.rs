@@ -1171,7 +1171,12 @@ impl TuiState {
         // What it lists is another Server's, and nothing it awaits from the
         // one turned away from is an answer any longer.
         self.directory_browser.close();
-        if let Some(paths) = self.model.places().workspace_paths().get(&outlook) {
+        if let Some(paths) = self
+            .model
+            .checkouts_and_paths()
+            .workspace_paths()
+            .get(&outlook)
+        {
             self.workspace_picker.adopt_workspace_paths(paths.clone());
         }
         adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
@@ -1689,7 +1694,9 @@ impl TuiState {
         origin: &Outlook,
         checkout_id: &crate::protocol::CheckoutId,
     ) -> Option<&crate::protocol::CheckoutSummary> {
-        self.model.places().checkout_state(origin, checkout_id)
+        self.model
+            .checkouts_and_paths()
+            .checkout_state(origin, checkout_id)
     }
 
     /// The Checkout State of the Worktree the next Session would work in. The
@@ -1737,11 +1744,11 @@ impl TuiState {
     pub(super) fn known_workspace_paths(
         &self,
     ) -> &HashMap<Outlook, crate::protocol::WorkspacePaths> {
-        self.model.places().workspace_paths()
+        self.model.checkouts_and_paths().workspace_paths()
     }
 
     pub(super) fn paths_for(&self, origin: &Outlook) -> Option<crate::protocol::WorkspacePaths> {
-        self.model.places().paths_for(origin)
+        self.model.checkouts_and_paths().paths_for(origin)
     }
 
     /// Where a Worktree stands, in the owning Server's own path syntax and as
@@ -1778,7 +1785,9 @@ impl TuiState {
     }
 
     pub(super) fn workspace_name(&self, origin: &Outlook, path: &Path) -> String {
-        self.model.places().workspace_name(origin, path)
+        self.model
+            .checkouts_and_paths()
+            .workspace_name(origin, path)
     }
 
     pub(super) fn workspace_label(&self, origin: &Outlook, path: &Path) -> String {

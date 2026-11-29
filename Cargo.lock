@@ -5660,6 +5660,7 @@ dependencies = [
 name = "shaman-client-model"
 version = "0.1.0"
 dependencies = [
+ "shaman-icons",
  "shaman-protocol",
 ]
 

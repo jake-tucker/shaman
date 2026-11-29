@@ -13,12 +13,12 @@ use shaman_protocol::{
 
 use crate::{
     agent_selection::AgentSelections,
+    checkouts_and_paths::CheckoutsAndPaths,
     connection::{Connection, Lifecycle},
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     keys::Keys,
     moves::MovesInFlight,
-    places::KnownPlaces,
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
     submission::Submissions,
@@ -106,7 +106,7 @@ pub struct ClientModel {
     remotes_followed: HashSet<Outlook>,
     /// Where the Sessions of every Server the Client reads work: each
     /// Worktree's Checkout State and each Server's path facts.
-    places: KnownPlaces,
+    checkouts_and_paths: CheckoutsAndPaths,
 }
 
 impl ClientModel {
@@ -132,24 +132,24 @@ impl ClientModel {
             moves: MovesInFlight::default(),
             transcript_generation: 0,
             remotes_followed: HashSet::new(),
-            places: KnownPlaces::default(),
+            checkouts_and_paths: CheckoutsAndPaths::default(),
         }
     }
 
     /// Where the Sessions of every Server the Client reads work, as each
     /// last said.
-    pub fn places(&self) -> &KnownPlaces {
-        &self.places
+    pub fn checkouts_and_paths(&self) -> &CheckoutsAndPaths {
+        &self.checkouts_and_paths
     }
 
     /// Takes what an event of `origin`'s says of where its Sessions work.
-    pub(crate) fn take_places(&mut self, origin: &Outlook, event: &ManagedEvent) {
-        self.places.take(origin, event);
+    pub(crate) fn take_checkouts_and_paths(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        self.checkouts_and_paths.take(origin, event);
     }
 
     /// Forgets where `origin`'s Sessions work, as its Pairing ends.
-    pub(crate) fn forget_places(&mut self, origin: &Outlook) {
-        self.places.forget(origin);
+    pub(crate) fn forget_checkouts_and_paths(&mut self, origin: &Outlook) {
+        self.checkouts_and_paths.forget(origin);
     }
 
     /// The listing the Sidebar draws.

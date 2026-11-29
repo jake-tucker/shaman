@@ -1,9 +1,9 @@
-//! Where a Client's Sessions work, as each Server it reads last said: the
-//! Checkout State of every Worktree its Session catalog represents, read
-//! live, and how each Server spells and names its paths. A Session's header,
-//! a Sidebar row and a picker all read them, in every Client, so they are
-//! kept here and taken from the events [`crate::client::ClientModel::apply`]
-//! is handed, every Origin's.
+//! The Checkout States and path facts of every Server a Client reads, as each
+//! last said: the Checkout State of every Worktree its Session catalog
+//! represents, read live, and how it spells and names its paths. A Session's
+//! header ([`crate::header`]), a Sidebar row and a picker all read them, in
+//! every Client, so they are kept here and taken from the events
+//! [`crate::client::ClientModel::apply`] is handed, every Origin's.
 //!
 //! The words a Checkout State is said in are here too
 //! ([`CheckoutStateReading`], [`CheckoutStateLabel`]): what HEAD stands on,
@@ -20,9 +20,9 @@ use shaman_protocol::{
 
 use crate::events::ManagedEvent;
 
-/// What a Client knows of where its Sessions work, Origin by Origin.
+/// The Checkout States and path facts a Client knows, Origin by Origin.
 #[derive(Clone, Debug, Default)]
-pub struct KnownPlaces {
+pub struct CheckoutsAndPaths {
     /// The owning Server's current reading of each Worktree its catalog
     /// represents, by the Origin that said it.
     checkout_states: HashMap<(Outlook, CheckoutId), CheckoutSummary>,
@@ -30,7 +30,7 @@ pub struct KnownPlaces {
     workspace_paths: HashMap<Outlook, WorkspacePaths>,
 }
 
-impl KnownPlaces {
+impl CheckoutsAndPaths {
     /// Takes what an event of `origin`'s says of where its Sessions work: its
     /// path facts as it answers, a catalog's snapshot whole, with its path
     /// facts, and one Worktree's reading as it changes. Anything else leaves
@@ -154,37 +154,25 @@ impl<'a> CheckoutStateReading<'a> {
         })
     }
 
-    /// What leads the reading where a Client draws Icons: what HEAD stands
-    /// on, which also tells a linked Worktree apart; nothing where the reading
-    /// could not be taken.
-    pub fn mark(self) -> Option<CheckoutMark> {
+    /// The Icon Catalog's glyph leading the reading where a Client draws
+    /// Icons: what HEAD stands on, which also tells a linked Worktree apart;
+    /// none where the reading could not be taken.
+    pub fn glyph(self) -> Option<char> {
         match self.revision? {
             CheckoutRevision::Branch { .. } => Some(match self.kind {
-                CheckoutKind::Main | CheckoutKind::Unknown => CheckoutMark::Branch,
-                CheckoutKind::Linked => CheckoutMark::Worktree,
+                CheckoutKind::Main | CheckoutKind::Unknown => shaman_icons::GIT_BRANCH,
+                CheckoutKind::Linked => shaman_icons::WORKTREE,
             }),
-            CheckoutRevision::Detached { .. } => Some(CheckoutMark::Commit),
+            CheckoutRevision::Detached { .. } => Some(shaman_icons::GIT_COMMIT),
             CheckoutRevision::Unknown => None,
         }
     }
 
     /// Whether HEAD stands on a branch: a detached commit or an unreadable
     /// Worktree is not orientation, and a Session's header names neither.
-    pub fn on_a_branch(self) -> bool {
+    pub(crate) fn on_a_branch(self) -> bool {
         matches!(self.revision, Some(CheckoutRevision::Branch { .. }))
     }
-}
-
-/// What HEAD stands on, as the Icon leading a Checkout State says it: each
-/// Client draws it in the Icon Catalog's glyph for it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CheckoutMark {
-    /// A branch of the main Worktree, or of one whose kind is not known.
-    Branch,
-    /// A branch of a linked Worktree.
-    Worktree,
-    /// A detached commit.
-    Commit,
 }
 
 /// A Worktree's Checkout State as every surface presenting one spells it: the
@@ -265,34 +253,13 @@ impl CheckoutStateLabel {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use shaman_protocol::{
-        CheckoutAssociation, CheckoutStateChanged, PathStyle, RepositoryId, SessionCatalogRevision,
-        SessionCatalogSnapshot,
+        CheckoutStateChanged, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot,
     };
 
     use super::*;
     use crate::entrance::ClientEvent;
-    use crate::fixtures::{apply, model, moment};
-
-    fn on_branch(id: &str, kind: CheckoutKind, branch: &str) -> CheckoutSummary {
-        CheckoutSummary {
-            association: CheckoutAssociation {
-                recovery_revision: None,
-                reclaim: None,
-                id: CheckoutId(id.to_owned()),
-                repository: RepositoryId("repository".to_owned()),
-                root: PathBuf::from(id),
-                kind,
-            },
-            revision: Some(CheckoutRevision::Branch {
-                name: branch.to_owned(),
-                commit: Some("0123456789".to_owned()),
-            }),
-            availability: SourceControlAvailability::Available,
-        }
-    }
+    use crate::fixtures::{apply, model, moment, on_branch};
 
     fn reconciled(paths: WorkspacePaths, checkouts: Vec<CheckoutSummary>) -> ManagedEvent {
         ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
@@ -336,7 +303,7 @@ mod tests {
                 reconciled(WorkspacePaths::default(), vec![remote.clone()]),
             ),
         );
-        let places = model.places();
+        let places = model.checkouts_and_paths();
         assert_eq!(
             places.checkout_state(&Outlook::Local, &local.association.id),
             Some(&local)
@@ -364,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             model
-                .places()
+                .checkouts_and_paths()
                 .checkout_state(&studio, &moved.association.id),
             Some(&moved)
         );
@@ -377,7 +344,7 @@ mod tests {
         );
         assert_eq!(
             model
-                .places()
+                .checkouts_and_paths()
                 .checkout_state(&Outlook::Local, &local.association.id),
             None,
             "a reading withdrawn is gone"
@@ -390,7 +357,7 @@ mod tests {
         );
         assert_eq!(
             model
-                .places()
+                .checkouts_and_paths()
                 .checkout_state(&studio, &moved.association.id),
             None
         );
@@ -406,22 +373,30 @@ mod tests {
         };
         let path = Path::new(r"C:\Users\someone\work\shaman");
         assert!(
-            model.places().paths_for(&studio).is_none(),
+            model.checkouts_and_paths().paths_for(&studio).is_none(),
             "a Remote that has not answered has no path facts"
         );
-        assert!(model.places().paths_for(&Outlook::Local).is_some());
+        assert!(
+            model
+                .checkouts_and_paths()
+                .paths_for(&Outlook::Local)
+                .is_some()
+        );
         apply(
             &mut model,
             catalog(&studio, reconciled(windows, Vec::new())),
         );
-        assert_eq!(model.places().workspace_name(&studio, path), "shaman");
+        assert_eq!(
+            model.checkouts_and_paths().workspace_name(&studio, path),
+            "shaman"
+        );
     }
 
     #[test]
     fn a_checkout_state_is_said_in_one_voice() {
         let linked = on_branch("there", CheckoutKind::Linked, "feature");
         let reading = CheckoutStateReading::of(&linked).unwrap();
-        assert_eq!(reading.mark(), Some(CheckoutMark::Worktree));
+        assert_eq!(reading.glyph(), Some(shaman_icons::WORKTREE));
         assert!(reading.on_a_branch());
         let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
         assert_eq!(label.text(), "feature (worktree)");
@@ -431,7 +406,7 @@ mod tests {
             commit: "0123456789".to_owned(),
         });
         let reading = CheckoutStateReading::of(&detached).unwrap();
-        assert_eq!(reading.mark(), Some(CheckoutMark::Commit));
+        assert_eq!(reading.glyph(), Some(shaman_icons::GIT_COMMIT));
         assert!(!reading.on_a_branch());
         assert_eq!(
             CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text(),

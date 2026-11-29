@@ -12,7 +12,7 @@ use shaman_client_model::{client::ClientModel, draft::DraftKey, sidebar::Sidebar
 use shaman_managed_client::channel::Channel;
 use shaman_protocol::Workspace;
 
-use crate::layout::{self, Panes};
+use crate::layout::{self, Opening, Panes, Size};
 use crate::os::{Paths, Services};
 use crate::platform::{Controls, Platform};
 use crate::run::Replier;
@@ -40,12 +40,15 @@ pub(crate) type Scene = (&'static str, fn(&mut Window));
 
 /// What a window holds: Rune's state for it.
 pub(crate) struct Window {
-    /// The window's size as it opens, in points.
-    pub(crate) size: (f32, f32),
+    /// The window's size as it opens.
+    pub(crate) size: Size,
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Sidebar and the Aside: both widths, which of them show, and which the window closed for want of room.
     pub(crate) panes: Panes,
+    /// The form the window opened pinned to paint in until its Server's Settings arrive, or none, where it paints in the
+    /// OS's ([`Window::pinned`]).
+    pub(crate) opened_pinned: Option<theme::Form>,
     /// The Channel the window serves.
     pub(crate) channel: Channel,
     /// Where the window stands with its Server.
@@ -86,10 +89,27 @@ impl Window {
         paths: &dyn Paths,
     ) -> Window {
         let opening = layout::opening(None, Platform::current());
+        Window::opened_as(opening, channel, start, services, paths)
+    }
+
+    /// The window as it opens as `opening` says, every part of it: its frame, its panes, the scope its Sidebar answers
+    /// for and the form it paints in until its Server's Settings arrive.
+    pub(crate) fn opened_as(
+        opening: Opening,
+        channel: Channel,
+        start: StartRequests,
+        services: Services,
+        paths: &dyn Paths,
+    ) -> Window {
+        // Where the window stands, which nothing it draws yet narrows to: its user's home, as a window opened from the
+        // OS has no other place of its own.
+        let mut model = ClientModel::new(Workspace::directory(paths.home().unwrap_or_default()));
+        model.sidebar_mut().seed_scope(opening.scope);
         Window {
             size: opening.size,
             platform: opening.platform,
             panes: opening.panes,
+            opened_pinned: opening.pinned,
             channel,
             server: ServerStanding::opening(),
             keys_held_by: None,
@@ -98,9 +118,7 @@ impl Window {
             timings: Timings::default(),
             development: cfg!(debug_assertions),
             theme: Theme::NEUTRAL,
-            // Where the window stands, which nothing it draws yet narrows to: its user's home, as a window opened from
-            // the OS has no other place of its own.
-            model: ClientModel::new(Workspace::directory(paths.home().unwrap_or_default())),
+            model,
             replier: None,
             composer: TextEdit::new(""),
             composing: None,
@@ -136,7 +154,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
         poll: Some(poll),
         ..AppSpec::new(
             "Shaman",
-            window.size,
+            window.size.points(),
             || unreachable!("App::init supplies the window"),
             view,
         )
@@ -153,7 +171,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
 /// What the window does at the start of every frame, and again after any handler that changed its state: takes note of
 /// what the reader did to the panes, then waits on what a whole-window state waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    window.panes.observe();
+    window.panes.settle();
     whole_window::poll(window, clock, tx)
 }
 
@@ -174,7 +192,7 @@ fn scenes() -> &'static [Scene] {
 /// Aside on the far side, under the band.
 pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     // The OS's form is read only where the mode pins none: what a pinned form forces on the frame echoes back as it.
-    let form = theme::form(window.mode(), || {
+    let form = theme::form(window.pinned(), || {
         window.services.appearance.system(cx.env())
     });
     let styles = theme::styles(window.theme, form);
@@ -191,7 +209,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]));
     match &window.server {
         ServerStanding::WholeWindow(state) => root
-            .child(whole_window_band(window, kit, controls))
+            .child(whole_window_band(kit, controls))
             .child(whole_window::view(window, state, kit)),
         ServerStanding::Attached => {
             let version = styles_version(window.theme, form);
@@ -207,8 +225,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 /// The band a whole-window state stands under: the app's name, clear of the window's own controls.
-fn whole_window_band(window: &Window, kit: &rune_kit::Kit, controls: Controls) -> El {
-    let band = row()
+fn whole_window_band(kit: &rune_kit::Kit, controls: Controls) -> El {
+    row()
         .key("band")
         .w_full()
         .h(BAND)
@@ -222,13 +240,11 @@ fn whole_window_band(window: &Window, kit: &rune_kit::Kit, controls: Controls) -
                 .key("band-title")
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
-        );
-    // Where no frame of the system's stands above the band, a drag on the band moves the window.
-    if window.platform.keeps_system_frame() {
-        band
-    } else {
-        band.window_drag()
-    }
+        )
+        // A drag on the band moves the window on every platform, as one on the panes' band does: Rune's split view
+        // marks its bands so and offers no way not to, and under Linux's system frame it moves the window as a
+        // drag on the frame would.
+        .window_drag()
 }
 
 /// The three panes, once there is a Server to draw from, on Rune's split view with its main pane flat: the Sidebar,
@@ -260,7 +276,7 @@ fn panes(
             |window: &mut Window| &mut window.panes.aside,
             aside::view(kit),
         )
-        .toolbar(band::toolbar(window, kit, controls))
+        .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)
         .flat_main(true)
         .sidebar_peek(SidebarPeek::new().below(BAND))
@@ -280,11 +296,15 @@ fn styles_version(theme: Theme, form: theme::Form) -> u64 {
 #[cfg(test)]
 mod tests {
     use rune::Runtime;
-    use shaman_protocol::AppearanceMode;
+    use shaman_client_model::sidebar::SidebarListingScope;
+    use shaman_protocol::{AppearanceMode, AsideVisibility, SidebarScope, SidebarVisibility};
 
     use super::*;
+    use crate::layout::{ASIDE, MAIN_FLOOR, OPENING_SIZE, SIDEBAR, least_width};
     use crate::os::Asked;
-    use crate::testing::{Opened, Opening, answered, element, find, land, pose, press, settings};
+    use crate::testing::{
+        Opened, Opening, answered, element, find, land, pose, press, rect, settings, settings_as,
+    };
     use crate::theme::Form;
 
     /// The window as it opens under an OS whose form is `os`, laid out for `platform`.
@@ -292,10 +312,6 @@ mod tests {
         let mut rt = Opening::new().os(os).open().rt;
         pose(&mut rt, platform.name());
         rt
-    }
-
-    fn rect(rt: &Runtime<Window>, key: &str) -> [f32; 4] {
-        element(rt, key).rect
     }
 
     /// Frames until the panes' springs have settled.
@@ -307,24 +323,21 @@ mod tests {
 
     /// The window `width` points wide, as the reader leaves it, once its panes have given way and settled.
     fn resized(rt: &mut Runtime<Window>, width: f32) {
-        rt.set_viewport((width, OPENING_HEIGHT), 2.0);
+        rt.set_viewport((width, OPENING_SIZE.height), 2.0);
         rt.frame(0.0);
         settled(rt);
     }
 
-    const OPENING_HEIGHT: f32 = layout::OPENING_SIZE.1;
-
-    fn right(rect: [f32; 4]) -> f32 {
-        rect[0] + rect[2]
-    }
-
-    fn bottom(rect: [f32; 4]) -> f32 {
-        rect[1] + rect[3]
-    }
+    /// The narrowest window all three panes fit in at the widths they open at, and the narrowest the Sidebar fits in.
+    const ALL_THREE: f32 = least_width(SIDEBAR.opens_at + ASIDE.opens_at);
+    const SIDEBAR_ALONE: f32 = least_width(SIDEBAR.opens_at);
+    /// A window too narrow for the Sidebar, and one wider than all three need.
+    const NARROW: f32 = SIDEBAR_ALONE - 8.0;
+    const WIDE: f32 = ALL_THREE + 120.0;
 
     /// Which panes show, as the window draws them: the Sidebar's and the Aside's.
     fn showing(rt: &Runtime<Window>) -> (bool, bool) {
-        let shown = |key| rect(rt, key)[2] > 0.5;
+        let shown = |key| rect(rt, key).w > 0.5;
         (shown("sidebar-pane"), shown("inspector-pane"))
     }
 
@@ -343,47 +356,47 @@ mod tests {
             let main = rect(&rt, "main-pane");
             let aside = rect(&rt, "inspector-pane");
             assert_eq!(
-                (sidebar[0], sidebar[1], sidebar[2], sidebar[3]),
-                (0.0, 0.0, layout::SIDEBAR_WIDTH, window[3]),
+                (sidebar.x, sidebar.y, sidebar.w, sidebar.h),
+                (0.0, 0.0, SIDEBAR.opens_at, window.h),
                 "{name}: the Sidebar the window's full height, at its leading edge"
             );
             assert_eq!(
-                (band[0], band[1], band[3]),
-                (right(sidebar), 0.0, BAND),
+                (band.x, band.y, band.h),
+                (sidebar.right(), 0.0, BAND),
                 "{name}: the band across the top beside it"
             );
             assert_eq!(
-                right(band),
-                window[2],
+                band.right(),
+                window.w,
                 "{name}: to the window's trailing edge"
             );
             assert_eq!(
-                main[0],
-                right(sidebar),
+                main.x,
+                sidebar.right(),
                 "{name}: the main view beside the Sidebar"
             );
-            assert_eq!(main[1], bottom(band), "{name}: under the band");
+            assert_eq!(main.y, band.bottom(), "{name}: under the band");
             assert_eq!(
-                (aside[0], aside[1], aside[2]),
-                (right(main), bottom(band), layout::ASIDE_WIDTH),
+                (aside.x, aside.y, aside.w),
+                (main.right(), band.bottom(), ASIDE.opens_at),
                 "{name}: the Aside on the far side, under the band"
             );
-            assert_eq!(right(aside), window[2]);
+            assert_eq!(aside.right(), window.w);
             assert!(
-                toggle[0] >= room.leading && bottom(toggle) <= BAND,
+                toggle.x >= room.leading && toggle.bottom() <= BAND,
                 "{name}: the Sidebar's toggle in the band above the Sidebar, after the controls before it: {toggle:?}"
-            );
-            assert!(
-                right(aside_toggle) <= window[2] - room.trailing,
-                "{name}: the Aside's toggle clear of the controls after it: {aside_toggle:?}"
             );
             let clear = rect(&rt, "band-clear");
             assert_eq!(
-                clear[2], room.trailing,
+                clear.w, room.trailing,
                 "{name}: the band keeps their room clear"
             );
             assert!(
-                aside_toggle[0] > rect(&rt, "band-header")[0],
+                aside_toggle.right() <= clear.x && clear.right() <= window.w,
+                "{name}: the Aside's toggle before that room: {aside_toggle:?}"
+            );
+            assert!(
+                aside_toggle.x > rect(&rt, "band-header").x,
                 "{name}: the toggle at the band's end, after the header"
             );
         }
@@ -392,22 +405,18 @@ mod tests {
     #[test]
     fn each_platform_lays_its_band_out_by_its_insets() {
         let at = |platform, key| rect(&drawn(platform, Form::Light), key);
-        // The traffic lights' 76 points, then the toggle 8 past them.
-        assert_eq!(at(Platform::Mac, "sidebar-toggle")[0], 76.0 + 8.0);
-        assert_eq!(at(Platform::Windows, "sidebar-toggle")[0], 12.0);
-        assert_eq!(at(Platform::Linux, "sidebar-toggle")[0], 12.0);
-        let windows = drawn(Platform::Windows, Form::Light);
+        // The traffic lights' 76 points, then the toggle 8 past them; 12 from the edge where there are none.
+        assert_eq!(at(Platform::Mac, "sidebar-toggle").x, 76.0 + 8.0);
+        assert_eq!(at(Platform::Windows, "sidebar-toggle").x, 12.0);
+        assert_eq!(at(Platform::Linux, "sidebar-toggle").x, 12.0);
+        // Three caption buttons of 46 points over the band's trailing end on Windows; nothing on a Mac or Linux.
+        assert_eq!(at(Platform::Windows, "band-clear").w, 138.0);
+        assert_eq!(at(Platform::Mac, "band-clear").w, 0.0);
+        assert_eq!(at(Platform::Linux, "band-clear").w, 0.0);
         assert!(
-            right(rect(&windows, "aside-toggle")) <= layout::OPENING_SIZE.0 - 138.0,
-            "Windows' caption buttons take 138 points of the band's trailing end"
+            at(Platform::Windows, "aside-toggle").right() <= OPENING_SIZE.width - 138.0,
+            "the Aside's toggle stands before the caption buttons"
         );
-        let linux = drawn(Platform::Linux, Form::Light);
-        assert_eq!(
-            rect(&linux, "band-clear")[2],
-            0.0,
-            "Linux's frame stands above the band"
-        );
-        assert!(right(rect(&linux, "aside-toggle")) > layout::OPENING_SIZE.0 - 138.0);
     }
 
     #[test]
@@ -430,16 +439,16 @@ mod tests {
         rt.set_chrome_insets(rune::ChromeInsets::default());
         rt.frame(0.0);
         settled(&mut rt);
-        assert_eq!(rect(&rt, "sidebar-toggle")[0], 12.0);
-        assert_eq!(rect(&rt, "band-clear")[2], 0.0);
+        assert_eq!(rect(&rt, "sidebar-toggle").x, 12.0);
+        assert_eq!(rect(&rt, "band-clear").w, 0.0);
         let mut reported = rune::ChromeInsets::default();
         reported.leading = 100.0;
         reported.trailing = 50.0;
         rt.set_chrome_insets(reported);
         rt.frame(0.0);
         settled(&mut rt);
-        assert_eq!(rect(&rt, "sidebar-toggle")[0], 100.0 + 8.0);
-        assert_eq!(rect(&rt, "band-clear")[2], 50.0);
+        assert_eq!(rect(&rt, "sidebar-toggle").x, 100.0 + 8.0);
+        assert_eq!(rect(&rt, "band-clear").w, 50.0);
     }
 
     #[test]
@@ -452,10 +461,10 @@ mod tests {
             let room = platform.controls_at_rest();
             let band = rect(&rt, "band");
             let title = rect(&rt, "band-title");
-            assert_eq!((band[1], band[3]), (0.0, BAND), "{name}");
-            assert!(title[0] >= room.leading + BAND_INSET, "{name}: {title:?}");
+            assert_eq!((band.y, band.h), (0.0, BAND), "{name}");
+            assert!(title.x >= room.leading + BAND_INSET, "{name}: {title:?}");
             assert!(
-                right(title) <= band[2] - room.trailing - BAND_INSET,
+                title.right() <= band.w - room.trailing - BAND_INSET,
                 "{name}: {title:?}"
             );
             assert!(find(&rt, "sidebar-pane").is_none(), "{name}: no panes");
@@ -470,21 +479,21 @@ mod tests {
         let mut rt = drawn(Platform::current(), Form::Light);
         settled(&mut rt);
         assert_eq!(showing(&rt), (true, true));
-        resized(&mut rt, 1068.0);
+        resized(&mut rt, ALL_THREE);
         assert_eq!(
             showing(&rt),
             (true, true),
             "room for all three, to the point"
         );
-        resized(&mut rt, 1000.0);
+        resized(&mut rt, ALL_THREE - 1.0);
         assert_eq!(showing(&rt), (true, false), "the Aside gives way first");
-        assert!(rect(&rt, "main-pane")[2] >= layout::MAIN_FLOOR);
-        resized(&mut rt, 760.0);
+        assert!(rect(&rt, "main-pane").w >= MAIN_FLOOR);
+        resized(&mut rt, NARROW);
         assert_eq!(showing(&rt), (false, false), "then the Sidebar");
-        assert_eq!(rect(&rt, "main-pane")[2], 760.0);
-        resized(&mut rt, 900.0);
+        assert_eq!(rect(&rt, "main-pane").w, NARROW);
+        resized(&mut rt, SIDEBAR_ALONE);
         assert_eq!(showing(&rt), (true, false), "the Sidebar comes back first");
-        resized(&mut rt, 1280.0);
+        resized(&mut rt, ALL_THREE);
         assert_eq!(showing(&rt), (true, true), "then the Aside");
     }
 
@@ -496,8 +505,8 @@ mod tests {
         press(&mut rt, "sidebar-toggle");
         settled(&mut rt);
         assert_eq!(showing(&rt), (false, false));
-        resized(&mut rt, 700.0);
-        resized(&mut rt, 1400.0);
+        resized(&mut rt, NARROW);
+        resized(&mut rt, WIDE);
         assert_eq!(showing(&rt), (false, false));
         press(&mut rt, "aside-toggle");
         settled(&mut rt);
@@ -507,18 +516,61 @@ mod tests {
     #[test]
     fn a_pane_the_reader_opens_in_a_narrow_window_and_closes_again_stays_closed() {
         let mut rt = drawn(Platform::current(), Form::Light);
-        resized(&mut rt, 760.0);
+        resized(&mut rt, NARROW);
         assert_eq!(showing(&rt), (false, false));
         press(&mut rt, "sidebar-toggle");
         settled(&mut rt);
         assert!(showing(&rt).0, "the reader docks it");
         press(&mut rt, "sidebar-toggle");
         settled(&mut rt);
-        resized(&mut rt, 1400.0);
+        resized(&mut rt, WIDE);
         assert_eq!(
             showing(&rt),
             (false, true),
             "the Sidebar the reader closed stays closed"
+        );
+    }
+
+    #[test]
+    fn closing_the_sidebar_makes_room_for_the_aside_the_window_closed_with_no_resize() {
+        let mut rt = drawn(Platform::current(), Form::Light);
+        resized(&mut rt, ALL_THREE - 1.0);
+        assert_eq!(showing(&rt), (true, false));
+        press(&mut rt, "sidebar-toggle");
+        settled(&mut rt);
+        assert_eq!(showing(&rt), (false, true));
+    }
+
+    /// Drags the grip keyed `grip` `by` points, its pane wider where `by` is outward.
+    fn drag(rt: &mut Runtime<Window>, grip: &str, by: f32) {
+        let grip = rect(rt, grip);
+        let (x, y) = (grip.x + grip.w / 2.0, grip.y + grip.h / 2.0);
+        rt.pointer_down(x, y);
+        for step in 1..=4 {
+            rt.pointer_move(x + by * step as f32 / 4.0, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x + by, y);
+        settled(rt);
+    }
+
+    #[test]
+    fn dragging_the_sidebar_wider_than_the_window_has_room_for_closes_the_aside() {
+        let mut rt = drawn(Platform::current(), Form::Light);
+        settled(&mut rt);
+        drag(&mut rt, "sidebar-grip", 400.0);
+        let dragged = rt.state.panes.sidebar.width();
+        assert!(
+            !layout::least_width(dragged + ASIDE.opens_at).le(&OPENING_SIZE.width),
+            "the drag leaves no room for the Aside: {dragged}"
+        );
+        assert_eq!(showing(&rt), (true, false), "so the Aside gives way");
+        assert!(rect(&rt, "main-pane").w >= MAIN_FLOOR);
+        drag(&mut rt, "sidebar-grip", -400.0);
+        assert_eq!(
+            showing(&rt),
+            (true, true),
+            "and comes back as it is dragged back"
         );
     }
 
@@ -538,16 +590,16 @@ mod tests {
     #[test]
     fn a_closed_sidebar_peeks_over_the_main_view_from_the_leading_edge_and_from_its_toggle() {
         let mut rt = drawn(Platform::current(), Form::Light);
-        resized(&mut rt, 760.0);
+        resized(&mut rt, NARROW);
         let main = rect(&rt, "main-pane");
         assert!(!rt.state.panes.sidebar.is_peeking());
         // The pointer rests at the window's leading edge, beneath the band.
-        rt.pointer_move(4.0, 400.0);
+        rt.pointer_move(4.0, OPENING_SIZE.height / 2.0);
         settled(&mut rt);
         assert!(rt.state.panes.sidebar.is_peeking(), "the edge peeks it");
         let floating = rect(&rt, "session-list");
         assert!(
-            floating[0] >= 0.0 && floating[2] > 0.0 && floating[0] < main[0] + main[2],
+            floating.x >= 0.0 && floating.w > 0.0 && floating.x < main.right(),
             "over the main view: {floating:?}"
         );
         assert_eq!(
@@ -556,7 +608,7 @@ mod tests {
             "and moves nothing of the layout"
         );
         // Leaving it ends the peek.
-        rt.pointer_move(700.0, 400.0);
+        rt.pointer_move(NARROW - 60.0, OPENING_SIZE.height / 2.0);
         settled(&mut rt);
         assert!(!rt.state.panes.sidebar.is_peeking());
         // Resting on the toggle peeks it too.
@@ -570,28 +622,19 @@ mod tests {
     fn a_dragged_width_lasts_while_the_app_runs_and_is_not_remembered_between_launches() {
         let mut rt = drawn(Platform::current(), Form::Light);
         settled(&mut rt);
-        let grip = rect(&rt, "sidebar-grip");
-        let (x, y) = (grip[0] + grip[2] / 2.0, grip[1] + grip[3] / 2.0);
-        rt.pointer_down(x, y);
-        rt.pointer_move(x + 40.0, y);
-        rt.pointer_move(x + 60.0, y);
-        rt.pointer_up(x + 60.0, y);
-        settled(&mut rt);
+        drag(&mut rt, "sidebar-grip", 60.0);
         let dragged = rt.state.panes.sidebar.width();
-        assert!(
-            dragged > layout::SIDEBAR_WIDTH,
-            "the drag widened it: {dragged}"
-        );
-        assert_eq!(rect(&rt, "sidebar-pane")[2], dragged);
+        assert!(dragged > SIDEBAR.opens_at, "the drag widened it: {dragged}");
+        assert_eq!(rect(&rt, "sidebar-pane").w, dragged);
         // Through a Server lost and attached again, and the panes giving way and coming back.
         pose(&mut rt, "run-ended");
         pose(&mut rt, Platform::current().name());
-        resized(&mut rt, 700.0);
-        resized(&mut rt, 1280.0);
+        resized(&mut rt, NARROW);
+        resized(&mut rt, WIDE);
         assert_eq!(rt.state.panes.sidebar.width(), dragged);
         // A launch opens at the width it always opens at.
         let again = drawn(Platform::current(), Form::Light);
-        assert_eq!(again.state.panes.sidebar.width(), layout::SIDEBAR_WIDTH);
+        assert_eq!(again.state.panes.sidebar.width(), SIDEBAR.opens_at);
     }
 
     // ---- What the window opens with ----
@@ -599,15 +642,8 @@ mod tests {
     /// A window that opened and attached under Settings as `edit` leaves their defaults.
     fn opened_under(edit: impl FnOnce(&mut shaman_protocol::EffectiveSettings)) -> Runtime<Window> {
         let mut rt = Opening::new().open().rt;
-        let mut snapshot = shaman_protocol::SettingsSnapshot::default();
-        edit(&mut snapshot.settings);
         land(&mut rt, answered());
-        land(
-            &mut rt,
-            crate::testing::server(shaman_client_model::events::ManagedEvent::SettingsSnapshot(
-                snapshot,
-            )),
-        );
+        land(&mut rt, settings_as(edit));
         assert!(matches!(rt.state.server, ServerStanding::Attached));
         settled(&mut rt);
         rt
@@ -624,8 +660,12 @@ mod tests {
             (window.panes.sidebar, window.panes.aside),
             (opening.panes.sidebar, opening.panes.aside)
         );
-        assert_eq!(theme::pinned(window.mode()), opening.pinned);
+        assert_eq!(window.pinned(), opening.pinned);
         assert_eq!(opening.pinned, None, "it paints in the OS's form");
+        assert_eq!(
+            window.model.sidebar().scope(),
+            &SidebarListingScope::AllWorkspaces
+        );
         assert!(
             find(&opened.rt, "sidebar-pane").is_none(),
             "and draws no panes yet"
@@ -633,8 +673,32 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_the_opening_value_is_what_the_window_opens_with() {
+        let mut opening = layout::opening(None, Platform::current());
+        opening.scope = SidebarScope::Everywhere;
+        opening.pinned = Some(Form::Dark);
+        opening.panes.aside.set_open(false);
+        let mut opened = Opening::new().os(Form::Light).opened_as(opening).open();
+        for _ in 0..4 {
+            opened.rt.frame(0.5);
+        }
+        let window = &opened.rt.state;
+        assert_eq!(
+            window.model.sidebar().scope(),
+            &SidebarListingScope::Everywhere,
+            "the scope"
+        );
+        assert_eq!(window.pinned(), Some(Form::Dark));
+        assert_eq!(
+            element(&opened.rt, "window").fill,
+            kit(Form::Dark).c.bg_base,
+            "the form it paints in under an OS in the other, before a Server answers"
+        );
+        assert!(!window.panes.aside.is_open(), "the panes");
+    }
+
+    #[test]
     fn the_window_opens_under_each_setting_of_visibility() {
-        use shaman_protocol::{AsideVisibility, SidebarVisibility};
         for (sidebar, aside) in [
             (SidebarVisibility::Shown, AsideVisibility::Shown),
             (SidebarVisibility::Shown, AsideVisibility::Hidden),
@@ -658,8 +722,6 @@ mod tests {
 
     #[test]
     fn the_window_opens_under_each_setting_of_scope() {
-        use shaman_client_model::sidebar::SidebarListingScope;
-        use shaman_protocol::SidebarScope;
         for (setting, scope) in [
             (
                 SidebarScope::AllWorkspaces,
@@ -692,13 +754,9 @@ mod tests {
         land(&mut rt, crate::start::StartEvent::Running(replier));
         let _ = crate::testing::asked(&mut replies);
         land(&mut rt, answered());
-        let mut snapshot = shaman_protocol::SettingsSnapshot::default();
-        snapshot.settings.sidebar.initial_scope = shaman_protocol::SidebarScope::Everywhere;
         land(
             &mut rt,
-            crate::testing::server(shaman_client_model::events::ManagedEvent::SettingsSnapshot(
-                snapshot,
-            )),
+            settings_as(|settings| settings.sidebar.initial_scope = SidebarScope::Everywhere),
         );
         let asks = crate::testing::asked(&mut replies);
         assert!(
@@ -717,16 +775,13 @@ mod tests {
 
     #[test]
     fn later_settings_leave_the_panes_as_the_reader_left_them() {
-        use shaman_protocol::SidebarVisibility;
         let mut rt = opened_under(|_| {});
         press(&mut rt, "aside-toggle");
-        let mut snapshot = shaman_protocol::SettingsSnapshot::default();
-        snapshot.settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
         land(
             &mut rt,
-            crate::testing::server(shaman_client_model::events::ManagedEvent::SettingsSnapshot(
-                snapshot,
-            )),
+            settings_as(|settings| {
+                settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
+            }),
         );
         settled(&mut rt);
         assert_eq!(showing(&rt), (true, false));
@@ -734,11 +789,11 @@ mod tests {
 
     #[test]
     fn two_windows_in_one_process_each_hold_their_own_outlook_scope_open_session_and_widths() {
-        use shaman_client_model::sidebar::SidebarListingScope;
         let mut one = drawn(Platform::current(), Form::Light);
         let other = drawn(Platform::current(), Form::Light);
-        one.update(|window, _| {
-            window.panes.sidebar.set_width(400.0);
+        let dragged = SIDEBAR.opens_at + 40.0;
+        one.update(move |window, _| {
+            window.panes.sidebar.set_width(dragged);
             window.panes.toggle_aside();
             window
                 .model
@@ -752,7 +807,7 @@ mod tests {
         });
         one.frame(0.0);
         let (one, other) = (&one.state, &other.state);
-        assert_eq!(other.panes.sidebar.width(), layout::SIDEBAR_WIDTH);
+        assert_eq!(other.panes.sidebar.width(), SIDEBAR.opens_at);
         assert!(other.panes.aside.is_open());
         assert_eq!(
             other.model.sidebar().scope(),
@@ -760,7 +815,7 @@ mod tests {
         );
         assert_eq!(other.model.outlook(), &shaman_protocol::Outlook::Local);
         assert!(other.model.open().route().is_some());
-        assert_eq!(one.panes.sidebar.width(), 400.0);
+        assert_eq!(one.panes.sidebar.width(), dragged);
         assert!(!one.panes.aside.is_open());
         assert_ne!(one.model.outlook(), other.model.outlook());
     }

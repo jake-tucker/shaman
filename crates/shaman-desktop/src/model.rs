@@ -36,12 +36,10 @@ use shaman_client_model::{
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
-use shaman_protocol::{
-    AppearanceMode, ExecutionDirectoryStatus, Outlook, PromptDelivery, SessionReference,
-};
+use shaman_protocol::{ExecutionDirectoryStatus, Outlook, PromptDelivery, SessionReference};
 
 use crate::run::{Ask, Desktop, Handed, Replier};
-use crate::theme;
+use crate::theme::{self, Form};
 use crate::window::Window;
 
 /// The moment the model is handed with what it takes: now, with nothing listed beneath the open Session at work,
@@ -54,12 +52,15 @@ pub(crate) fn moment() -> Moment {
 }
 
 impl Window {
-    /// What `appearance.mode` says in the Server's Settings as the model holds them, which picks the form the window
-    /// paints in: None until they arrive, when the window paints in the OS's form.
-    pub(crate) fn mode(&self) -> Option<AppearanceMode> {
-        self.model
-            .settings_received()
-            .then(|| self.model.settings().appearance.mode)
+    /// The form the window is pinned to paint in, or none, where it paints in the OS's: the one `appearance.mode`
+    /// pins in the Server's Settings as the model holds them, and until they arrive the one the window opened pinned
+    /// to.
+    pub(crate) fn pinned(&self) -> Option<Form> {
+        if self.model.settings_received() {
+            theme::pinned(Some(self.model.settings().appearance.mode))
+        } else {
+            self.opened_pinned
+        }
     }
 
     /// Where the window is, as every reply says to the run: the Server it is turned toward and the Session it has
@@ -174,7 +175,7 @@ impl Window {
     /// form the Settings now pin, where that moved, and the Session catalog it carries taken into the Sidebar's
     /// listing.
     fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
-        let was = theme::pinned(self.mode());
+        let was = self.pinned();
         let had_settings = self.model.settings_received();
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         self.model
@@ -188,7 +189,7 @@ impl Window {
         if !had_settings && self.model.settings_received() {
             self.take_opening();
         }
-        let pinned = theme::pinned(self.mode());
+        let pinned = self.pinned();
         if pinned != was {
             self.services.appearance.force(tx, pinned);
         }

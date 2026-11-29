@@ -160,6 +160,8 @@ fn the_app_its_icon_the_lock_and_the_toolchain_start_its_workflow() {
         "crates/shaman-desktop/**",
         // The App icon, which the executable holds and on Windows links in.
         "assets/icon/**",
+        // The Nerd Font the window draws Icons in, the phone's, which the executable holds.
+        "ios/ShamanUI/Sources/ShamanUI/Resources/Fonts/**",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",

@@ -8,7 +8,9 @@
 //!
 //! The readers in `shaman-client` hand their reader events defined here, so
 //! the thin Client's core links this crate, and whatever it comes to depend
-//! on becomes the phone's core's too: it depends on `shaman-protocol` alone.
+//! on becomes the phone's core's too: it depends on `shaman-protocol`, and on
+//! `shaman-icons` for the glyphs every Client draws an Icon in, which the
+//! phone's core links already.
 //!
 //! What has moved here so far: the events a Client is handed of its Servers,
 //! which are the model's input; the [`client::ClientModel`] a Client holds of
@@ -26,9 +28,10 @@
 //! Prompts given back, the Provisional Session, a Compaction, a Move — with
 //! the composer line that says what became of it; the Agent Selection; which
 //! of the composer's modes holds the keys, and the interrupt; completion
-//! filtering with the matching it ranks by; where Sessions work, the live
-//! Checkout State of each Worktree and how each Server names its paths, with
-//! the words a Checkout State is said in ([`places`]); and what names the asks the
+//! filtering with the matching it ranks by; the live Checkout State of each
+//! Worktree and how each Server names its paths, with the words a Checkout
+//! State is said in ([`checkouts_and_paths`]), and the header that names the
+//! open Session ([`header`]); and what names the asks the
 //! runtime carries out for a Client about Attachments ([`attachments`]),
 //! Workspaces ([`workspaces`]), a Session's context ([`context`]) and a
 //! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
@@ -45,6 +48,7 @@
 mod agent_selection;
 pub mod another_release;
 pub mod attachments;
+pub mod checkouts_and_paths;
 pub mod chord;
 pub mod client;
 pub mod commands;
@@ -58,12 +62,12 @@ pub mod events;
 pub mod figures;
 #[cfg(test)]
 mod fixtures;
+pub mod header;
 pub mod keys;
 pub mod listing;
 pub mod matching;
 pub mod metrics;
 pub mod moves;
-pub mod places;
 pub mod promotion;
 pub mod session;
 pub mod sidebar;

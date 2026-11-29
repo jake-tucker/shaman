@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune::{ElementInfo, Env, Runtime};
 use shaman_managed_client::channel::Channel;
 use shaman_managed_client::{AnotherRelease, ManagedEvent};
-use shaman_protocol::{AppearanceMode, Health, LifecycleState, ServerIdentity, SettingsSnapshot};
+use shaman_protocol::{AppearanceMode, EffectiveSettings, Health, LifecycleState, ServerIdentity};
 
 use crate::os::{PosedPaths, Recorded, Services};
 use crate::scenes;
@@ -35,6 +35,7 @@ pub(crate) struct Opening {
     channel: &'static str,
     theme: Theme,
     os: Form,
+    opened_as: Option<crate::layout::Opening>,
 }
 
 impl Opening {
@@ -43,6 +44,15 @@ impl Opening {
             channel: "debug",
             theme: Theme::NEUTRAL,
             os: Form::Light,
+            opened_as: None,
+        }
+    }
+
+    /// As `opening` says, where the window would open as `layout::opening` makes it.
+    pub(crate) fn opened_as(self, opening: crate::layout::Opening) -> Opening {
+        Opening {
+            opened_as: Some(opening),
+            ..self
         }
     }
 
@@ -67,10 +77,13 @@ impl Opening {
             home: Some(absolute_root()),
             ..PosedPaths::temporary([])
         };
-        let mut window =
-            Window::opening(Channel::new(self.channel).unwrap(), start, services, &paths);
+        let channel = Channel::new(self.channel).unwrap();
+        let mut window = match self.opened_as {
+            Some(opening) => Window::opened_as(opening, channel, start, services, &paths),
+            None => Window::opening(channel, start, services, &paths),
+        };
         window.theme = self.theme;
-        let size = window.size;
+        let size = window.size.points();
         let mut rt = app(window).headless_runtime(size, Env::new(self.os.is_dark(), 2.0));
         rt.frame(0.0);
         Opened {
@@ -163,9 +176,37 @@ pub(crate) fn answered() -> StartEvent {
 
 /// The Settings a Server pushes, `appearance.mode` saying `mode`.
 pub(crate) fn settings(mode: AppearanceMode) -> StartEvent {
-    let mut snapshot = SettingsSnapshot::default();
-    snapshot.settings.appearance.mode = mode;
-    server(ManagedEvent::SettingsSnapshot(snapshot))
+    settings_as(|settings| settings.appearance.mode = mode)
+}
+
+/// The Settings a Server pushes, as `edit` leaves their defaults.
+pub(crate) fn settings_as(edit: impl FnOnce(&mut EffectiveSettings)) -> StartEvent {
+    server(crate::fixtures::settings_pushed(edit))
+}
+
+/// Where an element stands, in points: its leading and top edges, its width and its height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Rect {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+}
+
+impl Rect {
+    pub(crate) fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub(crate) fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+}
+
+/// Where the element keyed `key` that the window draws stands.
+pub(crate) fn rect(rt: &Runtime<Window>, key: &str) -> Rect {
+    let [x, y, w, h] = element(rt, key).rect;
+    Rect { x, y, w, h }
 }
 
 /// A directory that is absolute on the platform the tests run on, whichever platform's app a test places in it:

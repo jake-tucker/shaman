@@ -1,0 +1,233 @@
+//! The Session header: what names the open Session in either Client, its
+//! Icon and Title, its Workspace, preceded by its Remote where its Origin is
+//! one, and its Checkout State. The TUI draws it at the head of its main view,
+//! and the desktop app in its band; both read it here, so the rules of what it
+//! says are written once. How it is laid out, cut to its room and pressed is
+//! each Client's own.
+
+use shaman_protocol::{Outlook, SessionSnapshot, Workspace};
+
+use crate::checkouts_and_paths::CheckoutStateReading;
+use crate::client::ClientModel;
+
+/// What the header of the open Session says.
+#[derive(Clone, Debug)]
+pub struct SessionHeader<'a> {
+    /// Its Title, each run of whitespace in it one space; empty where it has
+    /// none yet.
+    pub title: String,
+    /// The glyph of the Icon beside its Title: only where the Icon Catalog
+    /// still carries it and there is a Title to stand beside.
+    pub icon: Option<char>,
+    /// The Remote it works on, where its Origin is one.
+    pub remote: Option<String>,
+    /// The Workspace it works in.
+    pub workspace: &'a Workspace,
+    /// That Workspace's name, in its own Server's syntax where it is known.
+    pub workspace_name: String,
+    /// The glyph the Workspace is named beside: its Icon's, or the plain
+    /// folder's where it has none the Catalog carries.
+    pub workspace_icon: char,
+    /// What its Worktree's HEAD stands on, as its Server last read it, only
+    /// where that is a branch: a detached commit or an unreadable Worktree is
+    /// not orientation, and the header names neither.
+    pub checkout: Option<CheckoutStateReading<'a>>,
+}
+
+impl ClientModel {
+    /// The header of the Session the main view has open, once it has
+    /// arrived; none on the Landing and while it is on its way.
+    pub fn session_header(&self) -> Option<SessionHeader<'_>> {
+        let open = self.open();
+        Some(self.header_of(&open.reference()?.origin, open.snapshot()?))
+    }
+
+    /// The header of `snapshot`, a Session of `origin`'s: the open Session's,
+    /// or the one a Provisional Session claims, drawn from its claim.
+    pub fn header_of<'a>(
+        &'a self,
+        origin: &Outlook,
+        snapshot: &'a SessionSnapshot,
+    ) -> SessionHeader<'a> {
+        let title = snapshot
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let icon = (!title.is_empty())
+            .then_some(snapshot.icon.as_deref())
+            .flatten()
+            .and_then(shaman_icons::glyph);
+        let workspace = &snapshot.session.workspace;
+        let known = self.checkouts_and_paths();
+        let checkout = snapshot
+            .session
+            .checkout
+            .as_ref()
+            .and_then(|association| known.checkout_state(origin, &association.id))
+            .and_then(CheckoutStateReading::of)
+            .filter(|reading| reading.on_a_branch());
+        SessionHeader {
+            title,
+            icon,
+            remote: origin.remote_name().map(str::to_owned),
+            workspace,
+            workspace_name: known.workspace_name(origin, &workspace.path),
+            workspace_icon: workspace
+                .icon
+                .as_deref()
+                .and_then(shaman_icons::glyph)
+                .unwrap_or(shaman_icons::FOLDER),
+            checkout,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shaman_protocol::{
+        CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, Outlook,
+        SessionSnapshot,
+    };
+
+    use super::*;
+    use crate::entrance::ClientEvent;
+    use crate::events::ManagedEvent;
+    use crate::fixtures::{act, apply, model, moment, on_branch, open_on, snapshot};
+
+    /// `session` open, its Worktree read by its Server as `reading`.
+    fn open_reading(mut session: SessionSnapshot, reading: CheckoutSummary) -> ClientModel {
+        session.session.checkout = Some(reading.association.clone());
+        let mut model = open_on(&session);
+        read(&mut model, &Outlook::Local, reading);
+        model
+    }
+
+    fn read(model: &mut ClientModel, origin: &Outlook, reading: CheckoutSummary) {
+        let event = Box::new(ManagedEvent::CheckoutStateChanged(CheckoutStateChanged {
+            checkout_id: reading.association.id.clone(),
+            checkout_state: Some(reading),
+        }));
+        apply(
+            model,
+            match origin {
+                Outlook::Local => ClientEvent::Lifecycle {
+                    event,
+                    worktree_intended: false,
+                    moment: moment(),
+                },
+                Outlook::Remote(_) => ClientEvent::Catalog {
+                    origin: origin.clone(),
+                    event,
+                    moment: moment(),
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn the_landing_and_a_session_on_its_way_have_no_header() {
+        assert!(model().session_header().is_none());
+        let mut model = model();
+        let on_its_way = model.in_outlook(snapshot().session.id);
+        act(
+            &mut model,
+            crate::entrance::ReaderAct::OpenSession(on_its_way),
+        );
+        assert!(model.session_header().is_none());
+    }
+
+    #[test]
+    fn the_title_says_each_run_of_whitespace_as_one_space_and_the_icon_stands_only_beside_one() {
+        let mut session = snapshot();
+        session.title = "  Draw\tthe   band \n".to_owned();
+        session.icon = Some("md-rocket_launch".to_owned());
+        let model = open_on(&session);
+        let header = model.session_header().unwrap();
+        assert_eq!(header.title, "Draw the band");
+        assert_eq!(header.icon, shaman_icons::glyph("md-rocket_launch"));
+        assert!(header.icon.is_some());
+
+        session.title = " ".to_owned();
+        let model = open_on(&session);
+        let header = model.session_header().unwrap();
+        assert_eq!(header.title, "");
+        assert_eq!(header.icon, None, "no Title, no Icon");
+
+        session.title = "Named".to_owned();
+        session.icon = Some("no-such-icon".to_owned());
+        let model = open_on(&session);
+        assert_eq!(model.session_header().unwrap().icon, None);
+    }
+
+    #[test]
+    fn the_workspace_is_named_beside_its_icon_or_the_plain_folder() {
+        let mut session = snapshot();
+        let model = open_on(&session);
+        let header = model.session_header().unwrap();
+        assert_eq!(header.workspace_icon, shaman_icons::FOLDER);
+        assert_eq!(
+            header.workspace_name,
+            crate::checkouts_and_paths::workspace_name(&session.session.workspace.path)
+        );
+        assert_eq!(
+            header.remote, None,
+            "this machine's Session names no Remote"
+        );
+        session.session.workspace.icon = Some("md-rocket_launch".to_owned());
+        let model = open_on(&session);
+        assert_eq!(
+            Some(model.session_header().unwrap().workspace_icon),
+            shaman_icons::glyph("md-rocket_launch")
+        );
+    }
+
+    #[test]
+    fn a_remotes_session_names_its_remote() {
+        let studio = Outlook::Remote("studio".to_owned());
+        let mut model = model();
+        act(
+            &mut model,
+            crate::entrance::ReaderAct::TurnOutlook(studio.clone()),
+        );
+        let session = snapshot();
+        let reference = model.in_outlook(session.session.id);
+        act(
+            &mut model,
+            crate::entrance::ReaderAct::OpenSession(reference),
+        );
+        apply(
+            &mut model,
+            ClientEvent::SessionAttached {
+                snapshot: Box::new(session),
+                moment: moment(),
+            },
+        );
+        assert_eq!(
+            model.session_header().unwrap().remote.as_deref(),
+            Some("studio")
+        );
+    }
+
+    #[test]
+    fn the_checkout_state_is_named_only_where_head_stands_on_a_branch() {
+        let branch = on_branch("here", CheckoutKind::Linked, "feature");
+        let model = open_reading(snapshot(), branch.clone());
+        let reading = model.session_header().unwrap().checkout.unwrap();
+        assert_eq!(reading.glyph(), Some(shaman_icons::WORKTREE));
+
+        let mut detached = branch.clone();
+        detached.revision = Some(CheckoutRevision::Detached {
+            commit: "0123456789".to_owned(),
+        });
+        let model = open_reading(snapshot(), detached);
+        assert!(model.session_header().unwrap().checkout.is_none());
+
+        let mut unreadable = branch;
+        unreadable.availability = shaman_protocol::SourceControlAvailability::Unavailable {
+            reason: "gone".to_owned(),
+        };
+        let model = open_reading(snapshot(), unreadable);
+        assert!(model.session_header().unwrap().checkout.is_none());
+    }
+}

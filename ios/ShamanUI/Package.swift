@@ -23,7 +23,8 @@ let package = Package(
         .product(name: "Textual", package: "textual"),
       ],
       // The Symbols Nerd Font every Icon is drawn from (Nerd Fonts 3.5.1, whole), with the licence it ships under.
-      // `crates/shaman-icons` reads the same file to see it draws every glyph the core resolves.
+      // `crates/shaman-icons` reads the same file to see it draws every glyph the core resolves, and the desktop app,
+      // `crates/shaman-desktop`, holds it in its executable to draw Icons in.
       resources: [.copy("Resources/Fonts")],
       swiftSettings: [.treatAllWarnings(as: .error)]
     ),

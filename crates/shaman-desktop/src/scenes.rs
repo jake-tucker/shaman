@@ -18,8 +18,8 @@ use crate::window::{Scene, Window};
 
 /// Every scene, by name. A platform's scene is named by the platform, and draws the window attached to its Server with
 /// a Session open, its header in the band. Each layout of the panes is a scene laid out for this build's platform;
-/// how the panes give way to a window short of room is pictured with `--size` (`--size 1000x800` closes the Aside,
-/// `--size 760x800` the Sidebar too).
+/// how the panes give way to a window short of room is the window's size's, not a scene's, and is pictured with
+/// `--size` and `--settle`, as the crate's `AGENTS.md` says under "Scenes and pictures".
 pub(crate) const SCENES: &[Scene] = &[
     (Platform::Mac.name(), |w| working(w, Platform::Mac)),
     (Platform::Windows.name(), |w| working(w, Platform::Windows)),
