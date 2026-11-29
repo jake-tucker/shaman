@@ -391,6 +391,7 @@ fn prompted_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         taken: None,
         author: author.clone(),
         withdrawal: None,
+        refused_in: None,
     });
     snapshot.turns.push(Turn {
         id: turn_id,
@@ -548,6 +549,7 @@ fn awaiting_a_sidekicks_prompt(
             title: "Tidy the listing".to_owned(),
         }),
         withdrawal: None,
+        refused_in: None,
     });
     snapshot
 }
@@ -589,6 +591,7 @@ fn queued_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
             taken: None,
             author,
             withdrawal: None,
+            refused_in: None,
         });
     }
     snapshot
@@ -827,6 +830,7 @@ fn answered_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         taken: None,
         author: None,
         withdrawal: None,
+        refused_in: None,
     });
     snapshot.turns.push(Turn {
         id: turn_id,

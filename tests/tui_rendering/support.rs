@@ -525,6 +525,7 @@ pub fn enter_active_session(
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         author: None,
+        refused_in: None,
     });
     snapshot.turns.push(Turn {
         id: turn_id,
@@ -740,6 +741,7 @@ pub fn navigable_session_snapshot(
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             author: None,
+            refused_in: None,
         });
         snapshot.turns.push(Turn {
             id: turn_id,
@@ -820,6 +822,7 @@ impl FailedTurnFixture {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 author: None,
+                refused_in: None,
             },
             turn: Turn {
                 id: turn_id,

@@ -7,15 +7,14 @@ use anyhow::anyhow;
 use crate::ansi::NormalizedText;
 use crate::protocol::{
     Activity, ActivityId, ActivityStatus, AgentIdentity, ApprovalOutcome, MessageRole,
-    MessageStatus, Prompt, PromptDelivery, PromptStatus, QuestionnaireOutcome, SessionChange,
-    SessionId, SessionSnapshot, SessionTimestamp, SessionUpdate, Turn, TurnId, TurnStatus,
+    MessageStatus, Prompt, PromptStatus, QuestionnaireOutcome, SessionChange, SessionId,
+    SessionSnapshot, SessionTimestamp, SessionUpdate, Turn, TurnId, TurnStatus,
 };
 
 use super::{
     SessionStore, SessionStoreState,
     output::command_output_changes,
     projection::{active_turn_id, undelivered_turn_starts},
-    prompts::append_steer_delivery_changes,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,6 +199,18 @@ impl SessionStore {
             interventions,
         );
         changes.extend(record.held_prompt_withdrawals(turn_id, TurnStatus::Failed, interventions));
+        // A steer still waiting for the Turn goes back to whoever wrote it,
+        // a Turn its lost connection failed among the rest (ADR 0087). One
+        // a stop leaves waiting is withdrawn as the stop withdraws every
+        // Prompt waiting, naming no reason, as the next Server reads it
+        // (ADR 0029).
+        if interventions == OpenInterventions::TurnEnded {
+            changes.extend(
+                record
+                    .settle_waiting_steers(turn_id, TurnStatus::Failed)
+                    .withdrawals,
+            );
+        }
         state.commit(&self.storage, session_id, changes)
     }
 
@@ -239,7 +250,8 @@ impl SessionStore {
     }
 
     /// Settles only this Turn. The Provider actor delivers queued Prompts separately, after
-    /// giving any buffered native Continuation its own Turn and interrupt boundary.
+    /// giving any buffered native Continuation its own Turn and interrupt boundary, and
+    /// begins the next Turn with a steer this one left waiting ahead of them.
     pub(crate) fn finish_provider_turn(
         &self,
         session_id: SessionId,
@@ -265,7 +277,7 @@ impl SessionStore {
                 (trailing_output, None, TurnStatus::Failed)
             }
         };
-        let (pending_steers, held_withdrawals, settle_changes) = {
+        let (steers, held_withdrawals, settle_changes) = {
             let record = state
                 .sessions
                 .get(&session_id)
@@ -290,30 +302,11 @@ impl SessionStore {
                 state.commit(&self.storage, session_id, salvaged)?;
                 return Ok(());
             }
-            // A Continuation's pending Prompts owe their own Turns, and so
-            // do those of a Turn a Compaction request began, which accepts no
-            // steer (ADR 0041). Keep those admissions out of later prompted
-            // Turns' steer sweeps too.
-            let settling_unsteerable = record
-                .snapshot
-                .turns
-                .iter()
-                .any(|turn| turn.id == turn_id && !turn.accepts_steer());
-            let mut pending_steers = record
-                .snapshot
-                .prompts
-                .iter()
-                .filter(|prompt| {
-                    !settling_unsteerable
-                        && prompt.status == PromptStatus::Pending
-                        && prompt.delivery == PromptDelivery::Steer
-                        && !record.turn_start_admissions.contains_key(&prompt.id)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            pending_steers.sort_unstable_by_key(|prompt| prompt.admission_order);
             (
-                pending_steers,
+                // A steer still waiting is never recorded in this Turn: it
+                // begins the next where this one completed, and is withdrawn
+                // where it did not (ADR 0087).
+                record.settle_waiting_steers(turn_id, status),
                 record.held_prompt_withdrawals(turn_id, status, OpenInterventions::TurnEnded),
                 settle_in_flight_changes(
                     &record.snapshot,
@@ -326,11 +319,9 @@ impl SessionStore {
         };
 
         let mut changes = Vec::with_capacity(
-            pending_steers.len() * 2 + held_withdrawals.len() + settle_changes.len() + 6,
+            steers.withdrawals.len() + held_withdrawals.len() + settle_changes.len() + 2,
         );
-        for prompt in &pending_steers {
-            append_steer_delivery_changes(&mut changes, prompt, turn_id);
-        }
+        changes.extend(steers.withdrawals.iter().cloned());
         changes.extend(held_withdrawals);
         changes.extend(settle_changes);
         if let Some(message) = failure_message {
@@ -348,14 +339,14 @@ impl SessionStore {
             settled_at: None,
         });
 
-        state.commit(&self.storage, session_id, changes)?;
-        let record = state
+        // The steer that begins the next Turn is owed it from this commit, so
+        // the Session works on across the settling without a break.
+        state.commit_admission(&self.storage, session_id, changes, steers.opener)?;
+        state
             .sessions
             .get_mut(&session_id)
-            .expect("Session existence was checked while holding the store lock");
-        for prompt in pending_steers {
-            record.steer_targets.remove(&prompt.id);
-        }
+            .expect("Session existence was checked while holding the store lock")
+            .carry_steers(steers);
         Ok(())
     }
 
@@ -400,15 +391,17 @@ impl SessionStore {
             InterruptReading::UndeliveredPrompt(prompt) => prompt,
         };
         let prompt_id = prompt.id;
+        let mut changes = vec![SessionChange::PromptStatusChanged {
+            prompt_id,
+            status: PromptStatus::Cancelled,
+        }];
+        // The steer a completed Turn left owed the next Turn's start takes
+        // the steers waiting behind it with it (ADR 0087).
+        if let Some(record) = state.sessions.get_mut(&session_id) {
+            changes.extend(record.withdraw_carried_behind(prompt_id));
+        }
         state
-            .commit(
-                &self.storage,
-                session_id,
-                vec![SessionChange::PromptStatusChanged {
-                    prompt_id,
-                    status: PromptStatus::Cancelled,
-                }],
-            )
+            .commit(&self.storage, session_id, changes)
             .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
         let mut withdrawn = *prompt;
         withdrawn.status = PromptStatus::Cancelled;

@@ -142,6 +142,10 @@ impl Moved {
             | SessionChange::PromptDeliveryChanged { .. }
             | SessionChange::PromptStatusChanged { .. }
             | SessionChange::PromptWithdrawn { .. }
+            // A refused steer leaves the Transcript's foot for the queue, which
+            // no row of the Transcript draws; the Error saying why is a row
+            // of its own, added beside it.
+            | SessionChange::PromptRefused { .. }
             | SessionChange::PromptTaken { .. }
             | SessionChange::SubagentInterventionsChanged { .. }
             | SessionChange::SubagentUsageChanged { .. }

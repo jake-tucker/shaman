@@ -615,6 +615,7 @@ fn bind(store: &SessionStore, session_id: SessionId, attachment: &AttachmentDesc
                         withdrawal: None,
                         author: None,
                         taken: None,
+                        refused_in: None,
                     },
                 },
             ],

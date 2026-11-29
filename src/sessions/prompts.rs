@@ -110,6 +110,9 @@ pub(crate) struct DeliveredTurn {
     pub(crate) prompt: Prompt,
     pub(crate) turn_id: TurnId,
     pub(crate) agent: Option<AgentIdentity>,
+    /// How many steers a completed Turn left waiting this Turn's delivery
+    /// bound to it, each owed a steer of it once it works (ADR 0087).
+    pub(crate) steers: usize,
 }
 
 pub(crate) enum DeliveredTurnStatus {
@@ -555,6 +558,7 @@ impl SessionStore {
             withdrawal: None,
             taken: None,
             author: author.clone(),
+            refused_in: None,
         };
         let prompt_id = prompt.id;
         let mut attachments = Vec::with_capacity(described.len());
@@ -649,6 +653,7 @@ impl SessionStore {
                 updates,
                 next_prompt_order: PromptOrder(2),
                 steer_targets: HashMap::new(),
+                carried_steers: None,
                 turn_start_admissions: HashMap::from([(prompt_id, timestamp)]),
                 selection_operations: HashMap::new(),
                 viewed_operations: Default::default(),
@@ -800,6 +805,7 @@ impl SessionStore {
             withdrawal: None,
             taken: None,
             author: author.clone(),
+            refused_in: None,
         };
         // Work has arrived for this Session, so it is no longer set aside. The
         // marker goes before the commit, so the summary that commit persists is
@@ -948,7 +954,7 @@ impl SessionStore {
             DeliveredTurnStatus::Active => (TurnStatus::Active, None),
             DeliveredTurnStatus::Failed { message } => (TurnStatus::Failed, Some(message)),
         };
-        let (delivered, mut changes) = prepare_prompt_delivery(prompt, agent, turn_status);
+        let (mut delivered, mut changes) = prepare_prompt_delivery(prompt, agent, turn_status);
         if let Some(message) = failure_message {
             changes.push(SessionChange::ActivityAdded {
                 activity: Activity::Error {
@@ -957,6 +963,15 @@ impl SessionStore {
                     text: message,
                 },
             });
+            // A Turn failed as it is delivered takes none of the steers a
+            // completed Turn left to steer it (ADR 0087).
+            changes.extend(
+                state
+                    .sessions
+                    .get(&session_id)
+                    .expect("Session existence was checked while holding the store lock")
+                    .carried_steer_withdrawals(prompt_id, delivered.turn_id),
+            );
         }
         state.commit(&self.storage, session_id, changes)?;
         let record = state
@@ -964,6 +979,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
         record.steer_targets.remove(&prompt_id);
+        delivered.steers = record.bind_carried_steers(prompt_id, delivered.turn_id);
         if record.selection_retry_prompt == Some(prompt_id) {
             record.selection_retry_prompt = None;
         }
@@ -1055,6 +1071,10 @@ impl SessionStore {
         Ok(Some(delivered))
     }
 
+    /// Records that the Provider of `turn_id` refused the steer `prompt_id`
+    /// for the reason `message` says: the Error stands in the Turn, and the
+    /// Prompt waits for the Turn to end, marked refused, its writer free to
+    /// take it back meanwhile (ADR 0087).
     pub(crate) fn report_steer_failure(
         &self,
         session_id: SessionId,
@@ -1075,31 +1095,33 @@ impl SessionStore {
                 return Ok(None);
             }
         }
-        let update = state.commit(
-            &self.storage,
-            session_id,
-            vec![SessionChange::ActivityAdded {
-                activity: Activity::Error {
-                    id: ActivityId::new(),
-                    turn_id,
-                    text: message,
-                },
-            }],
-        )?;
+        // It stays bound to the Turn, which it waits for to end, and is
+        // not asked again (ADR 0087).
         state
-            .sessions
-            .get_mut(&session_id)
-            .expect("Session existence was checked while holding the store lock")
-            .steer_targets
-            .remove(&prompt_id);
-        Ok(Some(update))
+            .commit(
+                &self.storage,
+                session_id,
+                vec![
+                    SessionChange::ActivityAdded {
+                        activity: Activity::Error {
+                            id: ActivityId::new(),
+                            turn_id,
+                            text: message,
+                        },
+                    },
+                    SessionChange::PromptRefused { prompt_id, turn_id },
+                ],
+            )
+            .map(Some)
     }
 
-    /// Records a Skill-bearing steer that failed before or at native delivery.
-    /// Unlike an ordinary transient steer failure, this Prompt cannot be
-    /// retried under weaker plain-text semantics: its durable Message and safe
-    /// bindings remain beside the visible Error, while its terminal status
-    /// keeps the continuation boundary from later claiming it was delivered.
+    /// Records a steer Shaman itself would not hand its Provider: its
+    /// Worktree recreated under the working Agent, or a Skill it binds no
+    /// longer valid there. Unlike a steer its Provider refused, which waits
+    /// for its Turn to end (ADR 0087), it fails where it stands: its durable
+    /// Message and safe bindings remain beside the visible Error, and its
+    /// terminal status keeps the continuation boundary from later claiming
+    /// it was delivered.
     pub(crate) fn fail_skill_steer(
         &self,
         session_id: SessionId,
@@ -1325,6 +1347,10 @@ impl SessionStore {
         })
     }
 
+    /// Takes `prompt_id` back from where it waits, at its writer's asking:
+    /// a queued Prompt, or a steer its Provider refused that waits for the
+    /// working Turn to end. Any other steer is refused, and one cancelled
+    /// already answers as it stands.
     pub(crate) fn cancel(
         &self,
         session_id: SessionId,
@@ -1347,7 +1373,15 @@ impl SessionStore {
         if prompt.status == PromptStatus::Cancelled {
             return Ok(prompt);
         }
-        if prompt.status != PromptStatus::Pending || prompt.delivery != PromptDelivery::Queue {
+        // Of the steers, only one its Provider refused may be taken back
+        // while it waits for that Turn to end: the Agent may already hold
+        // any other (ADR 0087).
+        let record = &state.sessions[&session_id];
+        let active = active_turn_id(&record.snapshot)
+            .expect("stored Sessions preserve the one-active-Turn invariant");
+        let takeable = prompt.status == PromptStatus::Pending
+            && (prompt.delivery == PromptDelivery::Queue || prompt.waits_refused(active));
+        if !takeable {
             return Err(PromptMutationError::PromptNotPending);
         }
         state
@@ -1367,6 +1401,7 @@ impl SessionStore {
         if record.selection_retry_prompt == Some(prompt_id) {
             record.selection_retry_prompt = None;
         }
+        record.steer_targets.remove(&prompt_id);
         prompt.status = PromptStatus::Cancelled;
         Ok(prompt)
     }
@@ -1426,6 +1461,7 @@ impl SessionRecord {
                 prompt.status == PromptStatus::Pending
                     && prompt.delivery == PromptDelivery::Steer
                     && self.steer_targets.get(&prompt.id) == Some(&turn_id)
+                    && prompt.refused_in != Some(turn_id)
             })
             .min_by_key(|prompt| prompt.admission_order)
             .cloned())
@@ -1460,7 +1496,7 @@ impl SessionRecord {
     }
 }
 
-pub(super) fn append_steer_delivery_changes(
+fn append_steer_delivery_changes(
     changes: &mut Vec<SessionChange>,
     prompt: &Prompt,
     turn_id: TurnId,
@@ -1496,8 +1532,7 @@ fn delivered_message(prompt: &Prompt, turn_id: TurnId) -> Message {
 }
 
 /// That the Turn `turn_id` took the delivered Prompt `prompt_id`: the Turn
-/// begun for it, or the working Turn its Agent took it into as a steer. Never
-/// said of a Prompt only recorded in a Turn as it settled.
+/// begun for it, or the working Turn its Agent took it into as a steer.
 fn taken(prompt_id: PromptId, turn_id: TurnId) -> SessionChange {
     SessionChange::PromptTaken {
         prompt_id,
@@ -1548,6 +1583,7 @@ pub(super) fn prepare_prompt_delivery(
             prompt,
             turn_id,
             agent,
+            steers: 0,
         },
         changes,
     )

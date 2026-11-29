@@ -2330,11 +2330,11 @@ async fn listed_summary(client: &mut ManagedClient, session_id: SessionId) -> Se
 }
 
 /// The Session API says which Turn took each Prompt, and when: the Turn begun
-/// for it, or the working Turn its Agent took it into as a steer. A steer only
-/// recorded in the Turn it was meant for as that Turn settled — its Agent
-/// never having taken it — names no Turn, though it stands delivered there.
+/// for it, or the working Turn its Agent took it into as a steer. A steer its
+/// Provider refused is never recorded in the Turn it was meant for: that Turn
+/// completing, the steer begins the next, which names it (ADR 0087).
 #[tokio::test]
-async fn each_prompt_names_the_turn_that_took_it_and_one_never_taken_names_none() {
+async fn each_prompt_names_the_turn_that_took_it_and_a_refused_steer_the_next_turn_it_began() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
@@ -2407,21 +2407,31 @@ async fn each_prompt_names_the_turn_that_took_it_and_one_never_taken_names_none(
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
 
+    let next = timeout(PROGRESS_DEADLINE, provider_session.next_turn())
+        .await
+        .expect("the refused steer begins the next Turn");
+    assert_eq!(next.prompt(), "And the signup test.");
+    next.succeed();
+    provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+
     let snapshot = timeout(PROGRESS_DEADLINE, async {
         loop {
             let snapshot = client
                 .read_session(session_id)
                 .await
                 .expect("read the Session");
-            if snapshot.turns[0].status == TurnStatus::Completed {
+            if snapshot.turns.len() == 2 && snapshot.turns[1].status == TurnStatus::Completed {
                 break snapshot;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the Turn settles");
+    .expect("both Turns settle");
     let turn = &snapshot.turns[0];
+    let next_turn = &snapshot.turns[1];
     let taking = |prompt_id: PromptId| {
         let prompt = snapshot
             .prompts
@@ -2455,10 +2465,34 @@ async fn each_prompt_names_the_turn_that_took_it_and_one_never_taken_names_none(
         "taken while that Turn worked: {:?}",
         snapshot.prompts[1]
     );
+    assert_eq!(next_turn.prompt_id, Some(untaken_id));
     assert_eq!(
         taking(untaken_id),
-        (PromptStatus::Delivered, None),
-        "a steer only recorded as the Turn settled names none"
+        (PromptStatus::Delivered, Some(next_turn.id)),
+        "a refused steer names the next Turn, which it began"
+    );
+    let refused = snapshot
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == untaken_id)
+        .expect("the refused steer stands in the Session");
+    assert_eq!(
+        refused.taken.and_then(|taken| taken.taken_at),
+        next_turn.started_at,
+        "taken in the moment that Turn began"
+    );
+    assert_eq!(
+        refused.refused_in,
+        Some(turn.id),
+        "marked refused by the first"
+    );
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .filter(|message| message.content == refused.text)
+            .all(|message| message.turn_id == next_turn.id),
+        "it stands in no Turn but the one it began"
     );
 
     drop(client);

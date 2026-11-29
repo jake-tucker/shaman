@@ -133,6 +133,9 @@ impl ValidatedChanges {
                 SessionChange::PromptTaken { taking, .. } => {
                     next.prompts[resolved()].taken = Some(*taking);
                 }
+                SessionChange::PromptRefused { turn_id, .. } => {
+                    next.prompts[resolved()].refused_in = Some(*turn_id);
+                }
                 SessionChange::ContextFillChanged { context_fill } => {
                     next.session.context_fill = *context_fill;
                 }
@@ -857,6 +860,23 @@ impl<'a> Validation<'a> {
                     bail!("Session update withdrew a Prompt that was not Pending");
                 }
                 prompt.status = PromptStatus::Cancelled;
+                Some(index)
+            }
+            SessionChange::PromptRefused { prompt_id, turn_id } => {
+                if !self
+                    .turns
+                    .find(|turn| turn.id == *turn_id)
+                    .is_some_and(|(_, turn)| turn.status.is_open())
+                {
+                    bail!("Session update refused a steer for a Turn not working");
+                }
+                let Some((index, prompt)) = self.prompts.find(|prompt| prompt.id == *prompt_id)
+                else {
+                    bail!("Session update referenced an unknown Prompt");
+                };
+                if !prompt.status.is_open() || prompt.delivery != PromptDelivery::Steer {
+                    bail!("Session update refused a Prompt that is no waiting steer");
+                }
                 Some(index)
             }
             SessionChange::PromptTaken { prompt_id, .. } => {
@@ -2348,6 +2368,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         });
         let withdrawn = |revision| SessionUpdate {
             session_id,
@@ -2542,6 +2563,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         });
 
         apply_update(
@@ -2651,6 +2673,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         }
     }
 
@@ -3388,6 +3411,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         });
         let both = Turn {
             prompt_id: Some(snapshot.prompts[0].id),

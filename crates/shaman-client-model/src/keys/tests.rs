@@ -27,6 +27,7 @@ fn queued(text: &str, order: u64) -> Prompt {
         withdrawal: None,
         author: None,
         taken: None,
+        refused_in: None,
     }
 }
 

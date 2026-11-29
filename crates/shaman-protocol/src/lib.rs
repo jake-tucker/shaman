@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 123;
+pub const PROTOCOL_VERSION: u32 = 124;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -6427,10 +6427,31 @@ pub struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<Author>,
     /// The Turn that took the Prompt, once one did: absent for one still
-    /// waiting, withdrawn, refused, or only recorded in the Turn it was to
-    /// steer as that Turn settled, which its Agent never took.
+    /// waiting, withdrawn, or refused. A Server older than the one that
+    /// stopped doing so recorded a steer still waiting as its Turn settled in
+    /// that Turn, never taken (ADR 0087).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken: Option<PromptTaking>,
+    /// The Turn whose Provider last refused this Prompt as a steer, where one
+    /// did. While that Turn works the steer waits for it to end, is not asked
+    /// again, and may be taken back by its writer; once it ends the steer
+    /// follows the rule every waiting steer does, beginning the next Turn or
+    /// withdrawn (ADR 0087). Absent for every Prompt no Provider refused,
+    /// and from a Server that never marks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_in: Option<TurnId>,
+}
+
+impl Prompt {
+    /// Whether this is a steer its Provider refused that waits for the Turn
+    /// that refused it, `active`, the Session's working Turn, to end: the
+    /// one steer its writer may take back (ADR 0087).
+    pub fn waits_refused(&self, active: Option<TurnId>) -> bool {
+        self.status == PromptStatus::Pending
+            && self.delivery == PromptDelivery::Steer
+            && self.refused_in.is_some()
+            && self.refused_in == active
+    }
 }
 
 /// How a Prompt was taken: by the Turn begun for it, or by the working Turn
@@ -6461,6 +6482,12 @@ pub enum PromptWithdrawal {
     /// before the Compaction completed does, or Shaman stopping with nothing
     /// left to deliver it (ADR 0073).
     CompactionUnfinished { turn_id: TurnId },
+    /// The Prompt was sent to steer `turn_id`, which failed or was
+    /// interrupted before its Agent took it, a lost connection among the
+    /// ways: written for work that did not finish, it goes back to its
+    /// writer to choose again (ADR 0087). A client that does not know this
+    /// reason reads the Prompt cancelled and gives nothing back.
+    TurnEndedFirst { turn_id: TurnId },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
@@ -7519,9 +7546,16 @@ pub enum SessionChange {
         prompt_id: PromptId,
         withdrawal: PromptWithdrawal,
     },
+    /// The Provider of the working Turn `turn_id` refused the Pending steer
+    /// `prompt_id`, which waits for that Turn to end and is not asked again
+    /// (ADR 0087). The Error saying why stands in the Turn beside it.
+    PromptRefused {
+        prompt_id: PromptId,
+        turn_id: TurnId,
+    },
     /// A Turn took a delivered Prompt: the Turn begun for it, or the working
-    /// Turn its Agent took it into as a steer. A Prompt only recorded in a
-    /// Turn as it settled is never taken.
+    /// Turn its Agent took it into as a steer. A Prompt a Server older than
+    /// ADR 0087 recorded in a Turn as it settled is never taken.
     PromptTaken {
         prompt_id: PromptId,
         taking: PromptTaking,

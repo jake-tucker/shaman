@@ -827,6 +827,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
             withdrawal: None,
             taken: None,
             author: None,
+            refused_in: None,
         }],
         turns: vec![Turn {
             id: TurnId::from_uuid(fixture_id("0198b27e-2dc4-76ba-9895-f43db821fe3d")),
@@ -1192,6 +1193,7 @@ fn a_prompt_a_sidekick_sent_and_its_message_name_the_sidekick_and_the_users_own_
         taken: None,
         author: Some(author),
         withdrawal: None,
+        refused_in: None,
     };
     let encoded = serde_json::to_value(&prompt).expect("encode a Sidekick's Prompt");
     assert_eq!(encoded["author"]["kind"], json!("sidekick"));
@@ -4037,6 +4039,7 @@ fn a_prompt_the_session_withdrew_carries_why_and_the_turn_it_was_held_behind() {
         withdrawal: Some(withdrawal),
         author: None,
         taken: None,
+        refused_in: None,
     };
     let expected = json!({
         "id": "0198b27e-2a7e-7562-b80d-54aa50c360f9",

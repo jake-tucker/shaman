@@ -2939,6 +2939,10 @@ async fn run_provider_session(
     let mut decision_deliveries = DecisionDeliveries::default();
     let mut deferred_prompt_id = None;
     let mut pending_turn_starts = VecDeque::new();
+    // How many steers a completed Turn left waiting the Turn now working
+    // still owes a steer: they were bound to it as it was delivered, and are
+    // asked of its Provider one by one once it works, earliest first.
+    let mut carried_steers_owed = 0_usize;
     // Delegations that wait to begin a resume until the Continuation they
     // found open has settled, in the order they arrived.
     let mut pending_delegations: VecDeque<PendingDelegation> = VecDeque::new();
@@ -4020,6 +4024,7 @@ async fn run_provider_session(
             // waited for this Session's next Turn, stand at the head of its
             // input, ahead of the Prompt.
             let reports = sessions.take_turn_head(session_id);
+            let steers = delivered.steers;
             let (turn_id, input) =
                 provider_turn_start(delivered, delivered_attachments, posture, reports.clone());
             let started = tokio::select! {
@@ -4058,6 +4063,7 @@ async fn run_provider_session(
                 let _ = updates.apply(|| sessions.reports_delivered(session_id));
             }
             active = Some(ActiveProviderTurn::new(turn_id));
+            carried_steers_owed = steers;
             subagents.continuation_answered();
             // A Prompt that won the race to a Watch's wake begins the Turn
             // in which the Agent hears of it.
@@ -4122,6 +4128,12 @@ async fn run_provider_session(
                         .and_then(|index| pending_delegations.remove(index))
                         .expect("a held Delegation the active Turn can take");
                     ActorInput::Command(Some(ProviderCommand::DeliverDelegation(pending)))
+                }
+                // Behind the Provider's events, so a Turn that ends before
+                // they are asked carries them on to the next as it settles.
+                _ = std::future::ready(()), if carried_steers_owed > 0 => {
+                    carried_steers_owed -= 1;
+                    ActorInput::Command(Some(ProviderCommand::SteerPrompt))
                 }
                 command = commands.recv() => ActorInput::Command(command),
             }
@@ -4557,24 +4569,20 @@ async fn run_provider_session(
                             );
                         }
                     }
+                    // The Provider refused it, or the Turn ended before it
+                    // was asked: either way it waits, marked refused and
+                    // asked no more, for the Turn to end, and then begins
+                    // the next or goes back to whoever wrote it (ADR 0087).
+                    // One binding Skills is no exception: the next Turn it
+                    // begins starts them natively.
                     Err(error) => {
                         let _ = updates.apply(|| {
-                            let message = failure_message("Provider steering failed", &error);
-                            if prompt.skill_invocations.is_empty() {
-                                sessions.report_steer_failure(
-                                    session_id,
-                                    current.turn_id,
-                                    prompt.id,
-                                    message,
-                                )
-                            } else {
-                                sessions.fail_skill_steer(
-                                    session_id,
-                                    current.turn_id,
-                                    prompt.id,
-                                    message,
-                                )
-                            }
+                            sessions.report_steer_failure(
+                                session_id,
+                                current.turn_id,
+                                prompt.id,
+                                failure_message("Provider steering failed", &error),
+                            )
                         });
                     }
                 }
@@ -6280,18 +6288,24 @@ fn skill_prompt_delivery(prompt: &Prompt) -> SkillPromptDelivery {
     }
 }
 
-fn next_queued_prompt(sessions: &SessionStore, session_id: SessionId) -> Option<Prompt> {
+fn next_queued_prompt(sessions: &SessionStore, session_id: SessionId) -> Option<PromptId> {
     sessions.snapshot(session_id).and_then(|snapshot| {
-        earliest_pending_prompt(&snapshot.prompts, PromptDelivery::Queue).cloned()
+        earliest_pending_prompt(&snapshot.prompts, PromptDelivery::Queue).map(|prompt| prompt.id)
     })
 }
 
+/// Keeps the Prompt that begins the next Turn by the queue's path: a steer
+/// the Turn that completed left waiting, ahead of every queued Prompt, since
+/// its writer chose to steer and not to queue (ADR 0087), and otherwise the
+/// earliest queued.
 fn defer_next_queued_prompt(
     deferred_prompt_id: &mut Option<PromptId>,
     sessions: &SessionStore,
     session_id: SessionId,
 ) {
-    *deferred_prompt_id = next_queued_prompt(sessions, session_id).map(|prompt| prompt.id);
+    *deferred_prompt_id = sessions
+        .carried_steer_opener(session_id)
+        .or_else(|| next_queued_prompt(sessions, session_id));
 }
 
 /// Forgets every Prompt start the actor keeps whose Prompt no longer waits to

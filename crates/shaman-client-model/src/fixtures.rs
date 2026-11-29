@@ -184,6 +184,7 @@ pub(crate) fn holding(
         withdrawal: None,
         author: None,
         taken: None,
+        refused_in: None,
     });
     next
 }

@@ -729,6 +729,7 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
+                        refused_in: None,
                     },
                 },
                 SessionChange::TurnAdded {
@@ -1638,6 +1639,7 @@ fn message_anchor_survives_prompt_reconciliation_and_composer_dock_layout_change
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
+                        refused_in: None,
                     },
                 }],
             },
@@ -1690,6 +1692,7 @@ fn message_anchor_survives_prompt_reconciliation_and_composer_dock_layout_change
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                             author: None,
+                            refused_in: None,
                         },
                     },
                     SessionChange::TurnAdded {
@@ -10052,6 +10055,7 @@ fn newer_turn_begins(
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     author: None,
+                    refused_in: None,
                 },
             },
             SessionChange::TurnAdded {
@@ -10355,6 +10359,7 @@ fn the_transcript_keeps_its_margin_when_a_pending_panel_docks_below_it() {
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         author: None,
+        refused_in: None,
     });
     application
         .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))

@@ -1360,6 +1360,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         };
         let settled = turn(Some(prompt.id), TurnStatus::Completed);
         let working = turn(None, TurnStatus::Active);
@@ -1909,6 +1910,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         };
         let (promoted, delivering, withdrawn) = (pending(2), pending(3), pending(4));
         let (promoted, delivering, withdrawn) = (

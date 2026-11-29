@@ -1,5 +1,5 @@
 {
-  "protocol_version": 123,
+  "protocol_version": 124,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -5613,6 +5613,13 @@
               "type": "null"
             }
           ]
+        },
+        "refused_in": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
         }
       },
       "required": [
@@ -5778,6 +5785,23 @@
             "reason": {
               "type": "string",
               "const": "compaction_unfinished"
+            }
+          },
+          "required": [
+            "reason",
+            "turn_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "reason": {
+              "type": "string",
+              "const": "turn_ended_first"
             }
           },
           "required": [
@@ -7941,6 +7965,28 @@
             "type",
             "prompt_id",
             "withdrawal"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prompt_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "turn_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "prompt_refused"
+            }
+          },
+          "required": [
+            "type",
+            "prompt_id",
+            "turn_id"
           ]
         },
         {

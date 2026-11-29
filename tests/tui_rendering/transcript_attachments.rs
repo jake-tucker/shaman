@@ -338,6 +338,7 @@ fn a_prompt_awaiting_delivery_lists_its_attachments_as_its_message_will() {
                     withdrawal: None,
                     taken: None,
                     author: None,
+                    refused_in: None,
                 },
             },
         ],

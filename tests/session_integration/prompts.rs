@@ -536,6 +536,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
+                        refused_in: None,
                     },
                 },
                 SessionChange::TurnAdded {
@@ -602,6 +603,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                             author: None,
+                            refused_in: None,
                         },
                     },
                     SessionChange::TurnAdded {

@@ -2753,6 +2753,7 @@ mod tests {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         };
         let (more, first_more) = tokio::sync::mpsc::unbounded_channel();
         let first_more = Arc::new(Mutex::new(Some(first_more)));

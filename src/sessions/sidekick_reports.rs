@@ -7,10 +7,10 @@
 //! - a Prompt it sent — the first of a Session it began among them — owed
 //!   from the moment it is admitted, in the same step that admits it, until a
 //!   Turn takes it: a Turn begun for it, or the working Turn its Provider took
-//!   it into as a steer. One no Turn takes — withdrawn, refused by the
-//!   Provider, or still waiting when the Turn it was to steer settled, which
-//!   records it there though the Agent never took it — set nothing going and
-//!   is owed nothing more;
+//!   it into as a steer, or the next Turn a steer its working Turn never took
+//!   begins once that Turn completes. One no Turn takes — withdrawn, a steer
+//!   among them given back as the Turn it was meant for failed or was
+//!   interrupted (ADR 0087) — set nothing going and is owed nothing more;
 //! - the Turn that takes such a Prompt, or the Turn an Answer it gave went on
 //!   in — owed once that Answer is delivered, in the same step that records
 //!   it, so an Answer that never reached the Agent is owed nothing — which is
@@ -288,9 +288,8 @@ pub(super) fn answer_delivered(
 }
 
 /// Lets go of each Prompt a Sidekick sent `session_id` that no longer waits
-/// for a Turn, none having taken it (see [`take_prompt`]): withdrawn,
-/// failed, or recorded in a Turn that settled without taking it. It set
-/// nothing going, so there is nothing to tell.
+/// for a Turn, none having taken it (see [`take_prompt`]): withdrawn or
+/// failed. It set nothing going, so there is nothing to tell.
 pub(super) fn let_go_of_untaken_prompts(tree: &mut impl WorkTree, session_id: SessionId) {
     let Some(snapshot) = tree.snapshot(session_id) else {
         return;

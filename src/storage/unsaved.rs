@@ -511,6 +511,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::PromptSkillsRebound { .. }
         | SessionChange::PromptStatusChanged { .. }
         | SessionChange::PromptWithdrawn { .. }
+        | SessionChange::PromptRefused { .. }
         | SessionChange::PromptTaken { .. } => Some(Table::Prompts),
         SessionChange::TurnAgentChanged { .. }
         | SessionChange::SubagentAgentChanged { .. }

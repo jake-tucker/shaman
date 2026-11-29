@@ -6,8 +6,8 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, SessionEvent, SessionSubscription},
     protocol::{
         Activity, AdmitPromptRequest, CreateSessionRequest, InitialPrompt, MessageRole,
-        PromptDelivery, PromptId, PromptStatus, SessionId, SessionSnapshot, SessionStatus, TurnId,
-        TurnStatus,
+        PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionSnapshot,
+        SessionStatus, TurnId, TurnStatus,
     },
     provider::CodexRuntime,
     server::{self, RunningServer, ServerConfig},
@@ -32,11 +32,23 @@ const TERMINAL_BOUNDARY_TURNS: &str = r#"      turn_index=$((turn_index + 1))
         printf '%s\n' '{"id":4,"result":{"turn":{"id":"native-turn-1"}}}'
         printf '%s\n' '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn-1","status":"completed","items":[]}}}'
       else
-        printf '%s\n' '{"id":5,"result":{"turn":{"id":"native-turn-2"}}}'
+        request_id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+        printf '{"id":%s,"result":{"turn":{"id":"native-turn-%s"}}}\n' "$request_id" "$turn_index"
         (
-          wait_for "$CODEX_FIXTURE_RELEASE-2"
-          printf '%s\n' '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn-2","status":"completed","items":[]}}}'
+          wait_for "$CODEX_FIXTURE_RELEASE-$turn_index"
+          printf '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn-%s","status":"completed","items":[]}}}\n' "$turn_index"
         ) &
+      fi"#;
+
+/// The first Turn starts as [`START_TURN`] does, and every later one answers
+/// its own request and completes at once.
+const FIRST_TURN_HELD_THEN_ANSWERED: &str = r#"      turn_index=$((turn_index + 1))
+      if [ "$turn_index" -eq 1 ]; then
+        printf '%s\n' '{"id":4,"result":{"turn":{"id":"native-turn"}}}'
+      else
+        request_id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+        printf '{"id":%s,"result":{"turn":{"id":"native-turn-%s"}}}\n' "$request_id" "$turn_index"
+        printf '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn-%s","status":"completed","items":[]}}}\n' "$turn_index"
       fi"#;
 
 const UNEXPECTED_STEER: &str = "      exit 65";
@@ -552,7 +564,7 @@ async fn scripted_codex_accepts_one_idempotent_steer_before_delivering_its_promp
 }
 
 #[tokio::test]
-async fn scripted_codex_rejection_keeps_the_steer_pending_and_reports_the_failure() {
+async fn scripted_codex_rejection_keeps_the_steer_waiting_marked_refused_and_reports_the_failure() {
     let mut fixture = SteeringFixture::start(
         &steering_script(REJECT_STEER),
         "codex-scripted-steer-rejection",
@@ -585,14 +597,16 @@ async fn scripted_codex_rejection_keeps_the_steer_pending_and_reports_the_failur
             })
         })
         .await;
+    let refused = rejected
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == prompt_id)
+        .expect("steer Prompt remains authoritative");
+    assert_eq!(refused.status, PromptStatus::Pending);
     assert_eq!(
-        rejected
-            .prompts
-            .iter()
-            .find(|prompt| prompt.id == prompt_id)
-            .expect("steer Prompt remains authoritative")
-            .status,
-        PromptStatus::Pending
+        refused.refused_in,
+        Some(fixture.turn_id),
+        "it waits for the Turn to end, marked refused by it"
     );
     assert_eq!(rejected.turns.len(), 1);
     assert_eq!(rejected.turns[0].status, TurnStatus::Active);
@@ -603,8 +617,10 @@ async fn scripted_codex_rejection_keeps_the_steer_pending_and_reports_the_failur
     fixture.shutdown().await;
 }
 
+/// A Turn its lost connection fails withdraws the steer it never took, in
+/// the commit that settles it, saying why (ADR 0087).
 #[tokio::test]
-async fn scripted_codex_transport_loss_during_steering_keeps_the_prompt_pending() {
+async fn scripted_codex_transport_loss_during_steering_withdraws_the_steer_with_the_failed_turn() {
     let mut fixture = SteeringFixture::start(
         &steering_script(LOSE_PROCESS_DURING_STEER),
         "codex-scripted-steer-process-loss",
@@ -633,16 +649,20 @@ async fn scripted_codex_transport_loss_during_steering_keeps_the_prompt_pending(
             snapshot.turns[0].status == TurnStatus::Failed
         })
         .await;
+    let withdrawn = failed
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == prompt_id)
+        .expect("steer Prompt remains authoritative");
+    assert_eq!(withdrawn.status, PromptStatus::Cancelled);
     assert_eq!(
-        failed
-            .prompts
-            .iter()
-            .find(|prompt| prompt.id == prompt_id)
-            .expect("steer Prompt remains authoritative")
-            .status,
-        PromptStatus::Pending
+        withdrawn.withdrawal,
+        Some(PromptWithdrawal::TurnEndedFirst {
+            turn_id: fixture.turn_id
+        })
     );
-    assert_eq!(failed.messages.len(), 1);
+    assert_eq!(withdrawn.taken, None);
+    assert_eq!(failed.messages.len(), 1, "the steer stands in no Turn");
     assert!(
         failed.activities.iter().any(|activity| matches!(activity,
                 Activity::Error { text, .. } if text.contains("status: 29"))),
@@ -671,8 +691,13 @@ async fn scripted_codex_terminal_completion_during_steering_is_ordered_after_its
     .await;
 }
 
+/// A steer admitted while the Turn's start is still unanswered is never asked
+/// of Codex: its closing event is read first. It is not recorded in the Turn
+/// that never took it, but begins the next, ahead of the Prompt queued before
+/// it (ADR 0087).
 #[tokio::test]
-async fn scripted_codex_handles_pending_steers_before_starting_the_queued_turn() {
+async fn scripted_codex_begins_the_next_turn_with_a_steer_waiting_through_the_start_ahead_of_the_queue()
+ {
     let mut fixture = SteeringFixture::start(
         &prompt_operation_script(TERMINAL_BOUNDARY_TURNS, UNEXPECTED_STEER),
         "codex-terminal-steer-priority",
@@ -718,29 +743,38 @@ async fn scripted_codex_handles_pending_steers_before_starting_the_queued_turn()
     fixture.codex.wait_for_method_count("turn/start", 2).await;
 
     let continued = fixture
-        .wait_for(
-            "steer is reconciled before the queued Turn begins",
-            |snapshot| snapshot.turns.len() == 2 && snapshot.turns[1].status == TurnStatus::Active,
-        )
+        .wait_for("the waiting steer begins the next Turn", |snapshot| {
+            snapshot.turns.len() == 2 && snapshot.turns[1].status == TurnStatus::Active
+        })
         .await;
     assert_eq!(continued.session.status, SessionStatus::Active);
     assert_eq!(continued.turns[0].status, TurnStatus::Completed);
-    assert_eq!(continued.turns[1].prompt_id, Some(queued.id));
-    assert_eq!(continued.messages.len(), 3);
+    assert_eq!(
+        continued.turns[1].prompt_id,
+        Some(steer.id),
+        "the steer begins the next Turn, ahead of the queued Prompt"
+    );
+    assert_eq!(continued.messages.len(), 2);
     assert_eq!(continued.messages[0].content, "Begin the steering fixture");
     assert_eq!(continued.messages[1].content, steer.text);
-    assert_eq!(continued.messages[1].turn_id, continued.turns[0].id);
-    assert_eq!(continued.messages[2].content, queued.text);
-    assert_eq!(continued.messages[2].turn_id, continued.turns[1].id);
     assert_eq!(
+        continued.messages[1].turn_id, continued.turns[1].id,
+        "it stands in the Turn it began, and in none it was never taken by"
+    );
+    let read = |id: PromptId| {
         continued
             .prompts
             .iter()
-            .find(|prompt| prompt.id == steer.id)
-            .expect("boundary steer remains authoritative")
-            .status,
-        PromptStatus::Delivered
+            .find(|prompt| prompt.id == id)
+            .expect("the Prompt remains authoritative")
+            .clone()
+    };
+    assert_eq!(read(steer.id).status, PromptStatus::Delivered);
+    assert_eq!(
+        read(steer.id).taken.map(|taken| taken.turn_id),
+        Some(continued.turns[1].id)
     );
+    assert_eq!(read(queued.id).status, PromptStatus::Pending);
     assert_eq!(
         fixture
             .codex
@@ -748,7 +782,8 @@ async fn scripted_codex_handles_pending_steers_before_starting_the_queued_turn()
             .iter()
             .filter(|request| request["method"] == "turn/steer")
             .count(),
-        0
+        0,
+        "Codex was never asked to take it as a steer"
     );
     let turn_starts = fixture
         .codex
@@ -756,16 +791,34 @@ async fn scripted_codex_handles_pending_steers_before_starting_the_queued_turn()
         .into_iter()
         .filter(|request| request["method"] == "turn/start")
         .collect::<Vec<_>>();
-    assert_eq!(turn_starts.len(), 2);
     assert_eq!(
         turn_starts[1]["params"]["input"],
-        serde_json::json!([{ "type": "text", "text": "Run after the terminal boundary" }])
+        serde_json::json!([{ "type": "text", "text": "Apply this steer before continuing" }])
     );
 
     fixture.codex.release_turn(2);
+    fixture.codex.wait_for_method_count("turn/start", 3).await;
+    let queued_turn = fixture
+        .wait_for("the queued Prompt begins the Turn after", |snapshot| {
+            snapshot.turns.len() == 3 && snapshot.turns[2].status == TurnStatus::Active
+        })
+        .await;
+    assert_eq!(queued_turn.turns[2].prompt_id, Some(queued.id));
+    assert_eq!(
+        fixture
+            .codex
+            .requests()
+            .into_iter()
+            .filter(|request| request["method"] == "turn/start")
+            .nth(2)
+            .expect("the queued Prompt's start")["params"]["input"],
+        serde_json::json!([{ "type": "text", "text": "Run after the terminal boundary" }])
+    );
+
+    fixture.codex.release_turn(3);
     let completed = fixture
         .wait_for("queued Turn reaches its terminal boundary", |snapshot| {
-            snapshot.turns[1].status == TurnStatus::Completed
+            snapshot.turns[2].status == TurnStatus::Completed
         })
         .await;
     assert_eq!(completed.session.status, SessionStatus::Idle);
@@ -773,12 +826,20 @@ async fn scripted_codex_handles_pending_steers_before_starting_the_queued_turn()
     fixture.shutdown().await;
 }
 
+/// Codex completes its Turn as a steer reaches it. A steer it then accepts
+/// stands in that Turn, as Codex took it; one it refuses ("no active turn to
+/// steer") is marked refused, its Error staying in that Turn, and begins the
+/// next Turn rather than standing in one that never took it (ADR 0087).
 async fn assert_terminal_steering_race(
     steer_action: &str,
     channel: &str,
     outcome: TerminalSteerOutcome,
 ) {
-    let mut fixture = SteeringFixture::start(&steering_script(steer_action), channel).await;
+    let mut fixture = SteeringFixture::start(
+        &prompt_operation_script(FIRST_TURN_HELD_THEN_ANSWERED, steer_action),
+        channel,
+    )
+    .await;
     let active_turn_id = fixture.turn_id;
     let prompt_id = PromptId::new();
     fixture
@@ -798,46 +859,74 @@ async fn assert_terminal_steering_race(
         .await
         .expect("admit boundary steer Prompt");
 
+    let turns = match outcome {
+        TerminalSteerOutcome::Accepted => 1,
+        TerminalSteerOutcome::Rejected { .. } => 2,
+    };
     let completed = fixture
         .wait_for(
             "terminal steering race settles through Session SSE",
-            |snapshot| snapshot.turns[0].status == TurnStatus::Completed,
+            |snapshot| {
+                snapshot.turns.len() == turns
+                    && snapshot
+                        .turns
+                        .iter()
+                        .all(|turn| turn.status == TurnStatus::Completed)
+            },
         )
         .await;
-    let expected_error = match outcome {
-        TerminalSteerOutcome::Accepted => None,
-        TerminalSteerOutcome::Rejected { error } => Some(error),
-    };
     assert_eq!(completed.session.status, SessionStatus::Idle);
-    assert_eq!(completed.turns.len(), 1);
     assert_eq!(completed.turns[0].id, active_turn_id);
-    assert_eq!(
-        completed
-            .prompts
-            .iter()
-            .find(|prompt| prompt.id == prompt_id)
-            .expect("boundary steer Prompt remains authoritative")
-            .status,
-        PromptStatus::Delivered
-    );
+    let steer = completed
+        .prompts
+        .iter()
+        .find(|prompt| prompt.id == prompt_id)
+        .expect("boundary steer Prompt remains authoritative");
+    assert_eq!(steer.status, PromptStatus::Delivered);
     assert_eq!(completed.messages.len(), 2);
-    assert_eq!(
-        completed
-            .messages
-            .iter()
-            .filter(|message| message.content == "Race the terminal boundary")
-            .count(),
-        1
-    );
-    match expected_error {
-        Some(expected_error) => assert!(
-            completed
-                .activities
-                .iter()
-                .any(|activity| matches!(activity,
-                    Activity::Error { text, .. } if text.contains(expected_error)))
-        ),
-        None => assert!(completed.activities.is_empty()),
+    let stood_in = completed
+        .messages
+        .iter()
+        .filter(|message| message.content == "Race the terminal boundary")
+        .map(|message| message.turn_id)
+        .collect::<Vec<_>>();
+    match outcome {
+        TerminalSteerOutcome::Accepted => {
+            assert_eq!(
+                stood_in,
+                vec![active_turn_id],
+                "it stands where Codex took it"
+            );
+            assert_eq!(steer.taken.map(|taken| taken.turn_id), Some(active_turn_id));
+            assert!(completed.activities.is_empty());
+        }
+        TerminalSteerOutcome::Rejected { error } => {
+            let next = completed.turns[1].id;
+            assert_eq!(completed.turns[1].prompt_id, Some(prompt_id));
+            assert_eq!(stood_in, vec![next], "it stands in the Turn it began alone");
+            assert_eq!(steer.taken.map(|taken| taken.turn_id), Some(next));
+            assert_eq!(steer.refused_in, Some(active_turn_id));
+            assert!(
+                completed
+                    .activities
+                    .iter()
+                    .any(|activity| matches!(activity,
+                    Activity::Error { text, turn_id, .. }
+                        if text.contains(error) && *turn_id == active_turn_id)),
+                "the refusal's Error stays in the Turn that refused it: {:?}",
+                completed.activities
+            );
+            assert_eq!(
+                fixture
+                    .codex
+                    .requests()
+                    .iter()
+                    .filter(|request| request["method"] == "turn/steer")
+                    .count(),
+                1,
+                "Codex is not asked again"
+            );
+        }
     }
 
     fixture.shutdown().await;

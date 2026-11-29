@@ -191,6 +191,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
+                        refused_in: None,
                     },
                 },
                 SessionChange::TurnAdded {

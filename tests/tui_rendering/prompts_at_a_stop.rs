@@ -68,6 +68,7 @@ fn waiting(prompt: &InitialPrompt, delivery: PromptDelivery, order: u64) -> Prom
         withdrawal: None,
         author: None,
         taken: None,
+        refused_in: None,
     }
 }
 

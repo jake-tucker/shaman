@@ -349,6 +349,7 @@ impl Schedule {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         });
         self.arrive(Arrival::Submission(SubmissionResult::SessionCreated {
             outlook: Outlook::Local,

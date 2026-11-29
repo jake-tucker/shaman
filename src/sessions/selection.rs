@@ -255,17 +255,25 @@ impl SessionStore {
             let mark_unavailable = turn.agent.as_ref().is_some_and(|agent| {
                 record.snapshot.session.agent_selection.as_ref() == Some(&agent.selection)
             });
+            let mut changes = settle_in_flight_changes(
+                &record.snapshot,
+                turn_id,
+                TurnStatus::Failed,
+                trailing_output,
+                OpenInterventions::TurnEnded,
+            );
+            // A steer the rejected Turn never took goes back to whoever wrote
+            // it, as from any Turn that failed under it (ADR 0087).
+            changes.extend(
+                record
+                    .settle_waiting_steers(turn_id, TurnStatus::Failed)
+                    .withdrawals,
+            );
             (
                 prompt.clone(),
                 mark_unavailable,
                 record.next_prompt_order,
-                settle_in_flight_changes(
-                    &record.snapshot,
-                    turn_id,
-                    TurnStatus::Failed,
-                    trailing_output,
-                    OpenInterventions::TurnEnded,
-                ),
+                changes,
             )
         };
         let restored = Prompt {
@@ -279,6 +287,7 @@ impl SessionStore {
             withdrawal: None,
             taken: None,
             author: prompt.author,
+            refused_in: None,
         };
         changes.extend([
             SessionChange::ActivityAdded {

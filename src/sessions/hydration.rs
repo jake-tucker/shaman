@@ -492,6 +492,7 @@ pub(super) fn restored_record(
         updates,
         next_prompt_order,
         steer_targets: Default::default(),
+        carried_steers: None,
         turn_start_admissions: Default::default(),
         selection_operations: Default::default(),
         viewed_operations: Default::default(),
@@ -532,6 +533,7 @@ impl SessionRecord {
             updates,
             next_prompt_order,
             steer_targets,
+            carried_steers,
             turn_start_admissions,
             selection_operations,
             viewed_operations,
@@ -555,6 +557,7 @@ impl SessionRecord {
         self.updates = updates;
         self.next_prompt_order = self.next_prompt_order.max(next_prompt_order);
         self.steer_targets = steer_targets;
+        self.carried_steers = carried_steers;
         self.turn_start_admissions = turn_start_admissions;
         self.selection_operations = selection_operations;
         self.viewed_operations = viewed_operations;

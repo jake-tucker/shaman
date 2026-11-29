@@ -94,6 +94,7 @@ fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnap
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             author: None,
+            refused_in: None,
         });
         snapshot.turns.push(Turn {
             id: turn_id,

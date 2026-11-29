@@ -601,6 +601,7 @@ fn prompt(order: u64, text: &str, delivery: PromptDelivery) -> Prompt {
         withdrawal: None,
         author: None,
         taken: None,
+        refused_in: None,
     }
 }
 

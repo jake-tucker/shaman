@@ -571,30 +571,90 @@ async fn a_subsession_reports_the_turns_the_sidekick_set_going_and_not_the_users
         .expect("shut down server");
 }
 
+/// A Sidekick's steer the Provider refused, withdrawn as the user interrupts
+/// the Turn it was meant for, set nothing going: the Sidekick is told
+/// nothing of the withdrawal, nor of that Turn (ADR 0087, 0073).
 #[tokio::test]
-async fn a_steer_the_agent_never_took_tells_nothing_of_the_turn_it_was_meant_for() {
+async fn a_refused_steer_withdrawn_with_the_interrupted_turn_tells_the_sidekick_nothing() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let mut sidekick = sidekick(state_dir.path(), "sidekick-lifetime-steer-refused").await;
+    let mut sidekick = sidekick(state_dir.path(), "sidekick-lifetime-steer-withdrawn").await;
     let descriptor = sidekick.descriptor.clone();
     let (users, _, mut users_provider) = sidekick.users_session("Run the auth suite.").await;
     assert_eq!(
         send(&mut sidekick.client, users, ASKED, "steer").await,
         json!("steer")
     );
-    // The Provider refuses the steer, and the user's Turn settles with the
-    // Prompt recorded in it, though its Agent never took it.
     timeout(PROGRESS_DEADLINE, users_provider.next_steer())
         .await
         .expect("the Sidekick's Prompt is offered to the working Turn")
         .fail("The Turn no longer takes steers.");
-    fixes(&descriptor, users, &users_provider).await;
-    sidekick.handed_nothing("a steer the Agent never took set no work of the Sidekick's going");
+    user_interrupts(&descriptor, users, &mut users_provider).await;
+    read_session_until(
+        &crate::support::loopback_client(),
+        &descriptor,
+        users,
+        "the steer is withdrawn because its Turn ended first",
+        |snapshot| {
+            snapshot.prompts.iter().any(|prompt| {
+                prompt.text == ASKED
+                    && matches!(
+                        prompt.withdrawal,
+                        Some(shaman::protocol::PromptWithdrawal::TurnEndedFirst { .. })
+                    )
+            })
+        },
+    )
+    .await;
+    sidekick.handed_nothing("a withdrawn steer set no work of the Sidekick's going");
 
     next_report_is_of_a_session_begun_now(
         &mut sidekick,
-        "the user's Turn the refused steer was meant for was never reported",
+        "neither the withdrawal nor the Turn the steer was meant for was reported",
     )
     .await;
+
+    sidekick
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
+
+/// A Sidekick's steer the Provider refused begins the next Turn once the
+/// user's Turn completes, and that Turn is the Sidekick's: it is told of it
+/// as it settles, and of nothing of the user's Turn it was refused by.
+#[tokio::test]
+async fn a_refused_steer_begins_the_next_turn_which_the_sidekick_is_told_of() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut sidekick = sidekick(state_dir.path(), "sidekick-lifetime-steer-refused").await;
+    let (users, _, mut users_provider) = sidekick.users_session("Run the auth suite.").await;
+    assert_eq!(
+        send(&mut sidekick.client, users, ASKED, "steer").await,
+        json!("steer")
+    );
+    timeout(PROGRESS_DEADLINE, users_provider.next_steer())
+        .await
+        .expect("the Sidekick's Prompt is offered to the working Turn")
+        .fail("The Turn no longer takes steers.");
+    // The user's Turn completes, and the steer it refused begins the next at
+    // once.
+    completes(&users_provider, FIXED).await;
+    let turn = timeout(PROGRESS_DEADLINE, users_provider.next_turn())
+        .await
+        .expect("the refused steer begins the next Turn");
+    assert_eq!(turn.prompt(), ASKED);
+    turn.succeed();
+    sidekick.handed_nothing("the user's Turn that refused the steer is not reported");
+    completes(&users_provider, FIXED).await;
+    let report = sidekick
+        .steered("the Turn the Sidekick's steer began is reported")
+        .await;
+    assert_eq!(
+        untimed_sidekick_report(&report),
+        settled_report(users, "Run the auth suite.", "completed", FIXED),
+        "the Turn the steer began is the Sidekick's"
+    );
 
     sidekick
         .hosted

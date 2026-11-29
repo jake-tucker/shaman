@@ -535,6 +535,7 @@ fn a_prompt_the_model_gives_back_lands_in_the_composer() {
             withdrawal: None,
             author: None,
             taken: None,
+            refused_in: None,
         });
         next
     };

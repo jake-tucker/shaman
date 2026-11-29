@@ -95,6 +95,9 @@ mod insights_tests;
 #[cfg(test)]
 mod usage_metrics_tests;
 mod viewed;
+mod waiting_steers;
+#[cfg(test)]
+mod waiting_steers_tests;
 mod watches;
 mod workspace_description;
 mod workspace_icon;
@@ -318,6 +321,11 @@ struct SessionRecord {
     updates: broadcast::Sender<SessionUpdate>,
     next_prompt_order: PromptOrder,
     steer_targets: HashMap<PromptId, TurnId>,
+    /// The steers a Turn that completed left waiting, which begin and steer
+    /// the next Turn (ADR 0087): the first is owed that Turn's start among
+    /// [`Self::turn_start_admissions`], and the rest are bound to the Turn it
+    /// begins as it is delivered. Held only between the two.
+    carried_steers: Option<waiting_steers::CarriedSteers>,
     /// Every Prompt admitted to begin a Turn of its own, against the moment
     /// it was admitted — the moment its Session began Working, before any
     /// Provider was reached (ADR 0024). An entry outlives its Prompt's

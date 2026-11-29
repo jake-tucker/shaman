@@ -1029,6 +1029,7 @@ impl PromptRow {
                 withdrawal: prompt.withdrawal,
                 author: prompt.author.clone().and_then(StoredAuthor::of),
                 taken: prompt.taken,
+                refused_in: prompt.refused_in,
             },
         )
     }
@@ -1051,6 +1052,7 @@ impl PromptRow {
             withdrawal: payload.withdrawal,
             author: payload.author.map(Author::from),
             taken: payload.taken,
+            refused_in: payload.refused_in,
         })
     }
 }
@@ -1481,6 +1483,9 @@ struct StoredPromptPayload<'a> {
     /// Absent for a Prompt no Turn took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<crate::protocol::PromptTaking>,
+    /// Absent for a Prompt no Provider refused as a steer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_in: Option<TurnId>,
 }
 
 /// Who sent a Prompt or gave an Answer on the user's behalf, as stored with
@@ -2385,6 +2390,7 @@ mod tests {
             }),
             author: None,
             taken: None,
+            refused_in: None,
         };
         let row = PromptRow::from_prompt(
             RowPosition::new(session_id, &stored_session_id, 2),
@@ -2445,6 +2451,7 @@ mod tests {
             }),
             author: Some(author.clone()),
             withdrawal: None,
+            refused_in: None,
         };
         let message = Message {
             id: MessageId::new(),

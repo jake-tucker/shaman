@@ -948,6 +948,7 @@ fn a_prompt_sent_and_not_yet_delivered_stands_at_the_foot_as_the_message_it_will
         withdrawal: None,
         author: None,
         taken: None,
+        refused_in: None,
     };
     let pending = prompt(PromptDelivery::Steer, PromptStatus::Pending);
     built.snapshot.prompts = vec![

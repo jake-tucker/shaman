@@ -59,6 +59,7 @@ pub fn created_session_snapshot(
             withdrawal: None,
             taken: None,
             author: None,
+            refused_in: None,
         }],
         turns: Vec::new(),
         messages: Vec::new(),
@@ -556,6 +557,7 @@ fn admitted_steer(text: &str, order: u64, id: PromptId) -> Prompt {
         withdrawal: None,
         taken: None,
         author: None,
+        refused_in: None,
     }
 }
 

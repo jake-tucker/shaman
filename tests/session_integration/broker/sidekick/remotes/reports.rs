@@ -1290,10 +1290,10 @@ async fn a_remote_turn_the_sidekick_began_steered_and_answered_is_told_of_once()
     owed.shutdown().await;
 }
 
-/// A steer the Remote's Agent never took — only recorded in the Turn it was
-/// meant for as that Turn settled — tells its Sidekick nothing; and a Prompt
-/// another Sidekick on the same Peer sent in the very same words is that
-/// Sidekick's alone.
+/// A steer the Remote's Agent never took — refused, then withdrawn as the
+/// user there interrupts the Turn it was meant for (ADR 0087) — tells its
+/// Sidekick nothing; and a Prompt another Sidekick on the same Peer sent in
+/// the very same words is that Sidekick's alone.
 #[tokio::test]
 async fn a_steer_the_remotes_agent_never_took_is_no_ones_and_the_same_words_are_their_senders() {
     let mut owed = owed("sidekick-remote-report-untaken", timings()).await;
@@ -1307,9 +1307,26 @@ async fn a_steer_the_remotes_agent_never_took_is_no_ones_and_the_same_words_are_
         .await
         .expect("the Sidekick's Prompt is offered to the Remote's working Turn")
         .fail("The Turn no longer takes steers.");
-    fixes(&remote, users, &users_provider).await;
+    let (stopped, ()) = tokio::join!(
+        crate::support::loopback_client()
+            .post(format!("{}/v1/sessions/{users}/interrupt", remote.base_url))
+            .bearer_auth(&remote.token)
+            .send(),
+        async {
+            timeout(PROGRESS_DEADLINE, users_provider.next_interrupt())
+                .await
+                .expect("the user's interrupt reaches the Remote's Agent")
+                .succeed();
+        },
+    );
+    stopped
+        .expect("send the interrupt")
+        .error_for_status()
+        .expect("the interrupt is taken");
+    observed(&users_provider, ProviderEvent::TurnInterrupted).await;
+    latest_turn_settles(&remote, users, TurnStatus::Interrupted).await;
     owed.pair.remote.route.wait_for_connections(0).await;
-    owed.steered_with_nothing("a steer the Agent never took set nothing going")
+    owed.steered_with_nothing("a steer withdrawn untaken set nothing going")
         .await;
 
     // The other Sidekick on this Peer sends the very same words, which begin
