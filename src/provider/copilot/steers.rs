@@ -5,15 +5,28 @@
 //! up. A steer that reaches it from the loop's final message on is taken up only after the loop
 //! has reported idle, in a run of its own that begins a few milliseconds later, as CLI 1.0.117
 //! was seen to do (#813). So an idle that comes while a steer is still untaken does not end the
-//! Turn the steer joined: the run it begins is that Turn's, and its idle settles it. The Claude adapter keeps its Turn open the same way (`claude/turn_in_flight.rs`),
-//! but there Shaman mints the id it writes the message under, so the message is waited on from
-//! the moment it is written. Here the id is Copilot's, and it comes back on the send's answer,
-//! which the SDK hands to Shaman apart from the timeline that names it again: a steer is waited
-//! on from the moment it is admitted, while its send is out, and a `user.message` read before
-//! the answer that names the id is kept for the answer to find.
+//! Turn the steer joined: the run it begins is that Turn's, and its idle settles it.
 //!
-//! A send Copilot answers with no id leaves nothing to wait on: no `user.message` could be told
-//! for it, and the Turn settles on its idle as it did before Copilot named its messages.
+//! The Claude adapter keeps its Turn open the same way (`claude/turn_in_flight.rs`), but there
+//! Shaman mints the id it writes the message under, so the message is waited on from the moment
+//! it is written. Here the id is Copilot's, and it comes back on the send's answer, which the SDK
+//! hands to Shaman apart from the timeline that names it again: a steer is waited on from the
+//! moment it is admitted, while its send is out, and a report read before the answer that names
+//! the id is kept for the answer to find.
+//!
+//! Copilot reports what became of a message it accepted in one of three ways, each by the id: a
+//! `user.message` as a loop takes it up; a `session.warning` of type `policy_blocked`, written in
+//! place of any `user.message`, where a policy — a hook of the user's among them — blocked it; or
+//! a `session.error` naming it as the message whose request failed, which may come before any
+//! `user.message`. The SDK's own `send_and_wait` reads the same three. Each releases the steer.
+//!
+//! A send Copilot answers with no id leaves nothing to wait on: no report could be told for it,
+//! and the Turn settles on its idle as it did before Copilot named its messages.
+//!
+//! An interrupt settles the Turn whatever steer is outstanding. A steer admitted before it whose
+//! send reaches Copilot only after the abort is then run by Copilot with no Turn to show it in,
+//! and stands delivered in the interrupted Turn: Copilot's wire puts no order between a send and
+//! an abort, and a Prompt's own send has the same race.
 
 /// What one stretch of the loop still waits on of the steers sent into it.
 #[derive(Debug, Default)]

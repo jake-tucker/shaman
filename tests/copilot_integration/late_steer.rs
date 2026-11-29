@@ -1,8 +1,8 @@
 //! A steer Copilot accepts as its Turn ends (#813, #839). Copilot never refuses a steer: one that
 //! reaches it from its loop's final message on is taken up only after the loop has reported idle,
-//! in a run of its own. These hold Copilot's idle back behind a gate the test opens once Copilot
-//! has accepted the steer, as the probe did, which is the order of the race made wide enough to
-//! hit every time: Copilot has stopped, and Shaman has not yet heard.
+//! in a run of its own. These hold Copilot's idle back behind a gate the test opens once the steer
+//! has reached Copilot, as the probe did, which is the order of the race made wide enough to hit
+//! every time: Copilot has stopped, and Shaman has not yet heard.
 
 use crate::copilot_integration::support::{
     LiveTurn, ScriptedCopilot, abort_arm, agent_messages, conversation_arms,

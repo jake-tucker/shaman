@@ -569,10 +569,11 @@ impl CopilotInterrupter {
             context,
         )
         .await;
-        // An abort for Subagents working past a stopped loop settles that loop's Turn with the
-        // idle it ends in, which the interrupt holds the next Turn back for: carried ahead of the
-        // next Turn's work, it cannot land there. An abort that failed, or ended in no idle within
-        // the bound every request here waits under, leaves the Turn to settle here instead.
+        // An abort for Subagents working past a stopped loop, or for the run a steer Copilot has
+        // not taken up is to begin, settles that loop's Turn with the idle it ends in, which the
+        // interrupt holds the next Turn back for: carried ahead of the next Turn's work, it cannot
+        // land there. An abort that failed, or ended in no idle within the bound every request
+        // here waits under, leaves the Turn to settle here instead.
         if let Some(idle) = idle {
             let carried =
                 aborted.is_ok() && timeout(self.request_timeout, idle.notified()).await.is_ok();
@@ -728,7 +729,7 @@ struct CopilotSession {
     /// had stopped before the interrupt cancelled the compaction holding it open.
     local_events:
         tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
-    /// Where Copilot's answer to a manual compaction joins the Session's timeline.
+    /// Where Copilot's answers to a manual compaction and to a steer join the Session's timeline.
     answers: TimelineAnswers,
 }
 

@@ -60,6 +60,12 @@
 //! settle as rather than settling it: a Turn that settled early would leave its own trailing idle
 //! to be read against whichever Turn had opened by the time it was projected.
 //!
+//! An idle is not always the Turn's end, though: the Turn holds it, and settles as it said once
+//! nothing holds the Turn open, while Copilot still compacts (ADR 0042) or while a steer Copilot
+//! accepted has not been taken up, which Copilot then runs as a run of its own that belongs to the
+//! Turn the steer joined ([`super::steers`]). An idle the reader's interrupt ended in settles the
+//! Turn whatever steer is outstanding.
+//!
 //! The idle speaks only for the main conversation — and for any resumed Subagent run still open,
 //! which Copilot closes with nothing else: a spawned Subagent's streams live past it, which is
 //! what lets a Subagent outlive the Turn (ADR 0015). Main output arriving after the settle, owed
@@ -4087,7 +4093,9 @@ impl CopilotCorrelation {
     /// Copilot compacts in the background of the Session, so its loop can go idle while it still
     /// summarises. The stretch is not over until the compaction is — settling it now would fail a
     /// Compaction Copilot is about to complete — so the idle is held, and the compaction settling
-    /// settles the stretch as the idle said (ADR 0042).
+    /// settles the stretch as the idle said (ADR 0042). Nor is it over while a steer Copilot
+    /// accepted is still to be taken up, which Copilot runs once its loop has gone idle: the idle
+    /// is held for the run that steer begins, unless the abort ended in it.
     fn project_loop_idle(&mut self, aborted: bool) -> Vec<ProviderEvent> {
         // Every report Copilot wrote before answering an earlier manual compaction has reached
         // Shaman ahead of an idle of its loop since, so any still owed will never come.
