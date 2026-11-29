@@ -5,7 +5,7 @@
 //! interrupted. The cases themselves are the shared ones in
 //! [`crate::support::waiting_steer`].
 //!
-//! Every case runs here. Copilot answers each immediate `session.send`, so a
+//! Every case runs here, the start held by the stall mark. Copilot answers each immediate `session.send`, so a
 //! steer it refuses is a real refusal of the request. Copilot's own send
 //! names no Turn, and one reaching it once its loop has stopped is no
 //! refusal: it runs a loop of its own, which this script plays as an answer
@@ -21,7 +21,7 @@ use crate::copilot_integration::support::{
 use crate::support::{
     queued_at_stop::process::ProcessHost,
     waiting_steer::{
-        Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
+        Case, HeldStart, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
     },
 };
 
@@ -33,7 +33,7 @@ use crate::support::{
 /// the process. With no Turn working a steer runs a loop of its own, as
 /// Copilot does. A Prompt beginning a Turn waits to be answered, where it
 /// carries the stall mark, until a file named for the log with `.go` after it
-/// exists; its Turn stays open where it carries the hold mark, and is
+/// exists, and is then refused where the file says `refuse`; its Turn stays open where it carries the hold mark, and is
 /// answered and idles at once otherwise.
 const SEND: &str = r#"    *'"method":"session.send"'*)
       sid=$(printf '%s' "$body" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
@@ -90,17 +90,29 @@ const SEND: &str = r#"    *'"method":"session.send"'*)
               while [ ! -e "$COPILOT_FIXTURE_LOG.go" ]; do sleep 0.01; done
               ;;
           esac
-          reply "$accepted"
-          event fixture-user-message user.message '{"content":"","messageId":"fixture-message","delivery":"idle"}'
           case "$body" in
-            *__HOLD__*)
-              working=1
-              ;;
-            *)
-              event "m$id" assistant.message '{"messageId":"m'"$id"'","content":"Answered"}'
-              event "i$id" session.idle '{}'
+            *__STALL__*)
+              if grep -q refuse "$COPILOT_FIXTURE_LOG.go"; then
+                start_refused=1
+              fi
               ;;
           esac
+          if [ -n "$start_refused" ]; then
+            start_refused=
+            reply '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32603,"message":"fixture refused the start"}}'
+          else
+            reply "$accepted"
+            event fixture-user-message user.message '{"content":"","messageId":"fixture-message","delivery":"idle"}'
+            case "$body" in
+              *__HOLD__*)
+                working=1
+                ;;
+              *)
+                event "m$id" assistant.message '{"messageId":"m'"$id"'","content":"Answered"}'
+                event "i$id" session.idle '{}'
+                ;;
+            esac
+          fi
           ;;
       esac
       ;;
@@ -182,5 +194,18 @@ async fn a_refused_steer_is_taken_back_and_one_copilot_is_asked_about_is_not() {
 
 #[tokio::test]
 async fn a_steer_waiting_through_copilots_start_stands_only_in_the_turn_that_took_it() {
-    case("copilot-waiting-steer-through-start", Case::ThroughTheStart).await;
+    case(
+        "copilot-waiting-steer-through-start",
+        Case::ThroughTheStart(HeldStart::Stalled),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_steer_waiting_through_a_start_copilot_refuses_is_withdrawn_with_the_failed_turn() {
+    case(
+        "copilot-waiting-steer-through-failed-start",
+        Case::ThroughAFailedStart(HeldStart::Stalled),
+    )
+    .await;
 }

@@ -23,15 +23,17 @@
 //!   and leaving its Turn working, as Codex refuses one ("no active turn to
 //!   steer") as its Agent finishes or while it compacts;
 //! - loses its connection, exiting, on a steer carrying [`CRASH`];
-//! - holds its answer to a Turn's start carrying [`STALL`] until a file named
-//!   for its log with `.go` after it exists, then answers and completes that
-//!   Turn at once, refusing as no Turn works any steer that reaches it after.
+//! - holds a Turn's start as [`HeldStart`] says, until a file named for its
+//!   log with `.go` after it exists: then it answers and completes that Turn
+//!   at once, refusing as no Turn works any steer that reaches it after, or,
+//!   where the file says `refuse`, refuses the start.
 
 use std::{path::Path, time::Duration};
 
 use shaman::protocol::{
-    Activity, Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, RuntimeDescriptor,
-    SessionError, SessionErrorCode, SessionId, SessionSnapshot, SessionStatus, TurnId, TurnStatus,
+    Activity, ApprovalPosture, ApprovalPostureApplication, Prompt, PromptDelivery, PromptId,
+    PromptStatus, PromptWithdrawal, RuntimeDescriptor, SessionError, SessionErrorCode, SessionId,
+    SessionSnapshot, SessionStatus, TurnId, TurnStatus, UpdateApprovalPostureRequest,
 };
 use tokio::time::timeout;
 
@@ -107,7 +109,23 @@ pub enum Case {
     /// A steer sent while the start of the Turn it steers is unanswered,
     /// which then completes at once: it stands in the Turn that took it and
     /// in no other.
-    ThroughTheStart,
+    ThroughTheStart(HeldStart),
+    /// A steer sent while the start of the Turn it steers is unanswered,
+    /// which its Provider then refuses: the Turn fails, and the steer is
+    /// withdrawn with it.
+    ThroughAFailedStart(HeldStart),
+}
+
+/// How a scripted Agent holds the start of a Turn for a steer to wait
+/// through.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldStart {
+    /// It holds its answer to a start carrying [`STALL`].
+    Stalled,
+    /// The reader pins `posture` while the first Turn works, whose live
+    /// application the Agent refuses, so the next Turn's start asks for it
+    /// again, as Claude's does, and the Agent holds its answer to that.
+    PostureChange(ApprovalPosture),
 }
 
 /// Runs `case` against a Server `host` starts, whose scripted Agent writes
@@ -355,8 +373,15 @@ pub async fn a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it(
             stands_nowhere(&after, b);
             assert_eq!(times_sent(agent_log, &b_text), 1, "B is never sent again");
         }
-        Case::ThroughTheStart => {
-            let p_text = format!("P begins the next Turn {STALL}");
+        Case::ThroughTheStart(held) | Case::ThroughAFailedStart(held) => {
+            let refused = matches!(case, Case::ThroughAFailedStart(_));
+            let p_text = match held {
+                HeldStart::Stalled => format!("P begins the next Turn {STALL}"),
+                HeldStart::PostureChange(posture) => {
+                    reader.pin_posture(posture).await;
+                    "P begins the next Turn".to_owned()
+                }
+            };
             let p = reader.send(&p_text, PromptDelivery::Queue).await;
             reader.release().await;
             read_until(&server, session_id, "P's Turn waits on its start", |s| {
@@ -365,34 +390,64 @@ pub async fn a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it(
                     .is_some_and(|turn| turn.status == TurnStatus::Active)
             })
             .await;
-            sent_by_now(agent_log, &p_text, "the Agent is asked to begin P's Turn").await;
+            match held {
+                HeldStart::Stalled => {
+                    sent_by_now(agent_log, &p_text, "the Agent is asked to begin P's Turn").await;
+                }
+                HeldStart::PostureChange(_) => {
+                    timeout(PROGRESS_DEADLINE, async {
+                        while times_sent(agent_log, "set_permission_mode") < 2 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("P's Turn asks for the posture again as it starts");
+                }
+            }
             let s = reader
                 .send(
                     "S sent while the start is unanswered",
                     PromptDelivery::Steer,
                 )
                 .await;
-            std::fs::write(format!("{}.go", agent_log.display()), b"go")
+            let answer: &[u8] = if refused { b"refuse" } else { b"answer" };
+            std::fs::write(format!("{}.go", agent_log.display()), answer)
                 .expect("let the Agent answer the start");
 
-            let settled = read_until(
-                &server,
-                session_id,
-                "S is taken by a Turn and the Session settles",
-                |s_read| {
-                    read_prompt(s_read, s).taken.is_some() && s_read.session.working_since.is_none()
-                },
-            )
-            .await;
-            assert_eq!(settled.turns[1].prompt_id, Some(p));
-            let took = read_prompt(&settled, s).taken.expect("S was taken").turn_id;
-            stands_only_in(&settled, s, took);
-            if took != settled.turns[1].id {
+            if refused {
+                let failed = read_until(&server, session_id, "P's Turn fails as it starts", |s| {
+                    s.turns[1].status == TurnStatus::Failed && s.session.working_since.is_none()
+                })
+                .await;
+                assert_eq!(failed.turns[1].prompt_id, Some(p));
+                withdrawn_because(&failed, s, failed.turns[1].id);
+                tokio::time::sleep(QUIET).await;
                 assert_eq!(
-                    settled.turns[2].prompt_id,
-                    Some(s),
-                    "untaken by P's Turn, S began the next"
+                    read(&server, session_id).await.turns.len(),
+                    2,
+                    "S begins no Turn"
                 );
+            } else {
+                let settled = read_until(
+                    &server,
+                    session_id,
+                    "S is taken by a Turn and the Session settles",
+                    |s_read| {
+                        read_prompt(s_read, s).taken.is_some()
+                            && s_read.session.working_since.is_none()
+                    },
+                )
+                .await;
+                assert_eq!(settled.turns[1].prompt_id, Some(p));
+                let took = read_prompt(&settled, s).taken.expect("S was taken").turn_id;
+                stands_only_in(&settled, s, took);
+                if took != settled.turns[1].id {
+                    assert_eq!(
+                        settled.turns[2].prompt_id,
+                        Some(s),
+                        "untaken by P's Turn, S began the next"
+                    );
+                }
             }
         }
     }
@@ -417,6 +472,35 @@ impl Reader<'_> {
             "send {text}"
         );
         id
+    }
+
+    /// Pins `posture` on the Session, as the reader's posture picker does,
+    /// and waits until the Session says it is pinned; the scripted Agent
+    /// refuses its live application, which the Session reads as failed.
+    async fn pin_posture(&self, posture: ApprovalPosture) {
+        request(
+            self.server,
+            reqwest::Method::POST,
+            &format!("/v1/sessions/{}/approval-posture", self.session_id),
+        )
+        .json(&UpdateApprovalPostureRequest {
+            posture: Some(posture),
+        })
+        .send()
+        .await
+        .expect("pin the posture");
+        read_until(
+            self.server,
+            self.session_id,
+            "the posture is pinned, its live application refused",
+            |s| {
+                s.session.approval_posture.is_some_and(|pinned| {
+                    pinned.value == posture
+                        && pinned.application == ApprovalPostureApplication::Failed
+                })
+            },
+        )
+        .await;
     }
 
     async fn cancel(&self, prompt: PromptId) -> reqwest::Response {

@@ -5,7 +5,7 @@
 //! interrupted. The cases themselves are the shared ones in
 //! [`crate::support::waiting_steer`].
 //!
-//! Every case runs here. Codex answers each `turn/steer`, so a steer it
+//! Every case runs here, the start held by the stall mark. Codex answers each `turn/steer`, so a steer it
 //! refuses is a real refusal, and it answers every one reaching it once its
 //! Turn is over with "no active turn to steer", as Codex does; a steer sent
 //! while a Turn's start is unanswered is read after the Turn's closing
@@ -15,13 +15,13 @@ use crate::codex_integration::support::ScriptedCodex;
 use crate::support::{
     queued_at_stop::process::ProcessHost,
     waiting_steer::{
-        Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
+        Case, HeldStart, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
     },
 };
 
 /// A Codex that begins every Turn it is asked for, holding its answer to a
 /// start carrying the stall mark until a file named for its log with `.go`
-/// after it exists. It holds open the Turn of a Prompt carrying the hold
+/// after it exists, and then refusing it where the file says `refuse`. It holds open the Turn of a Prompt carrying the hold
 /// mark and completes every other at once. While a Turn works it accepts a
 /// steer, completing the Turn on one carrying the release mark, but refuses
 /// one carrying the refuse mark, and one carrying the refuse-first mark
@@ -58,6 +58,11 @@ while IFS= read -r line; do
       case "$line" in
         *__STALL__*)
           while [ ! -e "$CODEX_FIXTURE_LOG.go" ]; do sleep 0.01; done
+          if grep -q refuse "$CODEX_FIXTURE_LOG.go"; then
+            working=
+            printf '{"id":%s,"error":{"code":-32600,"message":"fixture refused the start"}}\n' "$id"
+            continue
+          fi
           ;;
       esac
       printf '{"id":%s,"result":{"turn":{"id":"native-turn-%s"}}}\n' "$id" "$turn"
@@ -174,5 +179,18 @@ async fn a_refused_steer_is_taken_back_and_one_codex_is_asked_about_is_not() {
 
 #[tokio::test]
 async fn a_steer_waiting_through_codexs_start_stands_only_in_the_turn_that_took_it() {
-    case("waiting-steer-through-start", Case::ThroughTheStart).await;
+    case(
+        "waiting-steer-through-start",
+        Case::ThroughTheStart(HeldStart::Stalled),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_steer_waiting_through_a_start_codex_refuses_is_withdrawn_with_the_failed_turn() {
+    case(
+        "waiting-steer-through-failed-start",
+        Case::ThroughAFailedStart(HeldStart::Stalled),
+    )
+    .await;
 }
