@@ -203,24 +203,17 @@ pub struct ShownRead<'a> {
 
 impl<'a> ShownRead<'a> {
     /// Whether `activity` read a file, as its Provider says, and finished
-    /// with something to show of it: what it opens onto as that file.
-    pub fn reads(activity: &Activity) -> bool {
-        Self::read_of(activity).is_some()
+    /// with that file's lines to show: what it opens onto as that file.
+    pub fn reads(activity: &'a Activity) -> bool {
+        Self::of(activity).is_some()
     }
 
-    /// The file `activity` read, where it read one and finished with
-    /// something to show of it. A read that failed shows what went wrong as
-    /// any output is shown.
+    /// The file `activity` read, where it read one and finished with that
+    /// file's lines to show. A read that failed shows what went wrong as any
+    /// output is shown, and so does one whose output does not read as its
+    /// layout says, as a picture, a directory or a notebook read with the
+    /// same Tool does not.
     pub fn of(activity: &'a Activity) -> Option<Self> {
-        let (read, output, truncated) = Self::read_of(activity)?;
-        Some(Self {
-            path: &read.path,
-            lines: laid_out(output, read.layout),
-            truncated,
-        })
-    }
-
-    fn read_of(activity: &Activity) -> Option<(&shaman_protocol::FileRead, &str, bool)> {
         let (Activity::Command {
             status: ActivityStatus::Completed,
             output,
@@ -238,7 +231,14 @@ impl<'a> ShownRead<'a> {
         else {
             return None;
         };
-        (!output.is_empty()).then_some((read, output.as_str(), *output_truncated))
+        if output.is_empty() {
+            return None;
+        }
+        Some(Self {
+            path: &read.path,
+            lines: laid_out(output, read.layout)?,
+            truncated: *output_truncated,
+        })
     }
 
     /// The file's lines, a line to a line.
@@ -269,20 +269,20 @@ impl<'a> ShownRead<'a> {
 }
 
 /// The file's lines `output` holds as `layout` lays them out, each with the
-/// number it gave it. A line that does not read as the layout says stands as
-/// it is, unnumbered, and an output none of whose lines do stands whole.
-fn laid_out(output: &str, layout: ReadLayout) -> Vec<(Option<u64>, &str)> {
-    let plain = || {
-        output
-            .trim_end_matches(['\n', '\r'])
-            .lines()
-            .map(|line| (None, line))
-            .collect::<Vec<_>>()
-    };
-    let lines = match layout {
-        ReadLayout::Plain | ReadLayout::Unknown => return plain(),
+/// number it gave it, or none where no line reads as a numbered or diff
+/// layout says. A line that does not stands as it is, unnumbered.
+fn laid_out(output: &str, layout: ReadLayout) -> Option<Vec<(Option<u64>, &str)>> {
+    let mut lines = match layout {
+        ReadLayout::Plain | ReadLayout::Unknown => {
+            return Some(
+                output
+                    .trim_end_matches(['\n', '\r'])
+                    .lines()
+                    .map(|line| (None, line))
+                    .collect(),
+            );
+        }
         ReadLayout::Numbered => output
-            .trim_end_matches(['\n', '\r'])
             .lines()
             .map(|line| numbered(line).map_or((None, line), |(n, rest)| (Some(n), rest)))
             .collect::<Vec<_>>(),
@@ -297,18 +297,17 @@ fn laid_out(output: &str, layout: ReadLayout) -> Vec<(Option<u64>, &str)> {
                     *at += 1;
                 }
             }
-            // The blank line a file's last line break leaves stands for nothing of it.
-            while lines.last().is_some_and(|(_, line)| line.trim().is_empty()) {
-                lines.pop();
-            }
             lines
         }
     };
-    if lines.iter().any(|(number, _)| number.is_some()) {
-        lines
-    } else {
-        plain()
+    // The blank line a file's last line break leaves stands for nothing of it.
+    while lines.last().is_some_and(|(_, line)| line.trim().is_empty()) {
+        lines.pop();
     }
+    lines
+        .iter()
+        .any(|(number, _)| number.is_some())
+        .then_some(lines)
 }
 
 /// A line `cat -n` numbered: its number, right-aligned in spaces, then a tab
@@ -565,7 +564,7 @@ mod tests {
     #[test]
     fn a_read_numbered_or_laid_out_as_a_diff_shows_the_files_lines_beside_their_numbers() {
         let numbered = reading(
-            "     9\tfn main() {\n    10→    run();\n    11\t}\n",
+            "     9\tfn main() {\n    10→    run();\n    11\t}\n    12\t",
             ReadLayout::Numbered,
         );
         let shown = ShownRead::of(&numbered).unwrap();
@@ -584,13 +583,28 @@ mod tests {
         assert_eq!(shown.code(), "fn main() {\n    run();\n}");
         assert_eq!(shown.gutter().as_deref(), Some("1\n2\n3"));
 
-        // An output that does not read as its layout says stands as it is.
-        let listing = reading("src/\nCargo.toml\n", ReadLayout::UnchangedDiff);
-        let shown = ShownRead::of(&listing).unwrap();
-        assert_eq!(
-            (shown.code().as_str(), shown.gutter()),
-            ("src/\nCargo.toml", None)
-        );
+        // An output no line of which reads as its layout says is no file's lines, and is shown as any output
+        // is: a directory Copilot's view listed, a picture it looked at, a notebook Claude read.
+        for (output, layout) in [
+            ("src/\nCargo.toml\n", ReadLayout::UnchangedDiff),
+            ("Viewed image file successfully.", ReadLayout::UnchangedDiff),
+            (
+                "<cell id=\"cell-0\">show()</cell id=\"cell-0\">\n\n<picture>",
+                ReadLayout::Numbered,
+            ),
+        ] {
+            let read = reading(output, layout);
+            assert!(!ShownRead::reads(&read), "{output:?}");
+            assert_eq!(
+                Opening::disclosure(&read, FoldStep::Folded),
+                Some(FoldDisclosure::Staged(FoldStep::Folded)),
+                "it opens as output does"
+            );
+            assert!(matches!(
+                Opening::of(&read, FoldStep::Peek, &workspace()),
+                Opening::Output(_)
+            ));
+        }
     }
 
     #[test]
