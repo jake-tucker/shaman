@@ -11,9 +11,9 @@ use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::working::WorkingState;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    CheckoutKind, CreateSessionRequest, ExecutionDirectory, InitialPrompt, LandingPage,
-    PrepareCheckoutRequest, PrepareCheckoutResult, SessionReference, SessionSnapshot,
-    SessionTimestamp,
+    AfterWorktreeCreation, CheckoutKind, CreateSessionRequest, ExecutionDirectory,
+    ExecutionDirectoryStatus, InitialPrompt, LandingPage, PrepareCheckoutRequest,
+    PrepareCheckoutResult, SessionReference, SessionTimestamp, Workspace,
 };
 
 use super::*;
@@ -197,7 +197,11 @@ fn the_landing_has_no_banner_and_reads_no_landing_page() {
 #[test]
 fn the_readings_are_the_workspace_then_the_worktrees_checkout_state_in_one_line() {
     let (rt, _) = on_the_landing();
-    assert_eq!(said(&rt, "reading-workspace-text"), "work");
+    // The Workspace by its presented root, as the TUI's Landing names it.
+    assert_eq!(
+        said(&rt, "reading-workspace-text"),
+        repository_root().to_string_lossy()
+    );
     assert_eq!(said(&rt, "reading-checkout-text"), "main");
     for key in [
         "reading-subdirectory",
@@ -219,7 +223,12 @@ fn the_readings_are_the_workspace_then_the_worktrees_checkout_state_in_one_line(
 fn the_checkout_state_follows_what_its_server_reads_live() {
     let (mut rt, _) = on_the_landing();
     rt.update(|window, _| {
-        let association = window.landing.place.checkout.clone().unwrap();
+        let association = window
+            .model
+            .landing()
+            .resolved_checkout(&Outlook::Local)
+            .and_then(|checkout| checkout.association.clone())
+            .unwrap();
         fixtures::reads_branch(window, &Outlook::Local, &association, "moved");
     });
     rt.frame(0.0);
@@ -245,7 +254,7 @@ fn intent() -> PrepareCheckoutRequest {
 #[test]
 fn a_pending_worktree_intent_reads_after_the_checkout_state() {
     let (mut rt, _) = on_the_landing();
-    rt.update(|window, _| window.landing.new_worktree = Some(intent()));
+    rt.update(|window, _| window.model.landing_mut().set_new_worktree(Some(intent())));
     rt.frame(0.0);
     assert_eq!(
         said(&rt, "reading-worktree-intent-text"),
@@ -258,7 +267,10 @@ fn a_pending_worktree_intent_reads_after_the_checkout_state() {
 fn a_directory_outside_source_control_reads_its_workspace_alone() {
     let directory = fixtures::workspace().join("notes");
     let (rt, _) = landed_in(ResolvedWorkspace::directory(directory));
-    assert_eq!(said(&rt, "reading-workspace-text"), "notes");
+    assert_eq!(
+        said(&rt, "reading-workspace-text"),
+        fixtures::workspace().join("notes").to_string_lossy()
+    );
     let readings: Vec<_> = crate::testing::within(&rt, "landing-readings")
         .into_iter()
         .filter_map(|element| element.key)
@@ -388,13 +400,20 @@ fn the_first_prompt_shows_at_once_as_a_provisional_session_with_the_composer_at_
     assert!(find(&rt, "aside-subagents-none").is_none());
 }
 
-#[test]
-fn a_new_worktree_is_said_as_it_is_made_and_the_session_begins_in_it() {
+/// A window on the Landing under `worktree.afterCreation` as `after_creation` says, which sends its first Prompt
+/// intending a new Worktree, which the Server makes, then answers with the Session begun in it: answers the window and
+/// where the Worktree was made, checking each step's reading as it goes.
+fn begun_in_a_new_worktree(after_creation: AfterWorktreeCreation) -> (Runtime<Window>, PathBuf) {
     let (mut rt, mut replies) = on_the_landing();
+    land(
+        &mut rt,
+        settings_as(|settings| settings.worktree.after_creation = after_creation),
+    );
+    asked(&mut replies);
     let intent = intent();
     rt.update({
         let intent = intent.clone();
-        move |window, _| window.landing.new_worktree = Some(intent)
+        move |window, _| window.model.landing_mut().set_new_worktree(Some(intent))
     });
     sends(&mut rt, "Draw the landing");
     let (attempt, prompt_id) = asked(&mut replies)
@@ -416,14 +435,13 @@ fn a_new_worktree_is_said_as_it_is_made_and_the_session_begins_in_it() {
     let made = repository_root().join("worktrees").join("draw-the-landing");
     let mut location = fixtures::in_a_repository(&repository_root(), &made, "draw-the-landing");
     location.checkout = Some(fixtures::worktree(made.clone(), CheckoutKind::Linked));
-    let preparation = prepared_checkout(&intent, &made);
     hand(
         &mut rt,
         RuntimeEvent::CheckoutPrepared {
             attempt,
             prompt_id,
             result: Box::new(PrepareCheckoutResult {
-                preparation,
+                preparation: prepared_checkout(&intent, &made),
                 location: Some(location),
                 error: None,
             }),
@@ -431,6 +449,11 @@ fn a_new_worktree_is_said_as_it_is_made_and_the_session_begins_in_it() {
     );
     let request = creation(asked(&mut replies));
     assert_eq!(request.execution_directory.path, made);
+    assert_eq!(
+        rt.state.model.landing().execution_directory(),
+        Some(made.as_path()),
+        "the Landing stands in it while the claim does"
+    );
     assert_eq!(
         text_of(&rt, "working-indicator-label"),
         WorkingState::Working.label()
@@ -440,64 +463,31 @@ fn a_new_worktree_is_said_as_it_is_made_and_the_session_begins_in_it() {
         "made, and not read yet"
     );
 
-    // The Server answers with the Session; the Landing goes back where it stood, as `worktree.afterCreation` says.
+    // The Server answers with the Session.
     hand(
         &mut rt,
         RuntimeEvent::SessionCreated(Box::new(created(&request))),
     );
+    assert!(rt.state.model.open().snapshot().is_some());
+    (rt, made)
+}
+
+#[test]
+fn a_new_worktree_is_said_as_it_is_made_and_the_landing_returns_once_the_session_begins_in_it() {
+    let (rt, _) = begun_in_a_new_worktree(AfterWorktreeCreation::Return);
     assert_eq!(
-        rt.state.landing.place.execution_directory.as_deref(),
+        rt.state.model.landing().execution_directory(),
         Some(repository_root().as_path())
     );
 }
 
 #[test]
 fn under_stay_the_landing_stays_in_the_worktree_made() {
-    let (mut rt, _) = on_the_landing();
-    land(
-        &mut rt,
-        settings_as(|settings| {
-            settings.worktree.after_creation = AfterWorktreeCreation::Stay;
-        }),
-    );
-    let made = repository_root().join("worktrees").join("made");
-    rt.update({
-        let made = made.clone();
-        move |window, _| {
-            let outlook = window.model.outlook().clone();
-            window.landing.move_into(
-                &outlook,
-                fixtures::in_a_repository(&repository_root(), &made, "made"),
-                true,
-                true,
-            );
-            window
-                .landing
-                .let_go(&outlook, window.model.settings().worktree.after_creation);
-        }
-    });
+    let (rt, made) = begun_in_a_new_worktree(AfterWorktreeCreation::Stay);
     assert_eq!(
-        rt.state.landing.place.execution_directory.as_deref(),
+        rt.state.model.landing().execution_directory(),
         Some(made.as_path())
     );
-    // Under return, it goes back.
-    rt.update({
-        let made = made.clone();
-        move |window, _| {
-            let outlook = window.model.outlook().clone();
-            let before = window.landing.place.execution_directory.clone();
-            window.landing.move_into(
-                &outlook,
-                fixtures::in_a_repository(&repository_root(), &made.join("again"), "again"),
-                true,
-                false,
-            );
-            window
-                .landing
-                .let_go(&outlook, AfterWorktreeCreation::Return);
-            assert_eq!(window.landing.place.execution_directory, before);
-        }
-    });
 }
 
 /// A preparation of `intent`'s, made and ready at `made`, as its Server records it.
@@ -530,7 +520,7 @@ fn prepared_checkout(
 #[test]
 fn stop_returns_the_prompt_to_the_landing() {
     let (mut rt, _) = on_the_landing();
-    rt.update(|window, _| window.landing.new_worktree = Some(intent()));
+    rt.update(|window, _| window.model.landing_mut().set_new_worktree(Some(intent())));
     sends(&mut rt, "Draw the landing");
     assert!(text_of(&rt, "composer-button").starts_with(crate::composer::STOP));
     press(&mut rt, "composer-button");
@@ -607,7 +597,7 @@ fn a_start_the_server_refuses_leaves_a_row_with_try_again_on_it_and_for_the_comp
 #[test]
 fn a_worktree_that_cannot_be_prepared_leaves_the_same_row() {
     let (mut rt, mut replies) = on_the_landing();
-    rt.update(|window, _| window.landing.new_worktree = Some(intent()));
+    rt.update(|window, _| window.model.landing_mut().set_new_worktree(Some(intent())));
     sends(&mut rt, "Draw the landing");
     let (attempt, prompt_id) = asked(&mut replies)
         .into_iter()
@@ -762,7 +752,7 @@ fn new_session_by_its_chord_and_by_the_sidebars_affordance_opens_the_landing() {
                 ..Mods::default()
             },
         };
-        pressed(&mut rt, Key::Text("n".to_owned()), mods);
+        pressed(&mut rt, Key::Command('n'), mods);
         settled(&mut rt);
         assert!(shown(&rt, "landing"), "{platform:?}: the chord");
         assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
@@ -783,8 +773,8 @@ fn new_session_by_its_chord_and_by_the_sidebars_affordance_opens_the_landing() {
         RuntimeEvent::SessionCreated(Box::new(created(&request))),
     );
     settled(&mut rt);
-    assert_eq!(element(&rt, "sidebar-new-session").role, "button");
-    press(&mut rt, "sidebar-new-session");
+    assert_eq!(element(&rt, "new-session").role, "button");
+    press(&mut rt, "new-session");
     settled(&mut rt);
     assert!(shown(&rt, "landing"), "the Sidebar's affordance");
     assert_eq!(focused(&rt).as_deref(), Some("composer"));
@@ -800,5 +790,64 @@ fn the_prompt_the_claim_was_made_with_is_the_draft_written() {
     assert_eq!(
         rt.state.composer.text, "",
         "the composer is emptied as it sends"
+    );
+}
+
+#[test]
+fn the_rows_try_again_asks_for_the_refused_prompt_and_leaves_what_is_typed_in_the_composer() {
+    let (mut rt, mut replies) = on_the_landing();
+    sends(&mut rt, "Draw the landing");
+    let request = creation(asked(&mut replies));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionCreationFailed {
+            prompt_id: request.prompt.id,
+            code: None,
+            error: "no room".to_owned(),
+        },
+    );
+    press(&mut rt, "composer");
+    typed(&mut rt, "Something else");
+    assert_eq!(text_of(&rt, "composer-button"), crate::composer::SEND);
+    press(&mut rt, "provisional-retry");
+    let again = creation(asked(&mut replies));
+    assert_eq!(again.prompt, request.prompt, "the refused Prompt");
+    assert_eq!(rt.state.composer.text, "Something else", "the draft stays");
+    assert_eq!(
+        text_of(&rt, "working-indicator-label"),
+        WorkingState::Working.label()
+    );
+}
+
+#[test]
+fn stop_while_the_session_is_asked_for_says_the_interrupt_is_held_and_offers_nothing_more() {
+    let (mut rt, mut replies) = on_the_landing();
+    sends(&mut rt, "Draw the landing");
+    creation(asked(&mut replies));
+    press(&mut rt, "composer-button");
+    settled(&mut rt);
+    assert!(rt.state.model.provisional().is_some(), "the claim stands");
+    let said = shaman_client_model::keys::interrupt_guidance(
+        shaman_client_model::keys::InterruptStage::Requested,
+        false,
+        "",
+    );
+    assert_eq!(
+        text_of(&rt, "working-indicator-detail"),
+        said,
+        "on the indicator"
+    );
+    assert_eq!(text_of(&rt, "composer-line"), said, "on the composer line");
+    assert!(text_of(&rt, "composer-button").starts_with(crate::composer::STOP));
+    assert_eq!(text_of(&rt, "composer-button-keys"), said);
+    let before = rt.state.model.provisional().cloned();
+    press(&mut rt, "composer-button");
+    assert!(
+        asked(&mut replies).is_empty(),
+        "a second press asks nothing more"
+    );
+    assert_eq!(
+        rt.state.model.provisional().map(|claim| claim.prompt().id),
+        before.map(|claim| claim.prompt().id)
     );
 }

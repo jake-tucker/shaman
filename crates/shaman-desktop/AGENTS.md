@@ -186,7 +186,9 @@ Fold's work, which opens into the fold's row and into a row for each later run o
 and the composer over the model's draft for the Session in view, whose keys its field's own hook takes
 ([`src/composer.rs`](src/composer.rs)). With none open, the main view is the Landing, the composer in its middle, or the
 Provisional Session its first Prompt shows until the Server answers ([`src/landing.rs`](src/landing.rs), whose head says
-where the Landing stands and how the window asks its Server for it). When a Session on its way open
+where the Landing stands and how the window asks its Server for it). A command's chord is the one the model's command
+catalog declares for a window, matched by [`src/chords.rs`](src/chords.rs) wherever the keys are. When a Session on its
+way open
 says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
 (`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet
 time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three

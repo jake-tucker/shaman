@@ -588,12 +588,18 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
     // The window stands in the Workspace, as one its reader chose would; its Server says where that is.
     served.rt.update({
         let directory = directory.clone();
-        move |window, _| window.landing = crate::landing::Landing::at(directory)
+        move |window, _| {
+            *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);
+        }
     });
     served.until("the Landing's place is resolved", |rt| {
-        rt.state.landing.is_resolved().then_some(())
+        rt.state.resolution.is_answered().then_some(())
     });
-    assert_eq!(text_of(&served.rt, "reading-workspace-text"), "scripted");
+    let named = text_of(&served.rt, "reading-workspace-text");
+    assert!(
+        named.ends_with("scripted"),
+        "by its presented root: {named}"
+    );
 
     // The reader writes the first Prompt and sends it: the Provisional Session shows at once, before any answer.
     press(&mut served.rt, "composer");
@@ -663,6 +669,116 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
         1,
         "one Session was begun"
     );
+    served.close();
+    drop(server);
+}
+
+/// A window attached to `server`, its Landing standing in a Workspace of its own, resolved; answers the window and the
+/// directory that holds the Workspace.
+fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let directory = workspace(&holder);
+    let mut served = Served::on(server);
+    served.rt.update(move |window, _| {
+        *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);
+    });
+    served.until("the Landing's place is resolved", |rt| {
+        rt.state.resolution.is_answered().then_some(())
+    });
+    (served, holder)
+}
+
+/// The reader writes `said` on the Landing and sends it with Return.
+fn sends_first_prompt(served: &mut Served, said: &str) {
+    press(&mut served.rt, "composer");
+    served.rt.key(KeyEvent {
+        key: Key::Text(said.to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+}
+
+/// The window's run ends, as one whose client stopped does, carrying out nothing it is asked after this.
+fn run_ends(served: &mut Served) {
+    served.rt.update(|window, _| {
+        let whereabouts = window.whereabouts();
+        let replier = window.replier.as_mut().expect("a run");
+        replier.send(shaman_client_runtime::Reply::asking(
+            whereabouts,
+            [crate::run::Ask::Exit],
+        ));
+    });
+}
+
+/// The run's end lands, and the reader tries again, on the same Server.
+fn tries_again(served: &mut Served) {
+    land(
+        &mut served.rt,
+        StartEvent::Failed(crate::start::StartFailure {
+            cause: crate::start::Cause::Ended,
+            error: Some("the managed client stopped".to_owned()),
+            log: None,
+            log_tail: None,
+        }),
+    );
+    press(&mut served.rt, "try-again");
+}
+
+#[test]
+fn a_session_begun_as_the_run_ended_is_taken_up_by_the_next_run_and_not_begun_twice() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-landing-cut-off-held"));
+    let (mut served, _holder) = on_its_landing(&server);
+    sends_first_prompt(&mut served, "Begin as the run ends");
+    let claim = served
+        .rt
+        .state
+        .model
+        .provisional()
+        .expect("the claim")
+        .session_id();
+    // The Server begins the Session; its answer is never taken, as the run ends before it lands.
+    served.until("the Server begins the Session", |_| {
+        (server.provider.scripts.lock().unwrap().len() == 1).then_some(())
+    });
+    run_ends(&mut served);
+    tries_again(&mut served);
+
+    let session = served.until("the next run takes the Session up", |rt| {
+        rt.state.model.open().snapshot()?;
+        rt.state.model.open().reference().cloned()
+    });
+    assert_eq!(session.session_id, claim, "the Session the claim asked for");
+    assert!(served.rt.state.model.provisional().is_none());
+    assert_eq!(
+        server.provider.scripts.lock().unwrap().len(),
+        1,
+        "one Session was begun"
+    );
+    served.close();
+    drop(server);
+}
+
+#[test]
+fn a_session_not_begun_as_the_run_ended_is_begun_by_the_next_run() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-landing-cut-off-not-begun"));
+    let (mut served, _holder) = on_its_landing(&server);
+    // The run ends before it carries the creation out.
+    run_ends(&mut served);
+    sends_first_prompt(&mut served, "Begin after the run ends");
+    assert!(served.rt.state.model.provisional().is_some());
+    tries_again(&mut served);
+
+    served.until("the next run begins the Session", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+    assert!(served.rt.state.model.provisional().is_none());
+    assert_eq!(server.provider.scripts.lock().unwrap().len(), 1);
     served.close();
     drop(server);
 }

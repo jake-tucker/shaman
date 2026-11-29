@@ -42,7 +42,9 @@ pub(crate) const SCENES: &[Scene] = &[
         listed(w);
         fixtures::landing_in_repository(w);
         fixtures::turned(w, Outlook::Remote("studio".to_owned()));
-        w.landing.new_worktree = Some(fixtures::worktree_intent());
+        w.model
+            .landing_mut()
+            .set_new_worktree(Some(fixtures::worktree_intent()));
     }),
     // The first Prompt sent, the Server not answered yet: the Prompt a bubble, the Working Indicator after it with no
     // elapsed time, the composer at the column's foot with Stop.
@@ -57,7 +59,9 @@ pub(crate) const SCENES: &[Scene] = &[
         attached(w, Platform::current());
         listed(w);
         fixtures::landing_in_repository(w);
-        w.landing.new_worktree = Some(fixtures::worktree_intent());
+        w.model
+            .landing_mut()
+            .set_new_worktree(Some(fixtures::worktree_intent()));
         fixtures::first_prompt(w, TITLES[0]);
     }),
     // The Server refused the Session: the refusal where the indicator was, "Try again" on it and on the composer.

@@ -16,6 +16,7 @@ use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
 use shaman_client_model::header::SessionHeader;
+use shaman_client_model::working::WorkingState;
 
 use crate::icons;
 use crate::platform::Controls;
@@ -72,7 +73,11 @@ fn header(window: &Window, kit: &Kit) -> El {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
             let line = session(line, &header, kit);
-            if !crate::landing::making_worktree(window) {
+            let making = window
+                .model
+                .working_indicator()
+                .is_some_and(|indicator| indicator.state == WorkingState::CreatingWorktree);
+            if !making {
                 return line;
             }
             return line.child(

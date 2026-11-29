@@ -232,7 +232,7 @@ fn button(window: &Window, kit: &Kit) -> El {
 }
 
 /// The platform's keys, as Rune resolves a chord for it.
-fn keys_of(platform: Platform) -> KeyPlatform {
+pub(crate) fn keys_of(platform: Platform) -> KeyPlatform {
     match platform {
         Platform::Mac => KeyPlatform::Mac,
         Platform::Windows => KeyPlatform::Windows,
@@ -241,7 +241,7 @@ fn keys_of(platform: Platform) -> KeyPlatform {
 }
 
 /// Whether `ev` is `chord` as the window's platform says it.
-pub(crate) fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
+fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
     Chord::parse(chord).is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)))
 }
 

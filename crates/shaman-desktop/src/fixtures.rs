@@ -625,7 +625,9 @@ pub(crate) fn in_a_repository(
 /// The window's Landing stands in the fixtures' Repository, on `main`, as its Server resolved it.
 pub(crate) fn landing_in_repository(window: &mut Window) {
     let root = workspace();
-    window.landing.adopt(in_a_repository(&root, &root, "main"));
+    window
+        .model
+        .adopt_landing(in_a_repository(&root, &root, "main"));
 }
 
 /// The reader has written `said` on the Landing and sent it, as the first Prompt of a Session, which the window shows

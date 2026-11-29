@@ -1,45 +1,41 @@
 //! The Landing, where a Session begins, and the Provisional Session its first Prompt shows at once.
 //!
-//! **Where the Landing stands** is the window's own, as it is the TUI's (`LandingPlace` says why the model is handed
-//! it): the Workspace, the Execution Directory and whether it can be worked in, the Worktree it is in with the reading
-//! its resolution carried, and a pending Worktree intent. The window asks its Server where it stands as its first run
-//! attaches, from its user's home, and takes the answer whole ([`Landing::adopt`]). A Worktree made for the Prompt
-//! moves the Landing into it while the claim stands, and once the claim is let go of the Landing goes back where it
-//! stood unless `worktree.afterCreation` says to stay, as the TUI reads it ([`Landing::let_go`]).
+//! **Where the Landing stands** is the model's ([`shaman_client_model::landing`]), as it is the TUI's: the Workspace,
+//! the Execution Directory and whether it can be worked in, the Worktree it is in, and a pending Worktree intent, with
+//! the rules that move it into a Worktree made for the Prompt and back once the claim is let go, as
+//! `worktree.afterCreation` says. The window asks its Server where it stands as its first run attaches, from its user's
+//! home ([`Resolution`]), and hands the model the answer.
 //!
 //! **The Landing** stands the composer in the middle of the main view, [`WIDTH`] wide, the same box as at a Session's
-//! foot, with the readings in one line beneath it in the TUI's order: the Remote where the Outlook is turned toward
-//! one, the Workspace, the Worktree's Checkout State as a Sidebar row draws it, the subdirectory while it stands in
-//! one, and a pending Worktree intent. It has no banner and reads no `appearance.landingPage`, which is the TUI's
-//! alone. Which reading opens which picker is the pickers' own issue; here none takes a press.
+//! foot, with the readings the model gives in one line beneath it: the Remote where the Outlook is turned toward one,
+//! the Workspace by its presented root, the Worktree's Checkout State as a Sidebar row draws it, the subdirectory while
+//! it stands in one, and a pending Worktree intent. It has no banner and reads no `appearance.landingPage`, which is the
+//! TUI's alone. Which reading opens which picker is the pickers' own issue; here none takes a press.
 //!
 //! **The Provisional Session** stands in the main view from the first Prompt until the Server answers: the Prompt a
 //! bubble at the right of the column, as a Session's own Prompt is, and after it the Working Indicator with no elapsed
-//! time, saying "Creating worktree" while one is made. A refusal leaves a row in the indicator's place, with "Try
-//! again" on it; the composer's button reads the same while nothing is typed (the model's [`ComposerAct::Retry`]).
-//! The composer stands at the column's foot, its button Stop while the claim is on its way. When the Server answers,
-//! the Session takes the view's place, its Prompt where the claim's stood.
+//! time, saying "Creating worktree" while one is made, and "interrupting…" once the reader's interrupt is held for the
+//! Session. A refusal leaves a row in the indicator's place, whose "Try again" asks again with the refused Prompt
+//! whatever the composer holds; the composer's button reads the same while nothing is typed (the model's
+//! [`ComposerAct::Retry`]). The composer stands at the column's foot, its button Stop while the claim is on its way.
+//! When the Server answers, the Session takes the view's place, its Prompt where the claim's stood.
 //!
 //! [`ComposerAct::Retry`]: shaman_client_model::keys::ComposerAct::Retry
 
-use std::path::PathBuf;
-
 use rune::{El, ScrollSpec, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Kit};
-use shaman_client_model::checkouts_and_paths::{
-    CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
-};
+use rune_kit::{Button, ButtonVariant, Kit, Spinner};
+use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
+use shaman_client_model::landing::LandingReading;
 use shaman_client_model::submission::{
-    ClaimState, LandingPlace, ProvisionalSession, ProvisionalSessionPhase, creation_refused,
+    ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
 };
+use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
-use shaman_client_model::{commands::SemanticCommandId, transcript::UnitKey};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    AfterWorktreeCreation, CheckoutAssociation, CheckoutSummary, ExecutionDirectoryStatus, Outlook,
-    PrepareCheckoutRequest, PromptDelivery, ResolveWorkspaceRequest, ResolvedWorkspace,
-    SessionSnapshot, Workspace,
+    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot,
 };
 
 use crate::run::Ask;
@@ -81,179 +77,45 @@ const INSET: f32 = 20.0;
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.
 const SIDES: f32 = 6.0;
 
-/// Where a Landing stands, enough to stand it there again.
-#[derive(Clone, Debug)]
-pub(crate) struct Place {
-    /// The Workspace a Session begun here works in.
-    pub(crate) workspace: Workspace,
-    /// The Execution Directory it begins in, where the Landing names one.
-    pub(crate) execution_directory: Option<PathBuf>,
-    /// Whether that directory can be worked in, as its Server last said.
-    pub(crate) execution_status: ExecutionDirectoryStatus,
-    /// The Worktree the directory is in, as its Server named it, and the reading the Server's answer carried for it,
-    /// which stands until the Server's catalog reads it live.
-    pub(crate) checkout: Option<CheckoutAssociation>,
-    pub(crate) reading: Option<CheckoutSummary>,
-}
-
-impl Place {
-    /// A directory of `path`, not yet resolved by any Server.
-    fn directory(path: PathBuf) -> Place {
-        Place::of(ResolvedWorkspace::directory(path))
-    }
-
-    /// Where `resolved` says the Landing stands.
-    fn of(resolved: ResolvedWorkspace) -> Place {
-        let reading = resolved.checkout.as_ref().and_then(|checkout| {
-            resolved
-                .checkouts
-                .iter()
-                .find(|reading| reading.association.id == checkout.id)
-                .cloned()
-        });
-        Place {
-            workspace: resolved.workspace,
-            execution_directory: resolved.execution_directory.map(|directory| directory.path),
-            execution_status: resolved.execution_status,
-            checkout: resolved.checkout,
-            reading,
-        }
-    }
-}
-
-/// Where the Landing stood before it moved into a Worktree made for the claim standing, on the Outlook it stood on.
-#[derive(Clone, Debug)]
-struct Stood {
-    outlook: Outlook,
-    place: Place,
-}
-
-/// Where the window's Landing stands, and what it waits on its Server for.
-#[derive(Clone, Debug)]
-pub(crate) struct Landing {
-    /// Where it stands.
-    pub(crate) place: Place,
-    /// The Worktree it intends a Session to begin in, where it intends one.
-    pub(crate) new_worktree: Option<PrepareCheckoutRequest>,
-    /// Where it returns once the claim it moved for is let go of.
-    returns: Option<Stood>,
-    /// The resolution of where it stands its Server owes it, by its number.
-    awaiting: Option<u64>,
-    /// How many resolutions it has asked for, which numbers the next.
+/// The window's asking its Server where its Landing stands: how many times it has asked, which numbers the next, and
+/// the answer it awaits.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resolution {
     asked: u64,
+    awaiting: Option<u64>,
 }
 
-impl Landing {
-    /// A Landing standing in `home`, the window's user's, which no Server has resolved.
-    pub(crate) fn at(home: PathBuf) -> Landing {
-        Landing {
-            place: Place::directory(home),
-            new_worktree: None,
-            returns: None,
-            awaiting: None,
-            asked: 0,
-        }
-    }
-
-    /// Where it stands, as the model is handed it for a Prompt submitted from it.
-    pub(crate) fn place(&self) -> LandingPlace {
-        LandingPlace {
-            execution_directory: self.place.execution_directory.clone(),
-            execution_status: self.place.execution_status.clone(),
-            new_worktree: self.new_worktree.clone(),
-            resolving: None,
-        }
-    }
-
-    /// Whether it has ever asked its Server where it stands.
+impl Resolution {
+    /// Whether the window has ever asked.
     pub(crate) fn has_asked(&self) -> bool {
         self.asked > 0
     }
 
-    /// Whether its Server has answered where it stands, as last asked.
+    /// Whether its Server has answered what it last asked.
     #[cfg(test)]
-    pub(crate) fn is_resolved(&self) -> bool {
+    pub(crate) fn is_answered(&self) -> bool {
         self.has_asked() && self.awaiting.is_none()
     }
 
-    /// Asks `outlook`'s Server where the directory the Landing stands in is: its Workspace, its Worktree and what that
-    /// Worktree stands on.
-    pub(crate) fn resolve(&mut self, outlook: Outlook) -> Ask {
+    /// Numbers a new ask, the one awaited.
+    fn ask(&mut self) -> u64 {
         self.asked += 1;
         self.awaiting = Some(self.asked);
-        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook,
-            surface: WorkspaceResolutionSurface::Outlook,
-            request_id: self.asked,
-            request: ResolveWorkspaceRequest {
-                checkout_id: None,
-                remembered_execution_directory: None,
-                workspace_id: None,
-                base: None,
-                path: self
-                    .place
-                    .execution_directory
-                    .clone()
-                    .unwrap_or_else(|| self.place.workspace.path.clone()),
-            },
-        })
+        self.asked
     }
 
-    /// Whether the resolution numbered `request_id` is the one the Landing awaits, which it no longer awaits once
-    /// answered.
-    pub(crate) fn answers(&mut self, request_id: u64) -> bool {
+    /// Whether the answer numbered `request_id` is the one awaited, which it no longer is once answered.
+    fn answers(&mut self, request_id: u64) -> bool {
         if self.awaiting == Some(request_id) {
             self.awaiting = None;
             return true;
         }
         false
     }
-
-    /// Takes `resolved` as where the Landing stands. A Worktree intent made elsewhere has nothing left to say there.
-    pub(crate) fn adopt(&mut self, resolved: ResolvedWorkspace) {
-        let place = Place::of(resolved);
-        if place.workspace.id != self.place.workspace.id
-            || place.execution_directory != self.place.execution_directory
-        {
-            self.new_worktree = None;
-        }
-        self.place = place;
-    }
-
-    /// Moves into the Worktree made for the claim standing, where `claimed`, remembering where it stood on `outlook`
-    /// to return to; or, the claim given up, only where the Landing `stays` in new Worktrees.
-    pub(crate) fn move_into(
-        &mut self,
-        outlook: &Outlook,
-        location: ResolvedWorkspace,
-        claimed: bool,
-        stays: bool,
-    ) {
-        if claimed && self.returns.is_none() {
-            self.returns = Some(Stood {
-                outlook: outlook.clone(),
-                place: self.place.clone(),
-            });
-        }
-        if claimed || stays {
-            self.place = Place::of(location);
-        }
-    }
-
-    /// The claim the Landing moved for let go of, however it ended: it goes back where it stood, unless the Landing
-    /// stays in new Worktrees, or the Outlook has turned since.
-    pub(crate) fn let_go(&mut self, outlook: &Outlook, after_creation: AfterWorktreeCreation) {
-        let Some(stood) = self.returns.take() else {
-            return;
-        };
-        if after_creation == AfterWorktreeCreation::Stay || stood.outlook != *outlook {
-            return;
-        }
-        self.place = stood.place;
-    }
 }
 
-/// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with.
+/// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with: the model's reading
+/// in the window's hand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Reading {
     pub(crate) key: &'static str,
@@ -269,92 +131,55 @@ impl Reading {
             text: text.into(),
         }
     }
+
+    /// The model's `reading`, as the window draws it.
+    fn of(reading: LandingReading<'_>) -> Reading {
+        match reading {
+            LandingReading::Remote(remote) => {
+                Reading::new("reading-remote", Some(shaman_icons::MONITOR), remote)
+            }
+            LandingReading::Workspace { workspace, label } => Reading::new(
+                "reading-workspace",
+                Some(
+                    workspace
+                        .icon
+                        .as_deref()
+                        .and_then(shaman_icons::glyph)
+                        .unwrap_or(shaman_icons::FOLDER),
+                ),
+                label,
+            ),
+            LandingReading::Resolving => Reading::new("reading-resolving", None, ""),
+            LandingReading::Unavailable => Reading::new("reading-unavailable", None, UNAVAILABLE),
+            LandingReading::Checkout(reading) => Reading::new(
+                "reading-checkout",
+                reading.glyph(),
+                CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text(),
+            ),
+            LandingReading::Subdirectory(path) => {
+                Reading::new("reading-subdirectory", Some(shaman_icons::FOLDER), path)
+            }
+            LandingReading::WorktreeIntent => Reading::new(
+                "reading-worktree-intent",
+                Some(shaman_icons::WORKTREE),
+                NEW_WORKTREE_ON_SUBMIT,
+            ),
+            LandingReading::ChooseWorkingCopy => {
+                Reading::new("reading-choose-working-copy", None, CHOOSE_WORKING_COPY)
+            }
+        }
+    }
 }
 
-/// The readings beneath the Landing's composer, in the order the TUI sets them: the Remote, where the Outlook is
-/// turned toward one; the Workspace; `unavailable` where its directory cannot be worked in; the Worktree's Checkout
-/// State, where it has one; the subdirectory while it stands in one; and a pending Worktree intent, or, with nowhere to
-/// begin, the way to choose a working copy.
+/// The readings beneath the Landing's composer, as the model reads them: no Workspace is chosen in a picker here, so
+/// none is resolving.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
-    let model = &window.model;
-    let outlook = model.outlook();
-    let landing = &window.landing;
-    let place = &landing.place;
-    let known = model.checkouts_and_paths();
-    let mut readings = Vec::new();
-    if let Some(remote) = outlook.remote_name() {
-        readings.push(Reading::new(
-            "reading-remote",
-            Some(shaman_icons::MONITOR),
-            remote,
-        ));
-    }
-    readings.push(Reading::new(
-        "reading-workspace",
-        Some(
-            place
-                .workspace
-                .icon
-                .as_deref()
-                .and_then(shaman_icons::glyph)
-                .unwrap_or(shaman_icons::FOLDER),
-        ),
-        known.workspace_name(outlook, &place.workspace.path),
-    ));
-    let intent = || {
-        Reading::new(
-            "reading-worktree-intent",
-            Some(shaman_icons::WORKTREE),
-            NEW_WORKTREE_ON_SUBMIT,
-        )
-    };
-    let Some(directory) = &place.execution_directory else {
-        readings.push(match landing.new_worktree {
-            Some(_) => intent(),
-            None => Reading::new("reading-choose-working-copy", None, CHOOSE_WORKING_COPY),
-        });
-        return readings;
-    };
-    if matches!(
-        place.execution_status,
-        ExecutionDirectoryStatus::Unavailable { .. }
-    ) {
-        readings.push(Reading::new("reading-unavailable", None, UNAVAILABLE));
-    }
-    // What the next Session would begin on, as a Sidebar row says it, and live: the catalog's reading stands in front
-    // of the one the resolution carried.
-    let checkout = place.checkout.as_ref().and_then(|association| {
-        known
-            .checkout_state(outlook, &association.id)
-            .or(place.reading.as_ref())
-    });
-    if let Some(reading) = checkout.and_then(CheckoutStateReading::of) {
-        readings.push(Reading::new(
-            "reading-checkout",
-            reading.glyph(),
-            CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text(),
-        ));
-    }
-    if let Some(subdirectory) = place.checkout.as_ref().and_then(|association| {
-        known
-            .paths_for(outlook)?
-            .subdirectory(directory, &association.root)
-    }) {
-        readings.push(Reading::new(
-            "reading-subdirectory",
-            Some(shaman_icons::FOLDER),
-            subdirectory,
-        ));
-    }
-    // A pending intent is said only where there is a Repository to make it in, and only until it has been carried
-    // out: a Worktree already made is said by the Checkout State before it.
-    if landing.new_worktree.is_some()
-        && place.workspace.repository.is_some()
-        && !model.intent_already_prepared(Some(directory))
-    {
-        readings.push(intent());
-    }
-    readings
+    window
+        .model
+        .landing_readings(None)
+        .into_iter()
+        .map(Reading::of)
+        .collect()
 }
 
 /// The Landing: the composer in the middle of the main view, the readings in one line beneath it.
@@ -402,6 +227,10 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
                     .color(c.text_faint)
                     .a11y_hidden(),
             );
+        }
+        if reading.key == "reading-resolving" {
+            line = line.child(Spinner::new().size(12.0).build(kit).key(reading.key));
+            continue;
         }
         let mut item = row()
             .key(reading.key)
@@ -451,14 +280,21 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
             kit,
             false,
         ));
+    // Only the Server knows when Working began, and it has not said: the indicator counts no time, and says only
+    // that the reader's interrupt is held, where it is.
+    let interrupting = window.model.interrupt_requested_said();
     let tail = match claim.state() {
         ClaimState::Refused { error } => refused(error, kit),
         ClaimState::Claimed { .. } => window
             .model
             .working_indicator()
             .map(|indicator| {
-                // Only the Server knows when Working began, and it has not said.
-                transcript::working_indicator(&indicator, window.session_clock.now(), kit)
+                transcript::working_indicator(
+                    &indicator,
+                    window.session_clock.now(),
+                    interrupting,
+                    kit,
+                )
             })
             .unwrap_or_else(rune::el),
     };
@@ -539,18 +375,10 @@ fn refused(error: &str, kit: &Kit) -> El {
 /// The Session the Provisional Session claims, as the band and the Aside name it: drawn from the claim and where the
 /// Landing stands, held nowhere.
 pub(crate) fn claimed(window: &Window) -> Option<SessionSnapshot> {
-    let place = &window.landing.place;
+    let landing = window.model.landing();
     window
         .model
-        .provisional_snapshot(&place.workspace, place.execution_directory.as_deref())
-}
-
-/// Whether the Worktree the claim standing begins in is still being made: its place is a new Worktree until it is.
-pub(crate) fn making_worktree(window: &Window) -> bool {
-    window.model.provisional().is_some_and(|claim| {
-        claim.phase() == ProvisionalSessionPhase::PreparingWorktree
-            && matches!(claim.state(), ClaimState::Claimed { .. })
-    })
+        .provisional_snapshot(landing.workspace(), landing.execution_directory())
 }
 
 impl Window {
@@ -564,81 +392,58 @@ impl Window {
         self.composer.focused = true;
     }
 
-    /// "Try again" on a refused Provisional Session: the same Prompt asked for again where nothing is typed, and what
-    /// is typed in its place otherwise, as Return asks.
+    /// "Try again" on a refused Provisional Session's row: the refused Prompt asked for again, whatever the composer
+    /// holds, which stays where it is.
     pub(crate) fn try_again(&mut self) {
-        self.submit(PromptDelivery::Steer);
+        let landing = self.model.landing_place(None);
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryClaim { landing }));
+        self.show_draft();
     }
 
     /// The window's first run has attached: it asks its Server where its Landing stands, once.
     pub(crate) fn resolve_landing(&mut self) -> Option<Ask> {
-        if self.landing.has_asked() || *self.model.outlook() != Outlook::Local {
+        if self.resolution.has_asked() || *self.model.outlook() != Outlook::Local {
             return None;
         }
-        Some(self.landing.resolve(Outlook::Local))
+        Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id: self.resolution.ask(),
+            request: self.model.landing().launch_request(),
+        }))
     }
 
-    /// What a resolution of where the Landing stands came to, where it is the one the Landing awaits.
+    /// What a resolution of where the Landing stands came to, where it is the one the window awaits: the Landing
+    /// stands there, as the reader choosing it would, or the composer line says why it could not.
     pub(crate) fn take_resolution(
         &mut self,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     ) {
-        if !self.landing.answers(request_id) {
+        if !self.resolution.answers(request_id) {
             return;
         }
         match result {
             Ok(resolved) => {
-                self.model
-                    .sidebar_mut()
-                    .adopt_workspace(resolved.workspace.clone());
-                self.landing.adopt(resolved);
+                self.model.adopt_landing(resolved);
+                let workspace = self.model.landing().workspace().clone();
+                self.model.sidebar_mut().adopt_workspace(workspace);
             }
             Err(error) => self.model.say(error),
         }
     }
 
-    /// A Worktree prepared for the Prompt on its way, as its Server answered: the Landing moves into it while the claim
-    /// stands, and the model asks for the Session there, or the claim is refused with the Server's reason.
+    /// A Worktree prepared for the Prompt on its way, as its Server answered, which the model takes as the Landing's
+    /// rules say.
     pub(crate) fn take_preparation(
         &mut self,
-        attempt: shaman_client_model::submission::PreparationAttempt,
-        prompt_id: shaman_protocol::PromptId,
-        result: shaman_protocol::PrepareCheckoutResult,
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        result: PrepareCheckoutResult,
     ) -> Vec<Ask> {
-        if !self.model.awaits_preparation(attempt, prompt_id)
-            || self
-                .landing
-                .new_worktree
-                .as_ref()
-                .is_none_or(|intent| intent.id != result.preparation.id)
-        {
-            return Vec::new();
-        }
-        if let Some(location) = result.location {
-            let claimed = self.model.provisional().is_some();
-            let stays =
-                self.model.settings().worktree.after_creation == AfterWorktreeCreation::Stay;
-            let outlook = self.model.outlook().clone();
-            let intent = self.landing.new_worktree.take();
-            self.landing.move_into(&outlook, location, claimed, stays);
-            self.landing.new_worktree = intent;
-        }
-        if result.preparation.checkout_created
-            && let Some(intent) = &mut self.landing.new_worktree
-        {
-            intent.source = result.preparation.destination.clone();
-        }
-        let applied = self.apply(ClientEvent::CheckoutPrepared {
-            attempt,
-            prompt_id,
-            prepared: shaman_client_model::submission::Prepared {
-                id: result.preparation.id,
-                destination: result.preparation.destination,
-                ready: result.preparation.ready,
-            },
-            error: result.error,
-        });
-        owed::owed(applied)
+        self.model
+            .take_checkout_prepared(attempt, prompt_id, result)
+            .map(owed::owed)
+            .unwrap_or_default()
     }
 }

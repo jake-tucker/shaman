@@ -470,6 +470,17 @@ fn the_working_indicator_stands_after_the_latest_row_naming_its_model_and_counti
         counting(&rt.state),
         Some(("12s".to_owned(), std::time::Duration::from_millis(100)))
     );
+    // The wake is bounded by `Timings::live_work_tick`.
+    rt.update(|window, _| {
+        window.timings.live_work_tick = std::time::Duration::from_millis(40);
+    });
+    assert_eq!(
+        counting(&rt.state),
+        Some(("12s".to_owned(), std::time::Duration::from_millis(40)))
+    );
+    rt.update(|window, _| {
+        window.timings.live_work_tick = std::time::Duration::from_secs(1);
+    });
     assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 12s");
     now.set(since + 13_000);
     rt.frame(0.1);
@@ -504,6 +515,19 @@ fn the_working_indicator_stands_after_the_latest_row_naming_its_model_and_counti
     });
     let (rt, _) = lone(&uncertain, |_| ());
     assert_eq!(text_of(&rt, &detail), "0s");
+
+    // Waiting on Subagents: a settled Turn with Subagents still working says so with its elapsed time and no Model.
+    let mut subagents = snapshot.clone();
+    subagents.session.status = SessionStatus::Idle;
+    let (mut rt, _) = lone(&subagents, |_| ());
+    let subagent_now = Rc::new(Cell::new(since + 4_000));
+    rt.update(|window, _| window.session_clock = SessionClock::at(subagent_now.clone()));
+    rt.frame(0.0);
+    assert_eq!(
+        text_of(&rt, &format!("{WORKING_INDICATOR}-label")),
+        "Waiting for subagents"
+    );
+    assert_eq!(text_of(&rt, &detail), "4s");
 
     // Settled, there is none.
     let mut settled = snapshot.clone();

@@ -107,12 +107,13 @@ impl Window {
 
     /// The run ended, as its Server stopped or was of another release, or as it failed: nothing more crosses. The
     /// model stays as it stood, its Settings painting the window still and its open Session open, until the next
-    /// run's Server says otherwise, and is told its Server was lost, which none of the run's streams said: what it
-    /// holds waiting there is judged as after a loss when next read. An instance the start asked for and no Server
+    /// run's Server says otherwise, and is told its run ended, which none of the run's streams said: what it holds
+    /// waiting there is judged as after a loss when next read, and a Session its claim asked for, unanswered, is asked
+    /// again of the next run's Server. An instance the start asked for and no Server
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
-        self.model.note_own_server_lost();
+        self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
         self.model.forget_new_instance_asked();
     }
@@ -278,9 +279,7 @@ impl Window {
     pub(crate) fn apply(&mut self, event: ClientEvent) -> Applied {
         let applied = self.model.apply(event).unwrap_or_default();
         if applied.released.is_some() {
-            let after_creation = self.model.settings().worktree.after_creation;
-            let outlook = self.model.outlook().clone();
-            self.landing.let_go(&outlook, after_creation);
+            self.model.return_landing();
         }
         applied
     }
@@ -347,7 +346,7 @@ impl Window {
     pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            landing: self.landing.place(),
+            landing: self.model.landing_place(None),
         }));
         self.reply(owed::owed(applied));
         self.show_draft();

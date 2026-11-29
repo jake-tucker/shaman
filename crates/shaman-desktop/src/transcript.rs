@@ -350,6 +350,7 @@ fn transcript(
         column = column.child(working_indicator(
             &indicator,
             window.session_clock.now(),
+            None,
             &kit,
         ));
     }
@@ -357,13 +358,14 @@ fn transcript(
 }
 
 /// The Working Indicator, after the latest row: the Spinner, which kind of work is under way, what a Monitoring
-/// Session waits on, the Model working in the Turn under way and how long it has been under way. It names the Model
-/// its Provider says works, where it says one, and never the Agent Selection, so changing that while the Turn works
-/// leaves it as it was. Its words are read where a screen reader lands on it, and
-/// never spoken by themselves.
+/// Session waits on, the Model working in the Turn under way, how long it has been under way, and any held interrupt
+/// note. It names the Model its Provider says works, where it says one, and never the Agent Selection, so changing
+/// that while the Turn works leaves it as it was. Its words are read where a screen reader lands on it, and never
+/// spoken by themselves.
 pub(crate) fn working_indicator(
     indicator: &WorkingIndicator,
     now: SessionTimestamp,
+    interrupting: Option<String>,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -377,6 +379,9 @@ pub(crate) fn working_indicator(
     }
     if let Some(since) = indicator.since {
         said.push(working_elapsed(since, now));
+    }
+    if let Some(interrupting) = interrupting {
+        said.push(interrupting);
     }
     let label = indicator.state.label();
     let mut spoken = vec![label.to_owned()];

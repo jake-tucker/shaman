@@ -44,12 +44,13 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .child(section(changes, changes_name, None, kit))
 }
 
-/// What the Session's own entry names it by: the Title its Prompt gives a Provisional Session, or the Session's, from
-/// its header once it has arrived and from its listing while it is on its way. None on the Landing.
+/// What the Session's own entry names it by, as the model reads its header: the Title its Prompt gives a Provisional
+/// Session, or the Session's, from its header once it has arrived and from its listing while it is on its way. None on
+/// the Landing.
 fn own_entry(window: &Window) -> Option<String> {
     let model = &window.model;
-    if let Some(claim) = model.provisional() {
-        return Some(one_spaced(&claim.prompt().text));
+    if let Some(claimed) = crate::landing::claimed(window) {
+        return Some(model.header_of(model.outlook(), &claimed).title);
     }
     model.open().route()?;
     Some(
@@ -59,10 +60,6 @@ fn own_entry(window: &Window) -> Option<String> {
             .or_else(|| model.listed_title())
             .unwrap_or_default(),
     )
-}
-
-fn one_spaced(said: &str) -> String {
-    said.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// One Section, keyed `key`, headed `name` and the count of what it lists, which counts none yet: `own`, the
