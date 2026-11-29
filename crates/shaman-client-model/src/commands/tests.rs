@@ -291,6 +291,35 @@ fn a_draft_spelling_a_command_that_takes_text_invokes_it_with_what_follows() {
 }
 
 #[test]
+fn slash_command_invocation_matches_text_and_bare_commands_by_exact_catalog_rules() {
+    assert_eq!(
+        slash_command_invocation("/compact"),
+        Some(SemanticCommandId::SessionCompact)
+    );
+    assert_eq!(
+        slash_command_invocation("/compact keep the parser notes"),
+        Some(SemanticCommandId::SessionCompact)
+    );
+    assert_eq!(
+        slash_command_invocation("/models"),
+        Some(SemanticCommandId::ModelList)
+    );
+    assert_eq!(
+        slash_command_invocation("/models   "),
+        Some(SemanticCommandId::ModelList)
+    );
+    assert_eq!(
+        slash_command_invocation("/approvals"),
+        Some(SemanticCommandId::ApprovalPostureOpen)
+    );
+    // Commands that take no text do not match when trailing text follows.
+    assert_eq!(slash_command_invocation("/models extra"), None);
+    assert_eq!(slash_command_invocation("/MODELS"), None);
+    assert_eq!(slash_command_invocation("/tmp/build.log"), None);
+    assert_eq!(slash_command_invocation("compact"), None);
+}
+
+#[test]
 fn a_draft_spelling_no_command_is_refused_unless_it_reads_as_a_path() {
     assert_eq!(unknown_slash_command("/zzzz"), Some("zzzz"));
     assert_eq!(unknown_slash_command("/zzzz and some text"), Some("zzzz"));

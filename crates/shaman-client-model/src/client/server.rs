@@ -15,7 +15,7 @@ use crate::{
     events::ManagedEvent,
     session::AttachFailure,
     sidebar::SidebarListingScope,
-    submission::ClaimState,
+    submission::{ClaimState, RemoteRetryAsk},
 };
 
 /// The words the composer line says where the open Session is one the Server
@@ -168,6 +168,15 @@ impl ClientModel {
                 event,
                 ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_)
             );
+        if recovered
+            && (self.outlook == *origin
+                || self
+                    .open
+                    .route()
+                    .is_some_and(|route| route.origin == *origin))
+        {
+            self.submissions.clear_unreachable_line();
+        }
         let file_change_diffs = if recovered {
             self.retry_waiting_file_change_diffs(origin)
         } else {
@@ -179,26 +188,66 @@ impl ClientModel {
         } else {
             None
         };
+        let resubscribe = if recovered && was_unreachable && reattach.is_none() {
+            self.open
+                .reference()
+                .filter(|reference| reference.origin == *origin)
+                .cloned()
+        } else {
+            None
+        };
+        let remote_retry_transition = if recovered && self.outlook == *origin {
+            self.submissions
+                .take_remote_beginning_retry(origin)
+                .map(|ask| {
+                    self.renew_transcript();
+                    match ask {
+                        RemoteRetryAsk::CreateSession { attempt, request } => {
+                            ClientTransition::CreateSession { attempt, request }
+                        }
+                        RemoteRetryAsk::PrepareCheckout {
+                            attempt,
+                            prompt_id,
+                            request,
+                        } => ClientTransition::PrepareCheckout {
+                            attempt,
+                            prompt_id,
+                            request,
+                        },
+                    }
+                })
+        } else {
+            None
+        };
         if matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
         ) {
-            // An unhydrated Remote Session whose attach is still in flight
-            // when its Remote stops answering waits on that Remote at once
-            // rather than hanging on Loading.
-            if matches!(event, ManagedEvent::Recovering(_))
-                && origin.remote_name().is_some()
-                && self.open.is_loading()
-                && self.open.opening_error().is_none()
-                && self
-                    .open
-                    .route()
-                    .is_some_and(|route| route.origin == *origin)
-            {
-                self.open.wait_for_remote();
+            if matches!(event, ManagedEvent::Recovering(_)) && origin.remote_name().is_some() {
+                // An unhydrated Remote Session whose attach is still in flight
+                // when its Remote stops answering waits on that Remote at once
+                // rather than hanging on Loading.
+                if self.open.is_loading()
+                    && self.open.opening_error().is_none()
+                    && self
+                        .open
+                        .route()
+                        .is_some_and(|route| route.origin == *origin)
+                {
+                    self.open.wait_for_remote();
+                }
+                // A beginning caught on its way when its Remote stops answering
+                // keeps the Provisional Session with its row explaining why, to
+                // ask again once when the Remote answers.
+                if self.outlook == *origin && self.submissions.catch_remote_beginning(origin, None)
+                {
+                    self.renew_transcript();
+                }
             }
             return Applied {
+                transition: remote_retry_transition.unwrap_or(ClientTransition::Continue),
                 reattach,
+                resubscribe,
                 file_change_diffs,
                 notifications,
                 ..Applied::default()
@@ -206,15 +255,25 @@ impl ClientModel {
         }
         if origin != &self.outlook {
             return Applied {
+                transition: remote_retry_transition.unwrap_or(ClientTransition::Continue),
                 reattach,
+                resubscribe,
                 file_change_diffs,
                 notifications,
                 ..Applied::default()
             };
         }
         let mut applied = self.take_news(origin, event);
+        if applied.transition == ClientTransition::Continue
+            && let Some(transition) = remote_retry_transition
+        {
+            applied.transition = transition;
+        }
         if applied.reattach.is_none() {
             applied.reattach = reattach;
+        }
+        if applied.resubscribe.is_none() {
+            applied.resubscribe = resubscribe;
         }
         applied.file_change_diffs.extend(file_change_diffs);
         applied.notifications.extend(notifications);
@@ -385,9 +444,10 @@ impl ClientModel {
                 },
             );
         if news.transition == ClientTransition::Continue
-            && let Some(request) = self.submissions.ask_cut_off_creation_again(&self.outlook)
+            && let Some((attempt, request)) =
+                self.submissions.ask_cut_off_creation_again(&self.outlook)
         {
-            news.transition = ClientTransition::CreateSession(request);
+            news.transition = ClientTransition::CreateSession { attempt, request };
         }
     }
 

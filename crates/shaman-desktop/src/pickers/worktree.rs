@@ -24,6 +24,8 @@ pub(crate) const CANCEL: &str = "Cancel";
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.worktree_picker();
     let outlook = window.model.outlook().remote_name();
+    let unreachable = window.model.outlook_is_unreachable();
+    let banner = crate::unreachable::dialog_banner(window, "worktree-picker", kit);
     let c = &kit.c;
 
     if let Some(preview) = &picker.removal {
@@ -180,7 +182,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .disabled(!reading.can_force_remove)
+                    .disabled(!reading.can_force_remove || unreachable)
                     .label_with(button_label_with_key(FORCE_REMOVE, force_hint))
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(true))
                     .build(kit)
@@ -190,7 +192,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 Button::new(REMOVE)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .disabled(!reading.can_remove)
+                    .disabled(!reading.can_remove || unreachable)
                     .label_with(button_label_with_key(REMOVE, remove_hint))
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(false))
                     .build(kit)
@@ -203,6 +205,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 platform: window.platform,
                 title: TITLE,
                 outlook,
+                banner,
                 height: None,
                 dismiss_disabled: reading.removing,
                 dismiss: Window::cancel_worktree_removal,
@@ -279,26 +282,33 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .key("worktree-picker-new")
                         .role("option")
                         .label(label.clone())
+                        .disabled(unreachable)
                         .w_full()
                         .px(12.0)
                         .py(8.0)
                         .gap(8.0)
                         .center_y()
                         .radius(6.0)
-                        .hover_fill(c.hover)
-                        .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
-                        .on_press(move |window: &mut Window| {
-                            window.model.worktree_picker_mut().select_index(index);
-                            window.activate_worktree_picker_selection();
-                        })
                         .child(icons::glyph(shaman_icons::WORKTREE, 14.0, c.icon_muted))
                         .child(
                             text(label)
                                 .key("worktree-picker-new-label")
                                 .font(kit.ty.ui_medium)
-                                .color(if available { c.text_base } else { c.text_muted }),
+                                .color(if available && !unreachable {
+                                    c.text_base
+                                } else {
+                                    c.text_muted
+                                }),
                         );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window.model.worktree_picker_mut().select_index(index);
+                                window.activate_worktree_picker_selection();
+                            },
+                        );
+                    }
                     if selected {
                         line = line.fill(c.layer_02);
                     }
@@ -322,28 +332,35 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .key(key.clone())
                         .role("option")
                         .label(primary_text.clone())
+                        .disabled(unreachable)
                         .w_full()
                         .px(12.0)
                         .py(8.0)
                         .gap(8.0)
                         .center_y()
                         .radius(6.0)
-                        .hover_fill(c.hover)
-                        .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
-                        .on_press(move |window: &mut Window| {
-                            window.model.worktree_picker_mut().select_index(index);
-                            window.activate_worktree_picker_selection();
-                        })
                         .child(icons::glyph(glyph, 14.0, c.icon_muted))
                         .child(
                             text(primary_text.clone())
                                 .key(format!("{key}-state"))
                                 .font(kit.ty.ui_medium)
-                                .color(c.text_base)
+                                .color(if unreachable {
+                                    c.text_muted
+                                } else {
+                                    c.text_base
+                                })
                                 .truncate()
                                 .min_w(0.0),
                         );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window.model.worktree_picker_mut().select_index(index);
+                                window.activate_worktree_picker_selection();
+                            },
+                        );
+                    }
                     if selected {
                         line = line.fill(c.layer_02);
                     }
@@ -370,6 +387,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                             Button::new(REMOVE)
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
+                                .disabled(unreachable)
                                 .on_press(move |window: &mut Window| {
                                     window.model.worktree_picker_mut().select_index(index);
                                     window.request_worktree_removal_preview();
@@ -410,6 +428,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             platform: window.platform,
             title: TITLE,
             outlook,
+            banner,
             height: Some(400.0),
             dismiss_disabled: false,
             dismiss: Window::close_pickers_and_focus_composer,
@@ -469,6 +488,9 @@ fn removal_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 impl Window {
     /// Activates the currently highlighted row in the Worktree Selector.
     pub(super) fn activate_worktree_picker_selection(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         match self.model.worktree_picker().selected_row() {
             Some(WorktreePickerRow::Worktree(choice)) => self.land_in_worktree(choice),
             Some(WorktreePickerRow::AnotherWorkspace) | Some(WorktreePickerRow::Browse) | None => {}
@@ -477,6 +499,9 @@ impl Window {
 
     /// Requests a removal preview for the highlighted linked Worktree.
     pub(crate) fn request_worktree_removal_preview(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         if let Some(ask) = self
             .model
             .worktree_picker_mut()
@@ -488,6 +513,9 @@ impl Window {
 
     /// Confirms removal of the previewed linked Worktree (ordinary or forced).
     pub(crate) fn confirm_worktree_removal(&mut self, force: bool) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let force_hint = format!(
             " ({})",
             format_chord(

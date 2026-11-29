@@ -204,6 +204,18 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
     }
     // Its Title is the band's, which heads the main view.
     let (Some(reference), Some(snapshot)) = (open.reference(), open.snapshot()) else {
+        if let Some(message) = open.waiting_for_remote_message() {
+            return waiting(
+                pane,
+                col().center().px(INSET).child(
+                    text(message)
+                        .key("opening-waiting-remote")
+                        .font(kit.ty.body)
+                        .color(kit.c.text_muted)
+                        .wrap(),
+                ),
+            );
+        }
         // On its way: blank for its quiet time, then saying so.
         if open.loading() == OpeningLoading::Said {
             return waiting(
@@ -406,8 +418,10 @@ fn working_indicator_row(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let stilled = indicator.is_stilled();
     let mut said = Vec::new();
-    if let Some(watching) = &indicator.watching {
+    // While stilled, `indicator.label()` already weaves `watching` before `"when <remote> last answered"`.
+    if !stilled && let Some(watching) = &indicator.watching {
         said.push(watching.clone());
     }
     // Named by its id until the window reads the catalog, which comes with the Model Picker (E7).
@@ -420,9 +434,14 @@ fn working_indicator_row(
     if let Some(interrupting) = interrupting {
         said.push(interrupting);
     }
-    let label = indicator.state.label();
-    let mut spoken = vec![label.to_owned()];
+    let label = indicator.label();
+    let mut spoken = vec![label.clone().into_owned()];
     spoken.extend(said.iter().cloned());
+    let indicator_mark = if stilled {
+        crate::unreachable::stilled_dot(8.0, k).key(format!("{WORKING_INDICATOR}-stilled-mark"))
+    } else {
+        mark(WorkStanding::Running, k).0
+    };
     let mut line = row()
         .key(WORKING_INDICATOR)
         .w_full()
@@ -434,9 +453,9 @@ fn working_indicator_row(
         .center_y()
         .role("group")
         .label(spoken.join(", "))
-        .child(mark(WorkStanding::Running, k).0)
+        .child(indicator_mark)
         .child(
-            text(label)
+            text(label.into_owned())
                 .key(format!("{WORKING_INDICATOR}-label"))
                 .font(k.ty.small_medium)
                 .color(c.text_base),

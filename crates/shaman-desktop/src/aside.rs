@@ -138,7 +138,7 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
                     .is_some();
                 let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
                 let can_open = reachable && !subagent.unanswered;
-                let can_stop = working && reachable && window.model.can_stop_entry(&reference);
+                let can_stop = working && reachable && window.model.entry_offers_stop(&reference);
                 items.push(AsideEntry::Session {
                     reference,
                     can_open,
@@ -152,7 +152,7 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
                 let silent = session.unanswered || session.unconfirmed;
                 let working = !silent && session.status == Some(ActivityStatus::Active);
                 let can_open = reachable && !silent;
-                let can_stop = working && reachable && window.model.can_stop_entry(&reference);
+                let can_stop = working && reachable && window.model.entry_offers_stop(&reference);
                 items.push(AsideEntry::Session {
                     reference,
                     can_open,
@@ -561,7 +561,8 @@ fn subagent_row(
         && subagent.needs_intervention
         && window.model.is_origin_reachable(&reference.origin);
     let can_open = reachable && !subagent.unanswered;
-    let can_stop = working && reachable && window.model.can_stop_entry(reference);
+    let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
+    let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
 
     let title_str = if subagent.unanswered && subagent.title.trim().is_empty() {
         NOT_ANSWERING.to_owned()
@@ -644,7 +645,8 @@ fn subagent_row(
         needs_intervention,
         subagent.unanswered.then_some(NOT_ANSWERING),
     );
-    let stop_target = can_stop.then(|| (reference.clone(), subagent.name.clone()));
+    let stop_target =
+        offers_stop.then(|| (reference.clone(), subagent.name.clone(), stop_disabled));
     let row_el = selectable_row(
         key,
         label,
@@ -704,7 +706,8 @@ fn session_row(
         && session.needs_intervention
         && window.model.is_origin_reachable(&reference.origin);
     let can_open = reachable && silent.is_none();
-    let can_stop = working && reachable && window.model.can_stop_entry(reference);
+    let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
+    let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
 
     let title_str = if let Some(s) = silent
         && session.title.trim().is_empty()
@@ -841,7 +844,7 @@ fn session_row(
         .child(line3);
 
     let label = entry_spoken(&title_str, needs_intervention, silent);
-    let stop_target = can_stop.then(|| (reference.clone(), title_str));
+    let stop_target = offers_stop.then(|| (reference.clone(), title_str, stop_disabled));
     let row_el = selectable_row(
         key,
         label,
@@ -914,7 +917,7 @@ fn selectable_row(
     is_focused: bool,
     can_open: bool,
     open_target: Option<SessionReference>,
-    stop_target: Option<(SessionReference, String)>,
+    stop_target: Option<(SessionReference, String, bool)>,
     content: El,
     kit: &Kit,
 ) -> El {
@@ -952,11 +955,12 @@ fn selectable_row(
 
     let mut container = row().w_full().min_w(0.0).gap(4.0).center_y().child(main_el);
 
-    if let Some((target, name)) = stop_target {
+    if let Some((target, name, disabled)) = stop_target {
         let stop_btn_key = stop_key(&target);
         let btn = Button::new(format!("{STOP_LABEL} {name}"))
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .disabled(disabled)
             .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
             .on_press(move |window: &mut Window| {
                 window.stop_subagent(target.clone());
@@ -1143,6 +1147,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
                 && !window.sidebar.search.focused
                 && !window.sidebar.choosing_scope
                 && window.sidebar.menu.is_none()
+                && window.sidebar.unreachable_menu.is_none()
             {
                 window.focus_main_foot(tx);
             }

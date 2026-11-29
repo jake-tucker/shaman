@@ -84,8 +84,10 @@ fn a_provisional_session_is_stopped_and_once_refused_is_tried_again_with_nothing
     let mut model = model();
     write(&mut model, "begin here");
     let applied = submit(&mut model, PromptDelivery::Steer);
-    let prompt = match applied.transition {
-        crate::entrance::ClientTransition::CreateSession(request) => request.prompt,
+    let (attempt, prompt) = match applied.transition {
+        crate::entrance::ClientTransition::CreateSession { attempt, request } => {
+            (attempt, request.prompt)
+        }
         other => panic!("expected a creation, got {other:?}"),
     };
     assert_eq!(
@@ -107,6 +109,7 @@ fn a_provisional_session_is_stopped_and_once_refused_is_tried_again_with_nothing
     crate::fixtures::apply(
         &mut model,
         crate::entrance::ClientEvent::SessionCreationFailed {
+            attempt,
             prompt_id: prompt.id,
             code: None,
             error: "no room".to_owned(),
@@ -166,16 +169,21 @@ fn claiming() -> (
     let mut model = model();
     write(&mut model, "begin here");
     let applied = submit(&mut model, PromptDelivery::Steer);
-    let crate::entrance::ClientTransition::CreateSession(request) = applied.transition else {
+    let crate::entrance::ClientTransition::CreateSession { request, .. } = applied.transition
+    else {
         panic!("expected a creation, got {:?}", applied.transition);
     };
     (model, request)
 }
 
 fn refuse(model: &mut crate::client::ClientModel, request: &shaman_protocol::CreateSessionRequest) {
+    let attempt = model
+        .current_creation_attempt()
+        .expect("pending creation attempt");
     crate::fixtures::apply(
         model,
         crate::entrance::ClientEvent::SessionCreationFailed {
+            attempt,
             prompt_id: request.prompt.id,
             code: None,
             error: "no room".to_owned(),
@@ -194,7 +202,9 @@ fn the_refusals_own_try_again_asks_for_the_claims_prompt_and_leaves_the_draft_wr
             landing: crate::fixtures::landing(),
         },
     );
-    let crate::entrance::ClientTransition::CreateSession(again) = applied.transition else {
+    let crate::entrance::ClientTransition::CreateSession { request: again, .. } =
+        applied.transition
+    else {
         panic!("expected a creation, got {:?}", applied.transition);
     };
     assert_eq!(again.prompt, request.prompt);
@@ -242,11 +252,17 @@ fn a_creation_the_run_ended_before_answering_is_asked_again_as_the_next_runs_ser
     model.note_run_ended();
     let applied =
         crate::fixtures::own_server_answers(&mut model, shaman_protocol::SessionId::new());
-    assert_eq!(
-        applied.transition,
-        crate::entrance::ClientTransition::CreateSession(request),
-        "the same creation, by the claim's identity, so a Session already begun answers"
-    );
+    match applied.transition {
+        crate::entrance::ClientTransition::CreateSession {
+            request: retried, ..
+        } => {
+            assert_eq!(
+                retried, request,
+                "the same creation, by the claim's identity, so a Session already begun answers"
+            );
+        }
+        other => panic!("expected CreateSession retry, got {other:?}"),
+    }
     let again = crate::fixtures::own_server_answers(&mut model, shaman_protocol::SessionId::new());
     assert_eq!(
         again.transition,

@@ -107,7 +107,7 @@ fn a_worktree_made_for_the_claim_moves_the_landing_into_it_and_the_session_is_as
     let applied = model
         .take_checkout_prepared(attempt, prompt_id, made(&intent, &worktree_of_root()))
         .expect("the preparation awaited");
-    let ClientTransition::CreateSession(request) = applied.transition else {
+    let ClientTransition::CreateSession { request, .. } = applied.transition else {
         panic!("expected a creation, got {:?}", applied.transition);
     };
     assert_eq!(request.execution_directory.path, worktree_of_root());

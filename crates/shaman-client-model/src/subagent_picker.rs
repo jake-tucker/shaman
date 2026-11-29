@@ -187,11 +187,26 @@ impl SubagentPickerRow {
         guides
     }
 
-    /// Whether this row may be stopped directly from the picker.
+    /// Whether this row may be stopped directly from the picker right now.
     pub const fn stoppable(&self) -> bool {
         match &self.kind {
             SubagentPickerRowKind::Subagent { stoppable, .. }
             | SubagentPickerRowKind::Session { stoppable, .. } => *stoppable,
+        }
+    }
+
+    /// Whether this row offers a Stop button at all (enabled or disabled for an
+    /// Unreachable Remote).
+    pub const fn offers_stop(&self) -> bool {
+        self.stoppable() || self.stop_disabled()
+    }
+
+    /// Whether this row's Stop button stands disabled because its Remote is
+    /// Unreachable.
+    pub const fn stop_disabled(&self) -> bool {
+        match &self.kind {
+            SubagentPickerRowKind::Subagent { stop_disabled, .. }
+            | SubagentPickerRowKind::Session { stop_disabled, .. } => *stop_disabled,
         }
     }
 }
@@ -206,6 +221,7 @@ pub enum SubagentPickerRowKind {
         model: Option<String>,
         needs_intervention: bool,
         stoppable: bool,
+        stop_disabled: bool,
     },
     /// A working Session a Sidekick has a hand in (a Subsession or an acted-on
     /// Session).
@@ -219,6 +235,7 @@ pub enum SubagentPickerRowKind {
         needs_intervention: bool,
         subsession: bool,
         stoppable: bool,
+        stop_disabled: bool,
     },
 }
 
@@ -262,11 +279,22 @@ pub struct SubagentBarReading {
     /// Whether any Subagents beneath this Subagent work right now, showing the
     /// `"Subagents"` button on the bar.
     pub has_working_subagents: bool,
-    /// Whether `"Stop"` stands on the bar (working, stoppable, and reachable).
+    /// Whether `"Stop"` stands on the bar and can be pressed right now
+    /// (working, stoppable, and reachable).
     pub can_stop: bool,
+    /// Whether `"Stop"` stands disabled on the bar because the Subagent's
+    /// Remote is Unreachable.
+    pub stop_disabled: bool,
     /// The Session that spawned this Subagent, which `"Back"` and `Esc` return
     /// to.
     pub parent: SessionReference,
+}
+
+impl SubagentBarReading {
+    /// Whether the bar renders a `"Stop"` button (enabled or disabled).
+    pub const fn offers_stop(&self) -> bool {
+        self.can_stop || self.stop_disabled
+    }
 }
 
 /// One focusable entry across the Aside's Sections (Subagents and Changes).

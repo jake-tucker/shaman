@@ -372,3 +372,83 @@ fn a_remote_answering_again_does_not_end_the_clients_own_servers_loss() {
     connection.take_lifecycle(&Outlook::Local, &ManagedEvent::RemoteRecovered);
     assert!(connection.recovery(&Outlook::Local).is_none());
 }
+
+#[test]
+fn retry_state_presents_recovery_resets_on_failed_attempt_and_clears_on_recovery() {
+    let mut connection = Connection::default();
+    connection.take_origin_reachability(&remote(), &ManagedEvent::Recovering(recovering(1)));
+    assert!(connection.presented_recovery(&remote()).is_none());
+    assert!(!connection.is_retrying(&remote()));
+
+    connection.begin_retry(&remote());
+    assert!(connection.is_retrying(&remote()));
+    assert!(connection.presented_recovery(&remote()).is_some());
+
+    // A subsequent Recovering event means the retry attempt failed: returns to "Try again".
+    connection.take_origin_reachability(&remote(), &ManagedEvent::Recovering(recovering(2)));
+    assert!(!connection.is_retrying(&remote()));
+    assert!(connection.presented_recovery(&remote()).is_some());
+
+    // Answering clears recovery and retrying state altogether.
+    connection.begin_retry(&remote());
+    assert!(connection.is_retrying(&remote()));
+    connection.take_origin_reachability(&remote(), &ManagedEvent::RemoteRecovered);
+    assert!(!connection.is_retrying(&remote()));
+    assert!(!connection.is_unreachable(&remote()));
+}
+
+#[test]
+fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command() {
+    use super::{relay_login_command, unreachable_reason_actionable_in_full};
+    use shaman_protocol::RelayAccount;
+
+    let login = UnreachableReason::RelayLoginNeeded {
+        relay: "relay.example".to_owned(),
+    };
+    assert_eq!(
+        unreachable_reason_actionable_in_full(&login).as_deref(),
+        Some(
+            "Login needed at the relay at relay.example: it joins this server to nothing until \
+             this server logs in there, so log in to try again"
+        )
+    );
+    assert_eq!(
+        relay_login_command("relay.example"),
+        "shaman relay login relay.example"
+    );
+
+    let cap_one = UnreachableReason::RelayCapReached {
+        relay: "relay.example".to_owned(),
+        limit: 1,
+    };
+    assert_eq!(
+        unreachable_reason_actionable_in_full(&cap_one).as_deref(),
+        Some(
+            "Your account has reached the relay's cap of 1 connection joined at once at \
+             relay.example, so it joins no more until one ends; ask the relay's operator to raise \
+             the cap if that is too few"
+        )
+    );
+
+    let accounts = UnreachableReason::RelayDifferentAccounts {
+        relay: "relay.example".to_owned(),
+        account: RelayAccount {
+            provider: "github".to_owned(),
+            username: "octocat".to_owned(),
+        },
+    };
+    assert_eq!(
+        unreachable_reason_actionable_in_full(&accounts).as_deref(),
+        Some(
+            "Accounts differ at the relay at relay.example: this server is logged in there as \
+             octocat (github) and the remote under another account, and a relay joins only \
+             servers logged in under the same one, so log this server in there as the user the \
+             remote is logged in as, or pair the two directly"
+        )
+    );
+
+    assert_eq!(
+        unreachable_reason_actionable_in_full(&UnreachableReason::Unknown),
+        None
+    );
+}

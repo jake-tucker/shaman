@@ -104,7 +104,7 @@ fn sends(rt: &mut Runtime<Window>, said: &str) {
 fn creation(asks: Vec<crate::run::Ask>) -> CreateSessionRequest {
     asks.into_iter()
         .find_map(|ask| match ask {
-            Ask::Model(ClientTransition::CreateSession(request)) => Some(request),
+            Ask::Model(ClientTransition::CreateSession { request, .. }) => Some(request),
             _ => None,
         })
         .expect("the window asks for a Session")
@@ -562,9 +562,15 @@ fn a_start_the_server_refuses_leaves_a_row_with_try_again_on_it_and_for_the_comp
     let (mut rt, mut replies) = on_the_landing();
     sends(&mut rt, "Draw the landing");
     let request = creation(asked(&mut replies));
+    let attempt = rt
+        .state
+        .model
+        .current_creation_attempt()
+        .expect("pending creation attempt");
     hand(
         &mut rt,
         RuntimeEvent::SessionCreationFailed {
+            attempt,
             prompt_id: request.prompt.id,
             code: None,
             error: "no room".to_owned(),
@@ -591,9 +597,15 @@ fn a_start_the_server_refuses_leaves_a_row_with_try_again_on_it_and_for_the_comp
         text_of(&rt, "working-indicator-label"),
         WorkingState::Working.label()
     );
+    let attempt = rt
+        .state
+        .model
+        .current_creation_attempt()
+        .expect("pending creation attempt");
     hand(
         &mut rt,
         RuntimeEvent::SessionCreationFailed {
+            attempt,
             prompt_id: request.prompt.id,
             code: None,
             error: "no room".to_owned(),
@@ -601,9 +613,15 @@ fn a_start_the_server_refuses_leaves_a_row_with_try_again_on_it_and_for_the_comp
     );
     press(&mut rt, "composer-button");
     assert_eq!(creation(asked(&mut replies)).prompt, request.prompt);
+    let retry_attempt = rt
+        .state
+        .model
+        .current_creation_attempt()
+        .expect("pending retry attempt");
     hand(
         &mut rt,
         RuntimeEvent::SessionCreationFailed {
+            attempt: retry_attempt,
             prompt_id: request.prompt.id,
             code: None,
             error: "no room".to_owned(),
@@ -820,9 +838,15 @@ fn the_rows_try_again_asks_for_the_refused_prompt_and_leaves_what_is_typed_in_th
     let (mut rt, mut replies) = on_the_landing();
     sends(&mut rt, "Draw the landing");
     let request = creation(asked(&mut replies));
+    let attempt = rt
+        .state
+        .model
+        .current_creation_attempt()
+        .expect("pending creation attempt");
     hand(
         &mut rt,
         RuntimeEvent::SessionCreationFailed {
+            attempt,
             prompt_id: request.prompt.id,
             code: None,
             error: "no room".to_owned(),

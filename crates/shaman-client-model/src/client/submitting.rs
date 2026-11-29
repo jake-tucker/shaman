@@ -17,11 +17,27 @@ use crate::{
     events::SessionEvent,
     session::SessionEventTaken,
     submission::{
-        CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
-        ProvisionalSession, QueuedPrompt, SubmissionTarget, initial_prompt,
+        ClaimState, CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt,
+        PreparationFailure, Prepared, ProvisionalSession, QueuedPrompt, SubmissionTarget,
+        initial_prompt,
     },
     transcript::PendingPrompt,
 };
+
+/// Whether `code` reports that a Remote could not be reached or stopped answering mid-request.
+pub(crate) fn is_remote_unreachable_code(code: Option<SessionErrorCode>) -> bool {
+    matches!(
+        code,
+        Some(
+            SessionErrorCode::PairingConnectionFailed
+                | SessionErrorCode::PairingOutcomeUnknown
+                | SessionErrorCode::RelayCapReached
+                | SessionErrorCode::RelayLoginNeeded
+                | SessionErrorCode::RelayDifferentAccounts
+                | SessionErrorCode::ServerUnreachable
+        )
+    )
+}
 
 impl ClientModel {
     /// What the composer line says, where it says anything.
@@ -105,8 +121,28 @@ impl ClientModel {
         if self.submissions.pending_prompt_id().is_some() {
             return nothing;
         }
-        if self.provisional().is_some_and(ProvisionalSession::refused) {
+        let target_origin = match self.draft_in_view() {
+            DraftKey::Session(session) => session.origin,
+            DraftKey::Landing => self.outlook.clone(),
+        };
+        if self.connection.is_unreachable(&target_origin) {
+            // An act refused inside the 1-second grace reveals the standing
+            // unreachable line at once; the draft stays intact and nothing is
+            // sent.
+            self.connection.present_recovery(&target_origin);
+            return nothing;
+        }
+        if self
+            .provisional()
+            .is_some_and(ProvisionalSession::can_manual_retry)
+        {
             return self.retry_provisional_session(landing);
+        }
+        if self
+            .provisional()
+            .is_some_and(|claim| claim.waiting_for_remote().is_some())
+        {
+            return nothing;
         }
         // A Prompt is delivered to a Session, and a Session still loading is
         // not one yet. The draft stands where the reader wrote it and the
@@ -254,9 +290,14 @@ impl ClientModel {
         if self.submissions.pending_prompt_id().is_some() {
             return nothing;
         }
+        let outlook = self.outlook.clone();
+        if self.connection.is_unreachable(&outlook) {
+            self.connection.present_recovery(&outlook);
+            return nothing;
+        }
         let Some(prompt) = self
             .provisional()
-            .filter(|claim| claim.refused())
+            .filter(|claim| claim.can_manual_retry())
             .map(|claim| claim.prompt().clone())
         else {
             return nothing;
@@ -293,13 +334,14 @@ impl ClientModel {
             .filter(|prepared| prepared.ready)
             .cloned();
         if let Some(prepared) = prepared {
-            return ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
+            let (attempt, request) = self.ask_creation(CreateSessionRequest {
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(prepared.id),
                 agent_selection: self.landing_agent_selection().cloned(),
                 execution_directory: prepared.destination,
                 prompt,
-            }));
+            });
+            return ClientTransition::CreateSession { attempt, request };
         }
         if let Some(intent) = &landing.new_worktree {
             // The intent is asked as it stands with the Prompt written into
@@ -330,19 +372,23 @@ impl ClientModel {
             self.say("Choose a working copy before starting a session");
             return ClientTransition::Continue;
         };
-        ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
+        let (attempt, request) = self.ask_creation(CreateSessionRequest {
             session_id: self.claimed_session_id(),
             preparation_id: None,
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
-        }))
+        });
+        ClientTransition::CreateSession { attempt, request }
     }
 
     /// Asks for the Session `request` asks for, of the Server the Client is
     /// turned toward, remembering it to ask again where the run asking it
     /// ends before it is answered.
-    fn ask_creation(&mut self, request: CreateSessionRequest) -> CreateSessionRequest {
+    fn ask_creation(
+        &mut self,
+        request: CreateSessionRequest,
+    ) -> (CreationAttempt, CreateSessionRequest) {
         let outlook = self.outlook.clone();
         self.submissions.ask_creation(request, &outlook)
     }
@@ -353,6 +399,11 @@ impl ClientModel {
     /// Session.
     fn claimed_session_id(&self) -> Option<SessionId> {
         self.provisional().map(ProvisionalSession::session_id)
+    }
+
+    /// The creation attempt currently in flight, where one is.
+    pub fn current_creation_attempt(&self) -> Option<CreationAttempt> {
+        self.submissions.current_creation_attempt()
     }
 
     /// Whether the preparation `attempt` for `prompt_id` is the one the Prompt
@@ -388,16 +439,14 @@ impl ClientModel {
             .expect("a preparation awaited has its pending submission")
             .clone();
         self.submissions.begin_creating();
-        (
-            ClientTransition::CreateSession(self.ask_creation(CreateSessionRequest {
-                session_id: self.claimed_session_id(),
-                preparation_id: Some(id),
-                agent_selection: self.landing_agent_selection().cloned(),
-                execution_directory: destination,
-                prompt,
-            })),
-            None,
-        )
+        let (attempt, request) = self.ask_creation(CreateSessionRequest {
+            session_id: self.claimed_session_id(),
+            preparation_id: Some(id),
+            agent_selection: self.landing_agent_selection().cloned(),
+            execution_directory: destination,
+            prompt,
+        });
+        (ClientTransition::CreateSession { attempt, request }, None)
     }
 
     /// Takes the failure of the preparation `attempt` for `prompt_id`, as
@@ -415,12 +464,31 @@ impl ClientModel {
         prompt_id: PromptId,
         failure: PreparationFailure,
     ) -> Applied {
+        if self.submissions.claim_waiting_for_remote(prompt_id) {
+            return Applied {
+                answered: true,
+                ..Applied::default()
+            };
+        }
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
             return Applied::default();
         }
         if (failure.server_not_reached || self.own_server_away())
             && self.submissions.interrupt_preparation(Some(attempt))
         {
+            return Applied {
+                answered: true,
+                ..Applied::default()
+            };
+        }
+        let outlook = self.outlook.clone();
+        if outlook.remote_name().is_some()
+            && self.connection.is_unreachable(&outlook)
+            && self
+                .submissions
+                .catch_remote_beginning(&outlook, Some(prompt_id))
+        {
+            self.renew_transcript();
             return Applied {
                 answered: true,
                 ..Applied::default()
@@ -433,15 +501,35 @@ impl ClientModel {
         }
     }
 
-    /// Takes the Server's refusal of the Session `prompt_id` asked for.
+    /// Takes the Server's refusal of the Session `attempt` for `prompt_id` asked for.
     pub(crate) fn take_creation_failure(
         &mut self,
+        attempt: CreationAttempt,
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
         error: String,
     ) -> Applied {
-        if !self.submissions.awaits_creation(prompt_id) {
+        if self.submissions.claim_waiting_for_remote(prompt_id) {
+            return Applied {
+                answered: true,
+                ..Applied::default()
+            };
+        }
+        if !self.submissions.awaits_creation(attempt, prompt_id) {
             return Applied::default();
+        }
+        let outlook = self.outlook.clone();
+        if outlook.remote_name().is_some()
+            && (is_remote_unreachable_code(code) || self.connection.is_unreachable(&outlook))
+            && self
+                .submissions
+                .catch_remote_beginning(&outlook, Some(prompt_id))
+        {
+            self.renew_transcript();
+            return Applied {
+                answered: true,
+                ..Applied::default()
+            };
         }
         Applied {
             answered: true,
@@ -560,7 +648,7 @@ impl ClientModel {
     /// Prompt it was.
     pub(crate) fn abandon_provisional_session(&mut self) -> Option<ProvisionalSession> {
         let abandoned = self.release_claim()?;
-        if abandoned.refused() {
+        if abandoned.refused() || matches!(abandoned.state(), ClaimState::WaitingForRemote { .. }) {
             self.drafts
                 .admission_failed(DraftKey::Landing, abandoned.prompt());
         }

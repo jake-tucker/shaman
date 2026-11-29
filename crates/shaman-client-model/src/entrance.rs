@@ -69,8 +69,8 @@ use crate::{
     notifications::NotificationChange,
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
     submission::{
-        CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
-        ProvisionalSession,
+        CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure,
+        Prepared, ProvisionalSession,
     },
     transcript::FoldStep,
     view::{PressedUnit, Unfolding},
@@ -188,8 +188,9 @@ pub enum ClientEvent {
         snapshot: Box<SessionSnapshot>,
         moment: Moment,
     },
-    /// The Server refused the Session `prompt_id` asked for.
+    /// The Server refused the Session creation `attempt` for `prompt_id`.
     SessionCreationFailed {
+        attempt: CreationAttempt,
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
         error: String,
@@ -486,7 +487,10 @@ pub enum ClientTransition {
         prompt_id: PromptId,
         request: PrepareCheckoutRequest,
     },
-    CreateSession(CreateSessionRequest),
+    CreateSession {
+        attempt: CreationAttempt,
+        request: CreateSessionRequest,
+    },
     PromotePrompt {
         session: SessionReference,
         prompt_id: PromptId,
@@ -569,6 +573,10 @@ pub struct Applied {
     /// Client's own Server, which every request goes through, was away and
     /// that Server now answers.
     pub reattach: Option<SessionReference>,
+    /// The hydrated open Session whose live stream should immediately
+    /// resubscribe (aborting any retry backoff) because its Remote just
+    /// answered again.
+    pub resubscribe: Option<SessionReference>,
     /// The problems a Server found in its configuration, where the event
     /// pushed Settings.
     pub diagnostics: Option<Vec<SettingsDiagnostic>>,
@@ -946,10 +954,11 @@ impl ClientModel {
                 }
             }
             ClientEvent::SessionCreationFailed {
+                attempt,
                 prompt_id,
                 code,
                 error,
-            } => self.take_creation_failure(prompt_id, code, error),
+            } => self.take_creation_failure(attempt, prompt_id, code, error),
             ClientEvent::LandingAgentSelectionConfirmed(selection) => {
                 Applied::selection(self.take_landing_confirmation(selection))
             }
@@ -1077,41 +1086,29 @@ impl ClientModel {
                 self.select_queued_prompt(step);
                 Applied::default()
             }
-            ReaderAct::PromoteSelectedPrompt => Applied::asking(
-                self.take_selected_to_promote()
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::PromotePrompt { session, prompt_id }
-                    }),
+            ReaderAct::PromoteSelectedPrompt => self
+                .apply_queued_prompt_act(Self::take_selected_to_promote, |session, prompt_id| {
+                    ClientTransition::PromotePrompt { session, prompt_id }
+                }),
+            ReaderAct::CancelSelectedPrompt => self
+                .apply_queued_prompt_act(Self::take_selected_to_cancel, |session, prompt_id| {
+                    ClientTransition::CancelPrompt { session, prompt_id }
+                }),
+            ReaderAct::EditSelectedPrompt => self
+                .apply_queued_prompt_act(Self::take_selected_to_edit, |session, prompt_id| {
+                    ClientTransition::CancelPrompt { session, prompt_id }
+                }),
+            ReaderAct::PromoteQueuedPrompt(prompt_id) => self.apply_queued_prompt_act(
+                |model| model.promote_queued_prompt(prompt_id),
+                |session, prompt_id| ClientTransition::PromotePrompt { session, prompt_id },
             ),
-            ReaderAct::CancelSelectedPrompt => Applied::asking(
-                self.take_selected_to_cancel()
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::CancelPrompt { session, prompt_id }
-                    }),
+            ReaderAct::CancelQueuedPrompt(prompt_id) => self.apply_queued_prompt_act(
+                |model| model.cancel_queued_prompt(prompt_id),
+                |session, prompt_id| ClientTransition::CancelPrompt { session, prompt_id },
             ),
-            ReaderAct::EditSelectedPrompt => Applied::asking(
-                self.take_selected_to_edit()
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::CancelPrompt { session, prompt_id }
-                    }),
-            ),
-            ReaderAct::PromoteQueuedPrompt(prompt_id) => Applied::asking(
-                self.promote_queued_prompt(prompt_id)
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::PromotePrompt { session, prompt_id }
-                    }),
-            ),
-            ReaderAct::CancelQueuedPrompt(prompt_id) => Applied::asking(
-                self.cancel_queued_prompt(prompt_id)
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::CancelPrompt { session, prompt_id }
-                    }),
-            ),
-            ReaderAct::EditQueuedPrompt(prompt_id) => Applied::asking(
-                self.edit_queued_prompt(prompt_id)
-                    .map_or(ClientTransition::Continue, |(session, prompt_id)| {
-                        ClientTransition::CancelPrompt { session, prompt_id }
-                    }),
+            ReaderAct::EditQueuedPrompt(prompt_id) => self.apply_queued_prompt_act(
+                |model| model.edit_queued_prompt(prompt_id),
+                |session, prompt_id| ClientTransition::CancelPrompt { session, prompt_id },
             ),
             ReaderAct::RequestInterrupt(moment) => {
                 self.request_interrupt(moment);
@@ -1179,7 +1176,11 @@ impl ClientModel {
                 destination,
             } => Applied::asking(self.move_session(session, destination)),
             ReaderAct::Settle { session, settled } => {
-                Applied::asking(ClientTransition::SettleSession { session, settled })
+                if self.refuse_origin_if_unreachable(&session.origin).is_some() {
+                    Applied::default()
+                } else {
+                    Applied::asking(ClientTransition::SettleSession { session, settled })
+                }
             }
             ReaderAct::OpenDiffSheet(activity_id) => Applied {
                 file_change_diffs: self.open_diff_sheet(activity_id).into_iter().collect(),
@@ -1264,7 +1265,7 @@ impl ClientModel {
                 ..Applied::default()
             },
             ReaderAct::StopSubagent(session) => {
-                if self.connection().is_unreachable(&session.origin) {
+                if self.refuse_origin_if_unreachable(&session.origin).is_some() {
                     Applied::default()
                 } else {
                     Applied::asking(ClientTransition::InterruptSession { session })
@@ -1281,6 +1282,23 @@ impl ClientModel {
                 Applied::default()
             }
         }
+    }
+
+    /// Refuses a queued-Prompt act when the open Session's Origin is an
+    /// Unreachable Remote, or runs `take` and builds its `ClientTransition`.
+    fn apply_queued_prompt_act(
+        &mut self,
+        take: impl FnOnce(&mut Self) -> Option<(SessionReference, PromptId)>,
+        build: impl FnOnce(SessionReference, PromptId) -> ClientTransition,
+    ) -> Applied {
+        if self.refuse_open_session_if_unreachable().is_some() {
+            return Applied::default();
+        }
+        Applied::asking(
+            take(self).map_or(ClientTransition::Continue, |(session, prompt_id)| {
+                build(session, prompt_id)
+            }),
+        )
     }
 
     /// Carries out a Semantic Command that acts on a Session, and does

@@ -333,8 +333,10 @@ mod tests {
         let mut model = fixtures::model();
         fixtures::write(&mut model, "begin here");
         let applied = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
-        let prompt_id = match applied.transition {
-            crate::entrance::ClientTransition::CreateSession(request) => request.prompt.id,
+        let (attempt, prompt_id) = match applied.transition {
+            crate::entrance::ClientTransition::CreateSession { attempt, request } => {
+                (attempt, request.prompt.id)
+            }
             other => panic!("expected a creation, got {other:?}"),
         };
         let working = model.working_indicator().expect("provisional indicator");
@@ -347,6 +349,7 @@ mod tests {
         fixtures::apply(
             &mut model,
             crate::entrance::ClientEvent::SessionCreationFailed {
+                attempt,
                 prompt_id,
                 code: None,
                 error: "no room".to_owned(),

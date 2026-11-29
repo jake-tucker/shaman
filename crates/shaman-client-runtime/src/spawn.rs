@@ -14,7 +14,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     session::AttachFailure,
-    submission::{PreparationAttempt, PreparationFailure},
+    submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -97,6 +97,7 @@ pub(crate) enum SubmissionResult {
     PromptDeliveryFailed {
         outlook: Outlook,
         session: Option<SessionReference>,
+        creation_attempt: Option<CreationAttempt>,
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
         error: String,
@@ -546,17 +547,25 @@ pub(crate) fn spawn_checkout_preparation(
 pub(crate) fn spawn_session_creation(
     commands: SessionCommands,
     outlook: Outlook,
+    attempt: CreationAttempt,
     request: CreateSessionRequest,
     arrivals: UnboundedSender<Arrival>,
-) {
+) -> JoinHandle<()> {
     let prompt_id = request.prompt.id;
-    spawn_prompt_delivery(outlook.clone(), None, prompt_id, arrivals, async move {
-        let created = commands.create_session(request).await?;
-        Ok(SubmissionResult::SessionCreated {
-            outlook,
-            snapshot: Box::new(created),
-        })
-    });
+    spawn_prompt_delivery(
+        outlook.clone(),
+        None,
+        Some(attempt),
+        prompt_id,
+        arrivals,
+        async move {
+            let created = commands.create_session(request).await?;
+            Ok(SubmissionResult::SessionCreated {
+                outlook,
+                snapshot: Box::new(created),
+            })
+        },
+    )
 }
 
 pub(crate) fn spawn_prompt_admission(
@@ -567,9 +576,10 @@ pub(crate) fn spawn_prompt_admission(
 ) {
     let prompt_id = request.prompt.id;
     let outlook = session.origin.clone();
-    spawn_prompt_delivery(
+    drop(spawn_prompt_delivery(
         outlook,
         Some(session.clone()),
+        None,
         prompt_id,
         arrivals,
         async move {
@@ -579,7 +589,7 @@ pub(crate) fn spawn_prompt_admission(
                 prompt_id: prompt.id,
             })
         },
-    );
+    ));
 }
 
 /// Delivers a Prompt, reporting any transport failure against `prompt_id` so
@@ -587,23 +597,25 @@ pub(crate) fn spawn_prompt_admission(
 fn spawn_prompt_delivery(
     outlook: Outlook,
     session: Option<SessionReference>,
+    creation_attempt: Option<CreationAttempt>,
     prompt_id: PromptId,
     arrivals: UnboundedSender<Arrival>,
     deliver: impl Future<Output = Result<SubmissionResult>> + Send + 'static,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = deliver.await.unwrap_or_else(|error| {
             let code = error.downcast_ref::<SessionError>().map(|error| error.code);
             SubmissionResult::PromptDeliveryFailed {
                 outlook,
                 session,
+                creation_attempt,
                 prompt_id,
                 code,
                 error: error.to_string(),
             }
         });
         let _ = arrivals.send(Arrival::Submission(result));
-    });
+    })
 }
 
 pub(crate) fn spawn_skill_catalog_operation(

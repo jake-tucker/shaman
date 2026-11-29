@@ -249,6 +249,7 @@ impl Window {
             // The window asks for no thumbnail and has no requests of its own.
             Event::Thumbnail { .. } | Event::Own(()) => return Vec::new(),
         };
+        let mut catalog_was_unreachable: Option<Outlook> = None;
         let event = match event {
             RuntimeEvent::Lifecycle(event) => return self.take_lifecycle(tx, event),
             RuntimeEvent::SessionStreamEnded => {
@@ -303,7 +304,10 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::WorkspaceListingFailed { request, error } => {
-                if request.outlook() == self.model.outlook() {
+                if request.outlook() == self.model.outlook()
+                    && (!self.model.connection().is_unreachable(request.outlook())
+                        || self.model.workspace_picker().is_loading())
+                {
                     self.model
                         .workspace_picker_mut()
                         .fail_listing(&request, error);
@@ -311,6 +315,13 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::DirectoryListed { listing_id, result } => {
+                let server = self.model.directory_browser().server().clone();
+                if result.is_err()
+                    && self.model.connection().is_unreachable(&server)
+                    && !self.model.directory_browser().rows().is_empty()
+                {
+                    return Vec::new();
+                }
                 let ask = self.model.directory_browser_mut().load(listing_id, result);
                 let field = self.model.directory_browser().field().to_owned();
                 if self.pickers.browser_path.text != field {
@@ -393,6 +404,9 @@ impl Window {
                 return asks;
             }
             RuntimeEvent::Catalog { origin, event } => {
+                if self.model.connection().is_unreachable(&origin) {
+                    catalog_was_unreachable = Some(origin.clone());
+                }
                 self.take_sidebar_catalog_event(&origin, &event);
                 RuntimeEvent::Catalog { origin, event }
             }
@@ -413,6 +427,7 @@ impl Window {
                 && !self.sidebar.search.focused
                 && !self.sidebar.choosing_scope
                 && self.sidebar.menu.is_none()
+                && self.sidebar.unreachable_menu.is_none()
             {
                 self.queue.focused = false;
                 self.composer.focused = true;
@@ -420,6 +435,16 @@ impl Window {
             }
         }
         let mut asks = owed::owed(applied);
+        if let Some(origin) = catalog_was_unreachable
+            && !self.model.connection().is_unreachable(&origin)
+        {
+            self.carry_on_pickers_after_recovery(&origin, &mut asks);
+            if self.resolution.take_deferred_remote_outlook(&origin)
+                && *self.model.outlook() == origin
+            {
+                asks.push(self.resolve_outlook_landing(origin));
+            }
+        }
         asks.extend(self.listing_asks());
         let after_origins = self.catalog_origins();
         if after_origins != before_origins
@@ -529,6 +554,15 @@ impl Window {
                 self.sidebar.menu = None;
             }
             if self
+                .sidebar
+                .unreachable_menu
+                .as_ref()
+                .is_some_and(|menu| menu.origin == origin)
+            {
+                self.sidebar.unreachable_menu = None;
+            }
+            self.resolution.remove_deferred_remote(&origin);
+            if self
                 .composing
                 .as_ref()
                 .is_some_and(|key| matches!(key, DraftKey::Session(r) if r.origin == origin))
@@ -561,6 +595,10 @@ impl Window {
             if let Some(menu) = &mut self.sidebar.menu {
                 renames.apply_reference(&mut menu.session);
             }
+            if let Some(menu) = &mut self.sidebar.unreachable_menu {
+                renames.apply_origin(&mut menu.origin);
+            }
+            self.resolution.rename_origins(&renames);
             if let Some(composing) = &mut self.composing {
                 renames.apply_draft_key(composing);
             }
@@ -762,6 +800,7 @@ impl Window {
         self.model.close_subagent_picker();
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
+        self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
         if *self.model.outlook() == outlook {
             return;
@@ -779,7 +818,11 @@ impl Window {
         let mut asks = vec![owed::turning(self.catalog_origins())];
         asks.extend(owed::owed(turned));
         asks.extend(self.listing_asks());
-        asks.push(self.resolve_outlook_landing(outlook));
+        if self.model.connection().is_unreachable(&outlook) {
+            self.resolution.defer_remote_outlook(outlook);
+        } else {
+            asks.push(self.resolve_outlook_landing(outlook));
+        }
         self.sync_diffs();
         self.reply(asks);
         self.show_draft();
@@ -870,10 +913,12 @@ impl Window {
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::OpenSession(session.clone(), now),
         ))));
-        if as_subagent {
-            asks.push(owed::opening_subagent(session));
-        } else {
-            asks.push(owed::opening(session));
+        if self.model.open().waiting_for_remote().is_none() {
+            if as_subagent {
+                asks.push(owed::opening_subagent(session));
+            } else {
+                asks.push(owed::opening(session));
+            }
         }
         asks.extend(self.listing_asks());
         self.sync_diffs();
@@ -961,6 +1006,15 @@ impl Window {
     /// draft it refuses stays, and the composer line says why. A refused Provisional Session is asked for again, with
     /// the same Prompt where nothing is typed.
     pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
+        let draft = self
+            .model
+            .drafts()
+            .text(&self.model.draft_in_view())
+            .to_owned();
+        if self.model.refuse_slash_if_unreachable(&draft).is_some() {
+            self.show_draft();
+            return;
+        }
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
             landing: self.model.landing_place(self.resolving_workspace_name()),
@@ -984,6 +1038,7 @@ impl Window {
         }
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
+        self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
         self.sidebar.search.focused = false;
         self.leave_aside();

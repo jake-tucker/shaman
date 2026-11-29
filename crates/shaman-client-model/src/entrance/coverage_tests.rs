@@ -121,6 +121,7 @@ fn a_creation_refusal_not_awaited_leaves_a_standing_claim_and_its_drawing_alone(
     let applied = apply(
         &mut model,
         ClientEvent::SessionCreationFailed {
+            attempt: crate::submission::CreationAttempt::from_count(999),
             prompt_id: PromptId::new(),
             code: None,
             error: "someone else's".to_owned(),

@@ -283,6 +283,10 @@ pub enum RuntimeRequest {
     /// Subscribe to the open Session's stream again, unless an attempt is
     /// already in flight.
     Subscribe(SessionReference),
+    /// Immediately replace any backed-off subscription attempt for the open
+    /// Session's stream with a fresh subscription, as when its Remote answers
+    /// again.
+    Resubscribe(SessionReference),
     /// Attach `reference`, superseding any attach in flight, and answer with
     /// [`crate::RuntimeEvent::SessionAttached`] or
     /// [`crate::RuntimeEvent::SessionAttachFailed`].

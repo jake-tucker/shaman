@@ -10,7 +10,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     session::AttachFailure,
-    submission::{PreparationAttempt, PreparationFailure},
+    submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -139,6 +139,7 @@ pub enum RuntimeEvent {
     /// subscribed to where the Client, having taken it, has it open.
     SessionCreated(Box<SessionSnapshot>),
     SessionCreationFailed {
+        attempt: CreationAttempt,
         prompt_id: PromptId,
         code: Option<SessionErrorCode>,
         error: String,

@@ -168,7 +168,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         })
         .child(auto_grow(field, LINES.0, LINES.1))
         .child(foot);
-    col()
+    let mut foot_col = col()
         .key("composer-foot")
         .w_full()
         .min_w(0.0)
@@ -177,9 +177,11 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
             if within {
                 window.surface_entered_from_view(FocusedSurface::Main);
             }
-        })
-        .child(line(window, kit))
-        .child(boxed)
+        });
+    if let Some(unreachable) = crate::unreachable::composer_banner(window, kit) {
+        foot_col = foot_col.child(unreachable);
+    }
+    foot_col.child(line(window, kit)).child(boxed)
 }
 
 /// The composer line, which says a refusal, a dismissed Intervention's way back, and what else the model has to say

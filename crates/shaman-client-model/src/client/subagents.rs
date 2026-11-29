@@ -260,13 +260,18 @@ impl ClientModel {
                 || self.has_pending_questionnaire()
                 || entry.is_some_and(|e| !e.unanswered && e.needs_intervention));
 
+        let unreachable = self.open_session_unreachable_remote().is_some();
         let standing = if needs_intervention {
             SubagentBarStanding::NeedsIntervention
         } else if working {
             SubagentBarStanding::Working {
-                since: snapshot
-                    .working_since()
-                    .or_else(|| entry.and_then(|e| e.working_since)),
+                since: (!unreachable)
+                    .then(|| {
+                        snapshot
+                            .working_since()
+                            .or_else(|| entry.and_then(|e| e.working_since))
+                    })
+                    .flatten(),
             }
         } else if monitoring {
             SubagentBarStanding::Monitoring
@@ -278,11 +283,12 @@ impl ClientModel {
             }
         };
 
-        let can_stop = working
-            && self.open_session_unreachable_remote().is_none()
+        let offers_stop = working
             && self
                 .subagent_tree
                 .can_stop_entry(open, Some(open), Some(snapshot));
+        let can_stop = offers_stop && !unreachable;
+        let stop_disabled = offers_stop && unreachable;
 
         Some(SubagentBarReading {
             marker,
@@ -291,6 +297,7 @@ impl ClientModel {
             standing,
             has_working_subagents: self.has_working_subagents_for_picker(),
             can_stop,
+            stop_disabled,
             parent,
         })
     }
@@ -320,12 +327,13 @@ impl ClientModel {
                     .into_iter()
                     .map(|item| {
                         let unreachable = self.connection.is_unreachable(&item.reference.origin);
-                        let stoppable = !unreachable
-                            && self.subagent_tree.can_stop_entry(
-                                &item.reference,
-                                Some(open),
-                                snapshot,
-                            );
+                        let offers_stop = self.subagent_tree.can_stop_entry(
+                            &item.reference,
+                            Some(open),
+                            snapshot,
+                        );
+                        let stoppable = offers_stop && !unreachable;
+                        let stop_disabled = offers_stop && unreachable;
                         let kind = match item.node {
                             TreeNode::Subagent(entry) => {
                                 let needs_intervention = !unreachable
@@ -346,6 +354,7 @@ impl ClientModel {
                                     model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
                                     needs_intervention,
                                     stoppable,
+                                    stop_disabled,
                                 }
                             }
                             TreeNode::Session(session) => {
@@ -380,6 +389,7 @@ impl ClientModel {
                                     needs_intervention: !unreachable && session.needs_intervention,
                                     subsession: session.subsession,
                                     stoppable,
+                                    stop_disabled,
                                 }
                             }
                         };
@@ -408,13 +418,12 @@ impl ClientModel {
             .enumerate()
             .map(|(index, entry)| {
                 let reference = SessionReference::new(open.origin.clone(), entry.session_id);
-                let stoppable = !unreachable
-                    && (entry.brokered
-                        || self.subagent_tree.can_stop_entry(
-                            &reference,
-                            Some(open),
-                            Some(snapshot),
-                        ));
+                let offers_stop = entry.brokered
+                    || self
+                        .subagent_tree
+                        .can_stop_entry(&reference, Some(open), Some(snapshot));
+                let stoppable = offers_stop && !unreachable;
+                let stop_disabled = offers_stop && unreachable;
                 SubagentPickerRow {
                     session: reference,
                     continues: Vec::new(),
@@ -427,6 +436,7 @@ impl ClientModel {
                             && !unreachable
                             && (entry.pending_approvals > 0 || entry.pending_questionnaires > 0),
                         stoppable,
+                        stop_disabled,
                     },
                 }
             })
@@ -485,6 +495,13 @@ impl ClientModel {
         if self.connection.is_unreachable(&target.origin) {
             return false;
         }
+        self.entry_offers_stop(target)
+    }
+
+    /// Whether `target` structurally offers a Stop button (ignoring whether its
+    /// Remote is currently Unreachable, so the button can stand disabled where
+    /// it stands while Unreachable).
+    pub fn entry_offers_stop(&self, target: &SessionReference) -> bool {
         self.subagent_tree
             .can_stop_entry(target, self.open.reference(), self.open.snapshot())
     }

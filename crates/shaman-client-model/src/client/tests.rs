@@ -1473,3 +1473,265 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
         "replacing the local Server under a Remote Outlook must clear both listed and unlisted local working Sessions"
     );
 }
+
+#[test]
+fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on_recovery() {
+    use crate::commands::SemanticCommandId;
+    use crate::entrance::ClientTransition;
+    use crate::keys::ComposerAct;
+    use shaman_protocol::PromptDelivery;
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    studio_recovering(&mut model);
+    assert!(
+        model.unreachable_remote().is_none(),
+        "still inside 1s grace"
+    );
+
+    // Composer button is disabled Send even on Landing toward an Unreachable Remote.
+    let button = model.composer_button(false);
+    assert_eq!(button.act, ComposerAct::Send);
+    assert!(!button.enabled);
+
+    // Submitting a Prompt inside grace keeps the draft, sends nothing, and reveals the line at once.
+    crate::fixtures::write(&mut model, "keep this draft");
+    let applied = crate::fixtures::submit(&mut model, PromptDelivery::Steer);
+    assert_eq!(applied.transition, ClientTransition::Continue);
+    assert!(model.provisional().is_none());
+    assert_eq!(
+        model.drafts().text(&model.draft_in_view()),
+        "keep this draft"
+    );
+    assert_eq!(
+        model.unreachable_remote().map(|remote| remote.name),
+        Some("studio"),
+        "refused submit inside grace immediately reveals the standing line"
+    );
+
+    // Refusing an Origin-reaching command sets the refusal on the composer line, and recovery clears it silently.
+    let refusal = model
+        .refuse_command_if_unreachable(SemanticCommandId::WorkspaceList)
+        .expect("WorkspaceList reaches Origin");
+    assert_eq!(
+        refusal,
+        "studio is unreachable; this waits until it answers"
+    );
+    assert_eq!(model.composer_line(), Some(refusal.as_str()));
+
+    studio_catalog(&mut model, ManagedEvent::RemoteRecovered);
+    assert!(model.unreachable_remote().is_none());
+    assert_eq!(
+        model.composer_line(),
+        None,
+        "unreachable refusal clears silently when studio answers"
+    );
+}
+
+#[test]
+fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automatically_once() {
+    use crate::entrance::{ClientEvent, ClientTransition, ReaderAct};
+    use crate::submission::{ClaimState, creation_stopped_answering};
+    use shaman_protocol::{PromptDelivery, Remote, RemoteStatus, SessionErrorCode};
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                name: "studio".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    crate::fixtures::act(&mut model, ReaderAct::TurnOutlook(studio_origin()));
+    crate::fixtures::write(&mut model, "Begin on studio");
+    let submitted = crate::fixtures::submit(&mut model, PromptDelivery::Steer);
+    let (first_attempt, first_request) = match submitted.transition {
+        ClientTransition::CreateSession { attempt, request } => (attempt, request),
+        other => panic!("expected CreateSession, got {other:?}"),
+    };
+    assert!(first_request.session_id.is_some());
+
+    // Remote stops answering while creation is in flight.
+    studio_recovering(&mut model);
+    let claim = model.provisional().expect("Provisional Session stays");
+    assert_eq!(
+        claim.state(),
+        &ClaimState::WaitingForRemote {
+            remote: "studio".to_owned(),
+            auto_retried: false,
+        }
+    );
+    assert_eq!(
+        creation_stopped_answering(claim.waiting_for_remote().unwrap()),
+        "studio stopped answering before this session began."
+    );
+    assert!(!claim.can_manual_retry());
+    assert!(model.working_indicator().is_none());
+
+    // Late HTTP failure for the same creation leaves WaitingForRemote intact.
+    crate::fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt: first_attempt,
+            prompt_id: first_request.prompt.id,
+            code: Some(SessionErrorCode::PairingConnectionFailed),
+            error: "connection reset".to_owned(),
+        },
+    );
+    assert_eq!(
+        model.provisional().unwrap().waiting_for_remote(),
+        Some("studio")
+    );
+
+    // Renaming studio while waiting updates the waiting Remote's name in place.
+    crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                name: "desk".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.provisional().unwrap().waiting_for_remote(),
+        Some("desk")
+    );
+
+    // First recovery: Client automatically asks the exact same CreateSession again once.
+    let recovered = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: Outlook::Remote("desk".to_owned()),
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    let (retried_attempt, retried_request) = match recovered.transition {
+        ClientTransition::CreateSession { attempt, request } => (attempt, request),
+        other => panic!("expected automatic CreateSession retry, got {other:?}"),
+    };
+    assert_ne!(
+        retried_attempt, first_attempt,
+        "auto-retry allocates a distinct CreationAttempt"
+    );
+    assert_eq!(retried_request.session_id, first_request.session_id);
+    assert_eq!(retried_request.prompt.id, first_request.prompt.id);
+    assert!(model.provisional().unwrap().auto_retried());
+
+    // A delayed failure from attempt #1 arriving while auto-retry attempt #2 is in flight
+    // must be ignored rather than aborting or reverting attempt #2.
+    let stale = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt: first_attempt,
+            prompt_id: first_request.prompt.id,
+            code: Some(SessionErrorCode::PairingOutcomeUnknown),
+            error: "stale failure from attempt 1".to_owned(),
+        },
+    );
+    assert!(!stale.answered, "stale failure from attempt #1 is ignored");
+    assert!(
+        matches!(
+            model.provisional().unwrap().state(),
+            ClaimState::Claimed { .. }
+        ),
+        "auto-retry attempt #2 remains active in Claimed state"
+    );
+    assert_eq!(
+        model.current_creation_attempt(),
+        Some(retried_attempt),
+        "attempt #2 stays the awaited creation attempt"
+    );
+
+    // Second interruption during the automatic retry: stays WaitingForRemote with auto_retried = true,
+    // and recovering a second time does NOT auto-retry again (manual Try again becomes available).
+    crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: Outlook::Remote("desk".to_owned()),
+            event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(1),
+                unreachable: None,
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.provisional().unwrap().state(),
+        &ClaimState::WaitingForRemote {
+            remote: "desk".to_owned(),
+            auto_retried: true,
+        }
+    );
+    let second_recovery = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: Outlook::Remote("desk".to_owned()),
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        second_recovery.transition,
+        ClientTransition::Continue,
+        "Client asks again by itself only once"
+    );
+    assert!(model.provisional().unwrap().can_manual_retry());
+    let manual = crate::fixtures::act(
+        &mut model,
+        ReaderAct::RetryClaim {
+            landing: crate::fixtures::landing(),
+        },
+    );
+    assert!(matches!(
+        manual.transition,
+        ClientTransition::CreateSession { .. }
+    ));
+}
+
+#[test]
+fn hydrated_open_remote_session_requests_resubscribe_when_its_remote_answers() {
+    use crate::entrance::{ClientEvent, ReaderAct};
+
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(&mut model, ReaderAct::TurnOutlook(studio_origin()));
+    let session = snapshot();
+    let reference = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
+    crate::fixtures::apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session),
+            moment: crate::fixtures::moment(),
+        },
+    );
+
+    studio_recovering(&mut model);
+    let recovered = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: studio_origin(),
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(recovered.resubscribe, Some(reference));
+}

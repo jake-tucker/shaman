@@ -128,7 +128,7 @@ fn queued_prompts_a_stopped_server_withdrew_come_back_in_the_order_admitted() {
     assert!(
         !matches!(
             applied.transition,
-            ClientTransition::AdmitPrompt { .. } | ClientTransition::CreateSession(_)
+            ClientTransition::AdmitPrompt { .. } | ClientTransition::CreateSession { .. }
         ),
         "none is sent again by itself: {:?}",
         applied.transition
@@ -405,7 +405,7 @@ fn a_sessions_first_prompt_a_stop_withdrew_comes_back_to_its_composer() {
     let mut model = crate::fixtures::model();
     write(&mut model, "Begin here");
     let request = match submit(&mut model, PromptDelivery::Steer).transition {
-        ClientTransition::CreateSession(request) => request,
+        ClientTransition::CreateSession { request, .. } => request,
         other => panic!("expected a creation, got {other:?}"),
     };
     let made = holding(
@@ -582,7 +582,7 @@ fn a_first_prompt_the_new_server_keeps_to_deliver_is_not_given_back() {
     first_answer(&mut model);
     write(&mut model, "Begin here");
     let request = match submit(&mut model, PromptDelivery::Steer).transition {
-        ClientTransition::CreateSession(request) => request,
+        ClientTransition::CreateSession { request, .. } => request,
         other => panic!("expected a creation, got {other:?}"),
     };
     let made = holding(
@@ -982,7 +982,7 @@ fn a_session_created_detached_after_a_loss_is_judged_from_its_creation() {
     lose_local_server(&mut model);
     write(&mut model, "Begin");
     let request = match submit(&mut model, PromptDelivery::Steer).transition {
-        ClientTransition::CreateSession(request) => request,
+        ClientTransition::CreateSession { request, .. } => request,
         other => panic!("expected a creation, got {other:?}"),
     };
     crate::fixtures::open_landing(&mut model);

@@ -62,6 +62,29 @@ impl PreparationAttempt {
     }
 }
 
+/// One spawned creation of a Session, distinct from the stable Prompt identity
+/// so a delayed failure from an earlier attempt cannot abort a retry. It is a
+/// count of the attempts this Client has made, never reused while it runs.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CreationAttempt(u64);
+
+impl CreationAttempt {
+    pub(crate) fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The attempt a Client carried as this count.
+    pub const fn from_count(count: u64) -> Self {
+        Self(count)
+    }
+
+    /// The count a Client carries the attempt as.
+    pub const fn count(self) -> u64 {
+        self.0
+    }
+}
+
 /// Where the Landing stands as a Prompt is submitted from it: what the
 /// Provisional Session it begins draws its location from, and what a Session
 /// begun from it is asked for. The Landing's location stays the Client's
@@ -99,6 +122,9 @@ pub struct ProvisionalSession {
     prepared: Option<Prepared>,
     state: ClaimState,
     phase: ProvisionalSessionPhase,
+    /// Whether the Client has already automatically retried this beginning once
+    /// after its Remote stopped answering.
+    auto_retried: bool,
 }
 
 /// Where a Provisional Session's claim is, which is one reading rather than
@@ -113,6 +139,13 @@ pub enum ClaimState {
     /// Refused by the Server, the reason standing where the Working Indicator
     /// was until the reader retries.
     Refused { error: String },
+    /// The Remote stopped answering before the Session began: the Provisional
+    /// Session keeps the view with its row reading
+    /// `"<remote> stopped answering before this session began."` and `"Try again"`
+    /// disabled while the Remote is Unreachable. When the Remote answers, the
+    /// Client asks again by itself once (`auto_retried == false`); a second
+    /// interruption leaves manual `"Try again"` enabled once the Remote answers.
+    WaitingForRemote { remote: String, auto_retried: bool },
 }
 
 /// What a Provisional Session whose creation its Server refused says where
@@ -120,6 +153,12 @@ pub enum ClaimState {
 /// says after it how to retry in its own keys.
 pub fn creation_refused(error: &str) -> String {
     format!("Could not create session: {error}")
+}
+
+/// What a Provisional Session says where its Working Indicator was when its
+/// Remote `remote` stopped answering before the Session began.
+pub fn creation_stopped_answering(remote: &str) -> String {
+    format!("{remote} stopped answering before this session began.")
 }
 
 /// What a Provisional Session that is still claimed waits on.
@@ -162,6 +201,35 @@ impl ProvisionalSession {
     /// Whether the Server refused the Session claimed.
     pub fn refused(&self) -> bool {
         matches!(self.state, ClaimState::Refused { .. })
+    }
+
+    /// Whether the claim is waiting because its Remote stopped answering before
+    /// the Session began.
+    pub fn waiting_for_remote(&self) -> Option<&str> {
+        match &self.state {
+            ClaimState::WaitingForRemote { remote, .. } => Some(remote.as_str()),
+            ClaimState::Claimed { .. } | ClaimState::Refused { .. } => None,
+        }
+    }
+
+    /// Whether this Provisional Session can be manually retried right now when
+    /// its Origin is answering (`Refused`, or `WaitingForRemote` after the one
+    /// automatic retry has already been spent).
+    pub fn can_manual_retry(&self) -> bool {
+        matches!(
+            self.state,
+            ClaimState::Refused { .. }
+                | ClaimState::WaitingForRemote {
+                    auto_retried: true,
+                    ..
+                }
+        )
+    }
+
+    /// Whether the Client has already asked this Remote beginning again once
+    /// automatically.
+    pub const fn auto_retried(&self) -> bool {
+        self.auto_retried
     }
 
     /// Whether the reader confirmed an interrupt the claim holds until its
@@ -220,6 +288,7 @@ pub(crate) struct PendingSubmission {
 /// second Session.
 #[derive(Clone, Debug)]
 struct CreationAsked {
+    attempt: CreationAttempt,
     request: CreateSessionRequest,
     /// The Server asked.
     origin: Outlook,
@@ -240,6 +309,40 @@ struct PreparationAsked {
     /// Whether the attempt failed as its Server went away, so that it is
     /// asked again once that Server answers rather than given up.
     interrupted: bool,
+}
+
+/// A Remote beginning caught on its way when its Remote stopped answering,
+/// remembered so the Client can ask the exact same beginning again by itself
+/// once when the Remote answers.
+#[derive(Clone, Debug)]
+enum RemoteRetryRequest {
+    CreateSession(CreateSessionRequest),
+    PrepareCheckout {
+        prompt_id: PromptId,
+        request: PrepareCheckoutRequest,
+    },
+}
+
+/// What a caught Remote beginning asks when it is retried automatically once.
+#[derive(Clone, Debug)]
+pub(crate) enum RemoteRetryAsk {
+    CreateSession {
+        attempt: CreationAttempt,
+        request: CreateSessionRequest,
+    },
+    PrepareCheckout {
+        attempt: PreparationAttempt,
+        prompt_id: PromptId,
+        request: PrepareCheckoutRequest,
+    },
+}
+
+/// The saved Remote beginning held until its Remote answers again.
+#[derive(Clone, Debug)]
+struct PendingRemoteRetry {
+    origin: Outlook,
+    prompt: InitialPrompt,
+    request: RemoteRetryRequest,
 }
 
 /// A Prompt refused on its way, waiting to be found admitted after all.
@@ -418,8 +521,14 @@ pub(crate) struct Submissions {
     /// main view. It stands in place of a route rather than beside one: the
     /// route is what a Server has confirmed, and nothing here has been.
     provisional: Option<ProvisionalSession>,
+    /// A Remote beginning caught on its way when its Remote stopped answering,
+    /// kept until the Remote answers once (or the claim is left).
+    pending_remote_retry: Option<PendingRemoteRetry>,
     /// What the composer line says.
     composer_line: Option<String>,
+    /// Whether `composer_line` currently holds a refusal for an Unreachable
+    /// Remote, so it clears automatically and silently when that Remote answers.
+    composer_line_is_unreachable: bool,
 }
 
 impl Submissions {
@@ -429,14 +538,29 @@ impl Submissions {
 
     pub(crate) fn say(&mut self, text: impl Into<String>) {
         self.composer_line = Some(text.into());
+        self.composer_line_is_unreachable = false;
+    }
+
+    pub(crate) fn say_unreachable(&mut self, text: impl Into<String>) {
+        self.composer_line = Some(text.into());
+        self.composer_line_is_unreachable = true;
+    }
+
+    pub(crate) fn clear_unreachable_line(&mut self) {
+        if self.composer_line_is_unreachable {
+            self.composer_line = None;
+            self.composer_line_is_unreachable = false;
+        }
     }
 
     pub(crate) fn set_line(&mut self, text: Option<String>) {
         self.composer_line = text;
+        self.composer_line_is_unreachable = false;
     }
 
     pub(crate) fn clear_line(&mut self) {
         self.composer_line = None;
+        self.composer_line_is_unreachable = false;
     }
 
     pub(crate) fn provisional(&self) -> Option<&ProvisionalSession> {
@@ -477,9 +601,22 @@ impl Submissions {
         })
     }
 
-    pub(crate) fn awaits_creation(&self, prompt_id: PromptId) -> bool {
+    /// The creation attempt currently in flight, if any.
+    pub(crate) fn current_creation_attempt(&self) -> Option<CreationAttempt> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.creation.as_ref())
+            .map(|asked| asked.attempt)
+    }
+
+    pub(crate) fn awaits_creation(&self, attempt: CreationAttempt, prompt_id: PromptId) -> bool {
         self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id && pending.target == SubmissionTarget::CreateSession
+            pending.prompt.id == prompt_id
+                && pending.target == SubmissionTarget::CreateSession
+                && pending
+                    .creation
+                    .as_ref()
+                    .is_some_and(|asked| asked.attempt == attempt)
         })
     }
 
@@ -488,7 +625,9 @@ impl Submissions {
         attempt: PreparationAttempt,
         prompt_id: PromptId,
     ) -> bool {
-        self.awaits_creation(prompt_id) && self.awaits_preparation(attempt, prompt_id)
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.prompt.id == prompt_id && pending.target == SubmissionTarget::CreateSession
+        }) && self.awaits_preparation(attempt, prompt_id)
     }
 
     pub(crate) fn awaits_admission(&self, session: &SessionReference, prompt_id: PromptId) -> bool {
@@ -519,25 +658,27 @@ impl Submissions {
         });
     }
 
-    /// The Prompt on its way asks for the Session `request` asks for, and
-    /// answers that request to ask.
+    /// The Prompt on its way asks for the Session `request` asks for, numbered
+    /// as a fresh creation attempt, and answers both to ask.
     pub(crate) fn ask_creation(
         &mut self,
         request: CreateSessionRequest,
         origin: &Outlook,
-    ) -> CreateSessionRequest {
+    ) -> (CreationAttempt, CreateSessionRequest) {
+        let attempt = CreationAttempt::fresh();
         if let Some(pending) = self
             .pending
             .as_mut()
             .filter(|pending| pending.prompt.id == request.prompt.id)
         {
             pending.creation = Some(CreationAsked {
+                attempt,
                 request: request.clone(),
                 origin: origin.clone(),
                 cut_off: false,
             });
         }
-        request
+        (attempt, request)
     }
 
     /// The run that asked for the Session the Prompt on its way asked for
@@ -558,19 +699,21 @@ impl Submissions {
     }
 
     /// The Session the Prompt on its way asked for of `outlook`, cut off as
-    /// the run that asked it ended, to ask again now that its Server answers.
+    /// the run that asked it ended, to ask again as a fresh attempt now that
+    /// its Server answers.
     pub(crate) fn ask_cut_off_creation_again(
         &mut self,
         outlook: &Outlook,
-    ) -> Option<CreateSessionRequest> {
+    ) -> Option<(CreationAttempt, CreateSessionRequest)> {
         let asked = self
             .pending
             .as_mut()?
             .creation
             .as_mut()
             .filter(|asked| asked.cut_off && asked.origin == *outlook)?;
+        asked.attempt = CreationAttempt::fresh();
         asked.cut_off = false;
-        Some(asked.request.clone())
+        Some((asked.attempt, asked.request.clone()))
     }
 
     /// The Prompt on its way waits on the preparation `attempt`, asked of
@@ -637,6 +780,7 @@ impl Submissions {
     /// Claims a Provisional Session for `prompt`, preparing its Worktree
     /// first where `preparing`.
     pub(crate) fn claim(&mut self, prompt: InitialPrompt, preparing: bool) {
+        self.pending_remote_retry = None;
         self.provisional = Some(ProvisionalSession {
             session_id: SessionId::new(),
             prompt,
@@ -649,11 +793,13 @@ impl Submissions {
             state: ClaimState::Claimed {
                 interrupt_intent: false,
             },
+            auto_retried: false,
         });
     }
 
     /// Claims the refused Session again, for `prompt`.
     pub(crate) fn reclaim(&mut self, prompt: InitialPrompt) {
+        self.pending_remote_retry = None;
         let claim = self
             .provisional
             .as_mut()
@@ -662,6 +808,130 @@ impl Submissions {
         claim.state = ClaimState::Claimed {
             interrupt_intent: false,
         };
+    }
+
+    /// Catches a Provisional Session's in-flight beginning toward `origin` when
+    /// that Remote stops answering. Keeps the Provisional Session in view with
+    /// `"<remote> stopped answering before this session began."` and saves the
+    /// original request to ask again automatically once when `origin` answers.
+    /// Returns whether a claim was caught.
+    pub(crate) fn catch_remote_beginning(
+        &mut self,
+        origin: &Outlook,
+        prompt_id: Option<PromptId>,
+    ) -> bool {
+        let Some(remote) = origin.remote_name().map(str::to_owned) else {
+            return false;
+        };
+        let Some(claim) = self.provisional.as_ref() else {
+            return false;
+        };
+        if let Some(pid) = prompt_id
+            && claim.prompt.id != pid
+        {
+            return false;
+        }
+        // Already caught for this claim (e.g. Recovering arrived before the HTTP error): leave intact.
+        if matches!(claim.state, ClaimState::WaitingForRemote { .. }) {
+            return true;
+        }
+        let matches_pending = self.pending.as_ref().is_some_and(|pending| {
+            pending.target == SubmissionTarget::CreateSession
+                && pending.prompt.id == claim.prompt.id
+                && (pending
+                    .creation
+                    .as_ref()
+                    .is_some_and(|asked| asked.origin == *origin)
+                    || pending
+                        .preparation
+                        .as_ref()
+                        .is_some_and(|asked| asked.origin == *origin))
+        });
+        if !matches_pending {
+            return false;
+        }
+        let pending = self.pending.take().expect("pending creation just matched");
+        let retry_request = if let Some(asked) = pending.creation {
+            Some(RemoteRetryRequest::CreateSession(asked.request))
+        } else {
+            pending
+                .preparation
+                .map(|asked| RemoteRetryRequest::PrepareCheckout {
+                    prompt_id: pending.prompt.id,
+                    request: asked.request,
+                })
+        };
+        let claim = self.provisional.as_mut().expect("provisional claim exists");
+        let auto_retried = claim.auto_retried;
+        claim.state = ClaimState::WaitingForRemote {
+            remote,
+            auto_retried,
+        };
+        self.pending_remote_retry =
+            (!auto_retried)
+                .then_some(retry_request)
+                .flatten()
+                .map(|request| PendingRemoteRetry {
+                    origin: origin.clone(),
+                    prompt: pending.prompt,
+                    request,
+                });
+        true
+    }
+
+    /// Whether `prompt_id` belongs to a Provisional Session already waiting for
+    /// its Remote to answer (so a late HTTP failure is ignored cleanly).
+    pub(crate) fn claim_waiting_for_remote(&self, prompt_id: PromptId) -> bool {
+        self.provisional.as_ref().is_some_and(|claim| {
+            claim.prompt.id == prompt_id
+                && matches!(claim.state, ClaimState::WaitingForRemote { .. })
+        })
+    }
+
+    /// Asks the caught Remote beginning on `origin` again automatically, once,
+    /// now that `origin` answers again. Returns the request to send (and
+    /// restores the claim to `Claimed` with `auto_retried = true`), or `None`
+    /// if no automatic retry is owed.
+    pub(crate) fn take_remote_beginning_retry(
+        &mut self,
+        origin: &Outlook,
+    ) -> Option<RemoteRetryAsk> {
+        let owed = self
+            .pending_remote_retry
+            .as_ref()
+            .is_some_and(|retry| retry.origin == *origin)
+            && self.provisional.as_ref().is_some_and(|claim| {
+                !claim.auto_retried && matches!(claim.state, ClaimState::WaitingForRemote { .. })
+            });
+        if !owed {
+            return None;
+        }
+        let saved = self.pending_remote_retry.take()?;
+        let claim = self.provisional.as_mut()?;
+        claim.auto_retried = true;
+        claim.state = ClaimState::Claimed {
+            interrupt_intent: false,
+        };
+        self.send(
+            DraftKey::Landing,
+            SubmissionTarget::CreateSession,
+            saved.prompt.clone(),
+        );
+        match saved.request {
+            RemoteRetryRequest::CreateSession(request) => {
+                let (attempt, request) = self.ask_creation(request, &saved.origin);
+                Some(RemoteRetryAsk::CreateSession { attempt, request })
+            }
+            RemoteRetryRequest::PrepareCheckout { prompt_id, request } => {
+                let attempt = PreparationAttempt::fresh();
+                self.await_preparation(attempt, request.clone(), saved.origin);
+                Some(RemoteRetryAsk::PrepareCheckout {
+                    attempt,
+                    prompt_id,
+                    request,
+                })
+            }
+        }
     }
 
     /// The Worktree prepared for `prepared.id` is the claim's, and the
@@ -747,6 +1017,7 @@ impl Submissions {
     }
 
     pub(crate) fn release_claim(&mut self) -> Option<ProvisionalSession> {
+        self.pending_remote_retry = None;
         self.provisional.take()
     }
 
@@ -761,7 +1032,10 @@ impl Submissions {
             return None;
         }
         let claim = self.provisional.take()?;
-        if self.awaits_creation(claim.prompt.id) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.prompt.id == claim.prompt.id
+                && pending.target == SubmissionTarget::CreateSession
+        }) {
             self.pending = None;
         }
         self.clear_line();
@@ -1301,6 +1575,18 @@ impl Submissions {
             if let Some(preparation) = &mut pending.preparation {
                 renames.apply_origin(&mut preparation.origin);
             }
+            if let Some(creation) = &mut pending.creation {
+                renames.apply_origin(&mut creation.origin);
+            }
+        }
+        if let Some(retry) = &mut self.pending_remote_retry {
+            renames.apply_origin(&mut retry.origin);
+        }
+        if let Some(claim) = &mut self.provisional
+            && let ClaimState::WaitingForRemote { remote, .. } = &mut claim.state
+            && let Some(renamed) = renames.renamed_name(remote)
+        {
+            *remote = renamed.to_owned();
         }
         for failed in self.failed.values_mut() {
             renames.apply_draft_key(&mut failed.source);

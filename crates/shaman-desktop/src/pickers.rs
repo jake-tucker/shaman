@@ -88,6 +88,7 @@ pub(super) struct DialogFrame<'a> {
     pub(super) platform: Platform,
     pub(super) title: &'a str,
     pub(super) outlook: Option<&'a str>,
+    pub(super) banner: Option<El>,
     pub(super) height: Option<f32>,
     pub(super) dismiss_disabled: bool,
     pub(super) dismiss: fn(&mut Window),
@@ -177,7 +178,7 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
         panel = panel.h(height);
         body = body.grow(1.0);
     }
-    panel = panel.child(header).child(body);
+    panel = panel.child(header).children(frame.banner).child(body);
     if let Some(footer) = frame.footer {
         panel = panel.child(footer);
     }
@@ -256,19 +257,95 @@ impl Window {
             || self.model.directory_browser().is_open()
     }
 
-    /// Refuses an action bound for an Unreachable Remote, saying why on the composer line.
+    /// Refuses an action bound for an Unreachable Remote, saying why on the composer line and revealing the standing
+    /// unreachable line immediately if still inside its 1-second grace.
     fn refuse_if_unreachable(&mut self) -> bool {
-        let outlook = self.model.outlook();
-        if !self.model.connection().is_unreachable(outlook) {
+        self.refuse_outlook_if_unreachable()
+    }
+
+    /// Refuses a choosing or mutating action inside an already-open picker dialog while its Remote is Unreachable.
+    /// Ends any remaining 1-second grace so the dialog's own unreachable notice shows at once, leaving the dialog open
+    /// and its rows intact.
+    pub(super) fn refuse_dialog_act_if_unreachable(&mut self) -> bool {
+        let outlook = self.model.outlook().clone();
+        if !self.model.connection().is_unreachable(&outlook) {
             return false;
         }
-        let Some(remote) = outlook.remote_name() else {
-            return false;
-        };
-        self.model.say(format!(
-            "{remote} is unreachable; this waits until it answers"
-        ));
+        self.model.present_recovery_now(&outlook);
         true
+    }
+
+    /// Carries on any open picker dialog for `origin` once `origin` answers again: re-fetches listings that failed
+    /// or stalled while `origin` was Unreachable, leaving already-loaded rows intact and newly re-enabled.
+    pub(crate) fn carry_on_pickers_after_recovery(
+        &mut self,
+        origin: &shaman_protocol::Outlook,
+        asks: &mut Vec<Ask>,
+    ) {
+        if *origin != *self.model.outlook() {
+            return;
+        }
+        if self.model.workspace_picker().is_open()
+            && (self.model.workspace_picker().error().is_some()
+                || self.model.workspace_picker().is_loading())
+        {
+            let request = self
+                .model
+                .workspace_picker_mut()
+                .open(DestinationPurpose::Landing);
+            asks.push(Ask::Runtime(RuntimeRequest::ListWorkspaces(request)));
+        }
+        if self.model.worktree_picker().open
+            && (self.model.worktree_picker().error.is_some()
+                || self.model.worktree_picker().loading)
+        {
+            let landing = self.model.landing();
+            let request = ResolveWorkspaceRequest {
+                checkout_id: None,
+                remembered_execution_directory: None,
+                workspace_id: Some(landing.workspace().id.clone()),
+                base: None,
+                path: landing
+                    .execution_directory()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| landing.workspace().path.clone()),
+            };
+            let request_id = self
+                .resolution
+                .begin(WorkspaceResolutionSurface::WorktreeList);
+            self.model.worktree_picker_mut().error = None;
+            self.model.worktree_picker_mut().loading = true;
+            asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                outlook: origin.clone(),
+                surface: WorkspaceResolutionSurface::WorktreeList,
+                request_id,
+                request,
+            }));
+        }
+        if self.model.directory_browser().is_open()
+            && self.model.directory_browser().server() == origin
+            && (self.model.directory_browser().root_refusal().is_some()
+                || self.model.directory_browser().root_is_loading())
+        {
+            let root = self.model.directory_browser().root().to_path_buf();
+            let provenance = self
+                .model
+                .directory_browser()
+                .provenance()
+                .cloned()
+                .unwrap_or(DirectoryBrowserProvenance::Standalone(
+                    DestinationPurpose::Landing,
+                ));
+            let ask = self
+                .model
+                .directory_browser_mut()
+                .open(origin.clone(), root, provenance);
+            asks.push(Ask::Runtime(RuntimeRequest::ListDirectory {
+                outlook: origin.clone(),
+                listing_id: ask.listing_id,
+                request: ask.request,
+            }));
+        }
     }
 
     /// Closes every picker dialog and returns the keys to the composer.

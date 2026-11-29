@@ -7123,6 +7123,9 @@ fn render_provisional_session(
             "{} · Enter to retry, or type a new prompt",
             shaman_client_model::submission::creation_refused(error)
         )),
+        ClaimState::WaitingForRemote { remote, .. } => SessionTail::Refused(
+            shaman_client_model::submission::creation_stopped_answering(remote),
+        ),
         ClaimState::Claimed { .. } => {
             let indicator = state
                 .model

@@ -54,6 +54,8 @@ pub(crate) struct Sidebar {
     pub(crate) highlighted: Option<SessionReference>,
     /// The menu a secondary press opened on a row, where one stands.
     pub(crate) menu: Option<RowMenu>,
+    /// The menu a secondary press opened on an `[unreachable]` Remote row, where one stands.
+    pub(crate) unreachable_menu: Option<UnreachableRowMenu>,
     /// When, on the clock Rune polls with, the Sidebar was last drawn again for the live work it shows, while it shows
     /// any.
     pub(crate) ticked_at: Option<f64>,
@@ -95,6 +97,7 @@ impl Default for Sidebar {
             resting_on: None,
             highlighted: None,
             menu: None,
+            unreachable_menu: None,
             ticked_at: None,
             shows_live_work: Cell::new(false),
             clock: Clock::default(),
@@ -108,6 +111,13 @@ impl Default for Sidebar {
 pub(crate) struct RowMenu {
     pub(crate) session: SessionReference,
     pub(crate) settled: bool,
+    pub(crate) at: (f32, f32),
+}
+
+/// The menu a secondary press opened on an `[unreachable]` Remote row.
+#[derive(Clone, Debug)]
+pub(crate) struct UnreachableRowMenu {
+    pub(crate) origin: Outlook,
     pub(crate) at: (f32, f32),
 }
 
@@ -129,6 +139,16 @@ pub(crate) fn unreachable_key(remote: &str) -> String {
 /// The key of the "Try again" control on the `[unreachable]` row for the Remote `remote`.
 pub(crate) fn unreachable_retry_key(remote: &str) -> String {
     format!("unreachable-{remote}-retry")
+}
+
+/// The key of the second line `"login needed"` on the `[unreachable]` row when a Relay needs a login.
+pub(crate) fn unreachable_login_needed_key(remote: &str) -> String {
+    format!("unreachable-{remote}-login-needed")
+}
+
+/// The key of the `"Copy login command"` control on the `[unreachable]` row when a Relay needs a login.
+pub(crate) fn unreachable_copy_login_key(remote: &str) -> String {
+    format!("unreachable-{remote}-copy-login")
 }
 
 /// The glyph standing for the Remote `remote`: its chosen Icon, or the plain monitor glyph where it has none.
@@ -481,12 +501,23 @@ impl Window {
     }
 
     /// Retries an Unreachable Remote's catalog stream and listing immediately, as "Try again" on its `[unreachable]`
-    /// row asks.
+    /// row or the composer line (or `⌘R` / `Ctrl+R`) asks.
     pub(crate) fn retry_unreachable_origin(&mut self, outlook: Outlook) {
+        self.sidebar.unreachable_menu = None;
+        self.model.begin_retry_origin(&outlook);
         let request = self.model.sidebar_mut().retry_origin(outlook);
         self.reply(vec![Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(
             request,
         ))]);
+    }
+
+    /// Opens the context menu on an `[unreachable]` Remote row.
+    pub(crate) fn open_unreachable_row_menu(&mut self, origin: Outlook, press: PointerPress) {
+        self.sidebar.menu = None;
+        self.sidebar.unreachable_menu = Some(UnreachableRowMenu {
+            origin,
+            at: (press.x, press.y),
+        });
     }
 
     /// Brings up the next of the settled shelf, as "Show N more" asks.
@@ -509,6 +540,7 @@ impl Window {
         let settlement = self.settlement();
         // The shelf item acts on the row's own Session, as the TUI's does.
         let settled = settlement.settles(listed);
+        self.sidebar.unreachable_menu = None;
         self.sidebar.menu = Some(RowMenu {
             session,
             settled,

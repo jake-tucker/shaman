@@ -138,7 +138,12 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::first_prompt(w, TITLES[0]);
         let prompt_id = w.model.provisional().map(|claim| claim.prompt().id);
         if let Some(prompt_id) = prompt_id {
+            let attempt = w
+                .model
+                .current_creation_attempt()
+                .unwrap_or_else(|| shaman_client_model::submission::CreationAttempt::from_count(0));
             let _ = w.apply(ClientEvent::SessionCreationFailed {
+                attempt,
                 prompt_id,
                 code: None,
                 error: "The provider could not be reached".to_owned(),
@@ -811,6 +816,99 @@ pub(crate) const SCENES: &[Scene] = &[
         w.palette.search = rune::TextEdit::new("s");
         w.palette.search.focused = true;
         w.model.command_palette_mut().set_query("s");
+    }),
+    // An open working Remote Session whose Remote stopped answering past its 1-second grace: `unreachable` in the
+    // band, stilled "Working when studio last answered", standing composer line with "Try again", draft kept.
+    ("unreachable-open", |w| {
+        pose_unreachable_remote_open(w, None);
+    }),
+    // An open Remote Session whose Relay needs a login: standing composer line with "Copy login command" and the
+    // TUI's full sentence wrapped beneath, plus the Sidebar's `[unreachable]` row with "login needed".
+    ("unreachable-login-needed", |w| {
+        pose_unreachable_remote_open(
+            w,
+            Some(shaman_protocol::UnreachableReason::RelayLoginNeeded {
+                relay: "relay.example".to_owned(),
+            }),
+        );
+    }),
+    // An unheld Remote Session waiting to open while its Remote is Unreachable.
+    ("unreachable-waiting-open", |w| {
+        attached(w, Platform::current());
+        let remote = Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        let session = fixtures::session();
+        let now = w.session_clock.now();
+        fixtures::turned(w, remote.clone());
+        fixtures::listing(
+            w,
+            vec![fixtures::listed_at(
+                &session,
+                "Remote architecture review",
+                now,
+            )],
+        );
+        pose_remote_unreachable_past_grace(w, &remote, None);
+        w.open_session(SessionReference::new(remote, session.id));
+    }),
+    // A Provisional Session caught on its way when its Remote stopped answering.
+    ("unreachable-provisional", |w| {
+        attached(w, Platform::current());
+        let remote = Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        fixtures::turned(w, remote.clone());
+        fixtures::landing_in_repository(w);
+        w.composer.text = "Run the remote build suite".to_owned();
+        w.composed();
+        w.submit(shaman_protocol::PromptDelivery::Queue);
+        pose_remote_unreachable_past_grace(w, &remote, None);
+    }),
+    // The Landing turned toward an Unreachable Remote: `unreachable` in the band and standing composer line.
+    ("unreachable-landing", |w| {
+        attached(w, Platform::current());
+        let remote = Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        fixtures::turned(w, remote.clone());
+        fixtures::landing_in_repository(w);
+        pose_remote_unreachable_past_grace(w, &remote, None);
+    }),
+    // The Workspace Picker standing open when the Outlook's Remote stops answering: inline dialog banner, rows kept.
+    ("unreachable-dialog", |w| {
+        attached(w, Platform::current());
+        let remote = Outlook::Remote("studio".to_owned());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        fixtures::turned(w, remote.clone());
+        fixtures::landing_in_repository(w);
+        pose_workspace_picker(w);
+        pose_remote_unreachable_past_grace(w, &remote, None);
     }),
 ];
 
@@ -1661,6 +1759,75 @@ fn pose_sidekick_tree(window: &mut Window, open_subsession: bool) {
         fixtures::subagent_tree(window, sidekick_ref, tree);
         window.open_subagent_picker();
     }
+}
+
+/// Marks `origin` as Unreachable past its 1-second grace in both the connection tracker and Sidebar.
+fn pose_remote_unreachable_past_grace(
+    window: &mut Window,
+    origin: &Outlook,
+    reason: Option<shaman_protocol::UnreachableReason>,
+) {
+    let status = shaman_client_model::events::RecoveryStatus {
+        attempt: 1,
+        retry_in: std::time::Duration::from_millis(50),
+        unreachable: reason,
+    };
+    window
+        .model
+        .sidebar_mut()
+        .mark_origin_recovering(origin.clone());
+    let _ = window.apply(ClientEvent::Catalog {
+        origin: origin.clone(),
+        event: Box::new(shaman_client_model::events::ManagedEvent::Recovering(
+            status,
+        )),
+        moment: crate::model::moment(),
+    });
+    window.model.present_recovery_now(origin);
+}
+
+/// Poses an open working Remote Session on `studio` whose Remote stopped answering past its grace.
+fn pose_unreachable_remote_open(
+    window: &mut Window,
+    reason: Option<shaman_protocol::UnreachableReason>,
+) {
+    attached(window, Platform::current());
+    let remote = Outlook::Remote("studio".to_owned());
+    let local = fixtures::session();
+    let studio_session = fixtures::session();
+    let now = window.session_clock.now();
+    fixtures::everywhere_listing(
+        window,
+        vec![fixtures::remote(
+            "studio",
+            "aa",
+            shaman_protocol::RemoteStatus::Available,
+        )],
+        vec![
+            (
+                Outlook::Local,
+                vec![fixtures::listed_at(&local, TITLES[0], now)],
+            ),
+            (
+                remote.clone(),
+                vec![fixtures::listed_at(
+                    &studio_session,
+                    "Ship desktop release",
+                    now,
+                )],
+            ),
+        ],
+    );
+    fixtures::turned(window, remote.clone());
+    let mut snapshot = fixtures::snapshot(&studio_session, "Ship desktop release");
+    fixtures::still_working(&mut snapshot);
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(
+        window.session_clock.now().0.saturating_sub(12_000),
+    ));
+    fixtures::open(window, snapshot);
+    window.composer.text = "Follow up once studio answers".to_owned();
+    window.composed();
+    pose_remote_unreachable_past_grace(window, &remote, reason);
 }
 
 /// The scene named `name`.

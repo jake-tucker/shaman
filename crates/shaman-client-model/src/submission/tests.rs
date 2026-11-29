@@ -22,7 +22,7 @@ use crate::{
 
 fn created(applied: Applied) -> CreateSessionRequest {
     match applied.transition {
-        ClientTransition::CreateSession(request) => request,
+        ClientTransition::CreateSession { request, .. } => request,
         other => panic!("expected a creation, got {other:?}"),
     }
 }
@@ -39,9 +39,13 @@ fn refuse_creation(
     prompt: &InitialPrompt,
     code: Option<SessionErrorCode>,
 ) -> Applied {
+    let attempt = model
+        .current_creation_attempt()
+        .unwrap_or_else(|| crate::submission::CreationAttempt::from_count(0));
     apply(
         model,
         ClientEvent::SessionCreationFailed {
+            attempt,
             prompt_id: prompt.id,
             code,
             error: "no room".to_owned(),

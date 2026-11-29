@@ -38,6 +38,9 @@ pub fn owed<C: Client>(applied: Applied) -> Vec<Ask<C>> {
     if let Some(route) = applied.reattach {
         asks.push(Ask::Runtime(RuntimeRequest::Attach(route)));
     }
+    if let Some(route) = applied.resubscribe {
+        asks.push(Ask::Runtime(RuntimeRequest::Resubscribe(route)));
+    }
     if applied.transition != ClientTransition::Continue {
         asks.push(Ask::Model(applied.transition));
     }

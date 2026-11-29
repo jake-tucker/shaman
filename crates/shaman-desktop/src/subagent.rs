@@ -106,7 +106,12 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         return el();
     };
     let c = &kit.c;
-    let (marker_el, _) = mark(bar.marker, kit);
+    let stilled = window.model.open_session_is_unreachable();
+    let marker_el = if stilled && bar.marker == WorkStanding::Running {
+        crate::unreachable::stilled_dot(8.0, kit)
+    } else {
+        mark(bar.marker, kit).0
+    };
 
     let standing_text = match bar.standing {
         SubagentBarStanding::Working { since: Some(since) } => {
@@ -188,12 +193,13 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .key(SUBAGENT_BAR_SUBAGENTS_KEY),
         );
     }
-    if bar.can_stop {
+    if bar.offers_stop() {
         let target = open_ref.clone();
         actions = actions.child(
             Button::new(STOP_LABEL)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .disabled(bar.stop_disabled)
                 .on_press(move |window: &mut Window| {
                     window.stop_subagent(target.clone());
                 })
@@ -563,11 +569,12 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
         .center_y()
         .child(main_area);
 
-    if entry.stoppable() {
+    if entry.offers_stop() {
         let stop_target = entry.session.clone();
         let stop_btn = Button::new(format!("{STOP_LABEL} {accessible_label}"))
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .disabled(entry.stop_disabled())
             .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
             .on_press(move |window: &mut Window| {
                 window.stop_subagent(stop_target.clone());
@@ -605,7 +612,7 @@ fn handle_picker_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .model
                 .subagent_picker_rows()
                 .iter()
-                .any(|r| r.session == selected && r.stoppable())
+                .any(|r| r.session == selected && r.offers_stop())
         {
             window.stop_subagent(selected);
         }
@@ -641,6 +648,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
+            && window.sidebar.unreachable_menu.is_none()
         {
             window.focus_main_foot(tx);
             changed = true;
@@ -675,6 +683,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
+            && window.sidebar.unreachable_menu.is_none()
         {
             window.composer.focused = true;
             tx.focus_when_shown("composer", false);

@@ -28,10 +28,13 @@ use shaman_client_model::sidebar::words::{
 use shaman_protocol::{Outlook, SessionReference, SessionStanding, SidebarRowDensity};
 
 use super::{
-    Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title, unreachable_key,
+    Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
+    unreachable_copy_login_key, unreachable_key, unreachable_login_needed_key,
     unreachable_retry_key,
 };
 use crate::icons;
+use crate::theme;
+use crate::unreachable::{COPY_LOGIN_COMMAND, LOGIN_NEEDED, TRYING};
 use crate::window::Window;
 
 /// The marker drawn on an Unreachable Remote's slim row.
@@ -453,36 +456,138 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &
     pressed(&said, built, kit)
 }
 
-/// A slim subdued `[unreachable]` row at the foot of the active list for a Remote that stopped answering, with
-/// "Try again" to retry its catalog stream and listing at once.
+/// A slim subdued `[unreachable]` row at the foot of the active list for a Remote that stopped answering.
+///
+/// Pressing the row (or its action) retries immediately (reading `"Trying…"` while in flight). Where a Relay needs a
+/// login, the row gains a second line, `"login needed"`, and its press, its action, and its context menu offer
+/// `"Copy login command"`.
 pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
     let remote = outlook
         .remote_name()
         .expect("an Unreachable entry is always a Remote");
     let key = unreachable_key(remote);
-    let retry_origin = outlook.clone();
-    let retry = kit
-        .interactive(
-            row()
-                .key(unreachable_retry_key(remote))
-                .px(6.0)
-                .py(2.0)
-                .radius(kit.radius.sm)
-                .center_y()
-                .child(
-                    text(TRY_AGAIN)
-                        .font(kit.ty.small_medium)
-                        .color(kit.c.text_muted),
-                ),
+    let login_relay = window
+        .model
+        .connection()
+        .relay_login_needed(outlook)
+        .map(str::to_owned);
+    let retrying = window.model.is_origin_retrying(outlook);
+    let menu_origin = outlook.clone();
+
+    let name_line = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .child(
+            row().shrink().min_w(0.0).child(
+                text(remote.to_owned())
+                    .key(format!("{key}-name"))
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            ),
         )
-        .role("button")
-        .label(format!("{TRY_AGAIN} to reach {remote}"))
-        .preserve_focus_on_press(true)
-        .on_press(move |window: &mut Window| window.retry_unreachable_origin(retry_origin.clone()));
-    row()
-        .key(key.clone())
-        .role("group")
-        .label(format!("{remote}, unreachable"))
+        .child(
+            text(UNREACHABLE_MARKER)
+                .key(format!("{key}-marker"))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
+
+    if let Some(relay) = login_relay {
+        let copy_btn_relay = relay.clone();
+        let copy_row_relay = relay;
+        let copy_btn = kit
+            .interactive(
+                row()
+                    .key(unreachable_copy_login_key(remote))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(kit.radius.sm)
+                    .center_y()
+                    .child(
+                        text(COPY_LOGIN_COMMAND)
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_muted),
+                    ),
+            )
+            .role("button")
+            .label(format!("{COPY_LOGIN_COMMAND} for {remote}"))
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.copy_relay_login_command(tx, &copy_btn_relay);
+            });
+        let content = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line).child(
+            text(LOGIN_NEEDED)
+                .key(unreachable_login_needed_key(remote))
+                .font(kit.ty.small)
+                .color(theme::role(
+                    kit,
+                    shaman_client_model::status::StatusRole::Warning,
+                )),
+        );
+        let built = row()
+            .w_full()
+            .min_h(SLIM)
+            .pl(13.0)
+            .pr(6.0)
+            .py(4.0)
+            .gap(6.0)
+            .center_y()
+            .radius(kit.radius.md)
+            .child(icons::glyph(
+                remote_icon(window, remote),
+                13.0,
+                kit.c.icon_faint,
+            ))
+            .child(content)
+            .child(copy_btn);
+        return kit
+            .interactive(built)
+            .key(key)
+            .role("button")
+            .label(format!("{remote}, unreachable, {LOGIN_NEEDED}"))
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.copy_relay_login_command(tx, &copy_row_relay);
+            })
+            .on_secondary_press(
+                move |window: &mut Window, press: PointerPress, _: &mut Tx| {
+                    window.open_unreachable_row_menu(menu_origin.clone(), press);
+                },
+            );
+    }
+
+    let retry_origin = outlook.clone();
+    let row_retry_origin = outlook.clone();
+    let retry_text = if retrying { TRYING } else { TRY_AGAIN };
+    let retry_el = row()
+        .key(unreachable_retry_key(remote))
+        .px(6.0)
+        .py(2.0)
+        .radius(kit.radius.sm)
+        .center_y()
+        .child(
+            text(retry_text)
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_muted),
+        );
+    let retry = if retrying {
+        retry_el
+            .role("button")
+            .label(format!("{TRYING} to reach {remote}"))
+            .disabled(true)
+    } else {
+        kit.interactive(retry_el)
+            .role("button")
+            .label(format!("{TRY_AGAIN} to reach {remote}"))
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window| {
+                window.retry_unreachable_origin(retry_origin.clone());
+            })
+    };
+    let built = row()
         .w_full()
         .h(SLIM)
         .pl(13.0)
@@ -495,29 +600,25 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             13.0,
             kit.c.icon_faint,
         ))
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(5.0)
-                .center_y()
-                .child(
-                    row().shrink().min_w(0.0).child(
-                        text(remote.to_owned())
-                            .key(format!("{key}-name"))
-                            .font(kit.ty.ui)
-                            .color(kit.c.text_muted)
-                            .truncate(),
-                    ),
-                )
-                .child(
-                    text(UNREACHABLE_MARKER)
-                        .key(format!("{key}-marker"))
-                        .font(kit.ty.small)
-                        .color(kit.c.text_faint),
-                ),
-        )
-        .child(retry)
+        .child(row().grow(1.0).min_w(0.0).child(name_line))
+        .child(retry);
+    let mut row_interactive = kit
+        .interactive(built)
+        .key(key)
+        .role("button")
+        .label(format!("{remote}, unreachable"))
+        .preserve_focus_on_press(true)
+        .on_secondary_press(
+            move |window: &mut Window, press: PointerPress, _: &mut Tx| {
+                window.open_unreachable_row_menu(menu_origin.clone(), press);
+            },
+        );
+    if !retrying {
+        row_interactive = row_interactive.on_press(move |window: &mut Window| {
+            window.retry_unreachable_origin(row_retry_origin.clone());
+        });
+    }
+    row_interactive
 }
 
 /// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read or its

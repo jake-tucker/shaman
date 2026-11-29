@@ -602,7 +602,7 @@ impl Schedule {
                         resolving: None,
                     },
                 }));
-                if let ClientTransition::CreateSession(request) = &applied.transition {
+                if let ClientTransition::CreateSession { request, .. } = &applied.transition {
                     self.log
                         .push("reader begins a Session from the Landing".to_owned());
                     self.asked = Asked::Created(request.prompt.id);

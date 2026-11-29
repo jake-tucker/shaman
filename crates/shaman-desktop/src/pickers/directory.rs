@@ -26,6 +26,8 @@ pub(crate) const TITLE: &str = "Browse for a workspace";
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let browser = window.model.directory_browser();
     let outlook = window.model.outlook().remote_name();
+    let unreachable = window.model.connection().is_unreachable(browser.server());
+    let banner = crate::unreachable::dialog_banner(window, "directory-browser", kit);
     let c = &kit.c;
 
     let up_button = IconButton::new(kit.glyph.chevron_up)
@@ -33,7 +35,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .control_size(ControlSize::Small)
         .label("Up to parent directory")
         .help("Up to parent directory")
-        .disabled(!browser.can_go_up())
+        .disabled(!browser.can_go_up() || unreachable)
         .on_press(Window::directory_browser_up)
         .build(kit)
         .key("directory-browser-up")
@@ -168,10 +170,16 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 let row_key = format!("directory-browser-row-{index}");
                 let press_key = key.clone();
                 let double_key = key.clone();
+                let name_color = if unreachable {
+                    c.text_muted
+                } else {
+                    c.text_base
+                };
                 let mut line = row()
                     .key(row_key.clone())
                     .role("treeitem")
                     .label(display_name.clone())
+                    .disabled(unreachable)
                     .w_full()
                     .pl(10.0 + indent)
                     .pr(10.0)
@@ -180,7 +188,11 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .center_y()
                     .radius(6.0)
                     .hover_fill(c.hover)
-                    .cursor(Cursor::Pointer)
+                    .cursor(if unreachable {
+                        Cursor::Default
+                    } else {
+                        Cursor::Pointer
+                    })
                     .preserve_focus_on_press(true)
                     .on_press(move |window: &mut Window| {
                         window.directory_browser_press_row(press_key.clone());
@@ -194,7 +206,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         text(display_name)
                             .key(format!("{row_key}-name"))
                             .font(kit.ty.ui_medium)
-                            .color(c.text_base)
+                            .color(name_color)
                             .truncate()
                             .min_w(0.0),
                     )
@@ -330,7 +342,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Button::new(choose_label.clone())
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
-                .disabled(!choose_enabled)
+                .disabled(!choose_enabled || unreachable)
                 .label_with(button_label_with_key(choose_label, enter_hint))
                 .on_press(Window::directory_browser_choose_focused)
                 .build(kit)
@@ -343,6 +355,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             platform: window.platform,
             title: TITLE,
             outlook,
+            banner,
             height: Some(440.0),
             dismiss_disabled: false,
             dismiss: Window::escape_directory_browser,
@@ -444,6 +457,10 @@ impl Window {
             return;
         };
         let outlook = self.model.directory_browser().server().clone();
+        if self.model.connection().is_unreachable(&outlook) {
+            self.model.present_recovery_now(&outlook);
+            return;
+        }
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListDirectory {
             outlook,
             listing_id: ask.listing_id,
@@ -460,6 +477,10 @@ impl Window {
 
     /// Syncs an edit in the path field into the shared `DirectoryBrowser` model and lists any newly entered root.
     pub(super) fn directory_browser_path_edited(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            self.sync_browser_path_from_model();
+            return;
+        }
         let field = self.pickers.browser_path.text.clone();
         let ask = self.model.directory_browser_mut().set_field(&field);
         self.dispatch_directory_ask(ask);
@@ -467,6 +488,9 @@ impl Window {
 
     /// Completes the path field's partial filter, answering whether the field changed.
     pub(super) fn directory_browser_complete_path(&mut self) -> bool {
+        if self.refuse_dialog_act_if_unreachable() {
+            return false;
+        }
         let (changed, ask) = self.model.directory_browser_mut().complete_field_checked();
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -475,6 +499,9 @@ impl Window {
 
     /// Steps the Directory Browser root up to its parent directory.
     pub(crate) fn directory_browser_up(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let ask = self.model.directory_browser_mut().go_up();
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -487,6 +514,9 @@ impl Window {
 
     /// Single press on a tree row: focuses it and toggles it open or closed.
     pub(super) fn directory_browser_press_row(&mut self, key: RowKey) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let ask = self.model.directory_browser_mut().toggle_row(key);
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -494,6 +524,9 @@ impl Window {
 
     /// Double press on a tree row: focuses and chooses that directory.
     pub(super) fn directory_browser_double_press_row(&mut self, key: RowKey) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         if let Some((_, chosen)) = self.model.directory_browser_mut().choose_row(key) {
             self.land_in_chosen_directory(chosen);
         }
@@ -501,6 +534,9 @@ impl Window {
 
     /// Steps into the focused directory (`→` in tree).
     pub(super) fn directory_browser_enter_focused(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let ask = self.model.directory_browser_mut().enter_focused();
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -508,6 +544,9 @@ impl Window {
 
     /// Moves focus to the parent directory or closes an open focused directory (`←` in tree).
     pub(super) fn directory_browser_focus_parent(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let ask = self.model.directory_browser_mut().focus_parent();
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -515,6 +554,9 @@ impl Window {
 
     /// Toggles the focused directory open or closed (`Space` in tree).
     pub(super) fn directory_browser_toggle_focused(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let ask = self.model.directory_browser_mut().toggle_focused();
         self.sync_browser_path_from_model();
         self.dispatch_directory_ask(ask);
@@ -522,6 +564,9 @@ impl Window {
 
     /// Chooses the currently focused directory (`Return` or the primary button).
     pub(crate) fn directory_browser_choose_focused(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         if let Some((_, chosen)) = self.model.directory_browser_mut().choose_focused() {
             self.land_in_chosen_directory(chosen);
         }

@@ -812,6 +812,95 @@ impl ClientModel {
         })
     }
 
+    /// Whether the Remote the Outlook is currently turned toward is Unreachable.
+    pub fn outlook_is_unreachable(&self) -> bool {
+        self.connection.is_unreachable(&self.outlook)
+    }
+
+    /// Whether the open Session's Origin is an Unreachable Remote.
+    pub fn open_session_is_unreachable(&self) -> bool {
+        self.open_session_unreachable_remote().is_some()
+    }
+
+    /// Whether an explicit retry attempt for `origin` is currently in flight.
+    pub fn is_origin_retrying(&self, origin: &Outlook) -> bool {
+        self.connection.is_retrying(origin)
+    }
+
+    /// Notes that the reader explicitly asked to retry reaching `origin` now.
+    pub fn begin_retry_origin(&mut self, origin: &Outlook) {
+        self.connection.begin_retry(origin);
+    }
+
+    /// Immediately presents `origin`'s recovery if it is waiting out its
+    /// 1-second grace period — as when an act is refused inside the grace.
+    pub fn present_recovery_now(&mut self, origin: &Outlook) {
+        self.connection.present_recovery_now(origin);
+    }
+
+    /// Refuses an act bound for `origin` if `origin` is an Unreachable Remote:
+    /// ends any remaining 1-second grace so the standing unreachable line shows
+    /// at once, records the refusal on the composer line (to clear silently
+    /// when `origin` answers), and returns the refusal words.
+    pub fn refuse_origin_if_unreachable(&mut self, origin: &Outlook) -> Option<String> {
+        let refusal = self.connection.unreachable_refusal(origin)?;
+        self.connection.present_recovery_now(origin);
+        self.submissions.say_unreachable(refusal.clone());
+        Some(refusal)
+    }
+
+    /// Refuses an act bound for the current Outlook if it is an Unreachable
+    /// Remote; see [`Self::refuse_origin_if_unreachable`].
+    pub fn refuse_outlook_if_unreachable(&mut self) -> Option<String> {
+        let outlook = self.outlook.clone();
+        self.refuse_origin_if_unreachable(&outlook)
+    }
+
+    /// Refuses an act bound for the open Session when its Origin is an
+    /// Unreachable Remote, ending any remaining 1-second grace and saying why
+    /// on the composer line.
+    pub fn refuse_open_session_if_unreachable(&mut self) -> Option<String> {
+        let origin = self.open.route()?.origin.clone();
+        self.refuse_origin_if_unreachable(&origin)
+    }
+
+    /// Refuses a Semantic Command whose reach is [`crate::commands::SemanticReach::Origin`]
+    /// when the current Outlook is an Unreachable Remote.
+    pub fn refuse_command_if_unreachable(
+        &mut self,
+        id: crate::commands::SemanticCommandId,
+    ) -> Option<String> {
+        if crate::commands::descriptor(id).reach == crate::commands::SemanticReach::Origin {
+            self.refuse_outlook_if_unreachable()
+        } else {
+            None
+        }
+    }
+
+    /// Refuses a submitted composer draft naming a slash command whose reach is
+    /// [`crate::commands::SemanticReach::Origin`] when the current Outlook is
+    /// an Unreachable Remote, reusing the catalog's canonical slash-command
+    /// matcher (ADR-0084).
+    pub fn refuse_slash_if_unreachable(&mut self, draft: &str) -> Option<String> {
+        let id = crate::commands::slash_command_invocation(draft)?;
+        self.refuse_command_if_unreachable(id)
+    }
+
+    /// Refuses attaching a dropped or pasted picture when the target Origin is
+    /// an Unreachable Remote, ending any remaining 1-second grace and returning
+    /// the refusal words.
+    pub fn refuse_picture_if_unreachable(&mut self) -> Option<String> {
+        let target = self
+            .open
+            .route()
+            .map(|route| route.origin.clone())
+            .unwrap_or_else(|| self.outlook.clone());
+        let refusal = self.connection.unreachable_picture_refusal(&target)?;
+        self.connection.present_recovery_now(&target);
+        self.submissions.say_unreachable(refusal.clone());
+        Some(refusal)
+    }
+
     /// The Session `session_id` names on the Server the Outlook is turned
     /// toward.
     pub fn in_outlook(&self, session_id: SessionId) -> SessionReference {
@@ -829,6 +918,9 @@ impl ClientModel {
             self.intervention_armed_until = None;
         }
         let remote_unreachable = self.connection.is_unreachable(&target.origin);
+        if remote_unreachable {
+            self.connection.present_recovery(&target.origin);
+        }
         self.open
             .open_route(target, now + self.opening_loading_delay, remote_unreachable);
     }

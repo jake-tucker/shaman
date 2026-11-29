@@ -516,6 +516,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
+            && window.sidebar.unreachable_menu.is_none()
             && matches!(window.server, ServerStanding::Attached)
         {
             window.focus_main_foot(tx);
@@ -537,6 +538,7 @@ impl Window {
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
+            || self.sidebar.unreachable_menu.is_some()
             || matches!(
                 self.model.composer_mode(),
                 shaman_client_model::keys::ComposerMode::QueuedPrompts { .. }
@@ -600,6 +602,9 @@ impl Window {
 
     /// Opens a specific pending Approval (e.g. from its Transcript row), clearing any guard.
     pub(crate) fn open_specific_approval(&mut self, id: ApprovalId) {
+        if self.refuse_open_session_if_unreachable() {
+            return;
+        }
         self.approval_arming = None;
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenApproval(id)));
         self.sync_diffs();

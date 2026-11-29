@@ -22,6 +22,8 @@ use shaman_client_model::working::WorkingState;
 
 use crate::icons;
 use crate::platform::Controls;
+use crate::theme;
+use crate::unreachable::UNREACHABLE;
 use crate::window::Window;
 
 /// What the band says on the Landing, where no Session is open.
@@ -122,16 +124,22 @@ fn header(window: &Window, kit: &Kit) -> El {
             );
         }
         let line = line.child(title(NEW_SESSION.to_owned(), kit));
-        // Toward a Remote, the Landing says which.
+        // Toward a Remote, the Landing says which — and `unreachable` after it when it stopped answering.
         return match window.model.outlook().remote_name() {
-            Some(remote) => line.child(
-                text(format!("{ON} {remote}"))
-                    .key("band-outlook")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .truncate()
-                    .min_w(0.0),
-            ),
+            Some(remote) => {
+                let mut line = line.child(
+                    text(format!("{ON} {remote}"))
+                        .key("band-outlook")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .truncate()
+                        .min_w(0.0),
+                );
+                if window.model.unreachable_remote().is_some() {
+                    line = line.child(unreachable_badge(kit));
+                }
+                line
+            }
             None => line,
         };
     }
@@ -145,11 +153,48 @@ fn header(window: &Window, kit: &Kit) -> El {
                 session(window, line, &header, kit)
             }
         }
-        _ => match window.model.listed_title() {
-            Some(listed) => line.child(title(listed, kit)),
-            None => line,
-        },
+        _ => {
+            let mut line = match window.model.listed_title() {
+                Some(listed) => line.child(title(listed, kit)),
+                None => line,
+            };
+            if let Some(remote) = open
+                .waiting_for_remote()
+                .or_else(|| window.model.unreachable_remote().map(|r| r.name))
+            {
+                let remote_icon = crate::sessions::remote_icon(window, remote);
+                line = line.child(
+                    row()
+                        .key("band-place")
+                        .gap(6.0)
+                        .center_y()
+                        .ml(4.0)
+                        .min_w(0.0)
+                        .shrink()
+                        .child(icons::glyph(remote_icon, 13.0, kit.c.icon_muted))
+                        .child(
+                            text(remote.to_owned())
+                                .key("band-remote")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted),
+                        )
+                        .child(unreachable_badge(kit)),
+                );
+            }
+            line
+        }
     }
+}
+
+/// The muted/warning `unreachable` reading drawn in the band after an Unreachable Remote's name.
+fn unreachable_badge(kit: &Kit) -> El {
+    text(UNREACHABLE)
+        .key("band-unreachable")
+        .font(kit.ty.small)
+        .color(theme::role(
+            kit,
+            shaman_client_model::status::StatusRole::Warning,
+        ))
 }
 
 /// The band while a Subagent's Session is open: the trail of Sessions above it,
@@ -206,7 +251,11 @@ fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &K
             .unwrap_or_else(|| "Subagent".to_owned())
     };
     trail = trail.child(title(own_title, kit));
-    line.child(trail)
+    let mut line = line.child(trail);
+    if window.model.unreachable_remote().is_some() {
+        line = line.child(unreachable_badge(kit));
+    }
+    line
 }
 
 /// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
@@ -247,13 +296,16 @@ fn session(window: &Window, mut line: El, header: &SessionHeader<'_>, kit: &Kit)
                     .key("band-remote")
                     .font(kit.ty.small)
                     .color(c.text_muted),
-            )
-            .child(
-                text(REMOTE_SEPARATOR)
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .a11y_hidden(),
             );
+        if window.model.unreachable_remote().is_some() {
+            place = place.child(unreachable_badge(kit));
+        }
+        place = place.child(
+            text(REMOTE_SEPARATOR)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .a11y_hidden(),
+        );
     }
     place = place
         .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))

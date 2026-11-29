@@ -104,6 +104,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
         .on_focus_within_change(handle_focus_change)
         .on_key(handle_key);
 
+    let unreachable = window.model.open_session_is_unreachable();
     for prompt in queued {
         let id = prompt.id;
         let is_selected = selected == Some(id);
@@ -155,6 +156,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
                 let steer = Button::new(STEER_NOW)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .disabled(unreachable)
                     .label_with(button_label_with_key(STEER_NOW, enter_hint))
                     .on_press(move |window: &mut Window| window.promote_queued_prompt(id))
                     .build(kit)
@@ -167,6 +169,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
             let edit = Button::new(EDIT)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .disabled(unreachable)
                 .label_with(button_label_with_key(EDIT, edit_hint))
                 .on_press(move |window: &mut Window| window.edit_queued_prompt(id))
                 .build(kit)
@@ -177,6 +180,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
             let cancel = IconButton::new(kit.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .disabled(unreachable)
                 .label(CANCEL)
                 .on_press(move |window: &mut Window| window.cancel_queued_prompt(id))
                 .build(kit)
@@ -267,6 +271,9 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Enter && bare(ev.mods) {
         if !tx.key_repeat() {
+            if window.refuse_open_session_if_unreachable() {
+                return true;
+            }
             let refused = window.model.open().reference().is_some_and(|session| {
                 window
                     .model
@@ -285,6 +292,9 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain_letter = !(ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.logo);
     if plain_letter && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("e")) {
         if !tx.key_repeat() {
+            if window.refuse_open_session_if_unreachable() {
+                return true;
+            }
             let applied = window.apply(ClientEvent::Reader(ReaderAct::EditSelectedPrompt));
             window.reply(owed::owed(applied));
             window.return_focus_from_queue(tx);
@@ -293,6 +303,9 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if chords::matches(window.platform, ev, ModelChord::primary('d')) {
         if !tx.key_repeat() {
+            if window.refuse_open_session_if_unreachable() {
+                return true;
+            }
             let applied = window.apply(ClientEvent::Reader(ReaderAct::CancelSelectedPrompt));
             window.reply(owed::owed(applied));
             window.return_focus_from_queue(tx);
@@ -339,6 +352,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
+            && window.sidebar.unreachable_menu.is_none()
         {
             window.focus_main_foot(tx);
             return true;

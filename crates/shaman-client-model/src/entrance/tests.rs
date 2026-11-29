@@ -55,7 +55,10 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
         applied.submitted,
         Some(SubmissionOutcome::Claimed { retried: false })
     );
-    let ClientTransition::CreateSession(creation) = applied.transition else {
+    let ClientTransition::CreateSession {
+        request: creation, ..
+    } = applied.transition
+    else {
         panic!("the claim asks for its Session");
     };
     let first = creation.prompt;
@@ -160,8 +163,9 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
 fn an_interrupt_confirmed_while_the_session_is_claimed_is_sent_once_it_arrives() {
     let mut model = model();
     write(&mut model, "Begin");
-    let ClientTransition::CreateSession(creation) =
-        submit(&mut model, PromptDelivery::Steer).transition
+    let ClientTransition::CreateSession {
+        request: creation, ..
+    } = submit(&mut model, PromptDelivery::Steer).transition
     else {
         panic!("the claim asks for its Session");
     };

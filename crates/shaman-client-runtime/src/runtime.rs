@@ -858,6 +858,7 @@ impl<C: Client> Runtime<C> {
                 outlook: answered,
                 snapshot,
             } => {
+                self.tasks.finish_creation();
                 let answered = self.known_remotes.resolve_origin(&answered);
                 self.judge(Judgment::Outlook(answered.clone()))?;
                 self.taking.settling = Some(Settling::Created {
@@ -873,6 +874,7 @@ impl<C: Client> Runtime<C> {
             SubmissionResult::PromptDeliveryFailed {
                 outlook: answered,
                 session,
+                creation_attempt,
                 prompt_id,
                 code,
                 error,
@@ -885,11 +887,19 @@ impl<C: Client> Runtime<C> {
                         prompt_id,
                         error,
                     },
-                    None => RuntimeEvent::SessionCreationFailed {
-                        prompt_id,
-                        code,
-                        error,
-                    },
+                    None => {
+                        let attempt = creation_attempt
+                            .expect("session creation failure carries creation attempt");
+                        if !self.tasks.take_creation_failure(attempt) {
+                            return None;
+                        }
+                        RuntimeEvent::SessionCreationFailed {
+                            attempt,
+                            prompt_id,
+                            code,
+                            error,
+                        }
+                    }
                 }
             }
             // What succeeded reaches every Client on the Session's stream.
@@ -1113,14 +1123,16 @@ impl<C: Client> Runtime<C> {
                     self.arrivals.clone(),
                 );
             }
-            ClientTransition::CreateSession(request) => {
+            ClientTransition::CreateSession { attempt, request } => {
                 let outlook = self.whereabouts.outlook.clone();
-                spawn_session_creation(
+                let handle = spawn_session_creation(
                     self.commands_for(outlook.clone()),
                     outlook,
+                    attempt,
                     request,
                     self.arrivals.clone(),
                 );
+                self.tasks.replace_creation(attempt, handle);
             }
             ClientTransition::PromotePrompt { session, prompt_id } => self.operation(
                 session.clone(),
@@ -1224,6 +1236,11 @@ impl<C: Client> Runtime<C> {
             RuntimeRequest::Detach => self.tasks.detach(),
             RuntimeRequest::LeaveSession => self.tasks.leave_session(),
             RuntimeRequest::Subscribe(reference) => self.tasks.subscribe_if_idle(
+                self.commands_for(reference.origin.clone()),
+                reference,
+                &self.arrivals,
+            ),
+            RuntimeRequest::Resubscribe(reference) => self.tasks.resubscribe(
                 self.commands_for(reference.origin.clone()),
                 reference,
                 &self.arrivals,

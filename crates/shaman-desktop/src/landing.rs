@@ -34,6 +34,7 @@ use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionComma
 use shaman_client_model::landing::LandingReading;
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
+    creation_stopped_answering,
 };
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
@@ -90,6 +91,9 @@ pub(crate) struct Resolution {
     outlook_asked: bool,
     pending: HashMap<WorkspaceResolutionSurface, u64>,
     chosen_workspace: Option<(u64, Workspace)>,
+    /// A Remote Outlook whose Landing workspace could not be resolved yet because that Remote was Unreachable,
+    /// queued to resolve once that Remote answers.
+    deferred_remote_outlook: Option<Outlook>,
 }
 
 impl Resolution {
@@ -191,6 +195,36 @@ impl Resolution {
     pub(crate) fn reset_for_outlook_turn(&mut self) {
         self.pending.clear();
         self.chosen_workspace = None;
+        self.deferred_remote_outlook = None;
+    }
+
+    /// Defers resolving `outlook`'s Landing workspace until `outlook` answers again.
+    pub(crate) fn defer_remote_outlook(&mut self, outlook: Outlook) {
+        self.deferred_remote_outlook = Some(outlook);
+    }
+
+    /// Takes the deferred Landing workspace resolution for `origin` when `origin` answers again.
+    pub(crate) fn take_deferred_remote_outlook(&mut self, origin: &Outlook) -> bool {
+        if self.deferred_remote_outlook.as_ref() == Some(origin) {
+            self.deferred_remote_outlook = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears a deferred Landing resolution for a removed Remote.
+    pub(crate) fn remove_deferred_remote(&mut self, origin: &Outlook) {
+        if self.deferred_remote_outlook.as_ref() == Some(origin) {
+            self.deferred_remote_outlook = None;
+        }
+    }
+
+    /// Re-keys any deferred Landing resolution across a pushed Remote rename.
+    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some(origin) = &mut self.deferred_remote_outlook {
+            renames.apply_origin(origin);
+        }
     }
 }
 
@@ -406,7 +440,15 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
     // that the reader's interrupt is held, where it is.
     let interrupting = window.model.interrupt_requested_said();
     let tail = match claim.state() {
-        ClaimState::Refused { error } => refused(error, kit),
+        ClaimState::Refused { error } => refused(error, window.model.outlook_is_unreachable(), kit),
+        ClaimState::WaitingForRemote {
+            remote,
+            auto_retried,
+        } => stopped_answering(
+            remote,
+            !*auto_retried || window.model.outlook_is_unreachable(),
+            kit,
+        ),
         ClaimState::Claimed { .. } => window
             .model
             .working_indicator()
@@ -454,7 +496,7 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
 }
 
 /// The row a refused Provisional Session leaves where its Working Indicator was: why, how to retry, and "Try again".
-fn refused(error: &str, kit: &Kit) -> El {
+fn refused(error: &str, retry_disabled: bool, kit: &Kit) -> El {
     row()
         .key("provisional-refused")
         .w_full()
@@ -489,10 +531,45 @@ fn refused(error: &str, kit: &Kit) -> El {
         .child(
             Button::new(TRY_AGAIN)
                 .variant(ButtonVariant::Contrast)
+                .disabled(retry_disabled)
                 .on_press(Window::try_again)
                 .build(kit)
                 .key("provisional-retry")
                 // The composer stands beneath, and keeps the keys.
+                .preserve_focus_on_press(true),
+        )
+}
+
+/// The row a Provisional Session caught by an Unreachable Remote leaves where its Working Indicator was:
+/// `"<remote> stopped answering before this session began."` with `"Try again"` disabled while the Remote is
+/// Unreachable or while the one automatic retry is owed.
+fn stopped_answering(remote: &str, retry_disabled: bool, kit: &Kit) -> El {
+    row()
+        .key("provisional-refused")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .py(6.0)
+        .child(icon(kit.glyph.circle_x, 16.0).color(kit.c.warning.icon))
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0).child(
+                text(creation_stopped_answering(remote))
+                    .key("provisional-error")
+                    .font(kit.ty.body)
+                    .color(kit.c.text_base)
+                    .selectable(true)
+                    .wrap()
+                    .min_w(0.0),
+            ),
+        )
+        .child(
+            Button::new(TRY_AGAIN)
+                .variant(ButtonVariant::Contrast)
+                .disabled(retry_disabled)
+                .on_press(Window::try_again)
+                .build(kit)
+                .key("provisional-retry")
                 .preserve_focus_on_press(true),
         )
 }
@@ -593,6 +670,8 @@ impl Window {
         match surface {
             WorkspaceResolutionSurface::Outlook => match result {
                 Ok(resolved) => {
+                    self.resolution
+                        .take_deferred_remote_outlook(&self.model.outlook().clone());
                     self.adopt_resolved_landing(resolved);
                     // After turning toward a Remote, refresh the Sidebar once its canonical Workspace is known
                     // (replacing the temporary `.` fallback), with rows already shown standing.
@@ -603,7 +682,14 @@ impl Window {
                         self.model.sidebar_mut().revisit_origin_on_show();
                     }
                 }
-                Err(error) => self.model.say(error),
+                Err(error) => {
+                    if self.model.outlook_is_unreachable() {
+                        let outlook = self.model.outlook().clone();
+                        self.resolution.defer_remote_outlook(outlook);
+                    } else {
+                        self.model.say(error);
+                    }
+                }
             },
             WorkspaceResolutionSurface::WorkspacePicker => {
                 let chosen = self.resolution.take_chosen_workspace(request_id);

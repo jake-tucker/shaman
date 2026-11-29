@@ -33,6 +33,8 @@ pub(crate) const EDIT_DESCRIPTION: &str = "Edit description";
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
     let outlook = window.model.outlook().remote_name();
+    let unreachable = window.model.outlook_is_unreachable();
+    let banner = crate::unreachable::dialog_banner(window, "workspace-picker", kit);
     if let Some(editor) = picker.description_editor() {
         let saving = editor.saving;
         let over = editor.kept_chars > MAX_WORKSPACE_DESCRIPTION_CHARS;
@@ -126,7 +128,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 Button::new("Save")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
-                    .disabled(saving || over)
+                    .disabled(saving || over || unreachable)
                     .label_with(button_label_with_key("Save", enter_hint))
                     .on_press(Window::save_workspace_description)
                     .build(kit)
@@ -139,6 +141,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 platform: window.platform,
                 title: &title,
                 outlook,
+                banner,
                 height: None,
                 dismiss_disabled: saving,
                 dismiss: Window::cancel_workspace_description,
@@ -247,30 +250,38 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .key("workspace-picker-browse")
                         .role("option")
                         .label(BROWSE)
+                        .disabled(unreachable)
                         .w_full()
                         .px(12.0)
                         .py(8.0)
                         .gap(8.0)
                         .center_y()
                         .radius(6.0)
-                        .hover_fill(c.hover)
-                        .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
-                        .on_press(|window: &mut Window| {
-                            window.open_directory_browser(
-                                DirectoryBrowserProvenance::FromWorkspacePicker(
-                                    DestinationPurpose::Landing,
-                                ),
-                            );
-                        })
                         .child(icons::glyph(shaman_icons::FOLDER, 14.0, c.icon_muted))
                         .child(
                             text(BROWSE)
                                 .font(kit.ty.ui_medium)
-                                .color(c.text_base)
+                                .color(if unreachable {
+                                    c.text_muted
+                                } else {
+                                    c.text_base
+                                })
                                 .truncate()
                                 .min_w(0.0),
                         );
+                    if !unreachable {
+                        browse_row = browse_row
+                            .hover_fill(c.hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(|window: &mut Window| {
+                                window.open_directory_browser(
+                                    DirectoryBrowserProvenance::FromWorkspacePicker(
+                                        DestinationPurpose::Landing,
+                                    ),
+                                );
+                            });
+                    }
                     if selected {
                         browse_row = browse_row.fill(c.layer_02);
                     }
@@ -282,7 +293,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     let id_press = entry.workspace_id.clone();
                     let id_menu = entry.workspace_id.clone();
                     let key = format!("workspace-picker-row-{index}");
-                    let name_color = if unavailable {
+                    let name_color = if unavailable || unreachable {
                         c.text_muted
                     } else {
                         c.text_base
@@ -291,22 +302,14 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .key(key.clone())
                         .role("option")
                         .label(entry.name.clone())
+                        .disabled(unreachable)
                         .w_full()
                         .px(12.0)
                         .py(8.0)
                         .gap(8.0)
                         .center_y()
                         .radius(6.0)
-                        .hover_fill(c.hover)
-                        .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
-                        .on_press(move |window: &mut Window| {
-                            window
-                                .model
-                                .workspace_picker_mut()
-                                .select_workspace(&id_press);
-                            window.activate_workspace_picker_selection();
-                        })
                         .on_secondary_press(move |window: &mut Window, at: PointerPress, _| {
                             window
                                 .model
@@ -326,6 +329,17 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                                 .truncate()
                                 .min_w(0.0),
                         );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window
+                                    .model
+                                    .workspace_picker_mut()
+                                    .select_workspace(&id_press);
+                                window.activate_workspace_picker_selection();
+                            },
+                        );
+                    }
                     if selected {
                         line = line.fill(c.layer_02);
                     }
@@ -408,6 +422,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     Button::new(EDIT_DESCRIPTION)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(unreachable)
                         .label_with(button_label_with_key(EDIT_DESCRIPTION, edit_hint))
                         .on_press(Window::open_workspace_description_editor)
                         .build(kit)
@@ -425,6 +440,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             platform: window.platform,
             title: TITLE,
             outlook,
+            banner,
             height: Some(420.0),
             dismiss_disabled: false,
             dismiss: Window::close_pickers_and_focus_composer,
@@ -451,9 +467,11 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
         .on_close_tx(|window: &mut Window, _| window.pickers.workspace_menu = None);
     if let Some(menu) = menu {
         let workspace_id = menu.workspace_id.clone();
+        let unreachable = window.model.outlook_is_unreachable();
         built = built.item(
             MenuItem::new(EDIT_DESCRIPTION)
                 .key("workspace-row-menu-describe")
+                .disabled(unreachable)
                 .on_select(move |window: &mut Window| {
                     window.pickers.workspace_menu = None;
                     window
@@ -512,9 +530,11 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     if chord(window, ev, "mod+o") {
-        window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
-            DestinationPurpose::Landing,
-        ));
+        if !window.refuse_dialog_act_if_unreachable() {
+            window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
+                DestinationPurpose::Landing,
+            ));
+        }
         return true;
     }
     false
@@ -545,6 +565,9 @@ fn description_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 impl Window {
     /// Activates the currently highlighted row in the Workspace Picker.
     pub(super) fn activate_workspace_picker_selection(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
             return;
         };
@@ -569,6 +592,9 @@ impl Window {
 
     /// Opens the Description editor for the focused Workspace in the Workspace Picker.
     pub(crate) fn open_workspace_description_editor(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         self.pickers.workspace_menu = None;
         let Some((origin, workspace_id)) = self.model.workspace_picker().selected_target() else {
             return;
@@ -609,6 +635,9 @@ impl Window {
 
     /// Submits the Description editor draft to its Workspace's Origin.
     pub(crate) fn save_workspace_description(&mut self) {
+        if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
         let Some(DescriptionEdit {
             origin,
             workspace_id,

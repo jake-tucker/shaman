@@ -1,0 +1,296 @@
+//! Unreachable Remote presentation and refusal helpers shared across the desktop window's surfaces (spec E14).
+//!
+//! Business rules, grace timers, retry state, slash-command matching, and refusal/reason sentences live in
+//! `shaman-client-model` (ADR-0084); this module renders the standing composer line and in-dialog banner from those
+//! readings and delegates refusal checks to the model.
+
+use rune::{El, LiveRegion, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::connection::{
+    relay_login_command, unreachable_reason_actionable_in_full, unreachable_reason_brief,
+};
+use shaman_protocol::UnreachableReason;
+
+use crate::theme;
+use crate::window::Window;
+
+#[cfg(test)]
+mod tests;
+
+/// Badge drawn in the band after an Unreachable Remote's name (on the Landing and in an open Session).
+pub(crate) const UNREACHABLE: &str = "unreachable";
+
+/// Action button label for retrying an Unreachable Remote.
+pub(crate) const TRY_AGAIN: &str = "Try again";
+
+/// Action button label while an explicit retry attempt is in flight.
+pub(crate) const TRYING: &str = "Trying…";
+
+/// Action button label when a Relay requires a login before the Remote can be reached.
+pub(crate) const COPY_LOGIN_COMMAND: &str = "Copy login command";
+
+/// Second line drawn on the Sidebar's `[unreachable]` row when a Relay needs a login.
+pub(crate) const LOGIN_NEEDED: &str = "login needed";
+
+/// Element keys for the standing unreachable composer line.
+pub(crate) const UNREACHABLE_LINE_KEY: &str = "unreachable-line";
+pub(crate) const UNREACHABLE_LINE_TEXT_KEY: &str = "unreachable-line-text";
+pub(crate) const UNREACHABLE_ACTION_KEY: &str = "unreachable-action";
+pub(crate) const UNREACHABLE_DETAIL_KEY: &str = "unreachable-reason-detail";
+
+/// One-line summary of an Unreachable Remote: `"studio is unreachable"` or `"studio is unreachable · <brief>"`.
+pub(crate) fn summary_text(name: &str, reason: Option<&UnreachableReason>) -> String {
+    match reason {
+        None | Some(UnreachableReason::Unknown) => format!("{name} is unreachable"),
+        Some(reason) => format!(
+            "{name} is unreachable · {}",
+            unreachable_reason_brief(reason)
+        ),
+    }
+}
+
+/// Static muted dot drawn in place of an animated `Spinner` when a working Turn or Subagent bar is stilled by an
+/// Unreachable Remote.
+pub(crate) fn stilled_dot(diameter: f32, kit: &Kit) -> El {
+    row().w(14.0).justify_center().a11y_hidden().child(
+        el().size(diameter, diameter)
+            .radius(diameter / 2.0)
+            .fill(kit.c.icon_muted),
+    )
+}
+
+/// Shared data extracted once for both [`composer_banner`] and [`dialog_banner`].
+struct BannerReading {
+    summary: String,
+    detail: Option<String>,
+    login_relay: Option<String>,
+    retrying: bool,
+}
+
+fn banner_reading(window: &Window) -> Option<BannerReading> {
+    let remote = window.model.unreachable_remote()?;
+    let outlook = window.model.outlook();
+    let reason = remote.recovery.unreachable.as_ref();
+    let retrying = window.model.is_origin_retrying(outlook);
+    let summary = summary_text(remote.name, reason);
+    let detail = reason.and_then(unreachable_reason_actionable_in_full);
+    let login_relay = match reason {
+        Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
+        _ => None,
+    };
+    Some(BannerReading {
+        summary,
+        detail,
+        login_relay,
+        retrying,
+    })
+}
+
+/// The standing unreachable line over the composer (when the Outlook's Remote is Unreachable past its 1-second grace,
+/// or revealed immediately by a refused act inside the grace): `studio is unreachable · Try again` (or with the brief
+/// reason in between, or `"Copy login command"` when a Relay needs a login), plus the TUI's full sentence wrapped
+/// beneath for the three actionable reasons. No attempt count and no countdown.
+pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
+    let reading = banner_reading(window)?;
+    let action = action_button(
+        UNREACHABLE_ACTION_KEY,
+        reading.login_relay,
+        reading.retrying,
+        kit,
+    );
+
+    let mut head = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .wrap()
+        .child(
+            text(reading.summary)
+                .key(UNREACHABLE_LINE_TEXT_KEY)
+                .font(kit.ty.small_medium)
+                .color(theme::role(
+                    kit,
+                    shaman_client_model::status::StatusRole::Warning,
+                )),
+        )
+        .child(
+            text("·")
+                .font(kit.ty.small)
+                .color(kit.c.text_faint)
+                .a11y_hidden(),
+        )
+        .child(action);
+
+    let Some(detail) = reading.detail else {
+        head = head
+            .key(UNREACHABLE_LINE_KEY)
+            .role("status")
+            .live_region(LiveRegion::Polite);
+        return Some(head);
+    };
+
+    Some(
+        col()
+            .key(UNREACHABLE_LINE_KEY)
+            .role("status")
+            .live_region(LiveRegion::Polite)
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(head)
+            .child(
+                text(detail)
+                    .key(UNREACHABLE_DETAIL_KEY)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .wrap()
+                    .min_w(0.0),
+            ),
+    )
+}
+
+/// Inline unreachable notice drawn inside an open modal dialog (Workspace Picker, Worktree Selector, Directory
+/// Browser, or future pickers) when the Outlook's Remote stops answering while the dialog stands open.
+pub(crate) fn dialog_banner(window: &Window, dialog_prefix: &str, kit: &Kit) -> Option<El> {
+    let reading = banner_reading(window)?;
+    let action = action_button(
+        format!("{dialog_prefix}-unreachable-action"),
+        reading.login_relay,
+        reading.retrying,
+        kit,
+    );
+
+    let head = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(reading.summary)
+                .key(format!("{dialog_prefix}-unreachable-text"))
+                .font(kit.ty.small_medium)
+                .color(theme::role(
+                    kit,
+                    shaman_client_model::status::StatusRole::Warning,
+                ))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(action);
+
+    let mut banner = col()
+        .key(format!("{dialog_prefix}-unreachable"))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(4.0)
+        .fill(kit.c.warning.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_base)
+        .child(head);
+    if let Some(detail) = reading.detail {
+        banner = banner.child(
+            text(detail)
+                .key(format!("{dialog_prefix}-unreachable-detail"))
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    Some(banner)
+}
+
+/// The action button on the unreachable line or dialog banner: `"Copy login command"` when a Relay needs a login,
+/// `"Trying…"` (disabled) while an explicit retry is in flight, or `"Try again"`.
+fn action_button(
+    key: impl Into<String>,
+    login_relay: Option<String>,
+    retrying: bool,
+    kit: &Kit,
+) -> El {
+    let key = key.into();
+    if let Some(relay) = login_relay {
+        Button::new(COPY_LOGIN_COMMAND)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.copy_relay_login_command(tx, &relay);
+            })
+            .build(kit)
+            .key(key)
+            .preserve_focus_on_press(true)
+    } else if retrying {
+        Button::new(TRYING)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(true)
+            .build(kit)
+            .key(key)
+            .preserve_focus_on_press(true)
+    } else {
+        Button::new(TRY_AGAIN)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(Window::retry_unreachable_outlook)
+            .build(kit)
+            .key(key)
+            .preserve_focus_on_press(true)
+    }
+}
+
+impl Window {
+    /// Retries the current Outlook's Unreachable Remote immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
+    /// the command is unavailable on the composer line.
+    pub(crate) fn retry_unreachable_outlook(&mut self) {
+        if let CommandAvailability::Unavailable(reason) = self.model.command_availability(
+            SemanticCommandId::RemoteRetry,
+            &AvailabilityContext::for_desktop(),
+        ) {
+            self.model.say(reason);
+            return;
+        }
+        let outlook = self.model.outlook().clone();
+        if self.model.is_origin_retrying(&outlook) {
+            return;
+        }
+        self.retry_unreachable_origin(outlook);
+    }
+
+    /// Copies `shaman relay login <relay>` to the system clipboard, as `"Copy login command"` asks.
+    pub(crate) fn copy_relay_login_command(&mut self, tx: &mut Tx, relay: &str) {
+        self.services.clipboard.copy(tx, relay_login_command(relay));
+    }
+
+    /// Refuses an act bound for the current Outlook when it is an Unreachable Remote.
+    pub(crate) fn refuse_outlook_if_unreachable(&mut self) -> bool {
+        self.model.refuse_outlook_if_unreachable().is_some()
+    }
+
+    /// Refuses an act bound for the open Session when its Origin is an Unreachable Remote.
+    pub(crate) fn refuse_open_session_if_unreachable(&mut self) -> bool {
+        self.model.refuse_open_session_if_unreachable().is_some()
+    }
+
+    /// Refuses a Semantic Command whose reach is [`SemanticReach::Origin`] when the current Outlook is Unreachable.
+    pub(crate) fn refuse_command_if_unreachable(&mut self, id: SemanticCommandId) -> bool {
+        self.model.refuse_command_if_unreachable(id).is_some()
+    }
+
+    /// Refuses dropping or pasting a picture when the target Origin is an Unreachable Remote, ending any remaining
+    /// 1-second grace and returning the veil's refusal words.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "picture drop/paste veil arrives in #871; this seam supplies the unreachable refusal words"
+        )
+    )]
+    pub(crate) fn refuse_picture_if_unreachable(&mut self) -> Option<String> {
+        self.model.refuse_picture_if_unreachable()
+    }
+}

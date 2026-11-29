@@ -65,6 +65,7 @@ mod subagent;
 mod testing;
 mod theme;
 mod transcript;
+mod unreachable;
 mod whole_window;
 mod window;
 

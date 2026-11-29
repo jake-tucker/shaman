@@ -87,6 +87,16 @@ impl ClientModel {
     /// on its way or failed to open, is a Subagent's, or a Prompt is already
     /// on its way unanswered.
     pub fn composer_button(&self, sessions_beneath_working: bool) -> ComposerButton {
+        let target_origin = match self.open.route() {
+            Some(route) => &route.origin,
+            None => &self.outlook,
+        };
+        if self.connection.is_unreachable(target_origin) {
+            return ComposerButton {
+                act: ComposerAct::Send,
+                enabled: false,
+            };
+        }
         let typed = !self.drafts.text(&self.draft_in_view()).trim().is_empty();
         if !typed && self.interrupt_held_for_claim() {
             return ComposerButton {
@@ -102,7 +112,11 @@ impl ClientModel {
                 enabled: true,
             };
         }
-        if !typed && self.provisional().is_some_and(ProvisionalSession::refused) {
+        if !typed
+            && self
+                .provisional()
+                .is_some_and(ProvisionalSession::can_manual_retry)
+        {
             return ComposerButton {
                 act: ComposerAct::Retry,
                 enabled: true,
@@ -117,8 +131,13 @@ impl ClientModel {
             .open
             .snapshot()
             .is_some_and(|snapshot| snapshot.session.parent.is_some());
-        let enabled =
-            !self.open.is_loading() && !subagents && self.submissions.pending_prompt_id().is_none();
+        let waiting_for_remote = self
+            .provisional()
+            .is_some_and(|claim| claim.waiting_for_remote().is_some() && !claim.can_manual_retry());
+        let enabled = !self.open.is_loading()
+            && !subagents
+            && !waiting_for_remote
+            && self.submissions.pending_prompt_id().is_none();
         ComposerButton { act, enabled }
     }
 
@@ -253,7 +272,11 @@ impl ClientModel {
         if self.subagents_working(sessions_beneath_working) {
             return Some(InterruptTarget::Subagents);
         }
-        if self.provisional().is_some_and(|claim| !claim.refused()) {
+        if self
+            .provisional()
+            .is_some_and(|claim| !claim.refused() && claim.waiting_for_remote().is_none())
+            && !self.connection.is_unreachable(&self.outlook)
+        {
             return Some(InterruptTarget::Prompt);
         }
         let snapshot = self.open.snapshot()?;

@@ -200,6 +200,7 @@ impl Window {
     pub(crate) fn has_open_menu(&self) -> bool {
         self.sidebar.choosing_scope
             || self.sidebar.menu.is_some()
+            || self.sidebar.unreachable_menu.is_some()
             || self.pickers.workspace_menu.is_some()
     }
 
@@ -317,6 +318,9 @@ impl Window {
     /// it out. Any listed command that cannot act as things stand is refused with the availability function's sentence
     /// on the composer line (spec E11). A command whose surface is not built yet does nothing and returns `false`.
     pub(crate) fn run_command(&mut self, id: SemanticCommandId, tx: &mut Tx) -> bool {
+        if self.refuse_command_if_unreachable(id) {
+            return true;
+        }
         let ctx = self.availability_context();
         if let CommandAvailability::Unavailable(reason) = self.model.command_availability(id, &ctx)
         {
@@ -400,12 +404,12 @@ impl Window {
                 self.open_queued_prompts();
                 true
             }
-            SemanticCommandId::ServerRestart => {
-                self.open_restart_dialog();
+            SemanticCommandId::RemoteRetry => {
+                self.retry_unreachable_outlook();
                 true
             }
-            SemanticCommandId::RemoteRetry => {
-                self.retry_unreachable_origin(self.model.outlook().clone());
+            SemanticCommandId::ServerRestart => {
+                self.open_restart_dialog();
                 true
             }
             SemanticCommandId::ApplicationExit => {

@@ -1361,6 +1361,26 @@ pub fn slash_text_invocation(text: &str) -> Option<(SemanticCommandId, Option<St
     })
 }
 
+/// The slash command a submitted composer draft names, matching the catalog's
+/// exact slash names and aliases: a command that `takes_text` matches with or
+/// without trailing text (the same rule as [`slash_text_invocation`]), and a
+/// command that takes no text matches when nothing follows its name but
+/// whitespace. Every other draft returns `None`.
+pub fn slash_command_invocation(text: &str) -> Option<SemanticCommandId> {
+    if let Some((id, _)) = slash_text_invocation(text) {
+        return Some(id);
+    }
+    let draft = text.strip_prefix('/')?;
+    let (name, rest) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    SEMANTIC_COMMANDS.iter().find_map(|command| {
+        let slash = command.slash.filter(|slash| !slash.takes_text)?;
+        (slash.name == name || slash.aliases.contains(&name)).then_some(command.id)
+    })
+}
+
 /// The name a submitted composer draft spells as a slash command when no
 /// command answers to it: a draft opening with `/` and a word of letters,
 /// digits, `-` or `_` — `/zzzz`, `/zzzz and some text` — that is neither the

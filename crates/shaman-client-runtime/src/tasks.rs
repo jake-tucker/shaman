@@ -12,6 +12,7 @@ use anyhow::Result;
 use shaman_client_model::{
     attachments::ThumbnailRequest,
     listing::SessionListRequest,
+    submission::CreationAttempt,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_managed_client::{ManagedClient, SessionCommands, SessionSubscription};
@@ -63,9 +64,38 @@ pub(crate) struct SessionTasks {
     resolving_workspaces: HashMap<WorkspaceResolutionSurface, (u64, JoinHandle<()>)>,
     /// Each thumbnail fetch in flight, by the request its answer names.
     pub(crate) fetching_thumbnails: HashMap<ThumbnailRequest, JoinHandle<()>>,
+    /// The Session creation request currently in flight, if any; replaced and
+    /// aborted whenever a retry supersedes it.
+    creating_session: Option<(CreationAttempt, JoinHandle<()>)>,
 }
 
 impl SessionTasks {
+    /// Tracks a newly spawned Session creation task, aborting any superseded
+    /// earlier creation attempt so a delayed failure cannot race with a retry.
+    pub(crate) fn replace_creation(&mut self, attempt: CreationAttempt, task: JoinHandle<()>) {
+        if let Some((_, previous)) = self.creating_session.replace((attempt, task)) {
+            previous.abort();
+        }
+    }
+
+    /// Returns whether `attempt` matches the active creation (clearing it when
+    /// it does) or `false` when a newer retry has already superseded it.
+    pub(crate) fn take_creation_failure(&mut self, attempt: CreationAttempt) -> bool {
+        match self.creating_session.as_ref() {
+            Some((current, _)) if *current != attempt => false,
+            Some(_) => {
+                self.creating_session = None;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Clears the tracked Session creation once a Session is created.
+    pub(crate) fn finish_creation(&mut self) {
+        self.creating_session = None;
+    }
+
     /// Drops the live subscription, leaving any attempt to establish a new one
     /// running: the Session itself is still current.
     pub(crate) fn end_subscription(&mut self) {
@@ -560,6 +590,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         for (_, task) in self.fetching_thumbnails.drain() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.creating_session.take() {
             task.abort();
         }
     }

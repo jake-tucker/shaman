@@ -4937,6 +4937,35 @@ impl Application {
         self.state.model.open().loading_deadline()
     }
 
+    pub(super) fn current_creation_attempt(
+        &self,
+    ) -> Option<shaman_client_model::submission::CreationAttempt> {
+        self.state.model.current_creation_attempt()
+    }
+
+    pub(super) fn handle_session_creation_failed(
+        &mut self,
+        attempt: shaman_client_model::submission::CreationAttempt,
+        prompt_id: PromptId,
+        code: Option<SessionErrorCode>,
+        error: String,
+    ) -> Result<ApplicationTransition> {
+        self.state.remember_agent_selection_presentation();
+        let applied = self
+            .state
+            .apply_letting_go(ClientEvent::SessionCreationFailed {
+                attempt,
+                prompt_id,
+                code,
+                error,
+            });
+        if applied.answered {
+            self.state.note_claim_refused();
+        }
+        self.state.hand_on_relay_outcome();
+        Ok(application_transition(applied.transition))
+    }
+
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
         let carries_settings = matches!(
             &event,
@@ -6088,9 +6117,17 @@ impl Application {
                 code,
                 error,
             } => {
+                let attempt = self
+                    .state
+                    .model
+                    .current_creation_attempt()
+                    .unwrap_or_else(|| {
+                        shaman_client_model::submission::CreationAttempt::from_count(0)
+                    });
                 let applied = self
                     .state
                     .apply_letting_go(ClientEvent::SessionCreationFailed {
+                        attempt,
                         prompt_id,
                         code,
                         error,
@@ -12977,7 +13014,9 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
             prompt_id,
             request,
         },
-        ClientTransition::CreateSession(request) => ApplicationTransition::CreateSession(request),
+        ClientTransition::CreateSession { request, .. } => {
+            ApplicationTransition::CreateSession(request)
+        }
         ClientTransition::PromotePrompt { session, prompt_id } => {
             ApplicationTransition::PromotePrompt { session, prompt_id }
         }

@@ -35,6 +35,10 @@ struct OriginRecovery {
     /// Why the latest attempt failed outright, once an attempt has failed
     /// while this loss goes on retrying.
     last_error: Option<RecoveryFailure>,
+    /// Whether the reader explicitly asked to try reaching this Origin again
+    /// ("Try again" / `⌘R` / `Ctrl+R`) and that attempt has not yet answered or
+    /// failed.
+    retrying: bool,
 }
 
 /// How the Client's own Server and every Origin it reads stand, as their
@@ -228,7 +232,9 @@ impl Connection {
 
     /// Notes that one Origin's Server has stopped answering. A loss already
     /// being drawn goes on being drawn across the attempts that follow, so the
-    /// grace period is served once per loss rather than once per retry.
+    /// grace period is served once per loss rather than once per retry. Any
+    /// in-flight manual retry attempt has now reported back as failed, so
+    /// `"Trying…"` returns to `"Try again"`.
     pub(crate) fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
         let (presented, served, last_error) = self
             .recovering
@@ -243,8 +249,35 @@ impl Connection {
                 presented,
                 served,
                 last_error,
+                retrying: false,
             },
         );
+    }
+
+    /// Notes that the reader explicitly asked to retry reaching `origin` now
+    /// ("Try again" / `⌘R` / `Ctrl+R`). Ends any remaining grace period so the
+    /// status stays visible as `"Trying…"` until the attempt answers or fails.
+    pub fn begin_retry(&mut self, origin: &Outlook) {
+        if let Some(held) = self.recovering.get_mut(origin) {
+            held.served = true;
+            held.presented = true;
+            held.retrying = true;
+        }
+    }
+
+    /// Whether an explicit retry attempt for `origin` is currently in flight
+    /// (showing `"Trying…"` and disabled until it answers or fails).
+    pub fn is_retrying(&self, origin: &Outlook) -> bool {
+        self.recovering
+            .get(origin)
+            .is_some_and(|held| held.retrying)
+    }
+
+    /// Immediately presents `origin`'s recovery if it is currently waiting out
+    /// its grace period — as when a reader attempts a refused act inside the
+    /// 1-second grace.
+    pub fn present_recovery_now(&mut self, origin: &Outlook) {
+        self.present_recovery(origin);
     }
 
     /// An Origin answers again, or is past recovering. Reconnection is
@@ -348,6 +381,17 @@ impl Connection {
         self.recovering.get(origin)?.status.unreachable.as_ref()
     }
 
+    /// The Relay address requiring a login to reach `origin`, if its latest
+    /// unreachable reason is [`UnreachableReason::RelayLoginNeeded`].
+    pub fn relay_login_needed(&self, origin: &Outlook) -> Option<&str> {
+        match self.unreachable_reason(origin)? {
+            UnreachableReason::RelayLoginNeeded { relay } => Some(relay.as_str()),
+            UnreachableReason::RelayCapReached { .. }
+            | UnreachableReason::RelayDifferentAccounts { .. }
+            | UnreachableReason::Unknown => None,
+        }
+    }
+
     /// Whether any paired Remote is currently Unreachable.
     pub fn has_unreachable_remote(&self) -> bool {
         self.recovering
@@ -372,6 +416,18 @@ impl Connection {
             "{remote} is unreachable{why}; this waits until it answers"
         ))
     }
+
+    /// The refusal words when a picture is dropped or pasted toward an
+    /// Unreachable Remote, or `None` when `origin` is answering or Local.
+    pub fn unreachable_picture_refusal(&self, origin: &Outlook) -> Option<String> {
+        if !self.is_unreachable(origin) {
+            return None;
+        }
+        let remote = origin.remote_name()?;
+        Some(format!(
+            "{remote} is unreachable; pictures can't be attached until it answers"
+        ))
+    }
 }
 
 /// `reason` in brief, for a one-line refusal or status banner that names the
@@ -392,4 +448,51 @@ pub fn unreachable_reason_brief(reason: &UnreachableReason) -> String {
         UnreachableReason::RelayLoginNeeded { relay } => format!("login needed at {relay}"),
         UnreachableReason::Unknown => "Unreachable".to_owned(),
     }
+}
+
+/// `reason` in full, with what its reader can do about it, for the three
+/// actionable Relay reasons (`RelayCapReached`, `RelayDifferentAccounts`,
+/// `RelayLoginNeeded`), or `None` for an unknown reason. Shared by the TUI and
+/// the desktop app so both speak the exact same sentences.
+pub fn unreachable_reason_actionable_in_full(reason: &UnreachableReason) -> Option<String> {
+    match reason {
+        UnreachableReason::RelayCapReached { relay, limit } => {
+            let connections = if *limit == 1 {
+                "connection"
+            } else {
+                "connections"
+            };
+            Some(format!(
+                "Your account has reached the relay's cap of {limit} {connections} joined at \
+                 once at {relay}, so it joins no more until one ends; ask the relay's operator \
+                 to raise the cap if that is too few"
+            ))
+        }
+        UnreachableReason::RelayDifferentAccounts { relay, account } => Some(format!(
+            "Accounts differ at the relay at {relay}: this server is logged in there as {} ({}) \
+             and the remote under another account, and a relay joins only servers logged in \
+             under the same one, so log this server in there as the user the remote is logged \
+             in as, or pair the two directly",
+            account.username, account.provider
+        )),
+        UnreachableReason::RelayLoginNeeded { relay } => Some(format!(
+            "Login needed at the relay at {relay}: it joins this server to nothing until this \
+             server logs in there, so log in to try again"
+        )),
+        UnreachableReason::Unknown => None,
+    }
+}
+
+/// `reason` in full, with what its user can do about it, including a fallback
+/// sentence for an unknown reason.
+pub fn unreachable_reason_in_full(reason: &UnreachableReason) -> String {
+    unreachable_reason_actionable_in_full(reason).unwrap_or_else(|| {
+        "This Remote can't be reached, for a reason this Shaman does not know.".to_owned()
+    })
+}
+
+/// The CLI command a user runs in a terminal to log into `relay`, copied by
+/// `"Copy login command"`.
+pub fn relay_login_command(relay: &str) -> String {
+    format!("shaman relay login {relay}")
 }

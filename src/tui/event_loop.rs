@@ -548,7 +548,16 @@ impl RunLoop {
                 },
             }),
             Transition::CreateSession(request) => {
-                asks.push(Ask::Model(ClientTransition::CreateSession(request)));
+                let attempt = self
+                    .application
+                    .current_creation_attempt()
+                    .unwrap_or_else(|| {
+                        shaman_client_model::submission::CreationAttempt::from_count(0)
+                    });
+                asks.push(Ask::Model(ClientTransition::CreateSession {
+                    attempt,
+                    request,
+                }));
             }
             Transition::AdmitPrompt { session, request } => {
                 asks.push(Ask::Model(ClientTransition::AdmitPrompt {
@@ -1055,17 +1064,14 @@ impl RunLoop {
                 self.apply(ApplicationEvent::SessionCreated(*snapshot), asks)?;
             }
             RuntimeEvent::SessionCreationFailed {
+                attempt,
                 prompt_id,
                 code,
                 error,
             } => {
                 self.needs_redraw = true;
                 self.application
-                    .handle_event(ApplicationEvent::SessionCreationFailed {
-                        prompt_id,
-                        code,
-                        error,
-                    })?;
+                    .handle_session_creation_failed(attempt, prompt_id, code, error)?;
             }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
