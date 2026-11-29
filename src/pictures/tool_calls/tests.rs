@@ -131,7 +131,10 @@ fn twenty_mebibytes_are_kept_together_the_same_bytes_counted_once() {
     pictures.push_image(&encoded(&png_of(MAX_PICTURE_BYTES, 2)));
     pictures.push_image(&encoded(&png_of(100, 3)));
     pictures.push_image(&encoded(&first));
-    assert_eq!(MAX_TOOL_CALL_PICTURE_BYTES, 2 * MAX_PICTURE_BYTES);
+    assert_eq!(
+        super::allowance::MAX_PICTURE_BYTES_TOGETHER,
+        2 * MAX_PICTURE_BYTES
+    );
     assert_eq!(
         read(&pictures),
         [
@@ -197,5 +200,25 @@ async fn bytes_that_cannot_be_stored_could_not_be_read_wherever_they_stand() {
             Err(PictureNotKept::Unreadable),
             Err(PictureNotKept::Unreadable),
         ]
+    );
+}
+
+#[test]
+fn an_image_part_whose_bytes_were_not_handed_over_could_not_be_read_and_counts() {
+    let mut pictures = ToolCallPictures::new();
+    pictures.push_without_bytes();
+    pictures.push_image(&encoded(&png()));
+    for _ in 0..15 {
+        pictures.push_without_bytes();
+    }
+    assert_eq!(
+        read(&pictures)[..2],
+        [Err(PictureNotKept::Unreadable), Ok(png().len() as u64)]
+    );
+    assert_eq!(read(&pictures).len(), 17, "it has an entry");
+    assert_eq!(
+        read(&pictures)[16],
+        Err(PictureNotKept::TooMany),
+        "and counts among the sixteen"
     );
 }

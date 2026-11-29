@@ -1651,11 +1651,14 @@ impl<'a> Validation<'a> {
                 output,
                 output_truncated,
                 omitted_parts,
+                pictures,
                 ..
             } if !status.is_open()
                 || !output.is_empty()
                 || *output_truncated
                 || *omitted_parts != 0
+                // Its Pictures arrive with its completion.
+                || !pictures.is_empty()
         ) {
             bail!("Session update added a Tool Call Activity outside its initial state");
         }
@@ -2926,6 +2929,81 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{what} is added: {error}"));
         }
+    }
+
+    /// A Tool Call's Pictures arrive with its completion, so one added
+    /// holding any is refused, and its completion's list stands on it
+    /// (ADR-0088).
+    #[test]
+    fn a_tool_call_is_added_with_no_pictures_and_its_completion_brings_them() {
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        let mut snapshot = empty_snapshot(session_id);
+        snapshot.turns.push(active_continuation(turn_id));
+        let id = ActivityId::new();
+        let added = |pictures| Activity::ToolCall {
+            id,
+            turn_id,
+            status: ActivityStatus::Active,
+            name: "screenshot".to_owned(),
+            server: None,
+            input: String::new(),
+            input_truncated: false,
+            output: String::new(),
+            output_truncated: false,
+            omitted_parts: 0,
+            pictures,
+        };
+        let pictures = vec![
+            crate::PictureOutcome::kept(image("a", 3)),
+            crate::PictureOutcome::not_kept(crate::PictureNotKept::TooMany),
+        ];
+        let update = |revision: u64, changes| SessionUpdate {
+            session_id,
+            revision: SessionRevision(revision),
+            changes,
+        };
+        assert!(
+            apply_update(
+                &mut snapshot.clone(),
+                &update(
+                    snapshot.revision.0 + 1,
+                    vec![SessionChange::ActivityAdded {
+                        activity: added(pictures.clone()),
+                    }],
+                ),
+            )
+            .is_err(),
+            "a Tool Call added holding Pictures is refused"
+        );
+        let revision = snapshot.revision.0;
+        apply_update(
+            &mut snapshot,
+            &update(
+                revision + 1,
+                vec![
+                    SessionChange::ActivityAdded {
+                        activity: added(Vec::new()),
+                    },
+                    SessionChange::ToolCallStatusChanged {
+                        activity_id: id,
+                        status: ActivityStatus::Completed,
+                        omitted_parts: 2,
+                        pictures: pictures.clone(),
+                    },
+                ],
+            ),
+        )
+        .expect("a Tool Call completes bringing its Pictures");
+        let [
+            Activity::ToolCall {
+                pictures: standing, ..
+            },
+        ] = &snapshot.activities[..]
+        else {
+            panic!("one Tool Call");
+        };
+        assert_eq!(standing, &pictures);
     }
 
     #[test]

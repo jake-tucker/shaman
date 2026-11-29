@@ -131,9 +131,9 @@ use copilot_sdk::{
     session_events::{
         AssistantIdleData, AssistantMessageData, AssistantMessageDeltaData,
         AssistantMessageStartData, AssistantReasoningData, AssistantReasoningDeltaData,
-        AssistantUsageData, AutoTier, AutoTierSwitchFailureReason, ModelCallFailureData,
-        ModelCallFailureSource, PersistedBinaryImageType, PersistedBinaryResult,
-        SessionAutoModeResolvedData, SessionAutoTierSwitchFailedData,
+        AssistantUsageData, AutoTier, AutoTierSwitchFailureReason, BinaryAssetReferenceType,
+        ModelCallFailureData, ModelCallFailureSource, OmittedBinaryType, PersistedBinaryImageType,
+        PersistedBinaryResult, SessionAutoModeResolvedData, SessionAutoTierSwitchFailedData,
         SessionCompactionCompleteData, SessionErrorData, SessionEventType, SessionIdleData,
         SessionModelChangeData, SubagentCompletedData, SubagentFailedData, SubagentStartedData,
         SystemNotificationData, ToolExecutionCompleteContent,
@@ -4485,13 +4485,28 @@ fn returned_pictures(completed: &ToolExecutionCompleteData, copy: PictureCopy) -
         }
         PictureCopy::Models => {
             for part in result.binary_results_for_llm.as_deref().unwrap_or_default() {
-                if let PersistedBinaryResult::PersistedBinaryImage(binary) = part {
-                    match binary.r#type {
+                match part {
+                    PersistedBinaryResult::PersistedBinaryImage(binary) => match binary.r#type {
                         PersistedBinaryImageType::Image => pictures.push_image(&binary.data),
                         PersistedBinaryImageType::Resource | PersistedBinaryImageType::Unknown => {
                             pictures.push_blob(&binary.data);
                         }
+                    },
+                    // An image whose bytes Copilot left out, or sent once elsewhere and names
+                    // here, is a picture part all the same, which could not be read. Another
+                    // binary result left out may be no picture at all.
+                    PersistedBinaryResult::OmittedBinaryResult(omitted)
+                        if omitted.r#type == OmittedBinaryType::Image =>
+                    {
+                        pictures.push_without_bytes();
                     }
+                    PersistedBinaryResult::BinaryAssetReference(reference)
+                        if reference.r#type == BinaryAssetReferenceType::Image =>
+                    {
+                        pictures.push_without_bytes();
+                    }
+                    PersistedBinaryResult::OmittedBinaryResult(_)
+                    | PersistedBinaryResult::BinaryAssetReference(_) => {}
                 }
             }
         }

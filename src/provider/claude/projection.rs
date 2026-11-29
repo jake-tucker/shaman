@@ -3160,10 +3160,12 @@ fn omitted_result_parts(content: &Value) -> u32 {
     u32::try_from(omitted).unwrap_or(u32::MAX)
 }
 
-/// The pictures a tool result returned: each `image` block whose bytes ride inline, as base64, in
-/// the order the result holds them. An MCP tool's embedded resource whose blob is a picture reaches
-/// the result as such a block; a resource link, as text. The CLI writes the same bytes again beside
-/// the result, in the message's `tool_use_result`, which is never read (ADR-0088).
+/// The pictures a tool result returned: each `image` block, in the order the result holds them,
+/// its bytes those riding inline as base64. One whose bytes do not, standing by an address or
+/// whatever else, is a picture part all the same, which could not be read. An MCP tool's embedded
+/// resource whose blob is a picture reaches the result as such a block; a resource link, as text.
+/// The CLI writes the same bytes again beside the result, in the message's `tool_use_result`,
+/// which is never read (ADR-0088).
 fn returned_pictures(content: &Value) -> ToolCallPictures {
     let mut pictures = ToolCallPictures::new();
     let Value::Array(blocks) = content else {
@@ -3173,14 +3175,14 @@ fn returned_pictures(content: &Value) -> ToolCallPictures {
         if block.get("type").and_then(Value::as_str) != Some("image") {
             continue;
         }
-        let Some(source) = block.get("source") else {
-            continue;
-        };
-        if source.get("type").and_then(Value::as_str) != Some("base64") {
-            continue;
-        }
-        if let Some(encoded) = source.get("data").and_then(Value::as_str) {
-            pictures.push_image(encoded);
+        let source = block.get("source");
+        let inline = source
+            .filter(|source| source.get("type").and_then(Value::as_str) == Some("base64"))
+            .and_then(|source| source.get("data"))
+            .and_then(Value::as_str);
+        match inline {
+            Some(encoded) => pictures.push_image(encoded),
+            None => pictures.push_without_bytes(),
         }
     }
     pictures

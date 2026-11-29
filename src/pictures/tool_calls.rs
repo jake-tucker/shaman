@@ -6,18 +6,23 @@
 //! it, in the result's order, through a [`ToolCallPictures`]; that is the
 //! whole of what a Provider owes. The rest is the same for every Provider:
 //!
-//! - What is a picture part. An image block always is, whatever it holds. An
-//!   embedded resource is one only where its blob begins as a PNG, JPEG, GIF
-//!   or WebP image; a resource link hands over no bytes and is never one.
+//! - What is a picture part. An image block always is, whatever it holds,
+//!   and so is one whose bytes were not handed over, standing by an address
+//!   or a reference, which could not be read. An embedded resource is one
+//!   only where its blob begins as a PNG, JPEG, GIF or WebP image; a resource
+//!   link hands over no bytes and is never one.
 //! - The bytes are told an image by their first bytes, never by the type
 //!   claimed for them, and measured from their header alone.
-//! - The first [`MAX_TOOL_CALL_PICTURES`] parts of one Tool Call are read,
-//!   and every part past them is too many, unread. A part is never decoded
-//!   past what one Picture may be: its length is known from its encoding
-//!   before a byte is decoded, and one past [`MAX_PICTURE_BYTES`] is too
-//!   large as it stands. [`MAX_TOOL_CALL_PICTURE_BYTES`] are kept together,
-//!   the same bytes counted once; a part past what is left is too large, and
-//!   a later one that fits is still kept.
+//! - The [`Allowance`] a Message's pictures are read under: the first
+//!   [`MAX_PICTURES`](super::allowance::MAX_PICTURES) parts of one Tool Call, every one
+//!   counting, kept or not, as a Message's images do, and every part past
+//!   them too many, unread; and
+//!   [`MAX_PICTURE_BYTES_TOGETHER`](super::allowance::MAX_PICTURE_BYTES_TOGETHER) kept
+//!   together, the same bytes counted once, a part past what is left too
+//!   large and a later one that fits still kept. A part is never decoded past
+//!   what one Picture may be: its length is known from its encoding before a
+//!   byte is decoded, and one past [`MAX_PICTURE_BYTES`] is too large as it
+//!   stands.
 //! - Bytes that cannot be decoded could not be read.
 //!
 //! Orchestration then [keeps](ToolCallPictures::keep) them, storing each
@@ -26,26 +31,18 @@
 //! or could not be, says it could not be read, so an id is never handed to a
 //! Client before its bytes can be fetched.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use base64::{
     Engine as _, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 
+use super::allowance::{self, Allowance, Taken};
 use crate::{
     attachments::{AttachmentStore, PICTURE_HEAD_BYTES, begins_as_picture, describe_picture},
-    protocol::{
-        AttachmentDescriptor, AttachmentId, MAX_PICTURE_BYTES, PictureNotKept, PictureOutcome,
-    },
+    protocol::{AttachmentDescriptor, MAX_PICTURE_BYTES, PictureNotKept, PictureOutcome},
 };
-
-/// The most picture parts of one Tool Call that are read.
-pub(crate) const MAX_TOOL_CALL_PICTURES: usize = 16;
-
-/// The most bytes one Tool Call's Pictures keep together: two of the
-/// largest.
-pub(crate) const MAX_TOOL_CALL_PICTURE_BYTES: usize = 20 * 1024 * 1024;
 
 /// Base64 as Providers write it: the standard alphabet, padded or not.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -59,8 +56,8 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct ToolCallPictures {
     parts: Vec<Part>,
-    /// The bytes of the distinct Pictures read so far, together.
-    kept_bytes: usize,
+    /// What the parts read so far have spent of what one Tool Call may keep.
+    allowance: Allowance,
 }
 
 /// One picture part, as far as it has come.
@@ -101,6 +98,19 @@ impl ToolCallPictures {
         }
     }
 
+    /// An image part whose bytes were not handed over: one standing by an
+    /// address, or by a reference to bytes sent elsewhere. A picture part all
+    /// the same, which could not be read.
+    pub fn push_without_bytes(&mut self) {
+        let part = if self.allowance.is_full() {
+            Part::NotKept(PictureNotKept::TooMany)
+        } else {
+            self.allowance.count();
+            Part::NotKept(PictureNotKept::Unreadable)
+        };
+        self.parts.push(part);
+    }
+
     /// How many picture parts were handed over.
     pub fn len(&self) -> usize {
         self.parts.len()
@@ -132,35 +142,25 @@ impl ToolCallPictures {
     /// be stored could not be read, as could every part holding the same
     /// bytes.
     pub(crate) async fn keep(&mut self, attachments: &AttachmentStore) {
-        let mut stored = HashMap::<AttachmentId, bool>::new();
+        let read = self
+            .parts
+            .iter_mut()
+            .filter_map(|part| match part {
+                Part::Read { descriptor, bytes } => Some((
+                    descriptor.clone(),
+                    Arc::try_unwrap(std::mem::take(bytes))
+                        .unwrap_or_else(|shared| (*shared).clone()),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let unstored = allowance::store(attachments, read, "a Tool Call's").await;
         for part in &mut self.parts {
-            let Part::Read { descriptor, bytes } = part else {
-                continue;
-            };
-            let descriptor = descriptor.clone();
-            let bytes =
-                Arc::try_unwrap(std::mem::take(bytes)).unwrap_or_else(|shared| (*shared).clone());
-            let id = descriptor.id.clone();
-            let kept = match attachments.keep_picture(descriptor.clone(), bytes).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(picture_id = %id, "a Tool Call's Picture could not be stored: {error}");
-                    false
-                }
-            };
-            stored.insert(id, kept);
-            *part = if kept {
-                Part::Stored(descriptor)
-            } else {
-                Part::NotKept(PictureNotKept::Unreadable)
-            };
-        }
-        for part in &mut self.parts {
-            if let Part::Again(descriptor) = part {
-                *part = if stored.get(&descriptor.id).copied().unwrap_or(false) {
-                    Part::Stored(descriptor.clone())
-                } else {
+            if let Part::Read { descriptor, .. } | Part::Again(descriptor) = part {
+                *part = if unstored.contains(&descriptor.id) {
                     Part::NotKept(PictureNotKept::Unreadable)
+                } else {
+                    Part::Stored(descriptor.clone())
                 };
             }
         }
@@ -169,9 +169,10 @@ impl ToolCallPictures {
     /// What the next picture part comes to, read under the limits on one
     /// Tool Call.
     fn read(&mut self, encoded: &str) -> Part {
-        if self.parts.len() >= MAX_TOOL_CALL_PICTURES {
+        if self.allowance.is_full() {
             return Part::NotKept(PictureNotKept::TooMany);
         }
+        self.allowance.count();
         if decoded_length(encoded) > MAX_PICTURE_BYTES {
             return Part::NotKept(PictureNotKept::TooLarge);
         }
@@ -184,25 +185,14 @@ impl ToolCallPictures {
         let Some(descriptor) = describe_picture(&bytes) else {
             return Part::NotKept(PictureNotKept::NotAnImage);
         };
-        if self.holds(&descriptor.id) {
-            return Part::Again(descriptor);
+        match self.allowance.take(&descriptor) {
+            Ok(Taken::New) => Part::Read {
+                descriptor,
+                bytes: Arc::new(bytes),
+            },
+            Ok(Taken::Again) => Part::Again(descriptor),
+            Err(reason) => Part::NotKept(reason),
         }
-        if self.kept_bytes + bytes.len() > MAX_TOOL_CALL_PICTURE_BYTES {
-            return Part::NotKept(PictureNotKept::TooLarge);
-        }
-        self.kept_bytes += bytes.len();
-        Part::Read {
-            descriptor,
-            bytes: Arc::new(bytes),
-        }
-    }
-
-    /// Whether a part before holds the Picture `id` names.
-    fn holds(&self, id: &AttachmentId) -> bool {
-        self.parts.iter().any(|part| match part {
-            Part::Read { descriptor, .. } | Part::Stored(descriptor) => descriptor.id == *id,
-            Part::Again(_) | Part::NotKept(_) => false,
-        })
     }
 }
 
