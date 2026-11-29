@@ -212,6 +212,12 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .child(icon(kit.glyph.search, 14.0).color(c.icon_muted))
         .child(search_field);
 
+    // Workaround over Rune at rev `07bf8c5`: `rune_kit::PopupList::build_list` has no group-header rows and filters
+    // disabled items out of `active` while marking them `.disabled(true)` rather than `.aria_disabled(true)`, whereas
+    // E11 requires dimmed rows to remain reachable by the list keys (`focus_selected`) and announced via
+    // `aria_disabled`. Building the same virtualized list directly over `PopupRowMetrics`, `fit_scroll`, and
+    // `scroll_bar` goes away once `PopupList` supports non-selectable group headers and keyboard-reachable
+    // `aria_disabled` items that stay eligible for `active`.
     let row_m = kit
         .metrics
         .popup_row
@@ -389,9 +395,7 @@ fn command_row(
                     .key(palette_row_title_key(id))
                     .font(kit.ty.ui_compact)
                     .color(title_color)
-                    .shrink()
-                    .truncate()
-                    .min_w(0.0)
+                    .nowrap()
                     .a11y_hidden(),
             )
             .child(
@@ -708,7 +712,7 @@ impl Window {
                 self.synced_surface = Some(self.model.key_surface());
                 tx.focus_when_shown(crate::approval::APPROVAL_PANEL_KEY, false);
             }
-            KeySurface::NoticeStrip => {
+            KeySurface::NoticeStrip if self.notices.current().is_some() => {
                 self.set_model_focus(FocusedSurface::NoticeStrip);
                 self.aside_focused = false;
                 self.queue.focused = false;
