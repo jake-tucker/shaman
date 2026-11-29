@@ -3998,7 +3998,9 @@ fn prompt_mutation_response(
             SessionErrorCode::CompactionInProgress,
             "A Compaction is running, and its Turn takes no steer; the Prompt stays queued",
         ),
-        Err(PromptMutationError::Unrecorded) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(PromptMutationError::Unrecorded(_)) => {
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 

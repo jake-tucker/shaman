@@ -111,8 +111,7 @@ pub(crate) use output::{
 pub(crate) use posture::{ApprovalPostureMutationError, ApprovalPostureUpdate};
 pub(crate) use prompts::{
     AdmitPromptError, CreateSessionError, DeliveredTurn, DeliveredTurnStatus, PromotionCandidate,
-    PromotionDisposition, PromptAdmissionDisposition, PromptMutationError, earliest_pending_prompt,
-    effective_delivery,
+    PromptAdmissionDisposition, PromptMutationError, earliest_pending_prompt, effective_delivery,
 };
 pub(crate) use selection::AgentSelectionMutationError;
 pub(crate) use settled::SettleSessionError;

@@ -8,19 +8,21 @@
 //! steer and a Worktree recreated under a working Agent stand beside the
 //! admissions they mirror.
 
-use crate::session_integration::support::{WorkingTurn, read_session_until, working_turn};
-use crate::support::PROGRESS_DEADLINE;
+use crate::session_integration::{
+    provider_support::ControlledProvider,
+    support::{self, WorkingTurn, create_session, read_session_until, working_turn},
+};
+use crate::support::{PROGRESS_DEADLINE, queued_at_stop::QUIET};
 use shaman::{
     protocol::{
-        AdmitPromptRequest, InitialPrompt, Prompt, PromptDelivery, PromptId, PromptStatus,
-        SessionSnapshot, TurnStatus,
+        AdmitPromptRequest, AgentId, AgentIdentity, CreateSessionRequest, InitialPrompt, Prompt,
+        PromptDelivery, PromptId, PromptStatus, SessionListItem, SessionSnapshot, SessionSummary,
+        SettleSessionRequest, TurnStatus,
     },
     provider::{ProviderEvent, ProviderSubagentId},
+    server::{self, ServerConfig},
 };
-use tokio::time::{Duration, timeout};
-
-/// How long a case waits to see that a Provider is asked nothing more.
-const QUIET: Duration = Duration::from_millis(100);
+use tokio::time::timeout;
 
 fn prompt(text: &str) -> InitialPrompt {
     InitialPrompt {
@@ -273,6 +275,236 @@ async fn a_promotion_under_a_continuation_begins_a_turn_of_its_own() {
         PromptStatus::Pending,
         "the Prompt queued before it waits for the next Turn"
     );
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// A Prompt promoted while a later-ordered steer is on its way to the
+/// Provider is steered after it, and neither is sent twice: the steer the
+/// Provider took is recorded delivered whatever its order, so a later steer
+/// reaches the Provider as itself.
+#[tokio::test]
+async fn an_older_prompt_promoted_while_a_later_steer_is_in_flight_is_steered_after_it() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "promotion-behind-in-flight").await;
+    let older = queue(&fixture, "D queued first").await;
+    let later = queue(&fixture, "B queued next").await;
+
+    promote(&fixture, later.id).await;
+    let in_flight = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("the Provider is asked to steer with B");
+    assert_eq!(in_flight.prompt(), "B queued next");
+    promote(&fixture, older.id).await;
+    in_flight.succeed();
+
+    let steered = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("the Provider is asked to steer with D once B is taken");
+    assert_eq!(steered.prompt(), "D queued first", "B is not sent again");
+    steered.succeed();
+    read_until(&fixture, "both are delivered", |snapshot| {
+        status_of(snapshot, later.id) == PromptStatus::Delivered
+            && status_of(snapshot, older.id) == PromptStatus::Delivered
+    })
+    .await;
+
+    let descriptor = fixture.server.descriptor();
+    let third = prompt("E steered after both");
+    fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/prompts",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&AdmitPromptRequest {
+            prompt: third.clone(),
+            delivery: PromptDelivery::Steer,
+        })
+        .send()
+        .await
+        .expect("steer the working Turn")
+        .error_for_status()
+        .expect("the steer is admitted");
+    let steered = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("a later steer reaches the Provider");
+    assert_eq!(steered.prompt(), "E steered after both", "as itself");
+    steered.succeed();
+    read_until(&fixture, "the later steer is delivered", |snapshot| {
+        status_of(snapshot, third.id) == PromptStatus::Delivered
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        fixture.provider_session.try_next_steer().is_none(),
+        "no Prompt is sent twice"
+    );
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// With no Turn at all — a Prompt queued while its Provider is still
+/// starting, already owed a Turn of its own — a promotion makes it a steer
+/// and it begins exactly one Turn, Working from when it was first admitted.
+#[tokio::test]
+async fn a_promotion_with_no_turn_begins_exactly_one_turn() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (runtime, mut provider) = ControlledProvider::new();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state_dir.path(), "promotion-with-no-turn").expect("configure server"),
+        runtime,
+    )
+    .await
+    .expect("spawn server");
+    let descriptor = server.descriptor().clone();
+    let created = create_session(
+        &descriptor,
+        &CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: prompt("A while the Provider starts"),
+        },
+    )
+    .await;
+    let session_id = created.session.id;
+    let start = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Provider is starting");
+    let http = crate::support::loopback_client();
+    let queued = prompt("B queued with no Turn");
+    http.post(format!(
+        "{}/v1/sessions/{session_id}/prompts",
+        descriptor.base_url
+    ))
+    .bearer_auth(&descriptor.token)
+    .json(&AdmitPromptRequest {
+        prompt: queued.clone(),
+        delivery: PromptDelivery::Queue,
+    })
+    .send()
+    .await
+    .expect("queue a Prompt")
+    .error_for_status()
+    .expect("the Prompt is admitted");
+    let before = support::read_session(&descriptor, session_id).await;
+    assert!(before.turns.is_empty(), "no Turn runs yet");
+    let working_since = before.session.working_since;
+
+    let promoted = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts/{}/promote",
+            descriptor.base_url, queued.id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("promote the Prompt")
+        .error_for_status()
+        .expect("the Prompt is promoted")
+        .json::<Prompt>()
+        .await
+        .expect("decode the promoted Prompt");
+    assert_eq!(promoted.delivery, PromptDelivery::Steer);
+    assert_eq!(
+        support::read_session(&descriptor, session_id)
+            .await
+            .session
+            .working_since,
+        working_since,
+        "the Session Works from the first admission, not from the promotion"
+    );
+
+    let mut connected = start.succeed(AgentIdentity {
+        agent: AgentId::new("controlled-agent"),
+        selection: support::hosted_selection("controlled", "test"),
+    });
+    for text in ["A while the Provider starts", "B queued with no Turn"] {
+        let turn = timeout(PROGRESS_DEADLINE, connected.next_turn())
+            .await
+            .unwrap_or_else(|_| panic!("{text} begins a Turn"));
+        assert_eq!(turn.prompt(), text);
+        turn.succeed();
+        connected
+            .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+            .await;
+    }
+    let settled = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "both Turns settle",
+        |snapshot| snapshot.turns.len() == 2 && snapshot.session.working_since.is_none(),
+    )
+    .await;
+    assert_eq!(settled.turns[1].prompt_id, Some(queued.id));
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        connected.try_next_turn().is_none(),
+        "B begins exactly one Turn"
+    );
+    assert!(connected.try_next_steer().is_none(), "and steers none");
+    drop(connected);
+    server.shutdown().await.expect("shut down server");
+}
+
+/// A promotion brings back a Session the user had set aside while it
+/// worked, as the admission of a steer does.
+#[tokio::test]
+async fn a_promotion_brings_back_a_session_set_aside() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "promotion-brings-back").await;
+    let queued = queue(&fixture, "B promoted in a Session set aside").await;
+    let descriptor = fixture.server.descriptor().clone();
+    let settled = fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/settlement",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&SettleSessionRequest { settled: true })
+        .send()
+        .await
+        .expect("set the Session aside")
+        .error_for_status()
+        .expect("the Session is set aside")
+        .json::<SessionSummary>()
+        .await
+        .expect("decode the summary");
+    assert!(settled.settled_at.is_some());
+
+    promote(&fixture, queued.id).await;
+    let listed = fixture
+        .client
+        .get(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("list Sessions")
+        .error_for_status()
+        .expect("the listing answers")
+        .json::<Vec<SessionListItem>>()
+        .await
+        .expect("decode the listing")
+        .into_iter()
+        .find(|item| item.id() == fixture.session_id)
+        .expect("the Session is listed");
+    assert_eq!(
+        listed.settled_at(),
+        None,
+        "the promotion brought the Session back"
+    );
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("the promoted Prompt steers")
+        .succeed();
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
 }

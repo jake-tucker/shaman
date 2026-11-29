@@ -54,7 +54,7 @@ pub(crate) enum AdmitPromptError {
     Unrecorded(String),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PromptMutationError {
     SessionNotFound,
     PromptNotFound,
@@ -63,9 +63,9 @@ pub(crate) enum PromptMutationError {
     /// takes no steer (ADR 0041), so a queued Prompt has nothing to be
     /// promoted into and stays queued.
     CompactionInProgress,
-    /// The promotion could not be recorded in the Session, so the Prompt
-    /// stays queued; the Log says why.
-    Unrecorded,
+    /// The promotion could not be recorded in the Session, for the reason
+    /// given, so the Prompt stays queued.
+    Unrecorded(String),
 }
 
 /// What a promotion of a pending Prompt would be judged as now.
@@ -82,21 +82,12 @@ pub(crate) enum PromotionCandidate {
     },
 }
 
-/// A Prompt promoted to steer, and what its Provider is owed for it: nothing,
-/// where it steered already, as `None`.
+/// A Prompt promoted to steer, and what its Provider is owed for it, as an
+/// admission says it: a Turn of its own, a steer of the working Turn, or
+/// nothing more, where it steered already or was owed a Turn already.
 pub(crate) struct Promotion {
     pub(crate) prompt: Prompt,
-    pub(crate) disposition: Option<PromotionDisposition>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PromotionDisposition {
-    /// It is bound to the working Turn, whose Provider is to be asked to
-    /// steer with it.
-    SteerActive(TurnId),
-    /// It begins a Turn of its own, as a steer admitted with no Turn to take
-    /// it does.
-    StartImmediately,
+    pub(crate) disposition: PromptAdmissionDisposition,
 }
 
 pub(crate) struct PromptAdmission {
@@ -1025,6 +1016,11 @@ impl SessionStore {
         record.next_pending_steer(turn_id)
     }
 
+    /// Records `prompt_id` delivered into `turn_id`, which its Provider has
+    /// taken as a steer. The actor asks for steers earliest first, but a
+    /// promotion may bind an earlier Prompt while a later one is on its way
+    /// to the Provider, so what the Provider took is recorded whatever its
+    /// order, and the earlier one is steered after it.
     pub(crate) fn deliver_steer(
         &self,
         session_id: SessionId,
@@ -1043,14 +1039,6 @@ impl SessionStore {
             let Some(prompt) = record.pending_steer(turn_id, prompt_id)? else {
                 return Ok(None);
             };
-            let earliest = record
-                .next_pending_steer(turn_id)?
-                .expect("the target is a pending steer Prompt");
-            if earliest.id != prompt_id {
-                return Err(anyhow!(
-                    "Steer Prompts must be delivered in admission order"
-                ));
-            }
             prompt.clone()
         };
         let mut changes = Vec::with_capacity(2);
@@ -1236,17 +1224,13 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or(PromptMutationError::SessionNotFound)?;
-        let prompt = promotable(&record.snapshot, prompt_id)?;
-        if prompt.delivery == PromptDelivery::Steer {
-            return Ok(PromotionCandidate::AlreadySteering(prompt.clone()));
-        }
-        if holding_turn(&record.snapshot).is_some() {
-            return Err(PromptMutationError::CompactionInProgress);
-        }
-        Ok(PromotionCandidate::Queued {
-            prompt: prompt.clone(),
-            delivery: effective_delivery(&record.snapshot, PromptDelivery::Steer),
-            snapshot: Box::new(record.snapshot.clone()),
+        Ok(match promotable(&record.snapshot, prompt_id)? {
+            Promotable::Steering(prompt) => PromotionCandidate::AlreadySteering(prompt.clone()),
+            Promotable::Queued(prompt) => PromotionCandidate::Queued {
+                prompt: prompt.clone(),
+                delivery: effective_delivery(&record.snapshot, PromptDelivery::Steer),
+                snapshot: Box::new(record.snapshot.clone()),
+            },
         })
     }
 
@@ -1254,9 +1238,11 @@ impl SessionStore {
     /// made at this moment would take it: bound to the working Turn where
     /// one takes a steer, and otherwise — under a Continuation, or with no
     /// Turn at all — owed a Turn of its own from this commit, as a steer
-    /// admitted then is. Under the Turn a requested Compaction began it is
-    /// refused and stays queued (ADR 0041). One already a steer is answered
-    /// as it stands, and nothing more is owed for it.
+    /// admitted then is, unless it was owed one already, whose first stamp
+    /// stands. Under the Turn a requested Compaction began it is refused and
+    /// stays queued (ADR 0041). One already a steer is answered as it
+    /// stands, and nothing more is owed for it. Like an admission, it brings
+    /// back a Session the user had set aside.
     ///
     /// Judged afresh under the store's lock: what the checks read before it
     /// may have moved on, and the Provider actor repeats them as it steers.
@@ -1269,29 +1255,33 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let (mut prompt, disposition) = {
-            let record = state
-                .sessions
-                .get(&session_id)
-                .ok_or(PromptMutationError::SessionNotFound)?;
-            let prompt = promotable(&record.snapshot, prompt_id)?.clone();
-            if prompt.delivery == PromptDelivery::Steer {
+        let record = state
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PromptMutationError::SessionNotFound)?;
+        let mut prompt = match promotable(&record.snapshot, prompt_id)? {
+            Promotable::Steering(prompt) => {
                 return Ok(Promotion {
-                    prompt,
-                    disposition: None,
+                    prompt: prompt.clone(),
+                    disposition: PromptAdmissionDisposition::RemainPending,
                 });
             }
-            if holding_turn(&record.snapshot).is_some() {
-                return Err(PromptMutationError::CompactionInProgress);
-            }
-            let disposition = match steerable_turn(&record.snapshot) {
-                Some(turn_id) => PromotionDisposition::SteerActive(turn_id),
-                None => PromotionDisposition::StartImmediately,
-            };
-            (prompt, disposition)
+            Promotable::Queued(prompt) => prompt.clone(),
+        };
+        // A Prompt queued while no Turn ran was owed a Turn of its own as it
+        // was admitted, and its start is on its way already.
+        let owed_a_turn = record.turn_start_admissions.contains_key(&prompt_id);
+        let steer_target = (!owed_a_turn)
+            .then(|| steerable_turn(&record.snapshot))
+            .flatten();
+        let disposition = match (owed_a_turn, steer_target) {
+            (true, _) => PromptAdmissionDisposition::RemainPending,
+            (false, Some(_)) => PromptAdmissionDisposition::SteerActive,
+            (false, None) => PromptAdmissionDisposition::StartImmediately,
         };
         let turn_start =
-            matches!(disposition, PromotionDisposition::StartImmediately).then_some(prompt_id);
+            (disposition == PromptAdmissionDisposition::StartImmediately).then_some(prompt_id);
+        let reactivation = record.reactivate(session_id);
         state
             .commit_admission(
                 &self.storage,
@@ -1302,11 +1292,8 @@ impl SessionStore {
                 }],
                 turn_start,
             )
-            .map_err(|error| {
-                tracing::warn!(%session_id, "a promotion was not recorded: {error:#}");
-                PromptMutationError::Unrecorded
-            })?;
-        if let PromotionDisposition::SteerActive(turn_id) = disposition {
+            .map_err(|error| PromptMutationError::Unrecorded(format!("{error:#}")))?;
+        if let Some(turn_id) = steer_target {
             state
                 .sessions
                 .get_mut(&session_id)
@@ -1314,10 +1301,13 @@ impl SessionStore {
                 .steer_targets
                 .insert(prompt_id, turn_id);
         }
+        if let Some(change) = reactivation {
+            state.publish_catalog_change(change);
+        }
         prompt.delivery = PromptDelivery::Steer;
         Ok(Promotion {
             prompt,
-            disposition: Some(disposition),
+            disposition,
         })
     }
 
@@ -1368,12 +1358,21 @@ impl SessionStore {
     }
 }
 
-/// The Prompt `prompt_id` of `snapshot`, where a promotion may take it:
-/// still pending, whether queued or steering already.
+/// A pending Prompt a promotion may take.
+enum Promotable<'a> {
+    /// It steers already.
+    Steering(&'a Prompt),
+    /// It is queued, and nothing a Compaction request began holds it so.
+    Queued(&'a Prompt),
+}
+
+/// The Prompt `prompt_id` of `snapshot`, where a promotion may take it: still
+/// pending, and either steering already or queued where no requested
+/// Compaction's Turn runs (ADR 0041).
 fn promotable(
     snapshot: &SessionSnapshot,
     prompt_id: PromptId,
-) -> Result<&Prompt, PromptMutationError> {
+) -> Result<Promotable<'_>, PromptMutationError> {
     let prompt = snapshot
         .prompts
         .iter()
@@ -1382,7 +1381,13 @@ fn promotable(
     if prompt.status != PromptStatus::Pending {
         return Err(PromptMutationError::PromptNotPending);
     }
-    Ok(prompt)
+    if prompt.delivery == PromptDelivery::Steer {
+        return Ok(Promotable::Steering(prompt));
+    }
+    if holding_turn(snapshot).is_some() {
+        return Err(PromptMutationError::CompactionInProgress);
+    }
+    Ok(Promotable::Queued(prompt))
 }
 
 fn withheld_preparation_prompt(snapshot: &SessionSnapshot) -> Option<&Prompt> {
@@ -1577,5 +1582,94 @@ impl PromptOwner {
             && self.attachments == request.prompt.attachments
             && self.author.as_ref() == author
             && matches!(&self.origin, PromptOrigin::Admission(delivery) if *delivery == request.delivery)
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use crate::{
+        protocol::{
+            AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, InitialPrompt,
+            PromptDelivery, PromptId,
+        },
+        sessions::{PromptAdmissionDisposition, SessionStore, StoreOutcome},
+        storage::{RestoredSessions, StorageRepository, StorageWriter},
+    };
+
+    fn asking(text: &str) -> InitialPrompt {
+        InitialPrompt {
+            id: PromptId::new(),
+            text: text.to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A Prompt queued while no Turn runs is owed a Turn of its own as it is
+    /// admitted. Promoted, it keeps the moment it was first owed one, and its
+    /// Provider is asked for nothing more: the start its admission sent is on
+    /// its way.
+    #[tokio::test]
+    async fn promoting_a_prompt_already_owed_a_turn_keeps_its_first_stamp_and_asks_nothing_more() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let repository = StorageRepository::open(&workspace).await.unwrap();
+        let (writer, sink) = StorageWriter::spawn(repository);
+        let store = SessionStore::new(
+            RestoredSessions::default(),
+            sink,
+            Vec::new(),
+            Default::default(),
+        );
+        let StoreOutcome::Created(created) = store
+            .create(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.clone(),
+                },
+                prompt: asking("A begins the Session"),
+            })
+            .unwrap()
+        else {
+            panic!("the Session is begun");
+        };
+        let session_id = created.session.id;
+        let StoreOutcome::Created(queued) = store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    prompt: asking("B queued with no Turn"),
+                    delivery: PromptDelivery::Queue,
+                },
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("the Prompt is admitted");
+        };
+        assert_eq!(
+            queued.disposition,
+            PromptAdmissionDisposition::StartImmediately
+        );
+        let stamp = |store: &SessionStore| {
+            store.state.lock().unwrap().sessions[&session_id]
+                .turn_start_admissions
+                .get(&queued.prompt.id)
+                .copied()
+        };
+        let first = stamp(&store).expect("B is owed a Turn");
+
+        let promotion = store.promote(session_id, queued.prompt.id).unwrap();
+        assert_eq!(promotion.prompt.delivery, PromptDelivery::Steer);
+        assert_eq!(
+            promotion.disposition,
+            PromptAdmissionDisposition::RemainPending,
+            "the start its admission sent is on its way"
+        );
+        assert_eq!(stamp(&store), Some(first), "the first stamp stands");
+        writer.shutdown().await.unwrap();
     }
 }

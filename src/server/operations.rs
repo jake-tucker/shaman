@@ -68,8 +68,8 @@ use crate::provider::ProviderOrchestrator;
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
-    PromotionCandidate, PromotionDisposition, PromptAdmissionDisposition, PromptMutationError,
-    ProposalRefusal, SessionStore, SetTitleError, SettleSessionError, StoreOutcome,
+    PromotionCandidate, PromptAdmissionDisposition, PromptMutationError, ProposalRefusal,
+    SessionStore, SetTitleError, SettleSessionError, StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -1064,26 +1064,12 @@ impl SessionOperations {
                     }),
                     prompt: admission.prompt,
                 };
-                match admission.disposition {
-                    PromptAdmissionDisposition::StartImmediately => {
-                        if let Some(guard) = execution.as_mut().and_then(|lease| lease.guard.take())
-                        {
-                            self.providers.hold_checkout_guard(
-                                session_id,
-                                admitted.prompt.id,
-                                guard,
-                            );
-                        }
-                        self.providers
-                            .schedule_prompt(session_id, admitted.prompt.id)
-                            .expect("stored Sessions retain their Provider actor");
-                    }
-                    PromptAdmissionDisposition::SteerActive => self
-                        .providers
-                        .schedule_steer(session_id)
-                        .expect("stored Sessions retain their Provider actor"),
-                    PromptAdmissionDisposition::RemainPending => {}
-                }
+                self.dispatch_admitted(
+                    session_id,
+                    admitted.prompt.id,
+                    admission.disposition,
+                    execution.as_mut(),
+                );
                 Ok(StoreOutcome::Created(admitted))
             }
             Ok(StoreOutcome::Existing(admission)) => Ok(StoreOutcome::Existing(AdmittedPrompt {
@@ -1156,14 +1142,37 @@ impl SessionOperations {
             )?;
         }
 
-        let promotion = self.sessions.promote(session_id, prompt_id)?;
-        match promotion.disposition {
-            Some(PromotionDisposition::SteerActive(_)) => self
-                .providers
-                .schedule_steer(session_id)
-                .expect("stored Sessions retain their Provider actor"),
-            Some(PromotionDisposition::StartImmediately) => {
-                if let Some(guard) = execution.as_mut().and_then(|lease| lease.guard.take()) {
+        let promotion = self
+            .sessions
+            .promote(session_id, prompt_id)
+            .inspect_err(|error| {
+                if let PromptMutationError::Unrecorded(error) = error {
+                    tracing::warn!(%session_id, "a promotion was not recorded: {error}");
+                }
+            })?;
+        self.dispatch_admitted(
+            session_id,
+            prompt_id,
+            promotion.disposition,
+            execution.as_mut(),
+        );
+        Ok(promotion.prompt)
+    }
+
+    /// Asks `session_id`'s Provider for what `disposition` says the Prompt
+    /// `prompt_id`, just admitted or promoted, is owed: a Turn of its own,
+    /// begun with `execution`'s checkout lease held through to it, or a
+    /// steer of the working Turn.
+    fn dispatch_admitted(
+        &self,
+        session_id: SessionId,
+        prompt_id: PromptId,
+        disposition: PromptAdmissionDisposition,
+        execution: Option<&mut crate::source_control::ExecutionLease>,
+    ) {
+        match disposition {
+            PromptAdmissionDisposition::StartImmediately => {
+                if let Some(guard) = execution.and_then(|lease| lease.guard.take()) {
                     self.providers
                         .hold_checkout_guard(session_id, prompt_id, guard);
                 }
@@ -1171,9 +1180,12 @@ impl SessionOperations {
                     .schedule_prompt(session_id, prompt_id)
                     .expect("stored Sessions retain their Provider actor");
             }
-            None => {}
+            PromptAdmissionDisposition::SteerActive => self
+                .providers
+                .schedule_steer(session_id)
+                .expect("stored Sessions retain their Provider actor"),
+            PromptAdmissionDisposition::RemainPending => {}
         }
-        Ok(promotion.prompt)
     }
 
     /// Takes the checkout lease of `snapshot`'s Worktree for a Prompt it is

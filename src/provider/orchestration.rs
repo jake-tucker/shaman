@@ -4536,9 +4536,15 @@ async fn run_provider_session(
                 };
                 match steered {
                     Ok(()) => {
-                        let _ = updates.apply(|| {
+                        if let Some(Err(error)) = updates.apply(|| {
                             sessions.deliver_steer(session_id, current.turn_id, prompt.id)
-                        });
+                        }) {
+                            tracing::warn!(
+                                %session_id,
+                                prompt_id = %prompt.id,
+                                "a steer its Provider took could not be recorded delivered: {error:#}"
+                            );
+                        }
                     }
                     Err(error) => {
                         let _ = updates.apply(|| {
