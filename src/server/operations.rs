@@ -1093,7 +1093,9 @@ impl SessionOperations {
     /// with the checks an admission makes of one. Under a working Turn that
     /// takes a steer the Prompt is bound to that Turn and its Provider asked
     /// to steer with it at once; under a Continuation, or with no Turn at
-    /// all, it begins a Turn of its own; under the Turn a requested
+    /// all, it begins a Turn of its own, but where steers a completed Turn
+    /// left wait to begin the next it joins them behind the last, to steer
+    /// that Turn, unless it binds a Skill (ADR 0087); under the Turn a requested
     /// Compaction began it is refused (ADR 0041). One that fails a check is
     /// refused under the answer its admission as a steer would have given,
     /// and stays queued. One already a steer is answered as it stands, and

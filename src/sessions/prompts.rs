@@ -1274,10 +1274,13 @@ impl SessionStore {
 
     /// Promotes the queued `prompt_id` to steer, as the admission of a steer
     /// made at this moment would take it: bound to the working Turn where
-    /// one takes a steer, and otherwise — under a Continuation, or with no
-    /// Turn at all — owed a Turn of its own from this commit, as a steer
-    /// admitted then is, or from when it was first owed one, where it was
-    /// owed one already. Under the Turn a requested Compaction began it is refused and
+    /// one takes a steer; joined behind the steers a completed Turn left
+    /// waiting to begin the next, to steer that Turn and owed nothing more,
+    /// where they wait and it binds no Skill (ADR 0087); and otherwise —
+    /// under a Continuation, or with no Turn at all — owed a Turn of its own
+    /// from this commit, as a steer admitted then is, or from when it was
+    /// first owed one, where it was owed one already. Under the Turn a
+    /// requested Compaction began it is refused and
     /// stays queued (ADR 0041). One already a steer is answered as it
     /// stands, and nothing more is owed for it. Like an admission, it brings
     /// back a Session the user had set aside.
