@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use rune::Runtime;
 use shaman_client_model::events::ManagedEvent;
-use shaman_client_model::transcript::{FoldStep, UnitKey};
+use shaman_client_model::transcript::{FoldStep, RowKey, UnitKey};
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, FoldPosture, GroupPosture, ReasoningVisibility,
-    SessionDeleted, SessionSnapshot, ToolCallVisibility, TurnId,
+    Activity, ActivityId, ActivityStatus, FoldPosture, GroupPosture, MessageRole, MessageStatus,
+    ReasoningVisibility, SessionDeleted, SessionSnapshot, ToolCallVisibility, TurnId, TurnStatus,
 };
 
 use super::*;
@@ -53,7 +53,7 @@ fn drawn(rt: &Runtime<Window>, key: &str) -> bool {
 }
 
 /// The keys of the rows the model keeps, in reading order, and their version.
-fn row_keys(rt: &Runtime<Window>) -> (Vec<UnitKey>, shaman_client_model::transcript::KeysVersion) {
+fn row_keys(rt: &Runtime<Window>) -> (Vec<RowKey>, shaman_client_model::transcript::KeysVersion) {
     let rows = rt.state.model.transcript_rows().expect("a Session is open");
     (
         rows.rows().iter().map(|row| row.key).collect(),
@@ -185,6 +185,74 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     assert!((heights(&rt, &fold).0 - shut).abs() <= 1.0);
     assert!(!drawn(&rt, &group_key(tool)));
     assert_eq!(row_keys(&rt), shut_rows);
+}
+
+#[test]
+fn work_after_a_steer_opens_below_the_steer_and_no_key_moves() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Steered");
+    let mut settled = fixtures::turn(TurnStatus::Completed);
+    settled.settled_at = Some(shaman_protocol::SessionTimestamp(9_000));
+    fixtures::say(
+        &mut snapshot,
+        settled.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Build it",
+    );
+    let built = fixtures::act(
+        &mut snapshot,
+        fixtures::command(settled.id, "cargo build", ActivityStatus::Completed),
+    );
+    let steer = fixtures::say(
+        &mut snapshot,
+        settled.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "And test it",
+    );
+    let tested = fixtures::act(
+        &mut snapshot,
+        fixtures::command(settled.id, "cargo test", ActivityStatus::Completed),
+    );
+    fixtures::say(
+        &mut snapshot,
+        settled.id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Built and tested.",
+    );
+    let fold = fold_key(settled.id);
+    snapshot.turns.push(settled);
+    let (mut rt, _replies) = reading(&snapshot);
+    let shut_rows = row_keys(&rt);
+    let later = RowKey::FoldRun(UnitKey::Activity(tested)).to_string();
+    assert!(
+        element(&rt, &later).rect[3] < 0.5,
+        "shut, the later run's row stands at no height"
+    );
+
+    press(&mut rt, &marker_key(&fold));
+    settle(&mut rt);
+    assert_eq!(row_keys(&rt), shut_rows, "opened, no key has moved");
+    let before = rect(&rt, &group_key(built));
+    let steered = rect(&rt, &message_key(steer));
+    let after = rect(&rt, &group_key(tested));
+    assert!(
+        before.bottom() <= steered.y && steered.bottom() <= after.y,
+        "the work before the steer, the steer, the work after it: {before:?}, {steered:?}, {after:?}"
+    );
+    assert!(
+        within(&rt, &later)
+            .iter()
+            .any(|e| e.key.as_deref() == Some(group_key(tested).as_str())),
+        "the work after the steer stands in its run's row"
+    );
+
+    press(&mut rt, &marker_key(&fold));
+    settle(&mut rt);
+    assert_eq!(row_keys(&rt), shut_rows, "shut again, no key has moved");
+    assert!(element(&rt, &later).rect[3] < 0.5);
 }
 
 #[test]
@@ -321,7 +389,9 @@ fn the_transcript_reads_the_settings_both_clients_share() {
     });
     assert!(!drawn(&rt, &group_key(built)));
     assert!(
-        row_keys(&rt).0.contains(&UnitKey::Activity(built)),
+        row_keys(&rt)
+            .0
+            .contains(&RowKey::Unit(UnitKey::Activity(built))),
         "the command is a row of its own"
     );
     assert!(drawn(&rt, &activity_key(built)));

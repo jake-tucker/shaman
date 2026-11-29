@@ -176,8 +176,8 @@ its frames.
 [`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act
 asks; its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window
 draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
-Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn Fold standing open, which is
-one row with the work it opens onto, and the composer over the model's draft for the Session in view
+Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn Fold's work, which opens
+into the fold's row and into a row for each later run of it, there open or shut, and the composer over the model's draft for the Session in view
 ([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). When a Session on its way open
 says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
 (`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet

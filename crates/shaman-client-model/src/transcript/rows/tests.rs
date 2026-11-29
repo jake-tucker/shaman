@@ -13,7 +13,7 @@ use crate::{
     entrance::ClientEvent,
     events::SessionEvent,
     fixtures::{apply, moment, open_on, snapshot, turn},
-    transcript::{TranscriptRow, TranscriptUnit, UnitKey},
+    transcript::{RowKey, TranscriptRow, TranscriptUnit, UnitKey},
 };
 
 fn message(turn_id: TurnId, role: MessageRole, status: MessageStatus, content: &str) -> Message {
@@ -106,8 +106,8 @@ fn a_session_landed_is_one_row_a_unit_keyed_by_what_it_holds() {
     assert_eq!(
         rows.iter().map(|row| row.key).collect::<Vec<_>>(),
         [
-            UnitKey::Message(session.messages[0].id),
-            UnitKey::Message(session.messages[1].id),
+            unit(UnitKey::Message(session.messages[0].id)),
+            unit(UnitKey::Message(session.messages[1].id)),
         ]
     );
     // Each row's unit is found by its place.
@@ -190,7 +190,7 @@ fn a_message_added_appends_a_row_and_leaves_the_keys_version() {
     );
     assert_eq!(
         after[2].key,
-        UnitKey::Message(added.id),
+        unit(UnitKey::Message(added.id)),
         "the foot is the new row"
     );
     assert_eq!(keys_version(&model), version, "only appended");
@@ -294,15 +294,6 @@ fn settled_with_a_steer() -> SessionSnapshot {
     session
 }
 
-/// What each unit of the row at `index` is, as its key says.
-fn row_keys(model: &ClientModel, index: usize) -> Vec<UnitKey> {
-    model
-        .read_transcript_row(index, |units| {
-            units.iter().map(TranscriptUnit::key).collect()
-        })
-        .expect("the row stands")
-}
-
 fn toggle_turn(model: &ClientModel, turn_id: TurnId) {
     model
         .view(model.open().reference().unwrap())
@@ -310,54 +301,79 @@ fn toggle_turn(model: &ClientModel, turn_id: TurnId) {
         .toggle_turn(turn_id);
 }
 
-/// The keys of every row, in reading order.
-fn keys(model: &ClientModel) -> Vec<UnitKey> {
-    rows(model).iter().map(|row| row.key).collect()
+/// Every row's key and what each of its units is, as its key says, in reading
+/// order.
+fn contents(model: &ClientModel) -> Contents {
+    rows(model)
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let units = model
+                .read_transcript_row(index, |units| {
+                    units.iter().map(TranscriptUnit::key).collect()
+                })
+                .expect("the row stands");
+            (row.key, units)
+        })
+        .collect()
 }
 
-/// Opens and shuts the fold of `turn_id`, holding that its row stands where it
-/// stood with the units `open` names in it, and that no row but the fold's
-/// moves, its key or its revision.
-fn opens_in_one_row(model: &ClientModel, turn_id: TurnId, open: &[UnitKey]) {
+fn unit(key: UnitKey) -> RowKey {
+    RowKey::Unit(key)
+}
+
+/// Every row's key and what its units are, in reading order.
+type Contents = Vec<(RowKey, Vec<UnitKey>)>;
+
+/// Opens the fold of `turn_id` and shuts it again, holding that no row's key
+/// moves either way, that the rows drawn again are the fold's own and its
+/// later runs' and no other, and that shut again it is as it was. Answers
+/// what the rows held shut and open.
+fn opens_in_place(model: &ClientModel, turn_id: TurnId) -> (Contents, Contents) {
     let shut = rows(model);
+    let shut_contents = contents(model);
     let version = keys_version(model);
-    let at = shut
-        .iter()
-        .position(|row| row.key == UnitKey::TurnFold(turn_id))
-        .expect("the fold has its row");
-    assert_eq!(
-        row_keys(model, at),
-        [UnitKey::TurnFold(turn_id)],
-        "shut, its marker alone"
-    );
 
     toggle_turn(model, turn_id);
     let opened = rows(model);
+    let open_contents = contents(model);
     assert_eq!(
-        keys(model),
-        shut.iter().map(|row| row.key).collect::<Vec<_>>()
+        opened.iter().map(|row| row.key).collect::<Vec<_>>(),
+        shut.iter().map(|row| row.key).collect::<Vec<_>>(),
+        "opening it moves no key"
     );
-    assert_eq!(keys_version(model), version, "opening it moves no key");
-    assert_eq!(
-        row_keys(model, at),
-        open,
-        "open, its marker and its members"
-    );
+    assert_eq!(keys_version(model), version);
     for (index, (was, is)) in shut.iter().zip(&opened).enumerate() {
-        if index == at {
-            assert_ne!(was.revision, is.revision, "the fold's row is drawn again");
-        } else {
-            assert_eq!(
-                (was.key, was.revision),
-                (is.key, is.revision),
-                "no other row moves"
-            );
-        }
+        let the_folds = match was.key {
+            RowKey::Unit(UnitKey::TurnFold(turn)) => turn == turn_id,
+            RowKey::FoldRun(_) => true,
+            RowKey::Unit(_) => false,
+        };
+        assert_eq!(
+            was.revision != is.revision,
+            the_folds,
+            "row {index}, {:?}: only the fold's rows are drawn again",
+            was.key
+        );
     }
 
     toggle_turn(model, turn_id);
-    assert_eq!(rows(model), shut, "shut again, it is as it was");
+    assert_eq!(
+        contents(model),
+        shut_contents,
+        "shut again, it is as it was"
+    );
+    assert_eq!(
+        rows(model)
+            .iter()
+            .map(|row| (row.key, row.revision))
+            .collect::<Vec<_>>(),
+        shut.iter()
+            .map(|row| (row.key, row.revision))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(keys_version(model), version);
+    (shut_contents, open_contents)
 }
 
 #[test]
@@ -367,28 +383,47 @@ fn a_steer_among_the_work_stands_outside_the_fold_open_or_shut() {
     let [asked, steer, answer] = [0, 1, 2].map(|at| session.messages[at].id);
     let [built, tested] = [0, 1].map(|at| session.activities[at].id());
     let model = open_on(&session);
+
+    let (shut, open) = opens_in_place(&model, turn_id);
+    let later_run = RowKey::FoldRun(UnitKey::Activity(tested));
     assert_eq!(
-        keys(&model),
+        shut,
         [
-            UnitKey::Message(asked),
-            UnitKey::TurnFold(turn_id),
-            UnitKey::Message(steer),
-            UnitKey::Message(answer),
-        ]
-    );
-    opens_in_one_row(
-        &model,
-        turn_id,
-        &[
-            UnitKey::TurnFold(turn_id),
-            UnitKey::Group(built),
-            UnitKey::Group(tested),
+            (unit(UnitKey::Message(asked)), vec![UnitKey::Message(asked)]),
+            (
+                unit(UnitKey::TurnFold(turn_id)),
+                vec![UnitKey::TurnFold(turn_id)]
+            ),
+            (unit(UnitKey::Message(steer)), vec![UnitKey::Message(steer)]),
+            (later_run, vec![]),
+            (
+                unit(UnitKey::Message(answer)),
+                vec![UnitKey::Message(answer)]
+            ),
         ],
+        "shut, the work after the steer has its row, holding nothing"
+    );
+    assert_eq!(
+        open,
+        [
+            (unit(UnitKey::Message(asked)), vec![UnitKey::Message(asked)]),
+            (
+                unit(UnitKey::TurnFold(turn_id)),
+                vec![UnitKey::TurnFold(turn_id), UnitKey::Group(built)]
+            ),
+            (unit(UnitKey::Message(steer)), vec![UnitKey::Message(steer)]),
+            (later_run, vec![UnitKey::Group(tested)]),
+            (
+                unit(UnitKey::Message(answer)),
+                vec![UnitKey::Message(answer)]
+            ),
+        ],
+        "open, the work before the steer, the steer, the work after it, as it happened"
     );
 }
 
 #[test]
-fn work_after_the_answer_opens_in_the_folds_row_and_leaves_the_answer_its_own() {
+fn work_after_the_answer_opens_after_the_answer() {
     let mut session = snapshot();
     let mut stopped = turn(None, TurnStatus::Interrupted);
     stopped.settled_at = Some(shaman_protocol::SessionTimestamp(2_000));
@@ -425,22 +460,28 @@ fn work_after_the_answer_opens_in_the_folds_row_and_leaves_the_answer_its_own() 
     session.messages = vec![asked.clone(), said.clone()];
     session.activities = vec![looked.clone(), checking.clone()];
     let model = open_on(&session);
+
+    let (_, open) = opens_in_place(&model, turn_id);
     assert_eq!(
-        keys(&model),
+        open,
         [
-            UnitKey::Message(asked.id),
-            UnitKey::TurnFold(turn_id),
-            UnitKey::Message(said.id),
+            (
+                unit(UnitKey::Message(asked.id)),
+                vec![UnitKey::Message(asked.id)]
+            ),
+            (
+                unit(UnitKey::TurnFold(turn_id)),
+                vec![UnitKey::TurnFold(turn_id), UnitKey::Group(looked.id())]
+            ),
+            (
+                unit(UnitKey::Message(said.id)),
+                vec![UnitKey::Message(said.id)]
+            ),
+            (
+                RowKey::FoldRun(UnitKey::Activity(checking.id())),
+                vec![UnitKey::Group(checking.id())]
+            ),
         ]
-    );
-    opens_in_one_row(
-        &model,
-        turn_id,
-        &[
-            UnitKey::TurnFold(turn_id),
-            UnitKey::Group(looked.id()),
-            UnitKey::Group(checking.id()),
-        ],
     );
 }
 
@@ -477,23 +518,23 @@ fn a_turn_still_working_after_an_open_fold_keeps_its_rows() {
     session.messages.extend([next.clone(), replying.clone()]);
     session.activities.push(shipping.clone());
     let model = open_on(&session);
-    let [built, tested] = [0, 1].map(|at| session.activities[at].id());
 
-    opens_in_one_row(
-        &model,
-        settled,
-        &[
-            UnitKey::TurnFold(settled),
-            UnitKey::Group(built),
-            UnitKey::Group(tested),
-        ],
-    );
+    let (_, open) = opens_in_place(&model, settled);
     assert_eq!(
-        keys(&model)[4..],
+        open[5..],
         [
-            UnitKey::Message(next.id),
-            UnitKey::Group(shipping.id()),
-            UnitKey::Message(replying.id),
+            (
+                unit(UnitKey::Message(next.id)),
+                vec![UnitKey::Message(next.id)]
+            ),
+            (
+                unit(UnitKey::Group(shipping.id())),
+                vec![UnitKey::Group(shipping.id())]
+            ),
+            (
+                unit(UnitKey::Message(replying.id)),
+                vec![UnitKey::Message(replying.id)]
+            ),
         ],
         "the working Turn's units stand as rows of their own after the fold's"
     );
@@ -522,7 +563,7 @@ fn a_group_opening_brings_rows_between_others_and_moves_the_keys_version() {
     let model = open_on(&session);
     let collapsed = rows(&model);
     let version = keys_version(&model);
-    assert_eq!(collapsed[1].key, UnitKey::Group(first.id()));
+    assert_eq!(collapsed[1].key, unit(UnitKey::Group(first.id())));
 
     model
         .view(model.open().reference().unwrap())

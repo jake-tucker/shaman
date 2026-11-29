@@ -11,10 +11,12 @@
 //!
 //! - **A Message is one row**, its Markdown whole, and one streaming grows under Rune's fast feather edge
 //!   (`FAST_FEATHER`). The reader's Prompt is a bubble at the right of the column.
-//! - **A Turn Fold is one row**: its marker, and the work it opens onto, which the model keeps in the one row with it.
-//!   It glides open and shut on a spring of its own ([`FOLD_GLIDE`]), its marker held where it stood on screen. What
-//!   the fold keeps outside it, the Turn's answer and a steer, stands as a row of its own open or shut. A Turn still
-//!   working has no fold, and its work stands unfolded.
+//! - **A Turn Fold opens in place**: its row holds its marker and the work it opens onto, which the model keeps in
+//!   the one row with it, up to what the fold keeps outside it (a steer, a Route, the answer), which stands as a row
+//!   of its own open or shut. Each later run of its work has a row of its own after what broke it, there while the
+//!   fold is and at no height while it stands shut, so the Transcript keeps the order things happened in and no key
+//!   moves as the fold opens. The fold's rows glide open and shut on a spring of their own ([`FOLD_GLIDE`]), its
+//!   marker held where it stood on screen. A Turn still working has no fold, and its work stands unfolded.
 //! - **A Group** opens in place onto its members; what a member opens onto is drawn by the next surface to come.
 //!
 //! One drag selects across Messages, every Message's own selection group being cleared, and copies as Rune copies it
@@ -43,9 +45,9 @@ use shaman_client_model::entrance::{
 };
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::transcript::{
-    CutShort, GroupableKind, KeysVersion, ReasoningRun, SettledTally, SettledTurn, TranscriptUnit,
-    TurnMarker, WorkTally, activity_kind, reasoning_header, reasoning_label, running_member,
-    tool_call_label, transcript_path,
+    CutShort, GroupableKind, KeysVersion, ReasoningRun, RowKey, SettledTally, SettledTurn,
+    TranscriptUnit, TurnMarker, WorkTally, activity_kind, reasoning_header, reasoning_label,
+    running_member, tool_call_label, transcript_path,
 };
 use shaman_client_model::view::{PressedUnit, UnitPress};
 use shaman_protocol::{
@@ -283,10 +285,17 @@ fn transcript(
                     return el();
                 };
                 let key = row.key.to_string();
+                let fold_run = matches!(row.key, RowKey::FoldRun(_));
                 memo(key.clone(), (row.revision, version), || {
                     window
                         .model
-                        .read_transcript_row(at, |units| drawn_row(&key, units, &drawing))
+                        .read_transcript_row(at, |units| {
+                            if fold_run {
+                                fold_run_row(&key, units, &drawing)
+                            } else {
+                                drawn_row(&key, units, &drawing)
+                            }
+                        })
                         .unwrap_or_else(el)
                 })
             },
@@ -323,8 +332,50 @@ fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
         .on_secondary_press(|window: &mut Window, press, tx| window.offer_copy(press, None, tx))
 }
 
-/// A Turn Fold's row: its marker, and while it stands open the work it opens onto beside a rule down its leading
-/// edge, gliding open and shut on its own spring.
+/// A run of a Turn Fold's work after the first, keyed `key`: a row there while the fold is, open or shut, after what
+/// the fold keeps outside it that broke the work (a steer, a Route, the answer). While the fold stands open it holds
+/// the run beside the fold's rule; while it stands shut it holds nothing and stands at no height. It glides open and
+/// shut on the fold's spring, as the fold's own row does.
+fn fold_run_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
+    let mut run = col().key(key.to_owned()).w_full().min_w(0.0);
+    if !units.is_empty() {
+        run = run
+            .pb(6.0)
+            .child(disclosed(units, drawing))
+            .on_secondary_press(|window: &mut Window, press, tx| {
+                window.offer_copy(press, None, tx)
+            });
+    }
+    run.fold_glide(FOLD_GLIDE)
+}
+
+/// The work an open Turn Fold discloses in one of its rows, beside a rule down its leading edge.
+fn disclosed(units: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
+    let mut opened = col().w_full().grow(1.0).min_w(0.0).gap(6.0);
+    for unit in units {
+        let unit = match unit {
+            TranscriptUnit::TurnMember(inner) => inner.as_ref(),
+            other => other,
+        };
+        opened = opened.child(drawn_unit(&unit.key().to_string(), unit, drawing));
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .pl(11.0)
+        .child(
+            el().w(2.0)
+                .self_stretch()
+                .radius(1.0)
+                .fill(drawing.kit.c.border_base),
+        )
+        .child(opened)
+}
+
+/// A Turn Fold's row: its marker, and while it stands open the work it opens onto up to what the fold keeps outside
+/// it, beside a rule down its leading edge, gliding open and shut on its own spring. A later run of its work has a
+/// row of its own ([`fold_run_row`]).
 fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
     let k = &drawing.kit;
     let c = &k.c;
@@ -370,25 +421,9 @@ fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing
         .min_w(0.0)
         .gap(8.0)
         .child(head);
-    if open {
-        // The model keeps in the fold's row only the units it disclosed.
-        let mut opened = col().w_full().grow(1.0).min_w(0.0).gap(6.0);
-        for unit in work {
-            let unit = match unit {
-                TranscriptUnit::TurnMember(inner) => inner.as_ref(),
-                other => other,
-            };
-            opened = opened.child(drawn_unit(&unit.key().to_string(), unit, drawing));
-        }
-        fold = fold.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .pl(11.0)
-                .child(el().w(2.0).self_stretch().radius(1.0).fill(c.border_base))
-                .child(opened),
-        );
+    // The model keeps in the fold's row only the units it disclosed before the first it keeps outside it.
+    if open && !work.is_empty() {
+        fold = fold.child(disclosed(work, drawing));
     }
     fold.fold_glide(FOLD_GLIDE)
 }

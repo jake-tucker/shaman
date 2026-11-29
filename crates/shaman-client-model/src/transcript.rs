@@ -960,6 +960,32 @@ struct TurnFolding {
     /// nothing has no entry here, which is how a marker that would disclose
     /// nothing is suppressed.
     markers: HashMap<usize, TurnMarker>,
+    /// Where each run of a fold's work after the first begins, by the
+    /// Transcript position of its first entry: what the fold keeps outside it
+    /// (a steer, a Route, the answer) breaks the work it covers into runs, and
+    /// each run after the first stands where it happened, after what broke
+    /// it, open or shut.
+    run_starts: HashMap<usize, FoldRunStart>,
+}
+
+/// Where one run of a fold's work after its first begins: the Turn whose fold
+/// it is, the entry that begins it, and whether the fold stands shut.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct FoldRunStart {
+    pub(crate) turn_id: TurnId,
+    /// The key of the entry the run begins with, which names the run.
+    pub(crate) first: UnitKey,
+    pub(crate) folded: bool,
+}
+
+/// A run of a fold's work after its first, as the plan places it: where it
+/// begins, and the place among the plan's units its row stands at, which is
+/// that of its first unit while the fold stands open, and of whatever follows
+/// it while the fold stands shut and its units are hidden.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FoldRun {
+    pub(crate) start: FoldRunStart,
+    pub(crate) at: usize,
 }
 
 impl TurnFolding {
@@ -999,6 +1025,7 @@ impl TurnFolding {
         let mut hidden = vec![false; snapshot.transcript.len()];
         let mut disclosed = vec![false; snapshot.transcript.len()];
         let mut markers = HashMap::new();
+        let mut run_starts = HashMap::new();
         for (turn_id, positions) in positions {
             let mut turn_marker = settled[&turn_id];
             let role_at = |position: usize| entries[position].map(|entry| entry.role);
@@ -1021,7 +1048,9 @@ impl TurnFolding {
                 })
                 .flatten();
             let mut marker = None;
-            for position in positions {
+            let mut covered = Vec::with_capacity(positions.len());
+            for &position in &positions {
+                covered.push(false);
                 if matches!(
                     role_at(position),
                     Some(
@@ -1041,6 +1070,7 @@ impl TurnFolding {
                 // an open one discloses it.
                 hidden[position] = turn_marker.folded;
                 disclosed[position] = !turn_marker.folded;
+                *covered.last_mut().expect("just pushed") = true;
                 marker.get_or_insert(position);
                 if let Some(TranscriptEntry::Activity(_, activity)) =
                     content.entry(&snapshot.transcript[position])
@@ -1056,13 +1086,54 @@ impl TurnFolding {
                 // answer.
                 let position = final_agent_message.map_or(position, |answer| position.min(answer));
                 markers.insert(position, turn_marker);
+                // From the marker on, each entry the fold keeps outside it
+                // ends the run of covered work before it; the first run is
+                // the marker's own, and each later one begins a run of its
+                // own where it happened.
+                let mut broken = false;
+                let mut in_run = false;
+                for (&at, &covers) in positions.iter().zip(&covered) {
+                    if at < position {
+                        continue;
+                    }
+                    if !covers {
+                        broken = true;
+                        in_run = false;
+                        continue;
+                    }
+                    if !in_run && broken {
+                        let first = match content.entry(&snapshot.transcript[at]) {
+                            Some(TranscriptEntry::Message(_, message)) => {
+                                UnitKey::Message(message.id)
+                            }
+                            Some(TranscriptEntry::Activity(_, activity)) => {
+                                UnitKey::Activity(activity.id())
+                            }
+                            None => continue,
+                        };
+                        run_starts.insert(
+                            at,
+                            FoldRunStart {
+                                turn_id,
+                                first,
+                                folded: turn_marker.folded,
+                            },
+                        );
+                    }
+                    in_run = true;
+                }
             }
         }
         Self {
             hidden,
             disclosed,
             markers,
+            run_starts,
         }
+    }
+
+    fn run_start_at(&self, position: usize) -> Option<FoldRunStart> {
+        self.run_starts.get(&position).copied()
     }
 
     fn hides(&self, position: usize) -> bool {
@@ -1214,11 +1285,12 @@ impl PlannedUnit {
 fn plan_units(
     snapshot: &SessionSnapshot,
     disclosure: TranscriptDisclosure<'_>,
-) -> Vec<PlannedUnit> {
+) -> (Vec<PlannedUnit>, Vec<FoldRun>) {
     let groups = disclosure.groups;
     let content = TranscriptContent::of(snapshot, disclosure.visibility);
     let folding = TurnFolding::plan(snapshot, &content, disclosure.turns);
     let mut units = Vec::with_capacity(snapshot.transcript.len());
+    let mut fold_runs = Vec::new();
     let mut run: Option<GroupRun> = None;
     // A transcript entry the Transcript shows nothing for projects nothing
     // rather than a gap, so it does not end a run either: the entries around
@@ -1228,6 +1300,15 @@ fn plan_units(
         if let Some(marker) = folding.marker_at(position) {
             close_run(&mut units, &mut run, groups);
             units.push(PlannedUnit::TurnFold(marker));
+        }
+        // A later run of a fold's work stands where it begins whether the
+        // fold hides it or not, so its row is there open or shut.
+        if let Some(start) = folding.run_start_at(position) {
+            close_run(&mut units, &mut run, groups);
+            fold_runs.push(FoldRun {
+                start,
+                at: units.len(),
+            });
         }
         if folding.hides(position) {
             continue;
@@ -1271,7 +1352,7 @@ fn plan_units(
         }
     }
     close_run(&mut units, &mut run, groups);
-    units
+    (units, fold_runs)
 }
 
 /// Ends the run in progress, which becomes one Group however few members it
@@ -1393,6 +1474,8 @@ impl PlanKey {
 struct TranscriptPlan {
     key: PlanKey,
     units: Vec<PlannedUnit>,
+    /// Where each later run of a fold's work stands among `units`, in order.
+    fold_runs: Vec<FoldRun>,
     live_outputs: HashSet<ActivityId>,
 }
 
@@ -1460,13 +1543,14 @@ impl TranscriptPlanner {
         if planned.as_ref().is_none_or(|plan| plan.key != key) {
             #[cfg(any(test, feature = "test-support"))]
             self.plans.set(self.plans.get() + 1);
-            let units = plan_units(snapshot, disclosure);
+            let (units, fold_runs) = plan_units(snapshot, disclosure);
             let live_outputs = units
                 .iter()
                 .filter_map(|unit| unit.streams_where_seen(snapshot))
                 .collect();
             *planned = Some(TranscriptPlan {
                 key,
+                fold_runs,
                 units,
                 live_outputs,
             });
@@ -1606,7 +1690,7 @@ mod rows;
 mod tests;
 mod words;
 
-pub use rows::{KeysVersion, RowRevision, TranscriptRow, TranscriptRows};
+pub use rows::{KeysVersion, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
     CutShort, ReasoningRun, SettledTally, activity_kind, humanized_duration, reasoning_header,
     reasoning_label, running_member, spoken_duration, tool_call_label, transcript_path,
