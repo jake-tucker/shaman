@@ -1202,3 +1202,84 @@ fn a_non_recoverable_attach_failure_while_remote_is_unreachable_fails_instead_of
         Some("Could not load session: Remote revoked this pairing")
     );
 }
+
+#[test]
+fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_the_outlook() {
+    use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary};
+
+    let mut model = crate::fixtures::model();
+    assert_eq!(model.local_working_sessions(), 0);
+
+    let listed = |working: bool| {
+        let mut session = snapshot().session;
+        if working {
+            session.status = SessionStatus::Active;
+            session.working_since = Some(SessionTimestamp(1_000));
+        }
+        SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session,
+            title: "Task".to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(1_000),
+            updated_at: SessionTimestamp(1_000),
+        }))
+    };
+
+    // Load two working Sessions and one idle Session on Outlook::Local.
+    let local_working_a = listed(true);
+    let local_working_b = listed(true);
+    let local_idle = listed(false);
+    let local_working_a_id = local_working_a.id();
+    model.sidebar_mut().ask_for_sessions();
+    let requests = model.sidebar_mut().take_listing_requests();
+    model.sidebar_mut().load(
+        &requests[0],
+        vec![local_working_a, local_working_b, local_idle],
+    );
+    assert_eq!(model.local_working_sessions(), 2);
+
+    // Turn Outlook to a Remote with its own working Sessions: count stays at Local's 2.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    model.sidebar_mut().adopt_outlook(studio_origin(), true);
+    let remote_requests = model.sidebar_mut().take_listing_requests();
+    model
+        .sidebar_mut()
+        .load(&remote_requests[0], vec![listed(true), listed(true)]);
+    assert_eq!(
+        model.local_working_sessions(),
+        2,
+        "working Sessions on a Remote are never counted for this machine's Server"
+    );
+
+    // Open one of the local working Sessions with a settled snapshot: the fresher snapshot wins.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(Outlook::Local),
+    );
+    let mut settled_snapshot = snapshot();
+    settled_snapshot.session.id = local_working_a_id;
+    settled_snapshot.session.status = SessionStatus::Idle;
+    settled_snapshot.session.working_since = None;
+    let reference = SessionReference::new(Outlook::Local, local_working_a_id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(settled_snapshot),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.local_working_sessions(), 1);
+}

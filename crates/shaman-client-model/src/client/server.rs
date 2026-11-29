@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use shaman_protocol::{Outlook, SessionReference};
+use shaman_protocol::{Outlook, SessionId, SessionReference, SessionStatus};
 
 use super::ClientModel;
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     events::ManagedEvent,
     session::AttachFailure,
     sidebar::SidebarListingScope,
+    submission::ClaimState,
 };
 
 /// The words the composer line says where the open Session is one the Server
@@ -37,6 +38,45 @@ impl ClientModel {
     /// started by anyone, is no instance this Client asked for.
     pub fn forget_new_instance_asked(&mut self) {
         self.connection.forget_new_instance_asked();
+    }
+
+    /// How many Sessions on this machine's own Server (`Outlook::Local`)
+    /// currently have a working Turn that a Restart would interrupt, whatever
+    /// the Outlook is turned to. Sessions working on paired Remotes are never
+    /// counted.
+    pub fn local_working_sessions(&self) -> usize {
+        let mut working: HashSet<SessionId> = self
+            .sidebar
+            .listing()
+            .sessions_across(&[Outlook::Local])
+            .into_iter()
+            .filter(|listed| {
+                listed.working_since().is_some()
+                    || listed
+                        .readable()
+                        .is_some_and(|summary| summary.session.status == SessionStatus::Active)
+            })
+            .map(|listed| listed.id())
+            .collect();
+        if let Some(reference) = self.open.reference()
+            && reference.origin == Outlook::Local
+            && let Some(snapshot) = self.open.snapshot()
+        {
+            if snapshot.working_since().is_some()
+                || snapshot.session.status == SessionStatus::Active
+            {
+                working.insert(reference.session_id);
+            } else {
+                working.remove(&reference.session_id);
+            }
+        }
+        if self.outlook == Outlook::Local
+            && let Some(provisional) = self.provisional()
+            && matches!(provisional.state(), ClaimState::Claimed { .. })
+        {
+            working.insert(provisional.session_id());
+        }
+        working.len()
     }
 
     /// Takes an event of the Client's own Server's lifecycle stream.
