@@ -5,7 +5,7 @@
 //! to a screen reader. Each Client draws them in its own way; they are said one
 //! way in both.
 
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use shaman_protocol::{Activity, ActivityStatus};
 
@@ -67,9 +67,11 @@ impl WorkTally {
 }
 
 /// An Activity's kind, as a reader is told it in the glossary's words: a
-/// Reasoning block by the word a Transcript shows for the state it is in.
-pub fn activity_kind(activity: &Activity) -> &'static str {
-    match activity {
+/// Reasoning block by the word a Transcript shows for the state it is in, and
+/// an Activity of a kind this build does not know by the kind it was sent as
+/// (ADR-0078).
+pub fn activity_kind(activity: &Activity) -> Cow<'_, str> {
+    Cow::Borrowed(match activity {
         Activity::Command { .. } => "Command",
         Activity::ToolCall { .. } => "Tool call",
         Activity::FileChange { .. } => "File change",
@@ -85,7 +87,86 @@ pub fn activity_kind(activity: &Activity) -> &'static str {
         Activity::Reroute { .. } => "Reroute",
         Activity::Move { .. } => "Move",
         Activity::WatchOutcome { .. } => "Watch outcome",
-        Activity::ModelCalls { .. } | Activity::Unknown { .. } => "Activity",
+        Activity::Unknown { kind, .. } => return Cow::Owned(unknown_kind(kind)),
+        Activity::ModelCalls { .. } => "Activity",
+    })
+}
+
+/// The kind an Activity this build does not know was sent as, in words, cut
+/// to a length a row holds; empty where it was sent as none.
+fn unknown_kind(kind: &str) -> String {
+    shaman_text::shown_text::shown(&kind.replace('_', " "), 40)
+}
+
+/// What the row an Activity of a kind this build does not know stands as says,
+/// from a Server newer than this Client (ADR-0078): it holds the Activity's
+/// place, saying what kind it was sent as, so the Transcript stays whole.
+pub fn unknown_activity(kind: &str) -> String {
+    let kind = unknown_kind(kind);
+    if kind.trim().is_empty() {
+        return "Not shown: something from a newer Shaman".to_owned();
+    }
+    format!("Not shown: {kind}, from a newer Shaman")
+}
+
+/// What a work Group's marker says of its running member, as its own row
+/// leads with it: a command, or a Tool Call's Tool and input, by its first
+/// line; a File Change by the first path it reports, from `workspace`. Empty
+/// for any other Activity. Each Client makes what it draws safe to draw
+/// itself, and takes the line as [`MemberSummary::line`] does.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum MemberSummary {
+    /// A command or a Tool Call's invocation, whole: its first line is what is said.
+    Invocation(String),
+    /// The first path a File Change reports, as a Transcript names it: any
+    /// line break in it is said as a space.
+    Path(String),
+}
+
+impl MemberSummary {
+    pub fn of(member: &Activity, workspace: &Path) -> Self {
+        match member {
+            Activity::FileChange { changes, .. } => Self::Path(changes.first().map_or_else(
+                String::new,
+                |change| match change {
+                    shaman_protocol::FileChange::Add { path }
+                    | shaman_protocol::FileChange::Delete { path }
+                    | shaman_protocol::FileChange::Update { path, .. } => {
+                        transcript_path(path, workspace)
+                    }
+                    shaman_protocol::FileChange::Unknown => String::new(),
+                },
+            )),
+            Activity::Command { command, .. } => Self::Invocation(command.clone()),
+            Activity::ToolCall {
+                name,
+                server,
+                input,
+                ..
+            } => Self::Invocation(tool_call_label(server.as_deref(), name, input)),
+            _ => Self::Invocation(String::new()),
+        }
+    }
+
+    /// The text this stands for, whole, before it is put on one line.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Invocation(text) | Self::Path(text) => text,
+        }
+    }
+
+    /// Puts `text`, this summary's text as the Client made it safe to draw,
+    /// on the one line the marker says it on.
+    pub fn line_of(&self, text: &str) -> String {
+        match self {
+            Self::Invocation(_) => text.lines().next().unwrap_or_default().to_owned(),
+            Self::Path(_) => text.replace('\n', " "),
+        }
+    }
+
+    /// The line the marker says, from the text as it stands.
+    pub fn line(&self) -> String {
+        self.line_of(self.text())
     }
 }
 
@@ -287,11 +368,14 @@ impl<'a> ReasoningRun<'a> {
     /// settled short each way.
     pub fn counts(&self) -> Vec<String> {
         let mut counts = Vec::new();
-        if let Some(steps) = self.steps {
-            counts.push(format!("{steps} steps"));
-        }
+        counts.extend(self.steps_counted());
         counts.extend(self.tally.counts().into_iter().map(|(_, count)| count));
         counts
+    }
+
+    /// How many steps a settled run of more than one took: `3 steps`.
+    pub fn steps_counted(&self) -> Option<String> {
+        self.steps.map(|steps| format!("{steps} steps"))
     }
 
     /// Its marker, as shown: `Thought: Which test · 3 steps · 1 failed · 4s`.
@@ -474,6 +558,57 @@ mod tests {
             run.shown(),
             "Thought: Read the fold · 2s",
             "no count of one"
+        );
+    }
+
+    #[test]
+    fn an_activity_of_a_kind_this_build_does_not_know_is_named_by_the_kind_it_was_sent_as() {
+        let unknown = Activity::Unknown {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: None,
+            kind: "screen_recording".to_owned(),
+        };
+        assert_eq!(activity_kind(&unknown), "screen recording");
+        assert_eq!(
+            unknown_activity("screen_recording"),
+            "Not shown: screen recording, from a newer Shaman"
+        );
+        assert_eq!(
+            unknown_activity(" "),
+            "Not shown: something from a newer Shaman"
+        );
+    }
+
+    #[test]
+    fn a_running_members_summary_is_its_first_line_or_its_first_path() {
+        let workspace = std::path::Path::new("/work");
+        let command = Activity::Command {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: shaman_protocol::TurnId::new(),
+            status: ActivityStatus::Active,
+            command: "cargo test\n  --workspace".to_owned(),
+            cwd: None,
+            output: String::new(),
+            output_truncated: false,
+            exit_status: None,
+        };
+        assert_eq!(MemberSummary::of(&command, workspace).line(), "cargo test");
+        let tool = Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: shaman_protocol::TurnId::new(),
+            status: ActivityStatus::Active,
+            name: "list_providers".to_owned(),
+            server: Some("shaman".to_owned()),
+            input: String::new(),
+            input_truncated: false,
+            output: String::new(),
+            output_truncated: false,
+            omitted_parts: 0,
+            pictures: Vec::new(),
+        };
+        assert_eq!(
+            MemberSummary::of(&tool, workspace).line(),
+            "shaman/list_providers"
         );
     }
 

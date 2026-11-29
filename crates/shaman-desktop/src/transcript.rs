@@ -45,14 +45,13 @@ use shaman_client_model::entrance::{
 };
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::transcript::{
-    CutShort, GroupableKind, KeysVersion, ReasoningRun, RowKey, SettledTally, SettledTurn,
-    TranscriptUnit, TurnMarker, WorkTally, activity_kind, reasoning_header, reasoning_label,
-    running_member, tool_call_label, transcript_path,
+    CutShort, GroupableKind, KeysVersion, MemberSummary, ReasoningRun, RowKey, SettledTally,
+    SettledTurn, TranscriptUnit, TurnMarker, WorkTally, activity_kind, reasoning_header,
+    reasoning_label, running_member, unknown_activity,
 };
 use shaman_client_model::view::{PressedUnit, UnitPress};
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, FileChange, MessageRole, MessageStatus, SessionReference,
-    TurnId,
+    Activity, ActivityId, ActivityStatus, MessageRole, MessageStatus, SessionReference, TurnId,
 };
 
 use crate::theme::Styles;
@@ -380,11 +379,7 @@ fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing
     let k = &drawing.kit;
     let c = &k.c;
     let open = !marker.folded;
-    let (outcome, tint) = match marker.outcome {
-        SettledTurn::Completed => (k.glyph.check, c.success.icon),
-        SettledTurn::Interrupted => (k.glyph.close, c.warning.icon),
-        SettledTurn::Failed => (k.glyph.circle_x, c.danger.icon),
-    };
+    let (outcome, _) = mark(Standing::of_turn(marker.outcome), k);
     let marker_key = marker_key(key);
     let turn_id = marker.turn_id;
     let pressed = marker_key.clone();
@@ -399,7 +394,7 @@ fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing
                 .center_y()
                 .radius(k.radius.sm)
                 .child(chevron(open, k))
-                .child(icon(outcome, 12.0).color(tint))
+                .child(outcome)
                 .child(
                     text(marker.counted())
                         .key(text_key(&marker_key))
@@ -620,7 +615,7 @@ fn work_marker(members: &[&Activity], drawing: &Drawing) -> (El, El, String) {
     let tally = SettledTally::of(members);
     let lead = match (running, tally.worst()) {
         (Some(_), _) => Spinner::new().size(12.0).color(c.info.icon).build(k),
-        (None, worst) => settled_glyph(worst, k),
+        (None, worst) => mark(Standing::settled(worst), k).0,
     };
     let mut shown = row().gap(6.0).center_y().child(
         text(counts.join(" · "))
@@ -643,7 +638,7 @@ fn work_marker(members: &[&Activity], drawing: &Drawing) -> (El, El, String) {
             shown = shown.child(
                 text(count.clone())
                     .font(k.ty.small)
-                    .color(cut_short_tint(way, k)),
+                    .color(mark(Standing::Short(way), k).1),
             );
             spoken.push(count);
         }
@@ -651,21 +646,57 @@ fn work_marker(members: &[&Activity], drawing: &Drawing) -> (El, El, String) {
     (lead, shown, spoken.join(", "))
 }
 
-/// The glyph a settled Group leads with: the worst way a member settled short, or the tick.
-fn settled_glyph(worst: Option<CutShort>, k: &Kit) -> El {
-    match worst {
-        Some(CutShort::Failed) => icon(k.glyph.circle_x, 12.0).color(k.c.danger.icon),
-        Some(CutShort::Stopped) => icon(k.glyph.close, 12.0).color(k.c.warning.icon),
-        None => icon(k.glyph.check, 12.0).color(k.c.success.icon),
+/// How a piece of work stands, as its mark shows it: a Turn Fold's, a Group's or an Activity's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Standing {
+    Running,
+    Done,
+    /// Settled short of success, one way or the other.
+    Short(CutShort),
+}
+
+impl Standing {
+    fn of_turn(outcome: SettledTurn) -> Standing {
+        match outcome {
+            SettledTurn::Completed => Standing::Done,
+            SettledTurn::Interrupted => Standing::Short(CutShort::Stopped),
+            SettledTurn::Failed => Standing::Short(CutShort::Failed),
+        }
+    }
+
+    /// Settled, the worst way any of its parts settled short, if any did.
+    fn settled(worst: Option<CutShort>) -> Standing {
+        worst.map_or(Standing::Done, Standing::Short)
+    }
+
+    fn of_activity(activity: &Activity) -> Standing {
+        match (activity, activity.status()) {
+            (_, Some(ActivityStatus::Active)) => Standing::Running,
+            (Activity::Error { .. }, _) | (_, Some(ActivityStatus::Failed)) => {
+                Standing::Short(CutShort::Failed)
+            }
+            (_, Some(ActivityStatus::Interrupted)) => Standing::Short(CutShort::Stopped),
+            _ => Standing::Done,
+        }
     }
 }
 
-/// The colour a count of members settled short `way` is drawn in.
-fn cut_short_tint(way: CutShort, k: &Kit) -> rune::Color {
-    match way {
-        CutShort::Failed => k.c.danger.fg,
-        CutShort::Stopped => k.c.warning.fg,
-    }
+/// The mark how a piece of work stands is drawn as, and the colour it is drawn in: the one place a standing becomes a
+/// glyph and a colour. Running, the Spinner; done, the tick; settled short, the cross of a stop or a failure.
+fn mark(standing: Standing, k: &Kit) -> (El, rune::Color) {
+    let c = &k.c;
+    let (glyph, tint) = match standing {
+        Standing::Running => {
+            return (
+                Spinner::new().size(12.0).color(c.info.icon).build(k),
+                c.info.icon,
+            );
+        }
+        Standing::Done => (k.glyph.check, c.success.icon),
+        Standing::Short(CutShort::Stopped) => (k.glyph.close, c.warning.icon),
+        Standing::Short(CutShort::Failed) => (k.glyph.circle_x, c.danger.icon),
+    };
+    (icon(glyph, 12.0).color(tint), tint)
 }
 
 /// A Reasoning Group's marker: where its run arrived, in the model's words ([`ReasoningRun`]), led by the Spinner while
@@ -674,9 +705,9 @@ fn reasoning_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
     let c = &k.c;
     let run = ReasoningRun::of(members);
     let lead = match (run.live, run.tally.worst()) {
-        (true, _) => Spinner::new().size(12.0).color(c.info.icon).build(k),
-        (false, Some(worst)) => settled_glyph(Some(worst), k),
-        (false, None) => icon_glyph(shaman_icons::activity::REASONING, 12.0, c.icon_muted),
+        (true, _) => mark(Standing::Running, k).0,
+        (false, Some(worst)) => mark(Standing::Short(worst), k).0,
+        (false, None) => crate::icons::glyph(shaman_icons::activity::REASONING, 12.0, c.icon_muted),
     };
     let shown = text(run.shown())
         .font(k.ty.small_medium)
@@ -692,19 +723,18 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing) -> El {
     let k = &drawing.kit;
     let c = &k.c;
     let status = activity.status();
-    let tint = match status {
-        Some(ActivityStatus::Active) => c.info.icon,
-        Some(ActivityStatus::Failed) => c.danger.icon,
-        Some(ActivityStatus::Interrupted) => c.warning.icon,
-        _ => match activity {
-            Activity::Error { .. } => c.danger.icon,
-            _ => c.icon_muted,
-        },
+    // A line done is drawn quiet; any other standing in its mark's colour.
+    let tint = match Standing::of_activity(activity) {
+        Standing::Done => c.icon_muted,
+        standing => mark(standing, k).1,
     };
-    let kind = activity_kind(activity);
     let what = activity_line(activity, &drawing.workspace);
-    let mut spoken = vec![kind.to_owned()];
-    if !what.is_empty() && what != kind {
+    // An Activity of a kind this build does not know says what kind it was sent as in its line, which is all it says.
+    let mut spoken = Vec::new();
+    if !matches!(activity, Activity::Unknown { .. }) {
+        spoken.push(activity_kind(activity).into_owned());
+    }
+    if !what.is_empty() && Some(&what) != spoken.first() {
         spoken.push(what.clone());
     }
     // A Reasoning block's kind is already the word for how it stands.
@@ -722,7 +752,7 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing) -> El {
         .center_y()
         .role("group")
         .label(spoken.join(", "))
-        .child(icon_glyph(kind_glyph(activity), 13.0, tint))
+        .child(crate::icons::glyph(kind_glyph(activity), 13.0, tint))
         .child(
             text(what)
                 .key(text_key(key))
@@ -732,11 +762,6 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing) -> El {
                 .truncate()
                 .min_w(0.0),
         )
-}
-
-/// A glyph of the Icon Catalog's, as the app's icons draw one.
-fn icon_glyph(glyph: char, size: f32, color: rune::Color) -> El {
-    crate::icons::glyph(glyph, size, color)
 }
 
 /// The glyph an Activity's kind is drawn with.
@@ -773,33 +798,21 @@ fn status_word(status: ActivityStatus) -> Option<&'static str> {
     }
 }
 
-/// What an Activity was, in a line, as the TUI says it where it names one: a command's first line, a Tool Call's Tool
-/// and input, the first file a File Change touched, from `workspace`.
+/// What an Activity was, in a line, as the TUI says it where it names one: a command, a Tool Call or a File Change as
+/// a work Group's marker names its running member ([`MemberSummary`]), a Reasoning block by its header, one of a kind
+/// this build does not know by the kind it was sent as, and the rest by their own words.
 fn activity_line(activity: &Activity, workspace: &std::path::Path) -> String {
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     match activity {
-        Activity::Command { command, .. } => first(command),
-        Activity::ToolCall {
-            server,
-            name,
-            input,
-            ..
-        } => first(&tool_call_label(server.as_deref(), name, input)),
+        Activity::Command { .. } | Activity::ToolCall { .. } | Activity::FileChange { .. } => {
+            MemberSummary::of(activity, workspace).line()
+        }
         Activity::Reasoning { status, title, .. } => {
             reasoning_header(reasoning_label(*status), title.as_deref())
         }
-        Activity::FileChange { changes, .. } => changes
-            .iter()
-            .find_map(|change| match change {
-                FileChange::Add { path }
-                | FileChange::Delete { path }
-                | FileChange::Update { path, .. } => Some(transcript_path(path, workspace)),
-                FileChange::Unknown => None,
-            })
-            .unwrap_or_default()
-            .replace('\n', " "),
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
         Activity::Subagent { name, .. } => name.clone(),
+        Activity::Unknown { kind, .. } => unknown_activity(kind),
         _ => String::new(),
     }
 }

@@ -118,8 +118,8 @@ const SUPERSEDED_LABEL: &str = "Passed over";
 
 pub(super) use shaman_client_model::transcript::humanized_duration;
 use shaman_client_model::transcript::{
-    CutShort, ReasoningRun, SettledTally, WorkTally, reasoning_header, reasoning_label,
-    running_member, tool_call_label, transcript_path,
+    CutShort, MemberSummary, ReasoningRun, SettledTally, WorkTally, reasoning_header,
+    reasoning_label, running_member, tool_call_label, transcript_path, unknown_activity,
 };
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
@@ -2088,8 +2088,7 @@ fn group_member_fingerprint(kind: GroupableKind, member: &Activity) -> u64 {
             member.id().hash(&mut hasher);
             member.status().map(|status| status as u8).hash(&mut hasher);
             WorkKind::of(member).hash(&mut hasher);
-            invocation_summary(member).hash(&mut hasher);
-            first_changed_path(member).hash(&mut hasher);
+            MemberSummary::of(member, Path::new("")).hash(&mut hasher);
         }
         // A Reasoning Group's header leads with the latest member's title
         // and sums every member's duration, its wording turns on whether
@@ -2758,24 +2757,13 @@ fn render_activity_with_model_names(
                     lead: "  ",
                     indent: "  ",
                 },
-                &unknown_activity_row(kind),
+                &unknown_activity(kind),
                 theme.text.subdued,
                 theme,
             );
             None
         }
     }
-}
-
-/// The row an Activity of a kind this Client does not know stands as, from a
-/// Server newer than it (ADR-0078): it holds the Activity's place, saying what
-/// kind it was sent as, in words, so the Transcript stays whole.
-fn unknown_activity_row(kind: &str) -> String {
-    let kind = crate::shown_text::shown(&kind.replace('_', " "), 40);
-    if kind.trim().is_empty() {
-        return "Not shown: something from a newer Shaman".to_owned();
-    }
-    format!("Not shown: {kind}, from a newer Shaman")
 }
 
 /// Draws client-local failures in the same register as a Transcript Error
@@ -2823,46 +2811,12 @@ fn render_group(
     }
 }
 
-/// The one-line account of a command or Tool Call a work Group's header gives
-/// for its running member: the command, or the Tool and its input, exactly as
-/// the member's own row leads with them, cut at the first line break. Empty
-/// for any other Activity.
-fn invocation_summary(member: &Activity) -> String {
-    let summary = match member {
-        Activity::Command { command, .. } => sanitize_content(command).into_owned(),
-        Activity::ToolCall {
-            name,
-            server,
-            input,
-            ..
-        } => sanitize_content(&tool_call_label(server.as_deref(), name, input)).into_owned(),
-        _ => String::new(),
-    };
-    summary.lines().next().unwrap_or_default().to_owned()
-}
-
-/// The first path a File Change reports, which is what a work Group's header
-/// names it by while it runs.
-fn first_changed_path(member: &Activity) -> Option<&Path> {
-    let Activity::FileChange { changes, .. } = member else {
-        return None;
-    };
-    changes.first().map(|change| match change {
-        FileChange::Add { path }
-        | FileChange::Delete { path }
-        | FileChange::Update { path, .. } => path.as_path(),
-        FileChange::Unknown => Path::new(""),
-    })
-}
-
-/// What a work Group's header says of its running member: a command or Tool
-/// Call as its own row leads, and a File Change by the first path it
-/// reports, spelled as its own rows spell it.
+/// What a work Group's header says of its running member, in the model's
+/// words ([`MemberSummary`]), made safe for a terminal before it is put on one
+/// line.
 fn member_summary(member: &Activity, workspace: &Path) -> String {
-    match first_changed_path(member) {
-        Some(path) => sanitize_content(&transcript_path(path, workspace)).replace('\n', " "),
-        None => invocation_summary(member),
-    }
+    let summary = MemberSummary::of(member, workspace);
+    summary.line_of(&sanitize_content(summary.text()))
 }
 
 /// The style a Group's members settled short `way` are drawn in.
@@ -3016,11 +2970,12 @@ fn render_reasoning_group(
         let header_line = lines
             .last_mut()
             .expect("a reasoning group always projects a header line");
-        header_line.spans.push(StyledSpan::text(" · ", style));
-        header_line.spans.push(StyledSpan::text(
-            format!("{} steps", members.len()),
-            theme.action.primary,
-        ));
+        if let Some(steps) = run.steps_counted() {
+            header_line.spans.push(StyledSpan::text(" · ", style));
+            header_line
+                .spans
+                .push(StyledSpan::text(steps, theme.action.primary));
+        }
         for (count, count_style) in styled_counts(run.tally, theme) {
             header_line.spans.push(StyledSpan::text(" · ", style));
             header_line.spans.push(StyledSpan::text(count, count_style));

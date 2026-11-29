@@ -37,8 +37,10 @@ pub struct TranscriptRow {
     pub key: RowKey,
     pub revision: RowRevision,
     /// Where its units' places begin among every row's, and how many it
-    /// holds: one, or a Turn Fold standing open and the work it opens onto
-    /// (see [`TranscriptRows::units_of`]).
+    /// holds: one; a Turn Fold's marker and, while it stands open, the work
+    /// it opens onto before what it keeps outside it; or a later run of that
+    /// work, none while the fold stands shut (see
+    /// [`TranscriptRows::units_of`]).
     first: usize,
     count: usize,
 }

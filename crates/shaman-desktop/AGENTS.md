@@ -173,17 +173,17 @@ the window both ask. `run`'s tests drive it over a client whose lifecycle they f
 (`ManagedClient::fed_by`). Every timing the window waits on is in its `Timings`, and a test passes time as the `dt` of
 its frames.
 
-[`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act
-asks; its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window
-draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
-Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn Fold's work, which opens
-into the fold's row and into a row for each later run of it, there open or shut, and the composer over the model's draft for the Session in view
-([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). When a Session on its way open
+[`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act asks;
+its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window draws reads
+the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's Transcript as the
+rows the model keeps, one a unit with a key and a revision but for a Turn Fold's work, which opens into the fold's row
+and into a row for each later run of it, there open or shut, and the composer over the model's draft for the Session in
+view ([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). When a Session on its way open
 says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
 (`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet
-time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three panes
-([`src/layout.rs`](src/layout.rs)), on Rune's `SplitView`: the Sidebar, the main view under the band, which holds the
-open Session's header from the model ([`src/band.rs`](src/band.rs)), and the Aside ([`src/aside.rs`](src/aside.rs)).
+time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three
+panes ([`src/layout.rs`](src/layout.rs)), on Rune's `SplitView`: the Sidebar, the main view under the band, which holds
+the open Session's header from the model ([`src/band.rs`](src/band.rs)), and the Aside ([`src/aside.rs`](src/aside.rs)).
 What the window opens with, its frame, both panes' widths, which show and the form it paints in, is one value made by
 one function, `layout::opening`, from the Settings and the OS; the window takes what it makes of the Server's Settings
 as they first arrive (`Window::take_opening`), and nothing else sets any of it at start.

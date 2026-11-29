@@ -17,8 +17,9 @@ use crate::{
 impl ClientModel {
     /// The rows the open Session's Transcript is drawn as, in reading order,
     /// with the Prompts not yet delivered at the foot: one a unit, but for a
-    /// Turn Fold standing open, which is one with the work it opens onto, each
-    /// with its key and revision (see [`TranscriptRows`]). They are kept, and read
+    /// Turn Fold's work, which opens into the fold's own row and into a row
+    /// for each later run of it, there open or shut, each with its key and
+    /// revision (see [`TranscriptRows`]). They are kept, and read
     /// again only once the Transcript, the reader's disclosure of it or those
     /// Prompts move. `None` until the Session the main view has open has
     /// landed.
@@ -34,8 +35,9 @@ impl ClientModel {
         })
     }
 
-    /// Reads the unit the row at `index` of [`Self::transcript_rows`] draws,
-    /// found by its place, without walking the Transcript again.
+    /// Reads the unit at the place `index` among the Transcript's units, as
+    /// [`crate::transcript::TranscriptRows::units_of`] names a row's units,
+    /// without walking the Transcript again.
     pub fn read_transcript_unit<T>(
         &self,
         index: usize,
@@ -57,8 +59,9 @@ impl ClientModel {
 
     /// Reads the units the row at `index` of [`Self::transcript_rows`] draws,
     /// in reading order, found by their places without walking the
-    /// Transcript again: one, or a Turn Fold standing open and the units it
-    /// opens onto.
+    /// Transcript again: one; a Turn Fold's marker and, while it stands open,
+    /// the units it opens onto before what it keeps outside it; or a later
+    /// run of those units, none while the fold stands shut.
     pub fn read_transcript_row<T>(
         &self,
         index: usize,

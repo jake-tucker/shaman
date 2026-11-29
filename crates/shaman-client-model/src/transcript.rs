@@ -1026,6 +1026,7 @@ impl TurnFolding {
         let mut disclosed = vec![false; snapshot.transcript.len()];
         let mut markers = HashMap::new();
         let mut run_starts = HashMap::new();
+        let mut covered_by = HashMap::new();
         for (turn_id, positions) in positions {
             let mut turn_marker = settled[&turn_id];
             let role_at = |position: usize| entries[position].map(|entry| entry.role);
@@ -1086,42 +1087,56 @@ impl TurnFolding {
                 // answer.
                 let position = final_agent_message.map_or(position, |answer| position.min(answer));
                 markers.insert(position, turn_marker);
-                // From the marker on, each entry the fold keeps outside it
-                // ends the run of covered work before it; the first run is
-                // the marker's own, and each later one begins a run of its
-                // own where it happened.
-                let mut broken = false;
-                let mut in_run = false;
-                for (&at, &covers) in positions.iter().zip(&covered) {
-                    if at < position {
-                        continue;
-                    }
-                    if !covers {
-                        broken = true;
-                        in_run = false;
-                        continue;
-                    }
-                    if !in_run && broken {
-                        let first = match content.entry(&snapshot.transcript[at]) {
-                            Some(TranscriptEntry::Message(_, message)) => {
-                                UnitKey::Message(message.id)
-                            }
-                            Some(TranscriptEntry::Activity(_, activity)) => {
-                                UnitKey::Activity(activity.id())
-                            }
-                            None => continue,
-                        };
-                        run_starts.insert(
-                            at,
-                            FoldRunStart {
-                                turn_id,
-                                first,
-                                folded: turn_marker.folded,
-                            },
-                        );
-                    }
-                    in_run = true;
+            }
+            for (&at, &covers) in positions.iter().zip(&covered) {
+                if covers {
+                    covered_by.insert(at, turn_id);
                 }
+            }
+        }
+        // Each settled Turn's covered work falls into runs, read in the order
+        // the Transcript is read: from its marker on, any entry planned as a
+        // unit of its own between two of its covered entries ends the run
+        // before it, whether the fold keeps it outside (a steer, a Route, the
+        // answer), it belongs to no fold (an empty Agent Message, a Move, an
+        // Activity of no Turn) or to another Turn's. The first run is the
+        // marker's own, and each later one begins a row of its own where it
+        // happened, there open or shut.
+        let mut runs: HashMap<TurnId, (bool, bool)> = HashMap::new();
+        for (at, item) in snapshot.transcript_in_reading_order() {
+            if let Some(marker) = markers.get(&at) {
+                // Not broken yet, and no run begun.
+                runs.insert(marker.turn_id, (false, false));
+            }
+            let Some(entry) = content.entry(item) else {
+                continue;
+            };
+            let covering = covered_by.get(&at).copied();
+            for (turn_id, (broken, in_run)) in &mut runs {
+                if covering != Some(*turn_id) {
+                    *broken = true;
+                    *in_run = false;
+                    continue;
+                }
+                if !*in_run && *broken {
+                    let first = match entry {
+                        TranscriptEntry::Message(_, message) => {
+                            TranscriptUnit::Message(message, snapshot.session.parent).key()
+                        }
+                        TranscriptEntry::Activity(_, activity) => {
+                            TranscriptUnit::Activity(activity).key()
+                        }
+                    };
+                    run_starts.insert(
+                        at,
+                        FoldRunStart {
+                            turn_id: *turn_id,
+                            first,
+                            folded: settled[turn_id].folded,
+                        },
+                    );
+                }
+                *in_run = true;
             }
         }
         Self {
@@ -1692,7 +1707,7 @@ mod words;
 
 pub use rows::{KeysVersion, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
-    CutShort, ReasoningRun, SettledTally, activity_kind, humanized_duration, reasoning_header,
-    reasoning_label, running_member, spoken_duration, tool_call_label, transcript_path,
-    work_counted,
+    CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, humanized_duration,
+    reasoning_header, reasoning_label, running_member, spoken_duration, tool_call_label,
+    transcript_path, unknown_activity, work_counted,
 };

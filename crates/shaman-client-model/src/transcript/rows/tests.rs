@@ -423,6 +423,59 @@ fn a_steer_among_the_work_stands_outside_the_fold_open_or_shut() {
 }
 
 #[test]
+fn an_entry_no_fold_holds_among_the_work_stands_where_it_is_open_or_shut() {
+    // An Agent Message with nothing in it is no entry of a fold's, and the
+    // fold does not keep it outside either; it is planned as a unit where it
+    // stands, as the TUI draws it, and breaks the fold's work there.
+    let mut session = settled_with_a_steer();
+    let turn_id = session.turns[0].id;
+    let said_nothing = message(turn_id, MessageRole::Agent, MessageStatus::Completed, "");
+    session.transcript[2] = TranscriptItem::Message {
+        message_id: said_nothing.id,
+    };
+    let [asked, _, answer] = [0, 1, 2].map(|at| session.messages[at].id);
+    session.messages[1] = said_nothing.clone();
+    let [built, tested] = [0, 1].map(|at| session.activities[at].id());
+    let model = open_on(&session);
+
+    let (shut, open) = opens_in_place(&model, turn_id);
+    let later_run = RowKey::FoldRun(UnitKey::Activity(tested));
+    assert_eq!(
+        shut,
+        [
+            (unit(UnitKey::Message(asked)), vec![UnitKey::Message(asked)]),
+            (
+                unit(UnitKey::TurnFold(turn_id)),
+                vec![UnitKey::TurnFold(turn_id)]
+            ),
+            (
+                unit(UnitKey::Message(said_nothing.id)),
+                vec![UnitKey::Message(said_nothing.id)]
+            ),
+            (later_run, vec![]),
+            (
+                unit(UnitKey::Message(answer)),
+                vec![UnitKey::Message(answer)]
+            ),
+        ]
+    );
+    assert_eq!(
+        open[1..4],
+        [
+            (
+                unit(UnitKey::TurnFold(turn_id)),
+                vec![UnitKey::TurnFold(turn_id), UnitKey::Group(built)]
+            ),
+            (
+                unit(UnitKey::Message(said_nothing.id)),
+                vec![UnitKey::Message(said_nothing.id)]
+            ),
+            (later_run, vec![UnitKey::Group(tested)]),
+        ]
+    );
+}
+
+#[test]
 fn work_after_the_answer_opens_after_the_answer() {
     let mut session = snapshot();
     let mut stopped = turn(None, TurnStatus::Interrupted);

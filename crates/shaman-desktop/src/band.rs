@@ -59,29 +59,27 @@ fn header(window: &Window, kit: &Kit) -> El {
         .shrink();
     let open = window.model.open();
     if open.route().is_none() {
-        return line.child(
-            text(NEW_SESSION)
-                .key("band-title")
-                .font(kit.ty.body_medium)
-                .color(kit.c.text_base),
-        );
+        return line.child(title(NEW_SESSION.to_owned(), kit));
     }
     // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
     // gives it, and nothing it cannot read yet.
     match window.model.session_header() {
         Some(header) if open.opening_error().is_none() => session(line, &header, kit),
         _ => match window.model.listed_title() {
-            Some(title) => line.child(
-                text(title)
-                    .key("band-title")
-                    .font(kit.ty.body_medium)
-                    .color(kit.c.text_base)
-                    .truncate()
-                    .min_w(0.0),
-            ),
+            Some(listed) => line.child(title(listed, kit)),
             None => line,
         },
     }
+}
+
+/// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
+fn title(said: String, kit: &Kit) -> El {
+    text(said)
+        .key("band-title")
+        .font(kit.ty.body_medium)
+        .color(kit.c.text_base)
+        .truncate()
+        .min_w(0.0)
 }
 
 /// The header the model reads of the open Session, laid out along the band.
@@ -91,14 +89,7 @@ fn session(mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
         if let Some(icon) = header.icon {
             line = line.child(icons::glyph(icon, 15.0, c.icon_base).key("band-icon"));
         }
-        line = line.child(
-            text(header.title.clone())
-                .key("band-title")
-                .font(kit.ty.body_medium)
-                .color(c.text_base)
-                .truncate()
-                .min_w(0.0),
-        );
+        line = line.child(title(header.title.clone(), kit));
     }
     let mut place = row()
         .key("band-place")

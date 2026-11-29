@@ -61,15 +61,6 @@ fn row_keys(rt: &Runtime<Window>) -> (Vec<RowKey>, shaman_client_model::transcri
     )
 }
 
-/// What the line of the Activity keyed `key` says to a screen reader, and its open state.
-fn line(rt: &Runtime<Window>, key: &str) -> (String, Option<bool>) {
-    let line = within(rt, key)
-        .into_iter()
-        .find(|e| e.role == "group" && e.label.is_some())
-        .unwrap_or_else(|| panic!("{key:?} has its line"));
-    (line.label.unwrap(), line.expanded)
-}
-
 #[test]
 fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside_it() {
     let (snapshot, turn, [tool, ..]) = worked();
@@ -104,6 +95,11 @@ fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside
     assert_eq!(
         text_of(&rt, &text_key(&message_key(snapshot.messages[0].id))),
         "Fold the Turn's work away"
+    );
+    assert_eq!(
+        group_name(&rt, &message_key(snapshot.messages[0].id)),
+        ("You".to_owned(), None),
+        "the bubble says whose it is"
     );
     let said = text_of(&rt, &text_key(&message_key(snapshot.messages[1].id)));
     assert!(
@@ -166,12 +162,20 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
         element(&rt, &marker_key(&group_key(tool))).expanded,
         Some(true)
     );
+    // The edit's file is named from where the Session works, in its platform's spelling.
+    let edited = shaman_client_model::transcript::transcript_path(
+        &fixtures::workspace().join("src/transcript.rs"),
+        &fixtures::workspace(),
+    );
     for (member, said) in [
-        (tool, "Tool call, read_file src/transcript.rs, completed"),
-        (command, "Command, cargo test, completed"),
-        (edit, "File change, src/transcript.rs, completed"),
+        (
+            tool,
+            "Tool call, read_file src/transcript.rs, completed".to_owned(),
+        ),
+        (command, "Command, cargo test, completed".to_owned()),
+        (edit, format!("File change, {edited}, completed")),
     ] {
-        assert_eq!(line(&rt, &activity_key(member)), (said.to_owned(), None));
+        assert_eq!(group_name(&rt, &activity_key(member)), (said, None));
     }
     assert_eq!(row_keys(&rt), shut_rows, "all of it in the fold's one row");
 
@@ -253,6 +257,41 @@ fn work_after_a_steer_opens_below_the_steer_and_no_key_moves() {
     settle(&mut rt);
     assert_eq!(row_keys(&rt), shut_rows, "shut again, no key has moved");
     assert!(element(&rt, &later).rect[3] < 0.5);
+}
+
+#[test]
+fn a_stopped_turns_marker_and_an_activity_of_a_kind_unknown_here_say_what_they_carry() {
+    let (mut snapshot, turn, _) = worked();
+    snapshot
+        .turns
+        .iter_mut()
+        .find(|settled| settled.id == turn)
+        .unwrap()
+        .status = TurnStatus::Interrupted;
+    let unknown = fixtures::act(
+        &mut snapshot,
+        Activity::Unknown {
+            id: ActivityId::new(),
+            turn_id: None,
+            kind: "screen_recording".to_owned(),
+        },
+    );
+    let (rt, _) = reading(&snapshot);
+
+    let marker = element(&rt, &marker_key(&fold_key(turn)));
+    assert_eq!(
+        marker.label.as_deref(),
+        Some("Stopped after 48 seconds, 1 tool, 1 command, 1 edit"),
+        "its warning cross said in words"
+    );
+    assert_eq!(
+        group_name(&rt, &activity_key(unknown)),
+        (
+            "Not shown: screen recording, from a newer Shaman".to_owned(),
+            None
+        ),
+        "named by the kind it was sent as"
+    );
 }
 
 #[test]
@@ -394,7 +433,11 @@ fn the_transcript_reads_the_settings_both_clients_share() {
             .contains(&RowKey::Unit(UnitKey::Activity(built))),
         "the command is a row of its own"
     );
-    assert!(drawn(&rt, &activity_key(built)));
+    assert_eq!(
+        group_name(&rt, &activity_key(built)),
+        ("Command, cargo build, completed".to_owned(), None),
+        "a lone Activity says what it is"
+    );
 
     // Groups expanded: a Group stands open onto its members. The fold posture expanded: a member's Fold stands open,
     // as the model reads it for the window.
@@ -468,9 +511,11 @@ fn wants_woken(replies: &mut Replies) -> Option<Instant> {
 #[test]
 fn a_session_on_its_way_is_named_at_once_blank_for_its_quiet_time_then_loading() {
     let (first, _, _) = worked();
+    let waiting = fixtures::session();
     let second = fixtures::snapshot(&fixtures::session(), "Second");
     let (mut rt, mut replies) = listing(&[
         (first.session.clone(), "Draw the invite"),
+        (waiting.clone(), "Wait an hour"),
         (second.session.clone(), "Draw the band"),
     ]);
     asked(&mut replies);
@@ -484,13 +529,19 @@ fn a_session_on_its_way_is_named_at_once_blank_for_its_quiet_time_then_loading()
         "the band takes the Title from the listing at once"
     );
     assert!(!drawn(&rt, "opening-loading"), "the main view is blank");
-    assert!(!drawn(&rt, "composer"));
     let woken = wants_woken(&mut replies).expect("the run is asked to wake the window");
     assert!(
         woken >= before + Duration::from_millis(300) && woken <= after + Duration::from_millis(300),
         "300ms after it was opened"
     );
-    // A wake ahead of its time says nothing.
+
+    // A wake ahead of its time says nothing: one whose quiet time lasts an hour, so no runner is slow enough to pass it.
+    rt.update(|window, _| {
+        window
+            .model
+            .set_opening_loading_delay(Duration::from_secs(3_600))
+    });
+    press(&mut rt, &listed_key(&waiting));
     hand(&mut rt, RuntimeEvent::OpeningLoadingDelayElapsed);
     assert!(!drawn(&rt, "opening-loading"));
 

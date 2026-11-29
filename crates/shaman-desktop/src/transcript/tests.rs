@@ -67,6 +67,16 @@ fn listing_under(
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
+/// What the first group drawn within the element keyed `key` names itself to a screen reader, and whether it says it
+/// stands open: a Prompt's bubble, an Activity's line.
+fn group_name(rt: &Runtime<Window>, key: &str) -> (String, Option<bool>) {
+    let group = crate::testing::within(rt, key)
+        .into_iter()
+        .find(|e| e.role == "group" && e.label.is_some())
+        .unwrap_or_else(|| panic!("{key:?} holds a named group"));
+    (group.label.unwrap(), group.expanded)
+}
+
 /// The reader presses `session`'s row in the list, which asks its run for the Session's attach and nothing of it is
 /// answered yet; answers where the window is carried.
 fn carried_into(
@@ -436,6 +446,11 @@ fn a_prompt_written_and_sent_asks_its_admission_and_stands_at_the_foot() {
     assert_eq!(
         text_of(&rt, &text_key(&foot.key.to_string())),
         "Now draw the composer"
+    );
+    assert_eq!(
+        group_name(&rt, &foot.key.to_string()),
+        ("You, not yet delivered".to_owned(), None),
+        "drawn muted, and saying so"
     );
 }
 
