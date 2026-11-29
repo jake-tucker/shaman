@@ -11,11 +11,9 @@ use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::working::WorkingState;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    CheckoutKind, CheckoutRevision, CheckoutSummary, CreateSessionRequest, ExecutionDirectory,
-    InitialPrompt, LandingPage, PreparationId, PreparationPrompt, PrepareCheckoutRequest,
-    PrepareCheckoutResult, ProviderId, Repository, RepositoryId, RepositoryLocation,
-    SessionReference, SessionSnapshot, SessionTimestamp, SourceControlAvailability,
-    SourceControlCapabilities,
+    CheckoutKind, CreateSessionRequest, ExecutionDirectory, InitialPrompt, LandingPage,
+    PrepareCheckoutRequest, PrepareCheckoutResult, SessionReference, SessionSnapshot,
+    SessionTimestamp,
 };
 
 use super::*;
@@ -38,41 +36,6 @@ fn focused(rt: &Runtime<Window>) -> Option<String> {
 fn settled(rt: &mut Runtime<Window>) {
     for _ in 0..8 {
         rt.frame(0.25);
-    }
-}
-
-/// A Repository's main Worktree at `root`, standing on `branch`, as a Server resolves the Landing's directory
-/// `directory` in it.
-fn in_a_repository(root: &Path, directory: &Path, branch: &str) -> ResolvedWorkspace {
-    let association = fixtures::worktree(root.to_owned(), CheckoutKind::Main);
-    let repository = Repository {
-        id: RepositoryId("repository".to_owned()),
-        system: "git".to_owned(),
-        metadata_directory: root.join(".git"),
-        location: RepositoryLocation::Main {
-            root: root.to_owned(),
-        },
-        availability: SourceControlAvailability::Available,
-        capabilities: SourceControlCapabilities::discovery_only(),
-    };
-    let mut workspace = Workspace::directory(root.to_owned());
-    workspace.repository = Some(Box::new(repository));
-    workspace.source_control = SourceControlAvailability::Available;
-    ResolvedWorkspace {
-        execution_status: ExecutionDirectoryStatus::Available,
-        workspace,
-        execution_directory: Some(ExecutionDirectory {
-            path: directory.to_owned(),
-        }),
-        checkout: Some(association.clone()),
-        checkouts: vec![CheckoutSummary {
-            association,
-            revision: Some(CheckoutRevision::Branch {
-                name: branch.to_owned(),
-                commit: Some("0123456789abcdef".to_owned()),
-            }),
-            availability: SourceControlAvailability::Available,
-        }],
     }
 }
 
@@ -114,7 +77,7 @@ fn landed_in(resolved: ResolvedWorkspace) -> (Runtime<Window>, Replies) {
 /// A window standing on the Landing of the tests' Repository, on `main`.
 fn on_the_landing() -> (Runtime<Window>, Replies) {
     let root = repository_root();
-    landed_in(in_a_repository(&root, &root, "main"))
+    landed_in(fixtures::in_a_repository(&root, &root, "main"))
 }
 
 fn typed(rt: &mut Runtime<Window>, said: &str) {
@@ -266,22 +229,17 @@ fn the_checkout_state_follows_what_its_server_reads_live() {
 #[test]
 fn a_subdirectory_is_read_while_the_landing_stands_in_one() {
     let root = repository_root();
-    let (rt, _) = landed_in(in_a_repository(&root, &root.join("crates"), "main"));
+    let (rt, _) = landed_in(fixtures::in_a_repository(
+        &root,
+        &root.join("crates"),
+        "main",
+    ));
     assert_eq!(said(&rt, "reading-subdirectory-text"), "crates");
     assert!(rect(&rt, "reading-checkout").right() <= rect(&rt, "reading-subdirectory").x);
 }
 
-/// The intent to begin in a new Worktree of the tests' Repository.
 fn intent() -> PrepareCheckoutRequest {
-    PrepareCheckoutRequest {
-        id: PreparationId::default(),
-        source: ExecutionDirectory {
-            path: repository_root(),
-        },
-        prompt: PreparationPrompt::default(),
-        provider: ProviderId::new("none"),
-        intended_session: None,
-    }
+    fixtures::worktree_intent()
 }
 
 #[test]
@@ -456,7 +414,7 @@ fn a_new_worktree_is_said_as_it_is_made_and_the_session_begins_in_it() {
 
     // The Server makes it: the Landing moves into it, and the Session is asked for there.
     let made = repository_root().join("worktrees").join("draw-the-landing");
-    let mut location = in_a_repository(&repository_root(), &made, "draw-the-landing");
+    let mut location = fixtures::in_a_repository(&repository_root(), &made, "draw-the-landing");
     location.checkout = Some(fixtures::worktree(made.clone(), CheckoutKind::Linked));
     let preparation = prepared_checkout(&intent, &made);
     hand(
@@ -509,7 +467,7 @@ fn under_stay_the_landing_stays_in_the_worktree_made() {
             let outlook = window.model.outlook().clone();
             window.landing.move_into(
                 &outlook,
-                in_a_repository(&repository_root(), &made, "made"),
+                fixtures::in_a_repository(&repository_root(), &made, "made"),
                 true,
                 true,
             );
@@ -530,7 +488,7 @@ fn under_stay_the_landing_stays_in_the_worktree_made() {
             let before = window.landing.place.execution_directory.clone();
             window.landing.move_into(
                 &outlook,
-                in_a_repository(&repository_root(), &made.join("again"), "again"),
+                fixtures::in_a_repository(&repository_root(), &made.join("again"), "again"),
                 true,
                 false,
             );
@@ -547,7 +505,7 @@ fn prepared_checkout(
     intent: &PrepareCheckoutRequest,
     made: &Path,
 ) -> shaman_protocol::PreparedCheckout {
-    let resolved = in_a_repository(&repository_root(), &repository_root(), "main");
+    let resolved = fixtures::in_a_repository(&repository_root(), &repository_root(), "main");
     shaman_protocol::PreparedCheckout {
         id: intent.id,
         persisted_at: SessionTimestamp(1_000),

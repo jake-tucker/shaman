@@ -28,10 +28,52 @@ pub(crate) const SCENES: &[Scene] = &[
     (Platform::Mac.name(), |w| working(w, Platform::Mac)),
     (Platform::Windows.name(), |w| working(w, Platform::Windows)),
     (Platform::Linux.name(), |w| working(w, Platform::Linux)),
-    // The Landing, nothing open: the band says "New session", and the Aside stands beside it.
+    // The Landing, nothing open: the composer in the middle, the readings beneath it, the band saying "New session",
+    // and the Aside beside it with its Sections empty.
     ("landing", |w| {
         attached(w, Platform::current());
         listed(w);
+        fixtures::landing_in_repository(w);
+    }),
+    // The Landing intending a new Worktree, turned toward a Remote: "on studio" in the band, the Remote before the
+    // Workspace, the intent after the Checkout State.
+    ("landing-remote", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        w.landing.new_worktree = Some(fixtures::worktree_intent());
+    }),
+    // The first Prompt sent, the Server not answered yet: the Prompt a bubble, the Working Indicator after it with no
+    // elapsed time, the composer at the column's foot with Stop.
+    ("provisional", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        fixtures::first_prompt(w, TITLES[0]);
+    }),
+    // As the Worktree the Session begins in is made.
+    ("provisional-worktree", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        w.landing.new_worktree = Some(fixtures::worktree_intent());
+        fixtures::first_prompt(w, TITLES[0]);
+    }),
+    // The Server refused the Session: the refusal where the indicator was, "Try again" on it and on the composer.
+    ("provisional-refused", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        fixtures::first_prompt(w, TITLES[0]);
+        let prompt_id = w.model.provisional().map(|claim| claim.prompt().id);
+        if let Some(prompt_id) = prompt_id {
+            let _ = w.apply(ClientEvent::SessionCreationFailed {
+                prompt_id,
+                code: None,
+                error: "The Provider could not be reached".to_owned(),
+            });
+        }
     }),
     // A Session of a Remote's open, the Outlook turned toward it: the band names the Remote before the Workspace.
     ("band-remote", |w| {

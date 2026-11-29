@@ -1,5 +1,6 @@
-//! The composer at the foot of the open Session's column: Rune's multiline editor, not a rich field (which would bind
-//! ⌘B and ⌘I itself), in a box that grows with its draft, with the composer line over it and one button at its right.
+//! The composer at the foot of the open Session's column, and in the middle of the Landing ([`composer`], one element
+//! wherever it stands): Rune's multiline editor, not a rich field (which would bind ⌘B and ⌘I itself), in a box that
+//! grows with its draft, with the composer line over it and one button at its right.
 //!
 //! The keys are taken in the field's own key hook ([`key`]), which Rune runs before its editor sees them. Return
 //! sends, or steers a working Turn; Alt+Return queues; Shift+Return, Ctrl+Return and Ctrl+J are a new line, and so is

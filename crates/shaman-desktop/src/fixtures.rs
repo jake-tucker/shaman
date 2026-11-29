@@ -579,3 +579,73 @@ pub(crate) fn turned(window: &mut Window, outlook: Outlook) {
         shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook),
     ));
 }
+
+/// A Repository's main Worktree at `root`, standing on `branch`, as a Server resolves the Landing's directory
+/// `directory` in it.
+pub(crate) fn in_a_repository(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+    branch: &str,
+) -> shaman_protocol::ResolvedWorkspace {
+    use shaman_protocol::{
+        ExecutionDirectoryStatus, Repository, RepositoryLocation, SourceControlCapabilities,
+    };
+    let association = worktree(root.to_owned(), CheckoutKind::Main);
+    let repository = Repository {
+        id: RepositoryId("repository".to_owned()),
+        system: "git".to_owned(),
+        metadata_directory: root.join(".git"),
+        location: RepositoryLocation::Main {
+            root: root.to_owned(),
+        },
+        availability: SourceControlAvailability::Available,
+        capabilities: SourceControlCapabilities::discovery_only(),
+    };
+    let mut workspace = Workspace::directory(root.to_owned());
+    workspace.repository = Some(Box::new(repository));
+    workspace.source_control = SourceControlAvailability::Available;
+    shaman_protocol::ResolvedWorkspace {
+        execution_status: ExecutionDirectoryStatus::Available,
+        workspace,
+        execution_directory: Some(ExecutionDirectory {
+            path: directory.to_owned(),
+        }),
+        checkout: Some(association.clone()),
+        checkouts: vec![CheckoutSummary {
+            association,
+            revision: Some(CheckoutRevision::Branch {
+                name: branch.to_owned(),
+                commit: Some("0123456789abcdef".to_owned()),
+            }),
+            availability: SourceControlAvailability::Available,
+        }],
+    }
+}
+
+/// The window's Landing stands in the fixtures' Repository, on `main`, as its Server resolved it.
+pub(crate) fn landing_in_repository(window: &mut Window) {
+    let root = workspace();
+    window.landing.adopt(in_a_repository(&root, &root, "main"));
+}
+
+/// The reader has written `said` on the Landing and sent it, as the first Prompt of a Session, which the window shows
+/// as the Provisional Session.
+pub(crate) fn first_prompt(window: &mut Window, said: &str) {
+    let draft = window
+        .model
+        .drafts_mut()
+        .draft_mut(shaman_client_model::draft::DraftKey::Landing);
+    draft.replace(0..0, said).expect("the start is a span");
+    window.submit(shaman_protocol::PromptDelivery::Steer);
+}
+
+/// The intent to begin in a new Worktree of the fixtures' Repository.
+pub(crate) fn worktree_intent() -> shaman_protocol::PrepareCheckoutRequest {
+    shaman_protocol::PrepareCheckoutRequest {
+        id: shaman_protocol::PreparationId::default(),
+        source: ExecutionDirectory { path: workspace() },
+        prompt: shaman_protocol::PreparationPrompt::default(),
+        provider: shaman_protocol::ProviderId::new("none"),
+        intended_session: None,
+    }
+}

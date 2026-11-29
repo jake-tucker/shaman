@@ -85,9 +85,10 @@ holds Sessions with no Server behind them and puts them in the model as their Se
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
 (`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
-(`sidebar-card`) and a row's menu (`sidebar-menu`), and each layout of the panes is one (`landing`, `band-remote`,
-`aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session open with its
-header in the band. The OS's form (light or dark) is
+(`sidebar-card`) and a row's menu (`sidebar-menu`), each state of beginning a Session is one (`landing`, `landing-remote`,
+`provisional`, `provisional-worktree`, `provisional-refused`), and each layout of the panes is one (`landing`,
+`band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
+open with its header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
@@ -181,9 +182,11 @@ the model in place: the Sidebar ([`src/sessions.rs`](src/sessions.rs)), whose sh
 are the model's `sidebar::shelves` and `sidebar::words`, the TUI's too, laid out at the density `sidebar.rowDensity`
 chooses; the open Session's Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn
 Fold's work, which opens into the fold's row and into a row for each later run of it, there open or shut
-([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn); and the composer over the model's
-draft for the Session in view, whose keys its field's own hook takes ([`src/composer.rs`](src/composer.rs)). When a
-Session on its way open
+([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn, together with the Working Indicator);
+and the composer over the model's draft for the Session in view, whose keys its field's own hook takes
+([`src/composer.rs`](src/composer.rs)). With none open, the main view is the Landing, the composer in its middle, or the
+Provisional Session its first Prompt shows until the Server answers ([`src/landing.rs`](src/landing.rs), whose head says
+where the Landing stands and how the window asks its Server for it). When a Session on its way open
 says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
 (`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet
 time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three
