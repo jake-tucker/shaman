@@ -500,6 +500,36 @@ fn a_replaced_server_gives_back_the_prompts_the_new_one_withdrew_as_the_session_
     assert_eq!(recalled(&mut model, key)[0], "Steering");
 }
 
+/// A steer its Turn refused, left waiting to begin the next Turn (ADR-0087),
+/// is withdrawn with the rest by the Server that replaced its own, and comes
+/// back to its writer once, by the fresh reading.
+#[test]
+fn a_refused_steer_left_waiting_at_a_replacement_comes_back_once() {
+    let session = working();
+    let refused_by = session.turns[0].id;
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    first_answer(&mut model);
+    let (_, mut held) = admit(&mut model, &session, "Refused steer", PromptDelivery::Steer);
+    held.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
+    held.prompts[0].refused_in = Some(refused_by);
+    land(&mut model, &held);
+    assert!(
+        model.drafts().is_empty(&key),
+        "still waiting, to begin the next Turn"
+    );
+    let before = handed_back(&model, &key);
+
+    connect_to_a_new_instance(&mut model);
+    land(&mut model, &as_restored(&held));
+    let mut later = as_restored(&held);
+    later.revision = shaman_protocol::SessionRevision(later.revision.0 + 2);
+    land(&mut model, &later);
+
+    assert_eq!(model.drafts().text(&key), "Refused steer");
+    assert_eq!(handed_back(&model, &key), before + 1, "once");
+}
+
 #[test]
 fn a_replaced_server_leaves_a_draft_being_written_and_sets_its_prompts_in_history() {
     let session = working();
