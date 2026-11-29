@@ -920,10 +920,16 @@ pub(super) struct NativeMcpToolCallError {
 
 /// One block of an MCP Tool's result. Only text reads as output; an image,
 /// audio, a resource or a link to one — or a block of a kind this build has
-/// never heard of — is a part the output leaves out, kept only as its kind
-/// rather than as the bytes it carries.
+/// never heard of — is a part the output leaves out. Of those, an image and
+/// an embedded resource are read for the bytes they may hand over as a
+/// Picture (ADR-0088): an image block's `data`, and a resource's `blob`, as
+/// the tool sent them, since Codex passes the blocks on unchanged.
 pub(super) enum NativeMcpContent {
     Text(String),
+    /// An image block: its base64, where it has any.
+    Image(Option<String>),
+    /// An embedded resource holding a blob: its base64.
+    Blob(String),
     Omitted,
 }
 
@@ -932,16 +938,20 @@ impl<'de> Deserialize<'de> for NativeMcpContent {
     where
         D: serde::Deserializer<'de>,
     {
-        let block = Value::deserialize(deserializer)?;
-        Ok(
-            match (
-                block.get("type").and_then(Value::as_str),
-                block.get("text").and_then(Value::as_str),
-            ) {
-                (Some("text"), Some(text)) => Self::Text(text.to_owned()),
-                _ => Self::Omitted,
-            },
-        )
+        let mut block = Value::deserialize(deserializer)?;
+        let kind = block.get("type").and_then(Value::as_str).map(str::to_owned);
+        // Taken out of the block, which is dropped, rather than copied: an
+        // image's base64 may be most of a megabyte.
+        let mut string = |pointer: &str| match block.pointer_mut(pointer) {
+            Some(Value::String(string)) => Some(std::mem::take(string)),
+            _ => None,
+        };
+        Ok(match kind.as_deref() {
+            Some("text") => string("/text").map_or(Self::Omitted, Self::Text),
+            Some("image") => Self::Image(string("/data")),
+            Some("resource") => string("/resource/blob").map_or(Self::Omitted, Self::Blob),
+            _ => Self::Omitted,
+        })
     }
 }
 
@@ -989,7 +999,10 @@ pub(super) struct NativeImageView {
 /// An image generation. Codex starts the item before the prompt it draws
 /// is settled, so only the completed item carries it, beside the path the
 /// image was saved at — or, for a generation that failed, why it failed.
-/// The image itself, which the item also carries, is never decoded.
+/// The completed item also carries the image itself, as base64 in `result`,
+/// or, as Codex's schema allows and no Codex has yet been seen to send, a
+/// `fileId` naming it in a store of Codex's own beside an empty `result`,
+/// which is not read: the saved file stands in for it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NativeImageGeneration {
@@ -998,6 +1011,10 @@ pub(super) struct NativeImageGeneration {
     pub(super) status: NativeImageGenerationStatus,
     #[serde(default)]
     pub(super) revised_prompt: Option<String>,
+    /// The image's base64; empty on a started item and on one naming its
+    /// image by a `fileId`.
+    #[serde(default, deserialize_with = "string_or_none")]
+    pub(super) result: Option<String>,
     #[serde(default)]
     pub(super) saved_path: Option<String>,
     #[serde(default)]
@@ -1035,6 +1052,18 @@ pub(super) struct NativeSleep {
     pub(super) id: String,
     #[serde(default)]
     pub(super) duration_ms: Option<u64>,
+}
+
+/// A string field read as none where it is absent, null, empty, or not a string, so a field the
+/// wire grows into another shape is read as not there rather than failing the item.
+fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(string) if !string.is_empty() => Some(string),
+        _ => None,
+    })
 }
 
 /// The Tool use an item as Codex's app-server v2 `ThreadItem` serializes it reports, for tests
@@ -1875,8 +1904,8 @@ mod tests {
         }
     }
 
-    /// Each Tool use item decodes as its own kind, keeping what its Tool Call reads and passing
-    /// over the rest, the generated image's bytes above all.
+    /// Each Tool use item decodes as its own kind, keeping what its Tool Call reads, a picture's
+    /// bytes among it, and passing over the rest.
     #[test]
     fn each_tool_use_item_decodes_as_its_own_kind() {
         let NativeItem::McpToolCall(call) = item(json!({
@@ -1900,7 +1929,8 @@ mod tests {
         let content = &call.result.as_ref().expect("the result decodes").content;
         assert!(matches!(
             content.as_slice(),
-            [NativeMcpContent::Text(text), NativeMcpContent::Omitted] if text == "No."
+            [NativeMcpContent::Text(text), NativeMcpContent::Image(Some(data))]
+                if text == "No." && data == "AA=="
         ));
         assert_eq!(
             call.error.as_ref().map(|error| error.message.as_str()),
@@ -1937,7 +1967,44 @@ mod tests {
             })),
             NativeItem::ImageGeneration(generation)
                 if generation.revised_prompt.as_deref() == Some("A fox")
+                    && generation.result.as_deref() == Some("iVBORw0KGgo=")
                     && generation.saved_path.as_deref() == Some("fox.png")
+        ));
+        for (field, value) in [
+            ("result", json!("")),
+            ("result", serde_json::Value::Null),
+            ("fileId", json!("file_1")),
+        ] {
+            let NativeItem::ImageGeneration(generation) = item(json!({
+                "type": "imageGeneration", "id": "gen", "status": "completed",
+                field: value, "savedPath": "fox.png",
+            })) else {
+                panic!("an image generation decodes as one");
+            };
+            assert!(generation.result.is_none(), "{field}: {value}");
+        }
+        let NativeItem::McpToolCall(call) = item(json!({
+            "type": "mcpToolCall", "id": "call", "server": "pictures", "tool": "picture",
+            "status": "completed",
+            "result": {"content": [
+                {"type": "image", "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///a.png", "blob": "iVBORw0KGgo="}},
+                {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "a"}},
+                {"type": "resource_link", "uri": "file:///a.png", "name": "a.png"},
+                {"type": "audio", "data": "AA=="},
+            ]},
+        })) else {
+            panic!("an MCP tool call decodes as one");
+        };
+        assert!(matches!(
+            call.result.expect("the result decodes").content.as_slice(),
+            [
+                NativeMcpContent::Image(None),
+                NativeMcpContent::Blob(blob),
+                NativeMcpContent::Omitted,
+                NativeMcpContent::Omitted,
+                NativeMcpContent::Omitted,
+            ] if blob == "iVBORw0KGgo="
         ));
         assert!(matches!(
             item(json!({"type": "sleep", "id": "nap", "durationMs": 1500})),

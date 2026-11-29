@@ -18,16 +18,28 @@
 //! error of a failed call below it, or the path a generated image was saved at, or the reason a
 //! generation failed with its message below it — and a Tool whose result the item does not carry
 //! has none.
+//!
+//! Each picture a use returned is handed over as Codex reports it (ADR-0088), and counted among the
+//! parts the output leaves out:
+//!
+//! - An MCP result's image blocks and embedded resources, as the tool sent them. Past about 1 MiB
+//!   Codex sends a result as one text block holding the result's JSON with its middle cut out, on a
+//!   call marked completed; where that text opens with an image block, the Tool Call has no output
+//!   and one picture part, too large, and otherwise it stays text, marked truncated.
+//! - `view_image`'s, by the absolute path the item names and nothing else, which the Server reads.
+//! - A generated picture's, by the bytes in the item's `result`, or where there are none by the
+//!   file it was saved to, which the Server reads; with neither it could not be read. Its output
+//!   stays the saved path, the one place a reader learns where the file is.
 
 use serde_json::{Map, Value};
 
 use super::wire::{
-    NativeImageGenerationFailure, NativeImageGenerationStatus, NativeMcpContent,
+    NativeImageGenerationFailure, NativeImageGenerationStatus, NativeMcpContent, NativeMcpToolCall,
     NativeToolCallStatus, NativeToolUse, NativeWebSearch, NativeWebSearchAction,
 };
 use crate::{
     broker::{BROKER_SERVER_NAME, tool_is_recorded_by_its_row},
-    provider::{ProviderToolCallStatus, ToolCallInput},
+    provider::{ProviderToolCallStatus, ToolCallInput, ToolCallPictures},
 };
 
 /// Codex's web search Tool, which searches the web and opens and looks through the pages it finds.
@@ -42,6 +54,18 @@ const IMAGE_GENERATION_TOOL: &str = "image_gen.imagegen";
 /// Codex's interruptible sleep: `sleep` in the `clock` namespace.
 const SLEEP_TOOL: &str = "clock.sleep";
 
+/// How the text Codex sends for an MCP result too large for its event opens: as the result's JSON.
+const CUT_RESULT_OPENING: &str = r#"{"content":["#;
+
+/// How that text opens where the result's first block is an image. Codex reads each block the tool
+/// sent into its MCP library's typed content and writes it out again from there, so a block's
+/// `type` comes first whatever order the tool wrote its fields in.
+const CUT_IMAGE_OPENING: &str = r#"{"content":[{"type":"image""#;
+
+/// The mark Codex leaves where it cut the middle out of a text: `…` and the count of characters
+/// cut, then this, and `…`.
+const CUT_MARK: &str = " chars truncated…";
+
 /// A Tool Call as far as one item of its use says: the Tool's name, the MCP server hosting it
 /// where one does, and its input, where the item already carries it.
 #[derive(Debug, Eq, PartialEq)]
@@ -55,9 +79,34 @@ pub(super) struct PresentedToolCall {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ToolCallOutcome {
     pub(super) output: String,
+    /// Whether `output` is a text Codex cut short.
+    pub(super) output_truncated: bool,
     pub(super) status: ProviderToolCallStatus,
-    /// How many parts of the result were no text and so are left out of `output`.
+    /// How many parts of the result were no text and so are left out of `output`, every picture
+    /// part among them.
     pub(super) omitted_parts: u32,
+    /// Each picture part the result returned, in its order.
+    pub(super) pictures: ToolCallPictures,
+}
+
+impl ToolCallOutcome {
+    /// A Tool Call settling `status` with `output` and nothing left out of it.
+    fn of(output: String, status: ProviderToolCallStatus) -> Self {
+        Self {
+            output,
+            output_truncated: false,
+            status,
+            omitted_parts: 0,
+            pictures: ToolCallPictures::new(),
+        }
+    }
+
+    /// The same, with one part left out of it: the picture part `pictures` holds.
+    fn with_picture(mut self, pictures: ToolCallPictures) -> Self {
+        self.omitted_parts = u32::try_from(pictures.len()).unwrap_or(u32::MAX);
+        self.pictures = pictures;
+        self
+    }
 }
 
 impl NativeToolUse {
@@ -124,62 +173,123 @@ impl NativeToolUse {
     /// How the Tool Call settles, when this is the completed item of its use.
     pub(super) fn outcome(&self) -> ToolCallOutcome {
         match self {
-            Self::Mcp(call) => {
-                let content = call
-                    .result
-                    .as_ref()
-                    .map_or(&[][..], |result| result.content.as_slice());
-                let mut output = content
-                    .iter()
-                    .filter_map(|block| match block {
-                        NativeMcpContent::Text(text) => Some(text.as_str()),
-                        NativeMcpContent::Omitted => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let omitted = content
-                    .iter()
-                    .filter(|block| matches!(block, NativeMcpContent::Omitted))
-                    .count();
-                if let Some(error) = &call.error {
-                    push_error(&mut output, &error.message);
-                }
-                ToolCallOutcome {
-                    output,
-                    status: if call.status == NativeToolCallStatus::Failed || call.error.is_some() {
-                        ProviderToolCallStatus::Failed
-                    } else {
-                        ProviderToolCallStatus::Completed
-                    },
-                    omitted_parts: u32::try_from(omitted).unwrap_or(u32::MAX),
-                }
-            }
+            Self::Mcp(call) => mcp_outcome(call),
             Self::ImageGeneration(generation) => {
                 if generation.status == NativeImageGenerationStatus::Failed {
-                    ToolCallOutcome {
-                        output: generation
+                    return ToolCallOutcome::of(
+                        generation
                             .failure
                             .as_ref()
                             .map(image_generation_failure)
                             .unwrap_or_default(),
-                        status: ProviderToolCallStatus::Failed,
-                        omitted_parts: 0,
-                    }
-                } else {
-                    ToolCallOutcome {
-                        output: generation.saved_path.clone().unwrap_or_default(),
-                        status: ProviderToolCallStatus::Completed,
-                        omitted_parts: 0,
-                    }
+                        ProviderToolCallStatus::Failed,
+                    );
                 }
+                let saved_path = generation
+                    .saved_path
+                    .clone()
+                    .filter(|path| !path.is_empty());
+                let mut pictures = ToolCallPictures::new();
+                match (&generation.result, &saved_path) {
+                    (Some(result), _) => pictures.push_image(result),
+                    (None, Some(saved_path)) => pictures.push_file(saved_path),
+                    (None, None) => pictures.push_without_bytes(),
+                }
+                ToolCallOutcome::of(
+                    saved_path.unwrap_or_default(),
+                    ProviderToolCallStatus::Completed,
+                )
+                .with_picture(pictures)
             }
-            Self::WebSearch(_) | Self::ImageView(_) | Self::Sleep(_) => ToolCallOutcome {
-                output: String::new(),
-                status: ProviderToolCallStatus::Completed,
-                omitted_parts: 0,
-            },
+            Self::ImageView(view) => {
+                let mut pictures = ToolCallPictures::new();
+                pictures.push_file(&view.path);
+                ToolCallOutcome::of(String::new(), ProviderToolCallStatus::Completed)
+                    .with_picture(pictures)
+            }
+            Self::WebSearch(_) | Self::Sleep(_) => {
+                ToolCallOutcome::of(String::new(), ProviderToolCallStatus::Completed)
+            }
         }
     }
+}
+
+/// How an MCP call settles: its result's text, with the error of a failed call below it, and each
+/// image block and embedded resource it returned, as the tool sent them; or, where Codex cut the
+/// result short, what [`cut_result`] reads of it.
+fn mcp_outcome(call: &NativeMcpToolCall) -> ToolCallOutcome {
+    let status = if call.status == NativeToolCallStatus::Failed || call.error.is_some() {
+        ProviderToolCallStatus::Failed
+    } else {
+        ProviderToolCallStatus::Completed
+    };
+    let content = call
+        .result
+        .as_ref()
+        .map_or(&[][..], |result| result.content.as_slice());
+    if let Some(cut) = cut_result(call) {
+        if cut.starts_with(CUT_IMAGE_OPENING) {
+            let mut pictures = ToolCallPictures::new();
+            pictures.push_too_large();
+            return ToolCallOutcome::of(String::new(), status).with_picture(pictures);
+        }
+        return ToolCallOutcome {
+            output_truncated: true,
+            ..ToolCallOutcome::of(cut.to_owned(), status)
+        };
+    }
+    let mut output = content
+        .iter()
+        .filter_map(|block| match block {
+            NativeMcpContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut omitted = 0_u32;
+    let mut pictures = ToolCallPictures::new();
+    for block in content {
+        match block {
+            NativeMcpContent::Text(_) => continue,
+            NativeMcpContent::Image(Some(data)) => pictures.push_image(data),
+            NativeMcpContent::Image(None) => pictures.push_without_bytes(),
+            NativeMcpContent::Blob(blob) => pictures.push_blob(blob),
+            NativeMcpContent::Omitted => {}
+        }
+        omitted = omitted.saturating_add(1);
+    }
+    if let Some(error) = &call.error {
+        push_error(&mut output, &error.message);
+    }
+    ToolCallOutcome {
+        omitted_parts: omitted,
+        pictures,
+        ..ToolCallOutcome::of(output, status)
+    }
+}
+
+/// The text Codex sent in place of an MCP result past about 1 MiB, where `call`'s result is one:
+/// a call marked completed whose only block is text that opens as a result's JSON and holds the
+/// mark Codex leaves where it cut the middle out. Known that narrowly, since nothing else says it
+/// is one; fitted to Codex 0.167.0, and looked at again when its pin moves.
+fn cut_result(call: &NativeMcpToolCall) -> Option<&str> {
+    if call.status != NativeToolCallStatus::Completed || call.error.is_some() {
+        return None;
+    }
+    let [NativeMcpContent::Text(text)] = call.result.as_ref()?.content.as_slice() else {
+        return None;
+    };
+    (text.starts_with(CUT_RESULT_OPENING) && holds_a_cut_mark(text)).then_some(text.as_str())
+}
+
+/// Whether `text` holds the mark Codex leaves where it cut a text's middle out:
+/// `…7342995 chars truncated…`.
+fn holds_a_cut_mark(text: &str) -> bool {
+    text.match_indices('…').any(|(at, opening)| {
+        let after = &text[at + opening.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && after[digits..].starts_with(CUT_MARK)
+    })
 }
 
 /// A web search's input: the query it searched — or, where it gave several and no one query,
@@ -253,7 +363,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::wire::{NativeToolUse, tool_use_item as tool_use};
-    use super::{PresentedToolCall, ToolCallInput, ToolCallOutcome};
+    use super::{PresentedToolCall, ToolCallInput, ToolCallOutcome, ToolCallPictures};
     use crate::provider::ProviderToolCallStatus;
 
     fn mcp(server: &str, tool: &str, status: &str, result: Value, error: Value) -> NativeToolUse {
@@ -268,6 +378,13 @@ mod tests {
             "error": error,
             "durationMs": null,
         }))
+    }
+
+    /// The picture parts `push` hands over.
+    fn pictures(push: impl FnOnce(&mut ToolCallPictures)) -> ToolCallPictures {
+        let mut pictures = ToolCallPictures::new();
+        push(&mut pictures);
+        pictures
     }
 
     fn presented(name: &str, server: Option<&str>, input: Option<&str>) -> PresentedToolCall {
@@ -339,8 +456,11 @@ mod tests {
             call.outcome(),
             ToolCallOutcome {
                 output: "Captured\nSaved".to_owned(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Completed,
                 omitted_parts: 4,
+                // The image block is a picture part; a resource holding text is none.
+                pictures: pictures(|pictures| pictures.push_image("iVBORw0KGgo=")),
             }
         );
     }
@@ -358,8 +478,10 @@ mod tests {
             error_only.outcome(),
             ToolCallOutcome {
                 output: "connection refused".to_owned(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Failed,
                 omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
             }
         );
         let both = mcp(
@@ -393,8 +515,10 @@ mod tests {
             error_result.outcome(),
             ToolCallOutcome {
                 output: "A title is required".to_owned(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Failed,
                 omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
             },
             "a result the Tool marked as an error fails the call with the result standing"
         );
@@ -479,8 +603,10 @@ mod tests {
             web_search("rust", Value::Null).outcome(),
             ToolCallOutcome {
                 output: String::new(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Completed,
                 omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
             }
         );
     }
@@ -522,8 +648,10 @@ mod tests {
             drawn.outcome(),
             ToolCallOutcome {
                 output: "fox.png".to_owned(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Completed,
-                omitted_parts: 0,
+                omitted_parts: 1,
+                pictures: pictures(|pictures| pictures.push_image("iVBORw0KGgo=")),
             }
         );
         let failed = tool_use(json!({
@@ -535,8 +663,10 @@ mod tests {
             failed.outcome(),
             ToolCallOutcome {
                 output: "usageLimitExceeded".to_owned(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Failed,
                 omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
             }
         );
     }
@@ -564,8 +694,10 @@ mod tests {
             failed(Value::Null),
             ToolCallOutcome {
                 output: String::new(),
+                output_truncated: false,
                 status: ProviderToolCallStatus::Failed,
                 omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
             },
             "a failure Codex gives no reason for is still failed"
         );
@@ -575,5 +707,206 @@ mod tests {
             "failure": null,
         }));
         assert_eq!(completed.outcome().output, "fox.png");
+    }
+
+    /// `path` under a root of this platform's own, so it is absolute here: `/work/a.png` is a
+    /// relative path on Windows.
+    fn rooted(path: &str) -> String {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        std::path::Path::new(root)
+            .join(path)
+            .to_str()
+            .expect("a path of text")
+            .to_owned()
+    }
+
+    #[test]
+    fn view_image_hands_over_the_path_it_names_and_counts_one_part() {
+        let path = rooted("work/chart.png");
+        let path = path.as_str();
+        let view = tool_use(json!({"type": "imageView", "id": "view", "path": path}));
+        assert_eq!(
+            view.outcome(),
+            ToolCallOutcome {
+                output: String::new(),
+                output_truncated: false,
+                status: ProviderToolCallStatus::Completed,
+                omitted_parts: 1,
+                pictures: pictures(|pictures| pictures.push_file(path)),
+            }
+        );
+        assert_eq!(
+            view.outcome().pictures.files(),
+            [std::path::Path::new(path)],
+            "the file is to be read"
+        );
+    }
+
+    /// A generated picture is its `result`'s bytes; with none, the file it was saved to; with
+    /// neither, it could not be read. Its output stays the saved path whichever is read.
+    #[test]
+    fn a_generated_picture_is_its_result_or_else_its_saved_file_and_counts_one_part() {
+        let generation = |fields: Value| {
+            let mut item = json!({
+                "type": "imageGeneration", "id": "gen", "status": "completed",
+                "revisedPrompt": "A fox",
+            });
+            item.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            tool_use(item).outcome()
+        };
+        let saved_path = rooted("generated/fox.png");
+        let saved_path = saved_path.as_str();
+        let with_both = generation(json!({"result": "iVBORw0KGgo=", "savedPath": saved_path}));
+        assert_eq!(with_both.output, saved_path);
+        assert_eq!(with_both.omitted_parts, 1);
+        assert_eq!(
+            with_both.pictures,
+            pictures(|pictures| pictures.push_image("iVBORw0KGgo="))
+        );
+        for no_result in [
+            json!({"result": "", "savedPath": saved_path}),
+            json!({"fileId": "file_1", "savedPath": saved_path}),
+        ] {
+            let saved = generation(no_result.clone());
+            assert_eq!(saved.output, saved_path, "{no_result}");
+            assert_eq!(saved.omitted_parts, 1);
+            assert_eq!(
+                saved.pictures.files(),
+                [std::path::Path::new(saved_path)],
+                "{no_result}: the saved file is to be read"
+            );
+        }
+        let neither = generation(json!({"result": ""}));
+        assert_eq!(neither.output, "");
+        assert_eq!(neither.omitted_parts, 1);
+        assert_eq!(
+            neither.pictures,
+            pictures(ToolCallPictures::push_without_bytes)
+        );
+    }
+
+    /// The text Codex sends for an MCP result past about 1 MiB, as it cuts one: the result's JSON
+    /// with `…N chars truncated…` in place of its middle.
+    fn cut(opening: &str) -> Value {
+        json!({"content": [{
+            "type": "text",
+            "text": format!(
+                r#"{opening}iVBORw0KGgo…7342995 chars truncated…AAAAASUVORK5CYII=","mimeType":"image/png"}}],"isError":false}}"#
+            ),
+        }]})
+    }
+
+    #[test]
+    fn a_cut_result_opening_with_an_image_block_has_no_output_and_one_part_too_large() {
+        let call = mcp(
+            "pictures",
+            "big_picture",
+            "completed",
+            cut(r#"{"content":[{"type":"image","data":""#),
+            Value::Null,
+        );
+        assert_eq!(
+            call.outcome(),
+            ToolCallOutcome {
+                output: String::new(),
+                output_truncated: false,
+                status: ProviderToolCallStatus::Completed,
+                omitted_parts: 1,
+                pictures: pictures(ToolCallPictures::push_too_large),
+            }
+        );
+    }
+
+    #[test]
+    fn a_cut_result_opening_with_anything_else_stays_text_marked_truncated() {
+        let opening = r#"{"content":[{"type":"text","text":"Captured"},{"type":"image","data":""#;
+        let outcome = mcp("pictures", "two", "completed", cut(opening), Value::Null).outcome();
+        assert!(outcome.output.starts_with(opening));
+        assert!(outcome.output_truncated);
+        assert_eq!(outcome.omitted_parts, 0);
+        assert!(outcome.pictures.is_empty());
+    }
+
+    /// The cut result is known narrowly: anything short of its whole shape reads as it is.
+    #[test]
+    fn only_a_completed_calls_one_text_block_shaped_as_a_cut_result_is_one() {
+        let shaped = r#"{"content":[{"type":"image","data":""#;
+        let read = |status: &str, result: Value, error: Value| {
+            mcp("pictures", "big_picture", status, result, error).outcome()
+        };
+        let not_cut = [
+            read("failed", cut(shaped), Value::Null),
+            read("completed", cut(shaped), json!({"message": "refused"})),
+            read(
+                "completed",
+                json!({"content": [{"type": "text", "text": format!("{shaped}AAAA\"}}]}}")}]}),
+                Value::Null,
+            ),
+            read(
+                "completed",
+                json!({"content": [
+                    {"type": "text", "text": format!("Read {shaped}…3 chars truncated…")},
+                ]}),
+                Value::Null,
+            ),
+            read(
+                "completed",
+                json!({"content": [
+                    cut(shaped)["content"][0].clone(),
+                    {"type": "text", "text": "after"},
+                ]}),
+                Value::Null,
+            ),
+            read(
+                "completed",
+                json!({"content": [{
+                    "type": "text",
+                    "text": format!("{shaped}…many chars truncated…"),
+                }]}),
+                Value::Null,
+            ),
+        ];
+        for outcome in not_cut {
+            assert!(!outcome.output_truncated, "{outcome:?}");
+            assert!(outcome.pictures.is_empty(), "{outcome:?}");
+            assert!(outcome.output.contains(shaped), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn an_mcp_results_pictures_are_its_image_blocks_and_its_resources_holding_one() {
+        let call = mcp(
+            "pictures",
+            "mixed",
+            "failed",
+            json!({"content": [
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+                {"type": "image", "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///a.png", "blob": "iVBORw0KGgo="}},
+                {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": "AAAA"}},
+                {"type": "resource_link", "uri": "file:///a.png", "name": "a.png"},
+            ]}),
+            Value::Null,
+        );
+        let outcome = call.outcome();
+        assert_eq!(outcome.status, ProviderToolCallStatus::Failed);
+        assert_eq!(outcome.omitted_parts, 5, "every part that is no text");
+        assert_eq!(
+            outcome.pictures,
+            pictures(|pictures| {
+                pictures.push_image("iVBORw0KGgo=");
+                pictures.push_without_bytes();
+                pictures.push_blob("iVBORw0KGgo=");
+                pictures.push_blob("AAAA");
+            }),
+            "a failed call's pictures are handed over all the same"
+        );
+        assert_eq!(
+            outcome.pictures.len(),
+            3,
+            "a blob that is no picture is no part"
+        );
     }
 }

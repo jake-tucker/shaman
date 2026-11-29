@@ -304,6 +304,30 @@ impl ToolCallPictures {
             })
             .collect()
     }
+
+    /// The file each part named by one is to be read from, in order.
+    pub(crate) fn files(&self) -> Vec<&std::path::Path> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::File(path) => Some(path.as_path()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads each file a part is named by as [`Self::keep`] would, for an
+    /// adapter's tests, which run no Server and no runtime.
+    pub(crate) fn read_files_here(&mut self) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime to read on")
+            .block_on(self.read_files(
+                &PictureFileReads::new(super::PICTURE_FILE_READING),
+                files::read_first,
+            ));
+    }
 }
 
 impl fmt::Debug for ToolCallPictures {

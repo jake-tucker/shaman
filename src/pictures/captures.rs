@@ -3,17 +3,25 @@
 //! read them.
 //!
 //! The captures under `tests/fixtures/tool_call_pictures/` are those of
-//! `docs/validation/0807-tool-call-pictures/{claude,copilot}/`, taken whole
-//! from commit f39390c90e20f003c5ecc904156d9f948d888123 of the
-//! `probe/807-tool-call-pictures` branch: Claude Code 2.1.322 on Haiku and
-//! Copilot CLI 1.0.114 on `claude-haiku-4.5`, recorded on 2026-11-28. The
-//! probe replaced every long base64 string with what it held: its length in
-//! characters and bytes, the sha256 of the bytes and the kind they began as.
-//! [`capture`] puts bytes back in each place: of that kind by their first
-//! bytes, measuring 64 by 64 pixels, exactly that long, and the same wherever
-//! the probe saw the same bytes, so a test tells one copy from another by its
-//! id. Nothing else of a capture is changed, but for the probe's own lines
-//! and the marks it added to each event, which are passed over.
+//! `docs/validation/0807-tool-call-pictures/{claude,copilot,codex}/`, taken
+//! whole from commit f39390c90e20f003c5ecc904156d9f948d888123 of the
+//! `probe/807-tool-call-pictures` branch: Claude Code 2.1.322 on Haiku,
+//! Copilot CLI 1.0.114 on `claude-haiku-4.5`, and `codex app-server` 0.167.0
+//! on `gpt-5.6-luna`, recorded on 2026-11-28. The probe replaced every long
+//! base64 string with what it held: its length in characters and bytes, the
+//! sha256 of the bytes and the kind they began as. [`capture`] puts bytes
+//! back in each place: of that kind by their first bytes, measuring 64 by 64
+//! pixels, exactly that long, and the same wherever the probe saw the same
+//! bytes, so a test tells one copy from another by its id.
+//!
+//! The probe cut any other string past 4,000 characters to its first 400.
+//! [`capture`] puts back a text as long, opening with what was kept. Where
+//! that opens as an MCP result's JSON, it is a result Codex cut short for its
+//! event, and is put back as [`text_for`] says. Any other text goes on with
+//! filler.
+//!
+//! Nothing else of a capture is changed, but for the probe's own lines and
+//! the marks it added to each event, which are passed over.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -62,9 +70,17 @@ fn elided(name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Puts back bytes in every elided place of `value`.
+/// Puts back bytes in every elided place of `value`, and the text in every
+/// place the probe cut one short.
 fn restore(value: &mut Value) {
     match value {
+        Value::Object(fields) if fields.get("_elided").and_then(Value::as_str) == Some("text") => {
+            let length = fields["chars"]
+                .as_u64()
+                .expect("a cut text says its length") as usize;
+            let head = fields["head"].as_str().expect("a cut text keeps its head");
+            *value = Value::String(text_for(head, length));
+        }
         Value::Object(fields)
             if fields.get("_elided").and_then(Value::as_str) == Some("base64") =>
         {
@@ -117,6 +133,42 @@ fn find_stub(
             .for_each(|item| find_stub(item, sha256_prefix, found)),
         _ => {}
     }
+}
+
+/// A text `length` characters long opening with `head`, as [the module](self)
+/// says.
+///
+/// A head opening as an MCP result's JSON is a result Codex cut short, put
+/// back as `notes-codex.md` quotes one: the kept head, filler, Codex's mark
+/// where it cut the middle out, filler again, and a close that ends the
+/// string the head was cut in and the result's JSON, true whichever block
+/// the head opened with; the count in the mark is the text's own length, the
+/// probe having kept none. The probe kept only the head, so the mark is
+/// written here as the adapter matches it, and the captures cut this way
+/// cannot tell if Codex changes its mark: a capture of the whole text
+/// would. Read the mark again from Codex's source when its pin moves.
+fn text_for(head: &str, length: usize) -> String {
+    let mut text = head.to_owned();
+    let left = length.saturating_sub(head.chars().count());
+    if head.starts_with(r#"{"content":["#) {
+        let mark = format!("…{length} chars truncated…");
+        let close = r#""}],"isError":false}"#;
+        let filler = left.saturating_sub(mark.chars().count() + close.len());
+        text.push_str(&"A".repeat(filler / 2));
+        text.push_str(&mark);
+        text.push_str(&"A".repeat(filler - filler / 2));
+        text.push_str(close);
+        return text;
+    }
+    text.push_str(&".".repeat(left));
+    text
+}
+
+/// Bytes `length` long beginning as the kind `kind` names, as [`capture`]
+/// restores an elided picture of that kind: what a test writes to a file a
+/// capture names, which Codex's events name and do not hold.
+pub(crate) fn stand_in(kind: &str, length: usize, seed: &str) -> Vec<u8> {
+    bytes_for(Some(kind), length, seed)
 }
 
 /// `length` bytes beginning as the kind `sniffed` names, a picture's header

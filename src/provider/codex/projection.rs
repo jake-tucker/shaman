@@ -3520,8 +3520,9 @@ fn project_tool_use_started(
 
 /// Settles a Tool Call from the completed item of its use: the input, where it differs from what
 /// the Tool Call opened with — as a web search's does, which Codex starts before knowing what it
-/// searches — then the whole output, which Codex never streams, then the outcome. A use Shaman never
-/// saw start opens and settles at once, rather than going unseen.
+/// searches — then the whole output, which Codex never streams, and that Codex cut it short where it
+/// did, then the outcome, with each picture the use returned. A use Shaman never saw start opens and
+/// settles at once, rather than going unseen.
 fn project_tool_use_completed(
     correlation: &mut NativeCorrelation,
     thread_id: &str,
@@ -3534,7 +3535,7 @@ fn project_tool_use_completed(
         return Vec::new();
     };
     let activity_id = ProviderActivityId::new(tool.item_id());
-    let mut projected = Vec::with_capacity(3);
+    let mut projected = Vec::with_capacity(4);
     match thread.active_tool_calls.remove(tool.item_id()) {
         Some(opened) => {
             if let Some(input) = tool_call
@@ -3560,11 +3561,16 @@ fn project_tool_use_completed(
             content: outcome.output,
         });
     }
+    if outcome.output_truncated {
+        projected.push(ProviderEvent::ToolCallOutputTruncated {
+            activity_id: activity_id.clone(),
+        });
+    }
     projected.push(ProviderEvent::ToolCallCompleted {
         activity_id,
         status: outcome.status,
         omitted_parts: outcome.omitted_parts,
-        pictures: crate::provider::ToolCallPictures::new(),
+        pictures: outcome.pictures,
     });
     attributed(&attribution, projected)
 }
@@ -3730,6 +3736,9 @@ enum NativeClearMapping {
 
 #[cfg(test)]
 mod file_change_diff_tests;
+
+#[cfg(test)]
+mod tool_call_picture_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3984,7 +3993,12 @@ mod tests {
                     activity_id: ProviderActivityId::new(ITEM),
                     status: ProviderToolCallStatus::Completed,
                     omitted_parts: 1,
-                    pictures: Default::default(),
+                    // A picture part, whose one byte is no image.
+                    pictures: {
+                        let mut pictures = crate::provider::ToolCallPictures::new();
+                        pictures.push_image("AA==");
+                        pictures
+                    },
                 },
             ]
         );
@@ -4008,8 +4022,13 @@ mod tests {
                 ProviderEvent::ToolCallCompleted {
                     activity_id: ProviderActivityId::new(ITEM),
                     status: ProviderToolCallStatus::Completed,
-                    omitted_parts: 0,
-                    pictures: Default::default(),
+                    omitted_parts: 1,
+                    // Named by a path that is not absolute, which could not be read.
+                    pictures: {
+                        let mut pictures = crate::provider::ToolCallPictures::new();
+                        pictures.push_file("chart.png");
+                        pictures
+                    },
                 },
             ]
         );
