@@ -8,9 +8,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{App, AppSpec, Cx, El, TextEdit, Titlebar, Tx, col, row, text};
-use rune_kit::shell::{SidebarPeek, SplitView, TOOLBAR_HEIGHT};
+use rune_kit::shell::{SidebarPeek, SidebarToggle, SplitView, TOOLBAR_HEIGHT};
 
-use shaman_client_model::{client::ClientModel, draft::DraftKey, sidebar::SidebarListingScope};
+use shaman_client_model::{
+    client::ClientModel,
+    draft::DraftKey,
+    entrance::{ClientEvent, ReaderAct},
+    keys::{FocusedSurface, KeySurface},
+    sidebar::SidebarListingScope,
+};
 use shaman_managed_client::channel::Channel;
 use shaman_protocol::{SessionTimestamp, Workspace};
 
@@ -121,6 +127,8 @@ pub(crate) struct Window {
     /// What the window holds of an in-flight Restart: the confirmation dialog, the immediate "Restarting Shaman…"
     /// overlay, and any post-stop failure.
     pub(crate) restart: restart::RestartState,
+    /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
+    pub(crate) synced_surface: Option<KeySurface>,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -208,6 +216,7 @@ impl Window {
             aside_state: aside::AsideState::default(),
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
+            synced_surface: None,
         }
     }
 
@@ -232,13 +241,103 @@ impl Window {
         }
     }
 
-    /// Whether a modal overlay (the reconnect overlay, the Diff Sheet, or a picker dialog) currently stands over the
-    /// main view.
+    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, or a picker dialog)
+    /// currently stands over the main view.
     pub(crate) fn overlay_open(&self) -> bool {
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
+    }
+
+    /// Tells the model which pane/surface holds the keyboard without altering Rune's focus inside it.
+    pub(crate) fn set_model_focus(&mut self, surface: FocusedSurface) {
+        if self.model.focused_surface() != surface {
+            let _ = self.apply(ClientEvent::Reader(ReaderAct::FocusSurface(surface)));
+        }
+    }
+
+    /// Called when Rune moves focus (via press, Tab, or F6) into `surface`: tells the model which surface now holds
+    /// the keys and marks that surface synchronized so `poll` does not override the specific control inside it.
+    pub(crate) fn surface_entered_from_view(&mut self, surface: FocusedSurface) {
+        self.set_model_focus(surface);
+        match surface {
+            FocusedSurface::Aside => {
+                self.aside_focused = true;
+                self.composer.focused = false;
+                self.sidebar.search.focused = false;
+            }
+            FocusedSurface::Sidebar => {
+                self.leave_aside();
+                self.composer.focused = false;
+                if self.sidebar.highlighted.is_none() {
+                    self.seed_sidebar_highlight();
+                }
+            }
+            FocusedSurface::NoticeStrip | FocusedSurface::Transcript => {
+                self.leave_aside();
+                self.composer.focused = false;
+                self.sidebar.search.focused = false;
+            }
+            FocusedSurface::Main => {
+                self.leave_aside();
+                self.sidebar.search.focused = false;
+            }
+        }
+        self.synced_surface = Some(self.model.key_surface());
+    }
+
+    /// Called when Rune moves focus out of `surface`: clears pane-specific flags and returns the model's focused
+    /// surface to `Main` unless another surface takes focus immediately after (or a Sidebar menu is standing open).
+    /// Marks the resulting surface synchronized so `sync_focus` does not hijack Tab/Shift+Tab onto a toolbar button
+    /// or other control back to the composer.
+    pub(crate) fn surface_left_from_view(&mut self, surface: FocusedSurface) {
+        if surface == FocusedSurface::Aside {
+            self.leave_aside();
+        }
+        if surface == FocusedSurface::Sidebar
+            && (self.sidebar.choosing_scope || self.sidebar.menu.is_some())
+        {
+            return;
+        }
+        if self.model.focused_surface() == surface {
+            self.set_model_focus(FocusedSurface::Main);
+        }
+        self.synced_surface = Some(self.model.key_surface());
+    }
+
+    /// Shows or hides the Sidebar ("Toggle sidebar", ⌘B / Ctrl+B), moving no keys unless hiding the Sidebar while
+    /// the Sidebar itself held focus, in which case keys return to the main view's foot.
+    pub(crate) fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        let was_sidebar = self.model.key_surface() == KeySurface::Sidebar;
+        self.panes.toggle_sidebar();
+        if !self.panes.sidebar.is_open() && !self.panes.sidebar.is_peeking() && was_sidebar {
+            self.sidebar.search.focused = false;
+            self.focus_main_foot(tx);
+        }
+    }
+
+    /// Shows or hides the Aside ("Toggle aside", ⇧⌘B / Ctrl+Shift+B), moving no keys unless hiding the Aside while
+    /// the Aside itself held focus, in which case keys return to the main view's foot.
+    pub(crate) fn toggle_aside(&mut self, tx: &mut Tx) {
+        let was_aside = self.aside_focused || self.model.key_surface() == KeySurface::Aside;
+        self.panes.toggle_aside();
+        if !self.panes.aside.is_open() && was_aside {
+            self.focus_main_foot(tx);
+        }
+    }
+
+    /// Puts the keys in the Sidebar's search box ("Switch session", ⌘L / Ctrl+L), opening the Sidebar docked or as a
+    /// peek if it is shut, and seeding the highlighted row.
+    pub(crate) fn switch_session(&mut self, _tx: &mut Tx) {
+        self.leave_aside();
+        self.model.close_subagent_picker();
+        self.panes.open_or_peek_sidebar();
+        self.set_model_focus(FocusedSurface::Sidebar);
+        self.seed_sidebar_highlight();
+        self.composer.focused = false;
+        self.sidebar.search.focused = true;
+        self.synced_surface = Some(self.model.key_surface());
     }
 }
 
@@ -250,6 +349,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
     let spec = AppSpec {
         scenes: scenes(),
         poll: Some(poll),
+        on_key: Some(Window::handle_app_key),
         ..AppSpec::new(
             "Shaman",
             window.size.points(),
@@ -285,7 +385,114 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
     let diffs = window.sync_diffs();
-    whole || lapsed || approval || ticked || aside_tick || subagent || counted || diffs
+    let focus = sync_focus(window, tx);
+    whole || lapsed || approval || ticked || aside_tick || subagent || counted || diffs || focus
+}
+
+/// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
+/// keyboard closes (e.g. via its toggle button or window resize).
+fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
+    if !matches!(window.server, ServerStanding::Attached)
+        || window.reconnect_overlay_open()
+        || window.restart_dialog_open()
+    {
+        window.synced_surface = None;
+        return false;
+    }
+    let mut changed = false;
+    // If the Sidebar was closed (e.g. by its toggle button or window narrowing) while holding focus, return the keys
+    // cleanly to the main view's foot.
+    if window.model.focused_surface() == FocusedSurface::Sidebar
+        && !window.panes.sidebar.is_open()
+        && !window.panes.sidebar.is_peeking()
+        && !window.sidebar.choosing_scope
+        && window.sidebar.menu.is_none()
+    {
+        window.sidebar.search.focused = false;
+        window.focus_main_foot(tx);
+        changed = true;
+    }
+    // If the Aside was closed (e.g. by window narrowing) while holding focus, return the keys cleanly to the main
+    // view's foot.
+    if window.model.focused_surface() == FocusedSurface::Aside && !window.panes.aside.is_open() {
+        window.focus_main_foot(tx);
+        changed = true;
+    }
+    let current = window.model.key_surface();
+    if window.synced_surface == Some(current) {
+        return changed;
+    }
+    window.synced_surface = Some(current);
+    match current {
+        KeySurface::Sidebar => {
+            window.leave_aside();
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = true;
+            changed = true;
+        }
+        KeySurface::Aside => {
+            window.aside_focused = true;
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+            tx.focus_when_shown("aside", false);
+            changed = true;
+        }
+        KeySurface::SubagentPicker => {
+            window.leave_aside();
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+            tx.focus_when_shown(crate::subagent::SUBAGENT_PICKER_KEY, false);
+            changed = true;
+        }
+        KeySurface::QueuedPrompts => {
+            window.leave_aside();
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+            window.queue.focused = true;
+            tx.focus_when_shown(crate::composer::queue::QUEUED_PROMPTS_KEY, true);
+            changed = true;
+        }
+        KeySurface::Intervention => {
+            window.leave_aside();
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+            tx.focus_when_shown(crate::approval::APPROVAL_PANEL_KEY, false);
+            changed = true;
+        }
+        KeySurface::SubagentBar => {
+            window.leave_aside();
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+            tx.focus_when_shown(crate::subagent::SUBAGENT_BAR_KEY, false);
+            changed = true;
+        }
+        KeySurface::Composer => {
+            if !window.has_open_menu() {
+                window.leave_aside();
+                window.queue.focused = false;
+                window.sidebar.search.focused = false;
+                window.composer.focused = true;
+                tx.focus_when_shown("composer", false);
+                changed = true;
+            }
+        }
+        KeySurface::DirectoryBrowser
+        | KeySurface::WorktreePicker
+        | KeySurface::WorkspacePicker
+        | KeySurface::DiffSheet => {
+            window.leave_aside();
+            window.queue.focused = false;
+            window.composer.focused = false;
+            window.sidebar.search.focused = false;
+        }
+        KeySurface::NoticeStrip | KeySurface::Transcript => {}
+    }
+    changed
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.
@@ -321,18 +528,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         // The panes give way to a window short of room as it is laid out.
         .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]))
         // A command's chord, as the catalog declares it, wherever the keys are, the composer's field among them, which
-        // takes keys before the window would. Under a whole-window state, the reconnect overlay, or a sheet, chords do
-        // nothing.
-        .on_key_preview(|window: &mut Window, ev, _| {
-            if !matches!(window.server, ServerStanding::Attached)
-                || window.reconnect_overlay_open()
-                || window.restart_dialog_open()
-                || window.model.diff_sheet().is_some()
-            {
-                return false;
-            }
-            crate::chords::pressed(window.platform, ev).is_some_and(|id| window.run_command(id))
-        });
+        // takes keys before the window would. Under a whole-window state, the reconnect overlay, or a modal/sheet,
+        // chords do nothing (macOS ⌘Q / ⌘W still quit).
+        .on_key_preview(Window::resolve_window_key);
     match &window.server {
         ServerStanding::WholeWindow(state) => root
             .child(whole_window_band(kit, controls))
@@ -424,6 +622,9 @@ fn panes(
         )
         .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)
+        .sidebar_toggle(
+            SidebarToggle::new().shortcut(crate::chords::sidebar_toggle_shortcut_spec()),
+        )
         .flat_main(true)
         .sidebar_peek(SidebarPeek::new().below(BAND))
         .reduced_motion(reduced_motion)

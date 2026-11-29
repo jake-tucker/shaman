@@ -10,12 +10,14 @@
 
 use std::path::PathBuf;
 
-use rune::{Chord, El, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, col, el, row, text};
+use rune::{Chord, El, KeyEvent, Mods, TextEdit, TextStyle, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::{ChosenDirectory, DirectoryBrowserProvenance};
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
+use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
@@ -23,6 +25,7 @@ use shaman_protocol::{
     ExecutionDirectory, PrepareCheckoutRequest, ResolveWorkspaceRequest, Workspace, WorkspaceId,
 };
 
+use crate::chords::{ListStep, bare_chord, format_chord, tooltip_with_chord};
 use crate::composer::keys_of;
 use crate::platform::Platform;
 use crate::run::Ask;
@@ -82,6 +85,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
 /// Parameters for the shared 580-point modal dialog frame drawn over a scrim.
 pub(super) struct DialogFrame<'a> {
     pub(super) prefix: &'static str,
+    pub(super) platform: Platform,
     pub(super) title: &'a str,
     pub(super) outlook: Option<&'a str>,
     pub(super) height: Option<f32>,
@@ -134,7 +138,11 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
     let close_button = if frame.dismiss_disabled {
         close_button
     } else {
-        close_button.on_press(frame.dismiss)
+        let esc_hint = format_chord(frame.platform, bare_chord(ModelKey::Esc));
+        close_button
+            .help(tooltip_with_chord("Close", &esc_hint))
+            .shortcut_hint(esc_hint)
+            .on_press(frame.dismiss)
     };
 
     let header = row()
@@ -218,33 +226,12 @@ pub(super) fn bare(mods: Mods) -> bool {
 
 /// Whether `ev` presses the list-navigation keys on `platform`: ↑ and ↓ everywhere, plus ⌃N and ⌃P on macOS alone.
 pub(super) fn list_step(platform: Platform, ev: &KeyEvent) -> Option<isize> {
-    if bare(ev.mods) {
-        match ev.key {
-            Key::Up => return Some(-1),
-            Key::Down => return Some(1),
-            _ => {}
-        }
-    }
-    if platform == Platform::Mac {
-        let keys = keys_of(platform);
-        if Chord::parse("ctrl+p").is_ok_and(|c| c.matches_on(ev, keys)) {
-            return Some(-1);
-        }
-        if Chord::parse("ctrl+n").is_ok_and(|c| c.matches_on(ev, keys)) {
-            return Some(1);
-        }
-    }
-    None
+    crate::chords::list_step(platform, ev).map(ListStep::delta)
 }
 
 /// Whether `ev` matches `spec` on the window's platform.
 pub(super) fn chord(window: &Window, ev: &KeyEvent, spec: &str) -> bool {
     Chord::parse(spec).is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)))
-}
-
-/// Whether `ev` matches `spec` using physical-key matching (required for Option/Alt chords on macOS such as `Alt+H`).
-pub(super) fn chord_tx(window: &Window, ev: &KeyEvent, tx: &Tx, spec: &str) -> bool {
-    Chord::parse(spec).is_ok_and(|chord| chord.matches_tx_on(ev, tx, keys_of(window.platform)))
 }
 
 /// A small muted badge shown inline beside a row's title (`current`, `bare`, `unavailable`).
@@ -304,6 +291,7 @@ impl Window {
         if !asks.is_empty() {
             self.reply(asks);
         }
+        self.set_model_focus(FocusedSurface::Main);
         self.composer.focused = true;
     }
 
@@ -312,6 +300,8 @@ impl Window {
         if self.refuse_if_unreachable() {
             return;
         }
+        self.leave_aside();
+        self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
@@ -342,6 +332,8 @@ impl Window {
         if self.refuse_if_unreachable() {
             return;
         }
+        self.leave_aside();
+        self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
         self.model.worktree_picker_mut().close();
         match provenance {
@@ -391,6 +383,8 @@ impl Window {
         if self.resolution.resolving_workspace().is_some() {
             return;
         }
+        self.leave_aside();
+        self.sidebar.search.focused = false;
         self.composer.focused = false;
         self.pickers.workspace_menu = None;
         self.model.workspace_picker_mut().close();

@@ -11,9 +11,11 @@
 
 use rune::{El, Key, KeyEvent, Mods, Tx, col, el, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use shaman_client_model::chord::Key as ModelKey;
 use shaman_managed_client::RestartStage;
 use shaman_protocol::Outlook;
 
+use crate::chords::{bare_chord, button_label_with_key, format_chord, tooltip_with_chord};
 use crate::start::{StartFailure, StartRequest};
 use crate::whole_window::{self, ServerStanding};
 use crate::window::Window;
@@ -136,8 +138,10 @@ impl Window {
         if self.restart.dialog.is_some() {
             return;
         }
+        self.leave_aside();
+        self.queue.focused = false;
+        self.sidebar.search.focused = false;
         self.composer.focused = false;
-        self.aside_focused = false;
         self.restart.dialog = Some(RestartDialog {
             busy: false,
             reading_environment: false,
@@ -174,6 +178,7 @@ impl Window {
             return;
         }
         self.restart.dialog = None;
+        self.synced_surface = None;
         if self.model.diff_sheet().is_none()
             && self.model.open_approval().is_none()
             && !self.has_picker_open()
@@ -248,6 +253,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let working = window.model.local_working_sessions();
     let busy = dialog.busy;
 
+    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+    let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
+
     let close_button = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -259,7 +267,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let close_button = if busy {
         close_button
     } else {
-        close_button.on_press(Window::cancel_restart_dialog)
+        close_button
+            .help(tooltip_with_chord("Close", &esc_hint))
+            .shortcut_hint(esc_hint.clone())
+            .on_press(Window::cancel_restart_dialog)
     };
 
     let header = row()
@@ -346,6 +357,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         Button::new(TITLE)
             .variant(variant)
             .control_size(ControlSize::Regular)
+            .label_with(button_label_with_key(TITLE, enter_hint))
             .on_press(Window::confirm_restart_server)
             .build(kit)
             .key("restart-server-confirm")
@@ -367,6 +379,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(busy)
+                .label_with(button_label_with_key(CANCEL, esc_hint))
                 .on_press(Window::cancel_restart_dialog)
                 .build(kit)
                 .key("restart-server-cancel"),
@@ -510,8 +523,8 @@ mod tests {
         press(&mut rt, "composer");
         assert!(rt.state.composer.focused);
 
-        rt.update(|window, _| {
-            assert!(window.run_command(SemanticCommandId::ServerRestart));
+        rt.update(|window, tx| {
+            assert!(window.run_command(SemanticCommandId::ServerRestart, tx));
         });
         rt.frame(0.0);
         assert!(find(&rt, "restart-server-dialog").is_some());

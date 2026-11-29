@@ -2,13 +2,14 @@
 
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
+use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
 use shaman_client_model::worktree_picker::{
     CheckoutRemovalReading, WorktreePickerRow, WorktreeRowReading,
 };
 
 use super::{DialogFrame, badge, bare, chord, dialog, list_step};
+use crate::chords::{bare_chord, button_label_with_key, format_chord};
 use crate::icons;
-use crate::platform::Platform;
 use crate::window::Window;
 
 /// What the Worktree Selector dialog is titled.
@@ -143,6 +144,15 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             );
         }
 
+        let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+        let remove_hint = format_chord(window.platform, ModelChord::primary('d'));
+        let force_hint = format_chord(
+            window.platform,
+            ModelChord::new(
+                ModelKey::Char('d'),
+                Modifiers::PRIMARY.union(Modifiers::SHIFT),
+            ),
+        );
         let footer = row()
             .key("worktree-removal-footer")
             .w_full()
@@ -157,6 +167,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(reading.removing)
+                    .label_with(button_label_with_key(CANCEL, esc_hint))
                     .on_press(Window::cancel_worktree_removal)
                     .build(kit)
                     .key("worktree-removal-cancel"),
@@ -170,6 +181,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     })
                     .control_size(ControlSize::Small)
                     .disabled(!reading.can_force_remove)
+                    .label_with(button_label_with_key(FORCE_REMOVE, force_hint))
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(true))
                     .build(kit)
                     .key("worktree-removal-force"),
@@ -179,6 +191,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!reading.can_remove)
+                    .label_with(button_label_with_key(REMOVE, remove_hint))
                     .on_press(|window: &mut Window| window.confirm_worktree_removal(false))
                     .build(kit)
                     .key("worktree-removal-remove"),
@@ -187,6 +200,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         dialog(
             DialogFrame {
                 prefix: "worktree-picker",
+                platform: window.platform,
                 title: TITLE,
                 outlook,
                 height: None,
@@ -393,6 +407,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     dialog(
         DialogFrame {
             prefix: "worktree-picker",
+            platform: window.platform,
             title: TITLE,
             outlook,
             height: Some(400.0),
@@ -473,14 +488,20 @@ impl Window {
 
     /// Confirms removal of the previewed linked Worktree (ordinary or forced).
     pub(crate) fn confirm_worktree_removal(&mut self, force: bool) {
-        let force_hint = match self.platform {
-            Platform::Mac => " (⇧⌘D)",
-            Platform::Windows | Platform::Linux => " (Ctrl+Shift+D)",
-        };
+        let force_hint = format!(
+            " ({})",
+            format_chord(
+                self.platform,
+                ModelChord::new(
+                    ModelKey::Char('d'),
+                    Modifiers::PRIMARY.union(Modifiers::SHIFT)
+                ),
+            )
+        );
         if let Some(ask) = self
             .model
             .worktree_picker_mut()
-            .request_removal(force, force_hint)
+            .request_removal(force, &force_hint)
         {
             self.dispatch_worktree_removal(ask);
         }

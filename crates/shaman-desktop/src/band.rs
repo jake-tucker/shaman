@@ -15,6 +15,7 @@ use rune::{El, el, row, text};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::subagent_tree::{BegunByReading, TrailCrumb};
 use shaman_client_model::working::WorkingState;
@@ -55,22 +56,24 @@ pub(crate) fn trail_crumb_key(index: usize) -> String {
 pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     let open = window.panes.aside.is_open();
     let label = if open { HIDE_ASIDE } else { SHOW_ASIDE };
-    let toggle = IconButton::new(&shell::INSPECTOR)
+    let mut toggle = IconButton::new(&shell::INSPECTOR)
         .variant(IconButtonVariant::GhostMuted)
         .expanded(open)
         .label(label)
-        .help(label)
-        .on_press_tx(|window: &mut Window, tx| {
-            let was_aside_focused = window.aside_focused;
-            window.panes.toggle_aside();
-            if !window.panes.aside.is_open() && was_aside_focused {
-                window.focus_main_foot(tx);
-            }
-        })
+        .on_press_tx(Window::toggle_aside)
         .build(kit)
         .key("aside-toggle")
         // A press leaves the keys where they were, in the composer as they rest.
         .preserve_focus_on_press(true);
+    if let Some(chord) =
+        crate::chords::command_label(window.platform, SemanticCommandId::AsideToggle)
+    {
+        toggle = toggle
+            .help(crate::chords::tooltip_with_chord(label, &chord))
+            .shortcut_hint(chord);
+    } else {
+        toggle = toggle.help(label);
+    }
     Toolbar::new()
         .leading(header(window, kit))
         .trailing(toggle)

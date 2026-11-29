@@ -12,19 +12,21 @@
 //! `↑` / `↓` (and `⌃N` / `⌃P` on macOS alone) move selection, `Return` promotes to steer (inert on a refused steer),
 //! `E` edits, `⌘D` / `Ctrl+D` cancels, and `Esc` returns focus to the draft (or standing Approval panel).
 
-use rune::{Chord, El, Key, KeyEvent, KeyPlatform, Tx, col, row, text};
+use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey};
 use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
-use shaman_client_model::keys::{ComposerMode, QueuedPromptStep};
+use shaman_client_model::keys::{ComposerMode, KeySurface, QueuedPromptStep};
 use shaman_client_model::status::StatusRole;
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptId;
 
-use crate::approval::APPROVAL_PANEL_KEY;
-use crate::composer::{bare, is};
-use crate::platform::Platform;
+use crate::chords::{
+    self, ListStep, bare_chord, button_label_with_key, format_chord, list_step, tooltip_with_chord,
+};
+use crate::composer::bare;
 use crate::theme;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
@@ -78,14 +80,6 @@ pub(crate) fn card_cancel_key(id: PromptId) -> String {
     format!("queued-prompt-{id}-cancel")
 }
 
-/// Platform wording for the cancel chord shown in the cancel cross's tooltip (`⌘D` / `Ctrl+D`).
-const fn cancel_chord_label(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mac => "⌘D",
-        Platform::Windows | Platform::Linux => "Ctrl+D",
-    }
-}
-
 /// The open Session's queued Prompts as interactive cards, stacked directly above whichever foot surface stands (the
 /// composer or a standing Approval panel).
 pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
@@ -107,7 +101,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
         .min_w(0.0)
         .gap(4.0)
         .radius(kit.radius.md)
-        .on_focus_change(handle_focus_change)
+        .on_focus_within_change(handle_focus_change)
         .on_key(handle_key);
 
     for prompt in queued {
@@ -157,9 +151,11 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
         let actions = show_actions.then(|| {
             let mut bar = row().gap(4.0).center_y();
             if !prompt.refused {
+                let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
                 let steer = Button::new(STEER_NOW)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .label_with(button_label_with_key(STEER_NOW, enter_hint))
                     .on_press(move |window: &mut Window| window.promote_queued_prompt(id))
                     .build(kit)
                     .key(card_steer_key(id))
@@ -167,23 +163,26 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
                     .preserve_focus_on_press(true);
                 bar = bar.child(steer);
             }
+            let edit_hint = format_chord(window.platform, bare_chord(ModelKey::Char('e')));
             let edit = Button::new(EDIT)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .label_with(button_label_with_key(EDIT, edit_hint))
                 .on_press(move |window: &mut Window| window.edit_queued_prompt(id))
                 .build(kit)
                 .key(card_edit_key(id))
                 .tab_index(-1)
                 .preserve_focus_on_press(true);
-            let cancel_chord = cancel_chord_label(window.platform);
+            let cancel_chord = format_chord(window.platform, ModelChord::primary('d'));
             let cancel = IconButton::new(kit.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label(CANCEL)
-                .help(format!("Cancel ({cancel_chord})"))
                 .on_press(move |window: &mut Window| window.cancel_queued_prompt(id))
                 .build(kit)
                 .key(card_cancel_key(id))
+                .help(tooltip_with_chord(CANCEL, &cancel_chord))
+                .shortcut_hint(cancel_chord)
                 .tab_index(-1)
                 .preserve_focus_on_press(true);
             bar.child(edit).child(cancel)
@@ -224,6 +223,9 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
 fn handle_focus_change(window: &mut Window, focused: bool, _tx: &mut Tx) {
     window.queue.focused = focused;
     if focused {
+        window.leave_aside();
+        window.composer.focused = false;
+        window.sidebar.search.focused = false;
         if !matches!(
             window.model.composer_mode(),
             ComposerMode::QueuedPrompts { .. }
@@ -236,45 +238,26 @@ fn handle_focus_change(window: &mut Window, focused: bool, _tx: &mut Tx) {
     ) {
         window.apply(ClientEvent::Reader(ReaderAct::CloseComposerMode));
     }
-}
-
-/// The list-navigation step for `ev` on `platform`: `↑` / `↓` everywhere, plus `⌃P` / `⌃N` on macOS alone.
-fn queue_list_step(platform: Platform, ev: &KeyEvent) -> Option<QueuedPromptStep> {
-    if bare(ev.mods) {
-        match ev.key {
-            Key::Up => return Some(QueuedPromptStep::Previous),
-            Key::Down => return Some(QueuedPromptStep::Next),
-            _ => {}
-        }
-    }
-    if platform == Platform::Mac {
-        if Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)) {
-            return Some(QueuedPromptStep::Previous);
-        }
-        if Chord::parse("ctrl+n").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)) {
-            return Some(QueuedPromptStep::Next);
-        }
-    }
-    None
+    window.synced_surface = Some(window.model.key_surface());
 }
 
 /// Keys while the queued Prompts list holds focus: list keys move, `Return` steers now, `E` edits, `⌘D` / `Ctrl+D`
 /// cancels, and `Esc` returns to the draft (or standing Approval panel).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.overlay_open() {
+    if window.overlay_open() || window.model.key_surface() != KeySurface::QueuedPrompts {
         return false;
     }
     let ComposerMode::QueuedPrompts { selected } = window.model.composer_mode() else {
         return false;
     };
     if ev.key == Key::Escape && bare(ev.mods) {
-        if !tx.key_repeat() {
-            window.apply(ClientEvent::Reader(ReaderAct::CloseComposerMode));
-            window.return_focus_from_queue(tx);
-        }
-        return true;
+        return window.handle_escape(tx);
     }
-    if let Some(step) = queue_list_step(window.platform, ev) {
+    if let Some(step) = list_step(window.platform, ev) {
+        let step = match step {
+            ListStep::Previous => QueuedPromptStep::Previous,
+            ListStep::Next => QueuedPromptStep::Next,
+        };
         window.apply(ClientEvent::Reader(ReaderAct::SelectQueuedPrompt(step)));
         return true;
     }
@@ -304,7 +287,7 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if is(window, ev, "mod+d") {
+    if chords::matches(window.platform, ev, ModelChord::primary('d')) {
         if !tx.key_repeat() {
             let applied = window.apply(ClientEvent::Reader(ReaderAct::CancelSelectedPrompt));
             window.reply(owed::owed(applied));
@@ -333,14 +316,13 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
         }
     }
     let overlay_open = !matches!(window.server, ServerStanding::Attached) || window.overlay_open();
-    let want_focus = !overlay_open
-        && matches!(
-            window.model.composer_mode(),
-            ComposerMode::QueuedPrompts { .. }
-        );
+    let want_focus = !overlay_open && window.model.key_surface() == KeySurface::QueuedPrompts;
     if want_focus && !window.queue.focused {
+        window.leave_aside();
         window.composer.focused = false;
+        window.sidebar.search.focused = false;
         window.queue.focused = true;
+        window.synced_surface = Some(KeySurface::QueuedPrompts);
         tx.focus_when_shown(QUEUED_PROMPTS_KEY, true);
         return true;
     }
@@ -353,12 +335,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()
         {
-            if window.model.open_approval().is_some() {
-                tx.focus_when_shown(APPROVAL_PANEL_KEY, false);
-            } else {
-                window.composer.focused = true;
-                tx.focus_when_shown("composer", false);
-            }
+            window.focus_main_foot(tx);
             return true;
         }
     }
@@ -408,11 +385,6 @@ impl Window {
     /// Returns keyboard focus from the queued Prompts list back to the draft (or standing Approval panel).
     fn return_focus_from_queue(&mut self, tx: &mut Tx) {
         self.queue.focused = false;
-        if self.model.open_approval().is_some() {
-            tx.focus(APPROVAL_PANEL_KEY, false);
-        } else {
-            self.composer.focused = true;
-            tx.focus("composer", false);
-        }
+        self.focus_main_foot(tx);
     }
 }

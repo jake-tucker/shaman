@@ -225,6 +225,33 @@ impl Panes {
         self.fitted = Some(Fitted::of(self, width));
     }
 
+    /// Shows the Sidebar where it is hidden and hides it where it shows, as the reader asks with its toggle or chord:
+    /// a pane the reader has turned is theirs, whatever the window did with it before.
+    pub(crate) fn toggle_sidebar(&mut self) {
+        self.sidebar.toggle();
+        self.sidebar_gave_way = false;
+    }
+
+    /// Whether the Sidebar fits beside the main view's floor at the window's last laid-out width.
+    pub(crate) fn sidebar_fits(&self) -> bool {
+        self.width
+            .is_none_or(|width| has_room(width, self.sidebar.width()))
+    }
+
+    /// Opens the Sidebar docked where the window has room for it beside the main view's floor, or opens its peek over
+    /// the main view where the window is too narrow ("Switch session", ⌘L / Ctrl+L).
+    pub(crate) fn open_or_peek_sidebar(&mut self) {
+        if self.sidebar.is_open() || self.sidebar.is_peeking() {
+            return;
+        }
+        if self.sidebar_fits() {
+            self.sidebar.set_open(true);
+            self.sidebar_gave_way = false;
+        } else {
+            self.sidebar.peek();
+        }
+    }
+
     /// Shows the Aside where it is hidden and hides it where it shows, as the reader asks with its toggle: a pane the
     /// reader has turned is theirs, whatever the window did with it before.
     pub(crate) fn toggle_aside(&mut self) {

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, el, text};
 use rune_kit::Kit;
+use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::listing::{ListedSession, PresentedSession};
 use shaman_client_model::sidebar::shelves::{
     SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, title_carries,
@@ -49,6 +50,8 @@ pub(crate) struct Sidebar {
     pub(crate) settled_on_show: usize,
     /// The one-line row the pointer rests on, whose card stands beside it.
     pub(crate) resting_on: Option<SessionReference>,
+    /// The readable row highlighted by keyboard navigation while the Sidebar holds focus.
+    pub(crate) highlighted: Option<SessionReference>,
     /// The menu a secondary press opened on a row, where one stands.
     pub(crate) menu: Option<RowMenu>,
     /// When, on the clock Rune polls with, the Sidebar was last drawn again for the live work it shows, while it shows
@@ -90,6 +93,7 @@ impl Default for Sidebar {
             choosing_scope: false,
             settled_on_show: SETTLED_SHELF_OPENING,
             resting_on: None,
+            highlighted: None,
             menu: None,
             ticked_at: None,
             shows_live_work: Cell::new(false),
@@ -297,6 +301,13 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .key("sessions")
         .w_full()
         .h_full()
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Sidebar);
+            } else {
+                window.surface_left_from_view(FocusedSurface::Sidebar);
+            }
+        })
         .child(head::view(window, kit, layer))
         .child(menu::rows(window, scrolled, kit, layer))
         .child(foot::view(window, kit))
@@ -371,6 +382,73 @@ impl Window {
             self.model.settings().sidebar.auto_settle,
             self.sidebar.clock.now(),
         )
+    }
+
+    /// Readable Session rows currently shown in the Sidebar's body, in top-to-bottom drawn order.
+    pub(crate) fn readable_sidebar_rows(&self) -> Vec<SessionReference> {
+        body(self, self.settlement())
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Entry::Active(row) | Entry::Settled(row) if row.session().readable().is_some() => {
+                    Some(row.reference().clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The readable Sidebar row currently highlighted for keyboard navigation: the reader's stepped highlight if it is
+    /// still shown, else the open Session's row if shown, else the first readable row.
+    pub(crate) fn active_sidebar_highlight(&self) -> Option<SessionReference> {
+        let rows = self.readable_sidebar_rows();
+        if let Some(highlighted) = &self.sidebar.highlighted
+            && rows.contains(highlighted)
+        {
+            return Some(highlighted.clone());
+        }
+        if let Some(open) = self.model.sidebar_highlight()
+            && rows.contains(&open)
+        {
+            return Some(open);
+        }
+        rows.into_iter().next()
+    }
+
+    /// Seeds or reconciles the Sidebar's keyboard highlight against the currently visible readable rows.
+    pub(crate) fn seed_sidebar_highlight(&mut self) {
+        self.sidebar.highlighted = self.active_sidebar_highlight();
+    }
+
+    /// Steps the Sidebar's keyboard highlight by `delta` readable rows (clamping at the ends) and scrolls the newly
+    /// highlighted row into view inside `"session-list"`.
+    pub(crate) fn step_sidebar_highlight(&mut self, delta: isize, tx: &mut Tx) {
+        let rows = self.readable_sidebar_rows();
+        if rows.is_empty() {
+            self.sidebar.highlighted = None;
+            return;
+        }
+        let current = self
+            .active_sidebar_highlight()
+            .and_then(|target| rows.iter().position(|r| r == &target))
+            .unwrap_or(0);
+        let next =
+            (current as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
+        let target = rows[next].clone();
+        self.sidebar.highlighted = Some(target.clone());
+        tx.scroll_into_view_in("session-list", key_of(&target));
+    }
+
+    /// Opens the currently highlighted Sidebar row, ends any Sidebar peek, and returns the keys to the main view's
+    /// foot (composer / Approval panel / Subagent bar).
+    pub(crate) fn open_highlighted_sidebar_row(&mut self, tx: &mut Tx) -> bool {
+        let Some(target) = self.active_sidebar_highlight() else {
+            return false;
+        };
+        self.panes.sidebar.end_peek();
+        self.sidebar.search.focused = false;
+        self.open_session(target);
+        self.focus_main_foot(tx);
+        true
     }
 
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since

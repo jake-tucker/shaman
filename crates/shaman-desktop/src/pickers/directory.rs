@@ -6,13 +6,15 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading, workspace_icon,
 };
+use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
 use shaman_client_model::directory_browser::{
     DirectoryBrowserProvenance, DirectoryBrowserRowKind, DirectoryListingAsk, RowKey,
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{CheckoutKind, DirectorySourceControl, Workspace};
 
-use super::{DialogFrame, badge, bare, chord_tx, dialog, list_step, sync_edit};
+use super::{DialogFrame, badge, bare, dialog, list_step, sync_edit};
+use crate::chords::{bare_chord, button_label_with_key, format_chord, matches_tx};
 use crate::icons;
 use crate::run::Ask;
 use crate::window::Window;
@@ -285,18 +287,26 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     };
 
     let showing_hidden = browser.shows_hidden();
-    let hidden_toggle = Button::new(if showing_hidden {
+    let hidden_label = if showing_hidden {
         "Showing hidden"
     } else {
         "Show hidden"
-    })
-    .variant(ButtonVariant::Ghost)
-    .control_size(ControlSize::Small)
-    .on_press(Window::directory_browser_toggle_hidden)
-    .build(kit)
-    .key("directory-browser-hidden")
-    .preserve_focus_on_press(true);
+    };
+    let hidden_hint = format_chord(
+        window.platform,
+        ModelChord::new(ModelKey::Char('h'), Modifiers::ALT),
+    );
+    let hidden_toggle = Button::new(hidden_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label_with(button_label_with_key(hidden_label, hidden_hint))
+        .on_press(Window::directory_browser_toggle_hidden)
+        .build(kit)
+        .key("directory-browser-hidden")
+        .preserve_focus_on_press(true);
 
+    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+    let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
     let footer = row()
         .key("directory-browser-footer")
         .w_full()
@@ -311,15 +321,17 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Button::new("Cancel")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .label_with(button_label_with_key("Cancel", esc_hint))
                 .on_press(Window::escape_directory_browser)
                 .build(kit)
                 .key("directory-browser-cancel"),
         )
         .child(
-            Button::new(choose_label)
+            Button::new(choose_label.clone())
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .disabled(!choose_enabled)
+                .label_with(button_label_with_key(choose_label, enter_hint))
                 .on_press(Window::directory_browser_choose_focused)
                 .build(kit)
                 .key("directory-browser-choose"),
@@ -328,6 +340,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     dialog(
         DialogFrame {
             prefix: "directory-browser",
+            platform: window.platform,
             title: TITLE,
             outlook,
             height: Some(440.0),
@@ -360,7 +373,12 @@ fn dialog_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         window.escape_directory_browser();
         return true;
     }
-    if chord_tx(window, ev, tx, "alt+h") {
+    if matches_tx(
+        window.platform,
+        ev,
+        tx,
+        ModelChord::new(ModelKey::Char('h'), Modifiers::ALT),
+    ) {
         window.directory_browser_toggle_hidden();
         return true;
     }

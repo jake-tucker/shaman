@@ -2,14 +2,21 @@
 //! Everywhere, all workspaces, or one Workspace — and turning the Outlook ("Look into" this machine and every paired
 //! Remote), with the new-Session affordance beside it.
 
-use rune::{El, col, row, text};
+use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::keys::KeySurface;
 use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_protocol::{Outlook, Remote, RemoteStatus};
 
-use super::{is_origin_unreachable, remote_icon, scope_label};
+use super::{is_origin_unreachable, key_of, remote_icon, scope_label};
+use crate::chords::{command_label, list_step, tooltip_with_chord};
+use crate::composer::bare;
 use crate::icons;
 use crate::window::Window;
+
+/// How many readable rows `PageUp` / `PageDown` steps in the Sidebar's list.
+const SIDEBAR_PAGE_STEP: isize = 10;
 
 /// What the search box says while it is empty, and what a screen reader calls it.
 pub(crate) const SEARCH_PLACEHOLDER: &str = "Search by title";
@@ -77,21 +84,37 @@ fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
 
 /// The head: the search box, then the selector and the affordance beside it.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let active_row = (window.model.key_surface() == KeySurface::Sidebar)
+        .then(|| window.active_sidebar_highlight().map(|r| key_of(&r)))
+        .flatten();
     let search = TextInput::new(&window.sidebar.search)
         .label(SEARCH_LABEL)
         .placeholder(SEARCH_PLACEHOLDER)
         .width(None)
         .leading_icon(kit.glyph.search)
+        .active_descendant(active_row)
         .on_edit(|window: &mut Window| &mut window.sidebar.search)
+        .on_change(|window: &mut Window, _| window.seed_sidebar_highlight())
+        .on_key(sidebar_search_key)
         .build(kit)
         .key("sidebar-search");
-    let new = IconButton::new(&rune_kit::glyphs::PLUS)
+    let mut new = IconButton::new(&rune_kit::glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
-        .help(NEW_SESSION)
-        .on_press(Window::new_session)
+        .on_press_tx(|window: &mut Window, tx| {
+            window.new_session();
+            window.focus_main_foot(tx);
+        })
         .build(kit)
-        .key("new-session");
+        .key("new-session")
+        .preserve_focus_on_press(true);
+    if let Some(chord) = command_label(window.platform, SemanticCommandId::SessionNew) {
+        new = new
+            .help(tooltip_with_chord(NEW_SESSION, &chord))
+            .shortcut_hint(chord);
+    } else {
+        new = new.help(NEW_SESSION);
+    }
     col()
         .key("sidebar-head")
         .w_full()
@@ -112,6 +135,36 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 )
                 .child(new),
         )
+}
+
+/// Keys while the Sidebar's search box holds focus: list keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a Mac alone) move the
+/// highlighted row, `PageUp`/`PageDown` page, and `Return` opens the highlighted row and returns the keys to the
+/// composer. `Menu` and `Shift+F10` are left to Rune, which opens the active descendant row's context menu.
+fn sidebar_search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if window.model.key_surface() != KeySurface::Sidebar {
+        return false;
+    }
+    if let Some(step) = list_step(window.platform, ev) {
+        window.step_sidebar_highlight(step.delta(), tx);
+        return true;
+    }
+    if bare(ev.mods) {
+        match ev.key {
+            Key::PageUp => {
+                window.step_sidebar_highlight(-SIDEBAR_PAGE_STEP, tx);
+                return true;
+            }
+            Key::PageDown => {
+                window.step_sidebar_highlight(SIDEBAR_PAGE_STEP, tx);
+                return true;
+            }
+            Key::Enter => {
+                return window.open_highlighted_sidebar_row(tx);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The selector: what the Sidebar answers for and which Server the Outlook is turned toward, opening a menu of every

@@ -785,8 +785,8 @@ fn shift_tab_and_queued_prompts_command_drive_the_queue_list_on_every_platform()
         assert_eq!(rt.state.model.composer_mode(), ComposerMode::Draft);
 
         // "Queued prompts" command lands on the queue list too.
-        rt.update(|window, _| {
-            assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen));
+        rt.update(|window, tx| {
+            assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
         });
         rt.frame(0.0);
         assert!(
@@ -867,8 +867,8 @@ fn queued_prompts_command_when_empty_explains_on_composer_line_and_keeps_focus()
     let (mut rt, _) = open_session(&snapshot);
     assert!(in_composer(&rt));
 
-    rt.update(|window, _| {
-        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen));
+    rt.update(|window, tx| {
+        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
     });
     rt.frame(0.0);
 
@@ -940,8 +940,8 @@ fn approval_resolving_while_queue_is_focused_keeps_focus_on_queued_prompts() {
     );
 
     // Reader opens the queued Prompts list while the Approval stands.
-    rt.update(|window, _| {
-        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen));
+    rt.update(|window, tx| {
+        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
     });
     rt.frame(0.0);
     assert!(in_queue(&rt), "focus moved to queued-prompts");

@@ -28,6 +28,8 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
             .item(MenuItem::new(words::OPEN).key("row-menu-open").on_select(
                 move |window: &mut Window| {
                     window.sidebar.menu = None;
+                    window.panes.sidebar.end_peek();
+                    window.sidebar.search.focused = false;
                     window.open_session(open.clone());
                 },
             ))

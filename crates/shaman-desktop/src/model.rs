@@ -527,6 +527,9 @@ impl Window {
             if let Some(resting) = &mut self.sidebar.resting_on {
                 renames.apply_reference(resting);
             }
+            if let Some(highlighted) = &mut self.sidebar.highlighted {
+                renames.apply_reference(highlighted);
+            }
             if let Some(menu) = &mut self.sidebar.menu {
                 renames.apply_reference(&mut menu.session);
             }

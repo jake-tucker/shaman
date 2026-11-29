@@ -12,20 +12,23 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rune::{Chord, El, Key, KeyEvent, KeyPlatform, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::approval::{
     self, APPROVAL_DETAIL_TRUNCATED, DECISIONS, desktop_detail_lines, subject_description,
 };
+use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::file_diffs::FileChangeDiffReading;
+use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::transcript::transcript_path;
 use shaman_client_runtime::owed;
 use shaman_protocol::{Activity, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision};
 
-use crate::composer::{bare, keys_of};
+use crate::chords::{self, ListStep, button_label_with_key, format_chord, list_step};
+use crate::composer::bare;
 use crate::diff_sheet;
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
@@ -56,20 +59,19 @@ pub(crate) fn decision_button_key(number: usize) -> String {
     format!("approval-decision-{number}")
 }
 
-/// Platform wording for the chord that opens or cycles pending Interventions (`⌘I` / `Ctrl+I`).
-pub(crate) const fn intervention_chord_label(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mac => "⌘I",
-        Platform::Windows | Platform::Linux => "Ctrl+I",
-    }
+/// Platform wording for the chord that opens or cycles pending Interventions (`⌘I` / `Ctrl+I`), formatted by
+/// [`crate::chords`].
+pub(crate) fn intervention_chord_label(platform: Platform) -> String {
+    chords::command_label(platform, SemanticCommandId::ApprovalOpen).unwrap_or_default()
 }
 
-/// Platform wording for the chord that opens the gated File Change diff in the Diff Sheet.
-pub(crate) const fn open_diff_chord_label(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mac => "⌘⏎",
-        Platform::Windows | Platform::Linux => "Ctrl+Enter",
-    }
+/// Platform wording for the chord that opens the gated File Change diff in the Diff Sheet, formatted by
+/// [`crate::chords`].
+pub(crate) fn open_diff_chord_label(platform: Platform) -> String {
+    format_chord(
+        platform,
+        ModelChord::new(ModelKey::Enter, Modifiers::PRIMARY),
+    )
 }
 
 /// A self-presented Approval's arming guard tracked on Rune's frame clock.
@@ -164,13 +166,7 @@ pub(crate) fn view(window: &Window, styles: &Styles) -> El {
         let sheet_btn = Button::new(diff_sheet::OPEN_IN_DIFF_SHEET)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(text("Diff sheet").font(font).color(ink))
-                    .child(text(chord).font(font).color(ink).opacity(0.6))
-            })
+            .label_with(button_label_with_key("Diff sheet", chord))
             .on_press(|window: &mut Window| {
                 window.open_approval_diff_sheet();
             })
@@ -180,17 +176,12 @@ pub(crate) fn view(window: &Window, styles: &Styles) -> El {
         header = header.child(sheet_btn);
     }
 
+    let esc_label = format_chord(window.platform, chords::bare_chord(ModelKey::Esc));
     let dismiss_btn = Button::new("Dismiss approval")
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(panel_state.awaits_confirmation())
-        .label_with(|font, ink| {
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(text("Dismiss").font(font).color(ink))
-                .child(text("esc").font(font).color(ink).opacity(0.6))
-        })
+        .label_with(button_label_with_key("Dismiss", esc_label))
         .on_press(Window::dismiss_approval)
         .build(k)
         .key(APPROVAL_DISMISS_KEY)
@@ -252,7 +243,13 @@ pub(crate) fn view(window: &Window, styles: &Styles) -> El {
         .radius(10.0)
         .fill(c.layer_01)
         .border(1.0, theme::role(k, StatusRole::Warning))
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Main);
+            }
+        })
         .on_key_preview(handle_key)
+        .on_key(|_: &mut Window, _, _| false)
         .child(header)
         .child(body)
         .child(decisions)
@@ -383,15 +380,8 @@ fn approval_body(
 /// Key handler for the Approval panel (`on_key_preview` so keys work whether the panel group or one of its buttons
 /// holds focus).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.model.open_approval().is_none() || window.overlay_open() {
+    if window.overlay_open() || window.model.key_surface() != KeySurface::Intervention {
         return false;
-    }
-    // Esc dismisses even during the arming guard (unless a submission is already in flight).
-    if ev.key == Key::Escape {
-        if !tx.key_repeat() {
-            window.dismiss_approval();
-        }
-        return true;
     }
     // PageUp / PageDown page the Transcript while an Intervention stands.
     if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
@@ -402,14 +392,14 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    let open_diff =
-        Chord::parse("mod+enter").is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)));
-    let step_up = (bare(ev.mods) && ev.key == Key::Up)
-        || (window.platform == Platform::Mac
-            && Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)));
-    let step_down = (bare(ev.mods) && ev.key == Key::Down)
-        || (window.platform == Platform::Mac
-            && Chord::parse("ctrl+n").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)));
+    let open_diff = chords::matches(
+        window.platform,
+        ev,
+        ModelChord::new(ModelKey::Enter, Modifiers::PRIMARY),
+    );
+    let step = list_step(window.platform, ev);
+    let step_up = step == Some(ListStep::Previous);
+    let step_down = step == Some(ListStep::Next);
     let number_cmd = if bare(ev.mods) {
         match &ev.key {
             Key::Text(s) if s == "1" => Some(SemanticCommandId::ApprovalAccept),

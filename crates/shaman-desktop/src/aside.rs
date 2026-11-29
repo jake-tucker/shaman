@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
@@ -31,11 +32,11 @@ use shaman_protocol::{
     SubagentTreeSession,
 };
 
+use crate::chords::{list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::icons;
 use crate::subagent::{
-    NEEDS_INTERVENTION, SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_list_down, is_list_up,
-    is_stop_key,
+    NEEDS_INTERVENTION, SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_stop_key,
 };
 use crate::theme;
 use crate::transcript::mark;
@@ -175,7 +176,9 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
 
     col()
         .key("aside")
-        .role("region")
+        // `SplitView` already gives `inspector-pane` the region landmark for F6; using `group` here avoids a
+        // duplicate nested landmark that would trap Shift+F6 on the Aside.
+        .role("group")
         .label("Aside")
         .focusable(true)
         .w_full()
@@ -186,8 +189,17 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .pb(8.0)
         .gap(16.0)
         .scroll(ScrollSpec::default())
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Aside);
+            } else {
+                window.surface_left_from_view(FocusedSurface::Aside);
+            }
+        })
         .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_aside(tx))
         .on_key_preview(handle_key)
+        // Registers this list container as owning its keyboard so Tab visits it even with macOS Full Keyboard Access off.
+        .on_key(|_: &mut Window, _, _| false)
         .child(subagents_el)
         .child(changes_el)
 }
@@ -951,6 +963,7 @@ fn selectable_row(
             })
             .build(kit)
             .key(stop_btn_key)
+            .help(tooltip_with_chord(STOP_LABEL, "X"))
             .preserve_focus_on_press(true);
         container = container.child(btn);
     }
@@ -1031,22 +1044,8 @@ fn provider_display_name(provider: &ProviderId) -> String {
 /// - `X` stops the focused entry immediately if working and stoppable.
 /// - `Esc` returns focus to the composer (or Subagent bar).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.reconnect_overlay_open()
-        || window.restart_dialog_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open()
-    {
+    if window.overlay_open() || window.model.key_surface() != KeySurface::Aside {
         return false;
-    }
-    if ev.key == Key::Escape {
-        if !tx.key_repeat() {
-            if window.model.subagent_picker().is_open() {
-                window.close_subagent_picker();
-            } else {
-                window.focus_main_foot(tx);
-            }
-        }
-        return true;
     }
     let entries = unified_entries(window);
     let keys: Vec<AsideItemKey> = entries.iter().map(AsideEntry::key).collect();
@@ -1057,24 +1056,14 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         .cloned()
         .map(AsideItemKey::Session);
 
-    if is_list_up(window.platform, ev) {
+    if let Some(step) = list_step(window.platform, ev) {
         window.model.close_subagent_picker();
         window.aside_focused = true;
         window.composer.focused = false;
         window
             .model
             .aside_focus_mut()
-            .move_selection(&keys, -1, current.as_ref());
-        return true;
-    }
-    if is_list_down(window.platform, ev) {
-        window.model.close_subagent_picker();
-        window.aside_focused = true;
-        window.composer.focused = false;
-        window
-            .model
-            .aside_focus_mut()
-            .move_selection(&keys, 1, current.as_ref());
+            .move_selection(&keys, step.delta(), current.as_ref());
         return true;
     }
     if bare(ev.mods) && ev.key == Key::Enter {
@@ -1140,7 +1129,6 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             || window.restart_dialog_open()
             || window.model.diff_sheet().is_some()
             || window.has_picker_open()
-            || window.model.open_approval().is_some()
             || window.model.subagent_picker().is_open();
         if lost_focus {
             window.leave_aside();
@@ -1182,6 +1170,9 @@ impl Window {
     pub(crate) fn leave_aside(&mut self) {
         self.aside_focused = false;
         self.model.aside_focus_mut().clear();
+        if self.model.focused_surface() == FocusedSurface::Aside {
+            self.set_model_focus(FocusedSurface::Main);
+        }
     }
 
     /// Gives the keys to the Aside, closing any open Subagent Picker and
@@ -1198,8 +1189,11 @@ impl Window {
             .cloned()
             .map(AsideItemKey::Session);
         self.model.aside_focus_mut().seed(&keys, current.as_ref());
+        self.set_model_focus(FocusedSurface::Aside);
         self.aside_focused = true;
         self.composer.focused = false;
+        self.sidebar.search.focused = false;
+        self.synced_surface = Some(self.model.key_surface());
         tx.focus_when_shown("aside", false);
     }
 }

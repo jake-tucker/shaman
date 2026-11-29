@@ -5,6 +5,7 @@ use rune::{
     row, text, text_input,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, MenuItem, Spinner, context_menu};
+use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey};
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::workspace_picker::{
@@ -14,6 +15,7 @@ use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
 
 use super::{DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog, list_step, sync_edit};
+use crate::chords::{bare_chord, button_label_with_key, format_chord};
 use crate::icons;
 use crate::run::Ask;
 use crate::window::Window;
@@ -99,6 +101,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 ),
         ];
 
+        let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+        let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
         let footer = row()
             .key("workspace-description-footer")
             .w_full()
@@ -113,6 +117,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(saving)
+                    .label_with(button_label_with_key("Cancel", esc_hint))
                     .on_press(Window::cancel_workspace_description)
                     .build(kit)
                     .key("workspace-description-cancel"),
@@ -122,6 +127,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
                     .disabled(saving || over)
+                    .label_with(button_label_with_key("Save", enter_hint))
                     .on_press(Window::save_workspace_description)
                     .build(kit)
                     .key("workspace-description-save"),
@@ -130,6 +136,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         dialog(
             DialogFrame {
                 prefix: "workspace-picker",
+                platform: window.platform,
                 title: &title,
                 outlook,
                 height: None,
@@ -377,6 +384,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Some(description) if !description.trim().is_empty() => (description, c.text_muted),
             _ => ("No description".to_owned(), c.text_faint),
         };
+        let edit_hint = format_chord(window.platform, ModelChord::primary('e'));
         Some(
             row()
                 .key("workspace-picker-description-section")
@@ -400,6 +408,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     Button::new(EDIT_DESCRIPTION)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .label_with(button_label_with_key(EDIT_DESCRIPTION, edit_hint))
                         .on_press(Window::open_workspace_description_editor)
                         .build(kit)
                         .key("workspace-picker-edit-description")
@@ -413,6 +422,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     dialog(
         DialogFrame {
             prefix: "workspace-picker",
+            platform: window.platform,
             title: TITLE,
             outlook,
             height: Some(420.0),

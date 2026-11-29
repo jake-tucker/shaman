@@ -16,6 +16,7 @@ use rune_kit::{Kit, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
+use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::PresentedSession;
 use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_client_model::sidebar::shelves::{
@@ -58,6 +59,8 @@ pub(super) struct Drawing<'w> {
     /// Subagent's Session is open, or Sidekick/Subsession when a Subsession is
     /// open).
     highlighted: Option<SessionReference>,
+    /// The readable Sidebar row currently highlighted by keyboard navigation while the Sidebar holds focus.
+    keyboard_highlight: Option<SessionReference>,
     /// The Session currently open in the main view (for clearing Done/Failed
     /// Standing on the open Session itself).
     open: Option<&'w SessionReference>,
@@ -73,6 +76,9 @@ impl<'w> Drawing<'w> {
             density: window.model.settings().sidebar.row_density,
             now: settlement.at().0,
             highlighted: window.model.sidebar_highlight(),
+            keyboard_highlight: (window.model.key_surface() == KeySurface::Sidebar)
+                .then(|| window.active_sidebar_highlight())
+                .flatten(),
             open: window.model.open().route(),
             ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
             everywhere: *scope == SidebarListingScope::Everywhere,
@@ -89,6 +95,7 @@ struct Said {
     unreadable: bool,
     unreachable: bool,
     open: bool,
+    keyboard_highlighted: bool,
     place: String,
     workspace_icon: char,
     checkout: Option<(Option<char>, String)>,
@@ -147,6 +154,10 @@ impl Said {
                 .highlighted
                 .as_ref()
                 .is_some_and(|highlighted| row.stands_for(highlighted)),
+            keyboard_highlighted: drawing
+                .keyboard_highlight
+                .as_ref()
+                .is_some_and(|highlighted| highlighted == session.reference()),
             place: place(drawing.window, session),
             workspace_icon: session
                 .workspace()
@@ -517,6 +528,9 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     if said.open {
         built = built.fill(kit.c.layer_03);
     }
+    if said.keyboard_highlighted {
+        built = built.border(1.0, kit.c.border_focus);
+    }
     if said.unreadable {
         return built.role("listitem").opacity(0.6);
     }
@@ -525,7 +539,13 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     let interactive = kit
         .interactive(built)
         .role("button")
-        .on_press(move |window: &mut Window| window.open_session(opens.clone()))
+        .focus_selected(said.keyboard_highlighted)
+        .on_press_tx(move |window: &mut Window, tx| {
+            window.panes.sidebar.end_peek();
+            window.sidebar.search.focused = false;
+            window.open_session(opens.clone());
+            window.focus_main_foot(tx);
+        })
         // Opening it leaves the keys in the composer.
         .preserve_focus_on_press(true)
         .on_secondary_press(

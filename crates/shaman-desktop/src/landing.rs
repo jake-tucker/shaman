@@ -351,8 +351,8 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
                 .py(2.0)
                 .hover_fill(c.hover)
                 .preserve_focus_on_press(true)
-                .on_press(move |window: &mut Window| {
-                    let _ = window.run_command(command);
+                .on_press_tx(move |window: &mut Window, tx| {
+                    let _ = window.run_command(command, tx);
                 });
         } else {
             item = item.role("group");

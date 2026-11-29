@@ -283,9 +283,13 @@ fn workspace_picker_opens_via_chord_shows_rows_marks_description_and_refuses_una
             text_of(&rt, "workspace-picker-description"),
             "Main desktop repository"
         );
+        let expected_edit_hint = match platform {
+            Platform::Mac => "⌘E",
+            Platform::Windows | Platform::Linux => "Ctrl+E",
+        };
         assert_eq!(
             text_of(&rt, "workspace-picker-edit-description"),
-            workspace::EDIT_DESCRIPTION
+            format!("{}\n{expected_edit_hint}", workspace::EDIT_DESCRIPTION)
         );
         // Stepping down moves onto `alpha` and updates the Description beneath the rows.
         send_key(&mut rt, Key::Down, Mods::default());
@@ -425,8 +429,8 @@ fn workspace_picker_list_keys_honor_mac_ctrl_n_p_only_on_mac() {
     let (mut rt, mut replies) = on_repository_landing();
     rt.update(|w, _| w.platform = Platform::Mac);
     rt.frame(0.0);
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceList, tx);
     });
     rt.frame(0.0);
     let request = asked(&mut replies)
@@ -684,8 +688,8 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
 fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_cancel() {
     let (mut rt, mut replies) = on_repository_landing();
     let platform = rt.state.platform;
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorktreeList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);
     let resolve_id = asked(&mut replies)
@@ -781,12 +785,22 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     assert!(find(&rt, "worktree-removal-ignored-warning").is_some());
     assert!(text_of(&rt, "worktree-removal-lock").contains("pinned"));
     assert!(text_of(&rt, "worktree-removal-branch").contains("Branch retained"));
-    assert_eq!(text_of(&rt, "worktree-removal-remove"), worktree::REMOVE);
+    let (expected_remove_hint, expected_force_hint) = match platform {
+        Platform::Mac => ("⌘D", "⇧⌘D"),
+        Platform::Windows | Platform::Linux => ("Ctrl+D", "Ctrl+Shift+D"),
+    };
+    assert_eq!(
+        text_of(&rt, "worktree-removal-remove"),
+        format!("{}\n{expected_remove_hint}", worktree::REMOVE)
+    );
     assert_eq!(
         text_of(&rt, "worktree-removal-force"),
-        worktree::FORCE_REMOVE
+        format!("{}\n{expected_force_hint}", worktree::FORCE_REMOVE)
     );
-    assert_eq!(text_of(&rt, "worktree-removal-cancel"), worktree::CANCEL);
+    assert_eq!(
+        text_of(&rt, "worktree-removal-cancel"),
+        format!("{}\nEsc", worktree::CANCEL)
+    );
 
     // Pressing Return on a force-required preview shows the cleanly formatted force-remove refusal and sends nothing.
     send_key(&mut rt, Key::Enter, Mods::default());
@@ -941,8 +955,8 @@ fn worktree_selector_refuses_when_session_open_and_ignores_while_workspace_resol
     let snapshot = fixtures::snapshot(&session, "In progress");
     rt.update(move |w, _| fixtures::open(w, snapshot));
     rt.frame(0.0);
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorktreeList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);
     assert!(find(&rt, "worktree-picker-dialog").is_none());
@@ -954,10 +968,10 @@ fn worktree_selector_refuses_when_session_open_and_ignores_while_workspace_resol
 
     // On Landing while a chosen Workspace is resolving: Choose worktree opens nothing.
     let (mut rt, mut replies) = on_repository_landing();
-    rt.update(|w, _| {
+    rt.update(|w, tx| {
         w.resolution
             .begin_workspace_choice(Workspace::directory(home_dir().join("pending")));
-        let _ = w.run_command(SemanticCommandId::WorktreeList);
+        let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);
     assert!(find(&rt, "worktree-picker-dialog").is_none());
@@ -973,8 +987,8 @@ fn directory_browser_path_up_tree_keys_hidden_toggle_and_esc_back_to_workspace_p
     let parent = home_dir();
 
     // Open Workspace Picker, then press Browse to step into Directory Browser.
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceList, tx);
     });
     rt.frame(0.0);
     let ws_req = asked(&mut replies)
@@ -1041,13 +1055,23 @@ fn directory_browser_path_up_tree_keys_hidden_toggle_and_esc_back_to_workspace_p
         },
     );
 
+    let expected_enter_hint = match rt.state.platform {
+        Platform::Mac => "↩",
+        Platform::Windows | Platform::Linux => "Enter",
+    };
     // Primary button names the focused directory ("Start in work"), and hidden child `.secret` is not shown yet.
-    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in work");
+    assert_eq!(
+        text_of(&rt, "directory-browser-choose"),
+        format!("Start in work\n{expected_enter_hint}")
+    );
     assert_eq!(text_of(&rt, "directory-browser-row-1-name"), "crates");
 
     // From path field, ↓ walks the tree onto `crates` and updates the button label.
     send_key(&mut rt, Key::Down, Mods::default());
-    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in crates");
+    assert_eq!(
+        text_of(&rt, "directory-browser-choose"),
+        format!("Start in crates\n{expected_enter_hint}")
+    );
 
     // Alt+H toggles hidden directories so `.secret` appears in the tree.
     send_key(
@@ -1122,9 +1146,15 @@ fn directory_browser_path_up_tree_keys_hidden_toggle_and_esc_back_to_workspace_p
     // → steps into `work`'s first child, ← walks back up to root `parent`, and ← on root re-roots to `parent`'s parent
     // and immediately syncs `browser_path.text` before any listing arrives (or when cached).
     send_key(&mut rt, Key::Right, Mods::default());
-    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in .secret");
+    assert_eq!(
+        text_of(&rt, "directory-browser-choose"),
+        format!("Start in .secret\n{expected_enter_hint}")
+    );
     send_key(&mut rt, Key::Left, Mods::default());
-    assert_eq!(text_of(&rt, "directory-browser-choose"), "Start in work");
+    assert_eq!(
+        text_of(&rt, "directory-browser-choose"),
+        format!("Start in work\n{expected_enter_hint}")
+    );
     send_key(&mut rt, Key::Left, Mods::default());
     let path_before_up = rt.state.pickers.browser_path.text.clone();
     send_key(&mut rt, Key::Left, Mods::default());
@@ -1240,9 +1270,9 @@ fn unreachable_remote_refuses_opening_pickers_on_the_composer_line() {
     assert!(text_of(&rt, "composer-line").contains("studio is unreachable"));
     assert!(asked(&mut replies).is_empty());
 
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorktreeList);
-        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
+        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse, tx);
     });
     rt.frame(0.0);
     assert!(find(&rt, "worktree-picker-dialog").is_none());
@@ -1272,8 +1302,8 @@ fn unreadable_checkout_state_reads_unavailable_and_is_inert() {
 fn directory_browser_double_press_chooses_directory_and_standalone_esc_returns_to_composer() {
     let (mut rt, mut replies) = on_repository_landing();
     let root = fixtures::workspace();
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse, tx);
     });
     rt.frame(0.0);
     let listing_id = asked(&mut replies)
@@ -1316,8 +1346,8 @@ fn directory_browser_double_press_chooses_directory_and_standalone_esc_returns_t
     )));
 
     // Standalone Escape returns straight to composer (not Workspace Picker).
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse, tx);
     });
     rt.frame(0.0);
     send_key(&mut rt, Key::Escape, Mods::default());
@@ -1393,8 +1423,8 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     rt.frame(0.0);
 
     // Workspace Picker toward Remote: header names Remote, lists Remote's Server, and uses cross-OS workspace_paths.
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceList, tx);
     });
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "workspace-picker-outlook"), "on studio");
@@ -1437,8 +1467,8 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     );
 
     // Directory Browser toward Remote.
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorkspaceBrowse, tx);
     });
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "directory-browser-outlook"), "on studio");
@@ -1448,8 +1478,8 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     )));
 
     // Worktree Selector toward Remote.
-    rt.update(|w, _| {
-        let _ = w.run_command(SemanticCommandId::WorktreeList);
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "worktree-picker-outlook"), "on studio");

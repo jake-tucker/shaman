@@ -11,6 +11,7 @@ use rune::{El, LiveRegion, Tx, col, el, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::{
     client::ClientModel,
+    keys::FocusedSurface,
     notice::{NOT_ONBOARDED, NoticeIdentity, NoticeKind, NoticeSeverity},
     status::StatusRole,
 };
@@ -323,6 +324,13 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .label("Notice")
         .w_full()
         .min_w(0.0)
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::NoticeStrip);
+            } else {
+                window.surface_left_from_view(FocusedSurface::NoticeStrip);
+            }
+        })
         .child(strip)
 }
 

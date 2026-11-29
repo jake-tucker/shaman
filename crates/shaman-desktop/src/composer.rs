@@ -38,11 +38,12 @@ use rune::{Chord, KeyPlatform};
 use rune::{El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, el, row, text, text_input};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
-use shaman_client_model::keys::{ComposerAct, ComposerMode, Moment};
+use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface, Moment};
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
 
 use crate::approval::{APPROVAL_WAY_BACK_KEY, way_back_label, way_back_text};
+use crate::chords::{ListStep, list_step};
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
@@ -172,6 +173,11 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(6.0)
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Main);
+            }
+        })
         .child(line(window, kit))
         .child(boxed)
 }
@@ -339,19 +345,9 @@ pub(crate) fn bare(mods: Mods) -> bool {
 /// The composer's key hook, which Rune runs before its editor sees a key: whether the composer took it.
 pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     window.leave_aside();
-    // Esc never leaves the field and never clears the draft: shuts an open
-    // Subagent Picker first (E10 Esc priority #2), otherwise arms or carries
-    // out an interrupt.
+    // Esc never leaves the field and never clears the draft; E10's priority chain is handled centrally.
     if ev.key == Key::Escape {
-        // Held, it arms or stops nothing more: only a press does.
-        if !tx.key_repeat() {
-            if window.model.subagent_picker().is_open() {
-                window.close_subagent_picker();
-            } else {
-                window.interrupt();
-            }
-        }
-        return true;
+        return window.handle_escape(tx);
     }
     // Any other key disarms the interrupt, and then does what it does.
     window.disarm();
@@ -386,25 +382,27 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let at_end = collapsed && caret == window.composer.text.len();
-    match ev.key {
-        Key::PageUp | Key::PageDown if bare(ev.mods) => {
-            let pages = if ev.key == Key::PageUp { -1 } else { 1 };
-            if let Some(session) = window.model.open().reference() {
-                tx.scroll_page(viewport_key(session), pages);
-            }
-            return true;
+    if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
+        let pages = if ev.key == Key::PageUp { -1 } else { 1 };
+        if let Some(session) = window.model.open().reference() {
+            tx.scroll_page(viewport_key(session), pages);
         }
-        Key::Up if bare(ev.mods) && collapsed && caret == 0 => return window.recall(true),
-        Key::Down if bare(ev.mods) && at_end => {
-            if window.recall(false) {
-                return true;
+        return true;
+    }
+    if let Some(step) = list_step(window.platform, ev) {
+        match step {
+            ListStep::Previous if collapsed && caret == 0 => return window.recall(true),
+            ListStep::Next if at_end => {
+                if window.recall(false) {
+                    return true;
+                }
+                if window.composer.text.is_empty() {
+                    return window.open_subagent_picker();
+                }
+                return false;
             }
-            if window.composer.text.is_empty() {
-                return window.open_subagent_picker();
-            }
-            return false;
+            _ => {}
         }
-        _ => {}
     }
     // Follow latest, once the caret is at the draft's end; before then the chord takes the caret there, as the
     // editor's own.
@@ -478,7 +476,8 @@ impl Window {
     }
 
     /// Esc: the interrupt's first press arms it, where there is anything to stop, and its second carries it out.
-    fn interrupt(&mut self) {
+    /// Arms an interrupt of a working Turn, or carries it out on the second press, or disarms if nothing is working.
+    pub(crate) fn interrupt(&mut self) {
         let now = self.window_moment();
         let act = if self.model.interrupt_armed() {
             ReaderAct::ConfirmInterrupt(now)

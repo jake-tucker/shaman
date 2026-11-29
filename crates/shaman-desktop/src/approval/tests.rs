@@ -266,7 +266,7 @@ fn esc_dismisses_while_arming_restores_composer_with_draft_and_leaves_way_back()
         assert!(
             said_by(&rt, APPROVAL_WAY_BACK_KEY)
                 .unwrap_or_default()
-                .contains(expected_chord),
+                .contains(&expected_chord),
             "{platform:?}: way-back line names {expected_chord}"
         );
         send_primary_i(&mut rt, platform);

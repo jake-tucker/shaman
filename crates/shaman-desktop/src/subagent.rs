@@ -11,8 +11,10 @@
 //!   tree they spawned in, each opened by a press or `Return` and stopped from
 //!   its row or `X` without asking first.
 
-use rune::{Chord, El, Key, KeyEvent, KeyPlatform, ScrollSpec, Tx, col, el, row, text};
+use rune::{Chord, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::chord::Key as ModelKey;
+use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::{
     SubagentBarStanding, SubagentPickerRow, SubagentPickerRowKind,
@@ -20,6 +22,9 @@ use shaman_client_model::subagent_picker::{
 use shaman_client_model::working::working_elapsed;
 use shaman_protocol::SessionReference;
 
+use crate::chords::{
+    ListStep, bare_chord, button_label_with_key, format_chord, list_step, tooltip_with_chord,
+};
 use crate::composer::{bare, keys_of};
 use crate::icons;
 use crate::platform::Platform;
@@ -70,23 +75,6 @@ pub(crate) fn picker_intervention_key(session: &SessionReference) -> String {
         "subagent-picker-row-{}-needs-intervention",
         session.session_id
     )
-}
-
-/// Whether `ev` is a list-up key on `platform`: `↑` everywhere, plus `⌃P` on a
-/// Mac alone.
-pub(crate) fn is_list_up(platform: Platform, ev: &KeyEvent) -> bool {
-    (bare(ev.mods) && ev.key == Key::Up)
-        || (platform == Platform::Mac
-            && Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)))
-}
-
-/// Whether `ev` is a list-down key on `platform`: `↓` everywhere, plus `⌃N` on
-/// a Mac alone. Off macOS `Ctrl+N` begins a new Session and is never a list
-/// key.
-pub(crate) fn is_list_down(platform: Platform, ev: &KeyEvent) -> bool {
-    (bare(ev.mods) && ev.key == Key::Down)
-        || (platform == Platform::Mac
-            && Chord::parse("ctrl+n").is_ok_and(|chord| chord.matches_on(ev, KeyPlatform::Mac)))
 }
 
 /// Whether `ev` is the `X` key that stops a working Subagent in a list (Aside
@@ -187,10 +175,12 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
 
     let mut actions = row().gap(6.0).center_y();
     if bar.has_working_subagents {
+        let down_hint = format_chord(window.platform, bare_chord(ModelKey::Down));
         actions = actions.child(
             Button::new(SUBAGENTS_LABEL)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .label_with(button_label_with_key(SUBAGENTS_LABEL, down_hint))
                 .on_press(|window: &mut Window| {
                     window.open_subagent_picker();
                 })
@@ -211,17 +201,12 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .key(SUBAGENT_BAR_STOP_KEY),
         );
     }
+    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     actions = actions.child(
         Button::new(BACK_LABEL)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .label_with(|font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(text(BACK_LABEL).font(font).color(ink))
-                    .child(text("esc").font(font).color(ink).opacity(0.6))
-            })
+            .label_with(button_label_with_key(BACK_LABEL, esc_hint))
             .on_press(|window: &mut Window| {
                 window.leave_subagent();
             })
@@ -243,36 +228,25 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         .radius(10.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Main);
+            }
+        })
         .on_key_preview(handle_bar_key)
+        .on_key(|_: &mut Window, _, _| false)
         .child(info)
         .child(actions)
 }
 
-/// Key handler for the Subagent bar: `Esc` returns to the parent Session, `↓`
-/// opens the Subagent Picker when any work beneath it, `PageUp`/`PageDown` and
-/// follow-latest scroll the Transcript, and `Tab` stays Rune's to reach the
-/// bar's buttons (`Subagents`, `Stop`, `Back`).
+/// Key handler for the Subagent bar: `↓` (and `⌃N` on a Mac) opens the Subagent Picker when any work beneath it,
+/// `PageUp`/`PageDown` and follow-latest scroll the Transcript, and `Tab` stays Rune's to reach the bar's buttons
+/// (`Subagents`, `Stop`, `Back`). `Esc` is handled centrally by E10's priority chain.
 fn handle_bar_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.reconnect_overlay_open()
-        || window.restart_dialog_open()
-        || window.model.open_approval().is_some()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open()
-    {
+    if window.overlay_open() || window.model.key_surface() != KeySurface::SubagentBar {
         return false;
     }
-    if ev.key == Key::Escape {
-        if !tx.key_repeat() {
-            if window.model.subagent_picker().is_open() {
-                window.close_subagent_picker();
-                window.focus_main_foot(tx);
-            } else {
-                window.leave_subagent();
-            }
-        }
-        return true;
-    }
-    if bare(ev.mods) && ev.key == Key::Down {
+    if list_step(window.platform, ev) == Some(ListStep::Next) {
         return window.open_subagent_picker();
     }
     if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
@@ -325,6 +299,20 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         SUBAGENTS_LABEL
     };
 
+    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+    let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
+    let close_btn = IconButton::new(kit.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Close")
+        .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+            window.close_subagent_picker();
+            window.focus_main_foot(tx);
+        })
+        .build(kit)
+        .key(SUBAGENT_PICKER_CLOSE_KEY)
+        .help(tooltip_with_chord("Close", &esc_hint))
+        .shortcut_hint(esc_hint.clone());
     let header = row()
         .key(SUBAGENT_PICKER_HEADER_KEY)
         .w_full()
@@ -341,18 +329,7 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
                 .color(c.text_faint),
         )
         .child(el().grow(1.0))
-        .child(
-            IconButton::new(kit.glyph.close)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label("Close")
-                .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-                    window.close_subagent_picker();
-                    window.focus_main_foot(tx);
-                })
-                .build(kit)
-                .key(SUBAGENT_PICKER_CLOSE_KEY),
-        );
+        .child(close_btn);
 
     let mut list = col()
         .key("subagent-picker-list")
@@ -370,10 +347,12 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
     let selected_stoppable = selected
         .and_then(|sel| rows.iter().find(|r| r.session == *sel))
         .is_some_and(SubagentPickerRow::stoppable);
+    let up_hint = format_chord(window.platform, bare_chord(ModelKey::Up));
+    let down_hint = format_chord(window.platform, bare_chord(ModelKey::Down));
     let footer_text = if selected_stoppable {
-        "↑↓ move · Return open · X stop · Esc close"
+        format!("{up_hint}{down_hint} move · {enter_hint} open · X stop · {esc_hint} close")
     } else {
-        "↑↓ move · Return open · Esc close"
+        format!("{up_hint}{down_hint} move · {enter_hint} open · {esc_hint} close")
     };
     let footer = row()
         .key(SUBAGENT_PICKER_FOOTER_KEY)
@@ -396,6 +375,7 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
             .fill(c.layer_01)
             .border(1.0, c.border_base)
             .on_key_preview(handle_picker_key)
+            .on_key(|_: &mut Window, _, _| false)
             .child(header)
             .child(list)
             .child(footer),
@@ -594,6 +574,7 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             })
             .build(kit)
             .key(picker_stop_key(&entry.session))
+            .help(tooltip_with_chord(STOP_LABEL, "X"))
             .preserve_focus_on_press(true);
         container = container.child(stop_btn);
     }
@@ -605,27 +586,11 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
 /// `⌃N`/`⌃P` on a Mac alone), `Return` opens, `X` stops immediately without
 /// asking first, and `Esc` shuts and returns focus to the composer or bar.
 fn handle_picker_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !window.model.subagent_picker().is_open()
-        || window.reconnect_overlay_open()
-        || window.restart_dialog_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open()
-    {
+    if window.overlay_open() || window.model.key_surface() != KeySurface::SubagentPicker {
         return false;
     }
-    if ev.key == Key::Escape {
-        if !tx.key_repeat() {
-            window.close_subagent_picker();
-            window.focus_main_foot(tx);
-        }
-        return true;
-    }
-    if is_list_up(window.platform, ev) {
-        window.model.move_subagent_picker(-1);
-        return true;
-    }
-    if is_list_down(window.platform, ev) {
-        window.model.move_subagent_picker(1);
+    if let Some(step) = list_step(window.platform, ev) {
+        window.model.move_subagent_picker(step.delta());
         return true;
     }
     if bare(ev.mods) && ev.key == Key::Enter {
@@ -739,6 +704,9 @@ impl Window {
     /// the standing Approval panel, the Subagent bar, or the composer.
     pub(crate) fn focus_main_foot(&mut self, tx: &mut Tx) {
         self.leave_aside();
+        self.queue.focused = false;
+        self.sidebar.search.focused = false;
+        self.set_model_focus(FocusedSurface::Main);
         if self.reconnect_overlay_open() {
             return;
         }
@@ -752,5 +720,6 @@ impl Window {
             self.composer.focused = true;
             tx.focus_when_shown("composer", false);
         }
+        self.synced_surface = Some(self.model.key_surface());
     }
 }

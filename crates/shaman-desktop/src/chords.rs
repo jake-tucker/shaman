@@ -1,20 +1,46 @@
-//! The chords a window reaches Semantic Commands by. The model's command catalog declares each command's window chord
-//! beside its terminal binding (`SemanticCommandDescriptor::window`), so the catalog is the one table of them: the
-//! window turns each into Rune's chord and lets Rune match the keys pressed against it, as Rune matches any chord on
-//! each platform's keyboard. What a command matched does is the window's ([`Window::run_command`]); a command the
-//! window cannot carry out yet takes no key, which goes on to whatever else takes it.
+//! The chords a window reaches Semantic Commands by, the one formatter that says any key in the platform's own form,
+//! the shared list-navigation keys, and the window's Esc priority chain (spec E10).
+//!
+//! The model's command catalog declares each command's window chord beside its terminal binding
+//! (`SemanticCommandDescriptor::window`), so the catalog is the one table of them: the window turns each into Rune's
+//! chord and lets Rune match the keys pressed against it, as Rune matches any chord on each platform's keyboard.
+//!
+//! A key is resolved to a command from the surface the model names (`ClientModel::key_surface`). Commands whose
+//! surfaces are not built yet do nothing.
 
-use rune::{ChordKey, ChordMod, KeyEvent};
+use rune::{ChordKey, ChordMod, Color, El, Key as RuneKey, KeyEvent, TextStyle, Tx, row, text};
 use shaman_client_model::chord::{self, Chord, Key, Modifiers};
-use shaman_client_model::commands::{SemanticCommandId, window_chords};
+use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
+use shaman_client_model::commands::{SemanticCommandId, descriptor, window_chords};
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
+use shaman_client_model::entrance::{ClientEvent, ReaderAct};
+use shaman_client_model::keys::KeySurface;
 
+use crate::composer::{bare, keys_of};
 use crate::platform::Platform;
+use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
+/// Direction of a single list-navigation key step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ListStep {
+    Previous,
+    Next,
+}
+
+impl ListStep {
+    /// Signed index delta (`-1` for previous, `+1` for next).
+    pub(crate) const fn delta(self) -> isize {
+        match self {
+            Self::Previous => -1,
+            Self::Next => 1,
+        }
+    }
+}
+
 /// The platform the catalog resolves a chord for.
-fn chord_platform(platform: Platform) -> chord::Platform {
+pub(crate) fn chord_platform(platform: Platform) -> chord::Platform {
     match platform {
         Platform::Mac => chord::Platform::MacOs,
         Platform::Windows => chord::Platform::Windows,
@@ -23,7 +49,7 @@ fn chord_platform(platform: Platform) -> chord::Platform {
 }
 
 /// The catalog's `chord` as Rune writes it.
-fn rune_chord(chord: Chord) -> rune::Chord {
+pub(crate) fn rune_chord(chord: Chord) -> rune::Chord {
     let key = match chord.key {
         Key::Char(character) => ChordKey::Char(character),
         Key::Enter => ChordKey::Enter,
@@ -55,24 +81,266 @@ fn rune_chord(chord: Chord) -> rune::Chord {
     })
 }
 
+/// A bare key with no modifiers (`Esc`, `Enter`, `↓`).
+pub(crate) const fn bare_chord(key: Key) -> Chord {
+    Chord::new(key, Modifiers::NONE)
+}
+
+/// The ONE formatter for keys and chords in the desktop app, in `platform`'s own form (`⌘B` on macOS, `Ctrl+B` on
+/// Windows and Linux). Bare `Esc` is written `"Esc"` on every platform rather than the macOS glyph so buttons,
+/// tooltips and dialog feet stay legible.
+pub(crate) fn format_chord(platform: Platform, chord: Chord) -> String {
+    if chord == bare_chord(Key::Esc) {
+        return "Esc".to_owned();
+    }
+    rune_chord(chord).label_on(keys_of(platform))
+}
+
+/// The window chord declared in the shared catalog for `id`, formatted for `platform`, where `id` has one on
+/// `platform`.
+pub(crate) fn command_label(platform: Platform, id: SemanticCommandId) -> Option<String> {
+    descriptor(id)
+        .window?
+        .on(chord_platform(platform))
+        .map(|chord| format_chord(platform, chord))
+}
+
+/// Formats an icon button's tooltip with its label and platform-formatted key (`"Show aside  ⇧⌘B"`).
+pub(crate) fn tooltip_with_chord(label: &str, chord: &str) -> String {
+    format!("{label}  {chord}")
+}
+
+/// Builds the custom label row for a button that prints its key faintly beside its name.
+pub(crate) fn button_label_with_key(
+    label: impl Into<String>,
+    key_hint: impl Into<String>,
+) -> impl FnOnce(TextStyle, Color) -> El {
+    let label = label.into();
+    let key_hint = key_hint.into();
+    move |font, ink| {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(text(label).font(font).color(ink))
+            .child(text(key_hint).font(font).color(ink).opacity(0.6))
+    }
+}
+
+/// The accelerator string passed to Rune's `SplitView::sidebar_toggle`, anchored to the catalog's
+/// `SemanticCommandId::SidebarToggle` chord (`mod+b`, which Rune's `IconButton::shortcut` formats as `⌘B` on macOS
+/// and `Ctrl+B` on Windows and Linux).
+pub(crate) fn sidebar_toggle_shortcut_spec() -> &'static str {
+    let platform = chord_platform(Platform::current());
+    let chord = descriptor(SemanticCommandId::SidebarToggle)
+        .window
+        .and_then(|window| window.on(platform));
+    match chord {
+        Some(chord) if chord == Chord::primary('b').on(platform) => "mod+b",
+        _ => {
+            unreachable!("SidebarToggle catalog chord changed; update sidebar_toggle_shortcut_spec")
+        }
+    }
+}
+
+/// Whether `ev` matches `chord` on `platform`.
+pub(crate) fn matches(platform: Platform, ev: &KeyEvent, chord: Chord) -> bool {
+    rune_chord(chord).matches_on(ev, keys_of(platform))
+}
+
+/// Whether `ev` matches `chord` on `platform` using physical-key matching (needed for Option/Alt chords on macOS such
+/// as `⌥H`, which produce composed characters in `Key::Text`).
+pub(crate) fn matches_tx(platform: Platform, ev: &KeyEvent, tx: &Tx, chord: Chord) -> bool {
+    rune_chord(chord).matches_tx_on(ev, tx, keys_of(platform))
+}
+
+/// Whether `ev` is a list-navigation key on `platform`: `↑` and `↓` on every platform, plus `⌃P` and `⌃N` on macOS
+/// alone. Off macOS `Ctrl+N` begins a new Session and is never a list key.
+pub(crate) fn list_step(platform: Platform, ev: &KeyEvent) -> Option<ListStep> {
+    if bare(ev.mods) {
+        match ev.key {
+            RuneKey::Up => return Some(ListStep::Previous),
+            RuneKey::Down => return Some(ListStep::Next),
+            _ => {}
+        }
+    }
+    if platform == Platform::Mac {
+        if matches(platform, ev, Chord::new(Key::Char('p'), Modifiers::CONTROL)) {
+            return Some(ListStep::Previous);
+        }
+        if matches(platform, ev, Chord::new(Key::Char('n'), Modifiers::CONTROL)) {
+            return Some(ListStep::Next);
+        }
+    }
+    None
+}
+
+/// Whether `ev` presses macOS's quit or close-window chord (`⌘Q` or `⌘W`, both of which quit the app). Off macOS
+/// there is no quit or close chord: `Ctrl+Q` and `Ctrl+W` never quit.
+pub(crate) fn is_mac_quit_or_close(platform: Platform, ev: &KeyEvent) -> bool {
+    if platform != Platform::Mac {
+        return false;
+    }
+    let quit_chord = descriptor(SemanticCommandId::ApplicationExit)
+        .window
+        .and_then(|window| window.on(chord::Platform::MacOs));
+    quit_chord.is_some_and(|chord| matches(platform, ev, chord))
+        || matches(platform, ev, Chord::primary('w'))
+}
+
 /// The command `ev` presses on `platform`, as the catalog declares its window chord, where it presses one.
 pub(crate) fn pressed(platform: Platform, ev: &KeyEvent) -> Option<SemanticCommandId> {
-    let keys = crate::composer::keys_of(platform);
+    let keys = keys_of(platform);
     window_chords(chord_platform(platform))
         .find(|(_, chord)| rune_chord(*chord).matches_on(ev, keys))
         .map(|(id, _)| id)
 }
 
 impl Window {
-    /// Carries out the command `id`, which a chord pressed: answers whether the window carries it out, which a command
-    /// of a surface not yet drawn here it does not.
-    pub(crate) fn run_command(&mut self, id: SemanticCommandId) -> bool {
-        match id {
-            SemanticCommandId::SessionNew => {
-                self.new_session();
+    /// Whether any desktop menu (Sidebar scope selector, Sidebar row menu, or Workspace Picker row menu) is open.
+    pub(crate) fn has_open_menu(&self) -> bool {
+        self.sidebar.choosing_scope
+            || self.sidebar.menu.is_some()
+            || self.pickers.workspace_menu.is_some()
+    }
+
+    /// App-level fallback key handler (`AppSpec::on_key`): handles macOS `⌘Q` and `⌘W` everywhere (including under
+    /// dialogs, the Diff Sheet, the Restart dialog, the reconnect overlay, and whole-window states), and handles
+    /// attached window chords and Esc even when no element holds Rune focus.
+    pub(crate) fn handle_app_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.resolve_key(ev, tx)
+    }
+
+    /// Window-root `on_key_preview`: runs outermost-first before focused fields and stops at any modal's edge (exact
+    /// reach E10 gives window chords). Resolves macOS quit/close, E10's Esc chain (steps 2–6), and every catalog
+    /// window chord from the surface the model names.
+    pub(crate) fn resolve_window_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.resolve_key(ev, tx)
+    }
+
+    /// Shared key resolver for both window preview and app-level fallback.
+    fn resolve_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_mac_quit_or_close(self.platform, ev) {
+            if !tx.key_repeat() {
+                self.quit(tx);
+            }
+            return true;
+        }
+        if !matches!(self.server, ServerStanding::Attached)
+            || self.overlay_open()
+            || self.has_open_menu()
+            || !self.model.key_surface().takes_window_chords()
+        {
+            return false;
+        }
+        if ev.key == RuneKey::Escape {
+            return self.handle_escape(tx);
+        }
+        pressed(self.platform, ev).is_some_and(|id| self.run_command(id, tx))
+    }
+
+    /// Carries out E10's six-step Esc priority chain from the surface the model names (`ClientModel::key_surface`):
+    /// 1. Topmost overlay (menu, dialog, Diff Sheet, viewer, settings view) — handled inside the modal itself.
+    /// 2. Open completion list or Subagent Picker.
+    /// 3. Return keys to the composer from the queue, Transcript, Sidebar (after clearing a search query), or Aside.
+    /// 4. Dismiss a standing Intervention.
+    /// 5. Leave a Subagent's Session.
+    /// 6. Arm / confirm the interrupt of a working Turn.
+    ///
+    /// Never clears a draft, never leaves the composer's field, never dismisses a Notice, and never repeats when held.
+    pub(crate) fn handle_escape(&mut self, tx: &mut Tx) -> bool {
+        if tx.key_repeat() {
+            return true;
+        }
+        match self.model.key_surface() {
+            KeySurface::DirectoryBrowser
+            | KeySurface::WorktreePicker
+            | KeySurface::WorkspacePicker
+            | KeySurface::DiffSheet => false,
+            KeySurface::SubagentPicker => {
+                self.close_subagent_picker();
+                self.focus_main_foot(tx);
                 true
             }
-            SemanticCommandId::ApprovalOpen => self.open_or_cycle_intervention(),
+            KeySurface::QueuedPrompts => {
+                self.queue.focused = false;
+                self.apply_and_reply(ClientEvent::Reader(ReaderAct::CloseComposerMode));
+                self.focus_main_foot(tx);
+                true
+            }
+            KeySurface::Transcript => {
+                self.focus_main_foot(tx);
+                true
+            }
+            KeySurface::Sidebar => {
+                if !self.sidebar.search.text.is_empty() {
+                    self.sidebar.search.text.clear();
+                    self.sidebar.search.set_caret(0);
+                    self.sidebar.search.focused = true;
+                    self.seed_sidebar_highlight();
+                } else {
+                    self.panes.sidebar.end_peek();
+                    self.sidebar.search.focused = false;
+                    self.focus_main_foot(tx);
+                }
+                true
+            }
+            KeySurface::Aside => {
+                self.focus_main_foot(tx);
+                true
+            }
+            KeySurface::NoticeStrip => true,
+            KeySurface::Intervention => {
+                self.dismiss_approval();
+                self.focus_main_foot(tx);
+                true
+            }
+            KeySurface::SubagentBar => {
+                self.leave_subagent();
+                self.focus_main_foot(tx);
+                true
+            }
+            KeySurface::Composer => {
+                self.interrupt();
+                true
+            }
+        }
+    }
+
+    /// Carries out the command `id`, which a chord or button pressed: answers whether the window carries it out. A
+    /// command whose surface is not built yet does nothing and returns `false`.
+    pub(crate) fn run_command(&mut self, id: SemanticCommandId, tx: &mut Tx) -> bool {
+        match id {
+            SemanticCommandId::SidebarToggle => {
+                self.toggle_sidebar(tx);
+                true
+            }
+            SemanticCommandId::AsideToggle => {
+                self.toggle_aside(tx);
+                true
+            }
+            SemanticCommandId::SessionNew => {
+                self.panes.sidebar.end_peek();
+                self.new_session();
+                self.focus_main_foot(tx);
+                true
+            }
+            SemanticCommandId::SessionList => {
+                self.switch_session(tx);
+                true
+            }
+            SemanticCommandId::ApprovalOpen => {
+                if self.open_or_cycle_intervention() {
+                    true
+                } else if let CommandAvailability::Unavailable(reason) = self
+                    .model
+                    .command_availability(id, &AvailabilityContext::for_desktop())
+                {
+                    self.model.say(reason);
+                    true
+                } else {
+                    false
+                }
+            }
             SemanticCommandId::WorkspaceList => {
                 self.open_workspace_picker();
                 true
@@ -99,68 +367,27 @@ impl Window {
                 self.open_restart_dialog();
                 true
             }
+            SemanticCommandId::RemoteRetry => match self
+                .model
+                .command_availability(id, &AvailabilityContext::for_desktop())
+            {
+                CommandAvailability::Available => {
+                    self.retry_unreachable_origin(self.model.outlook().clone());
+                    true
+                }
+                CommandAvailability::Unavailable(reason) => {
+                    self.model.say(reason);
+                    true
+                }
+            },
+            SemanticCommandId::ApplicationExit => {
+                self.quit(tx);
+                true
+            }
             _ => false,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use rune::Mods;
-
-    use super::*;
-
-    fn held(platform: Platform) -> Mods {
-        match platform {
-            Platform::Mac => Mods {
-                cmd: true,
-                ..Mods::default()
-            },
-            Platform::Windows | Platform::Linux => Mods {
-                ctrl: true,
-                ..Mods::default()
-            },
-        }
-    }
-
-    #[test]
-    fn the_catalogs_window_chords_match_each_platforms_primary_modifier() {
-        for platform in Platform::ALL {
-            for (ch, expected) in [
-                ('n', SemanticCommandId::SessionNew),
-                ('o', SemanticCommandId::WorkspaceList),
-            ] {
-                let ev = KeyEvent {
-                    key: rune::Key::Command(ch),
-                    mods: held(platform),
-                };
-                assert_eq!(pressed(platform, &ev), Some(expected), "{platform:?}: {ch}");
-                let bare = KeyEvent {
-                    key: rune::Key::Text(ch.to_string()),
-                    mods: Mods::default(),
-                };
-                assert_eq!(pressed(platform, &bare), None, "{platform:?}: {ch} alone");
-            }
-        }
-    }
-
-    #[test]
-    fn the_catalogs_chord_for_intervention_is_pressed_by_each_platforms_primary_modifier_and_i() {
-        for platform in Platform::ALL {
-            let ev = KeyEvent {
-                key: rune::Key::Command('i'),
-                mods: held(platform),
-            };
-            assert_eq!(
-                pressed(platform, &ev),
-                Some(SemanticCommandId::ApprovalOpen),
-                "{platform:?}"
-            );
-            let bare = KeyEvent {
-                key: rune::Key::Text("i".to_owned()),
-                mods: Mods::default(),
-            };
-            assert_eq!(pressed(platform, &bare), None, "{platform:?}: i alone");
-        }
-    }
-}
+mod tests;

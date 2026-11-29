@@ -14,12 +14,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rune::{Chord, El, Key, KeyEvent, KeyPlatform, ScrollSpec, Tx, col, el, icon, rich, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, rich, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff as RuneFileDiff};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
     Spinner,
 };
+use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::file_diffs::{
     COULD_NOT_LOAD_DIFF, DiffLayout, FileChangeDiffReading, FileDiffSlot, TOO_LARGE_TO_SHOW,
@@ -31,7 +32,7 @@ use shaman_client_model::transcript::{
 };
 use shaman_protocol::{Activity, ActivityId, ActivityStatus, FileDiffSummary, SessionReference};
 
-use crate::platform::Platform;
+use crate::chords::{bare_chord, format_chord, list_step, tooltip_with_chord};
 use crate::theme::{self, Styles};
 use crate::transcript;
 use crate::window::Window;
@@ -613,13 +614,16 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
         .build(k)
         .key(DIFF_SHEET_LAYOUT_KEY);
 
+    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     let dismiss_button = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .label("Close diff sheet")
         .on_press(Window::close_diff_sheet)
         .build(k)
-        .key(DIFF_SHEET_CLOSE_KEY);
+        .key(DIFF_SHEET_CLOSE_KEY)
+        .help(tooltip_with_chord("Close diff sheet", &esc_hint))
+        .shortcut_hint(esc_hint);
 
     let header = row()
         .key("diff-sheet-header")
@@ -792,41 +796,16 @@ fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Pa
         .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
         .scroll(ScrollSpec::default())
         .on_key(|window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
-            let delta = list_step_delta(window.platform, event);
-            if delta != 0 {
-                window.step_diff_sheet(delta);
-                if let Some(sheet) = window.model.diff_sheet() {
-                    tx.scroll_into_view_in(DIFF_SHEET_LIST_KEY, side_item_key(sheet.selected));
-                }
-                true
-            } else {
-                false
+            let Some(step) = list_step(window.platform, event) else {
+                return false;
+            };
+            window.step_diff_sheet(step.delta() as i32);
+            if let Some(sheet) = window.model.diff_sheet() {
+                tx.scroll_into_view_in(DIFF_SHEET_LIST_KEY, side_item_key(sheet.selected));
             }
+            true
         })
         .child(items)
-}
-
-/// Maps a keyboard event on the Diff Sheet's side list to a step delta (`-1`, `+1`, or `0`).
-/// `Up`/`Down` step on every platform; `Ctrl+P`/`Ctrl+N` step on macOS only.
-fn list_step_delta(platform: Platform, event: &KeyEvent) -> i32 {
-    let mods = event.mods;
-    let bare = !(mods.shift || mods.alt || mods.ctrl || mods.cmd || mods.logo);
-    if bare {
-        match event.key {
-            Key::Down => return 1,
-            Key::Up => return -1,
-            _ => {}
-        }
-    }
-    if platform == Platform::Mac {
-        if Chord::parse("ctrl+n").is_ok_and(|chord| chord.matches_on(event, KeyPlatform::Mac)) {
-            return 1;
-        }
-        if Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(event, KeyPlatform::Mac)) {
-            return -1;
-        }
-    }
-    0
 }
 
 /// The content pane on the right of the Diff Sheet, returning the element and whether it holds a live
