@@ -278,3 +278,54 @@ async fn a_fetch_no_longer_awaited_is_stopped() {
         vec![&kept]
     );
 }
+
+/// A promotion the Server refuses says why on the composer line: a
+/// compaction running in the client model's own words, and a refusal its
+/// admission as a steer would give in the Server's, as a refused admission
+/// is said. Asked through the operation the runtime runs for "Steer now",
+/// against a Server answering with the refusal.
+#[tokio::test]
+async fn a_refused_promotion_says_why() {
+    use shaman_client::testing::{Answering, refusal};
+    let said = |code| async move {
+        let commands = SessionCommands::new(
+            Answering::new(move |_| async move {
+                Ok(refusal(
+                    http::StatusCode::CONFLICT,
+                    &SessionError {
+                        code,
+                        message: "Claude does not support Skill Invocations for Steer Prompts; \
+                                  queue this Prompt instead"
+                            .to_owned(),
+                        unreachable: None,
+                    },
+                ))
+            }),
+            shaman_client::SessionCommandTimings {
+                initial_recovery_backoff: std::time::Duration::from_millis(1),
+                max_recovery_backoff: std::time::Duration::from_millis(1),
+                attachment_fetch_timeout: std::time::Duration::from_secs(5),
+            },
+        );
+        let session_id = SessionId::new();
+        let promoted = super::SessionOperation::PromotePrompt {
+            session_id,
+            prompt_id: shaman_protocol::PromptId::new(),
+        }
+        .run(commands, SessionReference::new(Outlook::Local, session_id))
+        .await;
+        match promoted {
+            SubmissionResult::OperationFailed { error, .. } => error,
+            _ => panic!("a refused promotion is a failure"),
+        }
+    };
+    assert_eq!(
+        said(SessionErrorCode::CompactionInProgress).await,
+        "A compaction is running and takes no steer; the prompt stays queued"
+    );
+    assert!(
+        said(SessionErrorCode::InvalidSkillInvocation)
+            .await
+            .contains("queue this Prompt instead")
+    );
+}
