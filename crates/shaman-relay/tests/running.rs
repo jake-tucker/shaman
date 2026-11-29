@@ -18,14 +18,20 @@ use shaman_relay::{
     Admission, AdmissionRule, Identity, RelayConfig, SCRIPTED_VERIFICATION_URI, ScriptedProvider,
     TlsFiles,
 };
-use shaman_relay_protocol::{Account, Bytes, RelayMessage, SPOKEN, ServerMessage, proof_message};
+use shaman_relay_protocol::{
+    Account, Bytes, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, fingerprint,
+    proof_message,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
     net::TcpStream,
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 /// How long a wait for what a test expects may take before the test calls it
 /// a failure; every wait returns the moment it arrives.
@@ -178,11 +184,27 @@ struct Client<S> {
     socket: WebSocketStream<S>,
 }
 
-/// Opens a WebSocket to the Relay at `address` over HTTPS, trusting what
-/// `trusting` trusts: the connection, or why it could not be made.
+/// The request that opens a WebSocket to the Relay at `url`, naming the
+/// fingerprint of `key` as a Server does.
+fn naming(
+    url: String,
+    key: &KeyPair,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert(
+        SERVER_FINGERPRINT_HEADER,
+        fingerprint(&key.subject_public_key_info()).parse().unwrap(),
+    );
+    request
+}
+
+/// Opens a WebSocket to the Relay at `address` over HTTPS as the Server whose
+/// identity key is `key`, trusting what `trusting` trusts: the connection, or
+/// why it could not be made.
 async fn connect_over_https(
     address: SocketAddr,
     trusting: &TlsConnector,
+    key: &KeyPair,
 ) -> Result<Client<TlsStream<TcpStream>>, String> {
     let stream = TcpStream::connect(address)
         .await
@@ -199,7 +221,7 @@ async fn connect_over_https(
     .map_err(|error| error.to_string())?;
     let (socket, _) = timeout(
         DEADLINE,
-        tokio_tungstenite::client_async(format!("wss://{address}/connect"), stream),
+        tokio_tungstenite::client_async(naming(format!("wss://{address}/connect"), key), stream),
     )
     .await
     .expect("the Relay answers in time")
@@ -492,14 +514,16 @@ async fn the_relay_runs_on_its_configuration_its_flags_overriding_it_and_its_com
         database.exists(),
         "the Relay keeps its records where its file says"
     );
-    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/connect"))
-        .await
-        .expect("open a WebSocket to the Relay");
+    let key = KeyPair::generate().unwrap();
+    let (mut client, _) =
+        tokio_tungstenite::connect_async(naming(format!("ws://{address}/connect"), &key))
+            .await
+            .expect("open a WebSocket to the Relay");
     client
         .send(Message::Text(
             serde_json::to_string(&ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
-                key: Bytes(KeyPair::generate().unwrap().subject_public_key_info()),
+                key: Bytes(key.subject_public_key_info()),
             })
             .unwrap()
             .into(),
@@ -573,15 +597,20 @@ async fn the_relay_binary_serves_https_from_its_certificate_files() {
     assert!(files.certificate_chain().starts_with(directory.path()));
     let (mut relay, address) = ready(binary(&[os("run"), os("--config"), path.as_os_str()])).await;
 
-    let mut client = connect_over_https(address, &minted.trusted_by())
+    let key = KeyPair::generate().unwrap();
+    let mut client = connect_over_https(address, &minted.trusted_by(), &key)
         .await
         .expect("reach the Relay over HTTPS, trusting the authority that issued its certificate");
-    let (_, relay_named) = client.challenged(&KeyPair::generate().unwrap()).await;
+    let (_, relay_named) = client.challenged(&key).await;
     assert_eq!(relay_named, PUBLIC_ADDRESS);
     assert!(
-        connect_over_https(address, &Minted::new("Another authority").trusted_by())
-            .await
-            .is_err(),
+        connect_over_https(
+            address,
+            &Minted::new("Another authority").trusted_by(),
+            &KeyPair::generate().unwrap()
+        )
+        .await
+        .is_err(),
         "a client that trusts another authority is refused the Relay's certificate"
     );
     assert!(
@@ -786,7 +815,10 @@ async fn connections_that_never_handshake_are_taken_a_few_at_a_time_and_a_server
         silent.push(TcpStream::connect(address).await.unwrap());
     }
     let trusted = minted.trusted_by();
-    let server = tokio::spawn(async move { connect_over_https(address, &trusted).await });
+    let key = Arc::new(KeyPair::generate().unwrap());
+    let connecting = key.clone();
+    let server =
+        tokio::spawn(async move { connect_over_https(address, &trusted, &connecting).await });
 
     // Each is given up on once its handshake runs out of time, but the Relay
     // takes on no more of them than it handshakes at once: half a timeout
@@ -818,7 +850,7 @@ async fn connections_that_never_handshake_are_taken_a_few_at_a_time_and_a_server
         .expect("the Server is served once the connections ahead of it give way")
         .unwrap()
         .expect("reach the Relay over HTTPS");
-    let (_, relay_named) = server.challenged(&KeyPair::generate().unwrap()).await;
+    let (_, relay_named) = server.challenged(&key).await;
     assert_eq!(relay_named, PUBLIC_ADDRESS);
     relay.shutdown().await.unwrap();
 }
@@ -847,12 +879,12 @@ async fn a_relay_serving_https_holding_as_many_connections_as_it_may_lets_more_g
     let trusted = minted.trusted_by();
     let key = KeyPair::generate().unwrap();
 
-    let mut held = connect_over_https(address, &trusted)
+    let mut held = connect_over_https(address, &trusted, &key)
         .await
         .expect("reach the Relay over HTTPS");
     for _ in 0..3 {
         assert!(
-            connect_over_https(address, &trusted).await.is_err(),
+            connect_over_https(address, &trusted, &key).await.is_err(),
             "a connection past the cap is let go as it comes"
         );
     }
@@ -866,7 +898,7 @@ async fn a_relay_serving_https_holding_as_many_connections_as_it_may_lets_more_g
     drop(held);
     let mut next = timeout(DEADLINE, async {
         loop {
-            if let Ok(next) = connect_over_https(address, &trusted).await {
+            if let Ok(next) = connect_over_https(address, &trusted, &key).await {
                 return next;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -987,7 +1019,7 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
     let address = relay.address();
 
     let key = KeyPair::generate().unwrap();
-    let mut before = connect_over_https(address, &first.trusted_by())
+    let mut before = connect_over_https(address, &first.trusted_by(), &key)
         .await
         .expect("reach the Relay over HTTPS");
     assert_eq!(
@@ -1015,7 +1047,7 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
     std::fs::write(files.certificate_chain(), &renewed.chain).unwrap();
     std::fs::write(files.private_key(), &renewed.key).unwrap();
     timeout(DEADLINE, async {
-        while connect_over_https(address, &renewed.trusted_by())
+        while connect_over_https(address, &renewed.trusted_by(), &key)
             .await
             .is_err()
         {
@@ -1025,7 +1057,7 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
     .await
     .expect("the Relay serves the renewed certificate without restarting");
     assert!(
-        connect_over_https(address, &first.trusted_by())
+        connect_over_https(address, &first.trusted_by(), &key)
             .await
             .is_err(),
         "a new connection is served the renewed certificate alone"
@@ -1052,7 +1084,7 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
     // had until they are whole again.
     std::fs::write(files.certificate_chain(), "-----BEGIN CERTIFICATE-----\n").unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut after = connect_over_https(address, &renewed.trusted_by())
+    let mut after = connect_over_https(address, &renewed.trusted_by(), &key)
         .await
         .expect("the Relay goes on serving the certificate it had");
     assert_eq!(

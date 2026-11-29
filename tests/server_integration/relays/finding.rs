@@ -20,7 +20,7 @@ use super::{
     RelaySocket, TestRelay, TestServer, error_code, greet, heard, relay_timings, scripted_relay,
     tell,
 };
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{PROGRESS_DEADLINE, relay_voice};
 
 impl TestServer {
     /// What the Relay at `address` answers this Server asking which machines
@@ -322,11 +322,12 @@ async fn as_a_relay_from_before_the_list(relay: &TestRelay) {
     tokio::spawn(async move {
         while let Ok((server, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let Ok(server) = tokio_tungstenite::accept_async(server).await else {
+                let Some((server, named)) = relay_voice::accept_naming(server).await else {
                     return;
                 };
                 let Ok((upstream, _)) =
-                    tokio_tungstenite::connect_async(format!("ws://{target}/connect")).await
+                    tokio_tungstenite::connect_async(relay_voice::naming(target, named.as_deref()))
+                        .await
                 else {
                     return;
                 };

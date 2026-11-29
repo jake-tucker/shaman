@@ -21,10 +21,14 @@ use shaman_relay::{
     SCRIPTED_VERIFICATION_URI, ScriptedProvider, Store,
 };
 use shaman_relay_protocol::{
-    Account, Bytes, Cap, Refusal, RelayMessage, SPOKEN, ServerMessage, proof_message,
+    Account, Bytes, Cap, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
+    proof_message,
 };
 use tokio::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 /// How long a wait for what a test expects may take before the test calls it
 /// a failure; every wait returns the moment it arrives.
@@ -308,15 +312,19 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(relay: &Relay) -> Self {
-        let address = relay.running.address();
-        let (socket, _) = timeout(
-            DEADLINE,
-            tokio_tungstenite::connect_async(format!("ws://{address}/connect")),
-        )
-        .await
-        .expect("the Relay answers in time")
-        .expect("open a WebSocket to the Relay");
+    /// Connects as the Server whose identity key is `key`, naming its
+    /// fingerprint as a Server does.
+    async fn connect(relay: &Relay, key: &KeyPair) -> Self {
+        let mut request = format!("ws://{}/connect", relay.running.address())
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(SERVER_FINGERPRINT_HEADER, fingerprint(key).parse().unwrap());
+        let (socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+            .await
+            .expect("the Relay answers in time")
+            .expect("open a WebSocket to the Relay");
         Self { socket }
     }
 
@@ -388,7 +396,7 @@ impl Client {
 
     /// The Login `key` holds, as a connection proving it is told.
     async fn login_of(relay: &Relay, key: &KeyPair) -> Option<Account> {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         match client.prove(key).await {
             RelayMessage::Proven { login } => login,
             other => panic!("the Relay answers a proof, not {other:?}"),
@@ -398,7 +406,7 @@ impl Client {
     /// Proves `key`, whose Login stands, on a connection that then stands
     /// idle on it.
     async fn proven(relay: &Relay, key: &KeyPair) -> Self {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { login: Some(_) }
@@ -428,7 +436,7 @@ impl Client {
         hostname: &str,
     ) -> RelayMessage {
         let (subject, username) = who;
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { .. }
@@ -469,7 +477,7 @@ impl Client {
     /// Proves `key` and asks to be joined to the Server whose identity key
     /// is `server`, without hearing the answer.
     async fn ask_to_join(relay: &Relay, key: &KeyPair, server: &KeyPair) -> Self {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         client.prove(key).await;
         client
             .say(&ServerMessage::Join {
@@ -491,7 +499,7 @@ impl Client {
     /// Takes up the join named `join` as `key`, on a connection of its own:
     /// what the Relay answers.
     async fn take_up(relay: &Relay, key: &KeyPair, join: Bytes) -> (Self, RelayMessage) {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         client.prove(key).await;
         client.say(&ServerMessage::Accept { join }).await;
         let answer = client.hear().await;
@@ -792,7 +800,7 @@ async fn a_removed_login_is_refused_from_the_moment_it_is_removed() {
         "a join asked before the removal is taken up by nobody"
     );
     assert_eq!(refusal(&asking.hear().await), Some(&Refusal::UnknownServer));
-    let mut again = Client::connect(&relay).await;
+    let mut again = Client::connect(&relay, &workstation).await;
     assert_eq!(
         again.prove(&workstation).await,
         RelayMessage::Proven { login: None }
@@ -1449,7 +1457,7 @@ async fn a_login_removed_is_gone_from_the_list_and_refused_it_from_the_moment_it
         other => panic!("a list, not {other:?}"),
     };
 
-    let mut asking = Client::connect(&relay).await;
+    let mut asking = Client::connect(&relay, &asker).await;
     assert!(matches!(
         asking.prove(&asker).await,
         RelayMessage::Proven { login: Some(_) }

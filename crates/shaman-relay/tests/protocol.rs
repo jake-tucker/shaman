@@ -22,7 +22,8 @@ use shaman_relay::{
     TrustedProxy, Undecided,
 };
 use shaman_relay_protocol::{
-    Account, Bytes, Cap, Refusal, RelayMessage, SPOKEN, ServerMessage, Side, Version, proof_message,
+    Account, Bytes, Cap, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
+    Side, Version, proof_message,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -136,13 +137,16 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(relay: &Relay) -> Self {
-        Self::connect_to(relay.running.address(), &relay.public_address).await
+    /// Connects as the Server whose identity key is `key`, naming its
+    /// fingerprint as a Server does.
+    async fn connect(relay: &Relay, key: &KeyPair) -> Self {
+        Self::connect_to(relay.running.address(), &relay.public_address, key).await
     }
 
-    /// Connects with as small a receive buffer as the system allows, so what
-    /// the Relay sends and this does not read backs up into the Relay soon.
-    async fn connect_reading_little(relay: &Relay) -> Self {
+    /// Connects as [`Self::connect`] does, with as small a receive buffer as
+    /// the system allows, so what the Relay sends and this does not read
+    /// backs up into the Relay soon.
+    async fn connect_reading_little(relay: &Relay, key: &KeyPair) -> Self {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         let address = relay.running.address();
@@ -150,7 +154,7 @@ impl Client {
         let (socket, _) = timeout(
             DEADLINE,
             tokio_tungstenite::client_async(
-                format!("ws://{address}/connect"),
+                request(address, &[], Some(&fingerprint(key))),
                 MaybeTlsStream::Plain(stream),
             ),
         )
@@ -187,17 +191,18 @@ impl Client {
         (said, flooding)
     }
 
-    async fn connect_to(address: std::net::SocketAddr, known_as: &str) -> Self {
-        Self::connect_forwarded_to(address, known_as, &[]).await
+    async fn connect_to(address: std::net::SocketAddr, known_as: &str, key: &KeyPair) -> Self {
+        Self::connect_forwarded_to(address, known_as, &[], key).await
     }
 
     /// Connects as though through a reverse proxy, saying it forwards for
     /// the addresses in `forwarded_for`: one `X-Forwarded-For` line each.
-    async fn connect_forwarded_for(relay: &Relay, forwarded_for: &[&str]) -> Self {
+    async fn connect_forwarded_for(relay: &Relay, forwarded_for: &[&str], key: &KeyPair) -> Self {
         Self::connect_forwarded_to(
             relay.running.address(),
             &relay.public_address,
             forwarded_for,
+            key,
         )
         .await
     }
@@ -206,19 +211,26 @@ impl Client {
         address: std::net::SocketAddr,
         known_as: &str,
         forwarded_for: &[&str],
+        key: &KeyPair,
     ) -> Self {
-        let mut request = format!("ws://{address}/connect")
-            .into_client_request()
-            .unwrap();
-        for line in forwarded_for {
-            request
-                .headers_mut()
-                .append("x-forwarded-for", line.parse().unwrap());
-        }
-        let (socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
-            .await
-            .expect("the Relay answers in time")
-            .expect("open a WebSocket to the Relay");
+        Self::connect_naming(address, known_as, forwarded_for, Some(&fingerprint(key))).await
+    }
+
+    /// Connects naming `named` as the fingerprint of the Server's key, or
+    /// naming none.
+    async fn connect_naming(
+        address: std::net::SocketAddr,
+        known_as: &str,
+        forwarded_for: &[&str],
+        named: Option<&str>,
+    ) -> Self {
+        let (socket, _) = timeout(
+            DEADLINE,
+            tokio_tungstenite::connect_async(request(address, forwarded_for, named)),
+        )
+        .await
+        .expect("the Relay answers in time")
+        .expect("open a WebSocket to the Relay");
         Self {
             socket,
             known_as: known_as.to_owned(),
@@ -379,6 +391,31 @@ impl Client {
     }
 }
 
+/// The request that opens a WebSocket to the Relay at `address`, as though
+/// through a reverse proxy forwarding for the addresses in `forwarded_for`,
+/// one `X-Forwarded-For` line each, and naming `named` as the fingerprint of
+/// the Server's key, where it names one.
+fn request(
+    address: std::net::SocketAddr,
+    forwarded_for: &[&str],
+    named: Option<&str>,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = format!("ws://{address}/connect")
+        .into_client_request()
+        .unwrap();
+    for line in forwarded_for {
+        request
+            .headers_mut()
+            .append("x-forwarded-for", line.parse().unwrap());
+    }
+    if let Some(named) = named {
+        request
+            .headers_mut()
+            .insert(SERVER_FINGERPRINT_HEADER, named.parse().unwrap());
+    }
+    request
+}
+
 fn key() -> KeyPair {
     KeyPair::generate().expect("generate an identity key as a Server does")
 }
@@ -387,7 +424,7 @@ fn key() -> KeyPair {
 async fn a_server_that_proves_its_key_logs_in_and_is_known_by_that_key_from_then_on() {
     let relay = relay().await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     client.log_in(&relay, &key, "17", "octo").await;
 
     let accounts = relay.running.store().accounts().await.unwrap();
@@ -405,7 +442,7 @@ async fn a_server_that_proves_its_key_logs_in_and_is_known_by_that_key_from_then
     );
     assert_eq!(logins[0].hostname, "workstation");
 
-    let mut reconnected = Client::connect(&relay).await;
+    let mut reconnected = Client::connect(&relay, &key).await;
     assert_eq!(
         reconnected.prove(&key).await,
         RelayMessage::Proven {
@@ -423,11 +460,11 @@ async fn a_server_that_proves_its_key_logs_in_and_is_known_by_that_key_from_then
 async fn a_proof_by_another_key_is_refused_and_ends_the_connection() {
     let relay = relay().await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     client.log_in(&relay, &key, "17", "octo").await;
 
     let impostor = self::key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     let answer = client
         .prove_with(&key, |message| impostor.sign(message).unwrap())
         .await;
@@ -449,18 +486,18 @@ async fn a_proof_by_another_key_is_refused_and_ends_the_connection() {
 async fn a_proof_recorded_from_one_connection_proves_nothing_on_another() {
     let relay = relay().await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     client.log_in(&relay, &key, "17", "octo").await;
 
     let mut recorded = Vec::new();
-    let mut observed = Client::connect(&relay).await;
+    let mut observed = Client::connect(&relay, &key).await;
     observed
         .prove_with(&key, |message| {
             recorded = key.sign(message).unwrap();
             recorded.clone()
         })
         .await;
-    let mut replaying = Client::connect(&relay).await;
+    let mut replaying = Client::connect(&relay, &key).await;
     let answer = replaying.prove_with(&key, |_| recorded.clone()).await;
     assert!(
         matches!(
@@ -478,7 +515,7 @@ async fn a_proof_recorded_from_one_connection_proves_nothing_on_another() {
 #[tokio::test]
 async fn a_key_of_a_kind_the_relay_cannot_check_is_refused() {
     let relay = relay().await;
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key()).await;
     client
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
@@ -496,6 +533,94 @@ async fn a_key_of_a_kind_the_relay_cannot_check_is_refused() {
     relay.running.shutdown().await.unwrap();
 }
 
+/// Says hello as `key` on `client`, hearing what the Relay answers.
+async fn hello(client: &mut Client, key: &KeyPair) -> RelayMessage {
+    client
+        .say(&ServerMessage::Hello {
+            versions: SPOKEN.to_vec(),
+            key: Bytes(key.subject_public_key_info()),
+        })
+        .await;
+    client.hear().await
+}
+
+#[tokio::test]
+async fn a_server_naming_no_fingerprint_is_refused_saying_to_update_it() {
+    let relay = relay().await;
+    let key = key();
+    let mut client =
+        Client::connect_naming(relay.running.address(), &relay.public_address, &[], None).await;
+    let RelayMessage::Refused {
+        refusal: Refusal::Unexpected,
+        message,
+    } = hello(&mut client, &key).await
+    else {
+        panic!("a Server naming no fingerprint is refused before it is challenged");
+    };
+    assert!(message.contains("update Shaman"), "{message}");
+    assert!(client.ended().await);
+
+    // Versions are agreed first, so a Server too old to name one is told
+    // which side is behind where that is what stands between them.
+    let mut client =
+        Client::connect_naming(relay.running.address(), &relay.public_address, &[], None).await;
+    client
+        .say(&ServerMessage::Hello {
+            versions: vec![Version::Stable(1)],
+            key: Bytes(key.subject_public_key_info()),
+        })
+        .await;
+    assert!(matches!(
+        client.hear().await,
+        RelayMessage::Refused {
+            refusal: Refusal::VersionNotSupported { .. },
+            ..
+        }
+    ));
+    relay.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_server_naming_any_fingerprint_but_its_own_once_is_refused() {
+    let relay = relay().await;
+    let (key, another) = (key(), key());
+    let own = fingerprint(&key);
+    for (named, what) in [
+        (vec![fingerprint(&another)], "another key's fingerprint"),
+        (
+            vec![own.to_uppercase()],
+            "its own fingerprint written otherwise",
+        ),
+        (vec![own.clone(), own.clone()], "its own fingerprint twice"),
+    ] {
+        let mut request = request(relay.running.address(), &[], None);
+        for named in &named {
+            request
+                .headers_mut()
+                .append(SERVER_FINGERPRINT_HEADER, named.parse().unwrap());
+        }
+        let (socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+            .await
+            .expect("the Relay answers in time")
+            .expect("open a WebSocket to the Relay");
+        let mut client = Client {
+            socket,
+            known_as: relay.public_address.clone(),
+        };
+        assert_eq!(
+            refusal(&hello(&mut client, &key).await),
+            Some(&Refusal::Unexpected),
+            "a Server naming {what}"
+        );
+        assert!(client.ended().await, "a Server naming {what}");
+    }
+    assert!(
+        relay.running.store().logins().await.unwrap().is_empty(),
+        "nothing is recorded of a Server refused so"
+    );
+    relay.running.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_version_mismatch_is_refused_saying_which_side_is_behind() {
     let relay = relay().await;
@@ -507,7 +632,7 @@ async fn a_version_mismatch_is_refused_saying_which_side_is_behind() {
         (Version::Unstable(spoken + 1), Side::Relay),
         (Version::Stable(1), Side::Relay),
     ] {
-        let mut client = Client::connect(&relay).await;
+        let mut client = Client::connect(&relay, &key()).await;
         client
             .say(&ServerMessage::Hello {
                 versions: vec![offered],
@@ -541,7 +666,7 @@ async fn a_version_mismatch_is_refused_saying_which_side_is_behind() {
 async fn what_a_later_server_says_beyond_this_protocol_is_tolerated() {
     let relay = relay().await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     client
         .say_raw(
             serde_json::json!({
@@ -593,7 +718,7 @@ async fn what_a_later_server_says_beyond_this_protocol_is_tolerated() {
 async fn a_server_asking_to_be_forgotten_holds_no_login_from_then_on() {
     let relay = relay().await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     client.log_in(&relay, &key, "17", "octo").await;
     client.say(&ServerMessage::Forget).await;
     assert_eq!(client.hear().await, RelayMessage::Forgotten);
@@ -605,7 +730,7 @@ async fn a_server_asking_to_be_forgotten_holds_no_login_from_then_on() {
         1,
         "forgetting a Login keeps its Account"
     );
-    let mut reconnected = Client::connect(&relay).await;
+    let mut reconnected = Client::connect(&relay, &key).await;
     assert_eq!(
         reconnected.prove(&key).await,
         RelayMessage::Proven { login: None }
@@ -621,7 +746,7 @@ async fn a_login_refused_at_the_provider_or_left_unfinished_forms_no_login() {
     )
     .await;
     let key = key();
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     assert_eq!(
         client.prove(&key).await,
         RelayMessage::Proven { login: None }
@@ -668,9 +793,10 @@ async fn a_login_refused_at_the_provider_or_left_unfinished_forms_no_login() {
 #[tokio::test]
 async fn shutting_the_relay_down_ends_every_connection() {
     let relay = relay().await;
-    let mut client = Client::connect(&relay).await;
+    let fresh = key();
+    let mut client = Client::connect(&relay, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     relay.running.shutdown().await.unwrap();
@@ -692,11 +818,28 @@ async fn forwarding_relay(
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let Ok(mut server) = tokio_tungstenite::accept_async(stream).await else {
+                // It names to the honest Relay whatever fingerprint the
+                // Server named to it, as it hands everything else on.
+                let mut named = None;
+                #[allow(clippy::result_large_err)]
+                let accepted = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        named = request
+                            .headers()
+                            .get(SERVER_FINGERPRINT_HEADER)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        Ok(response)
+                    },
+                )
+                .await;
+                let Ok(mut server) = accepted else {
                     return;
                 };
                 let Ok((mut relay, _)) =
-                    tokio_tungstenite::connect_async(format!("ws://{honest}/connect")).await
+                    tokio_tungstenite::connect_async(request(honest, &[], named.as_deref())).await
                 else {
                     return;
                 };
@@ -746,13 +889,14 @@ async fn a_relay_handing_on_another_relays_challenge_gains_no_proof_it_can_use_t
     )
     .await;
     let victim = key();
-    Client::connect(&honest)
+    Client::connect(&honest, &victim)
         .await
         .log_in(&honest, &victim, "17", "octo")
         .await;
     let gone_bad = forwarding_relay(honest.running.address(), "https://relay-a.example.com").await;
 
-    let mut victim_at_gone_bad = Client::connect_to(gone_bad, "https://relay-a.example.com").await;
+    let mut victim_at_gone_bad =
+        Client::connect_to(gone_bad, "https://relay-a.example.com", &victim).await;
     let answer = victim_at_gone_bad.prove(&victim).await;
     assert!(
         matches!(
@@ -777,7 +921,7 @@ async fn a_relay_handing_on_another_relays_challenge_gains_no_proof_it_can_use_t
         shaman_relay_protocol::fingerprint(&victim.subject_public_key_info())
     );
     assert_eq!(
-        Client::connect(&honest).await.prove(&victim).await,
+        Client::connect(&honest, &victim).await.prove(&victim).await,
         RelayMessage::Proven {
             login: Some(Account {
                 provider: "scripted".to_owned(),
@@ -794,17 +938,18 @@ async fn a_server_that_does_not_prove_itself_in_time_is_let_go() {
         config.with_greeting_timeout(Duration::from_millis(50))
     })
     .await;
-    let mut silent = Client::connect(&relay).await;
+    let mut silent = Client::connect(&relay, &key()).await;
     assert!(
         silent.ended().await,
         "a Server that never says hello is let go"
     );
 
-    let mut unanswering = Client::connect(&relay).await;
+    let unanswering_key = key();
+    let mut unanswering = Client::connect(&relay, &unanswering_key).await;
     unanswering
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(key().subject_public_key_info()),
+            key: Bytes(unanswering_key.subject_public_key_info()),
         })
         .await;
     assert!(matches!(
@@ -866,9 +1011,10 @@ async fn wait_until_stalled(said: &AtomicUsize) {
 #[tokio::test]
 async fn a_server_that_pings_without_reading_holds_no_more_of_the_relay_than_a_bound() {
     let relay = relay().await;
-    let mut client = Client::connect_reading_little(&relay).await;
+    let fresh = key();
+    let mut client = Client::connect_reading_little(&relay, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None },
         "any key that proves itself gets this far, with no Account"
     );
@@ -918,9 +1064,10 @@ async fn a_server_that_will_not_take_in_what_the_relay_says_is_let_go() {
         config.with_send_timeout(Duration::from_millis(100))
     })
     .await;
-    let mut client = Client::connect_reading_little(&relay).await;
+    let fresh = key();
+    let mut client = Client::connect_reading_little(&relay, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     let (_said, flooding) = client.flood();
@@ -934,9 +1081,10 @@ async fn a_server_that_will_not_take_in_what_the_relay_says_is_let_go() {
 #[tokio::test]
 async fn a_stopping_relay_lets_go_of_a_server_that_takes_nothing_in() {
     let relay = relay().await;
-    let mut client = Client::connect_reading_little(&relay).await;
+    let fresh = key();
+    let mut client = Client::connect_reading_little(&relay, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     let (said, flooding) = client.flood();
@@ -960,9 +1108,10 @@ async fn a_stopping_relay_lets_go_of_a_server_it_is_saying_goodbye_to() {
         config.with_send_timeout(Duration::from_secs(120))
     })
     .await;
-    let mut client = Client::connect_reading_little(&relay).await;
+    let fresh = key();
+    let mut client = Client::connect_reading_little(&relay, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     // Pinged without reading, the Relay's answers back up until it can send
@@ -1012,7 +1161,7 @@ impl Client {
         username: &str,
         hostname: &str,
     ) {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         client
             .log_in_from(relay, key, subject, username, hostname)
             .await;
@@ -1021,7 +1170,7 @@ impl Client {
     /// Proves `key`, whose Login stands, and waits to be reached on this
     /// connection.
     async fn waiting(relay: &Relay, key: &KeyPair) -> Self {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { login: Some(_) }
@@ -1045,7 +1194,7 @@ impl Client {
         server: &KeyPair,
         forwarded_for: &[&str],
     ) -> Self {
-        let mut client = Self::connect_forwarded_for(relay, forwarded_for).await;
+        let mut client = Self::connect_forwarded_for(relay, forwarded_for, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { .. }
@@ -1081,7 +1230,7 @@ impl Client {
         join: Bytes,
         forwarded_for: &[&str],
     ) -> (Self, RelayMessage) {
-        let mut client = Self::connect_forwarded_for(relay, forwarded_for).await;
+        let mut client = Self::connect_forwarded_for(relay, forwarded_for, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { .. }
@@ -1232,7 +1381,7 @@ async fn a_join_is_refused_for_each_reason_with_a_refusal_of_its_own() {
     // A refused Server may go on asking on the same connection.
     asking.say(&ServerMessage::Forget).await;
     assert_eq!(asking.hear().await, RelayMessage::Forgotten);
-    let mut nobody = Client::connect(&relay).await;
+    let mut nobody = Client::connect(&relay, &unknown).await;
     assert_eq!(
         nobody.prove(&unknown).await,
         RelayMessage::Proven { login: None }
@@ -1356,7 +1505,7 @@ async fn a_join_one_side_of_which_takes_nothing_in_is_let_go() {
     let mut waiting = Client::waiting(&relay, &workstation).await;
     let mut asking = Client::ask_to_join(&relay, &laptop, &workstation).await;
     let join = waiting.reached().await;
-    let mut taken_up = Client::connect_reading_little(&relay).await;
+    let mut taken_up = Client::connect_reading_little(&relay, &workstation).await;
     assert!(matches!(
         taken_up.prove(&workstation).await,
         RelayMessage::Proven { .. }
@@ -1386,7 +1535,7 @@ async fn a_join_one_side_of_which_takes_nothing_in_is_let_go() {
 
 /// Forgets `key`'s Login on a connection of its own.
 async fn forget(relay: &Relay, key: &KeyPair) {
-    let mut client = Client::connect(relay).await;
+    let mut client = Client::connect(relay, key).await;
     client.prove(key).await;
     client.say(&ServerMessage::Forget).await;
     assert_eq!(client.hear().await, RelayMessage::Forgotten);
@@ -1569,7 +1718,7 @@ impl Client {
     /// Proves `key`, whose Login stands, and waits to be reached, connected
     /// to the Relay at `address`.
     async fn waiting_at(address: std::net::SocketAddr, key: &KeyPair) -> Self {
-        let mut client = Self::connect_to(address, PUBLIC_ADDRESS).await;
+        let mut client = Self::connect_to(address, PUBLIC_ADDRESS, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { login: Some(_) }
@@ -1628,7 +1777,7 @@ async fn waiting_and_joined_connections_outlast_a_reverse_proxy_that_closes_idle
         "the Relay pings a Server waiting to be reached"
     );
     // Long past the proxy's limit, the waiting Server is reached...
-    let mut asking = Client::connect_to(proxy, PUBLIC_ADDRESS).await;
+    let mut asking = Client::connect_to(proxy, PUBLIC_ADDRESS, &laptop).await;
     assert!(matches!(
         asking.prove(&laptop).await,
         RelayMessage::Proven { login: Some(_) }
@@ -1639,7 +1788,7 @@ async fn waiting_and_joined_connections_outlast_a_reverse_proxy_that_closes_idle
         })
         .await;
     let join = waiting.reached().await;
-    let mut taken_up = Client::connect_to(proxy, PUBLIC_ADDRESS).await;
+    let mut taken_up = Client::connect_to(proxy, PUBLIC_ADDRESS, &workstation).await;
     assert!(matches!(
         taken_up.prove(&workstation).await,
         RelayMessage::Proven { .. }
@@ -1730,9 +1879,10 @@ async fn a_login_outlasts_a_reverse_proxy_that_closes_idle_connections_however_s
     .await
     .expect("start the Relay");
     let proxy = idle_closing_proxy(relay.address(), PROXY_IDLE).await;
-    let mut client = Client::connect_to(proxy, PUBLIC_ADDRESS).await;
+    let fresh = key();
+    let mut client = Client::connect_to(proxy, PUBLIC_ADDRESS, &fresh).await;
     assert_eq!(
-        client.prove(&key()).await,
+        client.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     // The provider is slow to begin the login...
@@ -1968,7 +2118,7 @@ async fn a_joined_connection_is_logged_once_however_it_ends() {
     let mut waiting = Client::waiting(&relay, &workstation).await;
     let mut asking = Client::ask_to_join(&relay, &laptop, &workstation).await;
     let join = waiting.reached().await;
-    let mut unread = Client::connect_reading_little(&relay).await;
+    let mut unread = Client::connect_reading_little(&relay, &workstation).await;
     assert!(matches!(
         unread.prove(&workstation).await,
         RelayMessage::Proven { .. }
@@ -2313,14 +2463,15 @@ async fn written_by_the_binary(
     joining: &KeyPair,
 ) -> Vec<serde_json::Value> {
     let (mut binary, address) = run_binary(database, arguments).await;
-    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS).await;
+    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS, serving).await;
     assert!(matches!(
         waiting.prove(serving).await,
         RelayMessage::Proven { login: Some(_) }
     ));
     waiting.say(&ServerMessage::Wait).await;
     assert_eq!(waiting.hear().await, RelayMessage::Waiting);
-    let mut asking = Client::connect_forwarded_to(address, PUBLIC_ADDRESS, &["203.0.113.7"]).await;
+    let mut asking =
+        Client::connect_forwarded_to(address, PUBLIC_ADDRESS, &["203.0.113.7"], joining).await;
     assert!(matches!(
         asking.prove(joining).await,
         RelayMessage::Proven { login: Some(_) }
@@ -2332,7 +2483,7 @@ async fn written_by_the_binary(
         .await;
     let join = waiting.reached().await;
     let mut taken_up =
-        Client::connect_forwarded_to(address, PUBLIC_ADDRESS, &["198.51.100.2"]).await;
+        Client::connect_forwarded_to(address, PUBLIC_ADDRESS, &["198.51.100.2"], serving).await;
     assert!(matches!(
         taken_up.prove(serving).await,
         RelayMessage::Proven { .. }
@@ -2387,14 +2538,14 @@ async fn the_relay_binary_stops_on_sigterm_once_it_has_written_the_lines_it_owes
     } = relay;
     running.shutdown().await.unwrap();
     let (mut binary, address) = run_binary(&directory.path().join("relay.db"), &[]).await;
-    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS).await;
+    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS, &workstation).await;
     assert!(matches!(
         waiting.prove(&workstation).await,
         RelayMessage::Proven { login: Some(_) }
     ));
     waiting.say(&ServerMessage::Wait).await;
     assert_eq!(waiting.hear().await, RelayMessage::Waiting);
-    let mut asking = Client::connect_to(address, PUBLIC_ADDRESS).await;
+    let mut asking = Client::connect_to(address, PUBLIC_ADDRESS, &laptop).await;
     assert!(matches!(
         asking.prove(&laptop).await,
         RelayMessage::Proven { login: Some(_) }
@@ -2405,7 +2556,7 @@ async fn the_relay_binary_stops_on_sigterm_once_it_has_written_the_lines_it_owes
         })
         .await;
     let join = waiting.reached().await;
-    let mut taken_up = Client::connect_to(address, PUBLIC_ADDRESS).await;
+    let mut taken_up = Client::connect_to(address, PUBLIC_ADDRESS, &workstation).await;
     assert!(matches!(
         taken_up.prove(&workstation).await,
         RelayMessage::Proven { .. }
@@ -2553,7 +2704,7 @@ async fn a_frame_passed_on_as_a_join_closes_is_counted_and_the_join_ends_as_it_c
     let mut waiting = Client::waiting(&relay, &workstation).await;
     let mut asking = Client::ask_to_join(&relay, &laptop, &workstation).await;
     let join = waiting.reached().await;
-    let mut stalled = Client::connect_reading_little(&relay).await;
+    let mut stalled = Client::connect_reading_little(&relay, &workstation).await;
     assert!(matches!(
         stalled.prove(&workstation).await,
         RelayMessage::Proven { .. }
@@ -3004,7 +3155,7 @@ impl Client {
     /// fills it with the Relay's answers to pings, so whatever the Relay says
     /// on it next waits on the test.
     async fn backed_up(relay: &Relay, key: &KeyPair) -> Self {
-        let mut client = Self::connect_reading_little(relay).await;
+        let mut client = Self::connect_reading_little(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { .. }
@@ -3088,10 +3239,11 @@ async fn joins_asked_by_a_server_holding_no_login_hold_no_room_in_the_connection
 
     // A Server holding no Login asks to be joined, over and over, reading
     // none of the refusals, until the Relay waits on it to take one in.
-    let stranger = Client::connect_reading_little(&relay).await;
+    let fresh = key();
+    let stranger = Client::connect_reading_little(&relay, &fresh).await;
     let mut stranger = stranger;
     assert_eq!(
-        stranger.prove(&key()).await,
+        stranger.prove(&fresh).await,
         RelayMessage::Proven { login: None }
     );
     let (said, _flooding) = stranger.flood_with(
@@ -3172,7 +3324,7 @@ impl Client {
     /// Proves `key` on a connection kept open idle, as a Server keeps one to
     /// its Relay: the connection, and what the Relay says of its Login.
     async fn kept(relay: &Relay, key: &KeyPair) -> (Self, Option<Account>) {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         let RelayMessage::Proven { login } = client.prove(key).await else {
             panic!("the Relay takes a Server's proof");
         };
@@ -3213,7 +3365,7 @@ async fn a_relay_with_no_rules_admits_nobody_and_tells_whoever_logs_in_why() {
     .await;
     let key = key();
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &key).await;
     let refused = client.logging_in(&relay, &key, "17", "octo").await;
     let RelayMessage::Refused {
         refusal: Refusal::NotAdmitted,
@@ -3244,7 +3396,7 @@ async fn a_login_the_rules_do_not_admit_forms_no_login_and_takes_nothing_from_th
     let join = waiting.reached().await;
 
     relay.provider.set_admitted("99", false);
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &laptop).await;
     assert_eq!(
         refusal(
             &client
@@ -3304,7 +3456,7 @@ async fn an_account_the_rules_no_longer_admit_lapses_cutting_all_that_stands_on_
     for key in [&workstation, &laptop, &tablet] {
         assert_eq!(standing(&relay, key).await, None);
     }
-    let mut refused = Client::connect(&relay).await;
+    let mut refused = Client::connect(&relay, &workstation).await;
     refused.prove(&workstation).await;
     refused.say(&ServerMessage::Wait).await;
     assert_eq!(refusal(&refused.hear().await), Some(&Refusal::LoginNeeded));
@@ -3384,7 +3536,7 @@ async fn rules_that_cannot_tell_lapse_nobody_and_admit_nobody_new() {
         "the Account stands while the rules cannot tell"
     );
     assert!(standing(&relay, &workstation).await.is_some());
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &newcomer).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &newcomer, "99", "newcomer").await),
         Some(&Refusal::LoginUnavailable),
@@ -3596,7 +3748,7 @@ async fn a_login_the_rules_no_longer_admit_lapses_its_account_at_once_cutting_it
     assert_eq!(taken_up.carried().await.len(), 8);
 
     relay.provider.set_admitted("17", false);
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &tablet).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &tablet, "17", "octo").await),
         Some(&Refusal::NotAdmitted)
@@ -3678,7 +3830,7 @@ async fn an_admission_asked_before_a_denial_takes_no_effect_once_the_denial_has(
     let (laptop, tablet) = (key(), key());
 
     // The laptop's login is admitted by an asking the rules answer slowly.
-    let mut slow = Client::connect(&relay).await;
+    let mut slow = Client::connect(&relay, &laptop).await;
     slow.prove(&laptop).await;
     slow.say(&ServerMessage::BeginLogin {
         hostname: "laptop".to_owned(),
@@ -3697,7 +3849,7 @@ async fn an_admission_asked_before_a_denial_takes_no_effect_once_the_denial_has(
     assert_eq!(begun.recv().await, Some(0));
 
     // The tablet's, asked later, is refused at once.
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &tablet).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &tablet, "17", "octo").await),
         Some(&Refusal::NotAdmitted)
@@ -3766,7 +3918,7 @@ impl AdmissionRule for Silent {
 /// connection of its own: the Account it stands under, or none, where it
 /// takes the proof, and why it refuses it otherwise.
 async fn proved(relay: &Relay, key: &KeyPair) -> Result<Option<Account>, Refusal> {
-    match Client::connect(relay).await.prove(key).await {
+    match Client::connect(relay, key).await.prove(key).await {
         RelayMessage::Proven { login } => Ok(login),
         RelayMessage::Refused { refusal, .. } => Err(refusal),
         other => panic!("the Relay answers a proof with {other:?}"),
@@ -3777,7 +3929,7 @@ async fn proved(relay: &Relay, key: &KeyPair) -> Result<Option<Account>, Refusal
 /// own as unavailable for now — not as needing a login — ending the
 /// connection.
 async fn refused_as_unavailable(relay: &Relay, key: &KeyPair) -> bool {
-    let mut client = Client::connect(relay).await;
+    let mut client = Client::connect(relay, key).await;
     refusal(&client.prove(key).await) == Some(&Refusal::Unavailable) && client.ended().await
 }
 
@@ -3954,7 +4106,7 @@ async fn an_account_whose_lapse_cannot_be_recorded_is_refused_and_cut_at_once_an
     for key in [&workstation, &laptop] {
         assert_eq!(standing(&relay, key).await, None);
     }
-    let mut refused = Client::connect(&relay).await;
+    let mut refused = Client::connect(&relay, &workstation).await;
     refused.prove(&workstation).await;
     refused.say(&ServerMessage::Wait).await;
     assert_eq!(refusal(&refused.hear().await), Some(&Refusal::LoginNeeded));
@@ -4219,7 +4371,7 @@ async fn an_account_at_its_cap_of_logins_is_refused_another_and_what_stands_is_l
 
     // A third Server of the Account is refused, told which cap and what it
     // allows, and forms no Login.
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &tablet).await;
     let refused = client.logging_in(&relay, &tablet, "17", "octo").await;
     let RelayMessage::Refused {
         refusal: reason,
@@ -4233,7 +4385,7 @@ async fn an_account_at_its_cap_of_logins_is_refused_another_and_what_stands_is_l
     assert_eq!(standing(&relay, &tablet).await, None);
     // So is a Server whose Login stands under another Account, which keeps
     // the Login it holds.
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &stranger).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &stranger, "17", "octo").await),
         Some(&logins_capped(2))
@@ -4260,7 +4412,7 @@ async fn an_account_at_its_cap_of_logins_is_refused_another_and_what_stands_is_l
     // Forgetting a Login gives its place back at once.
     forget(&relay, &laptop).await;
     Client::logged_in(&relay, &tablet, "17", "octo").await;
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &laptop).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &laptop, "17", "octo").await),
         Some(&logins_capped(2)),
@@ -4282,7 +4434,7 @@ async fn a_lapsed_accounts_logins_hold_their_places_and_one_of_its_servers_resto
     assert!(idle.cut_for_login_needed().await);
     relay.provider.set_admitted("17", true);
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &tablet).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &tablet, "17", "octo").await),
         Some(&logins_capped(2)),
@@ -4322,7 +4474,7 @@ async fn a_cap_on_logins_lowered_below_what_stands_keeps_every_server_holding_on
     assert!(idle.cut_for_login_needed().await);
     relay.provider.set_admitted("17", true);
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &newcomer).await;
     assert_eq!(
         refusal(&client.logging_in(&relay, &newcomer, "17", "octo").await),
         Some(&logins_capped(2)),
@@ -4521,9 +4673,9 @@ async fn a_join_not_taken_up_in_time_gives_its_place_back_before_it_is_refused()
 impl Client {
     /// Opens a WebSocket to the Relay, where it takes the connection: none
     /// where it lets the connection go as it comes.
-    async fn try_connect(relay: &Relay) -> Option<Self> {
-        let address = format!("ws://{}/connect", relay.running.address());
-        match timeout(DEADLINE, tokio_tungstenite::connect_async(address))
+    async fn try_connect(relay: &Relay, key: &KeyPair) -> Option<Self> {
+        let request = request(relay.running.address(), &[], Some(&fingerprint(key)));
+        match timeout(DEADLINE, tokio_tungstenite::connect_async(request))
             .await
             .expect("the Relay answers in time, or lets the connection go")
         {
@@ -4537,10 +4689,10 @@ impl Client {
 
     /// Connects once the Relay has room for another connection, trying again
     /// for as long as it lets each go.
-    async fn connect_once_there_is_room(relay: &Relay) -> Self {
+    async fn connect_once_there_is_room(relay: &Relay, key: &KeyPair) -> Self {
         timeout(DEADLINE, async {
             loop {
-                if let Some(client) = Self::try_connect(relay).await {
+                if let Some(client) = Self::try_connect(relay, key).await {
                     return client;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4634,7 +4786,7 @@ async fn a_relay_holding_as_many_connections_as_it_may_lets_more_go_and_leaves_w
 
     for _ in 0..3 {
         assert!(
-            Client::try_connect(&relay).await.is_none(),
+            Client::try_connect(&relay, &key()).await.is_none(),
             "a connection past the cap is let go as it comes"
         );
     }
@@ -4646,7 +4798,7 @@ async fn a_relay_holding_as_many_connections_as_it_may_lets_more_go_and_leaves_w
     // A connection ending makes room for another.
     asking.socket.close(None).await.unwrap();
     assert!(taken_up.ended().await);
-    let mut next = Client::connect_once_there_is_room(&relay).await;
+    let mut next = Client::connect_once_there_is_room(&relay, &laptop).await;
     assert!(matches!(
         next.prove(&laptop).await,
         RelayMessage::Proven { login: Some(_) }
@@ -4688,7 +4840,7 @@ async fn a_connection_that_never_begins_its_conversation_is_let_go_in_time_makin
             }
         }
     }
-    let mut server = Client::connect_once_there_is_room(&relay).await;
+    let mut server = Client::connect_once_there_is_room(&relay, &key).await;
     assert_eq!(
         server.prove(&key).await,
         RelayMessage::Proven { login: None }
@@ -4780,7 +4932,7 @@ async fn a_server_holding_no_login_is_held_to_a_few_idle_connections_and_its_log
     })
     .await;
     let (newcomer, stranger) = (key(), key());
-    let mut logging_in = Client::connect(&relay).await;
+    let mut logging_in = Client::connect(&relay, &newcomer).await;
     let code = logging_in.begin_login(&newcomer).await;
     let mut idle = Vec::new();
     for _ in 0..2 {
@@ -4882,7 +5034,7 @@ async fn a_connection_of_a_server_holding_no_login_that_asks_nothing_is_let_go_s
     let begun = tokio::time::Instant::now();
     let (mut standing, login) = Client::kept(&relay, &workstation).await;
     assert!(login.is_some());
-    let mut logging_in = Client::connect(&relay).await;
+    let mut logging_in = Client::connect(&relay, &newcomer).await;
     let code = logging_in.begin_login(&newcomer).await;
     let (mut idle, login) = Client::kept(&relay, &stranger).await;
     assert_eq!(login, None);
@@ -4911,10 +5063,10 @@ async fn a_relay_with_as_many_logins_under_way_as_it_takes_refuses_another_until
     })
     .await;
     let (workstation, laptop) = (key(), key());
-    let mut first = Client::connect(&relay).await;
+    let mut first = Client::connect(&relay, &workstation).await;
     let code = first.begin_login(&workstation).await;
 
-    let mut second = Client::connect(&relay).await;
+    let mut second = Client::connect(&relay, &laptop).await;
     assert!(matches!(
         second.prove(&laptop).await,
         RelayMessage::Proven { login: None }
@@ -4952,12 +5104,12 @@ async fn a_server_logs_in_on_one_connection_at_a_time_the_later_login_taking_the
     })
     .await;
     let (workstation, laptop) = (key(), key());
-    let mut earlier = Client::connect(&relay).await;
+    let mut earlier = Client::connect(&relay, &workstation).await;
     earlier.begin_login(&workstation).await;
 
     // The same Server's later login takes the place of its earlier one, which
     // is given up, as a Server gives it up as it begins another.
-    let mut later = Client::connect(&relay).await;
+    let mut later = Client::connect(&relay, &workstation).await;
     let code = later.begin_login(&workstation).await;
     // Bounded as a whole, since the Relay's pings keep each wait for a frame
     // short.
@@ -4975,7 +5127,7 @@ async fn a_server_logs_in_on_one_connection_at_a_time_the_later_login_taking_the
     assert!(earlier.ended().await);
 
     // Another Server finds the one place taken still.
-    let mut another = Client::connect(&relay).await;
+    let mut another = Client::connect(&relay, &laptop).await;
     assert!(matches!(
         another.prove(&laptop).await,
         RelayMessage::Proven { login: None }
@@ -5087,7 +5239,7 @@ async fn the_relay_binary_caps_each_account_as_its_operator_says_and_refuses_a_c
         ],
     )
     .await;
-    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS).await;
+    let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS, &workstation).await;
     assert!(matches!(
         waiting.prove(&workstation).await,
         RelayMessage::Proven { login: Some(_) }
@@ -5096,7 +5248,7 @@ async fn the_relay_binary_caps_each_account_as_its_operator_says_and_refuses_a_c
     assert_eq!(waiting.hear().await, RelayMessage::Waiting);
     let mut asked = Vec::new();
     for _ in 0..2 {
-        let mut asking = Client::connect_to(address, PUBLIC_ADDRESS).await;
+        let mut asking = Client::connect_to(address, PUBLIC_ADDRESS, &laptop).await;
         assert!(matches!(
             asking.prove(&laptop).await,
             RelayMessage::Proven { login: Some(_) }
@@ -5128,7 +5280,7 @@ impl Client {
     /// What the Relay answers `key` asking which other Logins stand under its
     /// Account, on a connection of its own.
     async fn listed(relay: &Relay, key: &KeyPair) -> RelayMessage {
-        let mut client = Self::connect(relay).await;
+        let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
             RelayMessage::Proven { .. }
@@ -5233,7 +5385,7 @@ async fn a_server_with_no_login_is_refused_the_list_and_the_connection_goes_on()
     let (stranger, other) = (key(), key());
     Client::logged_in(&relay, &other, "17", "octo").await;
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &stranger).await;
     assert_eq!(
         client.prove(&stranger).await,
         RelayMessage::Proven { login: None }
@@ -5254,12 +5406,12 @@ async fn a_server_is_refused_the_list_before_it_has_proven_its_key() {
     Client::logged_in(&relay, &asker, "17", "octo").await;
     Client::logged_in(&relay, &other, "17", "octo").await;
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &asker).await;
     client.say(&ServerMessage::ListLogins).await;
     assert_eq!(refusal(&client.hear().await), Some(&Refusal::Unexpected));
     assert!(client.ended().await);
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &asker).await;
     client
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
@@ -5319,7 +5471,7 @@ async fn the_account_a_list_answers_for_is_read_as_it_is_asked_not_as_the_connec
     Client::logged_in_from(&relay, &theirs, "99", "someone-else", "theirs").await;
 
     // Proven with no Login, and logged in later on the same connection.
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &asker).await;
     client
         .log_in_from(&relay, &asker, "17", "octo", "asker")
         .await;
@@ -5429,7 +5581,7 @@ async fn a_list_stays_within_one_message_with_the_cap_raised_and_says_it_was_cut
     }
     let _waiting = Client::waiting(&relay, &others[0]).await;
 
-    let mut client = Client::connect(&relay).await;
+    let mut client = Client::connect(&relay, &asker).await;
     assert!(matches!(
         client.prove(&asker).await,
         RelayMessage::Proven { login: Some(_) }
@@ -5482,8 +5634,9 @@ async fn a_list_stays_within_one_message_with_the_cap_raised_and_says_it_was_cut
 #[tokio::test]
 async fn a_message_a_relay_does_not_recognize_is_refused_in_the_words_a_server_replays() {
     let relay = relay().await;
-    let mut client = Client::connect(&relay).await;
-    client.prove(&key()).await;
+    let fresh = key();
+    let mut client = Client::connect(&relay, &fresh).await;
+    client.prove(&fresh).await;
     client
         .say_raw(r#"{"type":"list_logins_of_a_later_release"}"#.to_owned())
         .await;

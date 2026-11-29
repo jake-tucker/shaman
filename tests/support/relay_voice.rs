@@ -9,15 +9,62 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{KeyPair, PublicKeyData, SigningKey};
 use shaman_relay::{Identity, ScriptedProvider};
-use shaman_relay_protocol::{Bytes, Refusal, RelayMessage, SPOKEN, ServerMessage, proof_message};
+use shaman_relay_protocol::{
+    Bytes, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, fingerprint,
+    proof_message,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::TcpStream,
     time::timeout,
 };
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest, handshake},
+};
 
 use super::PROGRESS_DEADLINE;
+
+/// The request that opens a WebSocket to the Relay at `relay`, naming `named`
+/// as the fingerprint of the Server's key, where it names one, as a Server
+/// does.
+pub fn naming(relay: std::net::SocketAddr, named: Option<&str>) -> handshake::client::Request {
+    let mut request = format!("ws://{relay}/connect")
+        .into_client_request()
+        .unwrap();
+    if let Some(named) = named {
+        request
+            .headers_mut()
+            .insert(SERVER_FINGERPRINT_HEADER, named.parse().unwrap());
+    }
+    request
+}
+
+/// Takes the WebSocket a Server opens on `stream`, as a test standing between
+/// it and a Relay does: the connection, and the fingerprint the Server named
+/// as it opened it, to name to the Relay in turn.
+pub async fn accept_naming<S>(stream: S) -> Option<(WebSocketStream<S>, Option<String>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut named = None;
+    // The refusal tungstenite's callback may answer is the HTTP response it
+    // sends as is; this one refuses nothing.
+    #[allow(clippy::result_large_err)]
+    let accepted = tokio_tungstenite::accept_hdr_async(
+        stream,
+        |request: &handshake::server::Request, response| {
+            named = request
+                .headers()
+                .get(SERVER_FINGERPRINT_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            Ok(response)
+        },
+    )
+    .await;
+    accepted.ok().map(|socket| (socket, named))
+}
 
 /// A Relay as a test reaches it to speak as a Server: where it listens, and
 /// the address it is known by, which every proof made for it names.
@@ -32,11 +79,12 @@ impl RelayVoice {
     /// holding it would prove it.
     pub async fn proven(&self, key: &KeyPair) -> WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(self.at).await.expect("reach the Relay");
+        let public_key = key.subject_public_key_info();
+        let named = fingerprint(&public_key);
         let (mut socket, _) =
-            tokio_tungstenite::client_async(format!("ws://{}/connect", self.at), stream)
+            tokio_tungstenite::client_async(naming(self.at, Some(&named)), stream)
                 .await
                 .expect("open a WebSocket to the Relay");
-        let public_key = key.subject_public_key_info();
         say(
             &mut socket,
             &ServerMessage::Hello {

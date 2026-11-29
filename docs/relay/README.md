@@ -232,6 +232,9 @@ upgrades and leave the connection open for as long as it lasts:
   connection carrying nothing — and Servers keep their own connections alive too, so an idle timeout of a minute or
   more works; but set the proxy's timeouts comfortably above that.
 - **No buffering**: the proxy passes bytes on as they come.
+- **Request headers**: the proxy passes on the headers of the request that opens the connection, among them
+  `Shaman-Server-Fingerprint`, by which each Server names its identity key's fingerprint. The Relay refuses a
+  connection that does not name it. nginx and Caddy pass on request headers unless told not to.
 - **The client's address**: the proxy names the address it forwards for in `X-Forwarded-For`, and you name the
   proxy in `trusted_proxies`, so [the connection log](#the-connection-log) names each Server's own address. The
   Relay believes the header from the proxies you name and from nothing else, so a Server cannot forge it.

@@ -36,7 +36,7 @@ use crate::{
     server_integration::relays::pairing::{REMOTE, error_message, serving_through},
     support::{
         PROGRESS_DEADLINE,
-        relay_voice::carried,
+        relay_voice::{self, carried},
         short_code_forms::{another_code, form_held, forms_of},
     },
 };
@@ -1168,14 +1168,17 @@ async fn recording_relay(
             let this_one = Arc::new(Mutex::new(Carried::default()));
             carried.lock().unwrap().push(this_one.clone());
             tokio::spawn(async move {
-                let Ok(mut server) = tokio_tungstenite::accept_async(server).await else {
+                let Some((mut server, named)) = relay_voice::accept_naming(server).await else {
                     return;
                 };
                 let Ok(stream) = tokio::net::TcpStream::connect(relay).await else {
                     return;
                 };
-                let Ok((mut relay, _)) =
-                    tokio_tungstenite::client_async(format!("ws://{relay}/connect"), stream).await
+                let Ok((mut relay, _)) = tokio_tungstenite::client_async(
+                    relay_voice::naming(relay, named.as_deref()),
+                    stream,
+                )
+                .await
                 else {
                     return;
                 };

@@ -204,6 +204,7 @@ pub(crate) async fn connect(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let address = forwarded::network_address(address.ip(), &headers, &relay.trusted_proxies);
+    let named = named_fingerprint(&headers);
     // What a Server sends and what it has yet to take in are both held to a
     // bound, so one that pings without reading, or sends without end, costs
     // the Relay no more than that.
@@ -216,12 +217,23 @@ pub(crate) async fn connect(
             // Its conversation begun, the connection is held to what the
             // conversation allows from here.
             begun.begin();
-            converse(socket, relay, address)
+            converse(socket, relay, address, named)
         })
 }
 
-/// Converses with the Server whose connection comes from `address`.
-async fn converse(socket: WebSocket, relay: Arc<Relay>, address: IpAddr) {
+/// The fingerprint a Server named as it opened its connection, where it named
+/// one, once, as text (ADR-0090).
+fn named_fingerprint(headers: &HeaderMap) -> Option<String> {
+    let mut named = headers.get_all(protocol::SERVER_FINGERPRINT_HEADER).iter();
+    match (named.next(), named.next()) {
+        (Some(fingerprint), None) => fingerprint.to_str().ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Converses with the Server whose connection comes from `address`, which
+/// named the fingerprint `named` as it opened it.
+async fn converse(socket: WebSocket, relay: Arc<Relay>, address: IpAddr, named: Option<String>) {
     let mut channel = Channel {
         socket,
         send_timeout: relay.send_timeout,
@@ -236,7 +248,7 @@ async fn converse(socket: WebSocket, relay: Arc<Relay>, address: IpAddr) {
     tokio::select! {
         _ = stopping.wait_for(|stopping| *stopping) => {}
         () = async move {
-            match serve(&mut channel, &relay).await {
+            match serve(&mut channel, &relay, named.as_deref()).await {
                 Ok(Some(handover)) => hand_over(channel, handover).await,
                 Ok(None) | Err(Ended) => {
                     channel.close(None).await;
@@ -274,7 +286,12 @@ async fn hand_over(
 
 /// Hears the Server prove itself, then answers what it asks until it goes:
 /// what takes over the connection where the Server takes a join up on it.
-async fn serve(channel: &mut Channel, relay: &Relay) -> Result<Option<Handover>, Ended> {
+/// `named` is the fingerprint it named as it opened the connection.
+async fn serve(
+    channel: &mut Channel,
+    relay: &Relay,
+    named: Option<&str>,
+) -> Result<Option<Handover>, Ended> {
     let (offered, key) = match greeting(channel, relay).await? {
         ServerMessage::Hello { versions, key } => (versions, key.0),
         _ => {
@@ -305,6 +322,31 @@ async fn serve(channel: &mut Channel, relay: &Relay) -> Result<Option<Handover>,
                 "the Server's identity key is of a kind this Relay cannot check",
             )
             .await;
+    }
+    // A Relay spread over Accounts sends a connection on by the fingerprint
+    // it named before the key is proven, so every Relay holds the Server to
+    // having named its own (ADR-0090).
+    match named {
+        None => {
+            return channel
+                .refuse(
+                    Refusal::Unexpected,
+                    "this Server did not name its identity key's fingerprint as it opened the \
+                     connection, as this Relay needs every Server to: update Shaman on this \
+                     machine",
+                )
+                .await;
+        }
+        Some(named) if named != protocol::fingerprint(&key) => {
+            return channel
+                .refuse(
+                    Refusal::Unexpected,
+                    "the fingerprint this Server named as it opened the connection is not that \
+                     of the identity key it said hello with",
+                )
+                .await;
+        }
+        Some(_) => {}
     }
     let nonce = fresh_nonce();
     channel

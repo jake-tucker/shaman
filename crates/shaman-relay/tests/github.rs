@@ -29,10 +29,14 @@ use shaman_relay::{
     LoginRefusal, LookUpFailed, RelayConfig, RunningRelay, Undecided,
 };
 use shaman_relay_protocol::{
-    Account, Bytes, Refusal, RelayMessage, SPOKEN, ServerMessage, proof_message,
+    Account, Bytes, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
+    fingerprint, proof_message,
 };
 use tokio::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 /// How long a wait for what a test expects may take before the test calls it
@@ -1379,13 +1383,17 @@ impl Server {
     /// Proves `key` to `relay` on a connection of its own: the connection,
     /// and what the Relay answers the proof with.
     async fn proving(relay: &RunningRelay, key: &KeyPair) -> (Self, RelayMessage) {
-        let (socket, _) = timeout(
-            DEADLINE,
-            tokio_tungstenite::connect_async(format!("ws://{}/connect", relay.address())),
-        )
-        .await
-        .expect("the Relay answers in time")
-        .expect("open a WebSocket to the Relay");
+        let mut request = format!("ws://{}/connect", relay.address())
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            SERVER_FINGERPRINT_HEADER,
+            fingerprint(&key.subject_public_key_info()).parse().unwrap(),
+        );
+        let (socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+            .await
+            .expect("the Relay answers in time")
+            .expect("open a WebSocket to the Relay");
         let mut server = Self { socket };
         let public_key = key.subject_public_key_info();
         server

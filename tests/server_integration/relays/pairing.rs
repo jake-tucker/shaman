@@ -40,7 +40,7 @@ use super::{
     serving::{Multiplexed, nothing_listens_at, paired_tls},
     tell,
 };
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{PROGRESS_DEADLINE, relay_voice};
 
 /// The name the laptop knows the workstation by.
 pub(super) const REMOTE: &str = "workstation";
@@ -2065,7 +2065,7 @@ async fn intercept(
     keys: Keys,
     interception: Arc<Interception>,
 ) {
-    let Ok(server) = tokio_tungstenite::accept_async(server).await else {
+    let Some((server, named)) = relay_voice::accept_naming(server).await else {
         return;
     };
     let mut server = server.peekable();
@@ -2073,7 +2073,7 @@ async fn intercept(
         return;
     };
     let Ok((mut relay, _)) =
-        tokio_tungstenite::client_async(format!("ws://{relay}/connect"), stream).await
+        tokio_tungstenite::client_async(relay_voice::naming(relay, named.as_deref()), stream).await
     else {
         return;
     };
