@@ -1,6 +1,8 @@
 //! The band: the strip above the main view and the Aside, which holds the open Session's header, with the Aside's
 //! toggle at its end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where
-//! its Origin is one, and its Checkout State; on the Landing it says "New session". What it says, and by what rules,
+//! its Origin is one, and its Checkout State; on the Landing it says "New session", then "on studio" where the Outlook
+//! is turned toward the Remote "studio"; for the Provisional Session, the Title its Prompt gives and the place it
+//! claims, "new worktree" while the Worktree it begins in is made. What it says, and by what rules,
 //! is the model's reading of the header ([`SessionHeader`]), which the TUI's Session header reads too; how it is laid
 //! out is the band's.
 //!
@@ -21,6 +23,9 @@ use crate::window::Window;
 
 /// What the band says on the Landing, where no Session is open.
 pub(crate) const NEW_SESSION: &str = "New session";
+
+/// What leads the Remote the Landing is turned toward, after "New session".
+pub(crate) const ON: &str = "on";
 
 /// What the Aside's toggle is called while the Aside is hidden, and while it shows.
 pub(crate) const SHOW_ASIDE: &str = "Show aside";
@@ -61,7 +66,45 @@ fn header(window: &Window, kit: &Kit) -> El {
         .shrink();
     let open = window.model.open();
     if open.route().is_none() {
-        return line.child(title(NEW_SESSION.to_owned(), kit));
+        // The Provisional Session is named by the Title its Prompt gives and the place it claims, a new Worktree until
+        // the one it begins in exists, and nothing it cannot read yet: the Checkout State comes as the Server answers.
+        if let Some(claimed) = crate::landing::claimed(window) {
+            let mut header = window.model.header_of(window.model.outlook(), &claimed);
+            header.checkout = None;
+            let line = session(line, &header, kit);
+            if !crate::landing::making_worktree(window) {
+                return line;
+            }
+            return line.child(
+                row()
+                    .key("band-checkout")
+                    .gap(4.0)
+                    .center_y()
+                    .min_w(0.0)
+                    .child(icons::glyph(shaman_icons::WORKTREE, 13.0, kit.c.icon_muted))
+                    .child(
+                        text(crate::landing::NEW_WORKTREE)
+                            .key("band-checkout-state")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        let line = line.child(title(NEW_SESSION.to_owned(), kit));
+        // Toward a Remote, the Landing says which.
+        return match window.model.outlook().remote_name() {
+            Some(remote) => line.child(
+                text(format!("{ON} {remote}"))
+                    .key("band-outlook")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            ),
+            None => line,
+        };
     }
     // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
     // gives it, and nothing it cannot read yet.

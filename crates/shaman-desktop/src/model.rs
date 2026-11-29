@@ -33,12 +33,12 @@ use shaman_client_model::{
     events::ManagedEvent,
     keys::Moment,
     listing::SessionListSurface,
-    submission::LandingPlace,
+    workspaces::WorkspaceResolutionSurface,
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
-use shaman_protocol::{ExecutionDirectoryStatus, Outlook, PromptDelivery, SessionReference};
+use shaman_protocol::{Outlook, PromptDelivery, SessionReference};
 
 use crate::run::{Ask, Desktop, Handed, Replier};
 use crate::theme::{self, Form};
@@ -86,8 +86,9 @@ impl Window {
         }
     }
 
-    /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
-    /// had open, if any, as a run that ended left it, asking the new run to attach it afresh. A Session keeps its id
+    /// A run began, its client just attached: the window lists this machine's Sessions, asks its Server where its Landing
+    /// stands where it has never asked, and stays in the Session it had open, if any, as a run that ended left it,
+    /// asking the new run to attach it afresh. A Session keeps its id
     /// across Servers, so it is attached afresh from whichever Server this run's is, and the reading judged as after
     /// the loss the run's end noted: what a stop withdrew comes back to the composer. One this run's Server does not
     /// hold, where that Server is another instance than the one it was read from, sends the reader to the list with
@@ -100,6 +101,7 @@ impl Window {
         if let Some(route) = self.model.open().route() {
             asks.push(owed::opening(route.clone()));
         }
+        asks.extend(self.resolve_landing());
         self.reply(asks);
     }
 
@@ -176,6 +178,39 @@ impl Window {
                 }
                 return Vec::new();
             }
+            RuntimeEvent::WorkspaceResolved {
+                outlook,
+                surface: WorkspaceResolutionSurface::Outlook,
+                request_id,
+                result,
+            } => {
+                if outlook == *self.model.outlook() {
+                    self.take_resolution(request_id, result);
+                }
+                return self.listing_asks();
+            }
+            RuntimeEvent::CheckoutPrepared {
+                attempt,
+                prompt_id,
+                result,
+            } => {
+                let mut asks = self.take_preparation(attempt, prompt_id, *result);
+                asks.extend(self.listing_asks());
+                return asks;
+            }
+            RuntimeEvent::CheckoutPreparationFailed {
+                attempt,
+                prompt_id,
+                failure,
+            } => {
+                let mut asks = owed::owed(self.apply(ClientEvent::CheckoutPreparationFailed {
+                    attempt,
+                    prompt_id,
+                    failure,
+                }));
+                asks.extend(self.listing_asks());
+                return asks;
+            }
             RuntimeEvent::Catalog { origin, event } => {
                 self.model
                     .sidebar_mut()
@@ -238,9 +273,16 @@ impl Window {
     }
 
     /// Applies `event` to the model. What it cannot take, a stream's change landing on a Session it no longer holds
-    /// as one that runs on past a Session left may send, it passes over, asking nothing.
+    /// as one that runs on past a Session left may send, it passes over, asking nothing. A claim it lets go of, however
+    /// it ended, sends the Landing back where it stood before the claim moved it, as `worktree.afterCreation` says.
     pub(crate) fn apply(&mut self, event: ClientEvent) -> Applied {
-        self.model.apply(event).unwrap_or_default()
+        let applied = self.model.apply(event).unwrap_or_default();
+        if applied.released.is_some() {
+            let after_creation = self.model.settings().worktree.after_creation;
+            let outlook = self.model.outlook().clone();
+            self.landing.let_go(&outlook, after_creation);
+        }
+        applied
     }
 
     /// Opens `session`, as the reader choosing its row does: the main view is carried into it at once, and its attach
@@ -297,19 +339,15 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Sends the draft of the Session in view to it as a Prompt delivered as `delivery`, as Return or Alt+Return asks.
-    /// The model takes the draft as it sends it, emptying the composer with it; a draft it refuses stays, and the
-    /// composer line says why.
+    /// Sends the draft in view as a Prompt, as Return or Alt+Return asks: to the Session in view, delivered as
+    /// `delivery`, or from the Landing, as the first Prompt of a Session begun where the Landing stands, which shows at
+    /// once as the Provisional Session. The model takes the draft as it sends it, emptying the composer with it; a
+    /// draft it refuses stays, and the composer line says why. A refused Provisional Session is asked for again, with
+    /// the same Prompt where nothing is typed.
     pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            // Only a Session open is written to here, and a Prompt to one goes nowhere a Landing names.
-            landing: LandingPlace {
-                execution_directory: None,
-                execution_status: ExecutionDirectoryStatus::Available,
-                new_worktree: None,
-                resolving: None,
-            },
+            landing: self.landing.place(),
         }));
         self.reply(owed::owed(applied));
         self.show_draft();

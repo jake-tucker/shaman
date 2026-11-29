@@ -39,7 +39,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
         .help(NEW_SESSION)
-        .on_press(|window: &mut Window| window.leave_session())
+        .on_press(Window::new_session)
         .build(kit)
         .key("new-session");
     col()

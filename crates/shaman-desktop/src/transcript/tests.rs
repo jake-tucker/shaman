@@ -188,7 +188,7 @@ fn a_reader_sees_this_machines_sessions_and_opens_one() {
         element(&rt, &listed_key(&second)).label,
         Some(second.id.to_string())
     );
-    assert!(find(&rt, "choose-session").is_some(), "nothing is open yet");
+    assert!(find(&rt, "landing").is_some(), "nothing is open yet");
 
     let (snapshot, answer) = {
         let mut snapshot = fixtures::snapshot(&first, "Draw the invite");
@@ -196,10 +196,7 @@ fn a_reader_sees_this_machines_sessions_and_opens_one() {
         (snapshot, answer)
     };
     press(&mut rt, &listed_key(&first));
-    assert!(
-        find(&rt, "choose-session").is_none(),
-        "carried into it at once"
-    );
+    assert!(find(&rt, "landing").is_none(), "carried into it at once");
     hand(
         &mut rt,
         RuntimeEvent::SessionAttached {
@@ -810,10 +807,7 @@ fn start_server_after_a_stop_sends_the_reader_to_the_list_where_the_session_is_n
     );
 
     assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
-    assert!(
-        find(&rt, "choose-session").is_some(),
-        "the reader is on the list"
-    );
+    assert!(find(&rt, "landing").is_some(), "the reader is on the list");
     assert_eq!(
         rt.state
             .model
@@ -962,10 +956,7 @@ fn after_a_run_ends_as_its_session_cannot_be_read_try_again_goes_back_to_the_lis
         )),
         "the Session that could not be read is not read again by itself"
     );
-    assert!(
-        find(&rt, "choose-session").is_some(),
-        "the reader is on the list"
-    );
+    assert!(find(&rt, "landing").is_some(), "the reader is on the list");
     assert!(
         asks.iter()
             .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListSessions(_)))),

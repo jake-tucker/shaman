@@ -1,5 +1,6 @@
 //! The Session the main view has open: its Transcript and the composer beneath, under the band that heads it with
-//! its Title (`src/band.rs`), or what stands in its place while it is on its way open or failed to open.
+//! its Title (`src/band.rs`), or what stands in its place while it is on its way open or failed to open; with none
+//! open, the Landing or the Provisional Session its first Prompt shows (`src/landing.rs`).
 //!
 //! The Transcript is the TUI's, opened in place, in the Session Content Column at the prototype's cap: no wider than
 //! [`COLUMN`], whatever `session.contentWidth` says, which is the TUI's alone. It is `virtual_rows` on a growth stack
@@ -99,9 +100,6 @@ const OPENED_INDENT: f32 = 26.0;
 /// The height of a marker's line, a Turn Fold's or a Group's, in points.
 const MARKER_HEIGHT: f32 = 26.0;
 
-/// What the pane says while no Session is open.
-pub(crate) const CHOOSE: &str = "Choose a session to read it here";
-
 /// What the main view says once a Session has been on its way open for longer than its quiet time.
 pub(crate) const LOADING: &str = "Loading";
 
@@ -175,7 +173,11 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         .min_w(0.0);
     let open = window.model.open();
     if open.route().is_none() {
-        return pane.child(none_open(window, kit));
+        // The first Prompt shows at once as the Provisional Session; before it, the Landing.
+        return match window.model.provisional() {
+            Some(claim) => crate::landing::provisional(window, claim, kit),
+            None => pane.child(crate::landing::view(window, kit)),
+        };
     }
     // On its way, and failed to open, the composer stands at the foot and takes a draft behind a disabled Send.
     let waiting = |pane: El, above: El| {
@@ -213,39 +215,6 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
     });
     pane.child(transcript(window, reference, drawing, version))
         .child(crate::composer::view(window, kit))
-}
-
-/// What the pane holds while no Session is open: the wordmark, the Channel where it is not the release one, and what
-/// to do.
-fn none_open(window: &Window, kit: &Kit) -> El {
-    let mut none = col()
-        .key("none-open")
-        .w_full()
-        .grow(1.0)
-        .center()
-        .gap(4.0)
-        .child(
-            text("Shaman")
-                .key("wordmark")
-                .font(kit.ty.body)
-                .color(kit.c.text_faint),
-        );
-    // Any Channel but the release one is named wherever the window stands; the release one, the ordinary case, is
-    // never named.
-    if !window.channel.is_release() {
-        none = none.child(
-            text(window.channel.as_str().to_owned())
-                .key("channel")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        );
-    }
-    none.child(
-        text(CHOOSE)
-            .key("choose-session")
-            .font(kit.ty.small)
-            .color(kit.c.text_muted),
-    )
 }
 
 /// The row a Session that failed to open stands as: why, as its Server said, and the way to ask for it again, or where
@@ -294,7 +263,8 @@ fn failed_to_open(error: &str, departed: bool, kit: &Kit) -> El {
     )
 }
 
-/// The Transcript: the rows the model keeps, each built only in view and kept while its revision stands.
+/// The Transcript: the rows the model keeps, each built only in view and kept while its revision stands, and after the
+/// latest the Working Indicator while the Session works.
 fn transcript(
     window: &Window,
     session: &SessionReference,
@@ -391,7 +361,11 @@ fn transcript(
 /// its Provider says works, where it says one, and never the Agent Selection, so changing that while the Turn works
 /// leaves it as it was. Its words are read where a screen reader lands on it, and
 /// never spoken by themselves.
-fn working_indicator(indicator: &WorkingIndicator, now: SessionTimestamp, k: &Kit) -> El {
+pub(crate) fn working_indicator(
+    indicator: &WorkingIndicator,
+    now: SessionTimestamp,
+    k: &Kit,
+) -> El {
     let c = &k.c;
     let mut said = Vec::new();
     if let Some(watching) = &indicator.watching {
@@ -635,7 +609,7 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, model: &C
 
 /// A Prompt: a bubble at the right of the column. It says to a screen reader whose it is, then its text, then how many
 /// Attachments it binds; one not yet delivered is drawn muted, and says so.
-fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending: bool) -> El {
+pub(crate) fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending: bool) -> El {
     let mut bubble = col()
         .max_w(BUBBLE)
         .shrink()
@@ -1202,7 +1176,7 @@ fn counting(window: &Window) -> Option<(String, Duration)> {
     let now = window.session_clock.now();
     Some((
         working_elapsed(since, now),
-        Duration::from_millis(until_elapsed_moves(since, now)),
+        Duration::from_millis(until_elapsed_moves(since, now)).min(window.timings.live_work_tick),
     ))
 }
 

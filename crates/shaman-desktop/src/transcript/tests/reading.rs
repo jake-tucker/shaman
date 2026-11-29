@@ -651,7 +651,7 @@ fn a_session_known_deleted_that_fails_to_open_offers_the_way_back_and_not_try_ag
     assert_eq!(back.role, "button");
     assert_eq!(back.label.as_deref(), Some(BACK_TO_SESSIONS));
     press(&mut rt, "opening-back");
-    assert!(drawn(&rt, "choose-session"), "back to the list");
+    assert!(drawn(&rt, "landing"), "back to the list");
 }
 
 /// Drags from the start of the text keyed `from` to the end of the one keyed `to`.

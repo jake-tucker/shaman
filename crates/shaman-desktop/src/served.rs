@@ -577,3 +577,92 @@ fn try_again_after_the_open_session_was_deleted_says_it_cannot_be_read() {
     assert!(find(&served.rt, "band-title").is_none());
     served.close();
 }
+
+#[test]
+fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_on() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-landing"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let directory = workspace(&holder);
+    let mut served = Served::on(&server);
+    // The window stands in the Workspace, as one its reader chose would; its Server says where that is.
+    served.rt.update({
+        let directory = directory.clone();
+        move |window, _| window.landing = crate::landing::Landing::at(directory)
+    });
+    served.until("the Landing's place is resolved", |rt| {
+        rt.state.landing.is_resolved().then_some(())
+    });
+    assert_eq!(text_of(&served.rt, "reading-workspace-text"), "scripted");
+
+    // The reader writes the first Prompt and sends it: the Provisional Session shows at once, before any answer.
+    press(&mut served.rt, "composer");
+    served.rt.key(KeyEvent {
+        key: Key::Text("Begin from the Landing".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    let claim = served
+        .rt
+        .state
+        .model
+        .provisional()
+        .expect("the Provisional Session")
+        .clone();
+    let bubble = crate::landing::prompt_key(&claim);
+    assert_eq!(
+        row_text(&served.rt, &bubble).as_deref(),
+        Some("Begin from the Landing")
+    );
+    assert_eq!(
+        text_of(&served.rt, "working-indicator-label"),
+        shaman_client_model::working::WorkingState::Working.label()
+    );
+    assert!(find(&served.rt, "working-indicator-detail").is_none());
+    assert_eq!(text_of(&served.rt, "band-title"), "Begin from the Landing");
+    assert!(
+        crate::testing::said_by(&served.rt, "composer-button")
+            .is_some_and(|said| said.starts_with(crate::composer::STOP))
+    );
+
+    // The Server answers with the Session, which takes the view's place: its Prompt reaches the Agent, the indicator
+    // counts its time, and the Sidebar lists its row. The keys stay in the composer throughout.
+    let session = served.until("the Session arrives", |rt| {
+        rt.state.model.open().snapshot()?;
+        rt.state.model.open().reference().cloned()
+    });
+    assert!(served.rt.state.model.provisional().is_none());
+    served.until("its Prompt reaches the Agent", |_| {
+        (server.prompts() == ["Begin from the Landing"]).then_some(())
+    });
+    served.until("the indicator counts its time", |rt| {
+        find(rt, "working-indicator-detail")
+    });
+    let row = crate::sessions::key_of(&session);
+    served.until("the Sidebar lists its row", |rt| find(rt, &row));
+    assert!(
+        crate::testing::element(&served.rt, &row)
+            .label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("Begin from the Landing"))
+    );
+    assert!(
+        served
+            .rt
+            .elements()
+            .into_iter()
+            .any(|element| element.focused && element.key.as_deref() == Some("composer")),
+        "the keys are in the composer"
+    );
+    assert_eq!(
+        server.provider.scripts.lock().unwrap().len(),
+        1,
+        "one Session was begun"
+    );
+    served.close();
+    drop(server);
+}

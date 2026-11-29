@@ -13,6 +13,7 @@ use shaman_client_model::{client::ClientModel, draft::DraftKey, sidebar::Sidebar
 use shaman_managed_client::channel::Channel;
 use shaman_protocol::{SessionTimestamp, Workspace};
 
+use crate::landing::Landing;
 use crate::layout::{self, Opening, Panes, Size};
 use crate::os::{Paths, Services};
 use crate::platform::{Controls, Platform};
@@ -84,6 +85,8 @@ pub(crate) struct Window {
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
     pub(crate) titled: bool,
+    /// Where the Landing stands, which a Session begun from it begins in.
+    pub(crate) landing: Landing,
     /// The wall clock the open Session's own moments are read against: how long the work its Working Indicator
     /// stands for has been under way.
     pub(crate) session_clock: SessionClock,
@@ -139,7 +142,8 @@ impl Window {
     ) -> Window {
         // Where the window stands, which nothing it draws yet narrows to: its user's home, as a window opened from the
         // OS has no other place of its own.
-        let mut model = ClientModel::new(Workspace::directory(paths.home().unwrap_or_default()));
+        let home = paths.home().unwrap_or_default();
+        let mut model = ClientModel::new(Workspace::directory(home.clone()));
         model.sidebar_mut().seed_scope(opening.scope);
         Window {
             size: opening.size,
@@ -161,6 +165,7 @@ impl Window {
             armed: None,
             sidebar: sessions::Sidebar::default(),
             titled: false,
+            landing: Landing::at(home),
             session_clock: SessionClock::system(),
             counted: None,
         }
@@ -258,7 +263,16 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .h_full()
         .fill(kit.c.bg_base)
         // The panes give way to a window short of room as it is laid out.
-        .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]));
+        .on_layout(|window: &mut Window, rect| window.panes.fit(rect[2]))
+        // "New session" wherever the keys are, the composer's field among them, which takes keys before the window.
+        .on_key_preview(|window: &mut Window, ev, _| {
+            let attached = matches!(window.server, ServerStanding::Attached);
+            if attached && crate::composer::is(window, ev, "mod+n") {
+                window.new_session();
+                return true;
+            }
+            false
+        });
     match &window.server {
         ServerStanding::WholeWindow(state) => root
             .child(whole_window_band(kit, controls))
@@ -332,7 +346,7 @@ fn panes(
         .inspector(
             &window.panes.aside,
             |window: &mut Window| &mut window.panes.aside,
-            aside::view(kit),
+            aside::view(window, kit),
         )
         .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)

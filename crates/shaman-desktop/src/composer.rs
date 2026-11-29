@@ -75,9 +75,22 @@ pub(crate) enum Caret {
     End,
 }
 
-/// The composer: the composer line, then the box holding the field and, under it at its right, the button, in the
-/// Session Content Column.
+/// The composer at the foot of the Session Content Column, no wider than its cap: the composer line, then the box
+/// holding the field and, under it at its right, the button.
 pub(crate) fn view(window: &Window, kit: &Kit) -> El {
+    // It stands in the Session Content Column, no wider than its cap.
+    col()
+        .w_full()
+        .px(INSET)
+        .pb(INSET)
+        .items_center()
+        .child(composer(window, kit).max_w(COLUMN))
+}
+
+/// The composer as it stands wherever it stands, at a Session's foot or on the Landing, as wide as it is given: the
+/// composer line, then the box holding the field and, under it at its right, the button. It is one element under one
+/// key wherever it stands, its field's own model holding the keys as it moves.
+pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let field = text_input(&window.composer, kit.ty.body)
         .key("composer")
         .label("Prompt")
@@ -110,17 +123,13 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .on_press(|window: &mut Window| window.composer.focused = true)
         .child(auto_grow(field, LINES.0, LINES.1))
         .child(foot);
-    // It stands in the Session Content Column, no wider than its cap.
-    col().w_full().px(INSET).pb(INSET).items_center().child(
-        col()
-            .key("composer-foot")
-            .w_full()
-            .max_w(COLUMN)
-            .min_w(0.0)
-            .gap(6.0)
-            .child(line(window, kit))
-            .child(boxed),
-    )
+    col()
+        .key("composer-foot")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(line(window, kit))
+        .child(boxed)
 }
 
 /// The composer line, which says a refusal and what else the model has to say of the composer. It is a polite status
@@ -150,9 +159,10 @@ fn line(window: &Window, kit: &Kit) -> El {
 }
 
 /// The one button, as the model reads it: Stop with nothing typed where there is something to interrupt, reading
-/// "esc again" once Esc has armed it; otherwise what Return does, Steer where a Turn is at work and Send where none is,
-/// disabled where the model would send nothing, as while the Session in view is on its way or failed to open. A press
-/// leaves the keys where they were.
+/// "esc again" once Esc has armed it, the Provisional Session on its way among them; "Try again" with nothing typed
+/// where the Session the Landing's Prompt asked for was refused; otherwise what Return does, Steer where a Turn is at
+/// work and Send where none is, disabled where the model would send nothing, as while the Session in view is on its way
+/// or failed to open. A press leaves the keys where they were.
 fn button(window: &Window, kit: &Kit) -> El {
     let reading = window.model.composer_button(false);
     let button = match reading.act {
@@ -180,15 +190,15 @@ fn button(window: &Window, kit: &Kit) -> El {
                 })
                 .on_press(Window::stop)
         }
-        ComposerAct::Retry => Button::new("Try again")
-            .variant(ButtonVariant::Contrast)
-            .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
         ComposerAct::Steer => Button::new(STEER)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
         ComposerAct::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
             .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
+        ComposerAct::Retry => Button::new(crate::landing::TRY_AGAIN)
+            .variant(ButtonVariant::Contrast)
+            .on_press(Window::try_again),
     };
     button
         .control_size(ControlSize::Small)
@@ -208,7 +218,7 @@ fn keys_of(platform: Platform) -> KeyPlatform {
 }
 
 /// Whether `ev` is `chord` as the window's platform says it.
-fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
+pub(crate) fn is(window: &Window, ev: &KeyEvent, chord: &str) -> bool {
     Chord::parse(chord).is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform)))
 }
 

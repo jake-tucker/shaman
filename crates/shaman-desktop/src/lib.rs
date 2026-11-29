@@ -32,6 +32,7 @@ mod fixtures;
 #[cfg(test)]
 mod frame_cost;
 mod icons;
+mod landing;
 mod lasting;
 mod launch;
 mod layout;

@@ -74,7 +74,8 @@ pub(crate) struct Timings {
     /// How long a start draws nothing but the band before saying it is starting, since attaching to a running
     /// Server takes milliseconds.
     pub(crate) quiet_start: Duration,
-    /// How often a Sidebar listing live work is drawn again, so the durations it counts move.
+    /// How often live work on show is drawn again so the durations it counts move: a Sidebar listing live work, and at
+    /// most as long before the open Session's Working Indicator wakes to tick its elapsed time.
     pub(crate) live_work_tick: Duration,
 }
 
