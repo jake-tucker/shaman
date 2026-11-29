@@ -515,7 +515,7 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     let c = &kit.c;
     let mut title = row()
         .gap(8.0)
-        .child(icon_slot(&said, 15.0, c.icon_base))
+        .children(said.icon.map(|icon| icons::glyph(icon, 15.0, c.icon_base)))
         .child(
             row().grow(1.0).min_w(0.0).child(
                 text(said.title.clone())
