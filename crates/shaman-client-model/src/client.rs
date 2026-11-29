@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod approvals;
+mod availability;
 mod composing;
 mod disclosing;
 mod file_diffs;
@@ -53,6 +54,7 @@ mod tests;
 mod transcribing;
 mod working;
 
+pub use availability::{AvailabilityContext, CommandAvailability, PaneVisibility};
 pub use working::SubagentInterventionCounts;
 
 /// The Remote the Outlook is turned toward while the reader is shown its

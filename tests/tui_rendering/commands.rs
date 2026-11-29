@@ -82,8 +82,8 @@ fn slash_settle_sets_the_open_session_aside() {
     );
 }
 
-/// On the Landing there is no Session to set aside, so the command names none
-/// and the view stays where it is.
+/// On the Landing there is no Session to set aside, so the command refuses on
+/// the composer line and leaves the view where it is.
 #[test]
 fn slash_settle_on_the_landing_sets_nothing_aside() {
     let mut application = Application::default();
@@ -98,6 +98,11 @@ fn slash_settle_on_the_landing_sets_nothing_aside() {
             )))
             .expect("invoke the settle command with no session open"),
         ApplicationTransition::Continue
+    );
+    let screen = rendered_application_rows(&application).join("\n");
+    assert!(
+        screen.contains("Open a session to settle it"),
+        "refusing /settle on the landing says why: {screen}"
     );
 }
 
@@ -987,5 +992,93 @@ fn pressing_a_completion_confirms_it() {
     assert_eq!(
         left_click_at(&mut application, new),
         ApplicationTransition::DetachSession
+    );
+}
+
+#[test]
+fn listed_commands_that_cannot_act_say_why_on_the_composer_line() {
+    for (command, expected) in [
+        (
+            SemanticCommandId::SessionSettle,
+            "Open a session to settle it",
+        ),
+        (
+            SemanticCommandId::SessionUnsettle,
+            "Open a session to unsettle it",
+        ),
+        (
+            SemanticCommandId::SessionRename,
+            "Open a session to rename it",
+        ),
+        (
+            SemanticCommandId::SessionDelete,
+            "Open a session to delete it",
+        ),
+        (
+            SemanticCommandId::QueuedPromptsOpen,
+            "No prompts are queued",
+        ),
+        (SemanticCommandId::ApprovalOpen, "No approval is pending"),
+        (
+            SemanticCommandId::QuestionnaireOpen,
+            "No questionnaire is pending",
+        ),
+        (
+            SemanticCommandId::SubagentBrowse,
+            "No subagents are working",
+        ),
+        (
+            SemanticCommandId::ApprovalPostureCycle,
+            "Open a session to change its approval posture",
+        ),
+        (
+            SemanticCommandId::TranscriptFoldsToggle,
+            "Open a session to toggle transcript folds",
+        ),
+        (
+            SemanticCommandId::TranscriptGroupsToggle,
+            "Open a session to toggle transcript groups",
+        ),
+        (
+            SemanticCommandId::ComposerPasteExpand,
+            "The draft has no collapsed paste to expand",
+        ),
+        (SemanticCommandId::RemoteRetry, "No remote is unreachable"),
+    ] {
+        let mut application = Application::default();
+        assert_eq!(
+            application
+                .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                    command
+                )))
+                .expect("invoke unavailable command"),
+            ApplicationTransition::Continue,
+            "{}",
+            command.as_str()
+        );
+        let screen = rendered_application_rows_at(&application, 120, 20).join("\n");
+        assert!(
+            screen.contains(expected),
+            "{} should say {expected:?} on the composer line:\n{screen}",
+            command.as_str()
+        );
+    }
+
+    // Deleting a Working Session says why instead of doing nothing silently.
+    let workspace = workspace_dir();
+    let mut working = Application::new(workspace.path(), Default::default());
+    let (_, _, _) = enter_active_session(&mut working, workspace.path());
+    assert_eq!(
+        working
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                SemanticCommandId::SessionDelete
+            )))
+            .expect("refuse delete on working session"),
+        ApplicationTransition::Continue
+    );
+    let screen = rendered_application_rows_at(&working, 120, 20).join("\n");
+    assert!(
+        screen.contains("Stop this session before deleting it"),
+        "deleting a working session must say why:\n{screen}"
     );
 }

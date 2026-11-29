@@ -57,7 +57,7 @@ use shaman_protocol::{
 
 use crate::{
     agent_selection::SelectionAsk,
-    client::ClientModel,
+    client::{AvailabilityContext, ClientModel, CommandAvailability},
     commands::SemanticCommandId,
     compaction::CompactionRefusal,
     connection::Lifecycle,
@@ -1051,6 +1051,14 @@ impl ClientModel {
         };
         match kind {
             SessionCommandKind::FoldsToggle => {
+                if let CommandAvailability::Unavailable(reason) = self.command_availability(
+                    SemanticCommandId::TranscriptFoldsToggle,
+                    &AvailabilityContext::for_desktop(),
+                ) {
+                    self.say(reason);
+                    self.close_composer_mode();
+                    return Applied::default();
+                }
                 self.disclose(Unfolding::ToggleFoldPosture);
                 self.close_composer_mode();
                 let expanded: Vec<ActivityId> = self
@@ -1074,6 +1082,14 @@ impl ClientModel {
                 }
             }
             SessionCommandKind::GroupsToggle => {
+                if let CommandAvailability::Unavailable(reason) = self.command_availability(
+                    SemanticCommandId::TranscriptGroupsToggle,
+                    &AvailabilityContext::for_desktop(),
+                ) {
+                    self.say(reason);
+                    self.close_composer_mode();
+                    return Applied::default();
+                }
                 self.disclose(Unfolding::ToggleGroupPosture);
                 self.close_composer_mode();
                 Applied::default()

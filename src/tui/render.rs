@@ -8272,8 +8272,9 @@ fn render_pending_prompts(
     detail: ResponsiveDetail,
     theme: &Theme,
 ) {
-    let leader = binding_label(&CommandId::BeginLeader);
-    let queue = binding_label(&CommandId::OpenQueuedPrompts);
+    let queue = binding_label(&CommandId::InvokeSemantic(
+        SemanticCommandId::QueuedPromptsOpen,
+    ));
     let managing = matches!(
         state.model.composer_mode(),
         ComposerMode::QueuedPrompts { .. }
@@ -8287,7 +8288,7 @@ fn render_pending_prompts(
             binding_label(&CommandId::CancelSelectedPrompt)
         )
     } else {
-        format!(" Pending · {leader} {queue} manage ")
+        format!(" Pending · {queue} manage ")
     };
     let selected = match state.model.composer_mode() {
         ComposerMode::QueuedPrompts { selected } => Some(selected),

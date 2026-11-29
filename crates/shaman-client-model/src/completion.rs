@@ -6,7 +6,7 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use shaman_protocol::{SkillCatalog, SkillCatalogStatus, SkillDescriptor, SkillId};
+use shaman_protocol::{ClientKind, SkillCatalog, SkillCatalogStatus, SkillDescriptor, SkillId};
 
 use crate::{
     commands::{SemanticCommandId, catalog::SEMANTIC_COMMANDS},
@@ -28,13 +28,22 @@ pub fn slash_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize>)> 
     (!query.chars().any(char::is_whitespace)).then_some((query, 0..text.len()))
 }
 
-/// The commands a slash command's completion offers for `query`, best first
-/// and at most [`AUTOCOMPLETE_LIMIT`] of them: each command with a slash
-/// command, ranked by its name, then its aliases, its title and its
-/// description, a name before an alias before the words.
+/// The commands a slash command's completion offers for `query` in the TUI,
+/// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: each command the TUI
+/// offers with a slash command, ranked by its name, then its aliases, its title
+/// and its description, a name before an alias before the words.
 pub fn command_matches(query: &str) -> Vec<SemanticCommandId> {
+    command_matches_for(ClientKind::Tui, query)
+}
+
+/// The commands a slash command's completion offers for `query` in `client`,
+/// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: leaves out commands
+/// belonging solely to the other Client (such as the seven TUI commands in the
+/// desktop app).
+pub fn command_matches_for(client: ClientKind, query: &str) -> Vec<SemanticCommandId> {
     let mut matches = SEMANTIC_COMMANDS
         .iter()
+        .filter(|command| command.offered_to(client))
         .filter_map(|command| {
             let slash = command.slash?;
             let score = fuzzy_score(query, slash.name)
@@ -45,7 +54,7 @@ pub fn command_matches(query: &str) -> Vec<SemanticCommandId> {
                         .iter()
                         .filter_map(|alias| fuzzy_score(query, alias).map(|score| score + 10)),
                 )
-                .chain(fuzzy_score(query, command.title).map(|score| score + 20))
+                .chain(fuzzy_score(query, command.title_for(client)).map(|score| score + 20))
                 .chain(fuzzy_score(query, command.description).map(|score| score + 20))
                 .min()?;
             Some((score, slash.name, command.id.as_str(), command.id))

@@ -230,6 +230,11 @@ impl TranscriptFolds {
         self.resolve(activity_id, FoldStep::Folded) != FoldStep::Expanded
     }
 
+    /// Whether the whole axis stands expanded-by-default.
+    pub fn is_open(&self) -> bool {
+        self.posture == DisclosurePosture::Open
+    }
+
     /// Flips the whole axis between closed-by-default and open-by-default.
     /// Per-entry steps are dropped so one invocation always reaches a posture
     /// the reader can predict.
@@ -345,6 +350,11 @@ impl TranscriptGroups {
 
     pub fn is_collapsed(&self, group_id: ActivityId) -> bool {
         self.0.is_closed(group_id)
+    }
+
+    /// Whether the whole axis stands expanded-by-default.
+    pub fn is_open(&self) -> bool {
+        self.0.posture == DisclosurePosture::Open
     }
 
     pub fn toggle_posture(&mut self) {

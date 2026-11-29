@@ -1775,13 +1775,6 @@ const COMMAND_BINDINGS: &[CommandBinding] = &[
     },
 ];
 
-const LEADER_BINDINGS: &[CommandBinding] = &[CommandBinding {
-    code: KeyCode::Char('q'),
-    modifiers: KeyModifiers::NONE,
-    command: CommandId::OpenQueuedPrompts,
-    label: "q",
-}];
-
 const QUEUED_PROMPT_BINDINGS: &[CommandBinding] = &[
     CommandBinding {
         code: KeyCode::Enter,
@@ -1836,7 +1829,6 @@ pub(super) fn binding_label(command: &CommandId) -> &'static str {
     }
     COMMAND_BINDINGS
         .iter()
-        .chain(LEADER_BINDINGS)
         .chain(QUEUED_PROMPT_BINDINGS)
         .chain(INTERRUPT_CONFIRMATION_BINDINGS)
         .find(|binding| &binding.command == command)
@@ -1850,9 +1842,7 @@ pub(super) fn command_for_leader_event(event: InputEvent) -> Option<CommandId> {
         }
         _ => None,
     };
-    semantic
-        .or_else(|| command_from_scoped_bindings(event, LEADER_BINDINGS))
-        .or(Some(CommandId::CloseCommandMode))
+    semantic.or(Some(CommandId::CloseCommandMode))
 }
 
 pub(super) fn command_for_queued_prompt_event(event: InputEvent) -> Option<CommandId> {

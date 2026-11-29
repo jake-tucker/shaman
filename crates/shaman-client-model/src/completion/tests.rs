@@ -90,6 +90,39 @@ fn an_empty_slash_list_offers_at_most_the_limit_with_pairing_inside_it() {
 }
 
 #[test]
+fn desktop_slash_completions_omit_the_seven_tui_commands() {
+    for query in [
+        "",
+        "connect",
+        "pair",
+        "serve",
+        "relay",
+        "metrics",
+        "themes",
+        "onboarding",
+    ] {
+        let names: Vec<_> = command_matches_for(ClientKind::Desktop, query)
+            .into_iter()
+            .map(|id| descriptor(id).slash.expect("slash").name)
+            .collect();
+        for tui_only in [
+            "connect",
+            "pair",
+            "serve",
+            "relay",
+            "metrics",
+            "themes",
+            "onboarding",
+        ] {
+            assert!(
+                !names.contains(&tui_only),
+                "desktop slash completion for {query:?} must omit /{tui_only}: {names:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_slash_list_opens_only_for_a_single_word_draft_with_the_caret_at_its_end() {
     assert_eq!(slash_trigger("/", 1), Some(("", 0..1)));
     assert_eq!(slash_trigger("/mod", 4), Some(("mod", 0..4)));

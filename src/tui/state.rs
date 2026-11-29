@@ -21,7 +21,7 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
-    client::ClientModel,
+    client::{AvailabilityContext, ClientModel, CommandAvailability},
     compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
@@ -6516,8 +6516,10 @@ impl Application {
                 );
                 Ok(self.answer_availability_read(read))
             }
+            CommandId::OpenQueuedPrompts => {
+                self.invoke_semantic(SemanticCommandId::QueuedPromptsOpen)
+            }
             command @ (CommandId::BeginLeader
-            | CommandId::OpenQueuedPrompts
             | CommandId::SelectPreviousQueuedPrompt
             | CommandId::SelectNextQueuedPrompt
             | CommandId::PromoteSelectedPrompt
@@ -6678,19 +6680,9 @@ impl Application {
     /// lost Remote makes is decided here and nowhere else, so a key, a slash,
     /// a pointer and a Sidebar row all get the same answer.
     fn refuse_if_unreachable(&mut self, origin: &Outlook) -> bool {
-        if !self.state.is_unreachable(origin) {
-            return false;
-        }
-        let Some(remote) = origin.remote_name() else {
+        let Some(refusal) = self.state.model.connection().unreachable_refusal(origin) else {
             return false;
         };
-        // Naming the Remote, never "Shaman": the rest of the Client is working.
-        let why = self
-            .state
-            .unreachable_reason(origin)
-            .map(|reason| format!(" · {}", super::unreachable_reason::brief(reason)))
-            .unwrap_or_default();
-        let refusal = format!("{remote} is unreachable{why}; this waits until it answers");
         // The Directory Browser and the Workspace Picker each stand over the
         // Landing and keep the keys, so what either asked for is refused
         // inside it, where the reader is looking; the Landing goes on saying
@@ -6722,6 +6714,31 @@ impl Application {
             return true;
         }
         self.state.model.say(refusal);
+        true
+    }
+
+    /// Asks the shared model whether `command` can act right now in the TUI.
+    fn command_availability(&self, command: SemanticCommandId) -> CommandAvailability {
+        let current = self.state.agent_selection();
+        let current_model = self.state.model_picker.cached_model_for_options(current);
+        let context = AvailabilityContext {
+            in_sidekick_workspace: self.state.open_session_is_sidekicks(),
+            sessions_beneath_working: self.state.working_sessions_beneath().next().is_some(),
+            current_model: current_model.as_ref(),
+            ..AvailabilityContext::for_tui()
+        };
+        self.state.model.command_availability(command, &context)
+    }
+
+    /// Refuses `command` on the composer line with the shared model's sentence
+    /// when it cannot act, closing any composer mode (such as Leader) first,
+    /// and answers whether it was refused.
+    fn refuse_if_unavailable(&mut self, command: SemanticCommandId) -> bool {
+        let CommandAvailability::Unavailable(reason) = self.command_availability(command) else {
+            return false;
+        };
+        self.state.close_composer_mode();
+        self.state.model.say(reason);
         true
     }
 
@@ -7176,10 +7193,7 @@ impl Application {
                 }
             }
             SemanticCommandId::WorktreeList => {
-                if self.state.model.open().reference().is_some() {
-                    self.state
-                        .model
-                        .say("Start a new session before choosing a worktree".to_owned());
+                if self.refuse_if_unavailable(SemanticCommandId::WorktreeList) {
                     return ApplicationTransition::Continue;
                 }
                 if self.state.resolving_workspace().is_some() {
@@ -8168,22 +8182,29 @@ impl Application {
     }
 
     /// Puts the words of the Collapsed Paste the composer's cursor stands
-    /// beside back in place of its label. With no paste there, or while the
-    /// composer does not have the keys, it does nothing.
+    /// beside back in place of its label. When the draft holds no Collapsed
+    /// Paste (or in a Subagent's Session), refuses with the model's sentence
+    /// on the composer line.
     fn expand_paste(&mut self) -> ApplicationTransition {
         // Asked through the Leader, the command spends it whether or not a
         // paste stands at the cursor.
         if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
             self.state.close_composer_mode();
         }
-        if self.state.overlay_owns_input()
-            || self.state.reconnect_overlay_visible()
-            || self.state.open_subagent_parent().is_some()
-            || !self
-                .state
-                .composers()
-                .cursor_is_beside_paste(self.state.composer_key())
+        if self.state.overlay_owns_input() || self.state.reconnect_overlay_visible() {
+            return ApplicationTransition::Continue;
+        }
+        if self.refuse_if_unavailable(SemanticCommandId::ComposerPasteExpand) {
+            return ApplicationTransition::Continue;
+        }
+        if !self
+            .state
+            .composers()
+            .cursor_is_beside_paste(self.state.composer_key())
         {
+            self.state
+                .model
+                .say("Move the cursor beside a collapsed paste to expand it");
             return ApplicationTransition::Continue;
         }
         self.state.text_selection.set(None);
@@ -8705,10 +8726,10 @@ impl Application {
     /// Opens the Context overlay on the open Session and asks its Provider
     /// what fills that Session's context.
     fn read_open_session_context(&mut self) -> ApplicationTransition {
-        let Some(session) = self.state.model.open_session_for(
-            "This session has not started yet, so nothing fills its context",
-            "Open a session to see what fills its context",
-        ) else {
+        if self.refuse_if_unavailable(SemanticCommandId::SessionContext) {
+            return ApplicationTransition::Continue;
+        }
+        let Some(session) = self.state.model.open().reference().cloned() else {
             return ApplicationTransition::Continue;
         };
         self.state.model.clear_composer_line();
@@ -10110,6 +10131,19 @@ impl Application {
             | SemanticCommandId::ComposerMenuSelect
             | SemanticCommandId::ComposerMenuClose) => self.handle_composer_menu_command(command),
             SemanticCommandId::ApplicationExit => Ok(ApplicationTransition::Exit),
+            SemanticCommandId::QueuedPromptsOpen => {
+                if self.refuse_if_unavailable(SemanticCommandId::QueuedPromptsOpen) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.apply_to_model(ClientEvent::Reader(ReaderAct::OpenQueuedPrompts))
+            }
+            command @ (SemanticCommandId::CommandPaletteOpen
+            | SemanticCommandId::SidebarScopeChoose
+            | SemanticCommandId::ServerRestart
+            | SemanticCommandId::TranscriptFocus) => {
+                self.refuse_if_unavailable(command);
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ConnectOpen => {
                 self.state.connect_overlay.open();
                 self.state.close_composer_mode();
@@ -10502,6 +10536,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ModelList => {
+                if self.refuse_if_unavailable(SemanticCommandId::ModelList) {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 let current = self.state.agent_selection().cloned();
                 let provider_scope = self
                     .state
@@ -10518,6 +10555,9 @@ impl Application {
                 Ok(ApplicationTransition::ListModels(request))
             }
             SemanticCommandId::ApprovalPostureOpen => {
+                if self.refuse_if_unavailable(SemanticCommandId::ApprovalPostureOpen) {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 if let Some(posture) = self.state.model.open().projection().and_then(|session| {
                     (!session.snapshot().session.is_subagent()).then_some(())?;
                     session
@@ -10533,6 +10573,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ApprovalPostureCycle => {
+                if self.refuse_if_unavailable(SemanticCommandId::ApprovalPostureCycle) {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 let request = self.state.model.open().projection().and_then(|session| {
                     (!session.snapshot().session.is_subagent()).then_some(())?;
                     session
@@ -10591,6 +10634,8 @@ impl Application {
             | SemanticCommandId::SettingsRowOpen
             | SemanticCommandId::SettingsProviderLeave
             | SemanticCommandId::SettingsValueCycle
+            | SemanticCommandId::SettingsValuePrevious
+            | SemanticCommandId::SettingsValueNext
             | SemanticCommandId::SettingsReset
             | SemanticCommandId::SettingsClose
             | SemanticCommandId::SettingsNumericInsert(_)
@@ -10615,6 +10660,11 @@ impl Application {
                 Ok(Self::session_picker_listing_transition(listing))
             }
             SemanticCommandId::ApprovalOpen => {
+                if !matches!(invocation.subject, SemanticSubject::Approval(_))
+                    && self.refuse_if_unavailable(SemanticCommandId::ApprovalOpen)
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 let approval = self
                     .state
                     .pending_approvals()
@@ -10690,6 +10740,11 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::QuestionnaireOpen => {
+                if !matches!(invocation.subject, SemanticSubject::Questionnaire(_))
+                    && self.refuse_if_unavailable(SemanticCommandId::QuestionnaireOpen)
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 let questionnaire = self
                     .state
                     .pending_questionnaires()
@@ -10798,6 +10853,9 @@ impl Application {
                 Ok(self.handle_directory_browser_command(command, invocation.subject))
             }
             SemanticCommandId::SubagentBrowse => {
+                if self.refuse_if_unavailable(SemanticCommandId::SubagentBrowse) {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state.open_subagent_picker();
                 Ok(ApplicationTransition::Continue)
             }
@@ -11092,6 +11150,11 @@ impl Application {
             // so on the Landing there is nothing to set aside and the view
             // stays put.
             command @ (SemanticCommandId::SessionSettle | SemanticCommandId::SessionUnsettle) => {
+                if !matches!(invocation.subject, SemanticSubject::Session(_))
+                    && self.refuse_if_unavailable(command)
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state.close_composer_mode();
                 let settled = command == SemanticCommandId::SessionSettle;
                 let named = match invocation.subject {
@@ -11169,6 +11232,11 @@ impl Application {
             // `/rename` is the Title itself: set at once where it can stand as
             // written, and otherwise opened in the dialog to be put right.
             SemanticCommandId::SessionRename => {
+                if !matches!(invocation.subject, SemanticSubject::Session(_))
+                    && self.refuse_if_unavailable(SemanticCommandId::SessionRename)
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state.close_composer_mode();
                 let (named, written) = match invocation.subject {
                     SemanticSubject::Session(session) => (Some(session), None),
@@ -11338,6 +11406,9 @@ impl Application {
                 // which is what a key press and the banner's own affordance
                 // both mean by it.
                 SemanticSubject::View => {
+                    if self.refuse_if_unavailable(SemanticCommandId::RemoteRetry) {
+                        return Ok(ApplicationTransition::Continue);
+                    }
                     let outlook = self.state.model.outlook().clone();
                     self.retry_origin(outlook)
                 }
@@ -11356,13 +11427,19 @@ impl Application {
             // A command naming a Session takes that one away: the surface
             // that named it has already had the reader say it twice, which is
             // what asking again is for. Naming none means the row the session
-            // picker is on, which asks there.
+            // picker is on when that picker is open, and otherwise the open
+            // Session (checked through the shared availability function).
             SemanticCommandId::SessionDelete => {
                 if let SemanticSubject::Session(session) = invocation.subject {
                     self.state
                         .sidebar
                         .begin_deletion(self.state.model.sidebar_mut(), session.clone());
                     return Ok(ApplicationTransition::DeleteSession(session));
+                }
+                if !self.state.session_picker.is_open()
+                    && self.refuse_if_unavailable(SemanticCommandId::SessionDelete)
+                {
+                    return Ok(ApplicationTransition::Continue);
                 }
                 Ok(self.state.session_picker.begin_deletion().map_or(
                     ApplicationTransition::Continue,
@@ -11825,16 +11902,24 @@ impl Application {
     /// catalog instead when no concrete Model is cached to cycle through.
     fn cycle_model_reasoning_effort(&mut self) -> Result<ApplicationTransition> {
         let current = self.state.agent_selection().cloned();
+        let has_model = self
+            .state
+            .model_picker
+            .cached_model_for_options(current.as_ref())
+            .is_some();
+        if self.refuse_if_unavailable(SemanticCommandId::ModelOptionReasoningCycle) {
+            if !has_model && !self.state.model.open_session_is_subagent() {
+                let request = self.state.model_picker.begin_refresh();
+                return Ok(ApplicationTransition::ListModels(request));
+            }
+            return Ok(ApplicationTransition::Continue);
+        }
         let Some(model) = self
             .state
             .model_picker
             .cached_model_for_options(current.as_ref())
         else {
-            self.state
-                .model
-                .say("No concrete model is loaded yet; use /models to choose one".to_owned());
-            let request = self.state.model_picker.begin_refresh();
-            return Ok(ApplicationTransition::ListModels(request));
+            return Ok(ApplicationTransition::Continue);
         };
         match cycle_reasoning_effort(&model, current.as_ref()) {
             ReasoningCycle::Advanced(selection) => self.apply_agent_selection(selection),

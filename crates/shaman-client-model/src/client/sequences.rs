@@ -10,9 +10,10 @@ use shaman_protocol::{
     SessionReference,
 };
 
-use super::ClientModel;
+use super::{AvailabilityContext, ClientModel, CommandAvailability};
 use crate::{
-    compaction::{CompactionRefusal, compaction_refusal_text},
+    commands::SemanticCommandId,
+    compaction::CompactionRefusal,
     draft::{DraftKey, LeftBehind},
     entrance::{Applied, ClientTransition},
     moves::move_pending_acknowledgement,
@@ -161,24 +162,20 @@ impl ClientModel {
         refusal: Option<CompactionRefusal>,
         provider: Option<&str>,
     ) -> ClientTransition {
-        let Some(session) = self.open_session_for(
-            "This session has not started yet, so there is nothing to compact",
-            "Open a session to compact its context",
-        ) else {
+        let context = AvailabilityContext {
+            compaction_refusal: refusal,
+            provider_name: provider,
+            ..AvailabilityContext::for_desktop()
+        };
+        if let CommandAvailability::Unavailable(reason) =
+            self.command_availability(SemanticCommandId::SessionCompact, &context)
+        {
+            self.say(reason);
+            return ClientTransition::Continue;
+        }
+        let Some(session) = self.open.reference().cloned() else {
             return ClientTransition::Continue;
         };
-        if self
-            .open
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.session.parent.is_some())
-        {
-            self.say("A subagent's context is compacted only when its provider chooses to");
-            return ClientTransition::Continue;
-        }
-        if let Some(refusal) = refusal {
-            self.say(compaction_refusal_text(refusal, provider));
-            return ClientTransition::Continue;
-        }
         self.clear_composer_line();
         ClientTransition::CompactSession {
             session,
@@ -195,18 +192,19 @@ impl ClientModel {
         path: Option<PathBuf>,
         sidekicks: bool,
     ) -> (ClientTransition, Option<SessionReference>) {
-        let Some(session) = self.open_session_for(
-            "This session has not started yet, so it has nowhere to move from",
-            "Open a session to move it",
-        ) else {
-            return (ClientTransition::Continue, None);
+        let context = AvailabilityContext {
+            in_sidekick_workspace: sidekicks,
+            ..AvailabilityContext::for_desktop()
         };
-        if sidekicks {
-            self.say(
-                "A sidekick's session never moves: the sidekick workspace is what makes it one",
-            );
+        if let CommandAvailability::Unavailable(reason) =
+            self.command_availability(SemanticCommandId::SessionMove, &context)
+        {
+            self.say(reason);
             return (ClientTransition::Continue, None);
         }
+        let Some(session) = self.open.reference().cloned() else {
+            return (ClientTransition::Continue, None);
+        };
         match path {
             Some(path) => (
                 self.move_session(session, MoveDestination::Directory { path }),

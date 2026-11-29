@@ -4,9 +4,10 @@ use super::*;
 use crate::chord::Platform;
 
 /// Every terminal binding the catalog declares, as the TUI has always
-/// answered to them: the command, whether its key follows the Leader, the
-/// key, and how a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 20] = [
+/// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
+/// binding): the command, whether its key follows the Leader, the key, and how
+/// a reader is told it.
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 21] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -126,6 +127,12 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 20] = [
         true,
         Chord::plain(','),
         "Ctrl+X ,",
+    ),
+    (
+        SemanticCommandId::QueuedPromptsOpen,
+        true,
+        Chord::plain('q'),
+        "Ctrl+X Q",
     ),
 ];
 
@@ -320,5 +327,192 @@ fn a_window_reaches_new_session_and_switch_workspace_by_their_chords_on_every_pl
             chords.len(),
             "{platform:?}: one command a chord"
         );
+    }
+}
+
+#[test]
+fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
+    let expected = [
+        // Session (12)
+        (SemanticCommandId::SessionNew, CommandGroup::Session),
+        (SemanticCommandId::SessionSidekick, CommandGroup::Session),
+        (SemanticCommandId::SessionList, CommandGroup::Session),
+        (SemanticCommandId::SessionSettle, CommandGroup::Session),
+        (SemanticCommandId::SessionRename, CommandGroup::Session),
+        (SemanticCommandId::SessionMove, CommandGroup::Session),
+        (SemanticCommandId::SessionDelete, CommandGroup::Session),
+        (SemanticCommandId::SessionCompact, CommandGroup::Session),
+        (SemanticCommandId::SessionContext, CommandGroup::Session),
+        (SemanticCommandId::QueuedPromptsOpen, CommandGroup::Session),
+        (SemanticCommandId::ApprovalOpen, CommandGroup::Session),
+        (SemanticCommandId::SubagentBrowse, CommandGroup::Session),
+        // Workspace (3)
+        (SemanticCommandId::WorkspaceList, CommandGroup::Workspace),
+        (SemanticCommandId::WorkspaceBrowse, CommandGroup::Workspace),
+        (SemanticCommandId::WorktreeList, CommandGroup::Workspace),
+        // Agent (3)
+        (SemanticCommandId::ModelList, CommandGroup::Agent),
+        (
+            SemanticCommandId::ModelOptionReasoningCycle,
+            CommandGroup::Agent,
+        ),
+        (SemanticCommandId::ApprovalPostureCycle, CommandGroup::Agent),
+        // View (8)
+        (SemanticCommandId::CommandPaletteOpen, CommandGroup::View),
+        (SemanticCommandId::SidebarToggle, CommandGroup::View),
+        (SemanticCommandId::AsideToggle, CommandGroup::View),
+        (SemanticCommandId::SidebarScopeChoose, CommandGroup::View),
+        (SemanticCommandId::TranscriptFocus, CommandGroup::View),
+        (SemanticCommandId::TranscriptFoldsToggle, CommandGroup::View),
+        (
+            SemanticCommandId::TranscriptGroupsToggle,
+            CommandGroup::View,
+        ),
+        (SemanticCommandId::ComposerPasteExpand, CommandGroup::View),
+        // App (4)
+        (SemanticCommandId::SettingsOpen, CommandGroup::App),
+        (SemanticCommandId::RemoteRetry, CommandGroup::App),
+        (SemanticCommandId::ServerRestart, CommandGroup::App),
+        (SemanticCommandId::ApplicationExit, CommandGroup::App),
+    ];
+
+    let actual: Vec<_> = listed_commands()
+        .map(|command| (command.id, command.group().expect("listed has a group")))
+        .collect();
+    assert_eq!(actual, expected);
+
+    // Every descriptor with `listed: Some(_)` appears in `listed_commands()`.
+    let flagged: HashSet<_> = descriptors()
+        .filter(|command| command.is_listed())
+        .map(|command| command.id)
+        .collect();
+    let ordered: HashSet<_> = expected.iter().map(|(id, _)| *id).collect();
+    assert_eq!(flagged, ordered);
+}
+
+#[test]
+fn toggle_commands_declare_both_titles_and_window_only_titles_override_on_desktop() {
+    for (id, to_enable, to_disable) in [
+        (
+            SemanticCommandId::SessionSettle,
+            "Settle session",
+            "Unsettle session",
+        ),
+        (
+            SemanticCommandId::SidebarToggle,
+            "Show sidebar",
+            "Hide sidebar",
+        ),
+        (SemanticCommandId::AsideToggle, "Show aside", "Hide aside"),
+        (
+            SemanticCommandId::TranscriptFoldsToggle,
+            "Expand all folds",
+            "Collapse all folds",
+        ),
+        (
+            SemanticCommandId::TranscriptGroupsToggle,
+            "Expand all groups",
+            "Collapse all groups",
+        ),
+    ] {
+        let listed = descriptor(id).listed.expect("listed toggle command");
+        assert_eq!(
+            listed.toggle_titles,
+            Some(ToggleTitles {
+                to_enable,
+                to_disable,
+            }),
+            "{}",
+            id.as_str()
+        );
+    }
+
+    assert_eq!(
+        descriptor(SemanticCommandId::ApplicationExit).title_for(ClientKind::Tui),
+        "Exit Shaman"
+    );
+    assert_eq!(
+        descriptor(SemanticCommandId::ApplicationExit).title_for(ClientKind::Desktop),
+        "Quit Shaman"
+    );
+    assert_eq!(
+        descriptor(SemanticCommandId::ApprovalOpen).title_for(ClientKind::Desktop),
+        "Open the pending intervention"
+    );
+    assert_eq!(
+        descriptor(SemanticCommandId::ModelList).title_for(ClientKind::Desktop),
+        "Choose model and posture"
+    );
+}
+
+#[test]
+fn the_seven_tui_commands_and_four_desktop_commands_declare_their_client() {
+    let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
+    let expected_tui_slash: HashSet<_> = [
+        SemanticCommandId::ConnectOpen,
+        SemanticCommandId::PairOpen,
+        SemanticCommandId::ServeOpen,
+        SemanticCommandId::RelayOpen,
+        SemanticCommandId::MetricsShow,
+        SemanticCommandId::ThemeList,
+        SemanticCommandId::OnboardingOpen,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(tui_slash, expected_tui_slash);
+
+    for id in expected_tui_slash {
+        let command = descriptor(id);
+        assert_eq!(command.only, Some(ClientKind::Tui), "{}", id.as_str());
+        assert!(command.offered_to(ClientKind::Tui));
+        assert!(!command.offered_to(ClientKind::Desktop));
+        let message =
+            tui_command_unavailable_message(id).expect("every TUI slash command has a message");
+        assert!(
+            message.contains("isn't in the desktop app yet"),
+            "{id:?}: {message}"
+        );
+    }
+    assert!(
+        tui_command_unavailable_message(SemanticCommandId::ServeOpen)
+            .unwrap()
+            .contains("shaman serve invite")
+    );
+    assert!(
+        tui_command_unavailable_message(SemanticCommandId::RelayOpen)
+            .unwrap()
+            .contains("shaman relay")
+    );
+
+    let desktop_only: HashSet<_> = descriptors()
+        .filter(|command| command.only == Some(ClientKind::Desktop))
+        .map(|command| command.id)
+        .collect();
+    let expected_desktop_only: HashSet<_> = [
+        SemanticCommandId::CommandPaletteOpen,
+        SemanticCommandId::SidebarScopeChoose,
+        SemanticCommandId::ServerRestart,
+        SemanticCommandId::TranscriptFocus,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(desktop_only, expected_desktop_only);
+
+    for (id, title) in [
+        (SemanticCommandId::CommandPaletteOpen, "Command palette"),
+        (
+            SemanticCommandId::SidebarScopeChoose,
+            "Choose sidebar scope",
+        ),
+        (SemanticCommandId::ServerRestart, "Restart server"),
+        (SemanticCommandId::TranscriptFocus, "Focus transcript"),
+        (SemanticCommandId::QueuedPromptsOpen, "Queued prompts"),
+        (
+            SemanticCommandId::SettingsValuePrevious,
+            "Previous setting value",
+        ),
+        (SemanticCommandId::SettingsValueNext, "Next setting value"),
+    ] {
+        assert_eq!(descriptor(id).title, title);
     }
 }

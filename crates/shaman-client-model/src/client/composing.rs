@@ -133,7 +133,7 @@ impl ClientModel {
     }
 
     /// The ids of the open route's queued Prompts, in their order.
-    fn queued_ids(&self) -> Option<Vec<PromptId>> {
+    pub(super) fn queued_ids(&self) -> Option<Vec<PromptId>> {
         let session_id = self.open.route()?.session_id;
         Some(
             self.queued_prompts(session_id)
@@ -182,7 +182,7 @@ impl ClientModel {
     /// Whether Subagents keep the open Session going: the working Subagents
     /// its snapshot shows, or, while a Session is open, those of the Sessions
     /// the Client lists beneath it.
-    fn subagents_working(&self, sessions_beneath_working: bool) -> bool {
+    pub(super) fn subagents_working(&self, sessions_beneath_working: bool) -> bool {
         if self.open.route().is_none() {
             return false;
         }

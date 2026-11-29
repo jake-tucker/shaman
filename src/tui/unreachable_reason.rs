@@ -26,21 +26,7 @@ pub(super) fn offer(reason: Option<&UnreachableReason>) -> &'static str {
 
 /// `reason` in brief.
 pub(super) fn brief(reason: &UnreachableReason) -> String {
-    match reason {
-        UnreachableReason::RelayCapReached { limit, .. } => {
-            let connections = if *limit == 1 {
-                "connection"
-            } else {
-                "connections"
-            };
-            format!("Relay cap reached: {limit} joined {connections}")
-        }
-        UnreachableReason::RelayDifferentAccounts { relay, .. } => {
-            format!("Accounts differ at {relay}")
-        }
-        UnreachableReason::RelayLoginNeeded { relay } => format!("login needed at {relay}"),
-        UnreachableReason::Unknown => "Unreachable".to_owned(),
-    }
+    shaman_client_model::connection::unreachable_reason_brief(reason)
 }
 
 /// `reason` in full, with what its user can do about it.

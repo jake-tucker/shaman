@@ -254,6 +254,11 @@ impl SessionView {
         self.folds.borrow_mut().toggle_posture();
     }
 
+    /// Whether this view's fold posture is currently expanded-by-default.
+    pub fn fold_posture_is_open(&self) -> bool {
+        self.folds.borrow().is_open()
+    }
+
     /// Whether an Active Command or Tool Call is still owed its growth: no
     /// promotion and no step the reader set stands for it yet.
     pub(crate) fn can_auto_promote(&self, activity_id: ActivityId) -> bool {
@@ -294,6 +299,11 @@ impl SessionView {
     /// The reader flips every Group's opening posture.
     pub fn toggle_group_posture(&self) {
         self.groups.borrow_mut().toggle_posture();
+    }
+
+    /// Whether this view's group posture is currently expanded-by-default.
+    pub fn group_posture_is_open(&self) -> bool {
+        self.groups.borrow().is_open()
     }
 
     /// Whether a settled Turn stands behind its Turn Fold.

@@ -347,4 +347,49 @@ impl Connection {
     pub fn unreachable_reason(&self, origin: &Outlook) -> Option<&UnreachableReason> {
         self.recovering.get(origin)?.status.unreachable.as_ref()
     }
+
+    /// Whether any paired Remote is currently Unreachable.
+    pub fn has_unreachable_remote(&self) -> bool {
+        self.recovering
+            .keys()
+            .any(|origin| origin.remote_name().is_some())
+    }
+
+    /// The refusal sentence when `origin` is an Unreachable Remote, or `None`
+    /// when it is answering or Local. Every refusal for a lost Remote — a key,
+    /// a slash, a palette row, a menu item, or a Sidebar row — draws from this
+    /// one sentence.
+    pub fn unreachable_refusal(&self, origin: &Outlook) -> Option<String> {
+        if !self.is_unreachable(origin) {
+            return None;
+        }
+        let remote = origin.remote_name()?;
+        let why = self
+            .unreachable_reason(origin)
+            .map(|reason| format!(" · {}", unreachable_reason_brief(reason)))
+            .unwrap_or_default();
+        Some(format!(
+            "{remote} is unreachable{why}; this waits until it answers"
+        ))
+    }
+}
+
+/// `reason` in brief, for a one-line refusal or status banner that names the
+/// Remote first.
+pub fn unreachable_reason_brief(reason: &UnreachableReason) -> String {
+    match reason {
+        UnreachableReason::RelayCapReached { limit, .. } => {
+            let connections = if *limit == 1 {
+                "connection"
+            } else {
+                "connections"
+            };
+            format!("Relay cap reached: {limit} joined {connections}")
+        }
+        UnreachableReason::RelayDifferentAccounts { relay, .. } => {
+            format!("Accounts differ at {relay}")
+        }
+        UnreachableReason::RelayLoginNeeded { relay } => format!("login needed at {relay}"),
+        UnreachableReason::Unknown => "Unreachable".to_owned(),
+    }
 }

@@ -7707,10 +7707,16 @@ fn the_off_groups_setting_forms_no_groups_and_leaves_the_toggle_nothing_to_do() 
     }
 
     press_leader_chord(&mut application, 'g');
+    let after_toggle = rendered_application_rows_at(&application, 80, 18);
     assert_eq!(
-        rendered_application_rows_at(&application, 80, 18),
-        ungrouped,
-        "the groups toggle does nothing while grouping is off"
+        after_toggle[..17],
+        ungrouped[..17],
+        "the transcript rows stay untouched while grouping is off"
+    );
+    assert!(
+        after_toggle[17].contains("Transcript grouping is turned off in settings"),
+        "refusing the groups toggle says why on the composer line: {}",
+        after_toggle[17]
     );
 
     let mut regrouped = settings_with_groups(GroupPosture::Collapsed);

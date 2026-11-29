@@ -17,9 +17,9 @@ use crate::{
     chord::{Chord, Modifiers, WindowChord},
     metrics::{InsightsPanel, MetricsMeasure, MetricsRange, MetricsTab},
 };
-use shaman_protocol::{UsageMetricsBreakdown, UsageMetricsModelView};
+use shaman_protocol::{ClientKind, UsageMetricsBreakdown, UsageMetricsModelView};
 
-use catalog::{NUMERIC_INSERT_COMMANDS, SEMANTIC_COMMANDS};
+use catalog::{LISTED_ORDER, NUMERIC_INSERT_COMMANDS, SEMANTIC_COMMANDS};
 
 /// A Semantic Command, by its semantic ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -57,6 +57,13 @@ pub enum SemanticCommandId {
     QuestionnaireDecline,
 
     ApplicationExit,
+    /// Opens the desktop app's Command Palette over the main window.
+    CommandPaletteOpen,
+    /// Restarts this machine's own Server, asking the reader to confirm first.
+    ServerRestart,
+    /// Moves the keys to the open Session's queued Prompts so the reader can
+    /// steer, edit, or cancel one.
+    QueuedPromptsOpen,
     /// Puts the composer's caret at the place on screen its subject names.
     /// A terminal's command, which a window asks for by what the press falls
     /// on instead; it stands in this catalog since both Clients answer to one.
@@ -490,6 +497,9 @@ pub enum SemanticCommandId {
     /// Gives a shown Sidebar the keys without ever hiding it, which a press on
     /// its search box asks for.
     SidebarFocus,
+    /// Opens the Sidebar or its peek and puts the keys in its scope selector,
+    /// where the Outlook is turned too.
+    SidebarScopeChoose,
     SidebarMenuPrevious,
     SidebarMenuNext,
     SidebarMenuSelect,
@@ -520,6 +530,10 @@ pub enum SemanticCommandId {
     /// Providers they were stepped into from.
     SettingsProviderLeave,
     SettingsValueCycle,
+    /// Steps the focused setting to its previous value, stopping at the first.
+    SettingsValuePrevious,
+    /// Steps the focused setting to its next value, stopping at the last.
+    SettingsValueNext,
     SettingsReset,
     SettingsClose,
     SettingsNumericInsert(NumericDigit),
@@ -551,6 +565,9 @@ pub enum SemanticCommandId {
     TranscriptGroupsToggle,
     TranscriptTurnToggle,
     TranscriptTurnsToggle,
+    /// Moves the keys into the open Session's Transcript so a reader can walk
+    /// its rows by key.
+    TranscriptFocus,
     WorkspaceList,
     /// Opens the Directory Browser over the Outlook's Server's directories,
     /// rooted at the Landing's Execution Directory.
@@ -704,6 +721,9 @@ impl SemanticCommandId {
             Self::ComposerMenuSelect => "composer.menu.select",
             Self::ComposerMenuClose => "composer.menu.close",
             Self::ApplicationExit => "application.exit",
+            Self::CommandPaletteOpen => "command-palette.open",
+            Self::ServerRestart => "server.restart",
+            Self::QueuedPromptsOpen => "queued-prompts.open",
             Self::ThemeList => "theme.list",
             Self::ModelList => "model.list",
             Self::ModelOptions => "model.options",
@@ -911,6 +931,7 @@ impl SemanticCommandId {
             Self::SidebarAttach => "sidebar.attach",
             Self::SidebarLeave => "sidebar.leave",
             Self::SidebarFocus => "sidebar.focus",
+            Self::SidebarScopeChoose => "sidebar.scope.choose",
             Self::SidebarMenuPrevious => "sidebar.menu.previous",
             Self::SidebarMenuNext => "sidebar.menu.next",
             Self::SidebarMenuSelect => "sidebar.menu.select",
@@ -933,6 +954,8 @@ impl SemanticCommandId {
             Self::SettingsRowOpen => "settings.row.open",
             Self::SettingsProviderLeave => "settings.provider.leave",
             Self::SettingsValueCycle => "settings.value.cycle",
+            Self::SettingsValuePrevious => "settings.value.previous",
+            Self::SettingsValueNext => "settings.value.next",
             Self::SettingsReset => "settings.reset",
             Self::SettingsClose => "settings.close",
             Self::SettingsNumericInsert(digit) => digit.command_id(),
@@ -955,6 +978,7 @@ impl SemanticCommandId {
             Self::TranscriptGroupsToggle => "transcript.groups.toggle",
             Self::TranscriptTurnToggle => "transcript.turn.fold.toggle",
             Self::TranscriptTurnsToggle => "transcript.turns.toggle",
+            Self::TranscriptFocus => "transcript.focus",
             Self::WorkspaceList => "workspace.list",
             Self::WorkspaceBrowse => "workspace.browse",
             Self::DirectoryBrowserPrevious => "directory-browser.previous",
@@ -979,12 +1003,132 @@ impl SemanticCommandId {
     }
 }
 
+/// The group a listed Semantic Command keeps company with: it orders the
+/// Command Palette when nothing is typed and names the menu the command sits
+/// in on macOS (where [`Self::App`] sits in the Shaman menu).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CommandGroup {
+    Session,
+    Workspace,
+    Agent,
+    View,
+    App,
+}
+
+impl CommandGroup {
+    /// Every group, in the order the Command Palette presents them.
+    pub const ALL: [Self; 5] = [
+        Self::Session,
+        Self::Workspace,
+        Self::Agent,
+        Self::View,
+        Self::App,
+    ];
+
+    /// The group's heading in the Command Palette.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Workspace => "Workspace",
+            Self::Agent => "Agent",
+            Self::View => "View",
+            Self::App => "App",
+        }
+    }
+}
+
+/// The two titles of a listed Semantic Command whose act undoes itself, with
+/// the model saying which holds as things stand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ToggleTitles {
+    /// Shown when acting turns the state on, opens, expands, or settles.
+    pub to_enable: &'static str,
+    /// Shown when acting turns the state off, hides, collapses, or unsettles.
+    pub to_disable: &'static str,
+}
+
+/// What a listed Semantic Command declares for the Command Palette and a menu
+/// bar: a command a reader can begin from the main window with no subject under
+/// the pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListedCommand {
+    /// The group this command stands in.
+    pub group: CommandGroup,
+    /// Where the command's act undoes itself, the two titles it alternates
+    /// between; the model says which holds right now. `None` where the command
+    /// keeps one fixed title.
+    pub toggle_titles: Option<ToggleTitles>,
+    /// A title the desktop app uses in place of
+    /// [`SemanticCommandDescriptor::title`] where the TUI's title is wrong for
+    /// a window (for example `"Quit Shaman"` in place of `"Exit Shaman"`).
+    pub window_title: Option<&'static str>,
+    /// Extra words the Command Palette matches this command by in addition to
+    /// its title, slash name, and slash aliases.
+    pub search_aliases: &'static [&'static str],
+    /// Whether choosing this command opens a picker, dialog, or the settings
+    /// view, so its macOS menu item ends in `"…"` while the palette omits it.
+    pub opens_picker: bool,
+}
+
+impl ListedCommand {
+    /// A listed command in `group` with one fixed title and no picker ellipsis.
+    pub const fn in_group(group: CommandGroup) -> Self {
+        Self {
+            group,
+            toggle_titles: None,
+            window_title: None,
+            search_aliases: &[],
+            opens_picker: false,
+        }
+    }
+
+    /// Declares the two titles of a command whose act undoes itself.
+    #[must_use]
+    pub const fn toggling(mut self, to_enable: &'static str, to_disable: &'static str) -> Self {
+        self.toggle_titles = Some(ToggleTitles {
+            to_enable,
+            to_disable,
+        });
+        self
+    }
+
+    /// Declares a title the desktop app uses in place of the TUI's title.
+    #[must_use]
+    pub const fn window_title(mut self, title: &'static str) -> Self {
+        self.window_title = Some(title);
+        self
+    }
+
+    /// Declares extra words the Command Palette matches this command by.
+    #[must_use]
+    pub const fn search_aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.search_aliases = aliases;
+        self
+    }
+
+    /// Marks that choosing this command opens a picker, dialog, or the settings
+    /// view, so its macOS menu item ends in `"…"`.
+    #[must_use]
+    pub const fn opens_picker(mut self) -> Self {
+        self.opens_picker = true;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SemanticCommandDescriptor {
     pub id: SemanticCommandId,
     pub title: &'static str,
     pub description: &'static str,
     pub reach: SemanticReach,
+    /// The one kind of Client that offers this command, or `None` where every
+    /// Client offers it: `Some(ClientKind::Tui)` for a TUI command,
+    /// `Some(ClientKind::Desktop)` for a desktop command.
+    pub only: Option<ClientKind>,
+    /// Present on every listed command: a command a reader can begin from the
+    /// main window with no subject under the pointer, with its group and
+    /// palette/menu metadata.
+    pub listed: Option<ListedCommand>,
     pub slash: Option<SlashCommand>,
     /// The keys that reach the command in a terminal, where it has any.
     pub terminal: Option<TerminalBinding>,
@@ -994,6 +1138,43 @@ pub struct SemanticCommandDescriptor {
     /// a window turns it into its toolkit's type and keeps no table of its
     /// own.
     pub window: Option<WindowChord>,
+}
+
+impl SemanticCommandDescriptor {
+    /// Whether this command is listed in the Command Palette and menu bar.
+    pub const fn is_listed(&self) -> bool {
+        self.listed.is_some()
+    }
+
+    /// The group this command is listed under, if it is listed.
+    pub const fn group(&self) -> Option<CommandGroup> {
+        match self.listed {
+            Some(listed) => Some(listed.group),
+            None => None,
+        }
+    }
+
+    /// Whether `client` offers this command.
+    pub const fn offered_to(&self, client: ClientKind) -> bool {
+        match self.only {
+            None => true,
+            Some(ClientKind::Tui) => matches!(client, ClientKind::Tui),
+            Some(ClientKind::Desktop) => matches!(client, ClientKind::Desktop),
+        }
+    }
+
+    /// The fixed title for `client` (before toggle-state resolution): uses
+    /// [`ListedCommand::window_title`] on desktop when declared, and
+    /// [`Self::title`] otherwise.
+    pub const fn title_for(&self, client: ClientKind) -> &'static str {
+        if matches!(client, ClientKind::Desktop)
+            && let Some(listed) = self.listed
+            && let Some(window_title) = listed.window_title
+        {
+            return window_title;
+        }
+        self.title
+    }
 }
 
 /// How far a semantic command's work has to travel. It is declared beside the
@@ -1063,6 +1244,44 @@ pub fn descriptors() -> impl Iterator<Item = &'static SemanticCommandDescriptor>
     SEMANTIC_COMMANDS
         .iter()
         .chain(NUMERIC_INSERT_COMMANDS.iter())
+}
+
+/// Every listed Semantic Command, in the order the Command Palette and the
+/// macOS menu bar present them: Session, Workspace, Agent, View, and App.
+pub fn listed_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    LISTED_ORDER.iter().map(|&id| descriptor(id))
+}
+
+/// The TUI-only commands that carry a Slash Command (`/connect`, `/pair`,
+/// `/serve`, `/relay`, `/metrics`, `/themes`, `/onboarding`): left out of the
+/// desktop app's composer completions and shown last and dimmed in the Command
+/// Palette only when a query matches one.
+pub fn tui_slash_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    descriptors().filter(|command| command.only == Some(ClientKind::Tui) && command.slash.is_some())
+}
+
+/// The composer-line answer when a reader asks the desktop app for a TUI-only
+/// Slash Command (such as `/pair`, `/relay`, or `/serve`), or `None` for any
+/// other command.
+pub fn tui_command_unavailable_message(id: SemanticCommandId) -> Option<String> {
+    let command = descriptor(id);
+    if command.only != Some(ClientKind::Tui) {
+        return None;
+    }
+    let slash = command.slash?.name;
+    Some(match id {
+        SemanticCommandId::ServeOpen => {
+            "/{slash} isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /{slash} there."
+                .replace("{slash}", slash)
+        }
+        SemanticCommandId::RelayOpen => {
+            "/{slash} isn't in the desktop app yet. Run `shaman relay`, or run `shaman` in a terminal and use /{slash} there."
+                .replace("{slash}", slash)
+        }
+        _ => format!(
+            "/{slash} isn't in the desktop app yet. Run `shaman` in a terminal and use /{slash} there."
+        ),
+    })
 }
 
 /// Each command a window reaches by a chord on `platform`, with that chord,
