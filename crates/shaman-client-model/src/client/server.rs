@@ -75,17 +75,36 @@ impl ClientModel {
         // Reachability is the Origin's own, whether or not the Outlook is
         // turned toward it: a Remote that stops answering blocks what goes to
         // that Remote and nothing else.
+        let was_unreachable = self.connection.is_unreachable(origin);
         self.take_origin_reachability(origin, event);
+        let recovered = (was_unreachable && !self.connection.is_unreachable(origin))
+            || matches!(
+                event,
+                ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_)
+            );
+        let file_change_diffs = if recovered {
+            self.retry_waiting_file_change_diffs(origin)
+        } else {
+            Vec::new()
+        };
         if matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered
         ) {
-            return Applied::default();
+            return Applied {
+                file_change_diffs,
+                ..Applied::default()
+            };
         }
         if origin != &self.outlook {
-            return Applied::default();
+            return Applied {
+                file_change_diffs,
+                ..Applied::default()
+            };
         }
-        self.take_news(origin, event)
+        let mut applied = self.take_news(origin, event);
+        applied.file_change_diffs.extend(file_change_diffs);
+        applied
     }
 
     /// What `event` says of `origin`'s Server going away, stopping or no

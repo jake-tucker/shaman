@@ -22,7 +22,7 @@ use crate::{
         Arrival, ListingOrAttach, SessionOperation, SkillCatalogResult, SubmissionResult,
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
-        spawn_context_breakdown_read, spawn_insights_read,
+        spawn_context_breakdown_read, spawn_file_change_diffs_read, spawn_insights_read,
         spawn_landing_agent_selection_confirmation, spawn_prompt_admission, spawn_remotes_known,
         spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
         spawn_usage_metrics_read,
@@ -1192,6 +1192,17 @@ impl<C: Client> Runtime<C> {
                 self.commands_for(session.origin),
                 session.session_id,
                 request_id,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::ReadFileChangeDiffs {
+                session,
+                activity_id,
+                revision,
+            } => spawn_file_change_diffs_read(
+                self.commands_for(session.origin.clone()),
+                session,
+                activity_id,
+                revision,
                 self.arrivals.clone(),
             ),
             RuntimeRequest::ReadUsageMetrics {

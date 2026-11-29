@@ -22,7 +22,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use shaman_protocol::{SessionSnapshot, TurnId};
+use shaman_protocol::{ActivityId, SessionSnapshot, TurnId};
 
 use super::{
     FoldRun, FoldRunStart, PendingPrompt, PlanKey, TranscriptDisclosure, TranscriptFolds,
@@ -155,6 +155,8 @@ struct RowsKey {
     plan: PlanKey,
     folds: u64,
     provisional: u64,
+    file_diffs: u64,
+    unreachable: bool,
 }
 
 impl TranscriptPlanner {
@@ -170,10 +172,39 @@ impl TranscriptPlanner {
         provisional: &[&PendingPrompt],
         disclosure: TranscriptDisclosure<'_>,
     ) -> Ref<'_, TranscriptRows> {
+        self.rows_with_diffs(
+            generation,
+            snapshot,
+            revisions,
+            provisional,
+            disclosure,
+            0,
+            false,
+            |_| 0,
+        )
+    }
+
+    /// As [`Self::rows`], also reflecting the File Change diffs cached for
+    /// the open Session and whether its Remote is Unreachable, so only the
+    /// affected File Change row moves its revision when a diff lands or fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rows_with_diffs(
+        &self,
+        generation: u64,
+        snapshot: &SessionSnapshot,
+        revisions: &EntryRevisions,
+        provisional: &[&PendingPrompt],
+        disclosure: TranscriptDisclosure<'_>,
+        file_diffs: u64,
+        unreachable: bool,
+        diff_version: impl Fn(ActivityId) -> u64,
+    ) -> Ref<'_, TranscriptRows> {
         let key = RowsKey {
             plan: PlanKey::of(generation, snapshot, disclosure),
             folds: disclosure.folds.fingerprint(),
             provisional: provisional_digest(provisional),
+            file_diffs,
+            unreachable,
         };
         if self.rows.borrow().key != Some(key) {
             let units = self.units(generation, snapshot, provisional, disclosure);
@@ -188,7 +219,14 @@ impl TranscriptPlanner {
                     generation.hash(&mut hasher);
                     run.hash(&mut hasher);
                     for &at in &held {
-                        hash_unit(&units[at], revisions, disclosure.folds, &mut hasher);
+                        hash_unit(
+                            &units[at],
+                            revisions,
+                            disclosure.folds,
+                            unreachable,
+                            &diff_version,
+                            &mut hasher,
+                        );
                     }
                     let row = TranscriptRow {
                         key,
@@ -322,6 +360,8 @@ fn hash_unit(
     unit: &TranscriptUnit<'_>,
     revisions: &EntryRevisions,
     folds: &TranscriptFolds,
+    unreachable: bool,
+    diff_version: &impl Fn(ActivityId) -> u64,
     hasher: &mut impl Hasher,
 ) {
     std::mem::discriminant(unit).hash(hasher);
@@ -336,6 +376,10 @@ fn hash_unit(
         TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
             revisions.activity(activity.id()).hash(hasher);
             resolved_fold_step(folds, activity).hash(hasher);
+            if matches!(activity, shaman_protocol::Activity::FileChange { .. }) {
+                diff_version(activity.id()).hash(hasher);
+                unreachable.hash(hasher);
+            }
         }
         TranscriptUnit::Group {
             kind,
@@ -350,7 +394,9 @@ fn hash_unit(
                 revisions.activity(member.id()).hash(hasher);
             }
         }
-        TranscriptUnit::TurnMember(inner) => hash_unit(inner, revisions, folds, hasher),
+        TranscriptUnit::TurnMember(inner) => {
+            hash_unit(inner, revisions, folds, unreachable, diff_version, hasher);
+        }
         TranscriptUnit::TurnFold(marker) => {
             marker.hash(hasher);
             revisions.turn(marker.turn_id).hash(hasher);

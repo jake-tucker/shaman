@@ -146,6 +146,7 @@ impl Window {
             return;
         };
         let asks = self.take(tx, event);
+        self.sync_diffs();
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -295,6 +296,7 @@ impl Window {
             moment(),
         ))));
         asks.push(owed::opening(session));
+        self.sync_diffs();
         self.reply(asks);
         self.show_draft();
     }
@@ -327,7 +329,9 @@ impl Window {
         let replaced = self.composing.as_ref() != Some(&key);
         if replaced || self.model.drafts().text(&key) != self.composer.text {
             self.hand_draft_over(crate::composer::Caret::End);
-            self.composer.focused |= replaced;
+            if self.model.diff_sheet().is_none() {
+                self.composer.focused |= replaced;
+            }
         }
     }
 
@@ -335,6 +339,7 @@ impl Window {
     /// replied to.
     pub(crate) fn apply_and_reply(&mut self, event: ClientEvent) {
         let applied = self.apply(event);
+        self.sync_diffs();
         self.reply(owed::owed(applied));
     }
 

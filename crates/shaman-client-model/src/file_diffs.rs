@@ -1,0 +1,630 @@
+//! File Change diffs held for the open Session, and the Diff Sheet that opens
+//! over the window to read them (ADR-0084, ADR-0085).
+//!
+//! A File Change's Activity carries only its [`FileChangeDiffSummary`]: for
+//! each file, whether the Server kept a diff, the lines added and removed, and
+//! why one was not kept where the reader is to be told (`TooLarge`). The
+//! patches themselves are fetched on demand when the reader opens the File
+//! Change in place or in the Diff Sheet, kept for as long as the Client holds
+//! the Session, and asked for again when the Activity's summary moves to a new
+//! revision.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use shaman_protocol::{
+    Activity, ActivityId, ActivityStatus, DiffNotKept, FileChange, FileChangeDiffSummary,
+    FileChangeDiffs, FileDiff, FileDiffSummary, Outlook, SessionReference, SessionSnapshot, TurnId,
+};
+
+use crate::transcript::WorkKind;
+
+/// What a file's diff place reads when its patch exceeded the Server's size
+/// limits and was not kept.
+pub const TOO_LARGE_TO_SHOW: &str = "Too large to show";
+
+/// What a diff's place reads when fetching it failed for a reason other than
+/// an Unreachable Remote.
+pub const COULD_NOT_LOAD_DIFF: &str = "Couldn't load this diff.";
+
+/// What asks for a failed diff again.
+pub const TRY_AGAIN: &str = "Try again";
+
+/// What a diff's place reads when the Session's Remote is Unreachable and the
+/// diff has not yet been fetched: it loads on its own when the Remote answers.
+pub fn remote_unreachable_diff(remote: &str) -> String {
+    format!("{remote} is unreachable. This diff loads when it answers.")
+}
+
+/// How the Diff Sheet lays out a diff's two sides.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DiffLayout {
+    Unified,
+    #[default]
+    SideBySide,
+}
+
+/// Why asking a Server for a File Change's diffs failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileChangeDiffFailure {
+    /// The Remote holding the Session could not be reached.
+    RemoteUnreachable,
+    /// Any other failure.
+    Failed(String),
+}
+
+/// An ask for the diffs of one File Change at a known summary revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileChangeDiffRequest {
+    pub session: SessionReference,
+    pub activity_id: ActivityId,
+    pub revision: u32,
+}
+
+/// The Diff Sheet standing over the window, opened on one Turn's Activities.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiffSheet {
+    pub turn_id: TurnId,
+    pub selected: ActivityId,
+    pub layout: DiffLayout,
+}
+
+/// What a view draws in a File Change's diff place, in place under its row or
+/// in the Diff Sheet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileChangeDiffReading<'a> {
+    /// No diff to show: none was kept (and none was omitted as too large), the
+    /// File Change is still working, or a Remote from before the route
+    /// answered none.
+    NoDiff,
+    /// The diffs are being fetched from the Session's Server.
+    Loading,
+    /// The Session's Remote is Unreachable; the diff will load automatically
+    /// when it answers.
+    Unreachable { remote: &'a str },
+    /// Fetching the diffs failed; the reader may try again.
+    Failed,
+    /// The File Change's files ready to draw: each either a kept patch, too
+    /// large to show, or paths alone.
+    Ready(Vec<FileDiffSlot<'a>>),
+}
+
+/// One file of a ready File Change diff reading.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileDiffSlot<'a> {
+    Kept {
+        change: &'a FileChange,
+        summary: &'a FileDiffSummary,
+        patch: &'a str,
+    },
+    TooLarge {
+        change: &'a FileChange,
+        summary: &'a FileDiffSummary,
+    },
+    PathsOnly {
+        change: &'a FileChange,
+        summary: Option<&'a FileDiffSummary>,
+    },
+}
+
+/// Whether `summary` names at least one file whose patch the Server kept.
+pub fn summary_has_kept(summary: &FileChangeDiffSummary) -> bool {
+    summary.files.iter().any(FileDiffSummary::is_kept)
+}
+
+/// Whether `summary` names at least one file that was omitted as too large.
+pub fn summary_has_too_large(summary: &FileChangeDiffSummary) -> bool {
+    summary
+        .files
+        .iter()
+        .any(|file| file.reason_not_kept() == Some(DiffNotKept::TooLarge))
+}
+
+/// Whether `summary` has anything to show in a diff's place: a kept patch or
+/// a file marked too large to show.
+pub fn summary_has_showable(summary: &FileChangeDiffSummary) -> bool {
+    summary_has_kept(summary) || summary_has_too_large(summary)
+}
+
+/// Whether `activity` is a settled File Change whose summary says it has a
+/// diff (or a file too large to show) to open onto. A working File Change
+/// shows its paths and no growing diff; one with no diff shows its paths alone
+/// and does not open.
+pub fn activity_can_open_diff(activity: &Activity) -> bool {
+    matches!(
+        activity,
+        Activity::FileChange {
+            status,
+            diff_summary: Some(summary),
+            ..
+        } if *status != ActivityStatus::Active && summary_has_showable(summary)
+    )
+}
+
+/// The work Activities of `turn_id` in `snapshot`, in Transcript order, that
+/// the Diff Sheet's side list steps through.
+pub fn turn_side_list(snapshot: &SessionSnapshot, turn_id: TurnId) -> Vec<&Activity> {
+    let by_id: HashMap<ActivityId, &Activity> = snapshot
+        .activities
+        .iter()
+        .map(|activity| (activity.id(), activity))
+        .collect();
+    let mut list = Vec::new();
+    for item in &snapshot.transcript {
+        if let shaman_protocol::TranscriptItem::Activity { activity_id } = item
+            && let Some(&activity) = by_id.get(activity_id)
+            && activity.turn_id() == Some(turn_id)
+            && is_side_list_activity(activity)
+        {
+            list.push(activity);
+        }
+    }
+    list
+}
+
+fn is_side_list_activity(activity: &Activity) -> bool {
+    match activity {
+        Activity::FileChange { changes, .. } => !changes.is_empty(),
+        _ => WorkKind::of(activity).is_some(),
+    }
+}
+
+/// What the model holds of one File Change's fetched diffs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DiffState {
+    Loading { revision: u32 },
+    Loaded(FileChangeDiffs),
+    Failed { revision: u32, error: String },
+    WaitingForRemote { revision: u32, remote: String },
+}
+
+impl DiffState {
+    fn revision(&self) -> Option<u32> {
+        match self {
+            Self::Loading { revision }
+            | Self::Failed { revision, .. }
+            | Self::WaitingForRemote { revision, .. } => Some(*revision),
+            Self::Loaded(diffs) => Some(diffs.revision),
+        }
+    }
+
+    fn is_answered_empty(&self) -> bool {
+        matches!(
+            self,
+            Self::Loaded(diffs) if diffs.revision == 0 && diffs.files.is_empty()
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    version: u64,
+    state: DiffState,
+}
+
+/// File Change diffs fetched for the Session the Client currently holds,
+/// keyed by Activity and dropped when that Session is left or replaced.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FileDiffStore {
+    session: Option<SessionReference>,
+    entries: HashMap<ActivityId, CacheEntry>,
+    version: u64,
+}
+
+impl FileDiffStore {
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(crate) fn entry_version(&self, activity_id: ActivityId) -> u64 {
+        self.entries
+            .get(&activity_id)
+            .map_or(0, |entry| entry.version)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.session.is_some() || !self.entries.is_empty() {
+            self.session = None;
+            self.entries.clear();
+            self.bump();
+        }
+    }
+
+    pub(crate) fn answered_empty(&self, activity_id: ActivityId) -> bool {
+        self.entries
+            .get(&activity_id)
+            .is_some_and(|entry| entry.state.is_answered_empty())
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.version = self.version.wrapping_add(1);
+        self.version
+    }
+
+    fn ensure_session(&mut self, session: &SessionReference) {
+        if self.session.as_ref() != Some(session) {
+            self.session = Some(session.clone());
+            self.entries.clear();
+            self.bump();
+        }
+    }
+
+    fn set(&mut self, activity_id: ActivityId, state: DiffState) {
+        if self
+            .entries
+            .get(&activity_id)
+            .is_some_and(|entry| entry.state == state)
+        {
+            return;
+        }
+        let version = self.bump();
+        self.entries
+            .insert(activity_id, CacheEntry { version, state });
+    }
+
+    /// Ensures `activity_id`'s diffs at `summary.revision` are held or on
+    /// their way, answering a request where the Server must be asked.
+    pub(crate) fn request(
+        &mut self,
+        session: &SessionReference,
+        activity_id: ActivityId,
+        summary: &FileChangeDiffSummary,
+        unreachable_remote: Option<&str>,
+        force_retry: bool,
+    ) -> Option<FileChangeDiffRequest> {
+        if !summary_has_kept(summary) {
+            return None;
+        }
+        self.ensure_session(session);
+        if let Some(entry) = self.entries.get(&activity_id) {
+            match &entry.state {
+                DiffState::Loaded(diffs)
+                    if diffs.revision == summary.revision
+                        || (diffs.revision == 0 && diffs.files.is_empty()) =>
+                {
+                    return None;
+                }
+                DiffState::Loading { revision } if *revision == summary.revision => {
+                    return None;
+                }
+                DiffState::Failed { revision, .. }
+                    if *revision == summary.revision && !force_retry =>
+                {
+                    return None;
+                }
+                DiffState::WaitingForRemote { revision, .. }
+                    if *revision == summary.revision && unreachable_remote.is_some() =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(remote) = unreachable_remote {
+            self.set(
+                activity_id,
+                DiffState::WaitingForRemote {
+                    revision: summary.revision,
+                    remote: remote.to_owned(),
+                },
+            );
+            return None;
+        }
+        self.set(
+            activity_id,
+            DiffState::Loading {
+                revision: summary.revision,
+            },
+        );
+        Some(FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id,
+            revision: summary.revision,
+        })
+    }
+
+    /// Takes the answer to asking `session` for `activity_id`'s diffs at
+    /// `revision`, answering another request where the Activity's summary
+    /// moved while the ask was in flight.
+    pub(crate) fn take_read(
+        &mut self,
+        session: &SessionReference,
+        activity_id: ActivityId,
+        revision: u32,
+        current_summary: Option<&FileChangeDiffSummary>,
+        unreachable_remote: Option<&str>,
+        result: Result<FileChangeDiffs, FileChangeDiffFailure>,
+    ) -> Option<FileChangeDiffRequest> {
+        if self.session.as_ref() != Some(session) {
+            return None;
+        }
+        if let Some(summary) = current_summary
+            && summary.revision != revision
+        {
+            self.entries.remove(&activity_id);
+            self.bump();
+            return self.request(session, activity_id, summary, unreachable_remote, false);
+        }
+        match result {
+            Ok(diffs) => {
+                self.set(activity_id, DiffState::Loaded(diffs));
+                None
+            }
+            Err(FileChangeDiffFailure::RemoteUnreachable) => {
+                if let Some(remote) = session.origin.remote_name() {
+                    self.set(
+                        activity_id,
+                        DiffState::WaitingForRemote {
+                            revision,
+                            remote: remote.to_owned(),
+                        },
+                    );
+                } else {
+                    self.set(
+                        activity_id,
+                        DiffState::Failed {
+                            revision,
+                            error: "Remote unreachable".to_owned(),
+                        },
+                    );
+                }
+                None
+            }
+            Err(FileChangeDiffFailure::Failed(error)) => {
+                if let Some(remote) = unreachable_remote {
+                    self.set(
+                        activity_id,
+                        DiffState::WaitingForRemote {
+                            revision,
+                            remote: remote.to_owned(),
+                        },
+                    );
+                } else {
+                    self.set(activity_id, DiffState::Failed { revision, error });
+                }
+                None
+            }
+        }
+    }
+
+    /// Drops cached entries whose Activity's summary revision moved (or
+    /// disappeared), and asks again for any that is currently displayed.
+    pub(crate) fn reconcile_summaries(
+        &mut self,
+        session: &SessionReference,
+        snapshot: &SessionSnapshot,
+        is_displayed: impl Fn(ActivityId) -> bool,
+        unreachable_remote: Option<&str>,
+    ) -> Vec<FileChangeDiffRequest> {
+        if self.session.as_ref() != Some(session) {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        for activity in &snapshot.activities {
+            let Activity::FileChange {
+                id,
+                status,
+                diff_summary,
+                ..
+            } = activity
+            else {
+                continue;
+            };
+            let current_rev = diff_summary.as_ref().map(|s| s.revision);
+            let stale = self.entries.get(id).is_some_and(|entry| {
+                !entry.state.is_answered_empty() && entry.state.revision() != current_rev
+            });
+            if stale {
+                self.entries.remove(id);
+                self.bump();
+                if *status != ActivityStatus::Active
+                    && is_displayed(*id)
+                    && let Some(summary) = diff_summary
+                    && let Some(request) =
+                        self.request(session, *id, summary, unreachable_remote, false)
+                {
+                    requests.push(request);
+                }
+            }
+        }
+        requests
+    }
+
+    /// Retries every File Change diff waiting on `origin` once `origin`
+    /// answers again.
+    pub(crate) fn retry_waiting_for_remote(
+        &mut self,
+        session: &SessionReference,
+        snapshot: &SessionSnapshot,
+        origin: &Outlook,
+    ) -> Vec<FileChangeDiffRequest> {
+        if self.session.as_ref() != Some(session) || &session.origin != origin {
+            return Vec::new();
+        }
+        let waiting: Vec<ActivityId> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                matches!(entry.state, DiffState::WaitingForRemote { .. }).then_some(id)
+            })
+            .collect();
+        let mut requests = Vec::new();
+        for activity_id in waiting {
+            let summary = snapshot
+                .activities
+                .iter()
+                .find_map(|activity| match activity {
+                    Activity::FileChange {
+                        id,
+                        status,
+                        diff_summary: Some(summary),
+                        ..
+                    } if *id == activity_id && *status != ActivityStatus::Active => Some(summary),
+                    _ => None,
+                });
+            match summary {
+                Some(summary) if summary_has_kept(summary) => {
+                    self.set(
+                        activity_id,
+                        DiffState::Loading {
+                            revision: summary.revision,
+                        },
+                    );
+                    requests.push(FileChangeDiffRequest {
+                        session: session.clone(),
+                        activity_id,
+                        revision: summary.revision,
+                    });
+                }
+                _ => {
+                    self.entries.remove(&activity_id);
+                    self.bump();
+                }
+            }
+        }
+        requests
+    }
+
+    /// What a view draws in `activity`'s diff place.
+    pub(crate) fn reading<'a>(
+        &'a self,
+        activity: &'a Activity,
+        unreachable_remote: Option<&'a str>,
+    ) -> FileChangeDiffReading<'a> {
+        let Activity::FileChange {
+            id,
+            status,
+            changes,
+            diff_summary: Some(summary),
+            ..
+        } = activity
+        else {
+            return FileChangeDiffReading::NoDiff;
+        };
+        if *status == ActivityStatus::Active || !summary_has_showable(summary) {
+            return FileChangeDiffReading::NoDiff;
+        }
+        if !summary_has_kept(summary) {
+            return FileChangeDiffReading::Ready(slots_for(changes, summary, &[]));
+        }
+        match self.entries.get(id).map(|entry| &entry.state) {
+            Some(DiffState::Loaded(diffs)) => {
+                if diffs.revision == 0 && diffs.files.is_empty() {
+                    if summary_has_too_large(summary) {
+                        FileChangeDiffReading::Ready(slots_for(changes, summary, &[]))
+                    } else {
+                        FileChangeDiffReading::NoDiff
+                    }
+                } else if diffs.revision == summary.revision {
+                    FileChangeDiffReading::Ready(slots_for(changes, summary, &diffs.files))
+                } else if let Some(remote) = unreachable_remote {
+                    FileChangeDiffReading::Unreachable { remote }
+                } else {
+                    FileChangeDiffReading::Loading
+                }
+            }
+            Some(DiffState::Failed { revision, .. }) if *revision == summary.revision => {
+                if let Some(remote) = unreachable_remote {
+                    FileChangeDiffReading::Unreachable { remote }
+                } else {
+                    FileChangeDiffReading::Failed
+                }
+            }
+            Some(DiffState::WaitingForRemote { remote, .. }) => {
+                FileChangeDiffReading::Unreachable {
+                    remote: remote.as_str(),
+                }
+            }
+            Some(DiffState::Loading { .. }) | None => {
+                if let Some(remote) = unreachable_remote {
+                    FileChangeDiffReading::Unreachable { remote }
+                } else {
+                    FileChangeDiffReading::Loading
+                }
+            }
+            Some(DiffState::Failed { .. }) => {
+                if let Some(remote) = unreachable_remote {
+                    FileChangeDiffReading::Unreachable { remote }
+                } else {
+                    FileChangeDiffReading::Loading
+                }
+            }
+        }
+    }
+
+    /// Seeds a fetched diff directly into the store for a scene or test with
+    /// no Server behind it.
+    pub(crate) fn seed(
+        &mut self,
+        session: &SessionReference,
+        activity_id: ActivityId,
+        diffs: FileChangeDiffs,
+    ) {
+        self.ensure_session(session);
+        self.set(activity_id, DiffState::Loaded(diffs));
+    }
+
+    /// Seeds a failure directly into the store for a scene or test with no
+    /// Server behind it.
+    pub(crate) fn seed_failure(
+        &mut self,
+        session: &SessionReference,
+        activity_id: ActivityId,
+        revision: u32,
+        error: String,
+    ) {
+        self.ensure_session(session);
+        self.set(activity_id, DiffState::Failed { revision, error });
+    }
+}
+
+fn change_path(change: &FileChange) -> Option<&Path> {
+    match change {
+        FileChange::Add { path }
+        | FileChange::Delete { path }
+        | FileChange::Update { path, .. } => Some(path.as_path()),
+        FileChange::Unknown => None,
+    }
+}
+
+fn slots_for<'a>(
+    changes: &'a [FileChange],
+    summary: &'a FileChangeDiffSummary,
+    fetched: &'a [FileDiff],
+) -> Vec<FileDiffSlot<'a>> {
+    changes
+        .iter()
+        .map(|change| {
+            let file_summary = change_path(change).and_then(|path| summary.file(path));
+            match file_summary {
+                Some(file_summary) if file_summary.is_kept() => {
+                    if let Some(diff) = fetched.iter().find(|diff| diff.path == file_summary.path())
+                    {
+                        FileDiffSlot::Kept {
+                            change,
+                            summary: file_summary,
+                            patch: &diff.patch,
+                        }
+                    } else {
+                        FileDiffSlot::PathsOnly {
+                            change,
+                            summary: Some(file_summary),
+                        }
+                    }
+                }
+                Some(file_summary)
+                    if file_summary.reason_not_kept() == Some(DiffNotKept::TooLarge) =>
+                {
+                    FileDiffSlot::TooLarge {
+                        change,
+                        summary: file_summary,
+                    }
+                }
+                other => FileDiffSlot::PathsOnly {
+                    change,
+                    summary: other,
+                },
+            }
+        })
+        .collect()
+}

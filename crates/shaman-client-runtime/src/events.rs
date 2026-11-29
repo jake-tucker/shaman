@@ -5,6 +5,7 @@ use shaman_client_model::{
     attachments::{AttachmentCheckId, ClipboardRead, PasteId, ThumbnailRequest},
     context::ContextBreakdownRefusal,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
+    file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     session::AttachFailure,
@@ -12,9 +13,9 @@ use shaman_client_model::{
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, AttachmentDescriptor, AttachmentId,
-    ContextBreakdown, InsightsReport, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId,
-    Remote, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
+    ActivityId, AgentSelection, AgentSelectionOperationId, AttachmentDescriptor, AttachmentId,
+    ContextBreakdown, FileChangeDiffs, InsightsReport, MoveOutcome, Outlook, PrepareCheckoutResult,
+    PromptId, Remote, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
     SessionSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceListing,
 };
 
@@ -242,6 +243,12 @@ pub enum RuntimeEvent {
     ContextBreakdownRead {
         request_id: uuid::Uuid,
         result: Result<ContextBreakdown, ContextBreakdownRefusal>,
+    },
+    FileChangeDiffsRead {
+        session: SessionReference,
+        activity_id: ActivityId,
+        revision: u32,
+        result: Result<FileChangeDiffs, FileChangeDiffFailure>,
     },
     UsageMetricsRead {
         request_id: uuid::Uuid,

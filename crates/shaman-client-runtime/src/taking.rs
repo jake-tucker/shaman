@@ -96,6 +96,17 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
         RuntimeEvent::SessionOperationFailed { asked_from, error } => {
             ClientEvent::SessionOperationFailed { asked_from, error }
         }
+        RuntimeEvent::FileChangeDiffsRead {
+            session,
+            activity_id,
+            revision,
+            result,
+        } => ClientEvent::FileChangeDiffsRead {
+            session,
+            activity_id,
+            revision,
+            result,
+        },
         RuntimeEvent::GraceElapsed(origin) => ClientEvent::GraceElapsed(origin),
         RuntimeEvent::Tick => ClientEvent::Tick(moment),
         RuntimeEvent::OpeningLoadingDelayElapsed => ClientEvent::OpeningLoadingDelayElapsed(moment),

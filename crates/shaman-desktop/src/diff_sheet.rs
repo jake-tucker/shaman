@@ -1,0 +1,1210 @@
+//! File Change diffs: drawn inline under a File Change's row and in the Diff Sheet modal (spec E3).
+//!
+//! Each patch the Server kept is parsed into Rune's [`DiffState`] under the Session's Workspace so paths
+//! read relative to it; any file whose patch passes the view's own caps ([`MAX_FILE_PATCH_BYTES`] per
+//! file, [`MAX_FILE_CHANGE_PATCH_BYTES`] per File Change) is held back and shown as "Too large to show"
+//! before Rune's diff view ever parses it.
+//!
+//! Inline under a File Change's row the diff is always unified and bounded in height so a long diff
+//! scrolls inside the Transcript. In the Diff Sheet, which opens as a modal over the window, a side list
+//! holds the Turn's work in order (File Changes, Commands, Tool Calls) and holds the keys on open; list
+//! keys step through it, PageUp and PageDown scroll the pane on the right, Tab reaches the Unified /
+//! Side by side switch, and Esc shuts the sheet.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use rune::{Chord, El, Key, KeyEvent, KeyPlatform, ScrollSpec, Tx, col, el, icon, rich, row, text};
+use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff as RuneFileDiff};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    Spinner,
+};
+use shaman_client_model::entrance::{ClientEvent, ReaderAct};
+use shaman_client_model::file_diffs::{
+    COULD_NOT_LOAD_DIFF, DiffLayout, FileChangeDiffReading, FileDiffSlot, TOO_LARGE_TO_SHOW,
+    TRY_AGAIN, remote_unreachable_diff,
+};
+use shaman_client_model::status::{StatusRole, WorkStanding};
+use shaman_client_model::transcript::{
+    ChangedPath, FoldStep, OUTPUT_TRUNCATED, Output, ShownRead, transcript_path,
+};
+use shaman_protocol::{Activity, ActivityId, ActivityStatus, FileDiffSummary, SessionReference};
+
+use crate::platform::Platform;
+use crate::theme::{self, Styles};
+use crate::transcript;
+use crate::window::Window;
+
+/// The most patch text the view hands to Rune's diff parser for one file (256 KiB).
+pub(crate) const MAX_FILE_PATCH_BYTES: usize = 256 * 1024;
+
+/// The most patch text the view hands to Rune's diff parser for one File Change (1 MiB).
+pub(crate) const MAX_FILE_CHANGE_PATCH_BYTES: usize = 1024 * 1024;
+
+/// Maximum height of an inline diff block inside the Transcript, in points, so a long diff scrolls in
+/// place rather than taking over the Transcript.
+const INLINE_DIFF_MAX_H: f32 = 360.0;
+
+/// Rune's `DiffView` structural row heights, in points, used to size an inline diff block snugly up to
+/// [`INLINE_DIFF_MAX_H`].
+const DIFF_HEADER_H: f32 = 44.0;
+const DIFF_LINE_H: f32 = 20.0;
+const DIFF_GAP_H: f32 = 32.0;
+const DIFF_NOTE_H: f32 = 40.0;
+
+/// Width of the Turn's activity side list in the Diff Sheet, in points.
+const SIDE_LIST_WIDTH: f32 = 260.0;
+
+/// Accessible label for the button that opens the Diff Sheet from a File Change row.
+pub(crate) const OPEN_IN_DIFF_SHEET: &str = "Open in diff sheet";
+
+/// Keys for the Diff Sheet modal and its interactive controls.
+pub(crate) const DIFF_SHEET_KEY: &str = "diff-sheet";
+pub(crate) const DIFF_SHEET_LIST_KEY: &str = "diff-sheet-list";
+pub(crate) const DIFF_SHEET_LAYOUT_KEY: &str = "diff-sheet-layout";
+pub(crate) const DIFF_SHEET_CLOSE_KEY: &str = "diff-sheet-close";
+pub(crate) const DIFF_SHEET_DIFF_KEY: &str = "diff-sheet-diff";
+pub(crate) const DIFF_SHEET_SCROLL_KEY: &str = "diff-sheet-content-scroll";
+pub(crate) const DIFF_SHEET_RETRY_KEY: &str = "diff-sheet-retry";
+
+/// The key of the button beside a File Change's line that opens the Diff Sheet on it.
+pub(crate) fn sheet_button_key(unit: &str) -> String {
+    format!("{unit}-diff-sheet")
+}
+
+/// The key of a Turn activity's row in the Diff Sheet's side list.
+pub(crate) fn side_item_key(activity_id: ActivityId) -> String {
+    format!("diff-sheet-item-{activity_id}")
+}
+
+/// A file whose patch was not handed to Rune's diff view because it exceeded the size cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TooLargeFile {
+    pub(crate) path: PathBuf,
+    pub(crate) added: u32,
+    pub(crate) removed: u32,
+}
+
+/// A File Change's diffs prepared for Rune's diff view: parsed files and any files held back as too
+/// large.
+pub(crate) struct PreparedDiff {
+    pub(crate) state: DiffState,
+    pub(crate) too_large: Vec<TooLargeFile>,
+}
+
+struct CachedInline {
+    session: SessionReference,
+    version: u64,
+    prepared: PreparedDiff,
+}
+
+struct CachedSheet {
+    session: SessionReference,
+    activity_id: ActivityId,
+    version: u64,
+    prepared: PreparedDiff,
+}
+
+/// Rune diff states held on [`Window`] for open inline File Changes and the Diff Sheet modal.
+#[derive(Default)]
+pub(crate) struct DiffViews {
+    inline: HashMap<ActivityId, CachedInline>,
+    sheet: Option<CachedSheet>,
+    /// Empty fallback state so `DiffView` accessors never panic if a view reads a transient key.
+    empty: DiffState,
+}
+
+/// Converts the model's [`DiffLayout`] into Rune's [`DiffMode`].
+fn diff_mode(layout: DiffLayout) -> DiffMode {
+    match layout {
+        DiffLayout::Unified => DiffMode::Unified,
+        DiffLayout::SideBySide => DiffMode::Split,
+    }
+}
+
+/// Parses one unified patch with Rune's diff parser and relativizes its file paths against `workspace`.
+pub(crate) fn parse_patch(patch: &str, workspace: &Path) -> Vec<RuneFileDiff> {
+    let mut files = rune_kit::diff::parse(patch);
+    if !workspace.as_os_str().is_empty() {
+        for file in &mut files {
+            if let Some(old) = &mut file.old_path {
+                *old = transcript_path(Path::new(old.as_str()), workspace);
+            }
+            if let Some(new) = &mut file.new_path {
+                *new = transcript_path(Path::new(new.as_str()), workspace);
+            }
+        }
+    }
+    files
+}
+
+/// Prepares `slots` for Rune's [`DiffView`], enforcing [`MAX_FILE_PATCH_BYTES`] per file and
+/// [`MAX_FILE_CHANGE_PATCH_BYTES`] across the File Change before parsing any patch.
+pub(crate) fn prepare_slots(
+    slots: &[FileDiffSlot<'_>],
+    workspace: &Path,
+    mode: DiffMode,
+) -> PreparedDiff {
+    let mut files = Vec::new();
+    let mut too_large = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for slot in slots {
+        match slot {
+            FileDiffSlot::Kept { summary, patch, .. } => {
+                if patch.len() <= MAX_FILE_PATCH_BYTES
+                    && total_bytes.saturating_add(patch.len()) <= MAX_FILE_CHANGE_PATCH_BYTES
+                {
+                    total_bytes = total_bytes.saturating_add(patch.len());
+                    files.extend(parse_patch(patch, workspace));
+                } else {
+                    too_large.push(TooLargeFile {
+                        path: summary.path().to_path_buf(),
+                        added: summary.added(),
+                        removed: summary.removed(),
+                    });
+                }
+            }
+            FileDiffSlot::TooLarge { summary, .. } => {
+                too_large.push(TooLargeFile {
+                    path: summary.path().to_path_buf(),
+                    added: summary.added(),
+                    removed: summary.removed(),
+                });
+            }
+            FileDiffSlot::PathsOnly { .. } => {}
+        }
+    }
+
+    let mut state = DiffState::new(files);
+    state.set_mode(mode);
+    PreparedDiff { state, too_large }
+}
+
+/// Natural height of `state` in unified mode, clamped to [`INLINE_DIFF_MAX_H`] so an inline diff grows
+/// to fit short edits and scrolls inside itself for long ones.
+fn inline_height(state: &DiffState) -> f32 {
+    let mut height = 2.0; // top + bottom 1 pt border
+    for (idx, file) in state.files().iter().enumerate() {
+        height += DIFF_HEADER_H;
+        if state.collapsed(idx) {
+            continue;
+        }
+        if file.hunks.is_empty() {
+            height += DIFF_NOTE_H;
+            continue;
+        }
+        if let Some(first) = file.hunks.first()
+            && (first.old_start > 1 || first.new_start > 1)
+        {
+            height += DIFF_GAP_H;
+        }
+        for (h_idx, hunk) in file.hunks.iter().enumerate() {
+            if h_idx > 0 {
+                height += DIFF_GAP_H;
+            }
+            height += hunk.lines.len() as f32 * DIFF_LINE_H;
+        }
+    }
+    height.clamp(DIFF_HEADER_H + 2.0, INLINE_DIFF_MAX_H)
+}
+
+/// Synchronises [`Window::diffs`] with the open Session's loaded inline File Changes and Diff Sheet.
+/// Returns `true` if any cached `DiffState` was added, replaced, removed, or changed layout mode.
+pub(crate) fn sync(window: &mut Window) -> bool {
+    let Some(session) = window.model.open().reference().cloned() else {
+        let changed = !window.diffs.inline.is_empty() || window.diffs.sheet.is_some();
+        window.diffs.inline.clear();
+        window.diffs.sheet = None;
+        return changed;
+    };
+    let Some(snapshot) = window.model.open().snapshot() else {
+        let changed = !window.diffs.inline.is_empty() || window.diffs.sheet.is_some();
+        window.diffs.inline.clear();
+        window.diffs.sheet = None;
+        return changed;
+    };
+    let workspace = snapshot.session.execution_directory.path.clone();
+
+    let mut changed = false;
+    let mut open_inline = Vec::new();
+    for activity in &snapshot.activities {
+        if matches!(activity, Activity::FileChange { .. })
+            && window.model.file_change_can_open(activity)
+            && window.model.fold_step(activity) == FoldStep::Expanded
+        {
+            open_inline.push(activity.id());
+        }
+    }
+
+    let before_inline = window.diffs.inline.len();
+    window
+        .diffs
+        .inline
+        .retain(|id, entry| entry.session == session && open_inline.contains(id));
+    if window.diffs.inline.len() != before_inline {
+        changed = true;
+    }
+
+    for activity_id in open_inline {
+        let Some(activity) = window
+            .model
+            .open()
+            .snapshot()
+            .and_then(|s| s.activities.iter().find(|a| a.id() == activity_id))
+        else {
+            continue;
+        };
+        let version = window.model.file_change_diff_version(activity_id);
+        let reading = window.model.file_change_diff_reading(activity);
+        match reading {
+            FileChangeDiffReading::Ready(slots) => {
+                let fresh = window
+                    .diffs
+                    .inline
+                    .get(&activity_id)
+                    .is_some_and(|entry| entry.session == session && entry.version == version);
+                if !fresh {
+                    let prepared = prepare_slots(&slots, &workspace, DiffMode::Unified);
+                    window.diffs.inline.insert(
+                        activity_id,
+                        CachedInline {
+                            session: session.clone(),
+                            version,
+                            prepared,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+            _ => {
+                if window.diffs.inline.remove(&activity_id).is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    match window.model.diff_sheet().cloned() {
+        None => {
+            if window.diffs.sheet.take().is_some() {
+                changed = true;
+            }
+        }
+        Some(sheet) => {
+            let activity_id = sheet.selected;
+            let mode = diff_mode(sheet.layout);
+            let version = window.model.file_change_diff_version(activity_id);
+            let reading = window
+                .model
+                .diff_sheet_selected()
+                .map(|activity| window.model.file_change_diff_reading(activity));
+            match reading {
+                Some(FileChangeDiffReading::Ready(slots)) => {
+                    let fresh = window.diffs.sheet.as_ref().is_some_and(|entry| {
+                        entry.session == session
+                            && entry.activity_id == activity_id
+                            && entry.version == version
+                    });
+                    if !fresh {
+                        let prepared = prepare_slots(&slots, &workspace, mode);
+                        window.diffs.sheet = Some(CachedSheet {
+                            session,
+                            activity_id,
+                            version,
+                            prepared,
+                        });
+                        changed = true;
+                    } else if let Some(entry) = window.diffs.sheet.as_mut()
+                        && entry.prepared.state.mode() != mode
+                    {
+                        entry.prepared.state.set_mode(mode);
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if window.diffs.sheet.take().is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+/// Draws a File Change's diff inline under its row in the Transcript, always in unified mode and bounded
+/// in height.
+pub(crate) fn inline_view(
+    window: &Window,
+    key: &str,
+    activity: &Activity,
+    workspace: &Path,
+    k: &Kit,
+) -> Option<El> {
+    let activity_id = activity.id();
+    let reading = window.model.file_change_diff_reading(activity);
+    match reading {
+        FileChangeDiffReading::NoDiff => None,
+        FileChangeDiffReading::Loading => Some(loading_card(format!("{key}-diff-loading"), k)),
+        FileChangeDiffReading::Unreachable { remote } => Some(unreachable_card(
+            format!("{key}-diff-unreachable"),
+            remote,
+            k,
+        )),
+        FileChangeDiffReading::Failed => Some(failed_card(
+            format!("{key}-diff-failed"),
+            format!("{key}-diff-retry"),
+            activity_id,
+            k,
+        )),
+        FileChangeDiffReading::Ready(slots) => {
+            let mut body = col().w_full().min_w(0.0).gap(6.0);
+            if let Some(entry) = window.diffs.inline.get(&activity_id) {
+                if !entry.prepared.state.files().is_empty() {
+                    let height = inline_height(&entry.prepared.state);
+                    let diff_el = DiffView::new(
+                        move |w: &Window| w.inline_diff_state(activity_id),
+                        move |w: &mut Window| w.inline_diff_state_mut(activity_id),
+                    )
+                    .key(format!("{key}-diff"))
+                    .scroll_bar(true)
+                    .build(window, k);
+                    body = body.child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .h(height)
+                            .radius(k.radius.md)
+                            .fill(k.c.layer_01)
+                            .border(1.0, k.c.border_muted)
+                            .child(diff_el),
+                    );
+                }
+                for (idx, file) in entry.prepared.too_large.iter().enumerate() {
+                    body = body.child(too_large_card(
+                        format!("{key}-too-large-{idx}"),
+                        file,
+                        workspace,
+                        k,
+                    ));
+                }
+            } else {
+                // Before sync runs on a fresh state, still show any known too-large files cleanly.
+                for (idx, slot) in slots.iter().enumerate() {
+                    if let FileDiffSlot::TooLarge { summary, .. } = slot {
+                        body = body.child(too_large_card(
+                            format!("{key}-too-large-{idx}"),
+                            &TooLargeFile {
+                                path: summary.path().to_path_buf(),
+                                added: summary.added(),
+                                removed: summary.removed(),
+                            },
+                            workspace,
+                            k,
+                        ));
+                    }
+                }
+            }
+            Some(body)
+        }
+    }
+}
+
+/// The Diff Sheet modal, pushed into `layer` when open over the window.
+pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
+    let Some(sheet) = window.model.diff_sheet() else {
+        return;
+    };
+    let Some(snapshot) = window.model.open().snapshot() else {
+        return;
+    };
+    let k = &styles.kit;
+    let c = &k.c;
+    let workspace = &snapshot.session.execution_directory.path;
+    let side_list = window.model.diff_sheet_side_list();
+    let selected = window.model.diff_sheet_selected();
+
+    let title = selected
+        .map(|activity| transcript::activity_line(activity, workspace))
+        .filter(|line| !line.is_empty())
+        .unwrap_or_else(|| "Diff sheet".to_owned());
+
+    let layout_index = match sheet.layout {
+        DiffLayout::Unified => 0,
+        DiffLayout::SideBySide => 1,
+    };
+    let layout_switch = SegmentedControl::new(&["Unified", "Side by side"], Some(layout_index))
+        .label("Diff layout")
+        .fit()
+        .on_pick(|window: &mut Window, index, _tx| {
+            let layout = if index == 0 {
+                DiffLayout::Unified
+            } else {
+                DiffLayout::SideBySide
+            };
+            window.set_diff_sheet_layout(layout);
+        })
+        .build(k)
+        .key(DIFF_SHEET_LAYOUT_KEY);
+
+    let dismiss_button = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label("Close diff sheet")
+        .on_press(Window::close_diff_sheet)
+        .build(k)
+        .key(DIFF_SHEET_CLOSE_KEY);
+
+    let header = row()
+        .key("diff-sheet-header")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            text(title)
+                .key("diff-sheet-title")
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(layout_switch)
+        .child(dismiss_button);
+
+    let side = side_list_view(&side_list, sheet.selected, workspace, k);
+    let (content, has_diff_view) = content_pane(window, selected, workspace, styles);
+
+    let body = row()
+        .key("diff-sheet-body")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(side)
+        .child(content);
+
+    let panel = k
+        .elevate(
+            col()
+                .key(DIFF_SHEET_KEY)
+                .role("dialog")
+                .label("Diff sheet")
+                .w_full()
+                .h_full()
+                .max_w(1160.0)
+                .max_h(760.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .radius(k.radius.xl)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(header)
+                .child(body)
+                .token_motion(k.motion.overlay),
+            &k.elevation.overlay,
+        )
+        .modal(true, Window::close_diff_sheet)
+        .modal_click_outside(true)
+        .on_key_preview(move |_window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
+            let dir = match event.key {
+                Key::PageUp => Some(-1),
+                Key::PageDown => Some(1),
+                _ => None,
+            };
+            let Some(dir) = dir else {
+                return false;
+            };
+            if has_diff_view {
+                tx.scroll_page(
+                    format!("{DIFF_SHEET_DIFF_KEY}/scroll-scroll-area/scroll"),
+                    dir,
+                );
+            } else {
+                tx.scroll_page(DIFF_SHEET_SCROLL_KEY, dir);
+            }
+            true
+        });
+
+    layer.push(
+        el().key("diff-sheet-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(c.scrim)
+            .token_motion(k.motion.overlay)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("diff-sheet-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(24.0)
+            .center()
+            .child(panel),
+    );
+}
+
+/// The Turn's activity list on the left of the Diff Sheet: holds focus on open, steps on ArrowUp/ArrowDown
+/// (and Ctrl+N/Ctrl+P on macOS).
+fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Path, k: &Kit) -> El {
+    let c = &k.c;
+    let mut items = col().w_full().min_w(0.0).gap(2.0).padding(8.0);
+    for activity in activities {
+        let id = activity.id();
+        let active = id == selected;
+        let line = transcript::activity_line(activity, workspace);
+        let tint = match WorkStanding::of_activity(activity) {
+            None | Some(WorkStanding::Done) => c.icon_muted,
+            Some(standing) => theme::role(k, standing.role()),
+        };
+        let mut entry = row()
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .child(crate::icons::glyph(
+                transcript::kind_glyph(activity),
+                13.0,
+                tint,
+            ))
+            .child(
+                text(line.clone())
+                    .font(if active {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if active { c.text_base } else { c.text_muted })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        if let Activity::FileChange {
+            diff_summary: Some(summary),
+            ..
+        } = activity
+        {
+            let added: u32 = summary.files.iter().map(FileDiffSummary::added).sum();
+            let removed: u32 = summary.files.iter().map(FileDiffSummary::removed).sum();
+            if added > 0 || removed > 0 {
+                entry = entry.child(diff_counts(added, removed, k));
+            }
+        }
+        if active {
+            entry = entry.fill(c.layer_02);
+        }
+        let item = k
+            .interactive(entry)
+            .key(side_item_key(id))
+            .role("option")
+            .label(line)
+            .focus_selected(active)
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window| window.select_diff_sheet_activity(id));
+        items = items.child(item);
+    }
+
+    col()
+        .key(DIFF_SHEET_LIST_KEY)
+        .role("listbox")
+        .label("Turn activities")
+        .focusable(true)
+        .autofocus()
+        .w(SIDE_LIST_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec::default())
+        .on_key(|window: &mut Window, event: &KeyEvent, _tx: &mut Tx| {
+            let delta = list_step_delta(window.platform, event);
+            if delta != 0 {
+                window.step_diff_sheet(delta);
+                true
+            } else {
+                false
+            }
+        })
+        .child(items)
+}
+
+/// Maps a keyboard event on the Diff Sheet's side list to a step delta (`-1`, `+1`, or `0`).
+/// `Up`/`Down` step on every platform; `Ctrl+P`/`Ctrl+N` step on macOS only.
+fn list_step_delta(platform: Platform, event: &KeyEvent) -> i32 {
+    let mods = event.mods;
+    let bare = !(mods.shift || mods.alt || mods.ctrl || mods.cmd || mods.logo);
+    if bare {
+        match event.key {
+            Key::Down => return 1,
+            Key::Up => return -1,
+            _ => {}
+        }
+    }
+    if platform == Platform::Mac {
+        if Chord::parse("ctrl+n").is_ok_and(|chord| chord.matches_on(event, KeyPlatform::Mac)) {
+            return 1;
+        }
+        if Chord::parse("ctrl+p").is_ok_and(|chord| chord.matches_on(event, KeyPlatform::Mac)) {
+            return -1;
+        }
+    }
+    0
+}
+
+/// The content pane on the right of the Diff Sheet, returning the element and whether it holds a live
+/// [`DiffView`] (for `PageUp`/`PageDown` scroll targeting).
+fn content_pane(
+    window: &Window,
+    selected: Option<&Activity>,
+    workspace: &Path,
+    styles: &Styles,
+) -> (El, bool) {
+    let k = &styles.kit;
+    let c = &k.c;
+    let pane = col()
+        .key("diff-sheet-content")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(c.bg_base);
+
+    let Some(activity) = selected else {
+        return (
+            pane.center()
+                .child(text("Nothing selected").font(k.ty.body).color(c.text_muted)),
+            false,
+        );
+    };
+
+    match activity {
+        Activity::FileChange {
+            status, changes, ..
+        } => file_change_pane(window, pane, activity, *status, changes, workspace, k),
+        Activity::Command {
+            output,
+            output_truncated,
+            ..
+        } => {
+            if let Some(read) = ShownRead::of(activity) {
+                return (file_read_pane(pane, &read, styles), false);
+            }
+            let shown = Output {
+                output,
+                tail: None,
+                truncated: *output_truncated,
+            }
+            .shown();
+            let (content, spans) = transcript::painted_styles(&shown.lines, styles);
+            let mut body = col()
+                .key(DIFF_SHEET_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .padding(16.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    rich(content, spans)
+                        .key("diff-sheet-command-output")
+                        .font(k.ty.mono)
+                        .color(c.text_muted)
+                        .selectable(true),
+                );
+            if *output_truncated {
+                body = body.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
+            }
+            (pane.child(body), false)
+        }
+        Activity::ToolCall {
+            input,
+            output,
+            output_truncated,
+            ..
+        } => {
+            if let Some(read) = ShownRead::of(activity) {
+                return (file_read_pane(pane, &read, styles), false);
+            }
+            let mut body = col()
+                .key(DIFF_SHEET_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .padding(16.0)
+                .gap(12.0)
+                .scroll(ScrollSpec::default());
+            if !input.trim().is_empty() {
+                body = body.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(text("Input").font(k.ty.small_medium).color(c.text_muted))
+                        .child(
+                            text(input.clone())
+                                .key("diff-sheet-tool-input")
+                                .font(k.ty.mono)
+                                .color(c.text_base)
+                                .selectable(true)
+                                .wrap(),
+                        ),
+                );
+            }
+            if !output.trim().is_empty() {
+                body = body.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(text("Output").font(k.ty.small_medium).color(c.text_muted))
+                        .child(
+                            text(output.clone())
+                                .key("diff-sheet-tool-output")
+                                .font(k.ty.mono)
+                                .color(c.text_muted)
+                                .selectable(true)
+                                .wrap(),
+                        ),
+                );
+            }
+            if *output_truncated {
+                body = body.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
+            }
+            (pane.child(body), false)
+        }
+        other => {
+            let line = transcript::activity_line(other, workspace);
+            (
+                pane.padding(16.0).child(
+                    text(line)
+                        .font(k.ty.body)
+                        .color(c.text_muted)
+                        .selectable(true)
+                        .wrap(),
+                ),
+                false,
+            )
+        }
+    }
+}
+
+/// Renders a File Change in the Diff Sheet's content pane.
+fn file_change_pane(
+    window: &Window,
+    pane: El,
+    activity: &Activity,
+    status: ActivityStatus,
+    changes: &[shaman_protocol::FileChange],
+    workspace: &Path,
+    k: &Kit,
+) -> (El, bool) {
+    let activity_id = activity.id();
+    let reading = window.model.file_change_diff_reading(activity);
+    match reading {
+        FileChangeDiffReading::Loading => (
+            pane.center()
+                .padding(24.0)
+                .child(loading_card("diff-sheet-loading", k)),
+            false,
+        ),
+        FileChangeDiffReading::Unreachable { remote } => (
+            pane.center().padding(24.0).child(unreachable_card(
+                "diff-sheet-unreachable",
+                remote,
+                k,
+            )),
+            false,
+        ),
+        FileChangeDiffReading::Failed => (
+            pane.center().padding(24.0).child(failed_card(
+                "diff-sheet-failed",
+                DIFF_SHEET_RETRY_KEY,
+                activity_id,
+                k,
+            )),
+            false,
+        ),
+        FileChangeDiffReading::NoDiff => {
+            let mut body = col()
+                .key(DIFF_SHEET_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .padding(16.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text("No diff was kept for this change.")
+                        .key("diff-sheet-no-diff")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                );
+            for change in changes {
+                let path = ChangedPath::of(change, workspace);
+                body = body.child(transcript::changed_path(&path, status, k));
+            }
+            (pane.child(body), false)
+        }
+        FileChangeDiffReading::Ready(slots) => {
+            let has_diff_files = window
+                .diffs
+                .sheet
+                .as_ref()
+                .is_some_and(|entry| !entry.prepared.state.files().is_empty());
+            if has_diff_files {
+                let diff_el = DiffView::new(Window::sheet_diff_state, Window::sheet_diff_state_mut)
+                    .key(DIFF_SHEET_DIFF_KEY)
+                    .scroll_bar(true)
+                    .build(window, k);
+                let mut content = pane.child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(diff_el),
+                );
+                if let Some(entry) = window.diffs.sheet.as_ref()
+                    && !entry.prepared.too_large.is_empty()
+                {
+                    let mut extra = col().w_full().min_w(0.0).padding(12.0).gap(6.0);
+                    for (idx, file) in entry.prepared.too_large.iter().enumerate() {
+                        extra = extra.child(too_large_card(
+                            format!("diff-sheet-too-large-{idx}"),
+                            file,
+                            workspace,
+                            k,
+                        ));
+                    }
+                    content = content.child(extra);
+                }
+                (content, true)
+            } else {
+                let mut body = col()
+                    .key(DIFF_SHEET_SCROLL_KEY)
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .padding(16.0)
+                    .gap(8.0)
+                    .scroll(ScrollSpec::default());
+                if let Some(entry) = window.diffs.sheet.as_ref() {
+                    for (idx, file) in entry.prepared.too_large.iter().enumerate() {
+                        body = body.child(too_large_card(
+                            format!("diff-sheet-too-large-{idx}"),
+                            file,
+                            workspace,
+                            k,
+                        ));
+                    }
+                } else {
+                    for (idx, slot) in slots.iter().enumerate() {
+                        if let FileDiffSlot::TooLarge { summary, .. } = slot {
+                            body = body.child(too_large_card(
+                                format!("diff-sheet-too-large-{idx}"),
+                                &TooLargeFile {
+                                    path: summary.path().to_path_buf(),
+                                    added: summary.added(),
+                                    removed: summary.removed(),
+                                },
+                                workspace,
+                                k,
+                            ));
+                        }
+                    }
+                }
+                (pane.child(body), false)
+            }
+        }
+    }
+}
+
+/// Renders a file-reading Command or Tool Call inside the Diff Sheet's content pane.
+fn file_read_pane(pane: El, read: &ShownRead<'_>, styles: &Styles) -> El {
+    let k = &styles.kit;
+    let c = &k.c;
+    let (content, spans) = transcript::highlighted_styles(read, styles);
+    let mut lines = row().w_full().min_w(0.0).gap(12.0);
+    if let Some(gutter) = read.gutter() {
+        lines = lines.child(text(gutter).font(k.ty.mono).color(c.text_faint).nowrap());
+    }
+    lines = lines.child(
+        rich(content, spans)
+            .key("diff-sheet-file-read")
+            .font(k.ty.mono)
+            .color(c.text_base)
+            .nowrap()
+            .selectable(true),
+    );
+    let mut body = col()
+        .key(DIFF_SHEET_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default())
+        .child(lines);
+    if read.truncated {
+        body = body.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
+    }
+    pane.child(body)
+}
+
+/// Added and removed line counts (`+added −removed`) drawn beside a File Change.
+pub(crate) fn diff_counts(added: u32, removed: u32, k: &Kit) -> El {
+    let mut counts = row().gap(4.0).center_y();
+    if added > 0 {
+        counts = counts.child(
+            text(format!("+{added}"))
+                .font(k.ty.mono)
+                .color(theme::role(k, StatusRole::Success)),
+        );
+    }
+    if removed > 0 {
+        counts = counts.child(
+            text(format!("-{removed}"))
+                .font(k.ty.mono)
+                .color(theme::role(k, StatusRole::Error)),
+        );
+    }
+    counts
+}
+
+/// Card for a file whose patch was not kept or exceeded the view's size cap.
+fn too_large_card(key: impl Into<String>, file: &TooLargeFile, workspace: &Path, k: &Kit) -> El {
+    let c = &k.c;
+    let shown_path = transcript_path(&file.path, workspace);
+    let mut card = row()
+        .key(key.into())
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .role("group")
+        .label(format!("{shown_path}, {TOO_LARGE_TO_SHOW}"))
+        .child(
+            text(shown_path)
+                .font(k.ty.mono)
+                .color(c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if file.added > 0 || file.removed > 0 {
+        card = card.child(diff_counts(file.added, file.removed, k));
+    }
+    card.child(text(TOO_LARGE_TO_SHOW).font(k.ty.small).color(c.text_muted))
+}
+
+/// Card shown while a File Change's diffs are being fetched from the Server.
+fn loading_card(key: impl Into<String>, k: &Kit) -> El {
+    row()
+        .key(key.into())
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .role("status")
+        .label("Loading diff")
+        .child(Spinner::new().size(12.0).color(k.c.icon_muted).build(k))
+        .child(text("Loading diff").font(k.ty.small).color(k.c.text_muted))
+}
+
+/// Card shown when the open Session's Remote is unreachable.
+fn unreachable_card(key: impl Into<String>, remote: &str, k: &Kit) -> El {
+    let said = remote_unreachable_diff(remote);
+    row()
+        .key(key.into())
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .role("status")
+        .label(said.clone())
+        .child(
+            text(said)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .selectable(true)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+/// Card shown when fetching a File Change's diffs failed for any reason other than an Unreachable Remote.
+fn failed_card(
+    key: impl Into<String>,
+    retry_key: impl Into<String>,
+    activity_id: ActivityId,
+    k: &Kit,
+) -> El {
+    let retry = Button::new(TRY_AGAIN)
+        .variant(ButtonVariant::Contrast)
+        .on_press(move |window: &mut Window| window.retry_file_change_diff(activity_id))
+        .build(k)
+        .key(retry_key.into())
+        .preserve_focus_on_press(true);
+    row()
+        .key(key.into())
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(12.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .role("group")
+        .label(COULD_NOT_LOAD_DIFF)
+        .child(icon(k.glyph.circle_x, 14.0).color(k.c.danger.icon))
+        .child(
+            text(COULD_NOT_LOAD_DIFF)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .selectable(true)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(retry)
+}
+
+impl Window {
+    /// Synchronises [`Window::diffs`] with the model's current diff state.
+    pub(crate) fn sync_diffs(&mut self) -> bool {
+        sync(self)
+    }
+
+    /// Whether the Transcript row at `at` currently contains an open inline File Change diff, so the
+    /// row bypasses its outer `memo` and Rune's [`DiffView`] stays live.
+    pub(crate) fn row_has_inline_diff(&self, at: usize) -> bool {
+        self.model
+            .read_transcript_row(at, |units| {
+                units
+                    .iter()
+                    .any(|unit| unit_has_inline_diff(unit, &self.model))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Accessor for an inline [`DiffView`]'s state.
+    pub(crate) fn inline_diff_state(&self, activity_id: ActivityId) -> &DiffState {
+        self.diffs
+            .inline
+            .get(&activity_id)
+            .map(|entry| &entry.prepared.state)
+            .unwrap_or(&self.diffs.empty)
+    }
+
+    /// Mutable accessor for an inline [`DiffView`]'s state.
+    pub(crate) fn inline_diff_state_mut(&mut self, activity_id: ActivityId) -> &mut DiffState {
+        if let Some(entry) = self.diffs.inline.get_mut(&activity_id) {
+            &mut entry.prepared.state
+        } else {
+            &mut self.diffs.empty
+        }
+    }
+
+    /// Accessor for the Diff Sheet's [`DiffView`] state.
+    pub(crate) fn sheet_diff_state(&self) -> &DiffState {
+        self.diffs
+            .sheet
+            .as_ref()
+            .map(|entry| &entry.prepared.state)
+            .unwrap_or(&self.diffs.empty)
+    }
+
+    /// Mutable accessor for the Diff Sheet's [`DiffView`] state.
+    pub(crate) fn sheet_diff_state_mut(&mut self) -> &mut DiffState {
+        if let Some(entry) = self.diffs.sheet.as_mut() {
+            &mut entry.prepared.state
+        } else {
+            &mut self.diffs.empty
+        }
+    }
+
+    /// Opens the Diff Sheet modal on `activity_id` in the open Session.
+    pub(crate) fn open_diff_sheet(&mut self, activity_id: ActivityId) {
+        self.composer.focused = false;
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(activity_id)));
+    }
+
+    /// Closes the Diff Sheet modal.
+    pub(crate) fn close_diff_sheet(&mut self) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::CloseDiffSheet));
+    }
+
+    /// Steps the Diff Sheet's selection by `delta` rows in its Turn side list.
+    pub(crate) fn step_diff_sheet(&mut self, delta: i32) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::StepDiffSheet(delta)));
+    }
+
+    /// Selects `activity_id` in the Diff Sheet's side list.
+    pub(crate) fn select_diff_sheet_activity(&mut self, activity_id: ActivityId) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::SelectDiffSheetActivity(
+            activity_id,
+        )));
+    }
+
+    /// Switches the Diff Sheet between unified and side-by-side layout.
+    pub(crate) fn set_diff_sheet_layout(&mut self, layout: DiffLayout) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::SetDiffSheetLayout(layout)));
+    }
+
+    /// Retries fetching a failed File Change diff.
+    pub(crate) fn retry_file_change_diff(&mut self, activity_id: ActivityId) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryFileChangeDiff(
+            activity_id,
+        )));
+    }
+}
+
+fn unit_has_inline_diff(
+    unit: &shaman_client_model::transcript::TranscriptUnit<'_>,
+    model: &shaman_client_model::client::ClientModel,
+) -> bool {
+    use shaman_client_model::transcript::TranscriptUnit;
+    match unit {
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
+            matches!(activity, Activity::FileChange { .. })
+                && model.file_change_can_open(activity)
+                && model.fold_step(activity) == FoldStep::Expanded
+        }
+        TranscriptUnit::TurnMember(inner) => unit_has_inline_diff(inner, model),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;

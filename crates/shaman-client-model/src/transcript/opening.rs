@@ -15,7 +15,7 @@ use std::path::Path;
 use shaman_protocol::{Activity, ActivityStatus, FileChange, ReadLayout};
 
 use super::{FoldStep, OutputLine, output_lines, transcript_path};
-use crate::view::FoldDisclosure;
+use crate::{file_diffs::activity_can_open_diff, view::FoldDisclosure};
 
 /// How much of the tail of a settled command's or Tool Call's output its Peek
 /// shows, in the unit its Client counts output in.
@@ -50,8 +50,9 @@ pub enum Opening<'a> {
     Output(Output<'a>),
     /// A file a command or a Tool Call read, whole.
     FileRead(ShownRead<'a>),
-    /// The paths a File Change touched, in the order it reported them.
-    Paths(Vec<ChangedPath>),
+    /// A File Change whose summary says a diff was kept (or was too large to
+    /// show): drawn as Rune's unified diff in place, with its paths beside.
+    FileChangeDiff(Vec<ChangedPath>),
 }
 
 impl<'a> Opening<'a> {
@@ -61,8 +62,8 @@ impl<'a> Opening<'a> {
     /// [`PEEK_TAIL`] of their output at the Peek, all of it expanded. One
     /// still running shows the last [`LIVE_TAIL`] at the Peek it grows into
     /// and all of it once the reader opens it. One that read a file, as its
-    /// Provider says, opens once onto that file, and a File Change once onto
-    /// its paths.
+    /// Provider says, opens once onto that file, and a settled File Change
+    /// with a diff (or a file too large to show) once onto its diff.
     pub fn of(activity: &'a Activity, step: FoldStep, workspace: &Path) -> Self {
         if step == FoldStep::Folded {
             return Self::Shut;
@@ -98,20 +99,26 @@ impl<'a> Opening<'a> {
                     truncated: *output_truncated,
                 })
             }
-            Activity::FileChange { changes, .. } if step == FoldStep::Expanded => Self::Paths(
-                changes
-                    .iter()
-                    .map(|change| ChangedPath::of(change, workspace))
-                    .collect(),
-            ),
+            Activity::FileChange { changes, .. }
+                if step == FoldStep::Expanded && activity_can_open_diff(activity) =>
+            {
+                Self::FileChangeDiff(
+                    changes
+                        .iter()
+                        .map(|change| ChangedPath::of(change, workspace))
+                        .collect(),
+                )
+            }
             _ => Self::Shut,
         }
     }
 
     /// The Fold grammar `activity` offers at `step`, where it opens onto
     /// anything: a command's or a Tool Call's output as
-    /// [`output_disclosure`] says; a file read and a File Change at once.
-    /// One that holds nothing to open onto offers none.
+    /// [`output_disclosure`] says; a file read and a settled File Change with
+    /// a diff (or a file too large to show) at once. One that holds nothing
+    /// to open onto — a File Change with no diff, or one still working —
+    /// offers none.
     pub fn disclosure(activity: &Activity, step: FoldStep) -> Option<FoldDisclosure> {
         let at_once = FoldDisclosure::Binary {
             folded: step != FoldStep::Expanded,
@@ -133,7 +140,7 @@ impl<'a> Opening<'a> {
             } else {
                 output_disclosure(*status, step)
             }),
-            Activity::FileChange { changes, .. } if !changes.is_empty() => Some(at_once),
+            Activity::FileChange { .. } if activity_can_open_diff(activity) => Some(at_once),
             _ => None,
         }
     }
@@ -608,26 +615,77 @@ mod tests {
     }
 
     #[test]
-    fn a_file_change_opens_onto_its_paths_in_the_transcripts_words() {
+    fn a_file_change_opens_only_when_settled_with_a_diff_and_formats_paths_in_the_transcripts_words()
+     {
+        use shaman_protocol::{DiffNotKept, FileChangeDiffSummary, FileDiffSummary};
+
         let root = workspace();
-        let changed = Activity::FileChange {
+        let changes = vec![
+            FileChange::Add {
+                path: root.join("new.rs"),
+            },
+            FileChange::Update {
+                path: root.join("old.rs"),
+                moved_to: Some(root.join("moved.rs")),
+            },
+            FileChange::Unknown,
+        ];
+        let without_diff = Activity::FileChange {
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
-            changes: vec![
-                FileChange::Add {
-                    path: root.join("new.rs"),
-                },
-                FileChange::Update {
-                    path: root.join("old.rs"),
-                    moved_to: Some(root.join("moved.rs")),
-                },
-                FileChange::Unknown,
-            ],
+            changes: changes.clone(),
             diff_summary: None,
         };
-        let Opening::Paths(paths) = Opening::of(&changed, FoldStep::Expanded, &root) else {
-            panic!("paths");
+        assert_eq!(Opening::disclosure(&without_diff, FoldStep::Folded), None);
+        assert_eq!(
+            Opening::of(&without_diff, FoldStep::Expanded, &root),
+            Opening::Shut,
+            "a File Change with no diff does not open"
+        );
+
+        let working = Activity::FileChange {
+            id: ActivityId::new(),
+            turn_id: TurnId::new(),
+            status: ActivityStatus::Active,
+            changes: changes.clone(),
+            diff_summary: Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![FileDiffSummary::kept(root.join("new.rs"), 2, 0)],
+            }),
+        };
+        assert_eq!(Opening::disclosure(&working, FoldStep::Folded), None);
+        assert_eq!(
+            Opening::of(&working, FoldStep::Expanded, &root),
+            Opening::Shut,
+            "a working File Change does not open onto a growing diff"
+        );
+
+        let with_diff = Activity::FileChange {
+            id: ActivityId::new(),
+            turn_id: TurnId::new(),
+            status: ActivityStatus::Completed,
+            changes,
+            diff_summary: Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![
+                    FileDiffSummary::kept(root.join("new.rs"), 2, 0),
+                    FileDiffSummary::not_kept_because(
+                        root.join("old.rs"),
+                        10,
+                        4,
+                        DiffNotKept::TooLarge,
+                    ),
+                ],
+            }),
+        };
+        assert_eq!(
+            Opening::disclosure(&with_diff, FoldStep::Folded),
+            Some(FoldDisclosure::Binary { folded: true })
+        );
+        let Opening::FileChangeDiff(paths) = Opening::of(&with_diff, FoldStep::Expanded, &root)
+        else {
+            panic!("file change diff");
         };
         assert_eq!(
             paths
@@ -648,6 +706,9 @@ mod tests {
             PathChange::Edit.action(ActivityStatus::Interrupted),
             "Stopped editing"
         );
-        assert_eq!(Opening::of(&changed, FoldStep::Peek, &root), Opening::Shut);
+        assert_eq!(
+            Opening::of(&with_diff, FoldStep::Peek, &root),
+            Opening::Shut
+        );
     }
 }

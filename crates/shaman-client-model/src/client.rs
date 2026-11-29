@@ -20,6 +20,7 @@ use crate::{
     connection::{Connection, Lifecycle},
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
+    file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::Keys,
     moves::MovesInFlight,
     session::{OpenSession, SessionEventTaken, UpdateRefused},
@@ -31,6 +32,7 @@ use crate::{
 
 mod composing;
 mod disclosing;
+mod file_diffs;
 mod landing;
 mod losing;
 mod selecting;
@@ -120,6 +122,14 @@ pub struct ClientModel {
     opening_loading_delay: Duration,
     /// Where the Landing stands, on each Server the Client is turned toward.
     pub(crate) landing: crate::landing::Landing,
+    /// File Change diffs fetched for the open Session, kept for as long as
+    /// the Client holds it.
+    file_diffs: FileDiffStore,
+    /// The Diff Sheet standing over the window, if open.
+    diff_sheet: Option<DiffSheet>,
+    /// The Diff Sheet's layout (unified or side by side), remembered across
+    /// openings while the Client runs.
+    diff_sheet_layout: DiffLayout,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -154,6 +164,9 @@ impl ClientModel {
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
             opening_loading_delay: OPENING_LOADING_DELAY,
+            file_diffs: FileDiffStore::default(),
+            diff_sheet: None,
+            diff_sheet_layout: DiffLayout::default(),
         }
     }
 
@@ -292,6 +305,9 @@ impl ClientModel {
     /// disclosure with it.
     pub(crate) fn drop_view(&mut self, session: &SessionReference) {
         self.views.remove(session);
+        if self.open.reference() == Some(session) {
+            self.clear_file_change_diffs();
+        }
     }
 
     /// The plan of the open Session's Transcript, as the model keeps it.
@@ -372,6 +388,9 @@ impl ClientModel {
     /// has loaded, at `now`: it says it is loading once it has been on its
     /// way for its quiet time.
     pub(crate) fn open_route(&mut self, target: SessionReference, now: Instant) {
+        if self.open.route() != Some(&target) {
+            self.clear_file_change_diffs();
+        }
         self.open
             .open_route(target, now + self.opening_loading_delay);
     }
@@ -386,6 +405,7 @@ impl ClientModel {
     /// Leaves the Session the main view had open, and answers whether there
     /// was one.
     pub(crate) fn leave_route(&mut self) -> bool {
+        self.clear_file_change_diffs();
         self.open.leave_route()
     }
 
@@ -422,6 +442,9 @@ impl ClientModel {
         // A Session landing as the main view's is held as a view from then on,
         // and what is drawn of it is drawn afresh.
         if let Some(hydrated) = &taken.hydrated {
+            if hydrated.replaced_another {
+                self.clear_file_change_diffs();
+            }
             self.hold_view(hydrated.reference.clone());
             self.renew_transcript();
         }

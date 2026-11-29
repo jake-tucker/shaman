@@ -60,6 +60,7 @@ pub mod draft;
 pub mod entrance;
 pub mod events;
 pub mod figures;
+pub mod file_diffs;
 #[cfg(test)]
 mod fixtures;
 pub mod header;

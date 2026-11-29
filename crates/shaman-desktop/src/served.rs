@@ -52,18 +52,18 @@ const PROGRESS_DEADLINE: Duration = Duration::from_secs(20);
 type Script = tokio_mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>;
 
 /// A Server of Shaman's own in this process, whose one Provider is scripted.
-struct TestServer {
+pub(crate) struct TestServer {
     state: tempfile::TempDir,
     config_root: tempfile::TempDir,
     channel: &'static str,
-    server: RunningServer,
+    pub(crate) server: RunningServer,
     provider: Arc<Scripted>,
     /// The Server's own user, who begins Sessions as one at the machine would.
-    user: ManagedClient,
+    pub(crate) user: ManagedClient,
 }
 
 impl TestServer {
-    async fn start(channel: &'static str) -> TestServer {
+    pub(crate) async fn start(channel: &'static str) -> TestServer {
         let state = tempfile::tempdir().expect("the Server's state directory");
         let config_root = tempfile::tempdir().expect("the Server's config root");
         let provider = Arc::new(Scripted::default());
@@ -95,7 +95,7 @@ impl TestServer {
     }
 
     /// Begins a Session in `workspace` with the Prompt `text`, as the Server's own user would.
-    async fn begin(&self, workspace: &Path, text: &str) -> SessionId {
+    pub(crate) async fn begin(&self, workspace: &Path, text: &str) -> SessionId {
         self.user
             .create_session(CreateSessionRequest {
                 session_id: None,
@@ -123,7 +123,7 @@ impl TestServer {
     }
 
     /// What the Session the Server started first hears from its Provider.
-    fn script(&self) -> Option<Script> {
+    pub(crate) fn script(&self) -> Option<Script> {
         self.provider.scripts.lock().unwrap().first().cloned()
     }
 
@@ -165,7 +165,7 @@ fn client_config(
 }
 
 /// Has `script`'s Session's Provider say each of `events`, in order.
-fn say(script: &Script, events: impl IntoIterator<Item = ProviderEvent>) {
+pub(crate) fn say(script: &Script, events: impl IntoIterator<Item = ProviderEvent>) {
     for event in events {
         script
             .send(Ok(event.into()))

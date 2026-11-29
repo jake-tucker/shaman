@@ -13,7 +13,7 @@ use shaman_client_model::{
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_protocol::{
-    AttachmentId, InsightsQuery, Outlook, ResolveWorkspaceRequest, SessionReference,
+    ActivityId, AttachmentId, InsightsQuery, Outlook, ResolveWorkspaceRequest, SessionReference,
     SkillCatalogRequest, UsageMetricsQuery,
 };
 
@@ -341,6 +341,13 @@ pub enum RuntimeRequest {
     ReadContextBreakdown {
         session: SessionReference,
         request_id: uuid::Uuid,
+    },
+    /// Ask `session`'s Server for the diffs kept for `activity_id` at
+    /// `revision`.
+    ReadFileChangeDiffs {
+        session: SessionReference,
+        activity_id: ActivityId,
+        revision: u32,
     },
     /// Ask `origin`'s Server for its Usage Metrics.
     ReadUsageMetrics {

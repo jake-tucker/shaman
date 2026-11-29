@@ -7,11 +7,11 @@ use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AppearanceMode, CheckoutAssociation, CheckoutId,
     CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, EffectiveSettings,
-    ExecutionDirectory, FileChange, Message, MessageId, MessageRole, MessageStatus,
-    ModelAvailability, Outlook, RepositoryId, Session, SessionId, SessionListItem,
-    SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionSummary,
-    SessionTimestamp, SettingsSnapshot, SourceControlAvailability, TranscriptItem, Turn, TurnId,
-    TurnStatus, Workspace,
+    ExecutionDirectory, FileChange, FileChangeDiffSummary, FileChangeDiffs, FileDiff,
+    FileDiffSummary, Message, MessageId, MessageRole, MessageStatus, ModelAvailability, Outlook,
+    RepositoryId, Session, SessionId, SessionListItem, SessionReference, SessionRevision,
+    SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot,
+    SourceControlAvailability, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
 use shaman_protocol::{ApprovalId, LatestTurnStatus, SessionStanding, UnreadableSessionSummary};
 
@@ -346,18 +346,79 @@ pub(crate) fn coloured(turn_id: TurnId) -> Activity {
 /// What the fixtures' file read reads: a Rust file's head.
 pub(crate) const READ: &str = "//! The Transcript.\n\nuse std::rc::Rc;\n\n/// The widest the column grows.\npub(crate) const COLUMN: f32 = 760.0;\n";
 
-/// A File Change of `turn_id`'s editing the file `file` in the fixtures' Workspace, settled.
+/// A File Change of `turn_id`'s editing the file `file` in the fixtures' Workspace, settled, with a kept diff.
 pub(crate) fn edit(turn_id: TurnId, file: &str) -> Activity {
+    let path = workspace().join(file);
     Activity::FileChange {
         id: ActivityId::new(),
         turn_id,
         status: ActivityStatus::Completed,
         changes: vec![FileChange::Update {
-            path: workspace().join(file),
+            path: path.clone(),
             moved_to: None,
         }],
-        diff_summary: None,
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::kept(path, 2, 1)],
+        }),
     }
+}
+
+/// A File Change of `turn_id`'s editing `file` in the fixtures' Workspace, settled, with a patch too large to keep.
+pub(crate) fn edit_too_large(turn_id: TurnId, file: &str) -> Activity {
+    let path = workspace().join(file);
+    Activity::FileChange {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: path.clone(),
+            moved_to: None,
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::not_kept_because(
+                path,
+                812,
+                340,
+                shaman_protocol::DiffNotKept::TooLarge,
+            )],
+        }),
+    }
+}
+
+/// A realistic unified patch for `file` under the fixtures' Workspace, in the Server's header format.
+pub(crate) fn edit_patch(file: &str) -> String {
+    let path = workspace().join(file);
+    let header = path.to_string_lossy().replace('\\', "/");
+    format!(
+        "--- a/{header}\n\
+         +++ b/{header}\n\
+         @@ -1,5 +1,6 @@\n \
+         //! The Transcript.\n \
+         \n \
+         use std::rc::Rc;\n \
+         \n\
+         -pub(crate) const COLUMN: f32 = 720.0;\n\
+         +/// The widest the column grows.\n\
+         +pub(crate) const COLUMN: f32 = 760.0;\n"
+    )
+}
+
+/// Seeds the fixtures' patch for `file` into `window`'s model for `activity_id` and syncs the window's diff views.
+pub(crate) fn seed_edit_diff(window: &mut Window, activity_id: ActivityId, file: &str) {
+    let path = workspace().join(file);
+    window.model.seed_file_change_diffs(
+        activity_id,
+        FileChangeDiffs {
+            revision: 1,
+            files: vec![FileDiff {
+                path,
+                patch: edit_patch(file),
+            }],
+        },
+    );
+    window.sync_diffs();
 }
 
 /// A Turn that settled after 48 seconds of work, put at the foot of `snapshot`: its Prompt, a Tool Call, a command

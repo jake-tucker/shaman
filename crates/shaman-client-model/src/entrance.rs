@@ -48,10 +48,11 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, CompactSessionRequest,
-    CreateSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Outlook,
-    PrepareCheckoutRequest, PromptDelivery, PromptId, SessionErrorCode, SessionReference,
-    SessionSnapshot, SettingsDiagnostic, TurnId, UpdateAgentSelectionRequest,
+    ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
+    CompactSessionRequest, CreateSessionRequest, FileChangeDiffs, MoveDestination, MoveOutcome,
+    MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
+    SessionErrorCode, SessionReference, SessionSnapshot, SettingsDiagnostic, TurnId,
+    UpdateAgentSelectionRequest,
 };
 
 use crate::{
@@ -62,12 +63,14 @@ use crate::{
     connection::Lifecycle,
     draft::LeftBehind,
     events::{ManagedEvent, SessionEvent},
+    file_diffs::{DiffLayout, FileChangeDiffFailure, FileChangeDiffRequest},
     keys::{Interrupted, Moment, QueuedPromptStep},
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
     submission::{
         CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure, Prepared,
         ProvisionalSession,
     },
+    transcript::FoldStep,
     view::{PressedUnit, Unfolding},
 };
 
@@ -195,6 +198,14 @@ pub enum ClientEvent {
         asked_from: Option<SessionReference>,
         error: String,
     },
+    /// What asking `session`'s Server for one File Change's diffs at
+    /// `revision` came to.
+    FileChangeDiffsRead {
+        session: SessionReference,
+        activity_id: ActivityId,
+        revision: u32,
+        result: Result<FileChangeDiffs, FileChangeDiffFailure>,
+    },
 }
 
 /// What a reader does to the composer, the open Session or where the main
@@ -256,6 +267,19 @@ pub enum ReaderAct {
         session: SessionReference,
         settled: bool,
     },
+    /// Open the Diff Sheet on `0` in the open Session.
+    OpenDiffSheet(ActivityId),
+    /// Shut the Diff Sheet.
+    CloseDiffSheet,
+    /// Step the open Diff Sheet's side-list selection by `0` (negative up,
+    /// positive down).
+    StepDiffSheet(i32),
+    /// Select `0` in the open Diff Sheet's side list.
+    SelectDiffSheetActivity(ActivityId),
+    /// Switch the Diff Sheet between unified and side by side.
+    SetDiffSheetLayout(DiffLayout),
+    /// Ask again for one File Change's diffs after a failed read.
+    RetryFileChangeDiff(ActivityId),
 }
 
 /// A Semantic Command that acts on a Session, as a key, a Slash Command, the
@@ -475,6 +499,8 @@ pub struct Applied {
     pub news_of_outlook: bool,
     /// The Session to open a Move picker on, where a Move named no path.
     pub opens_move_picker: Option<SessionReference>,
+    /// File Change diffs the open Session now needs fetched from its Server.
+    pub file_change_diffs: Vec<FileChangeDiffRequest>,
 }
 
 /// What an event that may end the open Session came to: the Session it
@@ -556,8 +582,14 @@ impl ClientModel {
                     .flatten();
                 let taken = self.take_landing(event)?;
                 self.settle_landing(&taken, moment);
+                let file_change_diffs = if taken.landed {
+                    self.reconcile_file_change_diffs()
+                } else {
+                    Vec::new()
+                };
                 Applied {
                     released,
+                    file_change_diffs,
                     ..Applied::landed(taken)
                 }
             }
@@ -565,8 +597,14 @@ impl ClientModel {
                 let released = self.provisional().cloned();
                 let taken = self.take_attached(*snapshot)?;
                 self.settle_landing(&taken, moment);
+                let file_change_diffs = if taken.landed {
+                    self.reconcile_file_change_diffs()
+                } else {
+                    Vec::new()
+                };
                 Applied {
                     released: released.filter(|_| self.provisional().is_none()),
+                    file_change_diffs,
                     ..Applied::landed(taken)
                 }
             }
@@ -725,6 +763,18 @@ impl ClientModel {
                 self.take_operation_failure(asked_from.as_ref(), error);
                 Applied::default()
             }
+            ClientEvent::FileChangeDiffsRead {
+                session,
+                activity_id,
+                revision,
+                result,
+            } => Applied {
+                file_change_diffs: self
+                    .take_file_change_diffs_read(session, activity_id, revision, result)
+                    .into_iter()
+                    .collect(),
+                ..Applied::default()
+            },
         })
     }
 
@@ -790,8 +840,33 @@ impl ClientModel {
             },
             ReaderAct::Command(command) => self.take_command(command),
             ReaderAct::Press(unit) => {
+                let opened = match unit {
+                    PressedUnit::Activity { activity_id, .. } => Some(activity_id),
+                    PressedUnit::Group { .. } => None,
+                };
                 self.disclose(Unfolding::Press(unit));
-                Applied::default()
+                let file_change_diffs = opened
+                    .filter(|&activity_id| {
+                        self.open()
+                            .snapshot()
+                            .and_then(|snapshot| {
+                                snapshot
+                                    .activities
+                                    .iter()
+                                    .find(|activity| activity.id() == activity_id)
+                            })
+                            .is_some_and(|activity| {
+                                self.fold_step(activity) == FoldStep::Expanded
+                                    && self.file_change_can_open(activity)
+                            })
+                    })
+                    .and_then(|activity_id| self.request_file_change_diffs(activity_id, false))
+                    .into_iter()
+                    .collect();
+                Applied {
+                    file_change_diffs,
+                    ..Applied::default()
+                }
             }
             ReaderAct::OpenSession(target, moment) => {
                 Applied::releasing(self.open_session(target, moment.now))
@@ -805,6 +880,36 @@ impl ClientModel {
             ReaderAct::Settle { session, settled } => {
                 Applied::asking(ClientTransition::SettleSession { session, settled })
             }
+            ReaderAct::OpenDiffSheet(activity_id) => Applied {
+                file_change_diffs: self.open_diff_sheet(activity_id).into_iter().collect(),
+                ..Applied::default()
+            },
+            ReaderAct::CloseDiffSheet => {
+                self.close_diff_sheet();
+                Applied::default()
+            }
+            ReaderAct::StepDiffSheet(delta) => Applied {
+                file_change_diffs: self.step_diff_sheet(delta).into_iter().collect(),
+                ..Applied::default()
+            },
+            ReaderAct::SelectDiffSheetActivity(activity_id) => Applied {
+                file_change_diffs: self
+                    .select_diff_sheet_activity(activity_id)
+                    .into_iter()
+                    .collect(),
+                ..Applied::default()
+            },
+            ReaderAct::SetDiffSheetLayout(layout) => {
+                self.set_diff_sheet_layout(layout);
+                Applied::default()
+            }
+            ReaderAct::RetryFileChangeDiff(activity_id) => Applied {
+                file_change_diffs: self
+                    .request_file_change_diffs(activity_id, true)
+                    .into_iter()
+                    .collect(),
+                ..Applied::default()
+            },
         }
     }
 
@@ -825,7 +930,25 @@ impl ClientModel {
             SessionCommandKind::FoldsToggle => {
                 self.disclose(Unfolding::ToggleFoldPosture);
                 self.close_composer_mode();
-                Applied::default()
+                let expanded: Vec<ActivityId> = self
+                    .open()
+                    .snapshot()
+                    .into_iter()
+                    .flat_map(|snapshot| &snapshot.activities)
+                    .filter(|activity| {
+                        self.fold_step(activity) == FoldStep::Expanded
+                            && self.file_change_can_open(activity)
+                    })
+                    .map(shaman_protocol::Activity::id)
+                    .collect();
+                let file_change_diffs = expanded
+                    .into_iter()
+                    .filter_map(|id| self.request_file_change_diffs(id, false))
+                    .collect();
+                Applied {
+                    file_change_diffs,
+                    ..Applied::default()
+                }
             }
             SessionCommandKind::GroupsToggle => {
                 self.disclose(Unfolding::ToggleGroupPosture);

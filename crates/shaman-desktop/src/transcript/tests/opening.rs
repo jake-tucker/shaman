@@ -365,16 +365,16 @@ fn a_file_read_opens_onto_the_file_it_read_and_a_file_change_onto_its_paths() {
     assert!(!drawn(&rt, &opened_key(&key)));
 
     let key = activity_key(edit);
+    rt.update(|window, _| fixtures::seed_edit_diff(window, edit, "src/transcript.rs"));
     settle(&mut rt);
     press(&mut rt, &line_key(&key));
-    let edited = shaman_client_model::transcript::transcript_path(
-        &fixtures::workspace().join("src/transcript.rs"),
-        &fixtures::workspace(),
+    assert!(
+        drawn(&rt, &format!("{key}-diff")),
+        "the edit opens onto its unified diff under its row"
     );
-    assert_eq!(
-        group_name(&rt, &opened_key(&key)),
-        (format!("Edited {edited}"), None),
-        "in the Transcript's words; its diff is the Diff Sheet's to come"
+    assert!(
+        drawn(&rt, &crate::diff_sheet::sheet_button_key(&key)),
+        "a second way in opens the Diff Sheet on it"
     );
 }
 

@@ -21,7 +21,7 @@ use crate::run::Replier;
 use crate::start::StartRequests;
 use crate::theme::{self, Theme};
 use crate::whole_window::{self, ServerStanding, Timings};
-use crate::{aside, band, icons, sessions, transcript};
+use crate::{aside, band, diff_sheet, icons, sessions, transcript};
 
 /// The band's height, in points: the height of Rune's split view's bands, above the Sidebar and above the main view
 /// and the Aside, which a whole-window state's band keeps too. On macOS the traffic lights are centred in it.
@@ -93,6 +93,8 @@ pub(crate) struct Window {
     /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
     /// moves and not otherwise.
     pub(crate) counted: Option<String>,
+    /// Rune diff states for open inline File Changes and the Diff Sheet modal.
+    pub(crate) diffs: diff_sheet::DiffViews,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -168,6 +170,7 @@ impl Window {
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
             counted: None,
+            diffs: diff_sheet::DiffViews::default(),
         }
     }
 
@@ -229,7 +232,8 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let ticked = sessions::poll(window, clock, tx);
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
-    whole || lapsed || ticked || counted
+    let diffs = window.sync_diffs();
+    whole || lapsed || ticked || counted || diffs
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.
@@ -288,6 +292,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 cx.is_reduced_motion(),
                 &mut layer,
             );
+            diff_sheet::view(window, &styles, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }

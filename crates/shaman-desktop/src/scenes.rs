@@ -174,7 +174,7 @@ pub(crate) const SCENES: &[Scene] = &[
         w.press_group(built, true);
     }),
     // That Group's members open in place: the file read whole, highlighted; the command onto its last lines; the edit
-    // onto its path.
+    // onto its unified diff.
     ("activity-open", |w| {
         let turn = worked(w);
         w.toggle_turn(turn);
@@ -189,9 +189,70 @@ pub(crate) const SCENES: &[Scene] = &[
             .map(shaman_protocol::Activity::id)
             .collect::<Vec<_>>();
         w.press_group(work[0], true);
+        fixtures::seed_edit_diff(w, work[2], "src/transcript.rs");
         for activity in work {
             w.open_further(activity);
         }
+        w.sync_diffs();
+    }),
+    // The Diff Sheet modal open on the worked Turn's edit in side-by-side layout.
+    ("diff-sheet", |w| {
+        let edit = worked_edit(w);
+        fixtures::seed_edit_diff(w, edit, "src/transcript.rs");
+        w.open_diff_sheet(edit);
+    }),
+    // The Diff Sheet modal switched to unified layout.
+    ("diff-sheet-unified", |w| {
+        let edit = worked_edit(w);
+        fixtures::seed_edit_diff(w, edit, "src/transcript.rs");
+        w.open_diff_sheet(edit);
+        w.set_diff_sheet_layout(shaman_client_model::file_diffs::DiffLayout::Unified);
+    }),
+    // The Diff Sheet modal on a File Change whose patch was too large to keep.
+    ("diff-sheet-too-large", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let mut settled = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        settled.started_at = Some(shaman_protocol::SessionTimestamp(1_000));
+        settled.settled_at = Some(shaman_protocol::SessionTimestamp(5_000));
+        let edit = fixtures::act(
+            &mut snapshot,
+            fixtures::edit_too_large(settled.id, "src/generated.rs"),
+        );
+        snapshot.turns.push(settled);
+        fixtures::open(w, snapshot);
+        w.open_diff_sheet(edit);
+    }),
+    // The Diff Sheet modal on a File Change from an unreachable Remote.
+    ("diff-sheet-unreachable", |w| {
+        attached(w, Platform::current());
+        let studio = Outlook::Remote("studio".to_owned());
+        fixtures::turned(w, studio.clone());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (_, [_, _, edit]) = fixtures::worked(&mut snapshot);
+        fixtures::open(w, snapshot);
+        let _ = w.model.apply(ClientEvent::Catalog {
+            origin: studio,
+            event: Box::new(shaman_client_model::events::ManagedEvent::Recovering(
+                shaman_managed_client::RecoveryStatus {
+                    attempt: 1,
+                    retry_in: std::time::Duration::from_millis(50),
+                    unreachable: None,
+                },
+            )),
+            moment: crate::model::moment(),
+        });
+        w.open_diff_sheet(edit);
+    }),
+    // The Diff Sheet modal on a File Change whose diff fetch failed.
+    ("diff-sheet-failed", |w| {
+        let edit = worked_edit(w);
+        w.open_diff_sheet(edit);
+        w.model
+            .seed_file_change_diff_failure(edit, 1, "timed out reading diff");
+        w.sync_diffs();
     }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
@@ -361,6 +422,24 @@ fn worked(window: &mut Window) -> shaman_protocol::TurnId {
     let (turn, _) = fixtures::worked(&mut snapshot);
     fixtures::open(window, snapshot);
     turn
+}
+
+/// Same as [`worked`], answering the settled Turn's File Change id.
+fn worked_edit(window: &mut Window) -> shaman_protocol::ActivityId {
+    let turn = worked(window);
+    window
+        .model
+        .open()
+        .snapshot()
+        .expect("the worked Session is open")
+        .activities
+        .iter()
+        .find_map(|activity| {
+            (activity.turn_id() == Some(turn)
+                && matches!(activity, shaman_protocol::Activity::FileChange { .. }))
+            .then_some(activity.id())
+        })
+        .expect("the worked Turn holds a File Change")
 }
 
 /// Lists a Session for each of [`TITLES`], answering the first.

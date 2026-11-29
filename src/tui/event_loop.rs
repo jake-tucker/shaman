@@ -1212,6 +1212,8 @@ impl RunLoop {
                     asks,
                 )?;
             }
+            // The TUI shows a File Change's paths alone and never asks for its diffs.
+            RuntimeEvent::FileChangeDiffsRead { .. } => {}
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
                 let result = result.map(|report| *report);

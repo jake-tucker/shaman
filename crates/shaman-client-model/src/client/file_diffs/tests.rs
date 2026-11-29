@@ -1,0 +1,620 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use shaman_protocol::{
+    Activity, ActivityId, ActivityStatus, DiffNotKept, ExecutionDirectory, FileChange,
+    FileChangeDiffSummary, FileChangeDiffs, FileDiff, FileDiffSummary, GroupPosture,
+    ModelAvailability, Outlook, Session, SessionId, SessionReference, SessionRevision,
+    SessionSnapshot, SessionStatus, SessionTimestamp, SettingsSnapshot, TranscriptItem, Turn,
+    TurnId, TurnStatus, Workspace,
+};
+
+use crate::{
+    client::ClientModel,
+    entrance::{ClientEvent, ReaderAct},
+    events::{ManagedEvent, RecoveryStatus, SessionEvent},
+    file_diffs::{
+        COULD_NOT_LOAD_DIFF, DiffLayout, FileChangeDiffFailure, FileChangeDiffReading,
+        FileChangeDiffRequest, FileDiffSlot, TOO_LARGE_TO_SHOW, remote_unreachable_diff,
+    },
+    keys::Moment,
+    transcript::RowKey,
+    view::{FoldDisclosure, PressedUnit},
+};
+
+fn now() -> Moment {
+    Moment {
+        now: Instant::now(),
+        sessions_beneath_working: false,
+    }
+}
+
+fn workspace() -> PathBuf {
+    std::env::temp_dir().join("shaman-model-diff-tests")
+}
+
+fn model_with_snapshot(
+    origin: Outlook,
+    snapshot: SessionSnapshot,
+) -> (ClientModel, SessionReference) {
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    let mut settings = SettingsSnapshot::default();
+    settings.settings.transcript.groups = GroupPosture::Off;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(settings)))
+        .unwrap();
+    if origin != Outlook::Local {
+        model
+            .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
+            .unwrap();
+    }
+    let reference = SessionReference::new(origin, snapshot.session.id);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            reference.clone(),
+            now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: now(),
+        })
+        .unwrap();
+    (model, reference)
+}
+
+fn make_snapshot(activities: Vec<Activity>, turn_id: TurnId) -> SessionSnapshot {
+    let session = Session {
+        pending_move: None,
+        checkout: None,
+        context_fill: None,
+        prompt_cache: None,
+        id: SessionId::new(),
+        execution_directory: ExecutionDirectory { path: workspace() },
+        workspace: Workspace::directory(workspace()),
+        agent_selection: None,
+        agent_selection_availability: ModelAvailability::Available,
+        approval_posture: None,
+        status: SessionStatus::Idle,
+        working_since: None,
+        monitoring_since: None,
+        parent: None,
+        begun_by: None,
+    };
+    let transcript = activities
+        .iter()
+        .map(|activity| TranscriptItem::Activity {
+            activity_id: activity.id(),
+        })
+        .collect();
+    SessionSnapshot {
+        title: "Diff test".to_owned(),
+        icon: None,
+        session,
+        revision: SessionRevision(1),
+        prompts: Vec::new(),
+        turns: vec![Turn {
+            id: turn_id,
+            prompt_id: None,
+            compaction_requested: None,
+            agent: None,
+            status: TurnStatus::Completed,
+            started_at: Some(SessionTimestamp(1_000)),
+            settled_at: Some(SessionTimestamp(2_000)),
+            last_output_at: None,
+            usage: None,
+            cost: None,
+            cost_basis: None,
+            cost_details: None,
+            model_shares: Vec::new(),
+        }],
+        messages: Vec::new(),
+        activities,
+        transcript,
+        subagent_usage: None,
+        total_cost: None,
+        own_cost: None,
+        subagent_interventions: Vec::new(),
+        pending_approvals: Vec::new(),
+        submitting_approvals: Vec::new(),
+        pending_approvals_revision: SessionRevision(0),
+        watches: Vec::new(),
+        attachments: Vec::new(),
+        waiting_on_subagents: None,
+        current_model: None,
+    }
+}
+
+fn file_change(
+    turn_id: TurnId,
+    status: ActivityStatus,
+    path: &str,
+    summary: Option<FileChangeDiffSummary>,
+) -> Activity {
+    Activity::FileChange {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        changes: vec![FileChange::Update {
+            path: workspace().join(path),
+            moved_to: None,
+        }],
+        diff_summary: summary,
+    }
+}
+
+fn kept_summary(path: &str, revision: u32) -> FileChangeDiffSummary {
+    FileChangeDiffSummary {
+        revision,
+        files: vec![FileDiffSummary::kept(workspace().join(path), 1, 1)],
+    }
+}
+
+fn sample_diffs(path: &str, revision: u32, patch: &str) -> FileChangeDiffs {
+    FileChangeDiffs {
+        revision,
+        files: vec![FileDiff {
+            path: workspace().join(path),
+            patch: patch.to_owned(),
+        }],
+    }
+}
+
+fn press_open(
+    model: &mut ClientModel,
+    activity_id: ActivityId,
+    folded: bool,
+) -> Vec<FileChangeDiffRequest> {
+    let fold = FoldDisclosure::Binary { folded };
+    model
+        .apply(ClientEvent::Reader(ReaderAct::Press(
+            PressedUnit::Activity {
+                activity_id,
+                fold,
+                press: fold.header_press(),
+            },
+        )))
+        .unwrap()
+        .file_change_diffs
+}
+
+#[test]
+fn opening_a_file_change_fetches_once_keeps_it_for_the_session_and_refetches_on_revision_change() {
+    let turn_id = TurnId::new();
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/lib.rs",
+        Some(kept_summary("src/lib.rs", 1)),
+    );
+    let edit_id = edit.id();
+    let other = Activity::Command {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        command: "cargo test".to_owned(),
+        cwd: None,
+        output: "ok\n".to_owned(),
+        output_truncated: false,
+        exit_status: Some(0),
+        read: None,
+    };
+    let other_id = other.id();
+    let mut snapshot = make_snapshot(vec![other, edit], turn_id);
+    snapshot.turns[0].status = TurnStatus::Active;
+    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+
+    // Opening in place asks for the diff once.
+    let asks = press_open(&mut model, edit_id, true);
+    assert_eq!(
+        asks,
+        [FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+        }]
+    );
+    let edit_ref = model
+        .open()
+        .snapshot()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.id() == edit_id)
+        .unwrap();
+    assert_eq!(
+        model.file_change_diff_reading(edit_ref),
+        FileChangeDiffReading::Loading
+    );
+
+    // Snapshot of row revisions before the diff lands.
+    let before: Vec<(RowKey, _)> = model
+        .transcript_rows()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| (row.key, row.revision))
+        .collect();
+
+    // The Server answers.
+    let patch_v1 = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    let follow = model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/lib.rs", 1, patch_v1)),
+        })
+        .unwrap();
+    assert!(follow.file_change_diffs.is_empty());
+
+    // Only the File Change row's revision moved, not the other Activity's.
+    let after: Vec<(RowKey, _)> = model
+        .transcript_rows()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| (row.key, row.revision))
+        .collect();
+    assert_eq!(before[0], after[0], "the other Activity did not move");
+    assert_ne!(before[1], after[1], "the File Change row moved");
+
+    // Shutting and reopening, or opening in the Diff Sheet, asks nothing again.
+    assert!(press_open(&mut model, edit_id, false).is_empty());
+    assert!(press_open(&mut model, edit_id, true).is_empty());
+    let sheet_asks = model
+        .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(edit_id)))
+        .unwrap()
+        .file_change_diffs;
+    assert!(sheet_asks.is_empty(), "already cached for this Session");
+    assert_eq!(
+        model
+            .diff_sheet_side_list()
+            .iter()
+            .map(|a| a.id())
+            .collect::<Vec<_>>(),
+        [other_id, edit_id]
+    );
+
+    // When a newer snapshot arrives saying the Activity's diffs moved to revision 2,
+    // it is invalidated and asked for again.
+    let mut updated_snapshot = model.open().snapshot().unwrap().clone();
+    updated_snapshot.revision = SessionRevision(2);
+    for activity in &mut updated_snapshot.activities {
+        if let Activity::FileChange {
+            id, diff_summary, ..
+        } = activity
+            && *id == edit_id
+        {
+            *diff_summary = Some(kept_summary("src/lib.rs", 2));
+        }
+    }
+    let refetched = model
+        .apply(ClientEvent::Session {
+            event: SessionEvent::snapshot(updated_snapshot),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        refetched,
+        [FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 2,
+        }]
+    );
+
+    // Leaving the Session clears the cached diffs and closes the Diff Sheet.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::Command(
+            crate::entrance::SemanticSessionCommand::on_view(
+                crate::commands::SemanticCommandId::SessionNew,
+            ),
+        )))
+        .unwrap();
+    assert!(model.diff_sheet().is_none());
+}
+
+#[test]
+fn unreachable_remote_waits_and_auto_loads_when_it_answers_while_other_failures_offer_retry() {
+    let turn_id = TurnId::new();
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/app.rs",
+        Some(kept_summary("src/app.rs", 1)),
+    );
+    let edit_id = edit.id();
+    let snapshot = make_snapshot(vec![edit], turn_id);
+    let studio = Outlook::Remote("studio".to_owned());
+    let (mut model, session) = model_with_snapshot(studio.clone(), snapshot);
+
+    // Remote becomes unreachable.
+    model
+        .apply(ClientEvent::Catalog {
+            origin: studio.clone(),
+            event: Box::new(ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(50),
+                unreachable: None,
+            })),
+            moment: now(),
+        })
+        .unwrap();
+
+    // Opening the Diff Sheet still opens, asks nothing yet, and reads the unreachable message.
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(edit_id)))
+        .unwrap()
+        .file_change_diffs;
+    assert!(asks.is_empty());
+    assert!(model.diff_sheet().is_some());
+    let activity = model.diff_sheet_selected().unwrap();
+    assert_eq!(
+        model.file_change_diff_reading(activity),
+        FileChangeDiffReading::Unreachable { remote: "studio" }
+    );
+    assert_eq!(
+        remote_unreachable_diff("studio"),
+        "studio is unreachable. This diff loads when it answers."
+    );
+
+    // When studio answers again, the diff loads by itself.
+    let recovered = model
+        .apply(ClientEvent::Catalog {
+            origin: studio.clone(),
+            event: Box::new(ManagedEvent::RemoteRecovered),
+            moment: now(),
+        })
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        recovered,
+        [FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+        }]
+    );
+
+    // Any other failure reads "Couldn't load this diff." and RetryFileChangeDiff asks again.
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+            result: Err(FileChangeDiffFailure::Failed("500 internal error".into())),
+        })
+        .unwrap();
+    assert_eq!(
+        model.file_change_diff_reading(model.diff_sheet_selected().unwrap()),
+        FileChangeDiffReading::Failed
+    );
+    assert_eq!(COULD_NOT_LOAD_DIFF, "Couldn't load this diff.");
+
+    let retried = model
+        .apply(ClientEvent::Reader(ReaderAct::RetryFileChangeDiff(edit_id)))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(
+        retried,
+        [FileChangeDiffRequest {
+            session: session.clone(),
+            activity_id: edit_id,
+            revision: 1,
+        }]
+    );
+
+    // Once loaded, the diff stays readable even if studio becomes unreachable again.
+    let patch = "--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session,
+            activity_id: edit_id,
+            revision: 1,
+            result: Ok(sample_diffs("src/app.rs", 1, patch)),
+        })
+        .unwrap();
+    model
+        .apply(ClientEvent::Catalog {
+            origin: studio,
+            event: Box::new(ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(50),
+                unreachable: None,
+            })),
+            moment: now(),
+        })
+        .unwrap();
+    assert!(matches!(
+        model.file_change_diff_reading(model.diff_sheet_selected().unwrap()),
+        FileChangeDiffReading::Ready(_)
+    ));
+}
+
+#[test]
+fn too_large_working_and_pre_route_remote_readings_hold() {
+    let turn_id = TurnId::new();
+    let too_large = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "big.rs",
+        Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::not_kept_because(
+                workspace().join("big.rs"),
+                5000,
+                0,
+                DiffNotKept::TooLarge,
+            )],
+        }),
+    );
+    let too_large_id = too_large.id();
+    let working = file_change(
+        turn_id,
+        ActivityStatus::Active,
+        "wip.rs",
+        Some(kept_summary("wip.rs", 1)),
+    );
+    let working_id = working.id();
+    let pre_route = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "old.rs",
+        Some(kept_summary("old.rs", 1)),
+    );
+    let pre_route_id = pre_route.id();
+    let snapshot = make_snapshot(vec![too_large, working, pre_route], turn_id);
+    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+
+    // Too large opens without fetching and reads TooLarge.
+    let asks = press_open(&mut model, too_large_id, true);
+    assert!(asks.is_empty(), "nothing kept to fetch");
+    let big = model
+        .open()
+        .snapshot()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.id() == too_large_id)
+        .unwrap();
+    assert!(model.file_change_can_open(big));
+    assert!(matches!(
+        model.file_change_diff_reading(big),
+        FileChangeDiffReading::Ready(ref slots) if matches!(slots.as_slice(), [FileDiffSlot::TooLarge { .. }])
+    ));
+    assert_eq!(TOO_LARGE_TO_SHOW, "Too large to show");
+
+    // Working File Change cannot open and reads NoDiff.
+    let wip = model
+        .open()
+        .snapshot()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.id() == working_id)
+        .unwrap();
+    assert!(!model.file_change_can_open(wip));
+    assert_eq!(
+        model.file_change_diff_reading(wip),
+        FileChangeDiffReading::NoDiff
+    );
+
+    // A Remote from before the route answering FileChangeDiffs::default() reads as no diff.
+    let asks = press_open(&mut model, pre_route_id, true);
+    assert_eq!(asks.len(), 1);
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session,
+            activity_id: pre_route_id,
+            revision: 1,
+            result: Ok(FileChangeDiffs::default()),
+        })
+        .unwrap();
+    let old = model
+        .open()
+        .snapshot()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.id() == pre_route_id)
+        .unwrap();
+    assert!(!model.file_change_can_open(old));
+    assert_eq!(
+        model.file_change_diff_reading(old),
+        FileChangeDiffReading::NoDiff
+    );
+}
+
+#[test]
+fn diff_sheet_steps_through_the_turns_activities_and_remembers_layout() {
+    let turn_id = TurnId::new();
+    let first = Activity::Command {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        command: "cargo check".to_owned(),
+        cwd: None,
+        output: "Finished\n".to_owned(),
+        output_truncated: false,
+        exit_status: Some(0),
+        read: None,
+    };
+    let second = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "a.rs",
+        Some(kept_summary("a.rs", 1)),
+    );
+    let third = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "b.rs",
+        Some(kept_summary("b.rs", 1)),
+    );
+    let (id1, id2, id3) = (first.id(), second.id(), third.id());
+    let snapshot = make_snapshot(vec![first, second, third], turn_id);
+    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(id2)))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(asks.len(), 1);
+    assert_eq!(model.diff_sheet().unwrap().selected, id2);
+    assert_eq!(model.diff_sheet().unwrap().layout, DiffLayout::SideBySide);
+
+    // Step down reaches third and fetches its diff.
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::StepDiffSheet(1)))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(model.diff_sheet().unwrap().selected, id3);
+    assert_eq!(
+        asks,
+        [FileChangeDiffRequest {
+            session,
+            activity_id: id3,
+            revision: 1,
+        }]
+    );
+    // Clamped at the end.
+    assert!(
+        model
+            .apply(ClientEvent::Reader(ReaderAct::StepDiffSheet(1)))
+            .unwrap()
+            .file_change_diffs
+            .is_empty()
+    );
+    assert_eq!(model.diff_sheet().unwrap().selected, id3);
+
+    // Step up twice reaches first (a command, fetches no diff).
+    model
+        .apply(ClientEvent::Reader(ReaderAct::StepDiffSheet(-1)))
+        .unwrap();
+    assert_eq!(model.diff_sheet().unwrap().selected, id2);
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::StepDiffSheet(-1)))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(model.diff_sheet().unwrap().selected, id1);
+    assert!(asks.is_empty());
+
+    // Switch layout to Unified and verify it persists across close/reopen.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::SetDiffSheetLayout(
+            DiffLayout::Unified,
+        )))
+        .unwrap();
+    assert_eq!(model.diff_sheet().unwrap().layout, DiffLayout::Unified);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::CloseDiffSheet))
+        .unwrap();
+    assert!(model.diff_sheet().is_none());
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(id2)))
+        .unwrap();
+    assert_eq!(model.diff_sheet().unwrap().layout, DiffLayout::Unified);
+}

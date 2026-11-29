@@ -28,6 +28,7 @@ mod band;
 mod carried;
 mod chords;
 mod composer;
+mod diff_sheet;
 #[cfg(any(debug_assertions, test))]
 mod fixtures;
 #[cfg(test)]

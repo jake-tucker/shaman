@@ -9,6 +9,7 @@ use shaman_client_model::{
     compaction::{CompactionRefusal, compaction_refusal_text},
     context::ContextBreakdownRefusal,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
+    file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     session::AttachFailure,
@@ -20,7 +21,7 @@ use shaman_managed_client::{
     SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
-    AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, AttachmentId,
+    ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, AttachmentId,
     CompactSessionRequest, CreateSessionRequest, InsightsQuery, MoveOutcome, MoveSessionRequest,
     Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionError, SessionErrorCode,
     SessionId, SessionListItem, SessionReference, SessionSnapshot, SkillCatalog,
@@ -354,6 +355,49 @@ pub(crate) fn spawn_context_breakdown_read(
             result,
         }));
     });
+}
+
+/// Asks `session`'s Server for the diffs kept for `activity_id` at `revision`.
+/// Classifies a pairing/relay connection failure on a Remote as
+/// [`FileChangeDiffFailure::RemoteUnreachable`] so the model waits for the
+/// Remote to answer again and loads automatically.
+pub(crate) fn spawn_file_change_diffs_read(
+    commands: SessionCommands,
+    session: SessionReference,
+    activity_id: ActivityId,
+    revision: u32,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .file_change_diffs(session.session_id, activity_id)
+            .await
+            .map_err(|error| file_change_diff_failure(&session.origin, &error));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::FileChangeDiffsRead {
+            session,
+            activity_id,
+            revision,
+            result,
+        }));
+    });
+}
+
+fn file_change_diff_failure(origin: &Outlook, error: &anyhow::Error) -> FileChangeDiffFailure {
+    if origin.remote_name().is_some()
+        && error.downcast_ref::<SessionError>().is_some_and(|refusal| {
+            matches!(
+                refusal.code,
+                SessionErrorCode::PairingConnectionFailed
+                    | SessionErrorCode::RelayCapReached
+                    | SessionErrorCode::RelayLoginNeeded
+                    | SessionErrorCode::RelayDifferentAccounts
+                    | SessionErrorCode::ServerUnreachable
+            )
+        })
+    {
+        return FileChangeDiffFailure::RemoteUnreachable;
+    }
+    FileChangeDiffFailure::Failed(format!("{error:#}"))
 }
 
 /// Asks the Server `commands` names for its Usage Metrics. Nothing aborts

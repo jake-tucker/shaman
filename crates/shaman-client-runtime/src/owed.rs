@@ -41,6 +41,13 @@ pub fn owed<C: Client>(applied: Applied) -> Vec<Ask<C>> {
     if applied.transition != ClientTransition::Continue {
         asks.push(Ask::Model(applied.transition));
     }
+    for request in applied.file_change_diffs {
+        asks.push(Ask::Runtime(RuntimeRequest::ReadFileChangeDiffs {
+            session: request.session,
+            activity_id: request.activity_id,
+            revision: request.revision,
+        }));
+    }
     asks
 }
 

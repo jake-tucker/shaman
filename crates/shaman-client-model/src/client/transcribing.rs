@@ -24,13 +24,17 @@ impl ClientModel {
     /// Prompts move. `None` until the Session the main view has open has
     /// landed.
     pub fn transcript_rows(&self) -> Option<Ref<'_, TranscriptRows>> {
+        let unreachable = self.open_session_unreachable_remote().is_some();
         self.reading_transcript(|snapshot, revisions, provisional, disclosure| {
-            self.transcript_plan.rows(
+            self.transcript_plan.rows_with_diffs(
                 self.transcript_generation,
                 snapshot,
                 revisions,
                 provisional,
                 disclosure,
+                self.file_diffs.version(),
+                unreachable,
+                |activity_id| self.file_diffs.entry_version(activity_id),
             )
         })
     }
