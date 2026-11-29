@@ -899,6 +899,20 @@ impl<C: Client> Runtime<C> {
                     .map(|reference| self.known_remotes.resolve_reference(reference));
                 RuntimeEvent::SessionOperationFailed { asked_from, error }
             }
+            // Heard whichever way the Outlook is turned: cancelling a queued
+            // Prompt for editing tracks per-prompt awaited state that must drop
+            // even if the reader switched Outlooks while the cancel was in
+            // flight, while the error is shown only beneath that Session's
+            // composer if it is still open.
+            SubmissionResult::PromptCancelFailed {
+                session,
+                prompt_id,
+                error,
+            } => RuntimeEvent::PromptCancelFailed {
+                session: self.known_remotes.resolve_reference(&session),
+                prompt_id,
+                error,
+            },
             // Heard whichever way the Outlook is turned: the answer is what
             // ends the Move's being in flight, and is said only beneath the
             // composer of the Session it was asked of.

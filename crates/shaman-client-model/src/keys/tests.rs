@@ -474,3 +474,57 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
         }
     );
 }
+
+#[test]
+fn approval_submission_reconciled_consumes_edited_prompt() {
+    use shaman_protocol::{ApprovalId, SessionChange};
+
+    let mut session = snapshot();
+    let prompt = queued("Edited during approval reconcile", 1);
+    session.prompts = vec![prompt.clone()];
+    let mut model = open_on(&session);
+    let session_ref = model.in_outlook(session.session.id);
+    let key = crate::draft::DraftKey::Session(session_ref.clone());
+    write(&mut model, "Prior draft");
+
+    act(&mut model, ReaderAct::EditQueuedPrompt(prompt.id));
+
+    let mut reconciled_snapshot = session.clone();
+    reconciled_snapshot.revision = SessionRevision(session.revision.0 + 1);
+    reconciled_snapshot.prompts[0].status = PromptStatus::Cancelled;
+    let reconciled = apply(
+        &mut model,
+        ClientEvent::ApprovalSubmissionReconciled {
+            session: session_ref,
+            id: ApprovalId::new(),
+            snapshot: Some(Box::new(reconciled_snapshot.clone())),
+            error: None,
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert!(
+        reconciled.edited_prompt,
+        "ApprovalSubmissionReconciled reports and consumes edited_prompt"
+    );
+    assert_eq!(
+        model.drafts().text(&key),
+        "Edited during approval reconcile"
+    );
+
+    // A subsequent unrelated Session event must not observe a stale `edited_prompt: true`.
+    let later = apply(
+        &mut model,
+        ClientEvent::Session {
+            event: crate::events::SessionEvent::Updated(shaman_protocol::SessionUpdate {
+                session_id: reconciled_snapshot.session.id,
+                revision: SessionRevision(reconciled_snapshot.revision.0 + 1),
+                changes: vec![SessionChange::TitleChanged {
+                    title: "Renamed later".to_owned(),
+                    icon: None,
+                }],
+            }),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert!(!later.edited_prompt);
+}

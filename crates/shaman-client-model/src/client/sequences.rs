@@ -293,21 +293,33 @@ impl ClientModel {
     }
 
     /// An operation asked of the Session open as `asked_from` failed, which
-    /// is said beneath its composer and no other's. Any pending edit asked of
-    /// that Session is dropped without touching the draft, and a Watch stop
-    /// that failed stopped nothing, so the gesture is offered again.
+    /// is said beneath its composer and no other's. A Watch stop that failed
+    /// stopped nothing, so the gesture is offered again.
     pub(crate) fn take_operation_failure(
         &mut self,
         asked_from: Option<&SessionReference>,
         error: String,
     ) {
-        if let Some(session) = asked_from {
-            self.submissions.forget_edits_to(session);
-        }
         if self.open.reference() != asked_from {
             return;
         }
         self.forget_watch_stop();
         self.say(error);
+    }
+
+    /// Cancelling `prompt_id` in `session` failed (for instance, the Prompt
+    /// already started or its Remote could not be reached): drop only that
+    /// prompt's awaited edit without touching the draft or any other awaited
+    /// edit, and report the error beneath `session`'s composer if it is open.
+    pub(crate) fn take_prompt_cancel_failure(
+        &mut self,
+        session: &SessionReference,
+        prompt_id: shaman_protocol::PromptId,
+        error: String,
+    ) {
+        self.submissions.forget_edit(session, prompt_id);
+        if self.open.reference() == Some(session) {
+            self.say(error);
+        }
     }
 }

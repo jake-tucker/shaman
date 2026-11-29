@@ -1273,6 +1273,19 @@ impl RunLoop {
                     )?;
                 }
             }
+            RuntimeEvent::PromptCancelFailed {
+                session,
+                prompt_id,
+                error,
+            } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::PromptCancelFailed {
+                        session,
+                        prompt_id,
+                        error,
+                    })?;
+            }
             RuntimeEvent::SessionOperationFailed { asked_from, error } => {
                 self.needs_redraw = true;
                 self.application

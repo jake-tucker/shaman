@@ -616,8 +616,9 @@ fn a_failed_edit_leaves_draft_history_card_and_followed_tracking_intact() {
     // followed tracking remain intact.
     crate::fixtures::apply(
         &mut model,
-        crate::entrance::ClientEvent::SessionOperationFailed {
-            asked_from: Some(session_ref),
+        crate::entrance::ClientEvent::PromptCancelFailed {
+            session: session_ref,
+            prompt_id: queued.id,
             error: "Could not reach remote".to_owned(),
         },
     );
@@ -652,8 +653,9 @@ fn a_failed_edit_preserves_followed_tracking_across_a_later_server_stop() {
     act(&mut model, ReaderAct::EditQueuedPrompt(queued.id));
     crate::fixtures::apply(
         &mut model,
-        crate::entrance::ClientEvent::SessionOperationFailed {
-            asked_from: Some(session_ref),
+        crate::entrance::ClientEvent::PromptCancelFailed {
+            session: session_ref,
+            prompt_id: queued.id,
             error: "Temporary failure".to_owned(),
         },
     );
@@ -666,4 +668,90 @@ fn a_failed_edit_preserves_followed_tracking_across_a_later_server_stop() {
     restored.prompts[0].status = PromptStatus::Cancelled;
     land(&mut model, &restored);
     assert_eq!(model.drafts().text(&key), "Still queued");
+}
+
+#[test]
+fn double_clicked_edit_sends_no_second_cancel_and_concurrent_failures_stay_scoped() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    let (first, held) = admit(&mut model, &session, "First queued", PromptDelivery::Queue);
+    let (second, held) = admit(&mut model, &held, "Second queued", PromptDelivery::Queue);
+    write(&mut model, "Current draft");
+    let session_ref = model.in_outlook(session.session.id);
+
+    // Double-clicking Edit on `first` sends only one CancelPrompt.
+    assert_eq!(
+        act(&mut model, ReaderAct::EditQueuedPrompt(first.id)).transition,
+        ClientTransition::CancelPrompt {
+            session: session_ref.clone(),
+            prompt_id: first.id,
+        }
+    );
+    assert_eq!(
+        act(&mut model, ReaderAct::EditQueuedPrompt(first.id)).transition,
+        ClientTransition::Continue,
+        "a second Edit for the same in-flight prompt sends no duplicate CancelPrompt"
+    );
+
+    // Start a concurrent Edit on `second` as well.
+    assert_eq!(
+        act(&mut model, ReaderAct::EditQueuedPrompt(second.id)).transition,
+        ClientTransition::CancelPrompt {
+            session: session_ref.clone(),
+            prompt_id: second.id,
+        }
+    );
+
+    // An unrelated PromotePrompt / SessionOperationFailed must NOT drop either awaited edit.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionOperationFailed {
+            asked_from: Some(session_ref.clone()),
+            error: "Compaction takes no steer".to_owned(),
+        },
+    );
+    assert_eq!(model.composer_line(), Some("Compaction takes no steer"));
+
+    // Failing `first`'s CancelPrompt drops ONLY `first`'s awaited edit; `second` remains awaited.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::PromptCancelFailed {
+            session: session_ref,
+            prompt_id: first.id,
+            error: "Prompt already started".to_owned(),
+        },
+    );
+    assert_eq!(model.composer_line(), Some("Prompt already started"));
+    assert_eq!(model.drafts().text(&key), "Current draft");
+
+    // When `second`'s cancel lands, `second` STILL restores into the draft and moves prior draft
+    // to history.
+    let mut held = held;
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: second.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    held.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
+    assert_eq!(model.drafts().text(&key), "Second queued");
+
+    // A later cancel of `first` (dropped on PromptCancelFailed) does NOT overwrite the draft.
+    update(
+        &mut model,
+        &held,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: first.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    assert_eq!(model.drafts().text(&key), "Second queued");
+    assert_eq!(
+        recalled(&mut model, key).first().map(String::as_str),
+        Some("Current draft"),
+        "only the prior draft moved into history when second's edit settled"
+    );
 }

@@ -118,6 +118,13 @@ pub(crate) enum SubmissionResult {
         session: SessionReference,
         outcome: Box<MoveOutcome>,
     },
+    /// Cancelling `prompt_id` in `session` was refused by its Server or could
+    /// not be asked.
+    PromptCancelFailed {
+        session: SessionReference,
+        prompt_id: PromptId,
+        error: String,
+    },
     /// The Session's Server refused a Move this Client asked of it, or could
     /// not be asked.
     SessionMoveFailed {
@@ -839,13 +846,14 @@ impl SessionOperation {
             Self::CancelPrompt {
                 session_id,
                 prompt_id,
-            } => operation_result(
-                session,
-                commands
-                    .cancel_prompt(session_id, prompt_id)
-                    .await
-                    .map(|_| ()),
-            ),
+            } => match commands.cancel_prompt(session_id, prompt_id).await {
+                Ok(_) => SubmissionResult::OperationSucceeded,
+                Err(error) => SubmissionResult::PromptCancelFailed {
+                    session,
+                    prompt_id,
+                    error: error.to_string(),
+                },
+            },
             Self::InterruptSession { session_id } => {
                 interrupt_result(session, commands.interrupt_session(session_id).await)
             }

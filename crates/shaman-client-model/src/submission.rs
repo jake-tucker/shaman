@@ -873,10 +873,24 @@ impl Submissions {
             .retain(|followed| &followed.session != session);
     }
 
-    /// Lets go of every awaited edit in `session`, such as when its cancel
-    /// request failed or the Session ended.
-    pub(crate) fn forget_edits_to(&mut self, session: &SessionReference) {
+    /// Lets go of every awaited edit in `session`, such as when the Session ended.
+    fn forget_edits_to(&mut self, session: &SessionReference) {
         self.editing.retain(|awaited| &awaited.session != session);
+    }
+
+    /// Whether this client already has an in-flight edit awaiting cancellation
+    /// of `prompt_id` in `session`.
+    pub(crate) fn awaits_edit(&self, session: &SessionReference, prompt_id: PromptId) -> bool {
+        self.editing
+            .iter()
+            .any(|awaited| &awaited.session == session && awaited.prompt.id == prompt_id)
+    }
+
+    /// Lets go of the awaited edit for `prompt_id` in `session`, such as when
+    /// its `CancelPrompt` request failed, leaving any other awaited edits intact.
+    pub(crate) fn forget_edit(&mut self, session: &SessionReference, prompt_id: PromptId) {
+        self.editing
+            .retain(|awaited| !(&awaited.session == session && awaited.prompt.id == prompt_id));
     }
 
     /// Lets go of the Prompt on its way. The Prompts followed are kept: each

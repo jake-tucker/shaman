@@ -1036,6 +1036,9 @@ impl ClientModel {
         prompt_id: PromptId,
     ) -> Option<(SessionReference, PromptId)> {
         let session = self.open.reference().cloned()?;
+        if self.submissions.awaits_edit(&session, prompt_id) {
+            return None;
+        }
         let snapshot = self.open.snapshot()?;
         let active = snapshot
             .turns

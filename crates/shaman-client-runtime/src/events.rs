@@ -219,6 +219,12 @@ pub enum RuntimeEvent {
     SessionSettled {
         session: SessionReference,
     },
+    /// Cancelling `prompt_id` in `session` failed.
+    PromptCancelFailed {
+        session: SessionReference,
+        prompt_id: PromptId,
+        error: String,
+    },
     /// An operation asked of the Session open as `asked_from` failed.
     SessionOperationFailed {
         asked_from: Option<SessionReference>,

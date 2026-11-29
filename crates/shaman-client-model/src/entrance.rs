@@ -201,6 +201,13 @@ pub enum ClientEvent {
     /// the main view is on, open or on its way, the Client leaves it for a
     /// new Session, as beginning anew does.
     SessionSettled { session: SessionReference },
+    /// Cancelling `prompt_id` in `session` failed (for instance, the Prompt
+    /// was already delivered or its Server could not be reached).
+    PromptCancelFailed {
+        session: SessionReference,
+        prompt_id: PromptId,
+        error: String,
+    },
     /// An operation asked of the Session open as `asked_from` failed.
     SessionOperationFailed {
         asked_from: Option<SessionReference>,
@@ -859,6 +866,15 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
+            ClientEvent::PromptCancelFailed {
+                session,
+                prompt_id,
+                error,
+            } => {
+                let session = self.remotes().resolve_reference(&session);
+                self.take_prompt_cancel_failure(&session, prompt_id, error);
+                Applied::default()
+            }
             ClientEvent::SessionOperationFailed { asked_from, error } => {
                 let asked_from = asked_from
                     .as_ref()
@@ -889,9 +905,12 @@ impl ClientModel {
                 moment,
             } => {
                 let session = self.remotes().resolve_reference(&session);
+                let file_change_diffs =
+                    self.reconcile_approval_submission(session, id, snapshot, error, moment)?;
+                let edited_prompt = self.take_edited_prompt();
                 Applied {
-                    file_change_diffs: self
-                        .reconcile_approval_submission(session, id, snapshot, error, moment)?,
+                    file_change_diffs,
+                    edited_prompt,
                     ..Applied::default()
                 }
             }

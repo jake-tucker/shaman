@@ -383,7 +383,14 @@ impl Window {
         let applied = self.apply(event);
         if applied.edited_prompt {
             self.hand_draft_over(crate::composer::Caret::End);
-            if !self.overlay_open() && self.model.open_approval().is_none() {
+            if !self.overlay_open()
+                && self.model.open_approval().is_none()
+                && !self.model.subagent_picker().is_open()
+                && !self.aside_focused
+                && !self.sidebar.search.focused
+                && !self.sidebar.choosing_scope
+                && self.sidebar.menu.is_none()
+            {
                 self.queue.focused = false;
                 self.composer.focused = true;
                 tx.focus_when_shown("composer", false);

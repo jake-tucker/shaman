@@ -347,6 +347,8 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     if !want_focus && window.queue.focused {
         window.queue.focused = false;
         if !overlay_open
+            && !window.model.subagent_picker().is_open()
+            && !window.aside_focused
             && !window.sidebar.search.focused
             && !window.sidebar.choosing_scope
             && window.sidebar.menu.is_none()

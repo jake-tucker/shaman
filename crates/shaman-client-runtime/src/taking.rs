@@ -93,6 +93,15 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
             ClientEvent::SessionMoveFailed { session, error }
         }
         RuntimeEvent::SessionSettled { session } => ClientEvent::SessionSettled { session },
+        RuntimeEvent::PromptCancelFailed {
+            session,
+            prompt_id,
+            error,
+        } => ClientEvent::PromptCancelFailed {
+            session,
+            prompt_id,
+            error,
+        },
         RuntimeEvent::SessionOperationFailed { asked_from, error } => {
             ClientEvent::SessionOperationFailed { asked_from, error }
         }

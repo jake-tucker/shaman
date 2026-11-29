@@ -309,10 +309,13 @@ fn edit_cancels_the_queued_prompt_puts_it_in_the_composer_and_saves_prior_draft_
 
 #[test]
 fn failed_or_raced_edit_leaves_draft_history_and_card_intact() {
-    // 1. Server refuses CancelPrompt (e.g. PromptNotPending / unreachable Remote): draft, history, and card stay.
+    // 1. Server refuses CancelPrompt (e.g. PromptNotPending / unreachable Remote): draft, history, and card stay,
+    // and double-clicking Edit sends no duplicate CancelPrompt.
     let (mut snapshot, _) = working_session("Edit refused");
     let queued = queued_prompt("Already starting", 1);
+    let second = queued_prompt("Still waiting", 2);
     snapshot.prompts.push(queued.clone());
+    snapshot.prompts.push(second.clone());
     let session_ref = reference(&snapshot);
 
     let (mut rt, mut replies) = open_session(&snapshot);
@@ -326,13 +329,38 @@ fn failed_or_raced_edit_leaves_draft_history_and_card_intact() {
             prompt_id: queued.id,
         })
     );
+    // Double-clicking Edit while the cancel is still in flight sends no second CancelPrompt.
+    press(&mut rt, &card_edit_key(queued.id));
+    assert!(
+        transitions(&mut replies).is_empty(),
+        "double-clicking Edit sends no second CancelPrompt"
+    );
     assert_eq!(text_of(&rt, "composer"), "Keep this draft");
 
-    let reason = "Prompt is no longer pending";
+    // Start a concurrent Edit on `second`, then land an unrelated SessionOperationFailed (e.g. PromotePrompt refusal).
+    hover_card(&mut rt, second.id);
+    press(&mut rt, &card_edit_key(second.id));
+    assert!(
+        transitions(&mut replies).contains(&ClientTransition::CancelPrompt {
+            session: session_ref.clone(),
+            prompt_id: second.id,
+        })
+    );
     hand(
         &mut rt,
         RuntimeEvent::SessionOperationFailed {
-            asked_from: Some(session_ref),
+            asked_from: Some(session_ref.clone()),
+            error: "Promote refused".to_owned(),
+        },
+    );
+
+    // Now `queued`'s CancelPrompt fails: only `queued` is dropped; draft, history, and card stay intact.
+    let reason = "Prompt is no longer pending";
+    hand(
+        &mut rt,
+        RuntimeEvent::PromptCancelFailed {
+            session: session_ref,
+            prompt_id: queued.id,
             error: reason.to_owned(),
         },
     );
@@ -347,6 +375,17 @@ fn failed_or_raced_edit_leaves_draft_history_and_card_intact() {
     rt.frame(0.0);
     send_key(&mut rt, Key::Up, BARE);
     assert_eq!(text_of(&rt, "composer"), "Keep this draft");
+
+    // Meanwhile `second`'s awaited edit survived both the generic failure and `queued`'s PromptCancelFailed.
+    updates(
+        &mut rt,
+        &mut snapshot,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: second.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    assert_eq!(text_of(&rt, "composer"), "Still waiting");
 
     // 2. Prompt is delivered before CancelPrompt takes effect: draft and history stay untouched.
     let (mut snapshot2, _) = working_session("Edit raced with delivery");
@@ -378,6 +417,46 @@ fn failed_or_raced_edit_leaves_draft_history_and_card_intact() {
     rt2.frame(0.0);
     send_key(&mut rt2, Key::Up, BARE);
     assert_eq!(text_of(&rt2, "composer"), "Draft stays");
+}
+
+#[test]
+fn returning_edit_does_not_steal_focus_from_sidebar_search() {
+    let (mut snapshot, _) = working_session("Sidebar focus guard");
+    let queued = queued_prompt("Queued prompt", 1);
+    snapshot.prompts.push(queued.clone());
+    let session_ref = reference(&snapshot);
+
+    let (mut rt, mut replies) = open_session(&snapshot);
+    hover_card(&mut rt, queued.id);
+    press(&mut rt, &card_edit_key(queued.id));
+    assert!(
+        transitions(&mut replies).contains(&ClientTransition::CancelPrompt {
+            session: session_ref,
+            prompt_id: queued.id,
+        })
+    );
+
+    // Reader focuses the Sidebar search box while CancelPrompt is in flight.
+    press(&mut rt, "sidebar-search");
+    rt.frame(0.0);
+    assert!(rt.state.sidebar.search.focused);
+    assert!(!in_composer(&rt));
+
+    // When the edit confirmation lands, the draft updates without stealing focus from Sidebar search.
+    updates(
+        &mut rt,
+        &mut snapshot,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: queued.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "composer"), "Queued prompt");
+    assert!(
+        rt.state.sidebar.search.focused && !in_composer(&rt),
+        "returning edit must not steal focus from the Sidebar search box"
+    );
 }
 
 #[test]

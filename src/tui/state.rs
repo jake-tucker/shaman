@@ -3836,6 +3836,11 @@ pub enum ApplicationEvent {
         error: String,
     },
     SessionCreated(SessionSnapshot),
+    PromptCancelFailed {
+        session: SessionReference,
+        prompt_id: crate::protocol::PromptId,
+        error: String,
+    },
     SessionOperationFailed {
         /// The Session open when it was asked for: its failure is said beneath
         /// that Session's composer, and no other's.
@@ -5368,6 +5373,18 @@ impl Application {
                 if self.state.model.open().reference() == Some(&session) {
                     self.state.model.set_composer_line(error);
                 }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::PromptCancelFailed {
+                session,
+                prompt_id,
+                error,
+            } => {
+                self.state.apply_event(ClientEvent::PromptCancelFailed {
+                    session,
+                    prompt_id,
+                    error,
+                });
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SessionOperationFailed { asked_from, error } => {
