@@ -39,6 +39,11 @@ struct OriginRecovery {
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
     identity: Option<ServerIdentity>,
+    /// The instance this Client last heard answer, kept as it connects
+    /// afresh, as a desktop app's every start after a stop does: the next to
+    /// answer is judged against it, so one that is another instance replaced
+    /// it however this Client came to it.
+    last_heard: Option<ServerIdentity>,
     /// What each Origin's connection is presently recovering from, keyed by
     /// the Origin whose Server stopped answering. `Outlook::Local` is this
     /// machine's own Server, whose loss stands the whole frame down (ADR
@@ -59,17 +64,24 @@ pub struct Connection {
 }
 
 /// What one event of the Client's own Server's lifecycle came to, where a
-/// Client has more to do than read the model again: the Server answering as
-/// another instance than the one last heard, which stopped what this Client
-/// held of it. A shutdown and a fatal error are told by the event itself,
-/// which the Client answers by leaving and by failing.
+/// Client has more to do than read the model again: the Server answering,
+/// and above all answering as another instance than the one last heard,
+/// which stopped whatever was at work there. A shutdown and a fatal error are
+/// told by the event itself, which the Client answers by leaving and by
+/// failing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lifecycle {
     /// Nothing beyond what the model's readings now say.
     Unmoved,
-    /// The Server answered. `replaced` where it is not the Server this
-    /// Client last heard answer; the first Server heard replaces none.
-    Connected { replaced: bool },
+    /// The Server answered as the instance this Client last heard, or as the
+    /// first it heard, which replaces none.
+    Connected,
+    /// The Server answered as another instance than the one this Client last
+    /// heard. Where this Client did not ask for it (`asked` false), it tells
+    /// its reader so in a Notice, in the words of [`SERVER_RESTARTED`]; one
+    /// it asked for, as a start after a Manual stop or a Restart is, raises
+    /// none.
+    Replaced { asked: bool },
 }
 
 impl Connection {
@@ -96,23 +108,16 @@ impl Connection {
         self.another_release
     }
 
-    /// Whether this machine's own Server is away: no longer answering, or
-    /// stopped by its user, and not answered since.
-    pub(crate) fn local_away(&self) -> bool {
-        self.manually_stopped || self.recovering.contains_key(&Outlook::Local)
-    }
-
     /// This Client asked for a new instance of its own Server, which the next
     /// to answer is.
-    pub(crate) fn ask_for_new_instance(&mut self) {
+    pub(crate) fn note_new_instance_asked(&mut self) {
         self.new_instance_asked = true;
     }
 
-    /// Whether this Client asked for the instance now answering, which a
-    /// Server's answering takes: the ask is answered by the first to answer
-    /// after it, whichever instance that is.
-    pub(crate) fn take_new_instance_asked(&mut self) -> bool {
-        std::mem::take(&mut self.new_instance_asked)
+    /// Whether this Client has asked for a new instance of its own Server
+    /// that has not answered yet.
+    pub fn new_instance_asked(&self) -> bool {
+        self.new_instance_asked
     }
 
     /// Takes one event of the Client's own Server's lifecycle, heard from
@@ -136,16 +141,24 @@ impl Connection {
                 Lifecycle::Unmoved
             }
             ManagedEvent::Connected(health) => {
+                // The ask is answered by the first to answer after it,
+                // whichever instance that is.
+                let asked = std::mem::take(&mut self.new_instance_asked);
                 let replaced = self
-                    .identity
+                    .last_heard
                     .as_ref()
-                    .is_some_and(|identity| identity.instance_id != health.instance_id);
+                    .is_some_and(|heard| heard.instance_id != health.instance_id);
                 self.identity = Some(health.identity.clone());
+                self.last_heard = Some(health.identity.clone());
                 self.end_recovery(&Outlook::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
                 self.another_release = None;
-                Lifecycle::Connected { replaced }
+                if replaced {
+                    Lifecycle::Replaced { asked }
+                } else {
+                    Lifecycle::Connected
+                }
             }
             ManagedEvent::Recovering(status) => {
                 self.begin_recovery(Outlook::Local, status.clone());

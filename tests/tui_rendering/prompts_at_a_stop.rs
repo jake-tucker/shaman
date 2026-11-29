@@ -297,11 +297,7 @@ fn a_replaced_server_keeps_the_session_open_and_its_reading_gives_back_the_promp
         CommandId::SubmitSteer,
     );
 
-    let transition = application
-        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(Uuid::new_v4(), 2),
-        )))
-        .expect("connect to the server that replaced it");
+    let transition = crate::tui_rendering::support::own_server_replaced(&mut application);
 
     assert_ne!(transition, ApplicationTransition::SessionEnded);
     let replaced = rendered_application_rows(&application).join("\n");

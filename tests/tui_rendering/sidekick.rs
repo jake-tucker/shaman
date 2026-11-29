@@ -750,6 +750,7 @@ fn a_sidekicks_session_that_cannot_be_opened_leaves_the_reader_where_they_were_s
         .handle_event(ApplicationEvent::OriginSessionAttachFailed {
             reference,
             error: "The session does not exist on this Shaman server.".to_owned(),
+            missing: false,
         })
         .expect("deliver the failed attach");
     let text = rendered_application_rows_at(&application, 160, 22).join("\n");

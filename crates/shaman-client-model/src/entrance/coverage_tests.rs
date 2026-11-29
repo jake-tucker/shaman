@@ -18,9 +18,9 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, catalog, command, health, holding, kept_going_by_a_subagent, land, model,
-        moment, moment_at, open_on, recovering, root, snapshot, start, studio, submit,
-        submit_preparing, turn, update, write,
+        act, apply, catalog, command, holding, kept_going_by_a_subagent, land, model, moment,
+        moment_at, open_on, recovering, root, snapshot, start, studio, submit, submit_preparing,
+        turn, update, write,
     },
     keys::{ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT},
     moves::MOVE_PENDING_SAID,
@@ -318,7 +318,10 @@ fn an_attach_that_failed_keeps_the_route_and_says_why() {
 
     apply(
         &mut model,
-        ClientEvent::SessionAttachFailed("no such session".to_owned()),
+        ClientEvent::SessionAttachFailed {
+            error: "no such session".to_owned(),
+            missing: true,
+        },
     );
 
     assert_eq!(model.open().route(), Some(&target));
@@ -400,11 +403,7 @@ fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_
     let session = snapshot();
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
-    lifecycle_at(
-        &mut model,
-        ManagedEvent::Connected(health(SessionId::new())),
-        moment(),
-    );
+    crate::fixtures::own_server_answers(&mut model, SessionId::new());
     write(&mut model, "A steer");
     let ClientTransition::AdmitPrompt { request: steer, .. } =
         submit(&mut model, PromptDelivery::Steer).transition
@@ -439,11 +438,7 @@ fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_
     );
     assert!(model.selection_update_pending());
 
-    lifecycle_at(
-        &mut model,
-        ManagedEvent::Connected(health(SessionId::new())),
-        moment(),
-    );
+    crate::fixtures::replace_own_server(&mut model);
 
     assert!(!model.selection_update_pending());
     assert_eq!(

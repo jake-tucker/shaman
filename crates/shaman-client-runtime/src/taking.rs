@@ -41,7 +41,9 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
         RuntimeEvent::SessionAttached { snapshot, .. } => {
             ClientEvent::SessionAttached { snapshot, moment }
         }
-        RuntimeEvent::SessionAttachFailed { error, .. } => ClientEvent::SessionAttachFailed(error),
+        RuntimeEvent::SessionAttachFailed { error, missing, .. } => {
+            ClientEvent::SessionAttachFailed { error, missing }
+        }
         RuntimeEvent::SessionCreated(snapshot) => ClientEvent::SessionCreated { snapshot, moment },
         RuntimeEvent::SessionCreationFailed {
             prompt_id,

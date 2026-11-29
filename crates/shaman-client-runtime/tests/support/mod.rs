@@ -406,8 +406,9 @@ pub struct Held {
     pub ticks: usize,
     /// What of a stream the model could not take, and passed over.
     pub passed_over: Vec<String>,
-    /// How many times the model said its Server restarted unasked, as a
-    /// Client would tell its reader in a Notice.
+    /// How many times the model said its Server answered as a new instance
+    /// this Client did not ask for, as a Client would tell its reader in a
+    /// Notice.
     pub restarts: usize,
     /// The one route every reply the model makes takes back to the runtime.
     replier: Replier<Supplied>,
@@ -516,7 +517,9 @@ impl Held {
             }
             Err(refused) => panic!("the event lands: {refused:?}"),
         };
-        if applied.restarted {
+        if applied.lifecycle
+            == Some(shaman_client_model::connection::Lifecycle::Replaced { asked: false })
+        {
             self.restarts += 1;
         }
         let mut asks = owed::owed(applied);

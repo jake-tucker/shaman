@@ -2644,6 +2644,7 @@ fn server_replacement_asks_the_same_worktree_preparation_again_by_itself() {
         panic!("prepare")
     };
 
+    crate::tui_rendering::support::own_server_stops_answering(&mut app);
     let ApplicationTransition::PrepareCheckout {
         request: retry,
         attempt_id,

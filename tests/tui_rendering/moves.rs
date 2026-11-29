@@ -1382,6 +1382,20 @@ fn a_carried_draft_recovered_to_the_landing_is_judged_by_the_landings_rule() {
     type_terminal_text(&mut application, "$explain now");
     hear_moved(&mut application, &snapshot, &directories.beta);
 
+    // The Server is replaced, as the managed client tells it: it stops
+    // answering, the new one's catalog is read, holding none of the
+    // Sessions, and then the new one answers.
+    crate::tui_rendering::support::own_server_stops_answering(&mut application);
+    application
+        .handle_event(ApplicationEvent::Managed(
+            ManagedEvent::SessionCatalogReconciled(shaman::protocol::SessionCatalogSnapshot {
+                workspace_paths: shaman::protocol::WorkspacePaths::default(),
+                revision: shaman::protocol::SessionCatalogRevision::INITIAL,
+                session_ids: Vec::new(),
+                checkout_states: Vec::new(),
+            }),
+        ))
+        .expect("the new server's catalog holds none of the sessions");
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(uuid::Uuid::new_v4(), 42_425).with_landing_agent_selection(Some(
@@ -1392,17 +1406,9 @@ fn a_carried_draft_recovered_to_the_landing_is_judged_by_the_landings_rule() {
                 },
             )),
         )))
-        .expect("a server replaces the one the session was read from");
-    application
-        .handle_event(ApplicationEvent::Managed(
-            ManagedEvent::SessionCatalogReconciled(shaman::protocol::SessionCatalogSnapshot {
-                workspace_paths: shaman::protocol::WorkspacePaths::default(),
-                revision: shaman::protocol::SessionCatalogRevision::INITIAL,
-                session_ids: Vec::new(),
-                checkout_states: Vec::new(),
-            }),
-        ))
-        .expect("the new server does not hold the session, so its draft goes to the landing");
+        .expect(
+            "the new server answers, not holding the session, so its draft goes to the landing",
+        );
     offer_skills(
         &mut application,
         "codex",

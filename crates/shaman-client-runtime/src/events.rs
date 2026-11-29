@@ -155,9 +155,12 @@ pub enum RuntimeEvent {
         reference: SessionReference,
         snapshot: Box<SessionSnapshot>,
     },
+    /// The attach asked for failed, for `error`, its Server saying it does
+    /// not hold the Session where `missing`.
     SessionAttachFailed {
         reference: SessionReference,
         error: String,
+        missing: bool,
     },
     SessionsListed {
         request: SessionListRequest,

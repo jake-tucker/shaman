@@ -159,6 +159,8 @@ pub(crate) enum ListingOrAttach {
         reference: SessionReference,
         operation: AttachOperationId,
         error: String,
+        /// Whether the Server said it does not hold the Session.
+        missing: bool,
     },
 }
 
@@ -700,6 +702,10 @@ pub(crate) fn spawn_session_attach(
         .unwrap_or_else(|error| ListingOrAttach::AttachFailed {
             reference,
             operation,
+            missing: error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
+                .any(|cause| cause.deleted_session().is_some()),
             error: error.to_string(),
         });
         let _ = arrivals.send(Arrival::Picker(result));

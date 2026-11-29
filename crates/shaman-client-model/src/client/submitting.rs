@@ -349,9 +349,11 @@ impl ClientModel {
     }
 
     /// Takes the failure of the preparation `attempt` for `prompt_id`. One
-    /// that failed as the Client's own Server went away is held to be asked
-    /// again once a Server answers there, which takes the preparation up
-    /// where it was left, and nothing is given back meanwhile.
+    /// that failed while the Client's own Server, which every request goes
+    /// through, was away is held to be asked again once that Server
+    /// answers, whichever Server it was asked of: that one takes the
+    /// preparation up where it was left, and nothing is given back
+    /// meanwhile.
     pub(crate) fn take_preparation_failure(
         &mut self,
         attempt: PreparationAttempt,
@@ -361,10 +363,8 @@ impl ClientModel {
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
             return Applied::default();
         }
-        if self.connection.local_away()
-            && self
-                .submissions
-                .hold_interrupted_preparation(attempt, &Outlook::Local)
+        if self.submissions.server_away(&Outlook::Local)
+            && self.submissions.interrupt_preparation(Some(attempt))
         {
             return Applied {
                 answered: true,

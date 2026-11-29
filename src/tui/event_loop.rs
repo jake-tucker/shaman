@@ -1039,10 +1039,18 @@ impl RunLoop {
                     asks,
                 )?;
             }
-            RuntimeEvent::SessionAttachFailed { reference, error } => {
+            RuntimeEvent::SessionAttachFailed {
+                reference,
+                error,
+                missing,
+            } => {
                 self.needs_redraw = true;
                 self.apply(
-                    ApplicationEvent::OriginSessionAttachFailed { reference, error },
+                    ApplicationEvent::OriginSessionAttachFailed {
+                        reference,
+                        error,
+                        missing,
+                    },
                     asks,
                 )?;
             }
@@ -1255,11 +1263,12 @@ impl RunLoop {
             // Server before subsequent Workspace filters use its identity;
             // effective settings decide whether the Sidebar opens, and an
             // open Sidebar asks for the Sessions it lists. A Server answering
-            // again is asked for a Worktree preparation it did not hear
-            // through.
+            // again is asked for a Worktree preparation, and the route's
+            // attach, cut off with the one before it.
             transition @ (ApplicationTransition::Continue
             | ApplicationTransition::SessionEnded
             | ApplicationTransition::PrepareCheckout { .. }
+            | ApplicationTransition::AttachSession(_)
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }

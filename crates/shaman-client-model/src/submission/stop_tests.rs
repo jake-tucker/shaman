@@ -51,25 +51,18 @@ fn admit(
 
 /// The Client's own Server stops answering, as its lifecycle stream says.
 fn lose_local_server(model: &mut ClientModel) {
-    apply(
-        model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Recovering(recovering(1))),
-            moment: moment(),
-        },
-    );
+    crate::fixtures::lose_own_server(model);
 }
 
-/// The Client's own Server answers as an instance it has not heard before,
-/// which replaces whatever it heard before that.
+/// The Client's own Server answers for the first time.
+fn first_answer(model: &mut ClientModel) {
+    crate::fixtures::own_server_answers(model, SessionId::new());
+}
+
+/// The Client's own Server is replaced, as the managed client tells it: it
+/// is lost, and an instance not heard before answers.
 fn connect_to_a_new_instance(model: &mut ClientModel) -> crate::entrance::Applied {
-    apply(
-        model,
-        ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            moment: moment(),
-        },
-    )
+    crate::fixtures::replace_own_server(model)
 }
 
 /// `session` as the next Server reads it: idle, its Turn failed, and every
@@ -393,7 +386,7 @@ fn a_prompt_interrupted_and_withdrawn_at_a_stop_comes_back_once() {
 #[test]
 fn a_prompt_interrupted_and_lost_to_a_replacement_comes_back_once() {
     let (mut model, held, key) = interrupted_before_the_stop();
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     let before = handed_back(&model, &key);
 
     connect_to_a_new_instance(&mut model);
@@ -486,7 +479,7 @@ fn a_replaced_server_gives_back_the_prompts_the_new_one_withdrew_as_the_session_
     let session = working();
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
     let (_, held) = admit(&mut model, &held, "Steering", PromptDelivery::Steer);
 
@@ -512,7 +505,7 @@ fn a_replaced_server_leaves_a_draft_being_written_and_sets_its_prompts_in_histor
     let session = working();
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
     write(&mut model, "Half written");
     let before = handed_back(&model, &key);
@@ -532,7 +525,7 @@ fn a_prompt_delivered_just_before_a_replacement_is_not_given_back() {
     let session = working();
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     let (_, held) = admit(&mut model, &session, "Taken", PromptDelivery::Steer);
     let before = handed_back(&model, &key);
 
@@ -556,7 +549,7 @@ fn a_prompt_delivered_just_before_a_replacement_is_not_given_back() {
 #[test]
 fn a_first_prompt_the_new_server_keeps_to_deliver_is_not_given_back() {
     let mut model = crate::fixtures::model();
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     write(&mut model, "Begin here");
     let request = match submit(&mut model, PromptDelivery::Steer).transition {
         ClientTransition::CreateSession(request) => request,
@@ -1012,7 +1005,7 @@ fn a_replaced_local_server_keeps_what_is_followed_in_a_remotes_open_session() {
     let session = working();
     let mut model = open_on_studio(&session);
     let key = draft_key(&model, &session);
-    connect_to_a_new_instance(&mut model);
+    first_answer(&mut model);
     let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
 
     let applied = connect_to_a_new_instance(&mut model);

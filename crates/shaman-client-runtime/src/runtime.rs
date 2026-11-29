@@ -924,9 +924,14 @@ impl<C: Client> Runtime<C> {
                 reference,
                 operation,
                 error,
+                missing,
             } => {
                 self.judge(Judgment::Attach(operation))?;
-                RuntimeEvent::SessionAttachFailed { reference, error }
+                RuntimeEvent::SessionAttachFailed {
+                    reference,
+                    error,
+                    missing,
+                }
             }
         })
     }

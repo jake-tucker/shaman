@@ -24,7 +24,7 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
 
     assert_eq!(
         connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
-        Lifecycle::Connected { replaced: false }
+        Lifecycle::Connected
     );
     assert_eq!(
         connection.identity().map(|identity| identity.instance_id),
@@ -32,13 +32,13 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
     );
     assert_eq!(
         connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
-        Lifecycle::Connected { replaced: false }
+        Lifecycle::Connected
     );
 
     let second = SessionId::new();
     assert_eq!(
         connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(second))),
-        Lifecycle::Connected { replaced: true }
+        Lifecycle::Replaced { asked: false }
     );
     assert_eq!(
         connection.identity().map(|identity| identity.instance_id),
@@ -46,13 +46,14 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
     );
 }
 
+/// A Client connecting afresh, as a desktop app's every start after a stop
+/// does, forgets the Server it read from, but still judges the next to answer
+/// against the instance it last heard: another one replaced it.
 #[test]
-fn connecting_forgets_the_server_so_the_next_to_answer_replaces_none() {
+fn connecting_afresh_still_judges_the_next_to_answer_against_the_last_heard() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(
-        &Outlook::Local,
-        &ManagedEvent::Connected(health(SessionId::new())),
-    );
+    let first = SessionId::new();
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first)));
 
     assert_eq!(
         connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connecting),
@@ -60,11 +61,42 @@ fn connecting_forgets_the_server_so_the_next_to_answer_replaces_none() {
     );
     assert!(connection.identity().is_none());
     assert_eq!(
+        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        Lifecycle::Connected,
+        "the same instance, answering a fresh connection"
+    );
+
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connecting);
+    assert_eq!(
         connection.take_lifecycle(
             &Outlook::Local,
             &ManagedEvent::Connected(health(SessionId::new()))
         ),
-        Lifecycle::Connected { replaced: false }
+        Lifecycle::Replaced { asked: false }
+    );
+}
+
+#[test]
+fn a_new_instance_asked_for_is_answered_by_the_next_to_answer_whichever_it_is() {
+    let mut connection = Connection::default();
+    let first = SessionId::new();
+    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first)));
+
+    connection.note_new_instance_asked();
+    assert!(connection.new_instance_asked());
+    assert_eq!(
+        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        Lifecycle::Connected
+    );
+    assert!(!connection.new_instance_asked(), "spent all the same");
+
+    connection.note_new_instance_asked();
+    assert_eq!(
+        connection.take_lifecycle(
+            &Outlook::Local,
+            &ManagedEvent::Connected(health(SessionId::new()))
+        ),
+        Lifecycle::Replaced { asked: true }
     );
 }
 

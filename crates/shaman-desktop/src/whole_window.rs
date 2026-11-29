@@ -254,7 +254,7 @@ impl Window {
         {
             self.leave_session();
         }
-        self.ask_for_new_instance();
+        self.note_new_instance_asked();
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -652,8 +652,8 @@ mod tests {
     use super::*;
     use crate::scenes::start_failure;
     use crate::testing::{
-        Opened, Opening, RELEASES, answered, element, find, land, opened, pose, press, server,
-        text_of,
+        Opened, Opening, RELEASES, answered, element, find, land, opened, pose, press, running_as,
+        server, text_of,
     };
 
     fn opened_on(channel: &'static str) -> Opened {
@@ -1214,49 +1214,32 @@ mod tests {
         assert!(find(&rt, "main").is_some());
     }
 
-    /// Whether the model, handed the Server answering as an instance it has not heard, says the Server restarted
-    /// unasked.
-    fn a_new_instance_restarts_unasked(rt: &mut Runtime<Window>) -> bool {
-        let identity = shaman_protocol::ServerIdentity {
-            instance_id: uuid::Uuid::new_v4(),
-            pid: 2,
-            protocol_version: shaman_protocol::PROTOCOL_VERSION,
-            build_identity: "shaman-build-v1:test".to_owned(),
-        };
-        rt.state
-            .model
-            .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
-                event: Box::new(ManagedEvent::Connected(shaman_protocol::Health::new(
-                    identity,
-                    shaman_protocol::LifecycleState::Ready,
-                ))),
-                moment: crate::model::moment(),
-            })
-            .expect("the model takes the answer")
-            .restarted
+    /// Whether the window's model holds an ask for a new instance of its Server not yet answered.
+    fn new_instance_asked(rt: &Runtime<Window>) -> bool {
+        rt.state.model.connection().new_instance_asked()
     }
 
     #[test]
-    fn the_server_start_server_asks_for_is_no_restart_to_tell_of() {
+    fn start_server_notes_the_instance_it_brings_as_one_the_window_asked_for() {
         let Opened { mut rt, .. } = attached();
         land(&mut rt, StartEvent::Stopped);
+        assert!(!new_instance_asked(&rt));
+
         press(&mut rt, "start-server");
+        assert!(new_instance_asked(&rt), "the start is the window's own");
+        running_as(&mut rt, uuid::Uuid::new_v4());
         assert!(
-            !a_new_instance_restarts_unasked(&mut rt),
-            "the window asked for the instance that answers"
-        );
-        assert!(
-            a_new_instance_restarts_unasked(&mut rt),
-            "and one after it, which it did not ask for, is a restart"
+            !new_instance_asked(&rt),
+            "answered by the Server the start brought, so a later one is a restart unasked"
         );
     }
 
     #[test]
-    fn the_server_try_again_asks_for_is_no_restart_to_tell_of() {
+    fn try_again_notes_the_instance_it_brings_as_one_the_window_asked_for() {
         let Opened { mut rt, .. } = attached();
         land(&mut rt, failed(exited()));
         press(&mut rt, "try-again");
-        assert!(!a_new_instance_restarts_unasked(&mut rt));
+        assert!(new_instance_asked(&rt));
     }
 
     #[test]

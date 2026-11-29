@@ -1432,3 +1432,88 @@ fn the_pointer_focuses_a_choice_and_pressing_one_selects_it() {
         "the question still stands: {drawn}"
     );
 }
+
+/// A Questionnaire pending in `snapshot`'s working Turn, attached with the
+/// panel presenting itself, and the reader's answer typed into it.
+fn answering_in(app: &mut shaman::tui::Application, mut snapshot: SessionSnapshot) {
+    let turn_id = shaman::protocol::TurnId::new();
+    let started_at = SessionTimestamp::now();
+    snapshot.session.working_since = Some(started_at);
+    snapshot.turns.push(shaman::protocol::Turn {
+        id: turn_id,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: TurnStatus::Active,
+        started_at: Some(started_at),
+        settled_at: None,
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    });
+    let activity_id = ActivityId::new();
+    snapshot.activities.push(Activity::Questionnaire {
+        id: activity_id,
+        turn_id,
+        questionnaire: Questionnaire {
+            id: QuestionnaireId::new(),
+            questions: vec![Question {
+                id: "q".into(),
+                title: None,
+                text: "Choose the execution target".into(),
+                choices: Vec::new(),
+                multiple: false,
+                freeform: true,
+                combine_freeform: false,
+                secret: false,
+                required: true,
+            }],
+        },
+        outcome: QuestionnaireOutcome::Pending,
+        answer: None,
+        author: None,
+        asked_at: None,
+        settled_at: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id });
+    app.handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("attach the session asking");
+    invoke(app, SemanticCommandId::QuestionnaireOpen);
+    type_terminal_text(app, "Use the staging machine");
+}
+
+/// This machine's Server replaced while the reader answers a Remote's
+/// Questionnaire: the Remote was not replaced, and the reader stays in its
+/// Session, so their answer stands.
+#[test]
+fn a_remotes_questionnaire_keeps_its_answer_across_this_machines_replacement() {
+    let mut app = crate::tui_rendering::support::application_looking_at_studio();
+    app.handle_event(ApplicationEvent::Managed(
+        shaman::managed_client::ManagedEvent::Connected(
+            crate::tui_rendering::support::ready_health(uuid::Uuid::new_v4(), 1),
+        ),
+    ))
+    .expect("this machine's server answers");
+    let snapshot = crate::tui_rendering::support::navigable_session_snapshot(
+        shaman::protocol::SessionId::new(),
+        std::path::Path::new("."),
+        1,
+    );
+    answering_in(&mut app, snapshot);
+    let before = rendered_application_rows(&app).join("\n");
+    assert!(before.contains("Use the staging machine"), "{before}");
+
+    crate::tui_rendering::support::own_server_replaced(&mut app);
+    key(&mut app, KeyCode::Enter);
+
+    let screen = rendered_application_rows(&app).join("\n");
+    assert!(
+        screen.contains("Review answer") && screen.contains("Use the staging machine"),
+        "the answer begun stands: {screen}"
+    );
+}

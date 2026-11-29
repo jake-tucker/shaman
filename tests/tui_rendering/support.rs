@@ -1091,6 +1091,41 @@ pub fn studio_stops_answering_because(
         .expect("take the remote's recovery");
 }
 
+/// This machine's own Server stops answering, as the managed client tells it
+/// whether it crashed or is being replaced.
+pub fn own_server_stops_answering(application: &mut Application) {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Recovering(
+            shaman::managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::ZERO,
+                unreachable: None,
+            },
+        )))
+        .expect("lose this machine's server");
+}
+
+/// This machine's own Server answers as `instance`, after it stopped
+/// answering: answers what the Application asks for it.
+pub fn own_server_answers_as(
+    application: &mut Application,
+    instance: Uuid,
+) -> ApplicationTransition {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+            ready_health(instance, 2),
+        )))
+        .expect("this machine's server answers")
+}
+
+/// This machine's own Server replaced, as the managed client tells it: it
+/// stops answering, and an instance not heard before answers. Answers what
+/// the Application asks for that answer.
+pub fn own_server_replaced(application: &mut Application) -> ApplicationTransition {
+    own_server_stops_answering(application);
+    own_server_answers_as(application, Uuid::new_v4())
+}
+
 /// The grace period for one Origin's loss runs out, which is what lets the
 /// loss be drawn at all.
 pub fn grace_elapses(application: &mut Application, outlook: shaman::protocol::Outlook) {

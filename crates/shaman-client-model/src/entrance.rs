@@ -71,6 +71,8 @@ use crate::{
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod replacement_tests;
+#[cfg(test)]
 mod tests;
 
 /// What the model takes in.
@@ -88,8 +90,9 @@ pub enum ClientEvent {
         snapshot: Box<SessionSnapshot>,
         moment: Moment,
     },
-    /// The route's Session could not be attached, for `error`.
-    SessionAttachFailed(String),
+    /// The route's Session could not be attached, for `error`, its Server
+    /// saying it does not hold the Session where `missing`.
+    SessionAttachFailed { error: String, missing: bool },
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -421,13 +424,10 @@ pub struct Applied {
     pub ended: Option<SessionReference>,
     /// What a lifecycle event said of the Client's own Server.
     pub lifecycle: Option<Lifecycle>,
-    /// Whether the Client's own Server answered as a new instance this Client
-    /// did not ask for, whatever stopped the one before it: the Client tells
-    /// its reader so in a Notice, in the words of
-    /// [`SERVER_RESTARTED`](crate::connection::SERVER_RESTARTED). A new
-    /// instance it asked for, as a start after a Manual stop or a Restart is,
-    /// raises none (see [`ClientModel::note_new_instance_asked`]).
-    pub restarted: bool,
+    /// The route to attach again, where its attach failed while the
+    /// Client's own Server, which every request goes through, was away and
+    /// that Server now answers.
+    pub reattach: Option<SessionReference>,
     /// The problems a Server found in its configuration, where the event
     /// pushed Settings.
     pub diagnostics: Option<Vec<SettingsDiagnostic>>,
@@ -525,9 +525,13 @@ impl ClientModel {
                     ..Applied::landed(taken)
                 }
             }
-            ClientEvent::SessionAttachFailed(error) => {
-                self.fail_opening(&error);
-                Applied::default()
+            ClientEvent::SessionAttachFailed { error, missing } => {
+                let (ended, released) = self.take_attach_failure(&error, missing);
+                Applied {
+                    ended,
+                    released,
+                    ..Applied::default()
+                }
             }
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.

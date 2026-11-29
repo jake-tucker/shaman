@@ -8668,8 +8668,33 @@ fn fail_opening_session(application: &mut Application, target: SessionId, error:
         .handle_event(ApplicationEvent::OriginSessionAttachFailed {
             reference: local_session(target),
             error: error.to_owned(),
+            missing: false,
         })
         .expect("fail the optimistic session attach");
+}
+
+/// Every request goes through this machine's own Server, so an opening in
+/// flight as it goes is cut off with it: the route stands, and is attached
+/// again as a Server answers.
+#[test]
+fn an_opening_cut_off_with_this_machines_server_is_attached_again_as_one_answers() {
+    let workspace = workspace_dir();
+    let (open, target) = (SessionId::new(), SessionId::new());
+    let mut application = reading_one_and_listing_another(workspace.path(), open, target);
+    step_onto_the_wanted_row(&mut application);
+    open_the_focused_row(&mut application);
+
+    crate::tui_rendering::support::own_server_stops_answering(&mut application);
+    fail_opening_session(&mut application, target, "connection reset");
+    let transition = crate::tui_rendering::support::own_server_answers_as(
+        &mut application,
+        uuid::Uuid::new_v4(),
+    );
+
+    assert_eq!(
+        transition,
+        ApplicationTransition::AttachSession(local_session(target))
+    );
 }
 
 #[test]

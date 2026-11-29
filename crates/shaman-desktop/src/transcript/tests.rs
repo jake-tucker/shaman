@@ -571,33 +571,92 @@ fn a_prompt_the_model_gives_back_lands_in_the_composer() {
     );
 }
 
-/// The Server answering as `instance`.
-fn connected(instance: uuid::Uuid) -> RuntimeEvent {
-    RuntimeEvent::Lifecycle(shaman_client_model::events::ManagedEvent::Connected(
-        shaman_protocol::Health::new(
-            shaman_protocol::ServerIdentity {
-                instance_id: instance,
-                pid: 1,
-                protocol_version: shaman_protocol::PROTOCOL_VERSION,
-                build_identity: "shaman-build-v1:test".to_owned(),
-            },
-            shaman_protocol::LifecycleState::Ready,
-        ),
-    ))
+/// The reader writes `text` in the open Session and sends it with Return, and the Session reports it waiting:
+/// answers the Session holding it.
+fn sent_waiting(
+    rt: &mut Runtime<Window>,
+    replies: &mut Replies,
+    snapshot: &SessionSnapshot,
+    text: &str,
+) -> SessionSnapshot {
+    write(rt, text);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    let prompt = asked(replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request.prompt),
+            _ => None,
+        })
+        .expect("the Prompt is sent");
+    let mut held = snapshot.clone();
+    held.revision = SessionRevision(snapshot.revision.0 + 1);
+    held.prompts.push(shaman_protocol::Prompt {
+        id: prompt.id,
+        text: prompt.text.clone(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: shaman_protocol::PromptDelivery::Steer,
+        admission_order: shaman_protocol::PromptOrder(1),
+        status: shaman_protocol::PromptStatus::Pending,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    });
+    hand(
+        rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(held.clone())),
+    );
+    held
+}
+
+/// `held` as the next Server reads it: every Prompt still waiting withdrawn.
+fn withdrawn(held: &SessionSnapshot) -> SessionSnapshot {
+    let mut restored = held.clone();
+    restored.revision = SessionRevision(held.revision.0 + 1);
+    restored.session.working_since = None;
+    for prompt in &mut restored.prompts {
+        if prompt.status == shaman_protocol::PromptStatus::Pending {
+            prompt.status = shaman_protocol::PromptStatus::Cancelled;
+        }
+    }
+    restored
+}
+
+/// A Session at work, whose Prompts wait behind its Turn, and the window reading it.
+fn reading_at_work() -> (SessionSnapshot, Runtime<Window>, Replies) {
+    let mut snapshot = fixtures::snapshot(&fixtures::session(), "At work");
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
+    let (rt, replies) = reading(&snapshot);
+    (snapshot, rt, replies)
 }
 
 #[test]
 fn a_server_replaced_in_a_run_keeps_the_reader_in_the_session_its_stream_reads_afresh() {
-    let (snapshot, answer) = conversation("Stays open", 1);
-    let (mut rt, mut replies) = reading(&snapshot);
+    let (snapshot, mut rt, mut replies) = reading_at_work();
     let reference = SessionReference::new(Default::default(), snapshot.session.id);
-    hand(&mut rt, connected(uuid::Uuid::new_v4()));
+    let held = sent_waiting(&mut rt, &mut replies, &snapshot, "Go");
     write(&mut rt, "half written");
     asked(&mut replies);
 
-    hand(&mut rt, connected(uuid::Uuid::new_v4()));
+    // The run's managed client follows its Server to the one replacing it.
+    crate::testing::land(
+        &mut rt,
+        crate::testing::server(shaman_client_model::events::ManagedEvent::Recovering(
+            shaman_client_model::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::ZERO,
+                unreachable: None,
+            },
+        )),
+    );
+    crate::testing::land(&mut rt, crate::testing::answered_as(uuid::Uuid::new_v4()));
 
-    assert_eq!(text_of(&rt, "band-title"), "Stays open");
+    assert_eq!(text_of(&rt, "band-title"), "At work");
     assert_eq!(text_of(&rt, "composer"), "half written");
     assert!(
         !asked(&mut replies).iter().any(|ask| matches!(
@@ -620,23 +679,98 @@ fn a_server_replaced_in_a_run_keeps_the_reader_in_the_session_its_stream_reads_a
         )),
         "the open Session's stream is asked for again"
     );
-    let mut restored = snapshot.clone();
-    restored.revision = SessionRevision(snapshot.revision.0 + 1);
     hand(
         &mut rt,
-        RuntimeEvent::Session(SessionEvent::snapshot(restored.clone())),
+        RuntimeEvent::Session(SessionEvent::snapshot(withdrawn(&held))),
     );
-    stream(
+    assert_eq!(text_of(&rt, "band-title"), "At work");
+    assert_eq!(
+        text_of(&rt, "composer"),
+        "half written",
+        "what the stop withdrew waits in history behind the draft"
+    );
+    let key = rt.state.model.draft_in_view();
+    rt.update(|window, _| {
+        let draft = window.model.drafts_mut().draft_mut(key);
+        assert!(draft.recall_previous().is_some());
+        assert_eq!(draft.text(), "Go");
+    });
+}
+
+/// "Start server" after a Manual stop: the run's end told the model its Server was lost, and the next run's reading
+/// of the open Session is judged as after that loss.
+#[test]
+fn start_server_after_a_stop_gives_back_what_the_stop_withdrew() {
+    let (snapshot, mut rt, mut replies) = reading_at_work();
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+    let held = sent_waiting(&mut rt, &mut replies, &snapshot, "Go");
+    assert_eq!(text_of(&rt, "composer"), "");
+
+    crate::testing::land(&mut rt, crate::start::StartEvent::Stopped);
+    press(&mut rt, "start-server");
+    let mut replies = crate::testing::running_as(&mut rt, uuid::Uuid::new_v4());
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(asked)) if *asked == reference
+        )),
+        "the Session open is attached afresh"
+    );
+    hand(
         &mut rt,
-        &restored,
-        restored.revision.0 + 1,
-        vec![appended(answer, ", again")],
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(withdrawn(&held)),
+        },
+    );
+
+    assert_eq!(text_of(&rt, "band-title"), "At work");
+    assert_eq!(
+        text_of(&rt, "composer"),
+        "Go",
+        "given back into the empty composer, once"
+    );
+}
+
+/// "Start server" after a Manual stop, where the Server it brings does not hold the Session open: the reader goes to
+/// the list, with their draft.
+#[test]
+fn start_server_after_a_stop_sends_the_reader_to_the_list_where_the_session_is_not_held() {
+    let (snapshot, mut rt, _) = reading_at_work();
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+    write(&mut rt, "half written");
+
+    crate::testing::land(&mut rt, crate::start::StartEvent::Stopped);
+    press(&mut rt, "start-server");
+    let mut replies = crate::testing::running_as(&mut rt, uuid::Uuid::new_v4());
+    asked(&mut replies);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttachFailed {
+            reference,
+            error: "Session not found".to_owned(),
+            missing: true,
+        },
+    );
+
+    assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
+    assert!(
+        find(&rt, "choose-session").is_some(),
+        "the reader is on the list"
     );
     assert_eq!(
-        said(&rt, answer),
-        "The window draws the rows the model keeps, again"
+        rt.state
+            .model
+            .drafts()
+            .text(&shaman_client_model::draft::DraftKey::Landing),
+        "half written"
     );
-    assert_eq!(text_of(&rt, "composer"), "half written");
+    assert!(
+        asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::EndSubscription))),
+        "what the run held of the Session is let go of"
+    );
 }
 
 #[test]

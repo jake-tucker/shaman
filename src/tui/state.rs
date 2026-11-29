@@ -1050,10 +1050,15 @@ impl TuiState {
     }
 
     /// Keeps the optimistic route open while replacing its progress feedback
-    /// with the client-local reason it could not hydrate.
-    fn fail_opening_session(&mut self, error: String) {
+    /// with the client-local reason it could not hydrate, its Server saying
+    /// it does not hold the Session where `missing`. Answers whether the
+    /// model left the route instead, for a Session the Server now running
+    /// does not hold.
+    fn fail_opening_session(&mut self, error: String, missing: bool) -> bool {
         self.stop_opening_loading();
-        self.apply_event(ClientEvent::SessionAttachFailed(error));
+        self.apply_letting_go(ClientEvent::SessionAttachFailed { error, missing })
+            .ended
+            .is_some()
     }
 
     fn turn_outlook(&mut self, outlook: Outlook) {
@@ -1798,15 +1803,15 @@ impl TuiState {
     }
 
     /// Applies an event of the Client's own Server's lifecycle stream, and
-    /// answers what the model asks of a Server for it: a Worktree
-    /// preparation asked again of a Server that did not hear it through.
-    pub fn apply(&mut self, event: ManagedEvent) -> ClientTransition {
+    /// answers what the model asks for it: a Worktree preparation asked
+    /// again, and a route's attach, cut off with the Server before.
+    pub fn apply(&mut self, event: ManagedEvent) -> Applied {
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Lifecycle {
             event: Box::new(event.clone()),
             moment,
         });
-        let transition = applied.transition.clone();
+
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
@@ -1822,10 +1827,10 @@ impl TuiState {
                     self.apply_session_picker_catalog_event(&Outlook::Local, &event);
                 }
             }
-            return transition;
+            return applied;
         }
         self.apply_managed_event(event, &applied);
-        transition
+        applied
     }
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
@@ -2300,21 +2305,23 @@ impl TuiState {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
                 }
-                if applied.restarted {
-                    self.application_notice
-                        .receive_server_restarted(health.instance_id);
-                }
-                if lifecycle == (Lifecycle::Connected { replaced: true }) {
+                if let Lifecycle::Replaced { asked } = lifecycle {
+                    if !asked {
+                        self.application_notice
+                            .receive_server_restarted(health.instance_id);
+                    }
+                    // What this machine's Server held for others is gone with
+                    // it, and so is what the reader had begun to answer in
+                    // its Sessions; a Remote's stands. Every request goes
+                    // through this machine's Server, so the Workspace
+                    // resolutions and Move pickers waiting on it are let go
+                    // of. The reader stays where they were, with what they
+                    // had selected and open.
                     self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
-                    self.questionnaires.discard_origin(self.model.outlook());
-                    if let Some(reference) = &applied.ended {
-                        self.session_interactions.remove(reference);
-                    }
+                    self.questionnaires.discard_origin(&Outlook::Local);
                     self.forget_route_resolutions();
-                    self.opening_led = None;
-                    self.leave_route_surfaces();
                     self.sync_composer_completion();
                 }
                 if applied.landing_selection_taken {
@@ -3962,9 +3969,12 @@ pub enum ApplicationEvent {
         error: String,
     },
     SessionAttachFailed(String),
+    /// The attach of `reference` failed, for `error`, its Server saying it
+    /// does not hold the Session where `missing`.
     OriginSessionAttachFailed {
         reference: SessionReference,
         error: String,
+        missing: bool,
     },
     SessionDeletionFailed {
         reference: SessionReference,
@@ -5395,14 +5405,18 @@ impl Application {
                 {
                     // The target remains the route and the refusal belongs to
                     // its main content, not to the listing that led there.
-                    Ok(self.fail_open_session_attach(error))
+                    Ok(self.fail_open_session_attach(error, false))
                 } else {
                     Ok(Self::session_picker_listing_transition(
                         self.state.session_picker.fail_attach(error),
                     ))
                 }
             }
-            ApplicationEvent::OriginSessionAttachFailed { reference, error } => {
+            ApplicationEvent::OriginSessionAttachFailed {
+                reference,
+                error,
+                missing,
+            } => {
                 if let Some(opening) = self
                     .state
                     .opening_led
@@ -5419,7 +5433,7 @@ impl Application {
                 if self.state.model.open().route() == Some(&reference)
                     && self.state.model.open().projection().is_none()
                 {
-                    Ok(self.fail_open_session_attach(error))
+                    Ok(self.fail_open_session_attach(error, missing))
                 } else {
                     Ok(Self::session_picker_listing_transition(
                         self.state.session_picker.fail_attach(error),
@@ -9383,7 +9397,7 @@ impl Application {
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
-                let asked = self.state.apply(event);
+                let applied = self.state.apply(event);
                 if resolve_launch {
                     self.state.initial_context_resolved = true;
                     let request_id = self
@@ -9408,10 +9422,13 @@ impl Application {
                 }
                 if had_session && self.state.model.open().projection().is_none() {
                     Ok(ApplicationTransition::SessionEnded)
-                } else if asked != ClientTransition::Continue {
+                } else if applied.transition != ClientTransition::Continue {
                     // The listing's ask, if any, waits for the Client to
-                    // take it after this one.
-                    Ok(application_transition(asked))
+                    // take it after this one, and a route cut off with its
+                    // attach is attached again as the stream reads it.
+                    Ok(application_transition(applied.transition))
+                } else if let Some(route) = applied.reattach {
+                    Ok(ApplicationTransition::AttachSession(route))
                 } else {
                     Ok(self.take_session_listing_transition())
                 }
@@ -9550,10 +9567,14 @@ impl Application {
         ))
     }
 
-    fn fail_open_session_attach(&mut self, error: String) -> ApplicationTransition {
-        self.state.fail_opening_session(error);
+    fn fail_open_session_attach(&mut self, error: String, missing: bool) -> ApplicationTransition {
+        let left = self.state.fail_opening_session(error, missing);
         self.state.sidebar.fail_attach();
-        ApplicationTransition::Continue
+        if left {
+            ApplicationTransition::DetachSession
+        } else {
+            ApplicationTransition::Continue
+        }
     }
 
     fn load_model_catalog(

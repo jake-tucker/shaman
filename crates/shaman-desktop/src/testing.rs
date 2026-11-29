@@ -162,8 +162,13 @@ pub(crate) fn server(event: ManagedEvent) -> StartEvent {
 
 /// The Server answering, ready.
 pub(crate) fn answered() -> StartEvent {
+    answered_as(uuid::Uuid::nil())
+}
+
+/// The Server answering as `instance`, ready.
+pub(crate) fn answered_as(instance: uuid::Uuid) -> StartEvent {
     let identity = ServerIdentity {
-        instance_id: uuid::Uuid::nil(),
+        instance_id: instance,
         pid: 1,
         protocol_version: shaman_protocol::PROTOCOL_VERSION,
         build_identity: "shaman-build-v1:test".to_owned(),
@@ -245,9 +250,19 @@ pub(crate) fn built_executable() -> PathBuf {
 pub(crate) fn running(
     rt: &mut Runtime<Window>,
 ) -> shaman_client_runtime::Replies<crate::run::Desktop> {
+    running_as(rt, uuid::Uuid::nil())
+}
+
+/// A run begun and its client attached, in the order a run's managed client tells it: connecting afresh, then its
+/// Server answering as `instance` and pushing its Settings; answers what the window asks of the run.
+pub(crate) fn running_as(
+    rt: &mut Runtime<Window>,
+    instance: uuid::Uuid,
+) -> shaman_client_runtime::Replies<crate::run::Desktop> {
     let (replier, replies) = shaman_client_runtime::replies();
     land(rt, StartEvent::Running(replier));
-    land(rt, answered());
+    land(rt, server(ManagedEvent::Connecting));
+    land(rt, answered_as(instance));
     land(rt, settings(AppearanceMode::System));
     replies
 }

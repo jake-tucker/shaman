@@ -369,3 +369,48 @@ pub(crate) fn on_branch(
         availability: shaman_protocol::SourceControlAvailability::Available,
     }
 }
+
+/// Hands the model `event` of the Client's own Server's lifecycle stream.
+pub(crate) fn own_lifecycle(
+    model: &mut crate::client::ClientModel,
+    event: crate::events::ManagedEvent,
+) -> crate::entrance::Applied {
+    apply(
+        model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(event),
+            moment: moment(),
+        },
+    )
+}
+
+/// The Client's own Server stops answering, as the managed client tells it
+/// whether it crashed or is being replaced: its stream is lost, and its
+/// recovery begins.
+pub(crate) fn lose_own_server(model: &mut crate::client::ClientModel) -> crate::entrance::Applied {
+    own_lifecycle(
+        model,
+        crate::events::ManagedEvent::Recovering(recovering(1)),
+    )
+}
+
+/// The Client's own Server answers as `instance`.
+pub(crate) fn own_server_answers(
+    model: &mut crate::client::ClientModel,
+    instance: shaman_protocol::SessionId,
+) -> crate::entrance::Applied {
+    own_lifecycle(
+        model,
+        crate::events::ManagedEvent::Connected(health(instance)),
+    )
+}
+
+/// The Client's own Server replaced as the managed client tells it: the one
+/// it read from is lost, and an instance it has not heard answers. Answers
+/// what that answer came to.
+pub(crate) fn replace_own_server(
+    model: &mut crate::client::ClientModel,
+) -> crate::entrance::Applied {
+    lose_own_server(model);
+    own_server_answers(model, shaman_protocol::SessionId::new())
+}

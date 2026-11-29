@@ -5,8 +5,9 @@
 //!
 //! - What the model's entrance says an event or an act came to ([`owed`]):
 //!   a Session it ended asks [`RuntimeRequest::EndSubscription`], one the
-//!   reader left [`RuntimeRequest::LeaveSession`], and what it asks of a
-//!   Server [`Ask::Model`].
+//!   reader left [`RuntimeRequest::LeaveSession`], a route whose attach was
+//!   cut off with its Server [`RuntimeRequest::Attach`], and what it asks of
+//!   a Server [`Ask::Model`].
 //! - Opening a Session asks [`opening`]; turning the Outlook asks
 //!   [`turning`], with the Remotes whose catalogs the Client follows.
 //! - A lifecycle event answered with no Session open asks
@@ -33,6 +34,9 @@ pub fn owed<C: Client>(applied: Applied) -> Vec<Ask<C>> {
     }
     if applied.left {
         asks.push(Ask::Runtime(RuntimeRequest::LeaveSession));
+    }
+    if let Some(route) = applied.reattach {
+        asks.push(Ask::Runtime(RuntimeRequest::Attach(route)));
     }
     if applied.transition != ClientTransition::Continue {
         asks.push(Ask::Model(applied.transition));

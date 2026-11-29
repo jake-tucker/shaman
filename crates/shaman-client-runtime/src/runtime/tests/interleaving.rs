@@ -310,6 +310,7 @@ impl Schedule {
                 reference,
                 operation,
                 error: "the Session could not be read".to_owned(),
+                missing: false,
             }
         } else {
             let answer = format!("attach {}", self.answers);
@@ -624,8 +625,8 @@ impl Schedule {
                 self.taken(&snapshot.title)?;
                 ClientEvent::SessionAttached { snapshot, moment }
             }
-            RuntimeEvent::SessionAttachFailed { error, .. } => {
-                ClientEvent::SessionAttachFailed(error)
+            RuntimeEvent::SessionAttachFailed { error, missing, .. } => {
+                ClientEvent::SessionAttachFailed { error, missing }
             }
             RuntimeEvent::SessionCreated(snapshot) => {
                 self.taken(&snapshot.title)?;

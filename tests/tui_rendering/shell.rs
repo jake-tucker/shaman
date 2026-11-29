@@ -345,6 +345,7 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
             "Recovered Session draft".to_owned(),
         )))
         .expect("edit attached Session draft");
+    crate::tui_rendering::support::own_server_stops_answering(&mut attached_with_landing_draft);
     attached_with_landing_draft
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(replacement_instance, 84_848),

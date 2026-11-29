@@ -80,9 +80,11 @@ impl Window {
 
     /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
     /// had open, if any, as a run that ended left it, asking the new run to attach it afresh. A Session keeps its id
-    /// across Servers, so it is attached afresh from whichever Server this run's is. One that is gone meanwhile answers
-    /// as any opening that fails does, saying so where it stood; one this run's Server does not hold where the Server
-    /// it was read from went away since sends the reader to the list with their draft, as the model has it.
+    /// across Servers, so it is attached afresh from whichever Server this run's is, and the reading judged as after
+    /// the loss the run's end noted: what a stop withdrew comes back to the composer. One this run's Server does not
+    /// hold, where that Server is another instance than the one it was read from, sends the reader to the list with
+    /// their draft; one deleted from the very Server it was read from answers as any opening that fails does, saying
+    /// so where it stood.
     pub(crate) fn begin_run(&mut self, replier: Replier) {
         self.replier = Some(replier);
         self.model.sidebar_mut().ask_for_sessions();
@@ -95,14 +97,16 @@ impl Window {
 
     /// The run ended, as its Server stopped or was of another release, or as it failed: nothing more crosses. The
     /// model stays as it stood, its Settings painting the window still and its open Session open, until the next
-    /// run's Server says otherwise.
+    /// run's Server says otherwise, and is told its Server was lost, which none of the run's streams said: what it
+    /// holds waiting there is judged as after a loss when next read.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
+        self.model.note_own_server_lost();
     }
 
-    /// The reader asked for a start, as "Start server" after a Manual stop and "Try again" do: the Server the next run
-    /// attaches to is one this window asked for, whose answering tells the reader of no restart.
-    pub(crate) fn ask_for_new_instance(&mut self) {
+    /// Notes that the reader asked for a start, as "Start server" after a Manual stop and "Try again" do: the Server
+    /// the next run attaches to is one this window asked for, whose answering tells the reader of no restart.
+    pub(crate) fn note_new_instance_asked(&mut self) {
         self.model.note_new_instance_asked();
     }
 
