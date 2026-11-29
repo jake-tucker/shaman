@@ -22,12 +22,18 @@ use shaman_protocol::{Outlook, SessionReference};
 
 use super::ClientModel;
 
-/// This machine's own Server lost, and what the loss cut off.
+/// This machine's own Server lost, and what the loss cut off. A loss that
+/// comes while Sessions an earlier one cut off are still owed judgment folds
+/// into it: they were read from a Server that has gone, whatever answers
+/// next.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnServerLoss {
-    /// Whether a Server has answered since, as another instance than the
-    /// one that went: an answer from the same instance ends the record.
-    answered_as_another: bool,
+    /// Whether the Server is away: lost, and not answered since.
+    away: bool,
+    /// Whether a Server has answered, since the Sessions still to judge were
+    /// read, as another instance than the one they were read from: an
+    /// answer from the same instance, with none such, ends the record.
+    replaced: bool,
     /// The Sessions of this machine's Server this Client had read from the
     /// one that went, and held as it went, not yet judged against the Server
     /// answering since: the open one, and each it follows a Prompt in or
@@ -56,70 +62,65 @@ impl ClientModel {
     /// Whether this machine's own Server is away: lost, and not answered
     /// since.
     pub(crate) fn own_server_away(&self) -> bool {
-        self.own_loss
-            .as_ref()
-            .is_some_and(|loss| !loss.answered_as_another)
+        self.own_loss.as_ref().is_some_and(|loss| loss.away)
     }
 
     /// This machine's own Server went: a loss, unless one already stands
     /// unanswered, which this is. The Sessions it held for this Client are
-    /// noted as cut off, and what this Client follows waiting there is
-    /// judged as after a loss when next read.
+    /// noted as cut off, beside any an earlier loss cut off that are still to
+    /// be judged, and what this Client follows waiting there is judged as
+    /// after a loss when next read.
     pub(crate) fn lose_own_server(&mut self) {
         if self.own_server_away() {
             return;
         }
-        let mut unjudged = self.submissions.sessions_waited_on(&Outlook::Local);
+        let mut cut_off = self.submissions.sessions_waited_on(&Outlook::Local);
         if let Some(open) = self
             .open
             .reference()
             .filter(|open| open.origin == Outlook::Local)
         {
-            unjudged.insert(open.clone());
+            cut_off.insert(open.clone());
         }
-        self.own_loss = Some(OwnServerLoss {
-            unjudged,
-            ..OwnServerLoss::default()
-        });
+        let loss = self.own_loss.get_or_insert_with(OwnServerLoss::default);
+        loss.away = true;
+        loss.unjudged.extend(cut_off);
         self.submissions.note_server_gone(&Outlook::Local);
     }
 
-    /// This machine's own Server went, and with it whatever was in flight:
-    /// the loss, and the Worktree preparation in progress, whose answer
-    /// will not come, asked again as a Server answers.
-    pub(crate) fn cut_off_with_own_server(&mut self) {
+    /// Notes that this Client lost its own Server, with whatever was in
+    /// flight there: a loss, unless one already stands unanswered, and the
+    /// Worktree preparation in progress, whose answer will not come, asked
+    /// again as a Server answers. A Server's streams say so as it is
+    /// replaced; a desktop app's run that ends says so where none of them
+    /// did. What this Client holds waiting there is judged as after a loss
+    /// when next read, the Session open among them.
+    pub fn note_own_server_lost(&mut self) {
         self.lose_own_server();
         self.submissions.interrupt_preparation(None);
     }
 
-    /// Notes that this Client lost its own Server where none of its streams
-    /// said so, as a desktop app's run that ends does: a loss, unless one
-    /// already stands unanswered, which cuts off what was in flight. What
-    /// this Client holds waiting there is judged as after a loss when next
-    /// read, the Session open among them, and a Worktree preparation in
-    /// progress, whose answer is lost with the run, is asked again as a
-    /// Server answers.
-    pub fn note_own_server_lost(&mut self) {
-        self.cut_off_with_own_server();
-    }
-
     /// A Server answers again, as another instance than the one that went
-    /// where `replaced`: answers what the loss owes, the record kept, where
-    /// another instance answered, while Sessions it cut off are still to be
-    /// judged against it.
-    pub(crate) fn own_server_answered(&mut self, replaced: bool) -> OwedOnAnswer {
+    /// where `replaced`: answers what the loss owes, the record kept while
+    /// Sessions it cut off are still to be judged against a Server other
+    /// than the one they were read from, this answer's or an earlier one's.
+    /// Answers too whether the loss is over: whether nothing it cut off is
+    /// owed judgment any longer.
+    pub(crate) fn own_server_answered(&mut self, replaced: bool) -> (OwedOnAnswer, bool) {
         let Some(mut loss) = self.own_loss.take() else {
-            return OwedOnAnswer::default();
+            return (OwedOnAnswer::default(), true);
         };
         let owed = OwedOnAnswer {
             missing: loss.missing.take(),
             reattach: loss.reattach.take(),
         };
-        if replaced && !loss.unjudged.is_empty() {
-            loss.answered_as_another = true;
+        loss.away = false;
+        loss.replaced |= replaced;
+        let over = !loss.replaced || loss.unjudged.is_empty();
+        if !over {
             self.own_loss = Some(loss);
         }
-        owed
+        (owed, over)
     }
 
     /// The open Session `missing`, reported missing while this machine's
@@ -151,7 +152,7 @@ impl ClientModel {
     pub(crate) fn not_held(&self, session: &SessionReference) -> bool {
         self.own_loss
             .as_ref()
-            .is_some_and(|loss| loss.answered_as_another && loss.unjudged.contains(session))
+            .is_some_and(|loss| !loss.away && loss.replaced && loss.unjudged.contains(session))
     }
 
     /// `session` has been judged against the Server answering since the
@@ -162,7 +163,7 @@ impl ClientModel {
             return;
         };
         loss.unjudged.remove(session);
-        if loss.answered_as_another && loss.unjudged.is_empty() {
+        if !loss.away && loss.unjudged.is_empty() {
             self.own_loss = None;
         }
     }

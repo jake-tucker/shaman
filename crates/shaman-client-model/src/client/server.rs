@@ -190,12 +190,14 @@ impl ClientModel {
         let replaced = matches!(news.lifecycle, Some(Lifecycle::Replaced { .. }));
         if replaced {
             self.server_replaced();
-        } else {
-            // The instance last heard answers again, or the first to answer:
+        }
+        let (owed, over) = self.own_server_answered(replaced);
+        if over && !replaced {
+            // The instance last heard answers again, or the first to answer,
+            // with nothing an earlier replacement cut off still to judge:
             // whatever its stream lost, nothing stopped.
             self.submissions.forget_loss(&Outlook::Local);
         }
-        let owed = self.own_server_answered(replaced);
         if let Some(reference) = owed
             .missing
             .filter(|missing| self.open.reference() == Some(missing))
@@ -243,7 +245,7 @@ impl ClientModel {
     /// of this machine's has nothing left to stop.
     fn server_replaced(&mut self) {
         // The loss its stream told of already, where it did.
-        self.cut_off_with_own_server();
+        self.note_own_server_lost();
         if let Some(reference) = self.open.reference().cloned() {
             self.selections.forget_selections_of(&reference);
             if reference.origin == Outlook::Local {

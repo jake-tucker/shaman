@@ -546,6 +546,54 @@ fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left()
     assert_eq!(applied.reattach, None);
 }
 
+/// The Server that replaced this machine's own is lost in turn before the
+/// open Session is read from it, and answers again as itself: the Session is
+/// still one read from the first, so its reading gives back what the stop
+/// withdrew all the same.
+#[test]
+fn a_second_loss_before_the_reading_keeps_what_the_replacement_owes() {
+    let session = working();
+    let mut model = reading(&session, SessionId::new());
+    let key = draft_of(&model, &session);
+    let held = queue(&mut model, &session, "Queued");
+
+    lose_own_server(&mut model);
+    let replacement = SessionId::new();
+    own_server_answers(&mut model, replacement);
+    lose_own_server(&mut model);
+    let again = own_server_answers(&mut model, replacement);
+    assert_eq!(again.lifecycle, Some(Lifecycle::Connected));
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(model.drafts().text(&key), "Queued", "given back");
+}
+
+/// As above, where the Server that replaced it does not hold the Session:
+/// its catalog, read again before it answers as itself, says so, and the
+/// reader goes to the Landing with their draft rather than losing it to a
+/// deletion.
+#[test]
+fn a_second_loss_before_the_reading_still_judges_a_session_not_held() {
+    let session = snapshot();
+    let mut model = reading(&session, SessionId::new());
+    let reference = model.in_outlook(session.session.id);
+    write(&mut model, "half written");
+
+    lose_own_server(&mut model);
+    let replacement = SessionId::new();
+    own_server_answers(&mut model, replacement);
+    lose_own_server(&mut model);
+    own_lifecycle(&mut model, holding_none());
+    let applied = own_server_answers(&mut model, replacement);
+
+    assert_eq!(applied.ended, Some(reference));
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "half written");
+    assert_eq!(
+        model.composer_line(),
+        Some("Session ended because the server now running does not hold it")
+    );
+}
+
 /// The route `reference` the reader opens, whose attach fails, the Server
 /// saying it holds no such Session.
 fn open_not_found(model: &mut ClientModel, reference: &SessionReference) -> Applied {
