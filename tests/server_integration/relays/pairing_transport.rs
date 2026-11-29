@@ -214,6 +214,7 @@ fn new_session(workspace: &Path, text: &str) -> CreateSessionRequest {
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

@@ -90,6 +90,7 @@ async fn scripted_codex_interrupt_acknowledges_before_trailing_output_and_termin
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -276,6 +277,7 @@ async fn assert_interruption_failure(script: &str, channel: &str, expected_error
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

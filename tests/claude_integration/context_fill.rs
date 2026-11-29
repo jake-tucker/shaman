@@ -73,6 +73,7 @@ impl Session {
                     path: workspace.path().to_owned(),
                 },
                 prompt: prompt(),
+                approval_posture: None,
             })
             .await
             .unwrap();

@@ -58,6 +58,7 @@ async fn agent_selection_changes_do_not_rewrite_an_active_turn_identity() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -206,6 +207,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -276,6 +278,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -337,6 +340,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");
@@ -507,6 +511,7 @@ fn opaque_cycling_catalog() -> ModelCatalog {
                 details: Default::default(),
             }],
             status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
         }],
     }
 }
@@ -550,6 +555,7 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");
@@ -768,6 +774,7 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");
@@ -883,6 +890,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");
@@ -1029,6 +1037,7 @@ async fn provider_effective_selection_reconciles_the_active_turn_with_visible_ac
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");
@@ -1166,6 +1175,7 @@ async fn rejected_selection_fails_visibly_and_prepares_a_fresh_prompt_for_retry(
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Session");

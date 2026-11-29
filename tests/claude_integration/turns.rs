@@ -87,6 +87,7 @@ async fn a_terminal_result_records_claudes_usage_and_reported_cost_on_the_turn()
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -137,6 +138,7 @@ async fn a_terminal_result_without_cost_records_tokens_without_fabricating_zero_
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -185,6 +187,7 @@ async fn a_terminal_result_reporting_zero_cost_keeps_it_distinct_from_unknown() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -225,6 +228,7 @@ async fn a_prompt_streams_a_claude_message_into_the_transcript_and_settles_the_t
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session without waiting for Claude startup");
@@ -341,6 +345,7 @@ async fn a_turn_under_a_chosen_selection_spawns_the_child_with_its_model_and_eff
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session under a chosen Agent Selection");
@@ -398,6 +403,7 @@ async fn a_failed_result_settles_the_turn_as_failed_with_the_clis_own_reason() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -457,6 +463,7 @@ async fn an_errored_success_result_settles_the_turn_as_failed_with_its_text() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -522,6 +529,7 @@ async fn a_second_prompt_runs_its_turn_on_the_same_long_lived_child() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -606,6 +614,7 @@ async fn deleting_the_session_terminates_the_child_and_shutdown_stays_clean() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -660,6 +669,7 @@ async fn a_child_crash_mid_turn_fails_the_turn_and_keeps_what_streamed() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -728,6 +738,7 @@ async fn a_prompt_to_a_session_whose_discovery_fails_settles_its_turn_as_failed(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

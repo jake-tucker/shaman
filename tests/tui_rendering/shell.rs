@@ -177,6 +177,7 @@ fn connected_application_uses_the_persisted_landing_agent_selection() {
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -1091,6 +1092,7 @@ async fn headless_slash_settle_sets_the_open_session_aside_on_a_real_server() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create session through managed client");

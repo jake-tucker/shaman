@@ -140,6 +140,7 @@ impl ResumedThread {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -455,6 +456,7 @@ async fn first_thread_start(channel: &str, sidekick: bool) -> (Value, Vec<String
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -716,6 +718,7 @@ async fn a_codex_subagent_of_a_claude_session_set_to_bypass_permissions_starts_i
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Claude Session");
@@ -845,6 +848,7 @@ async fn a_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_parent() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session")
@@ -965,6 +969,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Sidekick's Session")
@@ -1113,6 +1118,7 @@ async fn a_report_reaching_a_working_parent_leaves_as_a_turn_steer_pinned_to_its
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session")
@@ -1344,6 +1350,7 @@ impl NativeCodexChild {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create the Codex Session")

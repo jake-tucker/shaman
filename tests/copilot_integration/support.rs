@@ -774,6 +774,7 @@ impl LiveTurn {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -906,6 +907,7 @@ async fn open_session(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

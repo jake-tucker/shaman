@@ -648,6 +648,7 @@ async fn a_stored_transcript_reads_back_the_same() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session")

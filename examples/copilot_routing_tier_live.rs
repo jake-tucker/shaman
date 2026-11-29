@@ -240,6 +240,7 @@ async fn main() -> Result<(), Failure> {
             agent_selection: Some(on_auto(Some("hydrafusion"))),
             execution_directory: ExecutionDirectory { path: workspace },
             prompt: prompt(),
+            approval_posture: None,
         })
         .await?
         .session

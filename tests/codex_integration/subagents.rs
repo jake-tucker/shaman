@@ -2622,6 +2622,7 @@ async fn a_send_after_a_restart_resumes_the_child_in_the_session_it_spawned_into
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

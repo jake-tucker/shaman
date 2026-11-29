@@ -251,6 +251,7 @@ fn catalog(providers: &[(&str, ProviderCatalogStatus)]) -> ModelCatalog {
                 display_name: (*provider).to_owned(),
                 models: Vec::new(),
                 status: status.clone(),
+                approval_posture: None,
             })
             .collect(),
     }
@@ -4422,6 +4423,7 @@ fn two_model_catalog() -> ModelCatalog {
                 ),
             ],
             status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
         }],
     }
 }
@@ -4533,6 +4535,7 @@ fn pinning_title_derivation_offers_no_routing_tier() {
                     display_name: "Copilot".to_owned(),
                     models: vec![auto],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })

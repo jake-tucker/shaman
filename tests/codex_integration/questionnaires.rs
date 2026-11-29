@@ -78,6 +78,7 @@ impl Live {
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .unwrap();

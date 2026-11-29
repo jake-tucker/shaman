@@ -1727,6 +1727,7 @@ mod promotion_tests {
                     path: workspace.to_owned(),
                 },
                 prompt: asking(first),
+                approval_posture: None,
             })
             .unwrap()
         else {
@@ -1885,6 +1886,7 @@ mod promotion_tests {
                     path: workspace.clone(),
                 },
                 prompt: asking("A begins the Session"),
+                approval_posture: None,
             })
             .unwrap()
         else {

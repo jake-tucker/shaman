@@ -211,6 +211,7 @@ async fn claude_rejects_seven_distinct_skills_before_starting_native_input() {
                 skill_invocations: invocations,
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect_err("a seventh distinct Claude Skill is rejected");
@@ -283,6 +284,7 @@ async fn claude_delivers_ordered_distinct_skills_for_initial_and_queued_prompts(
                 skill_invocations: initial_invocations.clone(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Claude Skill Session");
@@ -441,6 +443,7 @@ async fn claude_receives_attachments_as_image_blocks_before_the_final_text_block
                     bound(&screenshot, initial_text, "[Image 1]"),
                 ],
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Claude Session with two images");
@@ -563,6 +566,7 @@ async fn claude_reports_native_skill_rejection_without_plain_text_retry() {
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("admit Claude Skill Prompt");
@@ -635,6 +639,7 @@ async fn claude_rejects_skill_steers_atomically_with_queue_guidance() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create active Claude Session");
@@ -741,6 +746,7 @@ async fn claude_refuses_promoting_a_queued_skill_prompt_to_steer_and_keeps_it_qu
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create active Claude Session");

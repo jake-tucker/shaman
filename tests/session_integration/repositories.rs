@@ -97,6 +97,7 @@ async fn create(descriptor: &RuntimeDescriptor, path: &Path) -> SessionSnapshot 
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;
@@ -357,6 +358,7 @@ async fn bare_root_is_grouping_only_while_missing_git_leaves_ordinary_session_cr
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -598,6 +600,7 @@ async fn session_creation_rejects_execution_directory_that_changed_since_discove
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

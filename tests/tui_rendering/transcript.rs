@@ -703,6 +703,7 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create session");
@@ -1923,6 +1924,7 @@ fn auto_catalog(first: &str, second: &str) -> ModelCatalog {
                 ),
             ],
             status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
         }],
     }
 }
@@ -13127,6 +13129,7 @@ fn resolving_catalog() -> ModelCatalog {
                 row("fixture", "Fixture", false),
             ],
             status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
         }],
     }
 }

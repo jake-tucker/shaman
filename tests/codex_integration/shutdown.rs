@@ -237,6 +237,7 @@ async fn server_shutdown_interrupts_active_codex_and_allows_cooperative_exit() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -342,6 +343,7 @@ async fn server_shutdown_interrupts_a_turn_whose_start_response_is_pending() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -400,6 +402,7 @@ async fn server_shutdown_releases_pending_rpc_and_forces_an_unresponsive_codex_t
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -472,6 +475,7 @@ async fn server_shutdown_takes_down_a_codex_that_ignores_being_stopped_with_ever
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -552,6 +556,7 @@ async fn server_shutdown_closes_transport_with_a_startup_request_pending() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session while Provider starts");
@@ -783,6 +788,7 @@ async fn a_stop_held_up_by_an_upload_and_a_heedless_codex_is_cut_short_at_its_de
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -1296,6 +1302,7 @@ async fn serve_working_codex<'a>(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         // Bounded as a managed client's readiness was, so a Server that
         // published its descriptor but never serves fails the test, and the

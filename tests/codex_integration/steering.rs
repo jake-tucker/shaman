@@ -143,6 +143,7 @@ impl SteeringFixture {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -281,6 +282,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create queued-delivery Session");

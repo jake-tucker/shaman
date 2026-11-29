@@ -112,6 +112,7 @@ async fn remote_preparation_retries_reuse_owning_servers_checkout_and_admission(
             skill_invocations: vec![],
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
     let (one, two) = tokio::join!(
         remote.create_session(create.clone()),

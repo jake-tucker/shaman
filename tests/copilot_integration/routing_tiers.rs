@@ -287,6 +287,7 @@ async fn begun_on(
                 path: home.workspace.path().to_owned(),
             },
             prompt: prompt("Begin"),
+            approval_posture: None,
         })
         .await
         .expect("a Selection naming a Routing Tier is no reason to refuse a Session")

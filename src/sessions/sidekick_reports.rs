@@ -1388,6 +1388,7 @@ mod tests {
                 path: workspace.to_owned(),
             },
             prompt: asking(text),
+            approval_posture: None,
         }
     }
 

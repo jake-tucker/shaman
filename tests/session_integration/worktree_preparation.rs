@@ -122,6 +122,7 @@ fn creation(preparation: &PreparedCheckout, text: &str) -> CreateSessionRequest 
             skill_invocations: vec![],
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

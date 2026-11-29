@@ -375,6 +375,7 @@ async fn a_turn_reaching_an_unavailable_claude_fails_with_the_condition_leading_
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

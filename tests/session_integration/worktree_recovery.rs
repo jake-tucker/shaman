@@ -105,6 +105,7 @@ async fn open(
                 path: path.to_owned(),
             },
             prompt: prompt("Original history"),
+            approval_posture: None,
         },
     )
     .await;
@@ -771,6 +772,7 @@ async fn promoting_a_queued_prompt_into_a_worktree_recreated_under_a_working_age
                 path: layout.linked.clone(),
             },
             prompt: prompt("Keep working"),
+            approval_posture: None,
         },
     )
     .await;

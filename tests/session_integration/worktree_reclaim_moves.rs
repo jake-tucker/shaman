@@ -378,6 +378,7 @@ async fn session_with_a_settled_native_subagent(
                 path: directory.to_owned(),
             },
             prompt: prompt("Delegate some of the work"),
+            approval_posture: None,
         },
     )
     .await;

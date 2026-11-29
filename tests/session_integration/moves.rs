@@ -175,6 +175,7 @@ impl IdleSession {
                     path: origin.clone(),
                 },
                 prompt: prompt("Begin where the work first was"),
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -1307,6 +1308,7 @@ async fn a_sidekicks_session_never_moves_nor_does_any_session_move_into_its_work
                 path: sidekick_workspace,
             },
             prompt: prompt("Tidy up my Sessions"),
+            approval_posture: None,
         })
         .await
         .expect("begin a Sidekick");

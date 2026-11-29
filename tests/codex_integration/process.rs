@@ -141,6 +141,7 @@ async fn installed_codex_launches_runs_one_text_turn_and_shuts_down() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create live Codex Session");
@@ -450,6 +451,7 @@ impl RecoveryFixture {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -643,6 +645,7 @@ async fn a_moved_sessions_next_turn_resumes_its_thread_in_the_new_directory() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

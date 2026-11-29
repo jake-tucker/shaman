@@ -123,6 +123,7 @@ async fn opened_session(client: &ManagedClient, workspace: &Path) -> SessionId {
                 path: workspace.to_owned(),
             },
             prompt: prompt("Begin"),
+            approval_posture: None,
         })
         .await
         .expect("create Session")

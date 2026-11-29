@@ -1133,6 +1133,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -2516,6 +2517,7 @@ impl RemoteApi {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .send()
             .await

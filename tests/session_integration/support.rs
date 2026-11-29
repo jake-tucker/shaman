@@ -315,6 +315,7 @@ async fn working_turn_hooked(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

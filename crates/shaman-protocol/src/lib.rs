@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 126;
+pub const PROTOCOL_VERSION: u32 = 127;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -105,6 +105,11 @@ pub const PROTOCOL_FLOOR: u32 = 117;
 /// Selection a Session begun with none would get. A Peer of a Server stating
 /// less is told nothing of it, which is not the Server saying none.
 pub const NEW_SESSION_AGENT_SELECTION_SINCE: u32 = 118;
+
+/// The protocol version since which a Server reads an Approval Posture on
+/// [`CreateSessionRequest`] and reports each Provider's Setting posture on
+/// [`ProviderModelCatalog`].
+pub const NEW_SESSION_APPROVAL_POSTURE_SINCE: u32 = 127;
 mod attachment;
 mod divided_usage;
 mod pair_back;
@@ -744,6 +749,13 @@ pub struct ProviderModelCatalog {
     pub display_name: String,
     pub models: Vec<ModelDescriptor>,
     pub status: ProviderCatalogStatus,
+    /// The Approval Posture this Server's Settings currently give for this
+    /// Provider, where the Provider has one. Carried on the catalog so a
+    /// Client looking at a Remote can show what its Setting would give
+    /// without reading any other of its Settings. Absent from a Server older
+    /// than this field, or for a Provider with no Approval Posture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_posture: Option<ApprovalPosture>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -7954,6 +7966,12 @@ pub struct CreateSessionRequest {
     /// refused. Absent, the Server chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// An Approval Posture to pin as this Session's override from its first
+    /// moment, before its Provider opens. Must belong to the Provider the
+    /// Session begins on and be one the Server knows; absent, the Session
+    /// begins following its Provider's Setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_posture: Option<ApprovalPosture>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

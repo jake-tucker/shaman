@@ -34,6 +34,7 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Session")
@@ -144,6 +145,7 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Session")

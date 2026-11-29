@@ -1120,6 +1120,7 @@ mod tests {
                     path: origin.to_owned(),
                 },
                 prompt: prompt(first),
+                approval_posture: None,
             })
             .expect("create the Session")
         else {

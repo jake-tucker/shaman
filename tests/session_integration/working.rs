@@ -44,6 +44,7 @@ fn creation(workspace: &std::path::Path, prompt: PromptId, text: &str) -> Create
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

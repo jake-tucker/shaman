@@ -437,6 +437,7 @@ async fn errand_is_read_over_the_api(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

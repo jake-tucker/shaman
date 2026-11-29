@@ -154,6 +154,7 @@ pub async fn opened_session_configured(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

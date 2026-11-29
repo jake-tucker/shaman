@@ -45,6 +45,7 @@ async fn authenticated_session_stream_starts_with_a_complete_revisioned_snapshot
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -147,6 +148,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -343,6 +345,7 @@ async fn active_session_stream_does_not_delay_graceful_server_shutdown() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

@@ -169,6 +169,7 @@ async fn merged_managed_branch_is_previewed_deleted_and_recovers_its_session_det
             agent_selection: None,
             execution_directory: prepared.preparation.destination.clone(),
             prompt: prompt("Keep this history after merged removal"),
+            approval_posture: None,
         },
     )
     .await;
@@ -328,6 +329,7 @@ async fn removal_waits_for_native_startup_and_force_cannot_remove_surviving_suba
                 path: layout.linked.clone(),
             },
             prompt: prompt("Working parent"),
+            approval_posture: None,
         },
     )
     .await;
@@ -751,6 +753,7 @@ async fn removal_retires_an_interrupted_admission_and_restart_keeps_its_prompt_c
             agent_selection: None,
             execution_directory: prepared.preparation.destination.clone(),
             prompt: initial_prompt.clone(),
+            approval_posture: None,
         })
         .send()
         .await

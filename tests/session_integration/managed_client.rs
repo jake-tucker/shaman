@@ -74,6 +74,7 @@ async fn managed_clients_can_reconnect_to_a_session_that_outlives_its_first_clie
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session through managed client");
@@ -156,6 +157,7 @@ async fn managed_client_can_discover_read_and_attach_to_a_known_session() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -241,6 +243,7 @@ async fn managed_clients_observe_durable_session_deletion() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -407,6 +410,7 @@ async fn managed_client_switching_away_does_not_interrupt_an_active_turn() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create first Session");
@@ -431,6 +435,7 @@ async fn managed_client_switching_away_does_not_interrupt_an_active_turn() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create second Session");
@@ -584,6 +589,7 @@ async fn two_clients_converge_on_one_session_without_observing_another_session()
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create shared Session");
@@ -601,6 +607,7 @@ async fn two_clients_converge_on_one_session_without_observing_another_session()
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create isolated Session");

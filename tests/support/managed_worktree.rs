@@ -62,6 +62,7 @@ pub fn creation(plan: &PreparedCheckout) -> CreateSessionRequest {
             skill_invocations: vec![],
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

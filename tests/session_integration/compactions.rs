@@ -1887,6 +1887,7 @@ async fn a_compaction_request_is_refused_while_a_prompt_waits_for_its_turn() {
                 attachments: Vec::new(),
             },
             session_id: None,
+            approval_posture: None,
         },
     )
     .await;

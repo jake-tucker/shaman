@@ -114,6 +114,7 @@ async fn choosing_existing_detached_worktree_starts_multiple_agents_at_root_and_
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             },
         )
         .await;

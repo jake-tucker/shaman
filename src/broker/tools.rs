@@ -1920,6 +1920,7 @@ mod tests {
                 display_name: "Codex".to_owned(),
                 models,
                 status,
+                approval_posture: None,
             }],
         }
     }

@@ -39,6 +39,7 @@ async fn the_latest_reported_lapse_of_the_sessions_conversation_becomes_its_laps
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

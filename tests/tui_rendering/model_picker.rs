@@ -50,6 +50,7 @@ fn provider_icons_decorate_agent_summaries_on_the_landing_and_in_sessions() {
                 display_name: display_name.to_owned(),
                 models: vec![model.clone()],
                 status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
             }],
         };
 
@@ -146,6 +147,7 @@ fn remote_session_names_follow_its_pushed_catalog_without_opening_models() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     }],
                 }),
             })
@@ -164,6 +166,7 @@ fn remote_session_names_follow_its_pushed_catalog_without_opening_models() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     }],
                 },
             )))
@@ -217,6 +220,7 @@ fn restored_selection_label_takes_the_name_its_catalog_gives_it() {
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -279,6 +283,7 @@ fn reselected_model_adopts_catalog_presentation_after_an_interval_without_an_age
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -358,6 +363,7 @@ fn model_picker_hands_off_to_ordered_options_and_applies_complete_landing_select
                     display_name: "Codex".to_owned(),
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -514,6 +520,7 @@ fn landing_model_picker_groups_sorts_focuses_and_searches_models() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("alpha"),
@@ -542,6 +549,7 @@ fn landing_model_picker_groups_sorts_focuses_and_searches_models() {
                             ),
                         ],
                         status: ProviderCatalogStatus::Refreshing,
+                        approval_posture: None,
                     },
                 ],
             },
@@ -630,6 +638,7 @@ fn open_model_picker_merges_refreshes_stably_and_isolates_provider_failures() {
                             ),
                         ],
                         status: ProviderCatalogStatus::Refreshing,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("broken"),
@@ -638,6 +647,7 @@ fn open_model_picker_merges_refreshes_stably_and_isolates_provider_failures() {
                         status: ProviderCatalogStatus::Failed {
                             message: "credentials expired".to_owned(),
                         },
+                        approval_posture: None,
                     },
                 ],
             },
@@ -675,6 +685,7 @@ fn open_model_picker_merges_refreshes_stably_and_isolates_provider_failures() {
                             ),
                         ],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("broken"),
@@ -683,6 +694,7 @@ fn open_model_picker_merges_refreshes_stably_and_isolates_provider_failures() {
                         status: ProviderCatalogStatus::Failed {
                             message: "credentials expired".to_owned(),
                         },
+                        approval_posture: None,
                     },
                 ],
             },
@@ -774,6 +786,7 @@ fn model_picker_refresh_failure_preserves_the_visible_selection() {
                         ),
                     ],
                     status: ProviderCatalogStatus::Refreshing,
+                    approval_posture: None,
                 }],
             },
         })
@@ -872,6 +885,7 @@ fn session_model_selection_is_provider_scoped_optimistic_and_rolls_back_locally(
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("codex"),
@@ -887,6 +901,7 @@ fn session_model_selection_is_provider_scoped_optimistic_and_rolls_back_locally(
                             new_model,
                         ],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                 ],
             },
@@ -1093,6 +1108,7 @@ fn landing_model_selection_and_new_session_inherit_complete_agent_selection() {
                     display_name: "codex".to_owned(),
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -1220,6 +1236,7 @@ fn open_model_picker_refocuses_on_an_authoritative_multi_client_update() {
                 ),
             ],
             status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
         }],
     };
     observer
@@ -1237,6 +1254,7 @@ fn open_model_picker_refocuses_on_an_authoritative_multi_client_update() {
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Refreshing,
+                    approval_posture: None,
                 }],
             },
         })
@@ -1341,6 +1359,7 @@ fn model_picker_shows_an_unavailable_provider_with_its_reason_and_refuses_select
                         message: "could not launch Codex app-server `codex`".to_owned(),
                         fix: "install the Codex CLI".to_owned(),
                     },
+                    approval_posture: None,
                 }],
             },
         })
@@ -1400,6 +1419,7 @@ fn model_picker_shows_an_unavailable_provider_with_its_reason_and_refuses_select
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -1457,6 +1477,7 @@ fn model_picker_draws_no_row_at_all_for_a_provider_the_user_turned_off() {
                         display_name: "codex".to_owned(),
                         models: Vec::new(),
                         status: ProviderCatalogStatus::Disabled,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("copilot"),
@@ -1467,6 +1488,7 @@ fn model_picker_draws_no_row_at_all_for_a_provider_the_user_turned_off() {
                             message: "could not launch the Copilot CLI".to_owned(),
                             fix: "install the Copilot CLI".to_owned(),
                         },
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("other"),
@@ -1479,6 +1501,7 @@ fn model_picker_draws_no_row_at_all_for_a_provider_the_user_turned_off() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                 ],
             },
@@ -1516,6 +1539,7 @@ fn model_picker_draws_no_row_at_all_for_a_provider_the_user_turned_off() {
                         ModelAvailability::Available,
                     )],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -1561,6 +1585,7 @@ fn model_picker_keeps_an_unavailable_provider_with_no_models_in_the_list() {
                             message: "could not launch Codex app-server `codex`".to_owned(),
                             fix: "install the Codex CLI".to_owned(),
                         },
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("other"),
@@ -1573,6 +1598,7 @@ fn model_picker_keeps_an_unavailable_provider_with_no_models_in_the_list() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                 ],
             },
@@ -1634,6 +1660,7 @@ fn model_picker_names_what_fixes_an_unavailable_provider_beneath_its_retry_row()
                             message: "sign in with the Claude Code CLI".to_owned(),
                             fix: "run `claude auth login`".to_owned(),
                         },
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("copilot"),
@@ -1646,6 +1673,7 @@ fn model_picker_names_what_fixes_an_unavailable_provider_beneath_its_retry_row()
                                 .to_owned(),
                             fix: format!("install the Copilot CLI from {INSTALL_PAGE}"),
                         },
+                        approval_posture: None,
                     },
                 ],
             },
@@ -1697,6 +1725,7 @@ fn picker_over_three_uninstalled_providers() -> Application {
             message: format!("could not launch `{provider}`"),
             fix,
         },
+        approval_posture: None,
     };
     application
         .handle_event(ApplicationEvent::ModelsListed {
@@ -1821,6 +1850,7 @@ fn model_picker_shows_provider_display_names_from_the_catalog() {
                             ModelAvailability::Available,
                         )],
                         status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
                     },
                     ProviderModelCatalog {
                         provider: ProviderId::new("copilot"),
@@ -1831,6 +1861,7 @@ fn model_picker_shows_provider_display_names_from_the_catalog() {
                             message: "run `copilot` to sign in".to_owned(),
                             fix: "run `copilot login`".to_owned(),
                         },
+                        approval_posture: None,
                     },
                 ],
             },
@@ -1922,6 +1953,7 @@ fn open_on_thirty_models() -> Application {
                         })
                         .collect(),
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -2104,6 +2136,7 @@ fn detailed_catalog() -> ModelCatalog {
         display_name: id.to_owned(),
         models,
         status: ProviderCatalogStatus::Fresh,
+        approval_posture: None,
     };
     ModelCatalog {
         providers: vec![

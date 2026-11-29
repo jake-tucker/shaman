@@ -5,8 +5,8 @@ use tokio::sync::watch;
 
 use crate::{
     protocol::{
-        AgentSelection, AgentSelectionMaterializationError, ModelAvailability, ModelCatalog,
-        ModelDescriptor, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
+        AgentSelection, AgentSelectionMaterializationError, ApprovalPosture, ModelAvailability,
+        ModelCatalog, ModelDescriptor, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
         ProviderModelCatalog, ProviderUnavailability, SessionTimestamp, SettingsSnapshot,
     },
     provider::{ProviderError, ProviderRuntime, validate_models},
@@ -226,7 +226,8 @@ impl ModelCatalogService {
     /// would come back as a Provider with no Models until something asked
     /// again. A change of a Setting a Provider's catalog depends on discovers it
     /// again too, taking away at once whatever the Setting no longer lets it
-    /// offer.
+    /// offer. A change to a Provider's Approval Posture Setting republishes the
+    /// catalog without re-discovering its Models.
     fn refresh_providers_as_they_are_enabled(
         &self,
         mut settings: watch::Receiver<SettingsSnapshot>,
@@ -243,13 +244,19 @@ impl ModelCatalogService {
                 .iter()
                 .map(ProviderCatalog::catalog_settings_fingerprint)
                 .collect::<Vec<_>>();
+            let mut was_posture = service
+                .providers
+                .iter()
+                .map(ProviderCatalog::approval_posture)
+                .collect::<Vec<_>>();
             while settings.changed().await.is_ok() {
                 let mut turned = false;
-                for ((catalog, was_enabled), was_under) in service
+                for (((catalog, was_enabled), was_under), was_posture) in service
                     .providers
                     .iter()
                     .zip(was_enabled.iter_mut())
                     .zip(was_under.iter_mut())
+                    .zip(was_posture.iter_mut())
                 {
                     let is_enabled = catalog.is_enabled();
                     if is_enabled && !*was_enabled {
@@ -263,6 +270,11 @@ impl ModelCatalogService {
                         turned = true;
                     }
                     *was_under = is_under;
+                    let is_posture = catalog.approval_posture();
+                    if is_posture != *was_posture {
+                        turned = true;
+                    }
+                    *was_posture = is_posture;
                 }
                 if turned {
                     service.changes.send_modify(|changes| *changes += 1);
@@ -433,6 +445,12 @@ impl ProviderCatalog {
             .catalog_settings_fingerprint(&self.settings.borrow().settings)
     }
 
+    /// The Approval Posture this Server's Settings currently give for this
+    /// Provider, where the Provider has one.
+    fn approval_posture(&self) -> Option<ApprovalPosture> {
+        ApprovalPosture::for_provider(&self.provider, &self.settings.borrow().settings)
+    }
+
     /// `models` as the Settings in force let this Provider offer them.
     fn offered(&self, models: Vec<ModelDescriptor>) -> Vec<ModelDescriptor> {
         self.runtime
@@ -470,6 +488,7 @@ impl ProviderCatalog {
             display_name: self.display_name.clone(),
             models: Vec::new(),
             status: ProviderCatalogStatus::Disabled,
+            approval_posture: self.approval_posture(),
         }
     }
 
@@ -720,6 +739,7 @@ impl ProviderCatalog {
             display_name: self.display_name.clone(),
             models: state.models.clone().unwrap_or_default(),
             status,
+            approval_posture: self.approval_posture(),
         }
     }
 }

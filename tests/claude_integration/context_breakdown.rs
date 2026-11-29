@@ -92,6 +92,7 @@ impl Session {
                     attachments: Vec::new(),
                 },
                 session_id: None,
+                approval_posture: None,
             })
             .await
             .unwrap();

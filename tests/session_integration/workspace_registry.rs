@@ -45,6 +45,7 @@ pub(super) fn quiet_request(directory: &Path, prompt: &str) -> CreateSessionRequ
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

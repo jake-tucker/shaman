@@ -1338,6 +1338,7 @@ async fn remote_proxy_creates_prompts_and_streams_a_session_on_the_serving_serve
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1552,6 +1553,7 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
                 skill_invocations: Vec::new(),
                 attachments: vec![binding.clone()],
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1629,6 +1631,7 @@ async fn disabling_serving_ends_a_live_peer_stream_without_disturbing_local_clie
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session on the Serving Server");
@@ -1901,6 +1904,7 @@ async fn outlook_client_runs_session_commands_and_streams_against_its_remote() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session on the Remote");
@@ -2019,6 +2023,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session on the Remote");
@@ -2368,6 +2373,7 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session while the other Remote recovers");
@@ -2655,6 +2661,7 @@ async fn revocation_stops_retries_when_a_remote_session_is_the_only_interest() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Remote Session");
@@ -2717,6 +2724,7 @@ async fn a_remote_session_as_the_only_interest_recovers_with_the_injected_backof
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Remote Session");
@@ -2828,6 +2836,7 @@ async fn outlook_client_resolves_workspace_paths_on_its_remote() {
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -2918,6 +2927,7 @@ async fn a_remote_workspace_s_description_is_set_at_its_origin() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session on the Remote");
@@ -5536,6 +5546,7 @@ async fn a_database_from_before_descriptions_keeps_its_workspaces_and_their_icon
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -6676,6 +6687,7 @@ async fn the_subagent_tree_streams_through_a_remote_outlook() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Session on the Remote");

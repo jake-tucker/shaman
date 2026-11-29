@@ -120,6 +120,7 @@ async fn a_server_whose_state_directory_is_removed_stops_and_shuts_its_providers
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

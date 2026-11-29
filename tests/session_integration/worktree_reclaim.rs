@@ -1656,6 +1656,7 @@ async fn a_working_subagent_refuses_delete_before_eager_reclaim_or_provider_shut
                 path: layout.managed.clone(),
             },
             prompt: prompt("Keep the child alive"),
+            approval_posture: None,
         },
     )
     .await;
@@ -1791,6 +1792,7 @@ async fn startup_discovers_and_reclaims_a_prepared_worktree_after_its_last_sessi
             agent_selection: None,
             execution_directory: prepared.preparation.destination,
             prompt: prompt("Finish and delete this managed Session"),
+            approval_posture: None,
         },
     )
     .await;
@@ -2707,6 +2709,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
             agent_selection: None,
             execution_directory: prepared.preparation.destination.clone(),
             prompt: withheld.clone(),
+            approval_posture: None,
         })
         .send()
         .await
@@ -3090,6 +3093,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
             agent_selection: None,
             execution_directory: prepared.preparation.destination.clone(),
             prompt: withheld.clone(),
+            approval_posture: None,
         })
         .send()
         .await

@@ -450,6 +450,7 @@ async fn every_client_draws_the_same_rows_from_the_snapshot_even_after_a_restart
                     bound(&tall, text, "[Image 2]"),
                 ],
             },
+            approval_posture: None,
         })
         .await
         .expect("create the session")

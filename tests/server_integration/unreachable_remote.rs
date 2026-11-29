@@ -234,6 +234,7 @@ async fn create_remote_session(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session on Serving Server")

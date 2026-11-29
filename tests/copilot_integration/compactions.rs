@@ -3365,6 +3365,7 @@ async fn a_scheduled_compaction_is_copilots_manual_compact_asked_ahead_of_its_re
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

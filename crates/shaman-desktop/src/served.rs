@@ -175,6 +175,7 @@ impl TestServer {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("begin a Session")

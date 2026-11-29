@@ -45,6 +45,7 @@ async fn ephemeral_context_is_live_independent_replaceable_and_durable() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -180,6 +181,7 @@ async fn context_tracks_a_continuation_and_its_post_idle_snapshot() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -292,6 +294,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

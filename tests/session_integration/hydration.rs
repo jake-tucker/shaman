@@ -41,6 +41,7 @@ impl History {
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
+                    approval_posture: None,
                 },
             )
             .await;
@@ -276,6 +277,7 @@ async fn prompt_identity_in_an_unopened_session_cannot_be_reused_by_creation_or_
             agent_selection: None,
             execution_directory: owner.session.execution_directory.clone(),
             prompt: collision.clone(),
+            approval_posture: None,
         })
         .send()
         .await

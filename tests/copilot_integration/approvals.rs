@@ -132,6 +132,7 @@ async fn the_next_turn_adopts_the_sessions_current_permission_posture() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

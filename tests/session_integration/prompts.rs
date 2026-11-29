@@ -54,6 +54,7 @@ async fn authenticated_creation_returns_pending_before_async_provider_failure() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -137,6 +138,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
 
     let first = client
@@ -183,6 +185,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
         CreateSessionRequest {
             session_id: None,
@@ -192,6 +195,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
                 path: other_workspace.path().to_owned(),
             },
             prompt: request.prompt.clone(),
+            approval_posture: None,
         },
     ] {
         let response = client
@@ -263,6 +267,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -506,6 +511,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -815,6 +821,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -1109,6 +1116,7 @@ async fn consecutive_prompt_admissions_and_failures_do_not_collapse_revisions() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1226,6 +1234,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1248,6 +1257,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1278,6 +1288,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await

@@ -219,6 +219,7 @@ async fn codex_skill_changes_force_refresh_server_authority() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Codex Session");
@@ -347,6 +348,7 @@ async fn codex_delivers_ordered_distinct_skills_with_visible_skill_only_transcri
                 skill_invocations: invocations.clone(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Codex Skill Session");
@@ -457,6 +459,7 @@ async fn codex_preserves_skill_bindings_through_queue_and_steer_delivery() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create active Codex Session");
@@ -679,6 +682,7 @@ async fn codex_receives_attachments_as_data_url_images_after_the_text_on_start_a
                     bound(&screenshot, initial_text, "[Image 1]"),
                 ],
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Codex Session with two images");
@@ -845,6 +849,7 @@ async fn codex_does_not_retry_rejected_structured_skills_as_plain_text() {
                 skill_invocations: invocations.clone(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create rejected Codex Skill Session");

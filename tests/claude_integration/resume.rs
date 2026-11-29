@@ -581,6 +581,7 @@ async fn an_evicted_session_stops_its_claude_and_resumes_under_the_settings_in_f
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

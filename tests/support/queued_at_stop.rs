@@ -131,6 +131,7 @@ pub async fn working_session(
                 path: workspace.to_owned(),
             },
             prompt: prompt(&format!("A the Prompt whose Turn works {HOLD}")),
+            approval_posture: None,
         })
         .send()
         .await

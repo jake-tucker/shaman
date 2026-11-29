@@ -147,6 +147,7 @@ async fn every_provider_revalidates_queued_skills_before_native_delivery() {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create active Session");
@@ -341,6 +342,7 @@ async fn every_provider_revalidates_initial_skills_after_session_startup() {
                     skill_invocations: vec![invocation.clone()],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("admit initial Skill Prompt");
@@ -465,6 +467,7 @@ async fn steer_capable_providers_revalidate_skills_before_native_delivery() {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");
@@ -636,6 +639,7 @@ async fn cancelled_validation_leaves_the_following_prompt_deliverable(replace_sk
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create active Session");
@@ -887,6 +891,7 @@ async fn cached_catalog_invalidation_is_failure_isolated_and_pushed_to_every_cli
                     span: TextSpan { start: 0, end: 7 },
                 }],
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1205,6 +1210,7 @@ async fn server_lists_and_admits_only_the_current_workspace_skill() {
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1255,6 +1261,7 @@ async fn server_lists_and_admits_only_the_current_workspace_skill() {
                     span: TextSpan { start: 0, end: 6 },
                 }],
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1369,6 +1376,7 @@ async fn disabled_providers_are_not_discovered_and_native_discovery_errors_are_r
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .send()
         .await
@@ -1457,6 +1465,7 @@ async fn steer_skill_prompt_on_idle_session_starts_as_a_queued_delivery() {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session");

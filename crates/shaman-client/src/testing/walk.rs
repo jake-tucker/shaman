@@ -237,6 +237,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             execution_directory: directory,
             prompt: prompt.clone(),
             session_id: None,
+            approval_posture: None,
         }).await,
         "admit_prompt" => commands.admit_prompt(session, AdmitPromptRequest {
             prompt,

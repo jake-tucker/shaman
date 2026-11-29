@@ -282,6 +282,7 @@ impl BrokerTools {
                     agent_selection: Some(selection),
                     execution_directory,
                     prompt,
+                    approval_posture: None,
                 },
                 Some(author),
             )
@@ -353,6 +354,7 @@ impl BrokerTools {
                 agent_selection: Some(selection),
                 execution_directory: source,
                 prompt,
+                approval_posture: None,
             },
             creating: false,
             preparation_named: named,
@@ -970,6 +972,7 @@ mod tests {
                 options: Vec::new(),
                 details: Default::default(),
             }],
+            approval_posture: None,
         };
         let catalog = ModelCatalog {
             providers: vec![
@@ -1054,6 +1057,7 @@ mod tests {
                     options: Vec::new(),
                     details: Default::default(),
                 }],
+                approval_posture: None,
             }],
         };
         assert_eq!(

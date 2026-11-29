@@ -4447,6 +4447,7 @@ fn warm_model_catalog(application: &mut Application) {
                     display_name: "codex".to_owned(),
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })

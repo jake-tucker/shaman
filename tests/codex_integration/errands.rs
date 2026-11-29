@@ -172,6 +172,7 @@ async fn create_session(client: &ManagedClient, workspace: &std::path::Path) -> 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session")
@@ -360,6 +361,7 @@ async fn a_bound_skill_marker_is_plain_text_in_a_codex_title_errand() {
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Codex Skill Session");

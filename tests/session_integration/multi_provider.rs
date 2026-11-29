@@ -41,6 +41,7 @@ fn create_session_request(
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 
@@ -311,6 +312,7 @@ async fn a_fresh_landing_defaults_to_the_first_provider_in_the_built_in_order() 
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;
@@ -498,6 +500,7 @@ async fn a_stale_landing_selection_on_an_unhosted_provider_yields_to_the_built_i
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;
@@ -553,6 +556,7 @@ async fn the_landing_default_falls_to_the_next_provider_when_the_first_has_no_ca
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;
@@ -751,6 +755,7 @@ async fn a_fresh_landing_default_skips_an_unavailable_provider() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;

@@ -87,6 +87,7 @@ impl RestartedSession {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create original Session");
@@ -433,6 +434,7 @@ async fn a_moved_sessions_next_turn_resumes_its_copilot_session_in_the_new_direc
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

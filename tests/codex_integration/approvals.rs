@@ -159,6 +159,7 @@ async fn an_existing_thread_receives_the_current_policy_and_sandbox_on_every_tur
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap()
@@ -271,6 +272,7 @@ async fn native_approvals_preserve_subjects_callback_identity_decisions_and_inte
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap()
@@ -489,6 +491,7 @@ async fn immediate_native_completion_waits_for_definitive_decision_history() {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .unwrap()
@@ -578,6 +581,7 @@ async fn permission_interrupt_rejection_and_timeout_remain_visible_after_deliver
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .unwrap()

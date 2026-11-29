@@ -55,6 +55,7 @@ fn begun(store: &SessionStore, workspace: &std::path::Path) -> (SessionId, TurnI
                 path: workspace.to_owned(),
             },
             prompt: asking("A begins the Session"),
+            approval_posture: None,
         })
         .unwrap()
     else {
@@ -1419,6 +1420,7 @@ async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_ahead_of_an_older_
                 path: workspace.clone(),
             },
             prompt: asking("A begins the Session"),
+            approval_posture: None,
         })
         .unwrap()
     else {

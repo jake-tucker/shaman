@@ -532,6 +532,7 @@ impl Provisional {
             },
             prompt: self.prompt.clone(),
             session_id: Some(self.session_id),
+            approval_posture: None,
         }
     }
 

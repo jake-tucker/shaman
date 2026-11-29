@@ -620,6 +620,7 @@ mod tests {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .expect("create Session");
         let crate::sessions::StoreOutcome::Created(snapshot) = created else {
@@ -687,6 +688,7 @@ mod tests {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .expect("create Session");
         let crate::sessions::StoreOutcome::Created(snapshot) = created else {

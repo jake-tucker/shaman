@@ -178,6 +178,7 @@ fn a_wrapped_fix_in_the_model_picker_copies_as_one_unbroken_line() {
                         message: "could not launch `copilot`".to_owned(),
                         fix: format!("install the Copilot CLI from {INSTALL_PAGE}"),
                     },
+                    approval_posture: None,
                 }],
             },
         })
@@ -258,6 +259,7 @@ fn a_wrapped_advisory_in_the_model_details_pane_copies_as_written_without_the_li
                     display_name: "Copilot".to_owned(),
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })
@@ -345,6 +347,7 @@ fn model_options_copy_multiple_painted_rows_and_manual_copy_clears_the_highlight
                     display_name: "Codex".into(),
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
                 }],
             },
         })

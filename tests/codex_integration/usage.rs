@@ -417,6 +417,7 @@ async fn metered_session_with_pricing(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

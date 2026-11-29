@@ -216,6 +216,7 @@ async fn unknown_server_request_gets_method_not_found_without_corrupting_respons
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -299,6 +300,7 @@ async fn unsupported_elicitation_and_dynamic_tools_are_rejected_without_ending_t
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .unwrap();
@@ -464,6 +466,7 @@ async fn assert_provider_failure(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session before Provider startup settles");

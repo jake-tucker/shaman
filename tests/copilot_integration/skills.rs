@@ -418,6 +418,7 @@ async fn copilot_invokes_one_skill_with_the_full_marker_free_input_and_sends_onl
                     skill_invocations: vec![invocation.clone()],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Copilot Skill Session");
@@ -496,6 +497,7 @@ async fn copilot_expands_queued_and_steer_skills_before_using_each_native_delive
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create active Copilot Session");
@@ -685,6 +687,7 @@ async fn copilot_sends_attachments_as_named_blobs_on_the_initial_send_and_immedi
                     bound(&screenshot, initial_text, "[Image 1]"),
                 ],
             },
+            approval_posture: None,
         })
         .await
         .expect("create a Copilot Session with two images");
@@ -836,6 +839,7 @@ async fn unavailable_experimental_commands_make_skills_actionably_unavailable_wi
                     span: TextSpan { start: 0, end: 7 },
                 }],
             },
+            approval_posture: None,
         })
         .await;
     assert!(rejected.is_err(), "unavailable Skills cannot be admitted");
@@ -861,6 +865,7 @@ async fn unavailable_experimental_commands_make_skills_actionably_unavailable_wi
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("ordinary Copilot use remains available");
@@ -916,6 +921,7 @@ async fn a_failed_native_skill_invocation_fails_without_sending_literal_marker_t
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("admit Copilot Skill Prompt before the native race");
@@ -994,6 +1000,7 @@ async fn copilot_rejects_two_distinct_skills_before_opening_or_invoking_a_user_s
                     },
                 ],
             },
+            approval_posture: None,
         })
         .await;
     assert!(
@@ -1063,6 +1070,7 @@ async fn native_skill_changes_refresh_identity_and_nonsteer_commands_do_not_adve
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Copilot Session");

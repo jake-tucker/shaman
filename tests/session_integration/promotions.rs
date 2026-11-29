@@ -376,6 +376,7 @@ async fn a_prompt_already_owed_a_turn_promoted_with_no_turn_begins_exactly_one()
                 path: workspace.path().to_owned(),
             },
             prompt: prompt("A while the Provider starts"),
+            approval_posture: None,
         },
     )
     .await;
@@ -551,6 +552,7 @@ async fn a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one() {
                 path: workspace.path().to_owned(),
             },
             prompt: prompt("Retry me"),
+            approval_posture: None,
         },
     )
     .await;
@@ -662,6 +664,7 @@ async fn a_prompt_owed_a_turn_promoted_under_a_working_turn_steers_it() {
                 path: workspace.path().to_owned(),
             },
             prompt: prompt("E begins the working Turn"),
+            approval_posture: None,
         },
     )
     .await;

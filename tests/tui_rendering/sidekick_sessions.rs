@@ -1570,6 +1570,7 @@ fn catalog(sonnet: &str, gpt: &str) -> ModelCatalog {
             ModelAvailability::Available,
         )],
         status: ProviderCatalogStatus::Fresh,
+        approval_posture: None,
     };
     ModelCatalog {
         providers: vec![

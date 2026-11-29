@@ -1,5 +1,5 @@
 {
-  "protocol_version": 126,
+  "protocol_version": 127,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -3273,6 +3273,16 @@
             "null"
           ],
           "format": "uuid"
+        },
+        "approval_posture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6000,6 +6010,16 @@
         },
         "status": {
           "$ref": "#/$defs/ProviderCatalogStatus"
+        },
+        "approval_posture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

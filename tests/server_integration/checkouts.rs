@@ -43,6 +43,7 @@ async fn create(client: &OutlookClient, path: &Path) -> SessionId {
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap()
@@ -478,6 +479,7 @@ async fn checkout_observation_is_shared_and_stops_when_catalog_interest_ends() {
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .send()
             .await
@@ -649,6 +651,7 @@ async fn discovery_persists_branch_and_detached_recovery_before_any_catalog_inte
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .send()
             .await

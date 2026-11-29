@@ -111,6 +111,7 @@ pub async fn begin_sidekick(client: &ManagedClient) -> SessionId {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Sidekick's Session")

@@ -1226,6 +1226,7 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

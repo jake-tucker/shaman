@@ -3200,6 +3200,7 @@ fn initial_session_command_round_trips_through_json() {
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
     let expected = json!({
         "preparation_id": null,
@@ -4385,6 +4386,7 @@ fn a_request_from_a_newer_peer_is_read_past_every_field_it_adds() {
             }],
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
     let sent = as_a_newer_side_sends(serde_json::to_value(&command).expect("encode command"));
 
@@ -4427,5 +4429,89 @@ fn an_unreachable_reason_a_newer_server_added_reads_as_none_and_keeps_its_error(
             message: "The Remote could not be reached".to_owned(),
             unreachable: None,
         }
+    );
+}
+
+#[test]
+fn create_session_request_approval_posture_is_optional_on_the_wire() {
+    use shaman::protocol::{ApprovalPosture, ClaudePermissionMode};
+
+    let without_posture = CreateSessionRequest {
+        session_id: None,
+        preparation_id: None,
+        agent_selection: None,
+        execution_directory: shaman::protocol::ExecutionDirectory {
+            path: PathBuf::from("/work/shaman"),
+        },
+        prompt: InitialPrompt {
+            id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
+            text: "Hello".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: None,
+    };
+    let encoded = serde_json::to_value(&without_posture).expect("encode without posture");
+    assert!(
+        encoded.get("approval_posture").is_none(),
+        "an omitted posture is left off the wire for older servers"
+    );
+    assert_eq!(
+        serde_json::from_value::<CreateSessionRequest>(encoded)
+            .expect("decode older peer request without approval_posture"),
+        without_posture
+    );
+
+    let with_posture = CreateSessionRequest {
+        approval_posture: Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::BypassPermissions,
+        }),
+        ..without_posture
+    };
+    let encoded_with = serde_json::to_value(&with_posture).expect("encode with posture");
+    assert_eq!(
+        encoded_with["approval_posture"],
+        json!({ "provider": "claude", "permission_mode": "bypassPermissions" })
+    );
+    assert_eq!(
+        serde_json::from_value::<CreateSessionRequest>(encoded_with).expect("decode with posture"),
+        with_posture
+    );
+}
+
+#[test]
+fn provider_model_catalog_approval_posture_is_optional_on_the_wire() {
+    use shaman::protocol::{
+        ApprovalPosture, CodexApprovalPolicy, CodexSandboxMode, ProviderCatalogStatus,
+        ProviderModelCatalog,
+    };
+
+    let without_posture = ProviderModelCatalog {
+        provider: ProviderId::new("codex"),
+        display_name: "Codex".to_owned(),
+        models: Vec::new(),
+        status: ProviderCatalogStatus::Fresh,
+        approval_posture: None,
+    };
+    let encoded = serde_json::to_value(&without_posture).expect("encode catalog without posture");
+    assert!(encoded.get("approval_posture").is_none());
+    assert_eq!(
+        serde_json::from_value::<ProviderModelCatalog>(encoded)
+            .expect("decode older server catalog without approval_posture"),
+        without_posture
+    );
+
+    let with_posture = ProviderModelCatalog {
+        approval_posture: Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::DangerFullAccess,
+        }),
+        ..without_posture
+    };
+    let encoded_with = serde_json::to_value(&with_posture).expect("encode catalog with posture");
+    assert_eq!(
+        serde_json::from_value::<ProviderModelCatalog>(encoded_with)
+            .expect("decode catalog with posture"),
+        with_posture
     );
 }

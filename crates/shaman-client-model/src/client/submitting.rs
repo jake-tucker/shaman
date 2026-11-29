@@ -340,6 +340,7 @@ impl ClientModel {
                 agent_selection: self.landing_agent_selection().cloned(),
                 execution_directory: prepared.destination,
                 prompt,
+                approval_posture: None,
             });
             return ClientTransition::CreateSession { attempt, request };
         }
@@ -378,6 +379,7 @@ impl ClientModel {
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
+            approval_posture: None,
         });
         ClientTransition::CreateSession { attempt, request }
     }
@@ -445,6 +447,7 @@ impl ClientModel {
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: destination,
             prompt,
+            approval_posture: None,
         });
         (ClientTransition::CreateSession { attempt, request }, None)
     }

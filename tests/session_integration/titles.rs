@@ -45,6 +45,7 @@ fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionReq
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 
@@ -698,6 +699,7 @@ async fn a_session_with_no_agent_selection_asks_for_no_errand_at_all() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -1094,6 +1096,7 @@ async fn a_pinned_selection_titles_a_session_that_has_selected_no_provider() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

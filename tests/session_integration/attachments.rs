@@ -118,6 +118,7 @@ fn creation(
             skill_invocations: Vec::new(),
             attachments,
         },
+        approval_posture: None,
     }
 }
 

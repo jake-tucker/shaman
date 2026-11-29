@@ -527,6 +527,7 @@ async fn a_derived_title_retitles_the_top_level_entry() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         },
     )
     .await;

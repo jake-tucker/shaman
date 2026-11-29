@@ -518,6 +518,7 @@ impl Live {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create the Claude Session");

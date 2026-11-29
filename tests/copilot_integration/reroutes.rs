@@ -132,6 +132,7 @@ async fn read_across_a_restart(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

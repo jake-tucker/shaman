@@ -32,6 +32,7 @@ fn create_request(workspace: &std::path::Path) -> CreateSessionRequest {
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     }
 }
 

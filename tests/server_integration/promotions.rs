@@ -55,6 +55,7 @@ async fn a_prompt_promoted_in_a_remotes_session_steers_its_working_turn_at_once(
                 path: workspace.path().to_owned(),
             },
             prompt: prompt("Keep working"),
+            approval_posture: None,
         })
         .await
         .expect("create the Session")
@@ -196,6 +197,7 @@ async fn a_promotion_a_remote_refuses_as_its_admission_would_reaches_the_peer_as
                 path: linked.clone(),
             },
             prompt: prompt("Keep working"),
+            approval_posture: None,
         })
         .await
         .expect("create the Session")

@@ -283,6 +283,7 @@ async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_fai
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect_err("reject an incomplete advertised Agent Selection");
@@ -302,6 +303,7 @@ async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_fai
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session from cached advertised defaults");
@@ -463,6 +465,7 @@ async fn selected_model_is_lowered_to_codex_and_effective_model_is_projected_bac
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Codex Session");
@@ -577,6 +580,7 @@ async fn codex_materializes_thread_options_and_handles_native_omission_and_clear
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create default Codex Session");
@@ -701,6 +705,7 @@ async fn codex_adapter_distinguishes_explicit_option_defaults_from_native_omissi
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session with explicit defaults");
@@ -738,6 +743,7 @@ async fn codex_adapter_distinguishes_explicit_option_defaults_from_native_omissi
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session without advertised options");
@@ -812,6 +818,7 @@ async fn codex_lowers_every_advertised_effort_and_tier_combination_independently
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
+                    approval_posture: None,
                 })
                 .await
                 .expect("create Session for an advertised option combination");
@@ -889,6 +896,7 @@ async fn codex_model_rejection_never_falls_back_and_restores_the_prompt() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Codex Session");
@@ -989,6 +997,7 @@ async fn codex_option_rejection_never_falls_back_and_restores_the_prompt() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Codex Session");
@@ -1081,6 +1090,7 @@ async fn generic_codex_turn_rejection_does_not_mark_the_model_unavailable() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create selected Codex Session");

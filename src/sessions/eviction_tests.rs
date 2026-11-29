@@ -64,6 +64,7 @@ fn working(store: &SessionStore, workspace: &Path) -> (SessionId, TurnId) {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .unwrap()
     else {
@@ -542,6 +543,7 @@ async fn retrying_a_creation_after_its_tree_was_evicted_finds_the_session_it_mad
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
     let StoreOutcome::Created(created) = store.create(request.clone()).unwrap() else {
         panic!("a fresh Prompt creates a Session");
@@ -799,6 +801,7 @@ async fn prices_answered_while_a_tree_stood_evicted_are_taken_for_its_next_read_
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .unwrap()
     else {

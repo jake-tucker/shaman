@@ -89,6 +89,7 @@ async fn titled_session_with_timings(
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");

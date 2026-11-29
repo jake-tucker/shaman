@@ -51,6 +51,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -197,6 +198,7 @@ async fn an_unpinned_active_session_adopts_server_posture_without_losing_its_del
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -286,6 +288,7 @@ async fn a_late_settings_batch_ack_cannot_restore_a_delay_after_the_next_turn_ap
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
+        approval_posture: None,
     };
     let first = turn_client.create_session(create("first")).await.unwrap();
     let mut first_native = provider.next_start().await.succeed(AgentIdentity {
@@ -429,6 +432,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -605,6 +609,7 @@ async fn an_override_for_another_provider_is_rejected() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -661,6 +666,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -744,6 +750,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();
@@ -904,6 +911,7 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .unwrap();

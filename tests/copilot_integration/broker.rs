@@ -96,6 +96,7 @@ async fn created_then_resumed(channel: &'static str, document: &str) -> CreatedT
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -290,6 +291,7 @@ async fn session_created_in(channel: &str, sidekick: bool) -> (Value, Vec<String
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create Session");
@@ -733,6 +735,7 @@ async fn a_sidekick_report_leaves_as_an_immediate_session_send_waking_the_idle_s
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
+            approval_posture: None,
         })
         .await
         .expect("create the Sidekick's Session")

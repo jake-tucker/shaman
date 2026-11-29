@@ -1082,6 +1082,7 @@ fn killing_the_server_under_an_open_session_recovers_and_stays_in_it() {
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session on Server #1")
@@ -1594,6 +1595,7 @@ printf '%s' "$mark"
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
+                approval_posture: None,
             })
             .await
             .expect("create Session on Server #1")
