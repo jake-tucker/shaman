@@ -19,8 +19,10 @@ use crate::copilot_integration::support::{
     ScriptedCopilot, abort_arm, conversation_arms, resume_session_arm, send_arm, skills_reload_arm,
 };
 use crate::support::{
-    queued_at_stop::{marked, process::ProcessHost},
-    waiting_steer::{Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it},
+    queued_at_stop::process::ProcessHost,
+    waiting_steer::{
+        Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
+    },
 };
 
 /// What Copilot does with a `session.send`. A steer, sent `immediate`, is

@@ -13,8 +13,10 @@
 
 use crate::codex_integration::support::ScriptedCodex;
 use crate::support::{
-    queued_at_stop::{marked, process::ProcessHost},
-    waiting_steer::{Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it},
+    queued_at_stop::process::ProcessHost,
+    waiting_steer::{
+        Case, a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it, marked,
+    },
 };
 
 /// A Codex that begins every Turn it is asked for, holding its answer to a

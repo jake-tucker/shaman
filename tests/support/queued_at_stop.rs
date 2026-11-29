@@ -42,19 +42,12 @@ pub const UNANSWERED: &str = "STEER-UNANSWERED";
 pub const RELEASE: &str = "RELEASE-THIS-TURN";
 
 /// `script` with the marks the Agent looks for written in place of
-/// `__HOLD__`, `__UNANSWERED__` and `__RELEASE__`, and those of
-/// [`crate::support::waiting_steer`]: `__REFUSE_FIRST__`, `__REFUSE__`,
-/// `__CRASH__` and `__STALL__`.
+/// `__HOLD__`, `__UNANSWERED__` and `__RELEASE__`.
 pub fn marked(script: &str) -> String {
-    use crate::support::waiting_steer::{CRASH, REFUSE, REFUSE_FIRST, STALL};
     script
         .replace("__HOLD__", HOLD)
         .replace("__UNANSWERED__", UNANSWERED)
         .replace("__RELEASE__", RELEASE)
-        .replace("__REFUSE_FIRST__", REFUSE_FIRST)
-        .replace("__REFUSE__", REFUSE)
-        .replace("__CRASH__", CRASH)
-        .replace("__STALL__", STALL)
 }
 
 /// The Prompts queued behind the working Turn, the second carrying a picture.

@@ -10,8 +10,9 @@
 //!
 //! The Host, the held Turn and the Agent's log are
 //! [`crate::support::queued_at_stop`]'s, and a suite scripts its Agent
-//! through that support's `marked`, as [`crate::support::promoted_prompt`]'s
-//! does: to hold open the Turn of a Prompt carrying `HOLD`, to complete every
+//! through this support's [`marked`], which writes that support's marks as
+//! [`crate::support::promoted_prompt`]'s suites have them and this one's
+//! besides: to hold open the Turn of a Prompt carrying `HOLD`, to complete every
 //! other Turn at once, to take every steer it is sent and keep its Turn
 //! working, to complete the Turn a steer carrying `RELEASE` reaches, to end
 //! the Turn it is asked to interrupt, and to leave unanswered a steer
@@ -54,6 +55,29 @@ pub const CRASH: &str = "LOSE-THE-CONNECTION";
 
 /// What a scripted Agent finds in a Turn's start it holds its answer to.
 pub const STALL: &str = "STALL-THIS-START";
+
+/// `script` with every mark the Agent looks for written in place: those of
+/// [`crate::support::queued_at_stop::marked`], and `__REFUSE_FIRST__`,
+/// `__REFUSE__`, `__CRASH__` and `__STALL__`.
+pub fn marked(script: &str) -> String {
+    crate::support::queued_at_stop::marked(script)
+        .replace("__REFUSE_FIRST__", REFUSE_FIRST)
+        .replace("__REFUSE__", REFUSE)
+        .replace("__CRASH__", CRASH)
+        .replace("__STALL__", STALL)
+}
+
+/// Waits until the Agent whose log is `agent_log` has been sent `text`,
+/// saying `what` if it never is.
+async fn sent_by_now(agent_log: &Path, text: &str, what: &str) {
+    timeout(PROGRESS_DEADLINE, async {
+        while !sent(agent_log, text) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
 
 /// The cases, each a few steps a reader takes while the first Turn works.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,13 +337,7 @@ pub async fn a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it(
 
             let u_text = format!("U the Agent is being asked about {UNANSWERED}");
             let u = reader.send(&u_text, PromptDelivery::Steer).await;
-            timeout(PROGRESS_DEADLINE, async {
-                while !sent(agent_log, &u_text) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the Agent is asked about U");
+            sent_by_now(agent_log, &u_text, "the Agent is asked about U").await;
             let refused = reader.cancel(u).await;
             assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
             assert_eq!(
@@ -347,13 +365,7 @@ pub async fn a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it(
                     .is_some_and(|turn| turn.status == TurnStatus::Active)
             })
             .await;
-            timeout(PROGRESS_DEADLINE, async {
-                while !sent(agent_log, &p_text) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the Agent is asked to begin P's Turn");
+            sent_by_now(agent_log, &p_text, "the Agent is asked to begin P's Turn").await;
             let s = reader
                 .send(
                     "S sent while the start is unanswered",
@@ -457,13 +469,7 @@ impl Reader<'_> {
     async fn release(&self) {
         let text = format!("R lets the Turn end {RELEASE} {}", PromptId::new());
         self.send(&text, PromptDelivery::Steer).await;
-        timeout(PROGRESS_DEADLINE, async {
-            while !sent(self.agent_log, &text) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the Agent is sent the release");
+        sent_by_now(self.agent_log, &text, "the Agent is sent the release").await;
     }
 
     /// Releases the working Turn and waits until `turns` Turns have settled
