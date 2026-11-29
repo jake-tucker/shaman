@@ -187,9 +187,10 @@ impl<C: Client> Replies<C> {
     }
 
     /// A reply already made, if any, for a test that carries replies out at
-    /// moments of its own choosing.
-    #[cfg(test)]
-    pub(crate) fn ready(&mut self) -> Option<Reply<C>> {
+    /// moments of its own choosing, or reads what a Client's model replied
+    /// with no runtime running at all.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ready(&mut self) -> Option<Reply<C>> {
         self.0.try_recv().ok()
     }
 

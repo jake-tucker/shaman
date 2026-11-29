@@ -36,6 +36,15 @@ impl<C: Client> Handed<C> {
             judged_after,
         }
     }
+
+    /// `event` as the runtime would hand it out as the `handed`th event,
+    /// judged awaited by nothing, for a test that feeds a Client's model
+    /// what a runtime would with no runtime running: the model takes it
+    /// whatever it has replied.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(handed: u64, event: Event<C>) -> Self {
+        Self::new(crate::Ticket(handed), event, None)
+    }
 }
 
 /// One event the runtime hands its Client.
