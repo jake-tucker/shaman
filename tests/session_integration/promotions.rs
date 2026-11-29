@@ -16,8 +16,8 @@ use crate::support::{PROGRESS_DEADLINE, queued_at_stop::QUIET};
 use shaman::{
     protocol::{
         AdmitPromptRequest, AgentId, AgentIdentity, CreateSessionRequest, InitialPrompt, Prompt,
-        PromptDelivery, PromptId, PromptStatus, SessionListItem, SessionSnapshot, SessionSummary,
-        SettleSessionRequest, TurnStatus,
+        PromptDelivery, PromptId, PromptStatus, SessionCatalogChange, SessionListItem,
+        SessionSnapshot, SessionSummary, SettleSessionRequest, TurnStatus,
     },
     provider::{ProviderEvent, ProviderSubagentId},
     server::{self, ServerConfig},
@@ -345,11 +345,17 @@ async fn an_older_prompt_promoted_while_a_later_steer_is_in_flight_is_steered_af
     fixture.server.shutdown().await.expect("shut down server");
 }
 
-/// With no Turn at all — a Prompt queued while its Provider is still
-/// starting, already owed a Turn of its own — a promotion makes it a steer
-/// and it begins exactly one Turn, Working from when it was first admitted.
+/// With no Turn at all, a Prompt queued while its Provider is still
+/// starting was owed a Turn of its own as it was admitted; promoted, it
+/// still begins exactly one. This holds that the promotion of such a Prompt
+/// breaks nothing, as it held at the base too. It does not tell whether a
+/// second start is asked for (the actor drops one for a Prompt delivered),
+/// nor whether the first stamp stands, which A's earlier stamp hides here:
+/// `sessions::prompts::promotion_tests` holds both, and
+/// `a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one` a
+/// Prompt owed none.
 #[tokio::test]
-async fn a_promotion_with_no_turn_begins_exactly_one_turn() {
+async fn a_prompt_already_owed_a_turn_promoted_with_no_turn_begins_exactly_one() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
@@ -455,7 +461,8 @@ async fn a_promotion_with_no_turn_begins_exactly_one_turn() {
 }
 
 /// A promotion brings back a Session the user had set aside while it
-/// worked, as the admission of a steer does.
+/// worked, announced to the catalog and read in the listing, as the
+/// admission of a steer does.
 #[tokio::test]
 async fn a_promotion_brings_back_a_session_set_aside() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
@@ -479,8 +486,17 @@ async fn a_promotion_brings_back_a_session_set_aside() {
         .await
         .expect("decode the summary");
     assert!(settled.settled_at.is_some());
+    let mut catalog = crate::support::open_catalog_stream(&descriptor).await;
 
     promote(&fixture, queued.id).await;
+    crate::support::next_catalog_change_matching(&mut catalog, |change| {
+        *change
+            == SessionCatalogChange::SettlementChanged {
+                session_id: fixture.session_id,
+                settled_at: None,
+            }
+    })
+    .await;
     let listed = fixture
         .client
         .get(format!("{}/v1/sessions", descriptor.base_url))
@@ -507,4 +523,113 @@ async fn a_promotion_brings_back_a_session_set_aside() {
         .succeed();
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// A queued Prompt on an idle Session that is owed no Turn — the retry a
+/// rejected Agent Selection restores queued — begins exactly one Turn of its
+/// own when promoted, as a steer admitted then would.
+#[tokio::test]
+async fn a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (runtime, mut provider) = ControlledProvider::new();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state_dir.path(), "promotion-idle-retry").expect("configure server"),
+        runtime,
+    )
+    .await
+    .expect("spawn server");
+    let descriptor = server.descriptor().clone();
+    let selection = support::hosted_selection("controlled", "unavailable-model");
+    let created = create_session(
+        &descriptor,
+        &CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(selection.clone()),
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: prompt("Retry me"),
+        },
+    )
+    .await;
+    let session_id = created.session.id;
+    let mut connected = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Provider starts")
+        .succeed(AgentIdentity {
+            agent: AgentId::new("controlled-agent"),
+            selection,
+        });
+    timeout(PROGRESS_DEADLINE, connected.next_turn())
+        .await
+        .expect("the first Turn reaches the Provider")
+        .reject_selection("selected Model is unavailable");
+    let http = crate::support::loopback_client();
+    let idle = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "the retry waits queued on the idle Session",
+        |snapshot| {
+            snapshot.session.working_since.is_none()
+                && snapshot.prompts.iter().any(|prompt| {
+                    prompt.status == PromptStatus::Pending
+                        && prompt.delivery == PromptDelivery::Queue
+                })
+        },
+    )
+    .await;
+    let retry = idle
+        .prompts
+        .iter()
+        .find(|prompt| prompt.status == PromptStatus::Pending)
+        .expect("the retry waits")
+        .id;
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        connected.try_next_turn().is_none(),
+        "the retry waits for the reader"
+    );
+
+    let promoted = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts/{retry}/promote",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("promote the retry")
+        .error_for_status()
+        .expect("the retry is promoted")
+        .json::<Prompt>()
+        .await
+        .expect("decode the promoted Prompt");
+    assert_eq!(promoted.delivery, PromptDelivery::Steer);
+    let turn = timeout(PROGRESS_DEADLINE, connected.next_turn())
+        .await
+        .expect("the promoted retry begins a Turn of its own");
+    assert_eq!(turn.prompt(), "Retry me");
+    turn.succeed();
+    connected
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let settled = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "the retry's Turn settles",
+        |snapshot| snapshot.turns.len() == 2 && snapshot.session.working_since.is_none(),
+    )
+    .await;
+    assert_eq!(settled.turns[1].prompt_id, Some(retry));
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        connected.try_next_turn().is_none(),
+        "it begins exactly one Turn"
+    );
+    drop(connected);
+    server.shutdown().await.expect("shut down server");
 }

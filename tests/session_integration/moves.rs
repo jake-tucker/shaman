@@ -2590,6 +2590,67 @@ async fn a_prompt_admitted_behind_a_move_a_native_subagent_holds_begins_in_the_d
     fixture.shutdown().await;
 }
 
+/// A Prompt queued behind a Move and then promoted to steer still begins a
+/// Turn of its own once the Move applies, though the actor holds the
+/// queue's starts by their delivery, which the promotion changed (#837).
+#[tokio::test]
+async fn a_prompt_promoted_while_a_move_waits_still_begins_a_turn_of_its_own() {
+    let mut fixture = IdleSession::begin("move-promoted-test", "origin").await;
+    let destination = fixture.directory("destination");
+    with_native_subagent(&mut fixture).await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    pending(fixture.ask_move(&destination).await.expect("take the Move"));
+    fixture.admit("Earlier").await;
+    fixture.admit("Promoted").await;
+    let promoted = fixture
+        .session_where("both wait", |snapshot| {
+            ["Earlier", "Promoted"]
+                .iter()
+                .all(|text| snapshot.prompts.iter().any(|prompt| prompt.text == *text))
+        })
+        .await
+        .prompts
+        .into_iter()
+        .find(|prompt| prompt.text == "Promoted")
+        .expect("the Session holds the Prompt");
+    fixture
+        .client
+        .promote_prompt(fixture.session_id, promoted.id)
+        .await
+        .expect("promote the Prompt waiting behind the Move");
+
+    native_subagent_completes(&fixture).await;
+    continuation_comes_and_settles(&fixture, "The mapping is done.").await;
+    let start = timeout(PROGRESS_DEADLINE, fixture.provider.next_start())
+        .await
+        .expect("a Prompt starts the Provider again");
+    assert_eq!(start.execution_directory(), destination);
+    fixture.provider_session = start.succeed(identity());
+    let mut began = Vec::new();
+    for _ in 0..2 {
+        let turn = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+            .await
+            .expect("each waiting Prompt begins a Turn");
+        began.push(turn.prompt().to_owned());
+        turn.succeed();
+        fixture
+            .provider_session
+            .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+            .await;
+    }
+    began.sort();
+    assert_eq!(began, ["Earlier", "Promoted"]);
+    fixture
+        .session_where("nothing is left waiting", |snapshot| {
+            snapshot.session.working_since.is_none()
+        })
+        .await;
+    fixture.shutdown().await;
+}
+
 /// A Prompt owed a Turn is withdrawn while a Move waits: nothing it was owed
 /// stands in the way, and the Move applies when what holds it settles.
 #[tokio::test]

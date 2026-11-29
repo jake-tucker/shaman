@@ -84,7 +84,7 @@ pub(crate) enum PromotionCandidate {
 
 /// A Prompt promoted to steer, and what its Provider is owed for it, as an
 /// admission says it: a Turn of its own, a steer of the working Turn, or
-/// nothing more, where it steered already or was owed a Turn already.
+/// nothing more, where it steered already.
 pub(crate) struct Promotion {
     pub(crate) prompt: Prompt,
     pub(crate) disposition: PromptAdmissionDisposition,
@@ -1238,8 +1238,8 @@ impl SessionStore {
     /// made at this moment would take it: bound to the working Turn where
     /// one takes a steer, and otherwise — under a Continuation, or with no
     /// Turn at all — owed a Turn of its own from this commit, as a steer
-    /// admitted then is, unless it was owed one already, whose first stamp
-    /// stands. Under the Turn a requested Compaction began it is refused and
+    /// admitted then is, or from when it was first owed one, where it was
+    /// owed one already. Under the Turn a requested Compaction began it is refused and
     /// stays queued (ADR 0041). One already a steer is answered as it
     /// stands, and nothing more is owed for it. Like an admission, it brings
     /// back a Session the user had set aside.
@@ -1269,18 +1269,22 @@ impl SessionStore {
             Promotable::Queued(prompt) => prompt.clone(),
         };
         // A Prompt queued while no Turn ran was owed a Turn of its own as it
-        // was admitted, and its start is on its way already.
+        // was admitted, and keeps the moment it was first owed one. Its start
+        // is asked for again all the same: the actor may hold the queue's
+        // starts by their delivery rather than by the Prompt — behind a Move
+        // waiting, say — which this changes, and a start for a Prompt
+        // delivered meanwhile begins nothing.
         let owed_a_turn = record.turn_start_admissions.contains_key(&prompt_id);
         let steer_target = (!owed_a_turn)
             .then(|| steerable_turn(&record.snapshot))
             .flatten();
-        let disposition = match (owed_a_turn, steer_target) {
-            (true, _) => PromptAdmissionDisposition::RemainPending,
-            (false, Some(_)) => PromptAdmissionDisposition::SteerActive,
-            (false, None) => PromptAdmissionDisposition::StartImmediately,
+        let disposition = match steer_target {
+            Some(_) => PromptAdmissionDisposition::SteerActive,
+            None => PromptAdmissionDisposition::StartImmediately,
         };
-        let turn_start =
-            (disposition == PromptAdmissionDisposition::StartImmediately).then_some(prompt_id);
+        let turn_start = (disposition == PromptAdmissionDisposition::StartImmediately
+            && !owed_a_turn)
+            .then_some(prompt_id);
         let reactivation = record.reactivate(session_id);
         state
             .commit_admission(
@@ -1607,10 +1611,10 @@ mod promotion_tests {
 
     /// A Prompt queued while no Turn runs is owed a Turn of its own as it is
     /// admitted. Promoted, it keeps the moment it was first owed one, and its
-    /// Provider is asked for nothing more: the start its admission sent is on
-    /// its way.
+    /// start is asked for again, by the Prompt: the actor may hold the start
+    /// its admission sent by its delivery, which the promotion changes.
     #[tokio::test]
-    async fn promoting_a_prompt_already_owed_a_turn_keeps_its_first_stamp_and_asks_nothing_more() {
+    async fn promoting_a_prompt_already_owed_a_turn_keeps_its_first_stamp_and_asks_for_its_start() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let repository = StorageRepository::open(&workspace).await.unwrap();
@@ -1666,8 +1670,8 @@ mod promotion_tests {
         assert_eq!(promotion.prompt.delivery, PromptDelivery::Steer);
         assert_eq!(
             promotion.disposition,
-            PromptAdmissionDisposition::RemainPending,
-            "the start its admission sent is on its way"
+            PromptAdmissionDisposition::StartImmediately,
+            "its start is asked for by the Prompt"
         );
         assert_eq!(stamp(&store), Some(first), "the first stamp stands");
         writer.shutdown().await.unwrap();
