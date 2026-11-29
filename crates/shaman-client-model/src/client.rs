@@ -280,9 +280,12 @@ impl ClientModel {
                     self.landing.workspace_mut().description = changed.description.clone();
                 }
             }
-            ManagedEvent::Connected(health) if origin == &self.outlook => {
-                self.workspace_picker
-                    .adopt_workspace_paths(health.workspace_paths.clone());
+            ManagedEvent::Connected(health) => {
+                self.selections.note_server_health(origin, health);
+                if origin == &self.outlook {
+                    self.workspace_picker
+                        .adopt_workspace_paths(health.workspace_paths.clone());
+                }
             }
             ManagedEvent::SessionCatalogReconciled(snapshot) if origin == &self.outlook => {
                 self.workspace_picker
@@ -473,7 +476,10 @@ impl ClientModel {
     /// leaving that Session gives up.
     pub(crate) fn turn_to(&mut self, outlook: Outlook) {
         self.outlook = outlook.clone();
-        self.workspace_picker.adopt_outlook(outlook);
+        self.workspace_picker.adopt_outlook(outlook.clone());
+        if let Some(paths) = self.checkouts_and_paths.paths_for(&outlook) {
+            self.workspace_picker.adopt_workspace_paths(paths);
+        }
     }
 
     /// The effective value of every Setting, as the Server last pushed it.

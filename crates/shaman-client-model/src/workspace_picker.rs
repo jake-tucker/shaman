@@ -455,7 +455,15 @@ impl WorkspacePicker {
     }
 
     fn paths(&self) -> WorkspacePaths {
-        self.paths.clone().unwrap_or_default()
+        self.paths
+            .clone()
+            .or_else(|| {
+                self.listing
+                    .heard
+                    .get(&self.listing.outlook)
+                    .map(|listing| listing.workspace_paths.clone())
+            })
+            .unwrap_or_default()
     }
 
     pub fn adopt_outlook(&mut self, outlook: Outlook) {
@@ -486,15 +494,26 @@ impl WorkspacePicker {
     }
 
     pub fn load(&mut self, request: &WorkspaceListRequest, listing: WorkspaceListing) {
+        let paths = listing.workspace_paths.clone();
         if !self.listing.load(request, listing) {
             return;
+        }
+        if paths != WorkspacePaths::default() {
+            self.paths = Some(paths);
         }
         self.keep_selection_offered();
     }
 
     pub fn hear(&mut self, outlook: Outlook, listing: WorkspaceListing) {
-        if self.listing.hear(outlook, listing) && (self.open || self.stepped_aside) {
-            self.keep_selection_offered();
+        let is_current = outlook == self.listing.outlook;
+        let paths = listing.workspace_paths.clone();
+        if self.listing.hear(outlook, listing) {
+            if is_current && paths != WorkspacePaths::default() {
+                self.paths = Some(paths);
+            }
+            if self.open || self.stepped_aside {
+                self.keep_selection_offered();
+            }
         }
     }
 
@@ -588,7 +607,16 @@ impl WorkspacePicker {
             let bare = workspace.repository.as_ref().is_some_and(|repository| {
                 matches!(repository.location, RepositoryLocation::Bare { .. })
             });
-            let icon = workspace.icon.as_deref().and_then(shaman_icons::glyph);
+            let icon = workspace
+                .icon
+                .as_deref()
+                .and_then(shaman_icons::glyph)
+                .or_else(|| {
+                    paths
+                        .is_sidekick_workspace(&workspace.path)
+                        .then(|| shaman_icons::glyph(shaman_icons::SIDEKICK_ICON))
+                        .flatten()
+                });
             let label = paths.label(&workspace.path);
             let name = paths.workspace_name(&workspace);
             WorkspacePickerRow {
@@ -1012,5 +1040,49 @@ mod tests {
         assert!(picker.save_description().is_some());
         picker.description_saved(&Outlook::Local, &current.id);
         assert!(!picker.description_editor_is_open());
+    }
+
+    #[test]
+    fn load_adopts_listing_workspace_paths_for_presented_roots_cross_os_remotes_and_sidekick_icon()
+    {
+        let win_paths = WorkspacePaths {
+            home: Some(r"C:\Users\jake".to_owned()),
+            style: shaman_protocol::PathStyle::Windows,
+            sidekick_workspace: Some(r"C:\Users\jake\.shaman\sidekick".to_owned()),
+        };
+        let current = Workspace::directory(PathBuf::from(r"C:\Users\jake\.shaman\sidekick"));
+        let project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
+        let mut picker = WorkspacePicker::new(current.clone());
+        picker.adopt_outlook(Outlook::Remote("winbox".to_owned()));
+        let req = picker.open(DestinationPurpose::Landing);
+        picker.load(
+            &req,
+            WorkspaceListing {
+                revision: WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: win_paths,
+                workspaces: vec![current, project],
+            },
+        );
+        let rows = picker.rows();
+        // Row 0 is Browse, row 1 is current (Sidekick with robot glyph), row 2 is Windows project with ~\work\shaman.
+        let WorkspacePickerRowKind::Workspace(first) = &rows[1].kind else {
+            panic!("expected current Sidekick workspace first");
+        };
+        assert_eq!(first.name, "Sidekick");
+        assert_eq!(first.label, "Sidekick");
+        assert_eq!(
+            first.icon,
+            shaman_icons::glyph(shaman_icons::SIDEKICK_ICON),
+            "Sidekick workspace carries its robot glyph"
+        );
+
+        let WorkspacePickerRowKind::Workspace(second) = &rows[2].kind else {
+            panic!("expected Windows remote project second");
+        };
+        assert_eq!(second.name, "shaman");
+        assert_eq!(second.label, r"~\work\shaman");
     }
 }

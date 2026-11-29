@@ -1,6 +1,6 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
-use shaman_protocol::{AgentSelection, AgentSelectionOperationId, Outlook};
+use shaman_protocol::{AgentSelection, AgentSelectionOperationId, Outlook, ProviderId};
 
 use super::ClientModel;
 use crate::agent_selection::{SelectionAsk, SelectionTaken};
@@ -18,6 +18,16 @@ impl ClientModel {
     /// The Agent Selection a Session begun on the Landing begins from.
     pub fn landing_agent_selection(&self) -> Option<&AgentSelection> {
         self.selections.landing()
+    }
+
+    /// The Provider a new Worktree on the Landing is prepared for: the
+    /// Landing's explicit Agent Selection where one is chosen, or else the
+    /// Outlook Server's `new_session_agent` from its latest `Health`. `None`
+    /// where no Agent is available on that Server.
+    pub fn worktree_provider(&self) -> Option<ProviderId> {
+        self.landing_agent_selection()
+            .map(|selection| selection.provider.clone())
+            .or_else(|| self.selections.server_worktree_provider(&self.outlook))
     }
 
     /// Whether an Agent Selection the reader chose for the open Session is

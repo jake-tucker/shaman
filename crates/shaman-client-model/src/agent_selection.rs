@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Outlook, SessionReference, SessionSnapshot,
-    UpdateAgentSelectionRequest,
+    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Outlook, ProviderId,
+    SessionReference, SessionSnapshot, UpdateAgentSelectionRequest,
 };
 
 #[cfg(test)]
@@ -53,6 +53,10 @@ struct PendingAgentSelection {
 pub(crate) struct AgentSelections {
     /// The Landing's selection on each Outlook this Client has turned from.
     by_outlook: HashMap<Outlook, Option<AgentSelection>>,
+    /// The Provider a new Worktree is prepared for on each Server, as that
+    /// Server's latest `Health` said it (`new_session_agent`), when the user
+    /// has not pinned a Landing selection of their own.
+    server_worktree_provider: HashMap<Outlook, Option<ProviderId>>,
     landing: Option<AgentSelection>,
     confirmed_landing: Option<AgentSelection>,
     pending_landing: Option<AgentSelection>,
@@ -317,6 +321,29 @@ impl AgentSelections {
 
     pub(crate) fn forget_landing_for(&mut self, outlook: &Outlook) {
         self.by_outlook.remove(outlook);
+        self.server_worktree_provider.remove(outlook);
+    }
+
+    /// Records the Provider a Server's `Health` says a new Session would get,
+    /// matching `shaman-thin-client`'s rule: `new_session_agent()`, falling
+    /// back to `landing_agent_selection` only when a Server is too old to say.
+    pub(crate) fn note_server_health(&mut self, origin: &Outlook, health: &Health) {
+        let provider = match health.new_session_agent() {
+            NewSessionAgent::Agent(selection) => Some(selection.provider),
+            NewSessionAgent::NoAgent => None,
+            NewSessionAgent::NotSaid => health
+                .landing_agent_selection
+                .as_ref()
+                .map(|selection| selection.provider.clone()),
+        };
+        self.server_worktree_provider
+            .insert(origin.clone(), provider);
+    }
+
+    /// The Provider a new Worktree should be prepared for on `origin`, from
+    /// that Server's latest `Health`.
+    pub(crate) fn server_worktree_provider(&self, origin: &Outlook) -> Option<ProviderId> {
+        self.server_worktree_provider.get(origin).cloned().flatten()
     }
 
     /// The Client's own Server said what a Session begun on its Landing
