@@ -1161,8 +1161,10 @@ fn aside_return_and_x_seed_focus_when_entered_directly() {
     rt.frame(0.0);
     assert!(rt.state.model.aside_focus().focused().is_none());
 
-    // Pressing X seeds focus on the open Session (`scout`) and stops it immediately.
+    // Pressing X seeds focus on the open Session (`scout`), marks Aside focused, and stops it immediately.
     send_key(&mut rt, Key::Text("x".to_owned()), BARE);
+    assert!(rt.state.aside_focused);
+    assert!(!rt.state.composer.focused);
     assert_eq!(interrupts(&mut replies), vec![f.scout_ref.clone()]);
 }
 
@@ -1292,5 +1294,131 @@ fn retrying_failed_subagent_open_and_reconnecting_while_loading_use_attach() {
         attach_requests(&mut reconnected_replies),
         vec![(f.scout_ref.clone(), false)],
         "reconnecting while a Subagent is loading uses Attach"
+    );
+}
+
+#[test]
+fn closing_overlay_over_open_subagent_picker_restores_picker_focus() {
+    let f = nested_tree_fixture();
+    let now = SessionTimestamp(crate::testing::NOW);
+    let listed = vec![fixtures::listed_at(&f.top, "Build desktop subagents", now)];
+    let mut top_snap = fixtures::snapshot(&f.top, "Build desktop subagents");
+    top_snap.session.working_since = Some(SessionTimestamp(now.0.saturating_sub(15_000)));
+    fixtures::still_working(&mut top_snap);
+
+    let (mut rt, _replies) =
+        attach_window(listed, top_snap, Some((f.top_ref.clone(), f.tree.clone())));
+
+    // Open the Subagent Picker; `scout` is initially selected.
+    press(&mut rt, WORKING_INDICATOR_SUBAGENTS);
+    assert!(rt.state.model.subagent_picker().is_open());
+    assert_eq!(
+        rt.state.model.subagent_picker().selected(),
+        Some(&f.scout_ref)
+    );
+
+    // Open an overlay (Workspace Picker) on top of the open Subagent Picker.
+    rt.update(|w, _| w.open_workspace_picker());
+    rt.frame(0.0);
+    assert!(rt.state.has_picker_open());
+    assert!(rt.state.model.subagent_picker().is_open());
+    assert!(!rt.state.subagent_focus.picker_was_open);
+
+    // Close the Workspace Picker with Esc -> focus returns to the Subagent Picker beneath it.
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.has_picker_open());
+    assert!(rt.state.model.subagent_picker().is_open());
+    assert!(rt.state.subagent_focus.picker_was_open);
+
+    // Keys go straight back to the Subagent Picker (↓ moves selection to `tracer`, Esc shuts it).
+    send_key(&mut rt, Key::Down, BARE);
+    assert_eq!(
+        rt.state.model.subagent_picker().selected(),
+        Some(&f.tracer_ref),
+        "Subagent Picker regains focus after overlay closes"
+    );
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.subagent_picker().is_open());
+}
+
+#[test]
+fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landing() {
+    let now = SessionTimestamp(crate::testing::NOW);
+    let studio = Outlook::Remote("studio".to_owned());
+    let top = fixtures::session();
+    let scout = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
+    let top_ref = SessionReference::new(studio.clone(), top.id);
+
+    let mut rt = opened().rt;
+    let mut replies = running(&mut rt);
+    hand(
+        &mut rt,
+        RuntimeEvent::Lifecycle(shaman_client_model::events::ManagedEvent::Remotes(vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+        ])),
+    );
+    rt.update(|w, _| {
+        w.turn_outlook(studio.clone());
+    });
+    rt.frame(0.0);
+    let top_item = fixtures::listed_at(&top, "Studio work", now);
+    rt.update(|w, _| {
+        fixtures::listing(w, vec![top_item]);
+        w.open_session(top_ref.clone());
+    });
+    let mut top_snap = fixtures::snapshot(&top, "Studio work");
+    fixtures::still_working(&mut top_snap);
+    hand_attached(&mut rt, top_ref.clone(), top_snap);
+    hand(
+        &mut rt,
+        RuntimeEvent::SubagentTree {
+            through: top_ref.clone(),
+            event: SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: fixtures::tree_top_level(
+                    &top,
+                    "Studio work",
+                    false,
+                    Some("claude"),
+                    Some(ActivityStatus::Active),
+                ),
+                subagents: vec![fixtures::tree_entry(
+                    scout.id,
+                    top.id,
+                    0,
+                    "Scout",
+                    "Inspect studio",
+                    ActivityStatus::Active,
+                    Some("claude-sonnet-4-6"),
+                )],
+                sessions: Vec::new(),
+            }),
+        },
+    );
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Focus the Aside on the Remote Session, then remove `studio`.
+    rt.update(|w, tx| w.focus_aside(tx));
+    rt.frame(0.0);
+    assert!(rt.state.aside_focused);
+
+    hand(
+        &mut rt,
+        RuntimeEvent::Lifecycle(shaman_client_model::events::ManagedEvent::Remotes(
+            Vec::new(),
+        )),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(*rt.state.model.outlook(), Outlook::Local);
+    assert!(rt.state.model.open().route().is_none());
+    assert!(
+        !rt.state.aside_focused,
+        "removing the active Remote Outlook clears aside_focused on Local Landing"
+    );
+    assert!(
+        rt.state.composer.focused,
+        "composer gains focus on Local Landing after Remote Outlook removal"
     );
 }

@@ -657,16 +657,15 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
         || window.has_picker_open()
         || window.model.open_approval().is_some();
 
-    let picker_open = attached && window.model.subagent_picker().is_open();
+    let picker_open = attached && !overlay_open && window.model.subagent_picker().is_open();
     if picker_open != window.subagent_focus.picker_was_open {
         window.subagent_focus.picker_was_open = picker_open;
-        if picker_open && !overlay_open {
+        if picker_open {
             window.composer.focused = false;
             window.leave_aside();
             tx.focus_when_shown(SUBAGENT_PICKER_KEY, false);
             changed = true;
-        } else if !picker_open
-            && attached
+        } else if attached
             && !overlay_open
             && !window.aside_focused
             && !window.sidebar.search.focused

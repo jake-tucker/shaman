@@ -1094,8 +1094,11 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 AsideEntry::Session {
                     can_open: false, ..
-                } => {}
-                AsideEntry::ChangedFile { .. } => {}
+                }
+                | AsideEntry::ChangedFile { .. } => {
+                    window.aside_focused = true;
+                    window.composer.focused = false;
+                }
             }
         }
         return true;
@@ -1104,6 +1107,8 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if window.model.aside_focus().focused().is_none() {
             window.model.aside_focus_mut().seed(&keys, current.as_ref());
         }
+        window.aside_focused = true;
+        window.composer.focused = false;
         if let Some(index) = window.model.aside_focus_mut().resolve(&keys)
             && let Some(AsideEntry::Session {
                 reference,

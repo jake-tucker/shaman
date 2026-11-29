@@ -489,6 +489,7 @@ impl Window {
             }
         }
         if changed.outlook_removed.is_some() {
+            self.leave_aside();
             self.finish_turning_outlook_surfaces(
                 Outlook::Local,
                 (
@@ -526,7 +527,11 @@ impl Window {
                 asks.push(Ask::Runtime(RuntimeRequest::Subscribe(session.clone())));
             } else {
                 asks.push(owed::turning(self.catalog_origins()));
-                asks.push(owed::opening(session.clone()));
+                if self.model.is_subagent_session() || self.model.is_subagent_in_tree(session) {
+                    asks.push(owed::opening_subagent(session.clone()));
+                } else {
+                    asks.push(owed::opening(session.clone()));
+                }
             }
         }
         let listed = self.model.remotes().listed().to_vec();
