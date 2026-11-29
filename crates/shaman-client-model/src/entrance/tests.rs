@@ -339,7 +339,10 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
     );
     let session = snapshot();
     let reference = model.in_outlook(session.session.id);
-    act(&mut model, ReaderAct::OpenSession(reference.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
     apply(
         &mut model,
         ClientEvent::SessionAttached {
@@ -517,7 +520,10 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
     let session = running_command(command);
     let opened = crate::fixtures::start();
     let target = model.in_outlook(session.session.id);
-    act(&mut model, ReaderAct::OpenSession(target.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
     apply(
         &mut model,
         ClientEvent::SessionAttached {
@@ -559,7 +565,10 @@ fn a_hydrating_session_renews_what_a_client_draws_from() {
 
     let model = {
         let target = model.in_outlook(session.session.id);
-        act(&mut model, ReaderAct::OpenSession(target));
+        act(
+            &mut model,
+            ReaderAct::OpenSession(target, crate::fixtures::moment()),
+        );
         apply(
             &mut model,
             ClientEvent::SessionAttached {
@@ -647,7 +656,10 @@ fn a_groups_posture_is_left_alone_while_grouping_is_off() {
         })),
     );
     let target = model.in_outlook(session.session.id);
-    act(&mut model, ReaderAct::OpenSession(target.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
     apply(
         &mut model,
         ClientEvent::SessionAttached {
@@ -703,7 +715,10 @@ fn an_origins_change_passed_over_says_it_is_newer() {
 
 fn attach(model: &mut ClientModel, session: &SessionSnapshot) -> Applied {
     let target = model.in_outlook(session.session.id);
-    act(model, ReaderAct::OpenSession(target));
+    act(
+        model,
+        ReaderAct::OpenSession(target, crate::fixtures::moment()),
+    );
     apply(
         model,
         ClientEvent::SessionAttached {

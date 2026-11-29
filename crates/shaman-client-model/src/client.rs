@@ -4,7 +4,10 @@
 //! Server's answers and gives readings back; a Client draws from those in its
 //! own way, and does what a transition asks of a Server itself.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use shaman_protocol::{
     EffectiveSettings, Outlook, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
@@ -111,7 +114,14 @@ pub struct ClientModel {
     /// The loss of this machine's own Server, where one stands, and what it
     /// cut off.
     own_loss: Option<losing::OwnServerLoss>,
+    /// How long a Session on its way open says nothing before it says it is
+    /// loading.
+    opening_loading_delay: Duration,
 }
+
+/// How long a Session on its way open says nothing before it says it is
+/// loading, as each Client says it.
+pub const OPENING_LOADING_DELAY: Duration = Duration::from_millis(300);
 
 impl ClientModel {
     /// The model of a Client turned toward its own Server and standing in
@@ -138,6 +148,7 @@ impl ClientModel {
             remotes_followed: HashSet::new(),
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
+            opening_loading_delay: OPENING_LOADING_DELAY,
         }
     }
 
@@ -202,6 +213,11 @@ impl ClientModel {
     /// The Session the main view has open.
     pub fn open(&self) -> &OpenSession {
         &self.open
+    }
+
+    /// The Session the main view has open, to change.
+    pub(crate) fn open_mut(&mut self) -> &mut OpenSession {
+        &mut self.open
     }
 
     /// Turns the Client toward another Server. What it had open on the one it
@@ -348,9 +364,18 @@ impl ClientModel {
     }
 
     /// Carries the main view into `target` at once, before anything of it
-    /// has loaded.
-    pub(crate) fn open_route(&mut self, target: SessionReference) {
-        self.open.open_route(target);
+    /// has loaded, at `now`: it says it is loading once it has been on its
+    /// way for its quiet time.
+    pub(crate) fn open_route(&mut self, target: SessionReference, now: Instant) {
+        self.open
+            .open_route(target, now + self.opening_loading_delay);
+    }
+
+    /// Has a Session on its way open say nothing for `delay` before it says
+    /// it is loading, in place of [`OPENING_LOADING_DELAY`]: what a test
+    /// passes so it waits out nothing.
+    pub fn set_opening_loading_delay(&mut self, delay: Duration) {
+        self.opening_loading_delay = delay;
     }
 
     /// Leaves the Session the main view had open, and answers whether there

@@ -52,13 +52,7 @@ impl ClientModel {
         if open.snapshot().is_some() {
             return None;
         }
-        let title = self
-            .sidebar()
-            .listed_session(open.route()?)?
-            .title()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let title = one_spaced(self.sidebar().listed_session(open.route()?)?.title());
         (!title.is_empty()).then_some(title)
     }
 
@@ -69,11 +63,7 @@ impl ClientModel {
         origin: &Outlook,
         snapshot: &'a SessionSnapshot,
     ) -> SessionHeader<'a> {
-        let title = snapshot
-            .title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let title = one_spaced(&snapshot.title);
         let icon = (!title.is_empty())
             .then_some(snapshot.icon.as_deref())
             .flatten()
@@ -101,6 +91,11 @@ impl ClientModel {
             checkout,
         }
     }
+}
+
+/// A Title as a header says it: each run of whitespace in it one space.
+fn one_spaced(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -151,7 +146,7 @@ mod tests {
         let on_its_way = model.in_outlook(snapshot().session.id);
         act(
             &mut model,
-            crate::entrance::ReaderAct::OpenSession(on_its_way),
+            crate::entrance::ReaderAct::OpenSession(on_its_way, crate::fixtures::moment()),
         );
         assert!(model.session_header().is_none());
     }
@@ -187,7 +182,7 @@ mod tests {
         let reference = model.in_outlook(session.session.id);
         act(
             &mut model,
-            crate::entrance::ReaderAct::OpenSession(reference),
+            crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
         );
         assert_eq!(model.listed_title().as_deref(), Some("Draw the band"));
         apply(
@@ -266,7 +261,7 @@ mod tests {
         let reference = model.in_outlook(session.session.id);
         act(
             &mut model,
-            crate::entrance::ReaderAct::OpenSession(reference),
+            crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
         );
         apply(
             &mut model,

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use shaman_client_model::entrance::{ClientEvent, ReaderAct};
+use shaman_client_model::entrance::ClientEvent;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SidebarVisibility};
 
@@ -103,14 +103,17 @@ pub(crate) const SCENES: &[Scene] = &[
     ("opening-loading", |w| {
         attached(w, Platform::current());
         let open = listed(w);
-        let route = on_its_way(w, &open);
-        w.on_its_way = Some(crate::transcript::OnItsWay::shown(route));
+        w.model.set_opening_loading_delay(std::time::Duration::ZERO);
+        fixtures::on_its_way(w, open.id);
+        let _ = w.model.apply(ClientEvent::OpeningLoadingDelayElapsed(
+            crate::model::moment(),
+        ));
     }),
     // A Session that failed to open: an error row with "Try again".
     ("opening-failed", |w| {
         attached(w, Platform::current());
         let open = listed(w);
-        on_its_way(w, &open);
+        fixtures::on_its_way(w, open.id);
         let _ = w.model.apply(ClientEvent::SessionAttachFailed(
             shaman_client_model::session::AttachFailure::other("The session could not be read"),
         ));
@@ -241,30 +244,10 @@ fn worked(window: &mut Window) -> shaman_protocol::TurnId {
     attached(window, Platform::current());
     let open = listed(window);
     let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
-    fixtures::conversation(&mut snapshot, 1);
-    // The conversation's last Turn still streams; it settles before the Turn that worked begins.
-    let streaming = snapshot.turns.last_mut().expect("a Turn stands");
-    streaming.status = shaman_protocol::TurnStatus::Completed;
-    streaming.settled_at = streaming.started_at;
-    for message in &mut snapshot.messages {
-        message.status = shaman_protocol::MessageStatus::Completed;
-    }
+    fixtures::settled_conversation(&mut snapshot, 1);
     let (turn, _) = fixtures::worked(&mut snapshot);
-    snapshot.session.status = shaman_protocol::SessionStatus::Idle;
     fixtures::open(window, snapshot);
     turn
-}
-
-/// The window carried into `session`, as the reader pressing its row does, and nothing of it read yet; answers where.
-fn on_its_way(
-    window: &mut Window,
-    session: &shaman_protocol::Session,
-) -> shaman_protocol::SessionReference {
-    let route = window.model.in_outlook(session.id);
-    let _ = window
-        .model
-        .apply(ClientEvent::Reader(ReaderAct::OpenSession(route.clone())));
-    route
 }
 
 /// Lists a Session for each of [`TITLES`], answering the first.

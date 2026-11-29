@@ -2,7 +2,7 @@
 //! a Client keeps of that Session's stream once it hydrates, and what each
 //! event of the stream came to.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use shaman_protocol::{
     ActivityStatus, Outlook, SessionChange, SessionId, SessionReference, SessionSnapshot,
@@ -110,6 +110,25 @@ pub struct OpenSession {
     /// optimistic route lets that route retain its composer while the main
     /// content speaks the refusal in the Transcript's visual language.
     opening_error: Option<String>,
+    /// Whether the route still on its way says so yet.
+    loading: OpeningLoading,
+}
+
+/// Whether a Session the main view is carried into, and has not read yet,
+/// says it is loading. It says nothing for a quiet time first, since one read
+/// from a Server close by lands in milliseconds and a word flashed for that
+/// long is only noise; the runtime's timer wakes a Client as the quiet time
+/// ends ([`OpenSession::loading_deadline`]). Once the Session arrives, fails to
+/// open, is left or its Server shuts down, there is nothing to say.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpeningLoading {
+    /// No Session is on its way.
+    #[default]
+    Quiet,
+    /// One is, and says nothing until this moment.
+    QuietUntil(Instant),
+    /// One is, and has been for its quiet time: it says so.
+    Said,
 }
 
 /// What one event from the open Session's stream came to.
@@ -233,11 +252,53 @@ impl OpenSession {
     /// loaded. The projection the reader was reading is let go of rather than
     /// redrawn under a Session it is not, and what the stream left behind
     /// sends is passed over until the target attaches.
-    pub(crate) fn open_route(&mut self, target: SessionReference) {
+    /// It says it is loading from `loading_from` on, should it still be on
+    /// its way then.
+    pub(crate) fn open_route(&mut self, target: SessionReference, loading_from: Instant) {
         self.hydrated = None;
         self.route = Some(target);
         self.opening_error = None;
         self.events_blocked = true;
+        self.loading = OpeningLoading::QuietUntil(loading_from);
+    }
+
+    /// Whether the route still on its way says so yet.
+    pub fn loading(&self) -> OpeningLoading {
+        self.loading
+    }
+
+    /// Whether the route says it is loading at `now`, on the clock of a
+    /// Client that draws by its own: once its quiet time has ended, whether
+    /// or not the runtime's timer has said so yet.
+    pub fn says_loading_at(&self, now: Instant) -> bool {
+        match self.loading {
+            OpeningLoading::Quiet => false,
+            OpeningLoading::QuietUntil(until) => now >= until,
+            OpeningLoading::Said => true,
+        }
+    }
+
+    /// When the route still quiet on its way is to say it is loading, which a
+    /// Client wants the runtime to wake it at.
+    pub fn loading_deadline(&self) -> Option<Instant> {
+        match self.loading {
+            OpeningLoading::QuietUntil(until) => Some(until),
+            OpeningLoading::Quiet | OpeningLoading::Said => None,
+        }
+    }
+
+    /// The quiet time may have ended at `now`, as the runtime's timer says:
+    /// the route says it is loading where it has. A wake ahead of its time
+    /// changes nothing.
+    pub(crate) fn loading_delay_elapsed(&mut self, now: Instant) {
+        if self.says_loading_at(now) && self.loading != OpeningLoading::Quiet {
+            self.loading = OpeningLoading::Said;
+        }
+    }
+
+    /// There is nothing on its way to say anything of.
+    pub(crate) fn stop_loading(&mut self) {
+        self.loading = OpeningLoading::Quiet;
     }
 
     /// Leaves the Session the main view had open, loading or hydrated, and
@@ -245,6 +306,7 @@ impl OpenSession {
     pub(crate) fn leave_route(&mut self) -> bool {
         self.hydrated = None;
         self.opening_error = None;
+        self.loading = OpeningLoading::Quiet;
         self.route.take().is_some()
     }
 
@@ -262,6 +324,7 @@ impl OpenSession {
     /// Keeps the route open while saying why it could not hydrate.
     pub(crate) fn fail_opening(&mut self, error: &str) {
         self.opening_error = Some(format!("Could not load session: {error}"));
+        self.loading = OpeningLoading::Quiet;
     }
 
     /// Takes `event` from the open Session's stream, whose Server the Outlook
@@ -296,6 +359,7 @@ impl OpenSession {
                     != Some(snapshot.session.id);
                 self.route = Some(reference.clone());
                 self.opening_error = None;
+                self.loading = OpeningLoading::Quiet;
                 self.hydrated = Some((reference.clone(), SessionProjection::new(*snapshot)));
                 taken.hydrated = Some(Hydrated {
                     reference,

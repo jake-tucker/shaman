@@ -75,9 +75,6 @@ pub(crate) struct Window {
     pub(crate) composer: TextEdit,
     /// Whose draft the composer shows: the Session in view as the composer last showed or handed over its draft.
     pub(crate) composing: Option<DraftKey>,
-    /// The Session the main view is carried into while it is on its way open, and whether it has been for long
-    /// enough to say so.
-    pub(crate) on_its_way: Option<transcript::OnItsWay>,
 }
 
 impl Window {
@@ -125,7 +122,6 @@ impl Window {
             replier: None,
             composer: TextEdit::new(""),
             composing: None,
-            on_its_way: None,
         }
     }
 
@@ -173,12 +169,10 @@ pub(crate) fn app(window: Window) -> App<Window> {
 }
 
 /// What the window does at the start of every frame, and again after any handler that changed its state: takes note of
-/// what the reader did to the panes, then waits on what a whole-window state waits on and on a Session on its way open.
+/// what the reader did to the panes, then waits on what a whole-window state waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.panes.settle();
-    let whole = whole_window::poll(window, clock, tx);
-    let opening = transcript::poll(window, clock, tx);
-    whole || opening
+    whole_window::poll(window, clock, tx)
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.

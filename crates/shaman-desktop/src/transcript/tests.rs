@@ -8,13 +8,16 @@ use shaman_client_model::events::SessionEvent;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    MessageId, MessageRole, MessageStatus, Session, SessionChange, SessionReference,
-    SessionRevision, SessionSnapshot, SessionUpdate, TurnStatus,
+    EffectiveSettings, MessageId, MessageRole, MessageStatus, Session, SessionChange,
+    SessionReference, SessionRevision, SessionSnapshot, SessionUpdate, TurnStatus,
 };
 
 use super::*;
 use crate::fixtures;
-use crate::testing::{asked, element, find, hand, opened, press, running, text_of};
+use crate::os::Recorded;
+use crate::testing::{
+    Opened, asked, element, find, hand, land, opened, press, running, settings_as, text_of,
+};
 
 /// What a reader sees of a Session's row in the list, and of a Transcript's row, by key.
 fn listed_key(session: &Session) -> String {
@@ -32,8 +35,21 @@ fn said(rt: &Runtime<Window>, message: MessageId) -> String {
 /// A window whose run has listed `sessions`, each titled as `titles` says, answering what it asks of its run from
 /// here.
 fn listing(sessions: &[(Session, &str)]) -> (Runtime<Window>, Replies) {
-    let mut rt = opened().rt;
+    let (rt, replies, _) = listing_under(sessions, |_| ());
+    (rt, replies)
+}
+
+/// A window whose run has listed `sessions` under Settings as `edit` leaves their defaults, with what it asks of its
+/// run and of the OS.
+fn listing_under(
+    sessions: &[(Session, &str)],
+    edit: impl FnOnce(&mut EffectiveSettings),
+) -> (Runtime<Window>, Replies, Recorded) {
+    let Opened {
+        mut rt, recorded, ..
+    } = opened();
     let mut replies = running(&mut rt);
+    land(&mut rt, settings_as(edit));
     let request = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
@@ -46,23 +62,45 @@ fn listing(sessions: &[(Session, &str)]) -> (Runtime<Window>, Replies) {
         .map(|(session, title)| fixtures::listed(session, title))
         .collect();
     hand(&mut rt, RuntimeEvent::SessionsListed { request, sessions });
-    (rt, replies)
+    (rt, replies, recorded)
 }
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
-/// A window with `snapshot` open, as its run answered the reader's opening it from the list.
-fn reading(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
-    let (mut rt, mut replies) = listing(&[(snapshot.session.clone(), &snapshot.title)]);
-    press(&mut rt, &listed_key(&snapshot.session));
-    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+/// The reader presses `session`'s row in the list, which asks its run for the Session's attach and nothing of it is
+/// answered yet; answers where the window is carried.
+fn carried_into(
+    rt: &mut Runtime<Window>,
+    replies: &mut Replies,
+    session: &Session,
+) -> SessionReference {
+    press(rt, &listed_key(session));
+    let reference = SessionReference::new(Default::default(), session.id);
     assert!(
-        asked(&mut replies).iter().any(|ask| matches!(
+        asked(replies).iter().any(|ask| matches!(
             ask,
             Ask::Runtime(RuntimeRequest::ViewAndAttach(asked)) if *asked == reference
         )),
         "opening a Session asks for its attach"
     );
+    reference
+}
+
+/// A window with `snapshot` open, as its run answered the reader's opening it from the list.
+fn reading(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
+    let (rt, replies, _) = reading_under(snapshot, |_| ());
+    (rt, replies)
+}
+
+/// A window with `snapshot` open under Settings as `edit` leaves their defaults, as its run answered the reader's
+/// opening it from the list, with what it asks of its run and of the OS.
+fn reading_under(
+    snapshot: &SessionSnapshot,
+    edit: impl FnOnce(&mut EffectiveSettings),
+) -> (Runtime<Window>, Replies, Recorded) {
+    let (mut rt, mut replies, recorded) =
+        listing_under(&[(snapshot.session.clone(), &snapshot.title)], edit);
+    let reference = carried_into(&mut rt, &mut replies, &snapshot.session);
     hand(
         &mut rt,
         RuntimeEvent::SessionAttached {
@@ -73,7 +111,7 @@ fn reading(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
     settle(&mut rt);
     // What it answered so far is read; a test reads what follows.
     asked(&mut replies);
-    (rt, replies)
+    (rt, replies, recorded)
 }
 
 /// Frames until every row has eased to its height and the scroll to where it is going.

@@ -127,14 +127,27 @@ pub(crate) fn text_of(rt: &Runtime<Window>, key: &str) -> String {
 
 /// What the element keyed `key` says, as [`text_of`] reads it, where it is drawn and says anything.
 pub(crate) fn said_by(rt: &Runtime<Window>, key: &str) -> Option<String> {
-    let elements = rt.elements();
-    let at = elements
-        .iter()
-        .position(|e| e.key.as_deref() == Some(key) && !e.exiting)?;
-    if let Some(text) = &elements[at].text {
-        return Some(text.clone());
+    let own = find(rt, key)?;
+    if let Some(text) = own.text {
+        return Some(text);
     }
-    let within = |mut index: usize| {
+    let texts = within(rt, key)
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+/// Every element drawn within the one keyed `key`, at any depth, in the order drawn, and not one leaving it.
+pub(crate) fn within(rt: &Runtime<Window>, key: &str) -> Vec<ElementInfo> {
+    let elements = rt.elements();
+    let Some(at) = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    else {
+        return Vec::new();
+    };
+    let inside = |mut index: usize| {
         while let Some(parent) = elements[index].parent {
             if parent == at {
                 return true;
@@ -143,11 +156,10 @@ pub(crate) fn said_by(rt: &Runtime<Window>, key: &str) -> Option<String> {
         }
         false
     };
-    let texts = (0..elements.len())
-        .filter(|&index| within(index) && !elements[index].exiting)
-        .filter_map(|index| elements[index].text.clone())
-        .collect::<Vec<_>>();
-    (!texts.is_empty()).then(|| texts.join("\n"))
+    (0..elements.len())
+        .filter(|&index| inside(index) && !elements[index].exiting)
+        .map(|index| elements[index].clone())
+        .collect()
 }
 
 pub(crate) fn press(rt: &mut Runtime<Window>, key: &str) {

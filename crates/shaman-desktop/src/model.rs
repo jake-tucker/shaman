@@ -13,10 +13,10 @@
 //! What the model's entrance takes as the runtime hands it is translated once, by
 //! [`shaman_client_runtime::taking::model_event`]. The rest is the window's, as it is any Client's that drives the
 //! model's entrance: a listing into the Sidebar's listing the model holds, a stream that ended into a new subscription,
-//! a lifecycle event's Session catalog into that listing. When a Session on its way open says it is loading is a
-//! presentation clock's, which each Client keeps: the window's is `transcript::poll`. What the model does not hold yet
-//! the window leaves: the Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows on are
-//! the TUI's still, and the window draws none of them.
+//! a lifecycle event's Session catalog into that listing. What the model does not hold yet the window leaves: the
+//! Subagent tree, a Remote's loss held back for a grace and the ticks a live output grows on are the TUI's still, and
+//! the window draws none of them. The timers the window waits on with the model are the runtime's, asked for in what
+//! the window wants: when a Session on its way open is to say it is loading, the model keeps.
 //!
 //! The composer's text, caret and selection are the window's own; the draft it edits is the model's, kept under the
 //! Session in view. Each edit is handed to that draft as it is made, and the composer shows that draft afresh whenever
@@ -73,10 +73,13 @@ impl Window {
         }
     }
 
-    /// What the run is to keep as the window stands: nothing the first window draws moves of its own accord, waits on
-    /// a grace or follows a Subagent tree.
+    /// What the run is to keep as the window stands: the timer that ends the quiet time of a Session on its way open,
+    /// and nothing else: nothing the window draws moves of its own accord, waits on a grace or follows a Subagent tree.
     fn wants(&self) -> Wants {
-        Wants::default()
+        Wants {
+            opening_loading: self.model.open().loading_deadline(),
+            ..Wants::default()
+        }
     }
 
     /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
@@ -242,8 +245,10 @@ impl Window {
         if self.model.open().settled_route() == Some(&session) {
             return;
         }
-        let mut asks =
-            owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(session.clone()))));
+        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session.clone(),
+            moment(),
+        ))));
         asks.push(owed::opening(session));
         self.reply(asks);
         self.show_draft();

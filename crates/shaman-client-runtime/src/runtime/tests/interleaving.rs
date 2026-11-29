@@ -534,6 +534,7 @@ impl Schedule {
                 self.asked = Asked::Session(reference.clone());
                 let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
                     reference.clone(),
+                    moment,
                 ))));
                 asks.push(owed::opening(reference));
                 asks

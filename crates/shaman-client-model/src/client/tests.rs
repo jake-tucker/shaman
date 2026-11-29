@@ -55,7 +55,10 @@ fn model() -> ClientModel {
 /// A model whose main view has `session` open and hydrated.
 fn open_on(session: &SessionSnapshot) -> ClientModel {
     let mut model = model();
-    model.open_route(model.in_outlook(session.session.id));
+    model.open_route(
+        model.in_outlook(session.session.id),
+        std::time::Instant::now(),
+    );
     model.unblock_session_events();
     model
         .take_session_event(SessionEvent::snapshot(session.clone()))
@@ -69,7 +72,7 @@ fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
     let target = SessionReference::new(Outlook::Local, session.session.id);
     let mut model = model();
 
-    model.open_route(target.clone());
+    model.open_route(target.clone(), std::time::Instant::now());
     assert_eq!(model.open().route(), Some(&target));
     assert!(model.open().is_loading());
     assert!(model.open().events_blocked());
@@ -107,7 +110,7 @@ fn a_failed_attach_keeps_the_route_and_says_why_until_another_route_opens() {
     let session = snapshot();
     let target = SessionReference::new(Outlook::Local, session.session.id);
     let mut model = model();
-    model.open_route(target.clone());
+    model.open_route(target.clone(), std::time::Instant::now());
 
     model.fail_opening("it is gone");
     assert_eq!(
@@ -117,7 +120,7 @@ fn a_failed_attach_keeps_the_route_and_says_why_until_another_route_opens() {
     assert_eq!(model.open().route(), Some(&target));
     assert!(model.open().settled_route().is_none());
 
-    model.open_route(target.clone());
+    model.open_route(target.clone(), std::time::Instant::now());
     assert!(model.open().opening_error().is_none());
     assert_eq!(model.open().settled_route(), Some(&target));
 
@@ -208,7 +211,10 @@ fn an_update_the_session_already_holds_moves_nothing() {
 fn an_update_before_any_snapshot_is_refused() {
     let session = snapshot();
     let mut model = model();
-    model.open_route(model.in_outlook(session.session.id));
+    model.open_route(
+        model.in_outlook(session.session.id),
+        std::time::Instant::now(),
+    );
     model.unblock_session_events();
 
     assert!(
@@ -536,7 +542,7 @@ fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force
     let reference = model.in_outlook(session.session.id);
     assert!(model.view(&reference).is_none());
 
-    model.open_route(reference.clone());
+    model.open_route(reference.clone(), std::time::Instant::now());
     model.unblock_session_events();
     model
         .take_session_event(SessionEvent::snapshot(session))
@@ -683,4 +689,132 @@ fn a_snapshot_landing_again_keeps_what_the_reader_opened_in_its_view() {
     let view = model.view(&reference).expect("still held");
     assert!(!view.is_folded(activity));
     assert!(!view.is_collapsed(group));
+}
+
+/// The model with the Session `session` on its way open at the tests' moment.
+fn opening(session: &SessionSnapshot) -> (ClientModel, SessionReference) {
+    let mut model = crate::fixtures::model();
+    let target = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
+    (model, target)
+}
+
+fn elapse(model: &mut ClientModel, after: std::time::Duration) {
+    crate::fixtures::apply(
+        model,
+        crate::entrance::ClientEvent::OpeningLoadingDelayElapsed(crate::fixtures::moment_at(
+            crate::fixtures::start() + after,
+        )),
+    );
+}
+
+#[test]
+fn a_session_on_its_way_says_nothing_for_its_quiet_time_then_that_it_is_loading() {
+    use std::time::Duration;
+
+    use crate::session::OpeningLoading;
+
+    let session = snapshot();
+    let (mut model, _) = opening(&session);
+    let start = crate::fixtures::start();
+    let until = start + super::OPENING_LOADING_DELAY;
+    assert_eq!(model.open().loading(), OpeningLoading::QuietUntil(until));
+    assert_eq!(
+        model.open().loading_deadline(),
+        Some(until),
+        "what the runtime wakes the Client at"
+    );
+    assert!(
+        !model
+            .open()
+            .says_loading_at(start + Duration::from_millis(299))
+    );
+    assert!(
+        model.open().says_loading_at(until),
+        "a Client drawing by its own clock"
+    );
+
+    // A wake ahead of its time changes nothing; one at it, the Session says so.
+    elapse(&mut model, Duration::from_millis(200));
+    assert_eq!(model.open().loading(), OpeningLoading::QuietUntil(until));
+    elapse(&mut model, Duration::from_millis(300));
+    assert_eq!(model.open().loading(), OpeningLoading::Said);
+    assert_eq!(
+        model.open().loading_deadline(),
+        None,
+        "nothing more to wake for"
+    );
+
+    // It arrives: nothing to say.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttached {
+            snapshot: Box::new(session),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.open().loading(), OpeningLoading::Quiet);
+}
+
+#[test]
+fn a_session_that_fails_to_open_is_left_or_whose_server_shuts_down_says_nothing_of_loading() {
+    use crate::session::OpeningLoading;
+
+    let session = snapshot();
+    let (mut model, _) = opening(&session);
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::SessionAttachFailed(crate::session::AttachFailure::other(
+            "gone",
+        )),
+    );
+    assert_eq!(model.open().loading(), OpeningLoading::Quiet);
+
+    let (mut model, _) = opening(&session);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::Command(crate::entrance::SemanticSessionCommand::on_view(
+            crate::commands::SemanticCommandId::SessionNew,
+        )),
+    );
+    assert_eq!(
+        model.open().loading(),
+        OpeningLoading::Quiet,
+        "left for the Landing"
+    );
+
+    let (mut model, _) = opening(&session);
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::ServerShutdown(
+                shaman_protocol::ServerShutdown {
+                    instance_id: SessionId::new().as_uuid(),
+                    reason: shaman_protocol::ShutdownReason::Manual,
+                },
+            )),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.open().loading(),
+        OpeningLoading::Quiet,
+        "its Server shut down"
+    );
+
+    // Set to wait out nothing, as a test of a Client's asks.
+    let mut model = crate::fixtures::model();
+    model.set_opening_loading_delay(std::time::Duration::ZERO);
+    let target = model.in_outlook(session.session.id);
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target, crate::fixtures::moment()),
+    );
+    assert_eq!(
+        model.open().loading_deadline(),
+        Some(crate::fixtures::start())
+    );
 }

@@ -24,13 +24,17 @@ use crate::{
 const INTENT_LEFT: &str = "Worktree preparation left in its previous context; draft retained";
 
 impl ClientModel {
-    /// Carries the main view into `target` at once, before anything of it has
-    /// loaded: a claim standing is given up, and withdrawals owed in the
-    /// Session left are forgotten.
-    pub(crate) fn open_session(&mut self, target: SessionReference) -> Option<ProvisionalSession> {
+    /// Carries the main view into `target` at once, at `now`, before anything
+    /// of it has loaded: a claim standing is given up, and withdrawals owed in
+    /// the Session left are forgotten.
+    pub(crate) fn open_session(
+        &mut self,
+        target: SessionReference,
+        now: std::time::Instant,
+    ) -> Option<ProvisionalSession> {
         let released = self.abandon_provisional_session();
         self.submissions.forget_withdrawals();
-        self.open_route(target);
+        self.open_route(target, now);
         self.keys.close();
         self.clear_composer_line();
         released

@@ -5,6 +5,8 @@
 //! to a screen reader. Each Client draws them in its own way; they are said one
 //! way in both.
 
+use std::path::Path;
+
 use shaman_protocol::{Activity, ActivityStatus};
 
 use super::{SettledTurn, TurnMarker, WorkKind, WorkTally, reasoning_heading};
@@ -50,12 +52,6 @@ pub fn work_counted(kind: WorkKind, count: usize) -> String {
     format!("{count} {noun}")
 }
 
-/// A work Group's counts, kind by kind in the order a header names them, each
-/// kind its members hold.
-pub fn work_counts(members: &[&Activity]) -> Vec<String> {
-    WorkTally::of(members.iter().copied()).counts()
-}
-
 impl WorkTally {
     /// Its counts, kind by kind in the order a marker names them, leaving out
     /// a kind it holds none of: `1 tool`, `3 commands`, `2 edits`.
@@ -68,6 +64,46 @@ impl WorkTally {
             })
             .collect()
     }
+}
+
+/// An Activity's kind, as a reader is told it in the glossary's words: a
+/// Reasoning block by the word a Transcript shows for the state it is in.
+pub fn activity_kind(activity: &Activity) -> &'static str {
+    match activity {
+        Activity::Command { .. } => "Command",
+        Activity::ToolCall { .. } => "Tool call",
+        Activity::FileChange { .. } => "File change",
+        Activity::Reasoning { status, .. } => reasoning_label(*status),
+        Activity::Approval { .. } => "Approval",
+        Activity::Questionnaire { .. } => "Questionnaire",
+        Activity::Subagent { .. } => "Subagent",
+        Activity::Subsession { .. } => "Subsession",
+        Activity::Status { .. } => "Status",
+        Activity::Error { .. } => "Error",
+        Activity::Compaction { .. } => "Compaction",
+        Activity::Route { .. } => "Route",
+        Activity::Reroute { .. } => "Reroute",
+        Activity::Move { .. } => "Move",
+        Activity::WatchOutcome { .. } => "Watch outcome",
+        Activity::ModelCalls { .. } | Activity::Unknown { .. } => "Activity",
+    }
+}
+
+/// How a Tool Call is named where its row leads with it: the Tool, under the
+/// MCP server hosting it where it has one, then its input where it has any.
+pub fn tool_call_label(server: Option<&str>, name: &str, input: &str) -> String {
+    let tool = server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"));
+    if input.is_empty() {
+        tool
+    } else {
+        format!("{tool} {input}")
+    }
+}
+
+/// A path as a Transcript names it: within `workspace`, from there; anywhere
+/// else, whole.
+pub fn transcript_path(path: &Path, workspace: &Path) -> String {
+    shaman_text::paths::within(&path.to_string_lossy(), &workspace.to_string_lossy()).into_owned()
 }
 
 /// The member of a work Group still running, the latest of them where more
@@ -157,6 +193,125 @@ pub fn humanized_duration(duration_ms: u64) -> String {
     }
 }
 
+/// Where a run of Reasoning arrived, as a Reasoning Group's marker says it.
+/// A run of one says what the lone block it holds would. A longer run, while
+/// its latest block thinks, says that and the latest heading it knew, since a
+/// section not headed yet is the thinking the last heading announced; once it
+/// has settled, the heading its latest block led with, if any, how many steps
+/// it took, how many of them failed or were stopped, and what they spent in
+/// all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReasoningRun<'a> {
+    /// Whether its latest block is still thinking.
+    pub live: bool,
+    /// The state its latest block stands in.
+    pub status: ActivityStatus,
+    pub heading: Option<&'a str>,
+    /// How many blocks a settled run of more than one took.
+    pub steps: Option<usize>,
+    /// How its blocks settled short, where it counts them.
+    pub tally: SettledTally,
+    /// What its blocks spent thinking, summed, where they say.
+    pub spent_ms: Option<u64>,
+}
+
+impl<'a> ReasoningRun<'a> {
+    pub fn of(members: &[&'a Activity]) -> Self {
+        let blocks = members
+            .iter()
+            .filter_map(|member| match member {
+                Activity::Reasoning {
+                    status,
+                    title,
+                    duration_ms,
+                    ..
+                } => Some((*status, title.as_deref(), *duration_ms)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let status = members
+            .last()
+            .and_then(|latest| match latest {
+                Activity::Reasoning { status, .. } => Some(*status),
+                _ => None,
+            })
+            .unwrap_or(ActivityStatus::Completed);
+        let live = status == ActivityStatus::Active;
+        if let [(_, title, duration_ms)] = blocks.as_slice() {
+            return Self {
+                live,
+                status,
+                heading: reasoning_heading(*title),
+                steps: None,
+                tally: SettledTally::default(),
+                spent_ms: *duration_ms,
+            };
+        }
+        let latest = || match members.last() {
+            Some(Activity::Reasoning { title, .. }) => reasoning_heading(title.as_deref()),
+            _ => None,
+        };
+        if live {
+            return Self {
+                live,
+                status,
+                heading: blocks
+                    .iter()
+                    .rev()
+                    .find_map(|(_, title, _)| reasoning_heading(*title)),
+                steps: None,
+                tally: SettledTally::default(),
+                spent_ms: None,
+            };
+        }
+        Self {
+            live,
+            status,
+            heading: latest(),
+            steps: Some(members.len()),
+            tally: SettledTally::of(members),
+            spent_ms: blocks
+                .iter()
+                .filter_map(|(_, _, duration_ms)| *duration_ms)
+                .reduce(u64::saturating_add),
+        }
+    }
+
+    /// What its marker leads with: the word for the state the run stands in,
+    /// and its heading.
+    pub fn header(&self) -> String {
+        reasoning_header(reasoning_label(self.status), self.heading)
+    }
+
+    /// What its marker counts after its header: its steps, then how many
+    /// settled short each way.
+    pub fn counts(&self) -> Vec<String> {
+        let mut counts = Vec::new();
+        if let Some(steps) = self.steps {
+            counts.push(format!("{steps} steps"));
+        }
+        counts.extend(self.tally.counts().into_iter().map(|(_, count)| count));
+        counts
+    }
+
+    /// Its marker, as shown: `Thought: Which test · 3 steps · 1 failed · 4s`.
+    pub fn shown(&self) -> String {
+        let mut said = vec![self.header()];
+        said.extend(self.counts());
+        said.extend(self.spent_ms.map(humanized_duration));
+        said.join(" · ")
+    }
+
+    /// Its marker, as a screen reader says it: `Thought: Which test, 3 steps,
+    /// 1 failed, 4 seconds`.
+    pub fn spoken(&self) -> String {
+        let mut said = vec![self.header()];
+        said.extend(self.counts());
+        said.extend(self.spent_ms.map(spoken_duration));
+        said.join(", ")
+    }
+}
+
 /// A duration as a screen reader says it, at the precision
 /// [`humanized_duration`] shows it to the eye, each unit in its word:
 /// `48 seconds`, `1 minute 12 seconds`.
@@ -206,7 +361,7 @@ impl TurnMarker {
     }
 
     /// What the marker reads where it counts the Turn's work too, as the
-    /// desktop app's does: its label, then each kind of work it stands for,
+    /// desktop app's marker does: its label, then each kind of work it stands for,
     /// `Worked for 48s · 1 tool · 1 command · 1 edit`.
     pub fn counted(self) -> String {
         let mut said = vec![self.label()];
@@ -250,6 +405,92 @@ mod tests {
             ("1m 12s".into(), "1 minute 12 seconds".into())
         );
         assert_eq!(both(121_000), ("2m 1s".into(), "2 minutes 1 second".into()));
+    }
+
+    fn block(status: ActivityStatus, title: Option<&str>, duration_ms: Option<u64>) -> Activity {
+        Activity::Reasoning {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: shaman_protocol::TurnId::new(),
+            status,
+            title: title.map(str::to_owned),
+            content: "Weighing it up.".to_owned(),
+            content_truncated: false,
+            duration_ms,
+        }
+    }
+
+    #[test]
+    fn a_settled_run_of_reasoning_says_where_it_arrived_its_steps_how_they_settled_and_its_time() {
+        let blocks = [
+            block(
+                ActivityStatus::Completed,
+                Some("Read the fold"),
+                Some(1_000),
+            ),
+            block(ActivityStatus::Failed, Some("Try the spring"), Some(2_000)),
+            block(ActivityStatus::Completed, Some("Which test"), Some(1_500)),
+        ];
+        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
+        assert_eq!(run.shown(), "Thought: Which test · 3 steps · 1 failed · 4s");
+        assert_eq!(
+            run.spoken(),
+            "Thought: Which test, 3 steps, 1 failed, 4 seconds"
+        );
+
+        // A latest block the Provider left unheaded leaves the settled run no heading.
+        let blocks = [
+            block(ActivityStatus::Completed, Some("Read the fold"), None),
+            block(ActivityStatus::Interrupted, None, None),
+        ];
+        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
+        assert_eq!(run.shown(), "Thinking interrupted · 2 steps · 1 stopped");
+    }
+
+    #[test]
+    fn a_live_run_says_the_latest_heading_it_knew_and_a_run_of_one_says_what_its_block_would() {
+        let blocks = [
+            block(
+                ActivityStatus::Completed,
+                Some("Read the fold"),
+                Some(1_000),
+            ),
+            block(ActivityStatus::Active, None, None),
+        ];
+        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
+        assert!(run.live);
+        assert_eq!(
+            run.shown(),
+            "Thinking: Read the fold",
+            "no steps or time while live"
+        );
+
+        let one = [block(
+            ActivityStatus::Completed,
+            Some("Read the fold"),
+            Some(2_000),
+        )];
+        let run = ReasoningRun::of(&one.iter().collect::<Vec<_>>());
+        assert_eq!(
+            run.shown(),
+            "Thought: Read the fold · 2s",
+            "no count of one"
+        );
+    }
+
+    #[test]
+    fn an_activitys_kind_is_said_in_the_glossarys_words() {
+        let thinking = block(ActivityStatus::Active, None, None);
+        assert_eq!(activity_kind(&thinking), "Thinking");
+        let thought = block(ActivityStatus::Completed, None, None);
+        assert_eq!(activity_kind(&thought), "Thought");
+        assert_eq!(
+            tool_call_label(Some("shaman"), "list_providers", ""),
+            "shaman/list_providers"
+        );
+        assert_eq!(
+            tool_call_label(None, "read_file", "src/lib.rs"),
+            "read_file src/lib.rs"
+        );
     }
 
     #[test]

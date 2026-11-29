@@ -118,7 +118,8 @@ const SUPERSEDED_LABEL: &str = "Passed over";
 
 pub(super) use shaman_client_model::transcript::humanized_duration;
 use shaman_client_model::transcript::{
-    CutShort, SettledTally, reasoning_header, reasoning_label, running_member, work_counts,
+    CutShort, ReasoningRun, SettledTally, WorkTally, reasoning_header, reasoning_label,
+    running_member, tool_call_label, transcript_path,
 };
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
@@ -2117,7 +2118,7 @@ fn group_member_fingerprint(kind: GroupableKind, member: &Activity) -> u64 {
 fn group_header_spinner_line(kind: GroupableKind, members: &[&Activity]) -> Option<usize> {
     let live = match kind {
         GroupableKind::Work => running_member(members).is_some(),
-        GroupableKind::Reasoning => reasoning_group_is_live(members),
+        GroupableKind::Reasoning => ReasoningRun::of(members).live,
     };
     live.then_some(0)
 }
@@ -2864,21 +2865,7 @@ fn member_summary(member: &Activity, workspace: &Path) -> String {
     }
 }
 
-/// How the TUI draws a Group's members settling short of success: the
-/// Marker a settled Group wears for the worst of them, and each count its
-/// header ends on in the style of the outcome it counts. Which members those
-/// are, and the words, are the model's ([`SettledTally`]).
-trait CutShortStyle {
-    /// The failure × if any failed, otherwise the warning × a stopped
-    /// Subagent wears if any was stopped, otherwise `None`, leaving the kind
-    /// its own success Marker.
-    fn cut_short_marker(&self, theme: &Theme) -> Option<(&'static str, Style)>;
-
-    /// The counts a settled Group's header reports, each in the style of the
-    /// outcome it counts, leaving out any that are zero.
-    fn styled_counts(&self, theme: &Theme) -> Vec<(String, Style)>;
-}
-
+/// The style a Group's members settled short `way` are drawn in.
 fn cut_short_style(way: CutShort, theme: &Theme) -> Style {
     match way {
         CutShort::Failed => theme.feedback.error,
@@ -2886,17 +2873,22 @@ fn cut_short_style(way: CutShort, theme: &Theme) -> Style {
     }
 }
 
-impl CutShortStyle for SettledTally {
-    fn cut_short_marker(&self, theme: &Theme) -> Option<(&'static str, Style)> {
-        self.worst().map(|way| ("× ", cut_short_style(way, theme)))
-    }
+/// The Marker a settled Group wears for how its members settled: the failure
+/// × if any failed, otherwise the warning × a stopped Subagent wears if any
+/// was stopped, otherwise `None`, leaving the kind its own success Marker.
+/// Which members those are is the model's ([`SettledTally`]).
+fn cut_short_marker(tally: SettledTally, theme: &Theme) -> Option<(&'static str, Style)> {
+    tally.worst().map(|way| ("× ", cut_short_style(way, theme)))
+}
 
-    fn styled_counts(&self, theme: &Theme) -> Vec<(String, Style)> {
-        self.counts()
-            .into_iter()
-            .map(|(way, count)| (count, cut_short_style(way, theme)))
-            .collect()
-    }
+/// The counts a settled Group's header reports, each in the style of the
+/// outcome it counts, leaving out any that are zero.
+fn styled_counts(tally: SettledTally, theme: &Theme) -> Vec<(String, Style)> {
+    tally
+        .counts()
+        .into_iter()
+        .map(|(way, count)| (count, cut_short_style(way, theme)))
+        .collect()
 }
 
 /// Projects the header of a work Group, which counts its members kind by
@@ -2928,12 +2920,14 @@ fn render_work_group(
     let running = running_member(members);
     let (marker, marker_style) = match running {
         Some(_) => (spinner::MARKER, theme.accent.primary),
-        None => tally
-            .cut_short_marker(theme)
-            .unwrap_or(("✓ ", theme.feedback.success)),
+        None => cut_short_marker(tally, theme).unwrap_or(("✓ ", theme.feedback.success)),
     };
     let mut row = vec![SlotText::new(format!("  {marker}"), marker_style)];
-    for (index, count) in work_counts(members).into_iter().enumerate() {
+    for (index, count) in WorkTally::of(members.iter().copied())
+        .counts()
+        .into_iter()
+        .enumerate()
+    {
         if index > 0 {
             row.push(SlotText::new(" · ", theme.text.subdued));
         }
@@ -2945,7 +2939,7 @@ fn render_work_group(
             theme.text.subdued,
         ));
     } else {
-        for (count, style) in tally.styled_counts(theme) {
+        for (count, style) in styled_counts(tally, theme) {
             row.push(SlotText::new(" · ", theme.text.subdued));
             row.push(SlotText::new(count, style));
         }
@@ -2998,8 +2992,6 @@ fn render_reasoning_group(
     width: u16,
     hyperlinks: bool,
 ) -> UnitAnchor {
-    use crate::protocol::ActivityStatus;
-
     // A Group of one reads exactly as the lone block it holds: its header and
     // its Fold's two steps, driven by the Group's disclosure instead.
     if let [member] = members
@@ -3013,22 +3005,14 @@ fn render_reasoning_group(
     // stays in its run, and being cut off is where that run ended. Its Marker
     // speaks for every member, so a block cut short earlier in the run still
     // shows once the run settles.
-    let live = reasoning_group_is_live(members);
-    let status =
-        latest_reasoning(members).map_or(ActivityStatus::Completed, |latest| latest.status);
-    let tally = SettledTally::of(members);
-    let (marker, label, style) = match (live, tally.cut_short_marker(theme)) {
-        (false, Some((marker, style))) => (marker, reasoning_marker(status, theme).1, style),
-        _ => reasoning_marker(status, theme),
+    let run = ReasoningRun::of(members);
+    let (marker, label, style) = match (run.live, cut_short_marker(run.tally, theme)) {
+        (false, Some((marker, style))) => (marker, reasoning_marker(run.status, theme).1, style),
+        _ => reasoning_marker(run.status, theme),
     };
-    let heading = if live {
-        held_reasoning_heading(members)
-    } else {
-        latest_reasoning_heading(members)
-    };
-    let header = reasoning_header(label, heading);
+    let header = reasoning_header(label, run.heading);
     push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
-    if !live {
+    if !run.live {
         let header_line = lines
             .last_mut()
             .expect("a reasoning group always projects a header line");
@@ -3037,11 +3021,11 @@ fn render_reasoning_group(
             format!("{} steps", members.len()),
             theme.action.primary,
         ));
-        for (count, count_style) in tally.styled_counts(theme) {
+        for (count, count_style) in styled_counts(run.tally, theme) {
             header_line.spans.push(StyledSpan::text(" · ", style));
             header_line.spans.push(StyledSpan::text(count, count_style));
         }
-        if let Some(duration_ms) = summed_reasoning_duration(members) {
+        if let Some(duration_ms) = run.spent_ms {
             header_line.spans.push(StyledSpan::text(
                 format!(" · {}", humanized_duration(duration_ms)),
                 style,
@@ -3071,20 +3055,6 @@ fn render_reasoning_group(
     UnitAnchor::binary(header_source_lines, false)
 }
 
-/// The member a Reasoning Group's row speaks for: the latest one, which is
-/// where the run arrived and the only one it can still be in, since every
-/// earlier member had to settle for the next to follow it.
-fn latest_reasoning<'a>(members: &[&'a Activity]) -> Option<ReasoningActivity<'a>> {
-    members.last().copied().and_then(ReasoningActivity::of)
-}
-
-/// Whether a Reasoning Group stands for thinking going on right now, which is
-/// the one thing its row's whole wording turns on.
-fn reasoning_group_is_live(members: &[&Activity]) -> bool {
-    latest_reasoning(members)
-        .is_some_and(|reasoning| reasoning.status == crate::protocol::ActivityStatus::Active)
-}
-
 /// Projects one section of an expanded Reasoning Group: the heading the
 /// Provider led that section with, in bold so a reader scans the sections by
 /// their titles, over the prose it heads. There is no per-member fold marker
@@ -3110,44 +3080,6 @@ fn push_reasoning_section(
     lines.append(&mut reasoning_body_lines(
         &reasoning, theme, width, hyperlinks,
     ));
-}
-
-/// The description a settled Reasoning Group's row leads with, or `None` when
-/// its latest member carries no heading. Read off the last member rather than
-/// the last member that has one, because the row states where the thinking
-/// ended up: a run whose final section the Provider left unheaded ended up
-/// somewhere it did not name. A live row reaches back instead — see
-/// [`held_reasoning_heading`].
-fn latest_reasoning_heading<'a>(members: &[&'a Activity]) -> Option<&'a str> {
-    reasoning_heading(latest_reasoning(members)?.title)
-}
-
-/// The description a live Reasoning Group's row leads with: the heading of the
-/// latest member that has one. A settled row reads the last member alone
-/// because the run ended there and has nothing further to say, but a live row
-/// is naming a topic the reader is watching, and the section streaming under
-/// an unwritten heading is still the same thinking the last heading announced.
-fn held_reasoning_heading<'a>(members: &[&'a Activity]) -> Option<&'a str> {
-    members
-        .iter()
-        .rev()
-        .copied()
-        .filter_map(ReasoningActivity::of)
-        .find_map(|reasoning| reasoning_heading(reasoning.title))
-}
-
-/// The duration a Reasoning Group's row reports: the sum of what its members
-/// each spent, not the wall-clock span they cover, so the row stands for the
-/// thinking time it gathered rather than for the stretch of Transcript it
-/// occupies. A run whose members carry no durations reports none, exactly as a
-/// lone block without one does.
-fn summed_reasoning_duration(members: &[&Activity]) -> Option<u64> {
-    members
-        .iter()
-        .copied()
-        .filter_map(ReasoningActivity::of)
-        .filter_map(|reasoning| reasoning.duration_ms)
-        .reduce(u64::saturating_add)
 }
 
 /// Projects a Turn Fold's marker: the row a settled Turn stands as, drawn in
@@ -3254,17 +3186,6 @@ struct ToolCallActivity<'a> {
     output: &'a str,
     output_truncated: bool,
     omitted_parts: u32,
-}
-
-/// What a Tool Call's row reads: the Tool, qualified by the MCP server hosting
-/// it where there is one, then its input.
-fn tool_call_label(server: Option<&str>, name: &str, input: &str) -> String {
-    let tool = server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"));
-    if input.is_empty() {
-        tool
-    } else {
-        format!("{tool} {input}")
-    }
 }
 
 /// Projects a Tool Call through the same staged Fold a command's output folds
@@ -3676,14 +3597,6 @@ struct FileChangeActions {
     delete: &'static str,
     rename: &'static str,
     edit: &'static str,
-}
-
-/// Shortens only paths spelled inside the Session's execution directory, read
-/// as the text its Server wrote whatever platform this Client runs on, so a
-/// Remote's paths shorten too. No filesystem reads: deleted files and symlink
-/// spellings retain the same presentation.
-fn transcript_path(path: &Path, workspace: &Path) -> String {
-    shaman_text::paths::within(&path.to_string_lossy(), &workspace.to_string_lossy()).into_owned()
 }
 
 /// Projects a FileChange Activity as one compact row per changed file. A

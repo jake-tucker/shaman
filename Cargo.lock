@@ -5662,6 +5662,7 @@ version = "0.1.0"
 dependencies = [
  "shaman-icons",
  "shaman-protocol",
+ "shaman-text",
 ]
 
 [[package]]

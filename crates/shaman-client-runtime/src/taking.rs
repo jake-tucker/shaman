@@ -97,6 +97,7 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
         }
         RuntimeEvent::GraceElapsed(origin) => ClientEvent::GraceElapsed(origin),
         RuntimeEvent::Tick => ClientEvent::Tick(moment),
+        RuntimeEvent::OpeningLoadingDelayElapsed => ClientEvent::OpeningLoadingDelayElapsed(moment),
         other => return Err(other),
     })
 }

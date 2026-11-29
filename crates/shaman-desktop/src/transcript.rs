@@ -12,18 +12,24 @@
 //! - **A Message is one row**, its Markdown whole, and one streaming grows under Rune's fast feather edge
 //!   (`FAST_FEATHER`). The reader's Prompt is a bubble at the right of the column.
 //! - **A Turn Fold is one row**: its marker, and the work it opens onto, which the model keeps in the one row with it.
-//!   It glides open and shut on a spring of its own ([`FOLD_GLIDE`]), its marker held where it stood on screen. A
-//!   Turn still working has no fold, and its work stands unfolded.
+//!   It glides open and shut on a spring of its own ([`FOLD_GLIDE`]), its marker held where it stood on screen. What
+//!   the fold keeps outside it, the Turn's answer and a steer, stands as a row of its own open or shut. A Turn still
+//!   working has no fold, and its work stands unfolded.
 //! - **A Group** opens in place onto its members; what a member opens onto is drawn by the next surface to come.
 //!
-//! One drag selects across Messages, every Message's own selection group being cleared, and copies as Rune copies it.
+//! One drag selects across Messages, every Message's own selection group being cleared, and copies as Rune copies it
+//! (the crate's `AGENTS.md` says why ⌘C is Rune's).
 //! A secondary press offers "Copy" where there is a selection and "Copy link" on a link, and nothing else, in place of
 //! Rune's own menu; a link opens in the system's browser. Both go through the app's OS services (`src/os.rs`).
 //!
-//! Each unit is drawn under its key, the model's spelling of it, and says to a screen reader in its name what its
-//! colour and its icons carry; one that opens says whether it is open as its state.
+//! Each unit is drawn under its key, the model's spelling of it, and says to a screen reader in its name, in the words
+//! the model gives it, what its colour and its icons carry; one that opens says whether it is open as its state.
+//!
+//! A Session on its way open is blank, then says it is loading, as the model says: the model keeps when its quiet
+//! time ends, and the runtime's timer wakes the window then (`Wants::opening_loading`).
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{
@@ -35,10 +41,11 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
 };
+use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::transcript::{
-    CutShort, FoldStep, GroupableKind, KeysVersion, SettledTally, SettledTurn, TranscriptUnit,
-    TurnMarker, WorkKind, WorkTally, humanized_duration, reasoning_header, reasoning_label,
-    resolved_fold_step, running_member, spoken_duration,
+    CutShort, GroupableKind, KeysVersion, ReasoningRun, SettledTally, SettledTurn, TranscriptUnit,
+    TurnMarker, WorkTally, activity_kind, reasoning_header, reasoning_label, running_member,
+    tool_call_label, transcript_path,
 };
 use shaman_client_model::view::{PressedUnit, UnitPress};
 use shaman_protocol::{
@@ -82,6 +89,9 @@ pub(crate) const LOADING: &str = "Loading";
 /// What asks again for a Session that failed to open.
 pub(crate) const TRY_AGAIN: &str = "Try again";
 
+/// What goes back to the list from a Session that failed to open and is known to have been deleted.
+pub(crate) const BACK_TO_SESSIONS: &str = "Back to sessions";
+
 /// What the menu a secondary press opens offers, by its items' ids.
 pub(crate) const COPY: (&str, &str) = ("copy", "Copy");
 pub(crate) const COPY_LINK: (&str, &str) = ("copy-link", "Copy link");
@@ -102,67 +112,12 @@ pub(crate) fn viewport_key(session: &SessionReference) -> String {
     format!("transcript-{}", session.session_id)
 }
 
-/// A Session on its way open: the route it is on its way to, when the window first saw it so, and whether it has been
-/// on its way for longer than its quiet time and says so.
-#[derive(Debug)]
-pub(crate) struct OnItsWay {
-    route: SessionReference,
-    since: Option<f64>,
-    pub(crate) shown: bool,
-}
-
-impl OnItsWay {
-    /// `route` on its way open past its quiet time, as a scene poses it.
-    #[cfg(any(debug_assertions, test))]
-    pub(crate) fn shown(route: SessionReference) -> OnItsWay {
-        OnItsWay {
-            route,
-            since: None,
-            shown: true,
-        }
-    }
-}
-
-/// Moves a Session on its way open past its quiet time once it has been on its way that long, on the clock Rune polls
-/// with, and forgets it once it has arrived, failed or been left; true when that changed what the window draws.
-pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    let open = window.model.open();
-    let on_its_way = open
-        .route()
-        .filter(|_| open.is_loading() && open.opening_error().is_none())
-        .cloned();
-    let Some(route) = on_its_way else {
-        return window
-            .on_its_way
-            .take()
-            .is_some_and(|forgotten| forgotten.shown);
-    };
-    if window.on_its_way.as_ref().map(|way| &way.route) != Some(&route) {
-        window.on_its_way = Some(OnItsWay {
-            route,
-            since: None,
-            shown: false,
-        });
-    }
-    let quiet = window.timings.quiet_opening.as_secs_f64();
-    let way = window.on_its_way.as_mut().expect("just set");
-    if way.shown {
-        return false;
-    }
-    let since = *way.since.get_or_insert(clock);
-    let waited = clock - since;
-    if waited >= quiet {
-        way.shown = true;
-        return true;
-    }
-    tx.wake_after(std::time::Duration::from_secs_f64(quiet - waited));
-    false
-}
-
 /// What the Transcript is drawn in, held once for every row the list builds.
 struct Drawing {
     kit: Kit,
     markdown: MarkdownStyle,
+    /// Where the Session works, which the paths its work touched are named from.
+    workspace: PathBuf,
 }
 
 /// The pane: the open Session, what stands in its place while it is on its way or failed to open, or what to do while
@@ -181,12 +136,15 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         return pane.child(none_open(window, kit));
     }
     if let Some(error) = open.opening_error() {
-        return pane.child(failed_to_open(error, kit));
+        let departed = open
+            .route()
+            .is_some_and(|route| window.model.has_departed(route));
+        return pane.child(failed_to_open(error, departed, kit));
     }
     // Its Title is the band's, which heads the main view.
-    let (Some(reference), Some(_)) = (open.reference(), open.snapshot()) else {
+    let (Some(reference), Some(snapshot)) = (open.reference(), open.snapshot()) else {
         // On its way: blank for its quiet time, then saying so.
-        if window.on_its_way.as_ref().is_some_and(|way| way.shown) {
+        if open.loading() == OpeningLoading::Said {
             return pane.center().child(
                 text(LOADING)
                     .key("opening-loading")
@@ -199,6 +157,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
     let drawing = Rc::new(Drawing {
         kit: kit.clone(),
         markdown: styles.markdown.clone(),
+        workspace: snapshot.session.execution_directory.path.clone(),
     });
     pane.child(transcript(window, reference, drawing, version))
         .child(composer(window, kit))
@@ -237,8 +196,22 @@ fn none_open(window: &Window, kit: &Kit) -> El {
     )
 }
 
-/// The row a Session that failed to open stands as: why, as its Server said, and the way to ask for it again.
-fn failed_to_open(error: &str, kit: &Kit) -> El {
+/// The row a Session that failed to open stands as: why, as its Server said, and the way to ask for it again, or where
+/// the Session is known to have been `departed`, deleted, the way back to the list in its place, since asking again
+/// could only fail.
+fn failed_to_open(error: &str, departed: bool, kit: &Kit) -> El {
+    let action = if departed {
+        Button::new(BACK_TO_SESSIONS)
+            .on_press(Window::leave_session)
+            .build(kit)
+            .key("opening-back")
+    } else {
+        Button::new(TRY_AGAIN)
+            .variant(ButtonVariant::Contrast)
+            .on_press(Window::open_again)
+            .build(kit)
+            .key("opening-retry")
+    };
     col().w_full().grow(1.0).center().px(INSET).child(
         row()
             .key("opening-failed")
@@ -261,13 +234,7 @@ fn failed_to_open(error: &str, kit: &Kit) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(
-                Button::new(TRY_AGAIN)
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(Window::open_again)
-                    .build(kit)
-                    .key("opening-retry"),
-            ),
+            .child(action),
     )
 }
 
@@ -317,19 +284,9 @@ fn transcript(
                 };
                 let key = row.key.to_string();
                 memo(key.clone(), (row.revision, version), || {
-                    let view = window
-                        .model
-                        .open()
-                        .reference()
-                        .and_then(|open| window.model.view(open));
-                    let step = |activity: &Activity| {
-                        view.map_or(FoldStep::Folded, |view| {
-                            view.read(|folds, _, _| resolved_fold_step(folds, activity))
-                        })
-                    };
                     window
                         .model
-                        .read_transcript_row(at, |units| drawn_row(&key, units, &drawing, &step))
+                        .read_transcript_row(at, |units| drawn_row(&key, units, &drawing))
                         .unwrap_or_else(el)
                 })
             },
@@ -348,22 +305,17 @@ fn transcript(
         .child(rows)
 }
 
-/// The step each Activity's Fold stands at, as the model resolves it for the reader's view.
-type Steps<'a> = dyn Fn(&Activity) -> FoldStep + 'a;
-
 /// One row of the Transcript, keyed `key`, drawing `units`: a Turn Fold and what it opens onto, or one unit. A
 /// secondary press anywhere in it opens the menu a selection or a link offers.
-fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, step: &Steps<'_>) -> El {
+fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
     let row = match units {
-        [TranscriptUnit::TurnFold(marker), work @ ..] => {
-            turn_fold(key, *marker, work, drawing, step)
-        }
+        [TranscriptUnit::TurnFold(marker), work @ ..] => turn_fold(key, *marker, work, drawing),
         [unit, ..] => {
             let streaming = matches!(
                 unit,
                 TranscriptUnit::Message(message, _) if message.status == MessageStatus::Streaming
             );
-            drawn_unit(key, unit, drawing, step).streaming(streaming)
+            drawn_unit(key, unit, drawing).streaming(streaming)
         }
         [] => el(),
     };
@@ -373,13 +325,7 @@ fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, step: &
 
 /// A Turn Fold's row: its marker, and while it stands open the work it opens onto beside a rule down its leading
 /// edge, gliding open and shut on its own spring.
-fn turn_fold(
-    key: &str,
-    marker: TurnMarker,
-    work: &[TranscriptUnit<'_>],
-    drawing: &Drawing,
-    step: &Steps<'_>,
-) -> El {
+fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing: &Drawing) -> El {
     let k = &drawing.kit;
     let c = &k.c;
     let open = !marker.folded;
@@ -394,7 +340,7 @@ fn turn_fold(
     let head = k
         .interactive(
             row()
-                .key(marker_key)
+                .key(marker_key.clone())
                 .w_full()
                 .h(MARKER_HEIGHT)
                 .px(6.0)
@@ -404,11 +350,11 @@ fn turn_fold(
                 .child(chevron(open, k))
                 .child(icon(outcome, 12.0).color(tint))
                 .child(
-                    text(marker.label())
+                    text(marker.counted())
+                        .key(text_key(&marker_key))
                         .font(k.ty.small_medium)
                         .color(c.text_muted),
                 )
-                .children(counted(marker.work, k))
                 .child(el().grow(1.0).h(1.0).fill(c.border_muted)),
         )
         .role("button")
@@ -425,13 +371,14 @@ fn turn_fold(
         .gap(8.0)
         .child(head);
     if open {
+        // The model keeps in the fold's row only the units it disclosed.
         let mut opened = col().w_full().grow(1.0).min_w(0.0).gap(6.0);
         for unit in work {
             let unit = match unit {
                 TranscriptUnit::TurnMember(inner) => inner.as_ref(),
                 other => other,
             };
-            opened = opened.child(drawn_unit(&unit.key().to_string(), unit, drawing, step));
+            opened = opened.child(drawn_unit(&unit.key().to_string(), unit, drawing));
         }
         fold = fold.child(
             row()
@@ -444,16 +391,6 @@ fn turn_fold(
         );
     }
     fold.fold_glide(FOLD_GLIDE)
-}
-
-/// The counts a marker names after its words, faint: `1 tool · 1 command · 1 edit`.
-fn counted(work: WorkTally, k: &Kit) -> Option<El> {
-    let counts = work.counts();
-    (!counts.is_empty()).then(|| {
-        text(counts.join(" · "))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-    })
 }
 
 /// The chevron a marker opens and shuts by, pointing down while it stands open.
@@ -471,7 +408,7 @@ fn chevron(open: bool, k: &Kit) -> El {
 
 /// One unit, keyed `key`: a Message, a Prompt not yet delivered, a Group and what it opens onto, or an Activity's
 /// line.
-fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, step: &Steps<'_>) -> El {
+fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing) -> El {
     let k = &drawing.kit;
     let unit_el = col().key(key.to_owned()).w_full().min_w(0.0);
     match unit {
@@ -507,63 +444,70 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, step: &St
             kind,
             members,
             expanded,
-        } => group(key, *kind, members, *expanded, k),
-        TranscriptUnit::Activity(activity) => {
-            unit_el.child(activity_row(key, activity, step(activity), k))
-        }
+        } => group(key, *kind, members, *expanded, drawing),
+        TranscriptUnit::Activity(activity) => unit_el.child(activity_row(key, activity, drawing)),
         // A member stands under its Group's marker, in from it.
-        TranscriptUnit::GroupMember(activity) => {
-            unit_el
-                .pl(MEMBER_INDENT)
-                .child(activity_row(key, activity, step(activity), k))
-        }
-        TranscriptUnit::TurnMember(inner) => drawn_unit(key, inner, drawing, step),
+        TranscriptUnit::GroupMember(activity) => unit_el
+            .pl(MEMBER_INDENT)
+            .child(activity_row(key, activity, drawing)),
+        TranscriptUnit::TurnMember(inner) => drawn_unit(key, inner, drawing),
         // A Turn Fold heads its own row, never one inside another's.
-        TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, step),
+        TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing),
     }
 }
 
-/// A Prompt: a bubble at the right of the column, named for whose it is and how many Attachments it binds. One not
-/// yet delivered is drawn muted.
+/// A Prompt: a bubble at the right of the column. It says to a screen reader whose it is, then its text, then how many
+/// Attachments it binds; one not yet delivered is drawn muted, and says so.
 fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending: bool) -> El {
-    let label = match attachments {
-        0 => "You".to_owned(),
-        1 => "You, 1 attachment".to_owned(),
-        many => format!("You, {many} attachments"),
-    };
+    let mut bubble = col()
+        .max_w(BUBBLE)
+        .shrink()
+        .min_w(0.0)
+        .padding(12.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_02)
+        .role("group")
+        .label(if pending {
+            "You, not yet delivered"
+        } else {
+            "You"
+        });
+    match attachments {
+        0 => {}
+        1 => bubble = bubble.description("1 attachment"),
+        many => bubble = bubble.description(format!("{many} attachments")),
+    }
     row().w_full().min_w(0.0).justify_end().child(
-        col()
-            .max_w(BUBBLE)
-            .shrink()
-            .min_w(0.0)
-            .padding(12.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_02)
-            .role("group")
-            .label(label)
-            .child(
-                text(said.to_owned())
-                    .key(text_key(key))
-                    .font(k.ty.body)
-                    .color(if pending {
-                        k.c.text_muted
-                    } else {
-                        k.c.text_base
-                    })
-                    .selectable(true)
-                    .wrap()
-                    .min_w(0.0),
-            ),
+        bubble.child(
+            text(said.to_owned())
+                .key(text_key(key))
+                .font(k.ty.body)
+                .color(if pending {
+                    k.c.text_muted
+                } else {
+                    k.c.text_base
+                })
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
+        ),
     )
 }
 
 /// A Group, keyed `key`: its marker, and while it stands open what it opens onto: a work Group its members, each a
 /// unit the model plans after it, and a Reasoning Group its members' prose.
-fn group(key: &str, kind: GroupableKind, members: &[&Activity], expanded: bool, k: &Kit) -> El {
+fn group(
+    key: &str,
+    kind: GroupableKind,
+    members: &[&Activity],
+    expanded: bool,
+    drawing: &Drawing,
+) -> El {
+    let k = &drawing.kit;
     let c = &k.c;
     let group_id = members[0].id();
     let (lead, shown, spoken) = match kind {
-        GroupableKind::Work => work_marker(members, k),
+        GroupableKind::Work => work_marker(members, drawing),
         GroupableKind::Reasoning => reasoning_marker(members, k),
     };
     let marker_key = marker_key(key);
@@ -571,7 +515,7 @@ fn group(key: &str, kind: GroupableKind, members: &[&Activity], expanded: bool, 
     let head = k
         .interactive(
             row()
-                .key(marker_key)
+                .key(marker_key.clone())
                 .w_full()
                 .h(MARKER_HEIGHT)
                 .px(6.0)
@@ -580,7 +524,7 @@ fn group(key: &str, kind: GroupableKind, members: &[&Activity], expanded: bool, 
                 .radius(k.radius.sm)
                 .child(chevron(expanded, k))
                 .child(lead)
-                .child(shown.min_w(0.0).shrink()),
+                .child(shown.key(text_key(&marker_key)).min_w(0.0).shrink()),
         )
         .role("button")
         .label(spoken)
@@ -596,19 +540,34 @@ fn group(key: &str, kind: GroupableKind, members: &[&Activity], expanded: bool, 
         .gap(4.0)
         .child(head);
     if expanded && kind == GroupableKind::Reasoning {
-        let mut prose = col().w_full().min_w(0.0).gap(6.0).pl(26.0);
+        let mut prose = col()
+            .key(format!("{key}-prose"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .pl(26.0);
         for member in members {
-            if let Activity::Reasoning { content, .. } = member
-                && !content.trim().is_empty()
-            {
-                prose = prose.child(
-                    text(content.trim().to_owned())
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .selectable(true)
-                        .wrap()
-                        .min_w(0.0),
-                );
+            if let Activity::Reasoning { title, content, .. } = member {
+                if let Some(title) = title.as_deref().filter(|title| !title.trim().is_empty()) {
+                    prose = prose.child(
+                        text(title.to_owned())
+                            .font(k.ty.small_medium)
+                            .color(c.text_muted)
+                            .selectable(true)
+                            .wrap()
+                            .min_w(0.0),
+                    );
+                }
+                if !content.trim().is_empty() {
+                    prose = prose.child(
+                        text(content.trim().to_owned())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .selectable(true)
+                            .wrap()
+                            .min_w(0.0),
+                    );
+                }
             }
         }
         drawn = drawn.child(prose);
@@ -618,16 +577,15 @@ fn group(key: &str, kind: GroupableKind, members: &[&Activity], expanded: bool, 
 
 /// A work Group's marker: the Spinner while a member runs, otherwise the worst way a member settled, then its counts
 /// kind by kind, then the member running or how many settled short; and all of that in words.
-fn work_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
+fn work_marker(members: &[&Activity], drawing: &Drawing) -> (El, El, String) {
+    let k = &drawing.kit;
     let c = &k.c;
     let counts = WorkTally::of(members.iter().copied()).counts();
     let running = running_member(members);
     let tally = SettledTally::of(members);
     let lead = match (running, tally.worst()) {
         (Some(_), _) => Spinner::new().size(12.0).color(c.info.icon).build(k),
-        (None, Some(CutShort::Failed)) => icon(k.glyph.circle_x, 12.0).color(c.danger.icon),
-        (None, Some(CutShort::Stopped)) => icon(k.glyph.close, 12.0).color(c.warning.icon),
-        (None, None) => icon(k.glyph.check, 12.0).color(c.success.icon),
+        (None, worst) => settled_glyph(worst, k),
     };
     let mut shown = row().gap(6.0).center_y().child(
         text(counts.join(" · "))
@@ -636,7 +594,7 @@ fn work_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
     );
     let mut spoken = counts;
     if let Some(member) = running {
-        let what = activity_line(member);
+        let what = activity_line(member, &drawing.workspace);
         shown = shown.child(
             text(format!("Running {what}"))
                 .font(k.ty.small)
@@ -647,60 +605,56 @@ fn work_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
         spoken.push(format!("running {what}"));
     } else {
         for (way, count) in tally.counts() {
-            shown = shown.child(text(count.clone()).font(k.ty.small).color(match way {
-                CutShort::Failed => c.danger.fg,
-                CutShort::Stopped => c.warning.fg,
-            }));
+            shown = shown.child(
+                text(count.clone())
+                    .font(k.ty.small)
+                    .color(cut_short_tint(way, k)),
+            );
             spoken.push(count);
         }
     }
     (lead, shown, spoken.join(", "))
 }
 
-/// A Reasoning Group's marker: where its run arrived, in the words for its latest block's state and the heading it
-/// led with, with how long the run took once it has settled.
+/// The glyph a settled Group leads with: the worst way a member settled short, or the tick.
+fn settled_glyph(worst: Option<CutShort>, k: &Kit) -> El {
+    match worst {
+        Some(CutShort::Failed) => icon(k.glyph.circle_x, 12.0).color(k.c.danger.icon),
+        Some(CutShort::Stopped) => icon(k.glyph.close, 12.0).color(k.c.warning.icon),
+        None => icon(k.glyph.check, 12.0).color(k.c.success.icon),
+    }
+}
+
+/// The colour a count of members settled short `way` is drawn in.
+fn cut_short_tint(way: CutShort, k: &Kit) -> rune::Color {
+    match way {
+        CutShort::Failed => k.c.danger.fg,
+        CutShort::Stopped => k.c.warning.fg,
+    }
+}
+
+/// A Reasoning Group's marker: where its run arrived, in the model's words ([`ReasoningRun`]), led by the Spinner while
+/// it thinks, otherwise the worst way a block settled short, or its kind's glyph.
 fn reasoning_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
     let c = &k.c;
-    let latest = members.iter().rev().find_map(|member| match member {
-        Activity::Reasoning { status, title, .. } => Some((*status, title.as_deref())),
-        _ => None,
-    });
-    let (status, title) = latest.unwrap_or((ActivityStatus::Completed, None));
-    let header = reasoning_header(reasoning_label(status), title);
-    let live = status == ActivityStatus::Active;
-    let lead = if live {
-        Spinner::new().size(12.0).color(c.info.icon).build(k)
-    } else {
-        icon_glyph(shaman_icons::activity::REASONING, 12.0, c.icon_muted)
+    let run = ReasoningRun::of(members);
+    let lead = match (run.live, run.tally.worst()) {
+        (true, _) => Spinner::new().size(12.0).color(c.info.icon).build(k),
+        (false, Some(worst)) => settled_glyph(Some(worst), k),
+        (false, None) => icon_glyph(shaman_icons::activity::REASONING, 12.0, c.icon_muted),
     };
-    let spent = (!live)
-        .then(|| {
-            members
-                .iter()
-                .filter_map(|member| match member {
-                    Activity::Reasoning { duration_ms, .. } => *duration_ms,
-                    _ => None,
-                })
-                .reduce(u64::saturating_add)
-        })
-        .flatten();
-    let mut shown = header.clone();
-    let mut spoken = header;
-    if let Some(spent) = spent {
-        shown.push_str(&format!(" · {}", humanized_duration(spent)));
-        spoken.push_str(&format!(", {}", spoken_duration(spent)));
-    }
-    let shown = text(shown)
+    let shown = text(run.shown())
         .font(k.ty.small_medium)
         .color(c.text_muted)
         .truncate();
-    (lead, shown, spoken)
+    (lead, shown, run.spoken())
 }
 
 /// One Activity's line, keyed by its unit: the glyph of its kind in the colour of how it stands, then what it was,
-/// and in words its kind, what it was and how it stands. One that folds says whether its Fold stands open, at `step`:
-/// what it opens onto is drawn by the next surface to come.
-fn activity_row(key: &str, activity: &Activity, step: FoldStep, k: &Kit) -> El {
+/// and in words its kind, what it was and how it stands. Nothing opens it yet, so it says nothing of being open: what
+/// it opens onto is drawn by the next surface to come.
+fn activity_row(key: &str, activity: &Activity, drawing: &Drawing) -> El {
+    let k = &drawing.kit;
     let c = &k.c;
     let status = activity.status();
     let tint = match status {
@@ -712,15 +666,19 @@ fn activity_row(key: &str, activity: &Activity, step: FoldStep, k: &Kit) -> El {
             _ => c.icon_muted,
         },
     };
-    let what = activity_line(activity);
-    let mut spoken = vec![kind_word(activity).to_owned()];
-    if !what.is_empty() && what != kind_word(activity) {
+    let kind = activity_kind(activity);
+    let what = activity_line(activity, &drawing.workspace);
+    let mut spoken = vec![kind.to_owned()];
+    if !what.is_empty() && what != kind {
         spoken.push(what.clone());
     }
-    if let Some(standing) = status.and_then(status_word) {
+    // A Reasoning block's kind is already the word for how it stands.
+    if !matches!(activity, Activity::Reasoning { .. })
+        && let Some(standing) = status.and_then(status_word)
+    {
         spoken.push(standing.to_owned());
     }
-    let mut line = row()
+    row()
         .w_full()
         .min_w(0.0)
         .h(MARKER_HEIGHT)
@@ -728,11 +686,8 @@ fn activity_row(key: &str, activity: &Activity, step: FoldStep, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .role("group")
-        .label(spoken.join(", "));
-    if WorkKind::of(activity).is_some() {
-        line = line.expanded(step != FoldStep::Folded);
-    }
-    line.child(icon_glyph(kind_glyph(activity), 13.0, tint))
+        .label(spoken.join(", "))
+        .child(icon_glyph(kind_glyph(activity), 13.0, tint))
         .child(
             text(what)
                 .key(text_key(key))
@@ -767,27 +722,8 @@ fn kind_glyph(activity: &Activity) -> char {
         Activity::Route { .. } => activity::ROUTE,
         Activity::Reroute { .. } => activity::REROUTE,
         Activity::Move { .. } => activity::MOVE,
+        Activity::WatchOutcome { .. } => activity::WATCH_OUTCOME,
         _ => activity::UNKNOWN,
-    }
-}
-
-/// An Activity's kind as a screen reader says it, first of what its row says.
-fn kind_word(activity: &Activity) -> &'static str {
-    match activity {
-        Activity::Command { .. } => "Command",
-        Activity::ToolCall { .. } => "Tool call",
-        Activity::FileChange { .. } => "Edit",
-        Activity::Reasoning { .. } => "Reasoning",
-        Activity::Approval { .. } => "Approval",
-        Activity::Questionnaire { .. } => "Question",
-        Activity::Subagent { .. } => "Subagent",
-        Activity::Subsession { .. } => "Subsession",
-        Activity::Status { .. } => "Status",
-        Activity::Error { .. } => "Error",
-        Activity::Compaction { .. } => "Compaction",
-        Activity::Route { .. } | Activity::Reroute { .. } => "Route",
-        Activity::Move { .. } => "Move",
-        _ => "Activity",
     }
 }
 
@@ -802,26 +738,31 @@ fn status_word(status: ActivityStatus) -> Option<&'static str> {
     }
 }
 
-/// What an Activity was, in a line.
-fn activity_line(activity: &Activity) -> String {
+/// What an Activity was, in a line, as the TUI says it where it names one: a command's first line, a Tool Call's Tool
+/// and input, the first file a File Change touched, from `workspace`.
+fn activity_line(activity: &Activity, workspace: &std::path::Path) -> String {
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     match activity {
         Activity::Command { command, .. } => first(command),
-        Activity::ToolCall { name, input, .. } if input.is_empty() => name.clone(),
-        Activity::ToolCall { name, input, .. } => format!("{name} {}", first(input)),
+        Activity::ToolCall {
+            server,
+            name,
+            input,
+            ..
+        } => first(&tool_call_label(server.as_deref(), name, input)),
         Activity::Reasoning { status, title, .. } => {
             reasoning_header(reasoning_label(*status), title.as_deref())
         }
         Activity::FileChange { changes, .. } => changes
             .iter()
-            .filter_map(|change| match change {
+            .find_map(|change| match change {
                 FileChange::Add { path }
                 | FileChange::Delete { path }
-                | FileChange::Update { path, .. } => Some(path.display().to_string()),
+                | FileChange::Update { path, .. } => Some(transcript_path(path, workspace)),
                 FileChange::Unknown => None,
             })
-            .collect::<Vec<_>>()
-            .join(", "),
+            .unwrap_or_default()
+            .replace('\n', " "),
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
         Activity::Subagent { name, .. } => name.clone(),
         _ => String::new(),

@@ -3,58 +3,18 @@
 //! Clients read, a Session on its way open and one that fails to, and what a secondary press and a link do. Each unit
 //! is found by its key, open and shut, and read by what it says to a screen reader.
 
+use std::time::{Duration, Instant};
+
 use rune::Runtime;
-use shaman_client_model::transcript::UnitKey;
+use shaman_client_model::events::ManagedEvent;
+use shaman_client_model::transcript::{FoldStep, UnitKey};
 use shaman_protocol::{
-    ActivityId, EffectiveSettings, FoldPosture, GroupPosture, ReasoningVisibility, SessionSnapshot,
-    ToolCallVisibility, TurnId,
+    Activity, ActivityId, ActivityStatus, FoldPosture, GroupPosture, ReasoningVisibility,
+    SessionDeleted, SessionSnapshot, ToolCallVisibility, TurnId,
 };
 
 use super::*;
-use crate::os::Recorded;
-use crate::testing::{Opening, land, rect, settings_as};
-
-/// A window whose run has listed `snapshot`'s Session under Settings as `edit` leaves their defaults, and opened it
-/// as the reader pressing its row does, with what it asks of its run and of the OS.
-fn reading_under(
-    snapshot: &SessionSnapshot,
-    edit: impl FnOnce(&mut EffectiveSettings),
-) -> (Runtime<Window>, Replies, Recorded) {
-    let opened = Opening::new().open();
-    let (mut rt, recorded) = (opened.rt, opened.recorded);
-    let mut replies = running(&mut rt);
-    land(&mut rt, settings_as(edit));
-    let request = asked(&mut replies)
-        .into_iter()
-        .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ListSessions(request)) => Some(request),
-            _ => None,
-        })
-        .expect("the window asks for this machine's Sessions as its run begins");
-    hand(
-        &mut rt,
-        RuntimeEvent::SessionsListed {
-            request,
-            sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
-        },
-    );
-    press(&mut rt, &listed_key(&snapshot.session));
-    hand(
-        &mut rt,
-        RuntimeEvent::SessionAttached {
-            reference: SessionReference::new(Default::default(), snapshot.session.id),
-            snapshot: Box::new(snapshot.clone()),
-        },
-    );
-    settle(&mut rt);
-    asked(&mut replies);
-    (rt, replies, recorded)
-}
-
-/// A window reading `snapshot` under the default Settings.
-fn read(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies, Recorded) {
-    reading_under(snapshot, |_| ())
-}
+use crate::testing::{rect, server, within};
 
 /// A Session titled "Folded" whose one Turn worked for 48 seconds and settled.
 fn worked() -> (SessionSnapshot, TurnId, [ActivityId; 3]) {
@@ -62,6 +22,11 @@ fn worked() -> (SessionSnapshot, TurnId, [ActivityId; 3]) {
     let mut snapshot = fixtures::snapshot(&session, "Folded");
     let (turn, work) = fixtures::worked(&mut snapshot);
     (snapshot, turn, work)
+}
+
+/// A window reading `snapshot` under the default Settings, with what it asks of the OS.
+fn read(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies, Recorded) {
+    reading_under(snapshot, |_| ())
 }
 
 fn fold_key(turn: TurnId) -> String {
@@ -87,6 +52,24 @@ fn drawn(rt: &Runtime<Window>, key: &str) -> bool {
     find(rt, key).is_some()
 }
 
+/// The keys of the rows the model keeps, in reading order, and their version.
+fn row_keys(rt: &Runtime<Window>) -> (Vec<UnitKey>, shaman_client_model::transcript::KeysVersion) {
+    let rows = rt.state.model.transcript_rows().expect("a Session is open");
+    (
+        rows.rows().iter().map(|row| row.key).collect(),
+        rows.keys_version(),
+    )
+}
+
+/// What the line of the Activity keyed `key` says to a screen reader, and its open state.
+fn line(rt: &Runtime<Window>, key: &str) -> (String, Option<bool>) {
+    let line = within(rt, key)
+        .into_iter()
+        .find(|e| e.role == "group" && e.label.is_some())
+        .unwrap_or_else(|| panic!("{key:?} has its line"));
+    (line.label.unwrap(), line.expanded)
+}
+
 #[test]
 fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside_it() {
     let (snapshot, turn, [tool, ..]) = worked();
@@ -101,10 +84,9 @@ fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside
         "what its marker says, in words"
     );
     assert_eq!(marker.expanded, Some(false), "and that it stands shut");
-    let shown = text_of(&rt, &marker_key(&fold));
-    assert!(
-        shown.contains("Worked for 48s") && shown.contains("1 tool · 1 command · 1 edit"),
-        "{shown:?}"
+    assert_eq!(
+        text_of(&rt, &text_key(&marker_key(&fold))),
+        "Worked for 48s · 1 tool · 1 command · 1 edit"
     );
     assert!(!drawn(&rt, &group_key(tool)), "its work is behind it");
 
@@ -120,15 +102,13 @@ fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside
     let answer = rect(&rt, &message_key(snapshot.messages[1].id));
     assert!(prompt.bottom() <= marker.y && marker.bottom() <= answer.y);
     assert_eq!(
-        element(&rt, &text_key(&message_key(snapshot.messages[0].id)))
-            .text
-            .as_deref(),
-        Some("Fold the Turn's work away")
+        text_of(&rt, &text_key(&message_key(snapshot.messages[0].id))),
+        "Fold the Turn's work away"
     );
-    let answer = text_of(&rt, &text_key(&message_key(snapshot.messages[1].id)));
+    let said = text_of(&rt, &text_key(&message_key(snapshot.messages[1].id)));
     assert!(
-        answer.contains("The work now stands behind its fold. Its spring glides."),
-        "the answer is drawn as Markdown, its emphasis no asterisks: {answer:?}"
+        said.contains("The work now stands behind its fold. Its spring glides."),
+        "the answer is drawn as Markdown, its emphasis no asterisks: {said:?}"
     );
 }
 
@@ -137,12 +117,22 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     let (snapshot, turn, [tool, command, edit]) = worked();
     let (mut rt, mut replies, _) = read(&snapshot);
     let fold = fold_key(turn);
-    let rows = |rt: &Runtime<Window>| rt.state.model.transcript_rows().unwrap().len();
-    let rows_shut = rows(&rt);
+    let answer = message_key(snapshot.messages[1].id);
+    let shut_rows = row_keys(&rt);
     let (shut, _) = heights(&rt, &fold);
 
     press(&mut rt, &marker_key(&fold));
-    assert_eq!(rows(&rt), rows_shut, "opened, it is still one row");
+    assert_eq!(
+        row_keys(&rt),
+        shut_rows,
+        "opened, it is still one row, and no key has moved"
+    );
+    assert!(
+        !within(&rt, &fold)
+            .iter()
+            .any(|e| e.key.as_deref() == Some(answer.as_str())),
+        "the answer stands outside the fold, its own row"
+    );
     assert_eq!(element(&rt, &marker_key(&fold)).expanded, Some(true));
     assert!(
         asked(&mut replies).is_empty(),
@@ -163,15 +153,14 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
         shut < partway && partway < open,
         "{shut} < {partway} < {open}"
     );
-    for _ in 0..8 {
-        rt.frame(1.0 / 60.0);
-    }
+    frames(&mut rt, 8);
     let (there, _) = heights(&rt, &fold);
     assert!((there - open).abs() <= 1.0, "{there} at 0.18s, not {open}");
     rt.frame(0.25);
     assert_eq!(heights(&rt, &fold).0, there, "and rests");
 
-    // Its Group opens in place onto its members, each found by its key and saying what it is.
+    // Its Group opens in place onto its members, each found by its key and saying what it is, and nothing of being
+    // open: nothing opens a member yet.
     press(&mut rt, &marker_key(&group_key(tool)));
     assert_eq!(
         element(&rt, &marker_key(&group_key(tool))).expanded,
@@ -180,20 +169,13 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     for (member, said) in [
         (tool, "Tool call, read_file src/transcript.rs, completed"),
         (command, "Command, cargo test, completed"),
+        (edit, "File change, src/transcript.rs, completed"),
     ] {
-        let line = find(&rt, &activity_key(member))
-            .and_then(|_| {
-                rt.elements()
-                    .into_iter()
-                    .find(|e| e.label.as_deref() == Some(said) && !e.exiting)
-            })
-            .unwrap_or_else(|| panic!("{said:?} is drawn"));
-        assert_eq!(line.expanded, Some(false), "{said}: its Fold stands shut");
+        assert_eq!(line(&rt, &activity_key(member)), (said.to_owned(), None));
     }
-    assert!(drawn(&rt, &activity_key(edit)));
-    assert_eq!(rows(&rt), rows_shut, "all of it in the fold's one row");
+    assert_eq!(row_keys(&rt), shut_rows, "all of it in the fold's one row");
 
-    // Shut again, it glides back to its marker.
+    // Shut again, it glides back to its marker, every key where it was.
     press(&mut rt, &marker_key(&fold));
     assert_eq!(element(&rt, &marker_key(&fold)).expanded, Some(false));
     rt.frame(0.05);
@@ -202,6 +184,7 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     rt.frame(0.25);
     assert!((heights(&rt, &fold).0 - shut).abs() <= 1.0);
     assert!(!drawn(&rt, &group_key(tool)));
+    assert_eq!(row_keys(&rt), shut_rows);
 }
 
 #[test]
@@ -210,7 +193,7 @@ fn a_turn_still_working_shows_its_work_unfolded_and_its_group_opens_in_place() {
     let mut snapshot = fixtures::snapshot(&session, "Working");
     fixtures::worked(&mut snapshot);
     let (working, [built, testing]) = fixtures::still_working(&mut snapshot);
-    let (mut rt, _replies, _) = read(&snapshot);
+    let (mut rt, _replies) = reading(&snapshot);
 
     assert!(
         !drawn(&rt, &fold_key(working)),
@@ -245,27 +228,84 @@ fn a_turn_still_working_shows_its_work_unfolded_and_its_group_opens_in_place() {
     assert!(!drawn(&rt, &activity_key(testing)));
 }
 
+/// A block of Reasoning of `turn_id`'s headed `title`, settled as `status` after `duration_ms`.
+fn thought(turn_id: TurnId, title: &str, status: ActivityStatus, duration_ms: u64) -> Activity {
+    Activity::Reasoning {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        title: Some(title.to_owned()),
+        content: format!("Weighing up {title}."),
+        content_truncated: false,
+        duration_ms: Some(duration_ms),
+    }
+}
+
+#[test]
+fn a_reasoning_group_opens_onto_its_prose_and_says_what_the_tui_says() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Thinking");
+    let (working, _) = fixtures::still_working(&mut snapshot);
+    let first = fixtures::act(
+        &mut snapshot,
+        thought(working, "Read the fold", ActivityStatus::Completed, 1_000),
+    );
+    fixtures::act(
+        &mut snapshot,
+        thought(working, "Try the spring", ActivityStatus::Failed, 2_000),
+    );
+    fixtures::act(
+        &mut snapshot,
+        thought(working, "Which test", ActivityStatus::Completed, 1_500),
+    );
+    let (mut rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
+    });
+    let group = group_key(first);
+
+    let marker = element(&rt, &marker_key(&group));
+    assert_eq!(
+        marker.label.as_deref(),
+        Some("Thought: Which test, 3 steps, 1 failed, 4 seconds")
+    );
+    assert_eq!(
+        text_of(&rt, &text_key(&marker_key(&group))),
+        "Thought: Which test · 3 steps · 1 failed · 4s"
+    );
+    assert_eq!(marker.expanded, Some(false));
+    let prose = format!("{group}-prose");
+    assert!(!drawn(&rt, &prose));
+
+    press(&mut rt, &marker_key(&group));
+    assert_eq!(element(&rt, &marker_key(&group)).expanded, Some(true));
+    let said = text_of(&rt, &prose);
+    assert!(
+        said.contains("Read the fold")
+            && said.contains("Weighing up Try the spring.")
+            && said.contains("Weighing up Which test."),
+        "each block's heading and prose: {said:?}"
+    );
+
+    settle(&mut rt);
+    press(&mut rt, &marker_key(&group));
+    settle(&mut rt);
+    assert_eq!(element(&rt, &marker_key(&group)).expanded, Some(false));
+    assert!(!drawn(&rt, &prose));
+}
+
 #[test]
 fn the_transcript_reads_the_settings_both_clients_share() {
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Settings");
-    let (worked, [tool, command, edit]) = fixtures::worked(&mut snapshot);
+    let (worked, _) = fixtures::worked(&mut snapshot);
     let (working, [built, _]) = fixtures::still_working(&mut snapshot);
     let thinking = fixtures::act(
         &mut snapshot,
-        shaman_protocol::Activity::Reasoning {
-            id: ActivityId::new(),
-            turn_id: working,
-            status: shaman_protocol::ActivityStatus::Completed,
-            title: Some("Which test".to_owned()),
-            content: "The fold's test first.".to_owned(),
-            content_truncated: false,
-            duration_ms: Some(2_000),
-        },
+        thought(working, "Which test", ActivityStatus::Completed, 2_000),
     );
 
     // As Shaman ships: Groups collapsed, Reasoning hidden, Tool Calls shown, Folds folded.
-    let (rt, _, _) = read(&snapshot);
+    let (rt, _) = reading(&snapshot);
     assert!(drawn(&rt, &group_key(built)));
     assert!(!drawn(&rt, &group_key(thinking)), "Reasoning is hidden");
     assert_eq!(
@@ -275,19 +315,20 @@ fn the_transcript_reads_the_settings_both_clients_share() {
         Some("Worked for 48 seconds, 1 tool, 1 command, 1 edit")
     );
 
-    // Groups off: each Activity a row of its own, its Fold as the fold posture opens it.
+    // Groups off: each Activity a row of its own.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
         settings.transcript.groups = GroupPosture::Off;
     });
     assert!(!drawn(&rt, &group_key(built)));
-    assert!(drawn(&rt, &activity_key(built)));
-    assert_eq!(
-        element(&rt, &activity_key(built)).key,
-        Some(activity_key(built))
+    assert!(
+        row_keys(&rt).0.contains(&UnitKey::Activity(built)),
+        "the command is a row of its own"
     );
+    assert!(drawn(&rt, &activity_key(built)));
 
-    // Groups expanded, the fold posture expanded: Groups open onto members whose Folds stand open.
-    let (mut rt, _, _) = reading_under(&snapshot, |settings| {
+    // Groups expanded: a Group stands open onto its members. The fold posture expanded: a member's Fold stands open,
+    // as the model reads it for the window.
+    let (rt, _, _) = reading_under(&snapshot, |settings| {
         settings.transcript.groups = GroupPosture::Expanded;
         settings.transcript.default_fold_posture = FoldPosture::Expanded;
     });
@@ -295,32 +336,23 @@ fn the_transcript_reads_the_settings_both_clients_share() {
         element(&rt, &marker_key(&group_key(built))).expanded,
         Some(true)
     );
-    press(&mut rt, &marker_key(&fold_key(worked)));
-    settle(&mut rt);
-    for member in [tool, command, edit] {
-        let elements = rt.elements();
-        let row = elements
-            .iter()
-            .find(|e| {
-                !e.exiting
-                    && e.expanded.is_some()
-                    && e.role == "group"
-                    && e.parent.is_some_and(|parent| {
-                        elements[parent].key.as_deref() == Some(activity_key(member).as_str())
-                    })
-            })
-            .unwrap_or_else(|| panic!("{member:?}'s line is drawn"));
-        assert_eq!(row.expanded, Some(true), "{:?}", row.label);
-    }
+    assert!(drawn(&rt, &activity_key(built)));
+    let view = rt
+        .state
+        .model
+        .view(rt.state.model.open().reference().unwrap())
+        .unwrap();
+    assert_eq!(view.fold_step(built, FoldStep::Folded), FoldStep::Expanded);
 
     // Reasoning shown, Tool Calls hidden: the Reasoning Group stands, no Tool Call is drawn or counted.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
         settings.transcript.tool_call_visibility = ToolCallVisibility::Hidden;
     });
-    let reasoning = element(&rt, &marker_key(&group_key(thinking)));
     assert_eq!(
-        reasoning.label.as_deref(),
+        element(&rt, &marker_key(&group_key(thinking)))
+            .label
+            .as_deref(),
         Some("Thought: Which test, 2 seconds")
     );
     assert_eq!(
@@ -355,24 +387,27 @@ fn the_column_keeps_the_prototypes_cap_whatever_session_content_width_says() {
     }
 }
 
-/// The Session `snapshot` listed, and the reader carried into it by pressing its row, its attach not yet answered.
-fn on_its_way(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
-    let (mut rt, mut replies) = listing(&[(snapshot.session.clone(), "Draw the invite")]);
-    press(&mut rt, &listed_key(&snapshot.session));
-    assert!(
-        asked(&mut replies)
-            .iter()
-            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ViewAndAttach(_)))),
-        "its attach is asked for"
-    );
-    (rt, replies)
+/// When the run is asked to wake the window to say a Session on its way is loading, as its latest reply wants.
+fn wants_woken(replies: &mut Replies) -> Option<Instant> {
+    std::iter::from_fn(|| replies.ready())
+        .filter_map(|reply| reply.wants)
+        .last()
+        .and_then(|wants| wants.opening_loading)
 }
 
 #[test]
-fn a_session_on_its_way_is_named_at_once_blank_for_300ms_then_loading() {
-    let (snapshot, _, _) = worked();
-    let (mut rt, _replies) = on_its_way(&snapshot);
+fn a_session_on_its_way_is_named_at_once_blank_for_its_quiet_time_then_loading() {
+    let (first, _, _) = worked();
+    let second = fixtures::snapshot(&fixtures::session(), "Second");
+    let (mut rt, mut replies) = listing(&[
+        (first.session.clone(), "Draw the invite"),
+        (second.session.clone(), "Draw the band"),
+    ]);
+    asked(&mut replies);
 
+    let before = Instant::now();
+    press(&mut rt, &listed_key(&first.session));
+    let after = Instant::now();
     assert_eq!(
         text_of(&rt, "band-title"),
         "Draw the invite",
@@ -380,36 +415,46 @@ fn a_session_on_its_way_is_named_at_once_blank_for_300ms_then_loading() {
     );
     assert!(!drawn(&rt, "opening-loading"), "the main view is blank");
     assert!(!drawn(&rt, "composer"));
-    rt.frame(0.25);
-    assert!(!drawn(&rt, "opening-loading"), "still, at 250ms");
-    rt.frame(0.06);
-    assert_eq!(
-        text_of(&rt, "opening-loading"),
-        LOADING,
-        "past 300ms it says so"
+    let woken = wants_woken(&mut replies).expect("the run is asked to wake the window");
+    assert!(
+        woken >= before + Duration::from_millis(300) && woken <= after + Duration::from_millis(300),
+        "300ms after it was opened"
     );
+    // A wake ahead of its time says nothing.
+    hand(&mut rt, RuntimeEvent::OpeningLoadingDelayElapsed);
+    assert!(!drawn(&rt, "opening-loading"));
+
+    // Another, its quiet time set to pass at once, says it is loading as the run wakes the window.
+    rt.update(|window, _| window.model.set_opening_loading_delay(Duration::ZERO));
+    press(&mut rt, &listed_key(&second.session));
+    assert_eq!(text_of(&rt, "band-title"), "Draw the band");
+    assert!(
+        !drawn(&rt, "opening-loading"),
+        "not before the run wakes it"
+    );
+    hand(&mut rt, RuntimeEvent::OpeningLoadingDelayElapsed);
+    assert_eq!(text_of(&rt, "opening-loading"), LOADING);
+    assert_eq!(wants_woken(&mut replies), None, "nothing more to wake for");
+
     hand(
         &mut rt,
         RuntimeEvent::SessionAttached {
-            reference: SessionReference::new(Default::default(), snapshot.session.id),
-            snapshot: Box::new(snapshot.clone()),
+            reference: SessionReference::new(Default::default(), second.session.id),
+            snapshot: Box::new(second.clone()),
         },
     );
     assert!(!drawn(&rt, "opening-loading"));
     assert_eq!(
         text_of(&rt, "band-title"),
-        "Folded",
+        "Second",
         "its own Title, once read"
     );
-    assert!(rt.state.on_its_way.is_none());
 }
 
-#[test]
-fn a_session_that_fails_to_open_is_an_error_row_with_try_again() {
-    let (snapshot, _, _) = worked();
-    let (mut rt, mut replies) = on_its_way(&snapshot);
-    let reference = SessionReference::new(Default::default(), snapshot.session.id);
-    rt.frame(0.4);
+/// The Session `snapshot` listed, the reader carried into it and its attach failing.
+fn failed_to_open(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies, SessionReference) {
+    let (mut rt, mut replies) = listing(&[(snapshot.session.clone(), "Draw the invite")]);
+    let reference = carried_into(&mut rt, &mut replies, &snapshot.session);
     hand(
         &mut rt,
         RuntimeEvent::SessionAttachFailed {
@@ -419,6 +464,14 @@ fn a_session_that_fails_to_open_is_an_error_row_with_try_again() {
             ),
         },
     );
+    asked(&mut replies);
+    (rt, replies, reference)
+}
+
+#[test]
+fn a_session_that_fails_to_open_is_an_error_row_with_try_again() {
+    let (snapshot, _, _) = worked();
+    let (mut rt, mut replies, reference) = failed_to_open(&snapshot);
 
     assert!(!drawn(&rt, "opening-loading"));
     assert_eq!(
@@ -432,20 +485,42 @@ fn a_session_that_fails_to_open_is_an_error_row_with_try_again() {
     assert_eq!(text_of(&rt, "band-title"), "Draw the invite", "still named");
 
     press(&mut rt, "opening-retry");
+    let attaches = asked(&mut replies)
+        .into_iter()
+        .filter(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ViewAndAttach(_))))
+        .collect::<Vec<_>>();
     assert!(
-        asked(&mut replies).iter().any(|ask| matches!(
-            ask,
-            Ask::Runtime(RuntimeRequest::ViewAndAttach(asked)) if *asked == reference
-        )),
-        "Try again asks for its attach again"
+        matches!(
+            attaches.as_slice(),
+            [Ask::Runtime(RuntimeRequest::ViewAndAttach(asked))] if *asked == reference
+        ),
+        "Try again asks for its attach again, once: {} asked",
+        attaches.len()
     );
     assert!(!drawn(&rt, "opening-error"));
     assert!(
         !drawn(&rt, "opening-loading"),
         "blank again for its quiet time"
     );
-    rt.frame(0.31);
-    assert!(drawn(&rt, "opening-loading"));
+}
+
+#[test]
+fn a_session_known_deleted_that_fails_to_open_offers_the_way_back_and_not_try_again() {
+    let (snapshot, _, _) = worked();
+    let (mut rt, _replies, _) = failed_to_open(&snapshot);
+    land(
+        &mut rt,
+        server(ManagedEvent::SessionDeleted(SessionDeleted {
+            session_id: snapshot.session.id,
+        })),
+    );
+
+    assert!(!drawn(&rt, "opening-retry"), "asking again could only fail");
+    let back = element(&rt, "opening-back");
+    assert_eq!(back.role, "button");
+    assert_eq!(back.label.as_deref(), Some(BACK_TO_SESSIONS));
+    press(&mut rt, "opening-back");
+    assert!(drawn(&rt, "choose-session"), "back to the list");
 }
 
 /// Drags from the start of the text keyed `from` to the end of the one keyed `to`.
@@ -460,12 +535,17 @@ fn drag_across(rt: &mut Runtime<Window>, from: &str, to: &str) {
     rt.frame(0.0);
 }
 
-/// A secondary press at the middle of what is keyed `key`.
-fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
-    let (x, y) = rt.find(key).expect("something to press");
+/// A secondary press at `(x, y)`.
+fn secondary_press_at(rt: &mut Runtime<Window>, (x, y): (f32, f32)) {
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.0);
+}
+
+/// A secondary press at the middle of what is keyed `key`.
+fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
+    let at = rt.find(key).expect("something to press");
+    secondary_press_at(rt, at);
 }
 
 /// The titles of the menu open, in order.
@@ -481,6 +561,17 @@ fn menu(rt: &Runtime<Window>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A point over the first character of the link that is the whole of a paragraph saying `link`, within what is keyed
+/// `key`.
+fn link_at(rt: &Runtime<Window>, key: &str, link: &str) -> (f32, f32) {
+    let paragraph = within(rt, key)
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(link))
+        .unwrap_or_else(|| panic!("a paragraph saying {link:?} within {key:?}"));
+    let [x, y, _, h] = paragraph.rect;
+    (x + 4.0, y + h / 2.0)
 }
 
 #[test]
@@ -505,6 +596,13 @@ fn one_drag_selects_across_messages_and_a_secondary_press_offers_copy_alone() {
     rt.resolve_popup(Some(COPY.0)).unwrap();
     rt.frame(0.0);
     assert_eq!(recorded.copied.borrow().as_slice(), [selected]);
+
+    // On a link while something is selected: both, and nothing else.
+    drag_across(&mut rt, &prompt, &answer);
+    let link = link_at(&rt, &answer, "Rune");
+    secondary_press_at(&mut rt, link);
+    assert_eq!(menu(&rt), ["Copy", "Copy link"]);
+    rt.resolve_popup(None).unwrap();
 }
 
 #[test]
@@ -526,9 +624,7 @@ fn a_link_opens_in_the_systems_browser_and_a_secondary_press_on_it_offers_copy_l
         "through the app's own service"
     );
 
-    rt.secondary_down(link.0, link.1);
-    rt.secondary_up(link.0, link.1);
-    rt.frame(0.0);
+    secondary_press_at(&mut rt, link);
     assert_eq!(menu(&rt), ["Copy link"], "Copy link, and nothing else");
     rt.resolve_popup(Some(COPY_LINK.0)).unwrap();
     rt.frame(0.0);
@@ -536,26 +632,4 @@ fn a_link_opens_in_the_systems_browser_and_a_secondary_press_on_it_offers_copy_l
         recorded.copied.borrow().as_slice(),
         ["https://example.com/rune"]
     );
-}
-
-/// A point on the link that is the whole of a paragraph saying `link`, within what is keyed `within`: over its first
-/// character.
-fn link_at(rt: &Runtime<Window>, within: &str, link: &str) -> (f32, f32) {
-    let elements = rt.elements();
-    let paragraph = elements
-        .iter()
-        .filter(|e| !e.exiting && e.text.as_deref() == Some(link))
-        .find(|e| {
-            let mut at = e.parent;
-            while let Some(parent) = at {
-                if elements[parent].key.as_deref() == Some(within) {
-                    return true;
-                }
-                at = elements[parent].parent;
-            }
-            false
-        })
-        .unwrap_or_else(|| panic!("a paragraph saying {link:?} within {within:?}"));
-    let [x, y, _, h] = paragraph.rect;
-    (x + 4.0, y + h / 2.0)
 }

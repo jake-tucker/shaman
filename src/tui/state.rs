@@ -140,9 +140,6 @@ pub(super) const WHEEL_SCROLL_ROWS: usize = 3;
 /// [`WHEEL_SCROLL_ROWS`] as the rows the Insights panels scroll through
 /// their body.
 const METRICS_WHEEL_ROWS: u16 = WHEEL_SCROLL_ROWS as u16;
-/// How long an optimistic Session shell stays visually quiet before it asks
-/// the reader to wait. This is fixed presentation behavior, not a Setting.
-const OPEN_SESSION_LOADING_DELAY: Duration = Duration::from_millis(300);
 /// How long after one left press a second one at the same place continues
 /// the click count rather than starting it over. Fixed presentation
 /// behavior, not a Setting; injectable for tests.
@@ -351,14 +348,6 @@ impl PointableSpan {
     fn contains(&self, position: Position) -> bool {
         self.row == position.y && self.columns.contains(&position.x)
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-enum OpeningLoadingState {
-    #[default]
-    Inactive,
-    WaitingUntil(Instant),
-    Visible,
 }
 
 pub use shaman_client_model::workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface};
@@ -644,10 +633,6 @@ pub struct TuiState {
     /// the Client's own reading, kept only while it runs: a later arrival is
     /// an id this never saw, so it presents itself.
     dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
-    /// The optimistic shell's fixed quiet period and visible feedback. A
-    /// reached deadline remains `WaitingUntil` until its wakeup wins selection,
-    /// so another ready event cannot silently cancel the redraw it is owed.
-    opening_loading: OpeningLoadingState,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
     skill_catalog: Option<(SkillCatalogRequest, SkillCatalog)>,
@@ -834,7 +819,6 @@ impl TuiState {
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
             dismissed_interventions: HashMap::new(),
-            opening_loading: OpeningLoadingState::Inactive,
             composer_completion: ComposerCompletion::default(),
             composer_menu: ComposerMenu::default(),
             skill_catalog: None,
@@ -1025,13 +1009,11 @@ impl TuiState {
         self.composers_mut().clear_selections();
         self.left_press = None;
         self.aside.note_opened(&target);
-        self.apply_reader(ReaderAct::OpenSession(target));
-        let deadline = self
-            .presentation_clock
-            .now()
-            .checked_add(OPEN_SESSION_LOADING_DELAY)
-            .expect("the opening loading delay fits a monotonic clock");
-        self.opening_loading = OpeningLoadingState::WaitingUntil(deadline);
+        // The model keeps when the shell, quiet until then, says Loading: a
+        // reached quiet time stands until its wakeup wins selection, so
+        // another ready event cannot silently cancel the redraw it is owed.
+        let moment = self.moment();
+        self.apply_reader(ReaderAct::OpenSession(target, moment));
         // The picker browses the Session that was open, and the reader has
         // left it; the Subagents it offered are not the target's. A Context
         // Breakdown describes that Session alone, so it goes too.
@@ -1047,11 +1029,6 @@ impl TuiState {
         self.composers_mut().clear_selections();
         self.left_press = None;
         self.context_overlay.close();
-        self.stop_opening_loading();
-    }
-
-    fn stop_opening_loading(&mut self) {
-        self.opening_loading = OpeningLoadingState::Inactive;
     }
 
     /// Keeps the optimistic route open while replacing its progress feedback
@@ -1059,7 +1036,6 @@ impl TuiState {
     /// Answers whether the model left the route instead, for a Session the
     /// Server now running does not hold, giving up what the TUI kept of it.
     fn fail_opening_session(&mut self, failure: AttachFailure) -> bool {
-        self.stop_opening_loading();
         let applied = self.apply_letting_go(ClientEvent::SessionAttachFailed(failure));
         let Some(reference) = &applied.ended else {
             return false;
@@ -2393,7 +2369,8 @@ impl TuiState {
             }
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
             ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
-            ManagedEvent::ServerShutdown(_) => self.stop_opening_loading(),
+            // What a shutdown stops of an opening is the model's.
+            ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
             // is nothing to take in place: the catch-up above is the whole of
             // the Sidebar's answer to it.
@@ -2808,7 +2785,6 @@ impl TuiState {
         // reached without an optimistic opening — one just created, or one
         // picked from an overlay — arrives as both at once.
         self.aside.note_opened(reference);
-        self.stop_opening_loading();
         self.sync_composer_completion();
     }
 
@@ -3356,13 +3332,9 @@ impl TuiState {
     }
 
     pub(super) fn opening_loading_is_visible(&self) -> bool {
-        match self.opening_loading {
-            OpeningLoadingState::Inactive => false,
-            OpeningLoadingState::WaitingUntil(deadline) => {
-                self.presentation_clock.now() >= deadline
-            }
-            OpeningLoadingState::Visible => true,
-        }
+        self.model
+            .open()
+            .says_loading_at(self.presentation_clock.now())
     }
 
     /// Whether the Sidebar is the surface the keys actually reach, which is
@@ -5078,10 +5050,7 @@ impl Application {
     }
 
     pub(super) fn opening_loading_deadline(&self) -> Option<Instant> {
-        match self.state.opening_loading {
-            OpeningLoadingState::WaitingUntil(deadline) => Some(deadline),
-            OpeningLoadingState::Inactive | OpeningLoadingState::Visible => None,
-        }
+        self.state.model.open().loading_deadline()
     }
 
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
@@ -5239,9 +5208,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::OpeningLoadingDelayElapsed => {
-                if self.state.opening_loading_is_visible() {
-                    self.state.opening_loading = OpeningLoadingState::Visible;
-                }
+                let moment = self.state.moment();
+                self.state
+                    .apply_event(ClientEvent::OpeningLoadingDelayElapsed(moment));
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ReconnectGraceElapsed(outlook) => {

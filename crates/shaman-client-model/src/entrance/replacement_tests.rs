@@ -350,7 +350,10 @@ fn a_remotes_session_deleted_while_that_remote_was_lost_was_deleted() {
     act(&mut model, ReaderAct::TurnOutlook(studio()));
     let session = snapshot();
     let reference = model.in_outlook(session.session.id);
-    act(&mut model, ReaderAct::OpenSession(reference.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
     apply(
         &mut model,
         ClientEvent::SessionAttached {
@@ -496,7 +499,10 @@ fn an_attach_cut_off_with_its_server_is_asked_again_as_a_server_answers() {
     own_server_answers(&mut model, SessionId::new());
     let session = snapshot();
     let reference = model.in_outlook(session.session.id);
-    act(&mut model, ReaderAct::OpenSession(reference.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
 
     lose_own_server(&mut model);
     apply(
@@ -525,7 +531,10 @@ fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left()
     let mut model = model();
     own_server_answers(&mut model, SessionId::new());
     let reference = model.in_outlook(SessionId::new());
-    act(&mut model, ReaderAct::OpenSession(reference));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
     lose_own_server(&mut model);
     apply(
         &mut model,
@@ -597,7 +606,10 @@ fn a_second_loss_before_the_reading_still_judges_a_session_not_held() {
 /// The route `reference` the reader opens, whose attach fails, the Server
 /// saying it holds no such Session.
 fn open_not_found(model: &mut ClientModel, reference: &SessionReference) -> Applied {
-    act(model, ReaderAct::OpenSession(reference.clone()));
+    act(
+        model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
     apply(
         model,
         ClientEvent::SessionAttachFailed(crate::session::AttachFailure {

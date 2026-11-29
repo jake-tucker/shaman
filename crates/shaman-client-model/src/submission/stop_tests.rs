@@ -628,7 +628,7 @@ fn a_session_left_before_its_server_stopped_gives_its_prompts_back_when_next_rea
     let reference = model.in_outlook(session.session.id);
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::OpenSession(reference),
+        crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
     );
     apply(
         &mut model,
@@ -654,7 +654,7 @@ fn a_remote_that_stopped_gives_back_what_it_withdrew_to_the_client_that_stayed()
     assert_eq!(reference.origin, studio());
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::OpenSession(reference.clone()),
+        crate::entrance::ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
     );
     apply(
         &mut model,
@@ -803,7 +803,7 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
     let reference = model.in_outlook(session.session.id);
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::OpenSession(reference.clone()),
+        crate::entrance::ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
     );
     apply(
         &mut model,
@@ -830,7 +830,7 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::OpenSession(reference.clone()),
+        crate::entrance::ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
     );
     apply(
         &mut model,
@@ -855,7 +855,10 @@ fn turn_to(model: &mut ClientModel, outlook: shaman_protocol::Outlook) {
 /// as `read`.
 fn open_as(model: &mut ClientModel, session: &SessionSnapshot, read: &SessionSnapshot) {
     let reference = model.in_outlook(session.session.id);
-    crate::fixtures::act(model, crate::entrance::ReaderAct::OpenSession(reference));
+    crate::fixtures::act(
+        model,
+        crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
+    );
     apply(
         model,
         ClientEvent::SessionAttached {

@@ -239,7 +239,10 @@ fn opening_a_session_gives_up_the_claim_so_a_claim_and_a_route_never_stand_toget
     submit(&mut model, PromptDelivery::Steer);
     let elsewhere = model.in_outlook(SessionId::new());
 
-    let applied = act(&mut model, ReaderAct::OpenSession(elsewhere.clone()));
+    let applied = act(
+        &mut model,
+        ReaderAct::OpenSession(elsewhere.clone(), crate::fixtures::moment()),
+    );
 
     assert!(applied.released.is_some());
     assert!(model.provisional().is_none());
@@ -252,7 +255,10 @@ fn a_creation_refused_after_the_reader_left_is_said_on_the_landing_they_return_t
     write(&mut model, "Begin");
     let first = created(submit(&mut model, PromptDelivery::Steer));
     let elsewhere = model.in_outlook(SessionId::new());
-    act(&mut model, ReaderAct::OpenSession(elsewhere));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(elsewhere, crate::fixtures::moment()),
+    );
 
     refuse_creation(&mut model, &first.prompt, None);
     assert_eq!(model.composer_line(), None, "said nowhere but the Landing");
@@ -694,7 +700,10 @@ fn a_withdrawal_owed_is_forgotten_once_the_reader_leaves_the_session() {
     land(&mut model, &waiting);
     interrupt(&mut model);
 
-    act(&mut model, ReaderAct::OpenSession(reference.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
+    );
     apply(
         &mut model,
         ClientEvent::SessionAttached {

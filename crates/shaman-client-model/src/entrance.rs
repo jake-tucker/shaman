@@ -95,6 +95,9 @@ pub enum ClientEvent {
     },
     /// The route's Session could not be attached, as `0` says why.
     SessionAttachFailed(AttachFailure),
+    /// The quiet time of the Session on its way open may have ended at the
+    /// moment given, as the runtime's timer says.
+    OpeningLoadingDelayElapsed(Moment),
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
@@ -221,8 +224,9 @@ pub enum ReaderAct {
     /// Open or fold the unit of the open Session's Transcript a press fell
     /// on, which the Client that drew it resolved.
     Press(PressedUnit),
-    /// Open `target` as the main view's Session, before anything of it loads.
-    OpenSession(SessionReference),
+    /// Open `target` as the main view's Session at the moment given, before
+    /// anything of it loads.
+    OpenSession(SessionReference, Moment),
     /// Turn the Client toward another Server.
     TurnOutlook(Outlook),
     /// The Landing's Worktree intent was left behind by where the reader now
@@ -547,9 +551,17 @@ impl ClientModel {
                 applied.take_ending(self.take_attach_failure(&failure));
                 applied
             }
+            ClientEvent::OpeningLoadingDelayElapsed(moment) => {
+                self.open_mut().loading_delay_elapsed(moment.now);
+                Applied::default()
+            }
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.
             ClientEvent::Lifecycle { event, moment } => {
+                // A Server shutting down answers no opening.
+                if matches!(*event, ManagedEvent::ServerShutdown(_)) {
+                    self.open_mut().stop_loading();
+                }
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event);
                 self.settle_composer_mode(moment);
@@ -738,7 +750,9 @@ impl ClientModel {
                 self.disclose(Unfolding::Press(unit));
                 Applied::default()
             }
-            ReaderAct::OpenSession(target) => Applied::releasing(self.open_session(target)),
+            ReaderAct::OpenSession(target, moment) => {
+                Applied::releasing(self.open_session(target, moment.now))
+            }
             ReaderAct::TurnOutlook(outlook) => self.turn_outlook(outlook),
             ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
             ReaderAct::MoveTo {

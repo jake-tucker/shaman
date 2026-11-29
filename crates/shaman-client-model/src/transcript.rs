@@ -1608,6 +1608,7 @@ mod words;
 
 pub use rows::{KeysVersion, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
-    CutShort, SettledTally, humanized_duration, reasoning_header, reasoning_label, running_member,
-    spoken_duration, work_counted, work_counts,
+    CutShort, ReasoningRun, SettledTally, activity_kind, humanized_duration, reasoning_header,
+    reasoning_label, running_member, spoken_duration, tool_call_label, transcript_path,
+    work_counted,
 };

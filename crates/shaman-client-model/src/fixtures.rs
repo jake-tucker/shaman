@@ -152,7 +152,10 @@ pub(crate) fn land(
 pub(crate) fn open_on(session: &SessionSnapshot) -> crate::client::ClientModel {
     let mut model = model();
     let target = model.in_outlook(session.session.id);
-    act(&mut model, crate::entrance::ReaderAct::OpenSession(target));
+    act(
+        &mut model,
+        crate::entrance::ReaderAct::OpenSession(target, moment()),
+    );
     apply(
         &mut model,
         crate::entrance::ClientEvent::SessionAttached {

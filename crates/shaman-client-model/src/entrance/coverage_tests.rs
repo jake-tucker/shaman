@@ -314,7 +314,10 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
 fn an_attach_that_failed_keeps_the_route_and_says_why() {
     let mut model = model();
     let target = model.in_outlook(SessionId::new());
-    act(&mut model, ReaderAct::OpenSession(target.clone()));
+    act(
+        &mut model,
+        ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
+    );
 
     apply(
         &mut model,

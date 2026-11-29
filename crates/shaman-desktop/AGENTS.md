@@ -178,7 +178,10 @@ asks; its head says what of the runtime's contract it keeps, and what it leaves 
 draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
 Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn Fold standing open, which is
 one row with the work it opens onto, and the composer over the model's draft for the Session in view
-([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). They stand in the window's three panes
+([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn). When a Session on its way open
+says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
+(`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet
+time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three panes
 ([`src/layout.rs`](src/layout.rs)), on Rune's `SplitView`: the Sidebar, the main view under the band, which holds the
 open Session's header from the model ([`src/band.rs`](src/band.rs)), and the Aside ([`src/aside.rs`](src/aside.rs)).
 What the window opens with, its frame, both panes' widths, which show and the form it paints in, is one value made by
@@ -220,7 +223,11 @@ it does not take, so a run it cannot honour fails rather than passing by running
   "system", and forced on the native frame for a pinned form), quitting, and what the OS says of the path the app runs
   from are there (`Services` holds the ones a window reaches); Notifications and files dropped in join them. A menu a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
-  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`). What the OS says of a
+  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. ⌘C
+  (Ctrl+C off a Mac) on a selection in the Transcript does not: Rune copies a selection on that chord itself, joining
+  its texts as a selection group joins them, and an app taking the chord in its own `on_key` would take it from every
+  text field too. A headless runtime never writes the system clipboard, and a test reads what a selection copies with
+  `Runtime::selected_text`. What the OS says of a
   path is only read, so its stand-in, `PosedPaths`, answers as a test poses it and records nothing.
 - **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window, its
   model among it. The process holds only what there is one of however many windows are open, such as the Server's

@@ -20,6 +20,9 @@ shaman-protocol = { path = "../shaman-protocol" }
 # The Icon Catalog and the glyphs beside it, which a reading names an Icon's glyph by for every Client. It holds no I/O
 # and builds wherever the thin Client's core does, which links it already.
 shaman-icons = { path = "../shaman-icons" }
+# How a Transcript names a path a Session's work touched, from where it works. It does no I/O, and the thin Client's
+# core links it already.
+shaman-text = { path = "../shaman-text" }
 
 [dev-dependencies]
 # The protocol's fixtures, such as `Session::for_tests`, which the model's tests build Sessions from.

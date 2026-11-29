@@ -64,9 +64,13 @@ impl ClientModel {
         index: usize,
         read: impl FnOnce(&[TranscriptUnit<'_>]) -> T,
     ) -> Option<T> {
-        let units = self.transcript_rows()?.get(index)?.units();
+        let units = {
+            let rows = self.transcript_rows()?;
+            rows.units_of(rows.get(index)?).to_vec()
+        };
         self.reading_transcript(|snapshot, _, provisional, disclosure| {
             let units = units
+                .into_iter()
                 .map(|at| {
                     self.transcript_plan.unit(
                         self.transcript_generation,

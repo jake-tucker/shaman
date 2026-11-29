@@ -8,9 +8,10 @@ use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AppearanceMode, CheckoutAssociation, CheckoutId,
     CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, EffectiveSettings,
     ExecutionDirectory, FileChange, Message, MessageId, MessageRole, MessageStatus,
-    ModelAvailability, Outlook, RepositoryId, Session, SessionId, SessionListItem, SessionRevision,
-    SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot,
-    SourceControlAvailability, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
+    ModelAvailability, Outlook, RepositoryId, Session, SessionId, SessionListItem,
+    SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionSummary,
+    SessionTimestamp, SettingsSnapshot, SourceControlAvailability, TranscriptItem, Turn, TurnId,
+    TurnStatus, Workspace,
 };
 
 use crate::model::moment;
@@ -227,6 +228,19 @@ pub(crate) fn worked(snapshot: &mut SessionSnapshot) -> (TurnId, [ActivityId; 3]
     (settled_id(snapshot), work)
 }
 
+/// A conversation of `turns` Turns, each a question and its answer, all of them settled: what stands before a Turn
+/// put after it.
+pub(crate) fn settled_conversation(snapshot: &mut SessionSnapshot, turns: usize) {
+    conversation(snapshot, turns.saturating_sub(1));
+    let last = snapshot.turns.last_mut().expect("a Turn stands");
+    last.status = TurnStatus::Completed;
+    last.settled_at = last.started_at;
+    for message in &mut snapshot.messages {
+        message.status = MessageStatus::Completed;
+    }
+    snapshot.session.status = SessionStatus::Idle;
+}
+
 /// The latest Turn of `snapshot`.
 fn settled_id(snapshot: &SessionSnapshot) -> TurnId {
     snapshot.turns.last().expect("a Turn stands").id
@@ -334,12 +348,19 @@ pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
     }
 }
 
+/// The window's model carried into the Session `session_id`, as the reader opening it does, nothing of it read yet;
+/// answers where it is carried.
+pub(crate) fn on_its_way(window: &mut Window, session_id: SessionId) -> SessionReference {
+    let reference = window.model.in_outlook(session_id);
+    let _ = window.model.apply(ClientEvent::Reader(
+        shaman_client_model::entrance::ReaderAct::OpenSession(reference.clone(), moment()),
+    ));
+    reference
+}
+
 /// The window's model has `snapshot` open, as its Server answered the window's opening it.
 pub(crate) fn open(window: &mut Window, snapshot: SessionSnapshot) {
-    let reference = window.model.in_outlook(snapshot.session.id);
-    let _ = window.model.apply(ClientEvent::Reader(
-        shaman_client_model::entrance::ReaderAct::OpenSession(reference),
-    ));
+    on_its_way(window, snapshot.session.id);
     let _ = window.model.apply(ClientEvent::SessionAttached {
         snapshot: Box::new(snapshot),
         moment: moment(),
