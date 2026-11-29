@@ -1065,6 +1065,17 @@ pub fn descriptors() -> impl Iterator<Item = &'static SemanticCommandDescriptor>
         .chain(NUMERIC_INSERT_COMMANDS.iter())
 }
 
+/// Each command a window reaches by a chord on `platform`, with that chord,
+/// its primary modifier resolved: what a window matches the keys pressed in it
+/// against, so the catalog is its one table of chords.
+pub fn window_chords(
+    platform: crate::chord::Platform,
+) -> impl Iterator<Item = (SemanticCommandId, crate::chord::Chord)> {
+    descriptors().filter_map(move |descriptor| {
+        Some((descriptor.id, descriptor.window.as_ref()?.on(platform)?))
+    })
+}
+
 pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
     SEMANTIC_COMMANDS
         .iter()

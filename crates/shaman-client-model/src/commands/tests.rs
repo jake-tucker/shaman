@@ -294,3 +294,28 @@ fn a_draft_spelling_no_command_is_refused_unless_it_reads_as_a_path() {
     assert_eq!(unknown_slash_command("/approvals"), None, "an alias");
     assert_eq!(unknown_slash_command("models"), None);
 }
+
+#[test]
+fn a_window_reaches_new_session_by_the_primary_modifier_and_n_on_every_platform() {
+    use crate::chord::{Key, Modifiers};
+    for (platform, held) in [
+        (Platform::MacOs, Modifiers::COMMAND),
+        (Platform::Windows, Modifiers::CONTROL),
+        (Platform::Linux, Modifiers::CONTROL),
+    ] {
+        let chords: Vec<_> = window_chords(platform).collect();
+        assert!(
+            chords.contains(&(
+                SemanticCommandId::SessionNew,
+                Chord::new(Key::Char('n'), held)
+            )),
+            "{platform:?}: {chords:?}"
+        );
+        let distinct: HashSet<_> = chords.iter().map(|(_, chord)| *chord).collect();
+        assert_eq!(
+            distinct.len(),
+            chords.len(),
+            "{platform:?}: one command a chord"
+        );
+    }
+}

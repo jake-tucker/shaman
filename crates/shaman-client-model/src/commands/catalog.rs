@@ -7,7 +7,7 @@ use super::{
     TerminalBinding,
 };
 use crate::{
-    chord::{Chord, Modifiers},
+    chord::{Chord, Modifiers, WindowChord},
     metrics::{InsightsPanel, MetricsMeasure, MetricsRange, MetricsTab},
 };
 
@@ -817,7 +817,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('n'), "Ctrl+X N")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('n'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionSidekick,
