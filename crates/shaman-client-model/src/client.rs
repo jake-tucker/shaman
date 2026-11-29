@@ -23,7 +23,7 @@ use crate::{
     draft::Drafts,
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
-    keys::Keys,
+    keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
     listing::SessionListRequest,
     moves::MovesInFlight,
     notice::ModelNotices,
@@ -113,8 +113,8 @@ pub struct ClientModel {
     /// The Agent Selections the reader chose, the Landing's and the open
     /// Session's, until their Servers confirm them.
     selections: AgentSelections,
-    /// Which of the composer's modes holds the keys.
-    keys: Keys,
+    /// Which surface holds the keys and which composer mode is active.
+    pub(crate) keys: Keys,
     /// When each live output the open Session shows was first sighted.
     live_outputs: LiveOutputs,
     /// The Sessions this Client has asked a Move of and not been answered
@@ -234,6 +234,49 @@ impl ClientModel {
             notices: ModelNotices::default(),
             notifications: Notifications::new(current_workspace),
             local_onboarded: None,
+        }
+    }
+
+    /// Which non-modal surface of this Client currently holds keyboard focus.
+    pub fn focused_surface(&self) -> FocusedSurface {
+        self.keys.focused_surface()
+    }
+
+    /// Which surface of this Client holds the keys right now, reconciled by
+    /// rank (ADR-0084): dialogs and sheets outrank the docked Subagent Picker,
+    /// which outranks the focused pane or main-view foot surface.
+    pub fn key_surface(&self) -> KeySurface {
+        if self.directory_browser.is_open() {
+            return KeySurface::DirectoryBrowser;
+        }
+        if self.worktree_picker.open {
+            return KeySurface::WorktreePicker;
+        }
+        if self.workspace_picker.is_open() {
+            return KeySurface::WorkspacePicker;
+        }
+        if self.diff_sheet.is_some() {
+            return KeySurface::DiffSheet;
+        }
+        if self.subagent_picker.is_open() {
+            return KeySurface::SubagentPicker;
+        }
+        match self.keys.focused_surface() {
+            FocusedSurface::Sidebar => KeySurface::Sidebar,
+            FocusedSurface::Aside => KeySurface::Aside,
+            FocusedSurface::Transcript => KeySurface::Transcript,
+            FocusedSurface::NoticeStrip => KeySurface::NoticeStrip,
+            FocusedSurface::Main => {
+                if matches!(self.keys.mode(), ComposerMode::QueuedPrompts { .. }) {
+                    KeySurface::QueuedPrompts
+                } else if self.open_approval().is_some() {
+                    KeySurface::Intervention
+                } else if self.subagent_bar().is_some() {
+                    KeySurface::SubagentBar
+                } else {
+                    KeySurface::Composer
+                }
+            }
         }
     }
 

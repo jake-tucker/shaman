@@ -528,3 +528,125 @@ fn approval_submission_reconciled_consumes_edited_prompt() {
     );
     assert!(!later.edited_prompt);
 }
+
+#[test]
+fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
+    use shaman_protocol::{
+        Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, SessionId,
+    };
+
+    let mut session = snapshot();
+    let active_turn = turn(None, TurnStatus::Active);
+    let approval_id = ApprovalId::new();
+    let approval = Approval {
+        id: approval_id,
+        subject: ApprovalSubject::Command {
+            command: "echo hi".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        reason: None,
+    };
+    session.turns = vec![active_turn.clone()];
+    session.activities = vec![Activity::Approval {
+        id: ActivityId::new(),
+        turn_id: active_turn.id,
+        approval: approval.clone(),
+        tool_activity_id: None,
+        detail_truncated: false,
+        outcome: ApprovalOutcome::Pending,
+        decision: None,
+        follow_up_error: None,
+        asked_at: Some(SessionTimestamp(1_500)),
+    }];
+    session.pending_approvals = vec![approval_id];
+    let first = queued("wait", 1);
+    session.prompts = vec![first];
+
+    let mut m = open_on(&session);
+    assert_eq!(m.key_surface(), KeySurface::Composer);
+    assert!(m.key_surface().takes_window_chords());
+
+    // Moving to Sidebar / Aside / Transcript / NoticeStrip reports that surface.
+    for (surface, expected) in [
+        (FocusedSurface::Sidebar, KeySurface::Sidebar),
+        (FocusedSurface::Aside, KeySurface::Aside),
+        (FocusedSurface::Transcript, KeySurface::Transcript),
+        (FocusedSurface::NoticeStrip, KeySurface::NoticeStrip),
+        (FocusedSurface::Main, KeySurface::Composer),
+    ] {
+        act(&mut m, ReaderAct::FocusSurface(surface));
+        assert_eq!(m.focused_surface(), surface);
+        assert_eq!(m.key_surface(), expected);
+        assert!(m.key_surface().takes_window_chords());
+    }
+
+    // Opening queued Prompts on Main yields QueuedPrompts; leaving Main clears it.
+    act(&mut m, ReaderAct::OpenQueuedPrompts);
+    assert_eq!(m.key_surface(), KeySurface::QueuedPrompts);
+    act(&mut m, ReaderAct::FocusSurface(FocusedSurface::Sidebar));
+    assert_eq!(m.key_surface(), KeySurface::Sidebar);
+    assert_eq!(m.composer_mode(), ComposerMode::Draft);
+
+    // Opening a pending Approval returns focus to Main -> Intervention.
+    act(&mut m, ReaderAct::OpenApproval(approval_id));
+    assert_eq!(m.focused_surface(), FocusedSurface::Main);
+    assert_eq!(m.key_surface(), KeySurface::Intervention);
+
+    // Modals outrank everything and block window chords.
+    m.workspace_picker_mut()
+        .open(crate::destination::DestinationPurpose::Landing);
+    assert_eq!(m.key_surface(), KeySurface::WorkspacePicker);
+    assert!(!m.key_surface().takes_window_chords());
+
+    m.worktree_picker_mut()
+        .open(crate::destination::DestinationPurpose::Landing);
+    assert_eq!(m.key_surface(), KeySurface::WorktreePicker);
+    assert!(!m.key_surface().takes_window_chords());
+
+    m.directory_browser_mut().open(
+        shaman_protocol::Outlook::Local,
+        std::path::PathBuf::from("."),
+        crate::directory_browser::DirectoryBrowserProvenance::Standalone(
+            crate::destination::DestinationPurpose::Landing,
+        ),
+    );
+    assert_eq!(m.key_surface(), KeySurface::DirectoryBrowser);
+    assert!(!m.key_surface().takes_window_chords());
+
+    m.directory_browser_mut().close();
+    m.worktree_picker_mut().close();
+    m.workspace_picker_mut().close();
+    assert_eq!(m.key_surface(), KeySurface::Intervention);
+
+    // Dismissing the Approval returns to Composer (or SubagentBar for a Subagent Session).
+    act(&mut m, ReaderAct::DismissApproval);
+    assert_eq!(m.key_surface(), KeySurface::Composer);
+
+    let mut subagent = snapshot();
+    subagent.session.parent = Some(SessionId::new());
+    let mut sub_model = open_on(&subagent);
+    assert_eq!(sub_model.key_surface(), KeySurface::SubagentBar);
+    act(
+        &mut sub_model,
+        ReaderAct::FocusSurface(FocusedSurface::Aside),
+    );
+    assert_eq!(sub_model.key_surface(), KeySurface::Aside);
+
+    // Moving focus off Main closes an open docked SubagentPicker so the target pane holds the keys.
+    assert!(
+        sub_model
+            .subagent_picker_mut()
+            .open_over(&[shaman_protocol::SessionReference::new(
+                shaman_protocol::Outlook::Local,
+                SessionId::new(),
+            )])
+    );
+    assert_eq!(sub_model.key_surface(), KeySurface::SubagentPicker);
+    act(
+        &mut sub_model,
+        ReaderAct::FocusSurface(FocusedSurface::Sidebar),
+    );
+    assert!(!sub_model.subagent_picker().is_open());
+    assert_eq!(sub_model.key_surface(), KeySurface::Sidebar);
+}

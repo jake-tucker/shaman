@@ -64,7 +64,7 @@ use crate::{
     draft::LeftBehind,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::{DiffLayout, FileChangeDiffFailure, FileChangeDiffRequest},
-    keys::{Interrupted, Moment, QueuedPromptStep},
+    keys::{FocusedSurface, Interrupted, Moment, QueuedPromptStep},
     listing::SessionListRequest,
     notifications::NotificationChange,
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
@@ -356,6 +356,10 @@ pub enum ReaderAct {
     /// Stop a working Subagent (or a working Session a Sidekick has a hand in)
     /// immediately without asking first.
     StopSubagent(SessionReference),
+    /// Move non-modal keyboard focus to `0` (whether requested by a Semantic
+    /// Command or reported by the view after a press, Tab, or F6 moved toolkit
+    /// focus into another surface).
+    FocusSurface(FocusedSurface),
 }
 
 /// A Semantic Command that acts on a Session, as a key, a Slash Command, the
@@ -1036,6 +1040,7 @@ impl ClientModel {
     fn apply_act(&mut self, act: ReaderAct) -> Applied {
         match act {
             ReaderAct::Submit { delivery, landing } => {
+                self.keys.focus_surface(FocusedSurface::Main);
                 let (transition, outcome) = self.submit(delivery, &landing);
                 Applied {
                     transition,
@@ -1063,6 +1068,7 @@ impl ClientModel {
                 Applied::default()
             }
             ReaderAct::OpenQueuedPrompts => {
+                self.keys.focus_surface(FocusedSurface::Main);
                 self.open_queued_prompts();
                 Applied::default()
             }
@@ -1148,6 +1154,8 @@ impl ClientModel {
                 }
             }
             ReaderAct::OpenSession(target, moment) => {
+                self.keys.focus_surface(FocusedSurface::Main);
+                self.aside_focus.clear();
                 let previous = self.open().route().cloned();
                 let notifications = self
                     .notifications_mut()
@@ -1178,6 +1186,7 @@ impl ClientModel {
             },
             ReaderAct::CloseDiffSheet => {
                 self.close_diff_sheet();
+                self.keys.focus_surface(FocusedSurface::Main);
                 Applied::default()
             }
             ReaderAct::StepDiffSheet(delta) => Applied {
@@ -1202,16 +1211,31 @@ impl ClientModel {
                     .collect(),
                 ..Applied::default()
             },
-            ReaderAct::OpenIntervention => Applied {
-                file_change_diffs: self.open_or_cycle_intervention().into_iter().collect(),
-                ..Applied::default()
-            },
-            ReaderAct::OpenApproval(id) => Applied {
-                file_change_diffs: self.open_specific_approval(id).into_iter().collect(),
-                ..Applied::default()
-            },
+            ReaderAct::OpenIntervention => {
+                let file_change_diffs = self.open_or_cycle_intervention().into_iter().collect();
+                if self.open_approval().is_some() {
+                    self.keys.focus_surface(FocusedSurface::Main);
+                    self.aside_focus.clear();
+                }
+                Applied {
+                    file_change_diffs,
+                    ..Applied::default()
+                }
+            }
+            ReaderAct::OpenApproval(id) => {
+                let file_change_diffs = self.open_specific_approval(id).into_iter().collect();
+                if self.open_approval().is_some() {
+                    self.keys.focus_surface(FocusedSurface::Main);
+                    self.aside_focus.clear();
+                }
+                Applied {
+                    file_change_diffs,
+                    ..Applied::default()
+                }
+            }
             ReaderAct::DismissApproval => {
                 self.dismiss_approval();
+                self.keys.focus_surface(FocusedSurface::Main);
                 Applied::default()
             }
             ReaderAct::ApprovalCommand(command) => {
@@ -1244,6 +1268,16 @@ impl ClientModel {
                 } else {
                     Applied::asking(ClientTransition::InterruptSession { session })
                 }
+            }
+            ReaderAct::FocusSurface(surface) => {
+                self.keys.focus_surface(surface);
+                if surface != FocusedSurface::Aside {
+                    self.aside_focus.clear();
+                }
+                if surface != FocusedSurface::Main {
+                    self.subagent_picker.close();
+                }
+                Applied::default()
             }
         }
     }
@@ -1346,6 +1380,8 @@ impl ClientModel {
             }
             SessionCommandKind::New => {
                 self.subagent_picker.close();
+                self.keys.focus_surface(FocusedSurface::Main);
+                self.aside_focus.clear();
                 let (left, released) = self.open_landing();
                 Applied {
                     left,

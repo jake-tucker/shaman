@@ -303,30 +303,103 @@ fn a_draft_spelling_no_command_is_refused_unless_it_reads_as_a_path() {
 }
 
 #[test]
-fn a_window_reaches_new_session_and_switch_workspace_by_their_chords_on_every_platform() {
+fn every_window_chord_matches_the_specs_table_on_every_platform() {
     use crate::chord::{Key, Modifiers};
-    for (platform, held) in [
+
+    for (platform, primary) in [
         (Platform::MacOs, Modifiers::COMMAND),
         (Platform::Windows, Modifiers::CONTROL),
         (Platform::Linux, Modifiers::CONTROL),
     ] {
         let chords: Vec<_> = window_chords(platform).collect();
-        for (id, key) in [
-            (SemanticCommandId::SessionNew, Key::Char('n')),
-            (SemanticCommandId::WorkspaceList, Key::Char('o')),
-            (SemanticCommandId::ApprovalOpen, Key::Char('i')),
-        ] {
-            assert!(
-                chords.contains(&(id, Chord::new(key, held))),
-                "{platform:?}: {id:?} in {chords:?}"
-            );
+        let mut expected = vec![
+            (
+                SemanticCommandId::SidebarToggle,
+                Chord::new(Key::Char('b'), primary),
+            ),
+            (
+                SemanticCommandId::AsideToggle,
+                Chord::new(Key::Char('b'), primary | Modifiers::SHIFT),
+            ),
+            (
+                SemanticCommandId::SessionNew,
+                Chord::new(Key::Char('n'), primary),
+            ),
+            (
+                SemanticCommandId::SessionList,
+                Chord::new(Key::Char('l'), primary),
+            ),
+            (
+                SemanticCommandId::WorkspaceList,
+                Chord::new(Key::Char('o'), primary),
+            ),
+            (
+                SemanticCommandId::ModelList,
+                Chord::new(Key::Char('m'), primary | Modifiers::SHIFT),
+            ),
+            (
+                SemanticCommandId::ModelOptionReasoningCycle,
+                Chord::new(Key::Char('t'), primary),
+            ),
+            (
+                SemanticCommandId::ApprovalPostureCycle,
+                Chord::new(Key::Char('g'), primary),
+            ),
+            (
+                SemanticCommandId::ApprovalOpen,
+                Chord::new(Key::Char('i'), primary),
+            ),
+            (
+                SemanticCommandId::ComposerPasteExpand,
+                Chord::new(Key::Char('e'), primary),
+            ),
+            (
+                SemanticCommandId::RemoteRetry,
+                Chord::new(Key::Char('r'), primary),
+            ),
+            (
+                SemanticCommandId::SettingsOpen,
+                Chord::new(Key::Char(','), primary),
+            ),
+            (
+                SemanticCommandId::CommandPaletteOpen,
+                Chord::new(Key::Char('p'), primary | Modifiers::SHIFT),
+            ),
+        ];
+        if platform == Platform::MacOs {
+            expected.push((
+                SemanticCommandId::ApplicationExit,
+                Chord::new(Key::Char('q'), primary),
+            ));
         }
+
+        let actual_set: HashSet<_> = chords.iter().copied().collect();
+        let expected_set: HashSet<_> = expected.iter().copied().collect();
+        assert_eq!(actual_set, expected_set, "{platform:?}");
+
         let distinct: HashSet<_> = chords.iter().map(|(_, chord)| *chord).collect();
         assert_eq!(
             distinct.len(),
             chords.len(),
             "{platform:?}: one command a chord"
         );
+
+        // ⌘K and ⌘P stay unbound on every platform.
+        for unbound in ['k', 'p'] {
+            assert!(
+                !distinct.contains(&Chord::new(Key::Char(unbound), primary)),
+                "{platform:?}: primary+{unbound} stays unbound"
+            );
+        }
+        // Off macOS there is no quit (Ctrl+Q) or close (Ctrl+W) chord.
+        if platform != Platform::MacOs {
+            for unbound in ['q', 'w'] {
+                assert!(
+                    !distinct.contains(&Chord::new(Key::Char(unbound), primary)),
+                    "{platform:?}: Ctrl+{unbound} stays unbound off macOS"
+                );
+            }
+        }
     }
 }
 

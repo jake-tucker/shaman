@@ -7,7 +7,7 @@ use super::{
     SemanticReach, SlashCommand, TerminalBinding,
 };
 use crate::{
-    chord::{Chord, Modifiers, WindowChord},
+    chord::{Chord, Modifiers, Platform, WindowChord},
     metrics::{InsightsPanel, MetricsMeasure, MetricsRange, MetricsTab},
 };
 
@@ -213,7 +213,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::in_group(CommandGroup::Agent)),
         slash: None,
         terminal: Some(TerminalBinding::direct(Chord::ctrl('g'), "Ctrl+G")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('g'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureOpen,
@@ -559,7 +559,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: None,
-        window: None,
+        window: Some(
+            WindowChord::nowhere().except(&[(Platform::MacOs, Some(Chord::primary('q')))]),
+        ),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::CommandPaletteOpen,
@@ -570,7 +572,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: None,
         terminal: None,
-        window: None,
+        window: Some(WindowChord::everywhere(
+            Chord::primary('p').with(Modifiers::SHIFT),
+        )),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServerRestart,
@@ -627,7 +631,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('m'), "Ctrl+X M")),
-        window: None,
+        window: Some(WindowChord::everywhere(
+            Chord::primary('m').with(Modifiers::SHIFT),
+        )),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptions,
@@ -708,7 +714,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::in_group(CommandGroup::Agent)),
         slash: None,
         terminal: Some(TerminalBinding::direct(Chord::ctrl('t'), "Ctrl+T")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('t'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionList,
@@ -723,7 +729,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('l'), "Ctrl+X L")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('l'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeRemove,
@@ -2908,7 +2914,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // Direct rather than behind the leader, because t3 code's own Ctrl+B is
         // the binding a reader arrives with.
         terminal: Some(TerminalBinding::direct(Chord::ctrl('b'), "Ctrl+B")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('b'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarWiden,
@@ -3131,7 +3137,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: None,
         terminal: Some(TerminalBinding::after_leader(Chord::plain('e'), "Ctrl+X E")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('e'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerMenuPrevious,
@@ -3229,7 +3235,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('a'), "Ctrl+X A")),
-        window: None,
+        window: Some(WindowChord::everywhere(
+            Chord::primary('b').with(Modifiers::SHIFT),
+        )),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideWiden,
@@ -3378,7 +3386,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // toward — the very Remote the banner above the composer offers to
         // try again, through this same command.
         terminal: Some(TerminalBinding::after_leader(Chord::plain('r'), "Ctrl+X R")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('r'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsOpen,
@@ -3393,7 +3401,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain(','), "Ctrl+X ,")),
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary(','))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsPrevious,

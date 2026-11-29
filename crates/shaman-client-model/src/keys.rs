@@ -1,14 +1,15 @@
-//! Which of the composer's modes holds the keys: the draft itself, the
-//! queued Prompts the reader walks to promote or take one back, or the
-//! confirmation an interrupt asks for before it is sent; and, for a Client
-//! with a Leader, the moment between the Leader and the key that follows it.
+//! Which surface of a Client holds the keys, and which of the composer's
+//! modes holds them: the draft itself, the queued Prompts the reader walks to
+//! promote or take one back, or the confirmation an interrupt asks for before
+//! it is sent; and, for a Client with a Leader, the moment between the Leader
+//! and the key that follows it.
 //!
-//! That is the model's share of which surface holds the keys, and the rest
-//! is not the model's yet: the Sidebar's focus moves with the Sidebar's own
-//! issue (#861), and the Aside's, an Intervention's and whatever stands over
-//! the main view move with each of those surfaces as the desktop app reaches
-//! it (slice E). A Client's own focus says which control inside a surface
-//! holds them.
+//! The model says which surface holds the keys ([`KeySurface`]), reconciled by
+//! rank across modals, docked pickers, side panes, and the main view
+//! (ADR-0084); a Client's own toolkit focus says which control inside that
+//! surface holds them. Where the model moves the keys the view sets toolkit
+//! focus, and where a press, Tab, or F6 moves toolkit focus into another
+//! surface the view tells the model with [`crate::entrance::ReaderAct::FocusSurface`].
 //!
 //! The Leader is a terminal's, since a window's chord is one key with
 //! modifiers (ADR-0084); it sits here because it is one of the composer's
@@ -28,6 +29,70 @@ mod tests;
 /// How long an interrupt's confirmation stands before the next press is a
 /// first press again.
 pub(crate) const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Which non-modal surface of a Client currently holds the keys.
+///
+/// Overlays and modals standing over the window (pickers, the Diff Sheet,
+/// the docked Subagent Picker) outrank this surface in
+/// [`crate::client::ClientModel::key_surface`], and within
+/// [`FocusedSurface::Main`] queued Prompts, a standing Intervention, or the
+/// Subagent bar outrank the composer's draft.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum FocusedSurface {
+    /// The main view's active foot surface: the composer, queued Prompts, a
+    /// standing Intervention, or the Subagent bar.
+    #[default]
+    Main,
+    /// The Sidebar (its search box, scope selector, and Session rows).
+    Sidebar,
+    /// The Aside (its unified list across Sections).
+    Aside,
+    /// The open Session's Transcript rows (desktop E16).
+    Transcript,
+    /// The notice strip across the top of the main view (takes no Esc).
+    NoticeStrip,
+}
+
+/// Which surface of a Client holds the keys right now, reconciled by rank
+/// (ADR-0084): dialogs and sheets outrank docked pickers, which outrank the
+/// focused pane or main-view surface.
+///
+/// A key is resolved to a command from the surface the model names here; the
+/// Client's toolkit focus names which control inside that surface holds it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum KeySurface {
+    DirectoryBrowser,
+    WorktreePicker,
+    WorkspacePicker,
+    DiffSheet,
+    SubagentPicker,
+    Sidebar,
+    Aside,
+    Transcript,
+    NoticeStrip,
+    QueuedPrompts,
+    Intervention,
+    SubagentBar,
+    Composer,
+}
+
+impl KeySurface {
+    /// Whether global window chords (E10's table) answer while this surface
+    /// holds the keys: they answer everywhere except under a dialog, the Diff
+    /// Sheet, the viewer, or the settings view.
+    pub const fn takes_window_chords(self) -> bool {
+        !self.is_modal()
+    }
+
+    /// Whether this surface is a modal dialog or sheet standing over the
+    /// window.
+    pub const fn is_modal(self) -> bool {
+        matches!(
+            self,
+            Self::DirectoryBrowser | Self::WorktreePicker | Self::WorkspacePicker | Self::DiffSheet
+        )
+    }
+}
 
 /// Which of the composer's modes holds the keys.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -151,9 +216,10 @@ pub(crate) enum Interrupted {
     Session(SessionReference),
 }
 
-/// What the composer's modes hold.
+/// What the composer's modes and non-modal surface focus hold.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Keys {
+    surface: FocusedSurface,
     mode: ComposerMode,
     /// The Monitoring Session whose Watches the reader has confirmed stopping,
     /// with when that Monitoring began. The stop settles nothing itself — the
@@ -165,6 +231,19 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
+    pub(crate) fn focused_surface(&self) -> FocusedSurface {
+        self.surface
+    }
+
+    /// Moves non-modal focus to `surface`; leaving [`FocusedSurface::Main`]
+    /// disarms any armed interrupt or composer mode.
+    pub(crate) fn focus_surface(&mut self, surface: FocusedSurface) {
+        if self.surface != surface && surface != FocusedSurface::Main {
+            self.mode = ComposerMode::Draft;
+        }
+        self.surface = surface;
+    }
+
     pub(crate) fn mode(&self) -> ComposerMode {
         self.mode
     }
