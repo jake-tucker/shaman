@@ -757,8 +757,7 @@ impl CopilotCorrelation {
     /// Session, so a second Turn cannot begin while a prompted one is running — but a Prompt
     /// delivered while a Continuation runs settles that Continuation rather than steering it
     /// (ADR 0015), so the stretch it cuts off becomes a stale one whose idle is owed nothing —
-    /// unless its loop is already idle, and only a compaction held it open: one held for a steer
-    /// Copilot has not taken up still owes the idle of the run Copilot begins for it. A compaction the
+    /// unless its loop is already idle, and only a compaction held it open. A compaction the
     /// Continuation held settled with it, so Copilot's report of that one ending is owed nothing
     /// either.
     pub(super) fn begin_turn(&mut self) -> Result<(), ProviderError> {
@@ -767,7 +766,7 @@ impl CopilotCorrelation {
             Some(stretch) if stretch.continuation => {
                 // Orchestration already settled the Continuation and the store settles whatever
                 // its streams left open, so the stretch's state goes with it.
-                if stretch.idled.is_none() || !stretch.steers.is_empty() {
+                if stretch.idled.is_none() {
                     self.stale_stretches += 1;
                 }
                 self.previous_model_calls
@@ -10025,37 +10024,6 @@ mod tests {
             "the steer is still to be taken up"
         );
         assert!(taken_up(&mut correlation, "m-steer").is_empty());
-        assert_eq!(
-            project(&mut correlation, "session.idle", json!({})),
-            [ProviderEvent::TurnCompleted]
-        );
-    }
-
-    #[test]
-    fn a_continuation_a_prompt_cuts_off_while_it_waits_on_a_steer_owes_the_next_turn_no_idle() {
-        let mut correlation = with_settled_subagent();
-        project(&mut correlation, "session.idle", json!({}));
-        project(
-            &mut correlation,
-            "assistant.message",
-            json!({ "messageId": "m-late", "content": "Late output" }),
-        );
-        let admission = correlation
-            .admit_steer()
-            .expect("the Continuation takes a Report's steer");
-        assert!(steer_answered(&mut correlation, admission, Some("m-report")).is_empty());
-        assert!(
-            project(&mut correlation, "session.idle", json!({})).is_empty(),
-            "Copilot is to run the Report"
-        );
-        correlation
-            .begin_turn()
-            .expect("a Prompt settles the Continuation");
-        taken_up(&mut correlation, "m-report");
-        assert!(
-            project(&mut correlation, "session.idle", json!({})).is_empty(),
-            "the idle of the Report's run is the cut-off stretch's"
-        );
         assert_eq!(
             project(&mut correlation, "session.idle", json!({})),
             [ProviderEvent::TurnCompleted]
