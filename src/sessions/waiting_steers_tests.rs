@@ -722,34 +722,53 @@ async fn steers_a_turn_begun_ahead_leaves_wait_behind_those_carried_before() {
 
 /// A seeded walk over what can happen to a Session's Turns and Prompts, the
 /// gap after a completed Turn among it, in any order: a Turn settling any
-/// way, steers, a steer binding a Skill and queued Prompts sent, a steer
-/// refused or taken, a Continuation beginning, an interrupt, a refused steer
-/// cancelled, a queued Prompt promoted, and the actor delivering what it
-/// begins next, as it chooses: the carried steer owed the next Turn's start
-/// first, then a Prompt owed a Turn of its own, then the queue. After every
-/// step no steer is left waiting with nothing to deliver or withdraw it, no
-/// carried set outlives its first, nothing withdrawn stands in a Turn, and
-/// nothing delivered stands in a Turn that did not take it; and driven to
-/// rest, nothing is left waiting at all.
+/// way, failed outright or by a rejected Agent Selection; steers, a
+/// Sidekick's among them, a steer binding a Skill and queued Prompts sent; a
+/// steer refused or taken; a Continuation beginning; native Subagents
+/// working and settling; a Compaction requested; a Move's binding failing a
+/// waiting Prompt's Skills as it applies; an interrupt; a refused steer
+/// cancelled; a queued Prompt promoted; and the actor delivering what it
+/// begins next, as it chooses, or now and then an owed Prompt ahead of
+/// that, which the store must survive. A held Move is the actor delivering
+/// nothing for a while, which every walk has.
+///
+/// After every step: no steer waits with nothing to deliver or withdraw it;
+/// no carried set outlives its first; the carried steers stand in the order
+/// written, the first alone owed a Turn; a steer that joins them is owed no
+/// Turn and leaves the Session's Working where it was; an interrupt that
+/// answers while steers are carried withdraws each to its writer under the
+/// new reason; the Provider is asked of a Prompt at most once in a Turn;
+/// the Turn the first carried steer begins takes the rest, in the order
+/// written; nothing withdrawn stands in a Turn, and nothing delivered in one
+/// that did not take it. Driven to rest, nothing waits.
 #[tokio::test]
 async fn no_order_of_events_strands_a_waiting_steer() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = crate::paths::canonical(directory.path()).unwrap();
-    let (writer, store, _, _) = working(&workspace).await;
+    let (writer, store, sidekick, _) = working(&workspace).await;
     for seed in 0..400_u64 {
         let (session_id, _) = begun(&store, &workspace);
         let mut walk = Walk {
             store: &store,
             session_id,
+            sidekick,
+            seed,
             state: seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1),
             written: 0,
+            asked: std::collections::HashSet::new(),
+            subagents: 0,
+            stopped: false,
+            promoted: std::collections::HashSet::new(),
         };
         for _ in 0..40 {
             walk.step();
-            walk.holds(seed);
+            walk.holds();
+            if walk.stopped {
+                break;
+            }
         }
         walk.rest();
-        walk.holds(seed);
+        walk.holds();
         let rested = store.snapshot(session_id).unwrap();
         assert!(
             rested
@@ -759,7 +778,6 @@ async fn no_order_of_events_strands_a_waiting_steer() {
             "seed {seed}: nothing is left waiting: {:?}",
             rested.prompts
         );
-        assert_eq!(rested.session.working_since, None, "seed {seed}");
     }
     writer.shutdown().await.unwrap();
 }
@@ -767,8 +785,22 @@ async fn no_order_of_events_strands_a_waiting_steer() {
 struct Walk<'a> {
     store: &'a SessionStore,
     session_id: SessionId,
+    /// Another Session of the store, standing as a Sidekick that sends some
+    /// of the Prompts.
+    sidekick: SessionId,
+    seed: u64,
     state: u64,
     written: usize,
+    /// Each Prompt the Provider was asked to take as a steer, by the Turn it
+    /// was asked in.
+    asked: std::collections::HashSet<(TurnId, PromptId)>,
+    subagents: usize,
+    /// Whether the Server stopped, and the next restored the Session, which
+    /// ends the walk.
+    stopped: bool,
+    /// The queued Prompts promoted to steer, each written as a steer at its
+    /// promotion and not as it was admitted (#837).
+    promoted: std::collections::HashSet<PromptId>,
 }
 
 impl Walk<'_> {
@@ -793,51 +825,67 @@ impl Walk<'_> {
         crate::sessions::projection::active_turn_id(&self.snapshot()).unwrap()
     }
 
+    /// The Sessions of the Subagents beneath the walked one.
+    fn subagents_beneath(&self) -> Vec<SessionId> {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .subtree(self.session_id)
+            .into_iter()
+            .skip(1)
+            .collect()
+    }
+
+    fn carried(&self) -> Vec<PromptId> {
+        self.store.state.lock().unwrap().sessions[&self.session_id].carried_ids()
+    }
+
     fn settle(&self, status: TurnStatus) {
         if let Some(turn) = self.active() {
             settle(self.store, self.session_id, turn, status);
         }
     }
 
-    /// What the actor begins next where no Turn works, as it chooses; or,
-    /// `ahead`, a Prompt owed a Turn of its own ahead of the carried steer,
-    /// as an actor that read its start first once did, which the store must
-    /// survive.
-    fn next_start(&self, ahead: bool) -> Option<PromptId> {
+    /// What the actor begins next where no Turn works: by the order it
+    /// keeps, which the store answers, else the earliest queued; or, where
+    /// `ahead` picks one, the owed Prompt it names ahead of that order.
+    fn next_start(&self, ahead: Option<u64>) -> Option<PromptId> {
         let state = self.store.state.lock().unwrap();
         let record = &state.sessions[&self.session_id];
         let carried = record.carried_opener();
-        let owed = || {
-            crate::sessions::projection::undelivered_turn_starts(
-                &record.snapshot,
-                &record.turn_start_admissions,
-            )
+        let owed = crate::sessions::projection::undelivered_turn_starts(
+            &record.snapshot,
+            &record.turn_start_admissions,
+        )
+        .map(|prompt| prompt.id)
+        .filter(|id| Some(*id) != carried)
+        .collect::<Vec<_>>();
+        if let Some(pick) = ahead
+            && !owed.is_empty()
+        {
+            return Some(owed[pick as usize % owed.len()]);
+        }
+        record
+            .next_owed_start()
             .map(|prompt| prompt.id)
-            .find(|id| !ahead || Some(*id) != carried)
-        };
-        let first = if ahead {
-            owed().or(carried)
-        } else {
-            carried.or_else(owed)
-        };
-        first.or_else(|| {
-            owed().or_else(|| {
+            .or_else(|| {
                 crate::sessions::prompts::earliest_pending_prompt(
                     &record.snapshot.prompts,
                     PromptDelivery::Queue,
                 )
                 .map(|prompt| prompt.id)
             })
-        })
     }
 
-    fn deliver(&self, failed: bool, ahead: bool) {
+    fn deliver(&self, failed: bool, ahead: Option<u64>) {
         if self.active().is_some() {
             return;
         }
         let Some(prompt) = self.next_start(ahead) else {
             return;
         };
+        let carried = self.carried();
         let status = if failed {
             DeliveredTurnStatus::Failed {
                 message: "Provider execution failed".to_owned(),
@@ -845,71 +893,223 @@ impl Walk<'_> {
         } else {
             DeliveredTurnStatus::Active
         };
-        self.store
+        let delivered = self
+            .store
             .deliver_prompt(self.session_id, prompt, None, status)
             .unwrap();
+        // The Turn the first carried steer begins takes the rest, in the
+        // order written.
+        if !failed
+            && carried.first() == Some(&prompt)
+            && let Some(delivered) = delivered
+        {
+            let state = self.store.state.lock().unwrap();
+            let record = &state.sessions[&self.session_id];
+            let waiting = carried[1..]
+                .iter()
+                .copied()
+                .filter(|id| {
+                    record
+                        .snapshot
+                        .prompts
+                        .iter()
+                        .any(|read| read.id == *id && read.status == PromptStatus::Pending)
+                })
+                .collect::<Vec<_>>();
+            let bound = waiting
+                .iter()
+                .filter(|id| record.steer_targets.get(id) == Some(&delivered.turn_id))
+                .count();
+            assert_eq!(
+                (delivered.carried_steers_bound, bound),
+                (waiting.len(), waiting.len()),
+                "seed {}: the first carried steer's Turn takes the rest",
+                self.seed
+            );
+        }
+    }
+
+    /// Asks the Provider of the active Turn for the steer the actor would
+    /// send it next, which it refuses or takes.
+    fn ask(&mut self, refused: bool) {
+        let Some(turn) = self.active() else { return };
+        let Some(prompt) = self
+            .store
+            .next_pending_steer(self.session_id, turn)
+            .unwrap()
+        else {
+            return;
+        };
+        assert!(
+            self.asked.insert((turn, prompt.id)),
+            "seed {}: {} is asked of its Provider once in a Turn",
+            self.seed,
+            prompt.text
+        );
+        if refused {
+            refuse(self.store, self.session_id, turn, prompt.id);
+        } else {
+            self.store
+                .deliver_steer(self.session_id, turn, prompt.id)
+                .unwrap();
+        }
+    }
+
+    /// Sends `text` as `delivery` says, by `author`, binding `skills`, and
+    /// holds that a steer joining the carried ones is owed no Turn and moves
+    /// the Session's Working nowhere.
+    fn send(
+        &mut self,
+        what: &str,
+        delivery: PromptDelivery,
+        author: Option<crate::protocol::Author>,
+        skills: bool,
+    ) {
+        let text = self.text(what);
+        let working_since = self.snapshot().session.working_since;
+        let carried = !self.carried().is_empty()
+            && self.active().is_none_or(|turn| {
+                !self
+                    .snapshot()
+                    .turns
+                    .iter()
+                    .any(|held| held.id == turn && held.accepts_steer())
+            });
+        let skill_invocations = if skills {
+            vec![crate::protocol::SkillInvocation {
+                skill_id: crate::protocol::SkillId::new("review"),
+                name: "review".to_owned(),
+                scope: None,
+                span: crate::protocol::TextSpan { start: 0, end: 7 },
+            }]
+        } else {
+            Vec::new()
+        };
+        let Ok(StoreOutcome::Created(admitted)) = self.store.admit(
+            self.session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    skill_invocations,
+                    ..asking(&text)
+                },
+                delivery,
+            },
+            Vec::new(),
+            author,
+        ) else {
+            return;
+        };
+        if admitted.disposition == PromptAdmissionDisposition::SteerNext {
+            assert!(
+                carried,
+                "seed {}: only a steer sent while steers are carried joins them",
+                self.seed
+            );
+            let state = self.store.state.lock().unwrap();
+            let record = &state.sessions[&self.session_id];
+            assert!(
+                !record
+                    .turn_start_admissions
+                    .contains_key(&admitted.prompt.id),
+                "seed {}: a steer that joins is owed no Turn of its own",
+                self.seed
+            );
+            assert_eq!(
+                record.snapshot.session.working_since, working_since,
+                "seed {}: a steer that joins moves Working nowhere",
+                self.seed
+            );
+        }
+    }
+
+    fn interrupt(&self) {
+        let carried = self.carried();
+        let interrupted = self.store.interrupt_or_withdraw(self.session_id);
+        if interrupted.is_ok() && !carried.is_empty() {
+            let snapshot = self.snapshot();
+            assert!(
+                self.carried().is_empty(),
+                "seed {}: none is carried past an interrupt",
+                self.seed
+            );
+            for id in &carried {
+                let read = read(&snapshot, *id);
+                assert!(
+                    read.status != PromptStatus::Pending,
+                    "seed {}: {} is withdrawn by the interrupt",
+                    self.seed,
+                    read.text
+                );
+                if read.status == PromptStatus::Cancelled {
+                    assert!(
+                        matches!(
+                            read.withdrawal,
+                            Some(PromptWithdrawal::TurnEndedFirst { .. })
+                        ),
+                        "seed {}: {} goes back to its writer under the new reason",
+                        self.seed,
+                        read.text
+                    );
+                }
+            }
+        }
+        if let Ok(InterruptTarget::Turn(_) | InterruptTarget::Subagents) = interrupted {
+            self.settle(TurnStatus::Interrupted);
+            for subagent in self.subagents_beneath() {
+                if let Some(turn) = crate::sessions::projection::active_turn_id(
+                    &self.store.snapshot(subagent).unwrap(),
+                )
+                .unwrap()
+                {
+                    settle(self.store, subagent, turn, TurnStatus::Interrupted);
+                }
+            }
+        }
     }
 
     fn step(&mut self) {
         let session_id = self.session_id;
-        match self.next(17) {
+        // The events that can come next, weighted by where the Session
+        // stands: a Turn at work, the gap after a completed Turn with steers
+        // carried, or neither.
+        const WORKING: &[u64] = &[
+            0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 8, 9, 9, 11, 12, 13, 14, 15, 16, 17,
+        ];
+        const GAP: &[u64] = &[3, 4, 5, 6, 6, 7, 10, 11, 13, 17, 18, 19, 20, 20, 20, 20];
+        const IDLE: &[u64] = &[3, 5, 6, 10, 11, 18, 20, 20];
+        let events = if self.active().is_some() {
+            WORKING
+        } else if self.carried().is_empty() {
+            IDLE
+        } else {
+            GAP
+        };
+        let event = events[self.next(events.len() as u64) as usize];
+        match event {
             0 => self.settle(TurnStatus::Completed),
             1 => self.settle(TurnStatus::Failed),
             2 => self.settle(TurnStatus::Interrupted),
-            3 | 4 => {
-                let text = self.text("steer");
-                send(self.store, session_id, &text, PromptDelivery::Steer);
+            3 | 4 => self.send("steer", PromptDelivery::Steer, None, false),
+            5 => self.send("$review skill steer", PromptDelivery::Steer, None, true),
+            6 => self.send("queued", PromptDelivery::Queue, None, false),
+            7 => {
+                let sidekick = Some(crate::protocol::Author::Sidekick {
+                    session_id: self.sidekick,
+                    title: "A sidekick".to_owned(),
+                });
+                self.send("sidekick's steer", PromptDelivery::Steer, sidekick, false);
             }
-            5 => {
-                let text = self.text("$review skill steer");
-                let _ = self.store.admit(
-                    session_id,
-                    AdmitPromptRequest {
-                        prompt: InitialPrompt {
-                            skill_invocations: vec![crate::protocol::SkillInvocation {
-                                skill_id: crate::protocol::SkillId::new("review"),
-                                name: "review".to_owned(),
-                                scope: None,
-                                span: crate::protocol::TextSpan { start: 0, end: 7 },
-                            }],
-                            ..asking(&text)
-                        },
-                        delivery: PromptDelivery::Steer,
-                    },
-                    Vec::new(),
-                    None,
-                );
+            8 | 9 => {
+                let refused = self.next(2) == 0;
+                self.ask(refused);
             }
-            6 => {
-                let text = self.text("queued");
-                send(self.store, session_id, &text, PromptDelivery::Queue);
-            }
-            7 | 8 => {
-                let Some(turn) = self.active() else { return };
-                let Some(prompt) = self.store.next_pending_steer(session_id, turn).unwrap() else {
-                    return;
-                };
-                if self.next(2) == 0 {
-                    refuse(self.store, session_id, turn, prompt.id);
-                } else {
-                    self.store
-                        .deliver_steer(session_id, turn, prompt.id)
-                        .unwrap();
-                }
-            }
-            9 => {
+            10 => {
                 if self.active().is_none() {
                     self.store.begin_continuation(session_id, agent()).unwrap();
                 }
             }
-            10 => {
-                if let Ok(InterruptTarget::Turn(_) | InterruptTarget::Subagents) =
-                    self.store.interrupt_or_withdraw(session_id)
-                {
-                    self.settle(TurnStatus::Interrupted);
-                }
-            }
-            11 => {
+            11 => self.interrupt(),
+            12 => {
                 let active = self.active();
                 let refused = self
                     .snapshot()
@@ -920,55 +1120,186 @@ impl Walk<'_> {
                     self.store.cancel(session_id, prompt.id).unwrap();
                 }
             }
-            12 => {
+            13 => {
                 let queued = self.snapshot().prompts.into_iter().find(|prompt| {
                     prompt.status == PromptStatus::Pending
                         && prompt.delivery == PromptDelivery::Queue
                 });
-                if let Some(prompt) = queued {
-                    let _ = self.store.promote(session_id, prompt.id);
+                if let Some(prompt) = queued
+                    && self.store.promote(session_id, prompt.id).is_ok()
+                {
+                    self.promoted.insert(prompt.id);
+                }
+            }
+            14 => {
+                // A lost connection or a failure the actor reports; or the
+                // Server stopping, whose next one restores the Session,
+                // withdrawing every Prompt still waiting (ADR 0029).
+                if let Some(turn) = self.active() {
+                    let stops = self.next(3) == 0;
+                    let interventions = if stops {
+                        OpenInterventions::Abandoned
+                    } else {
+                        OpenInterventions::TurnEnded
+                    };
+                    self.store
+                        .fail_turn(
+                            session_id,
+                            turn,
+                            TrailingCommandOutput::new(),
+                            "Provider execution failed".to_owned(),
+                            interventions,
+                        )
+                        .unwrap();
+                    if stops {
+                        let mut state = self.store.state.lock().unwrap();
+                        state.withdraw_stranded_prompts(&self.store.storage, [session_id]);
+                        state
+                            .sessions
+                            .get_mut(&session_id)
+                            .unwrap()
+                            .forget_carried();
+                        self.stopped = true;
+                    }
+                }
+            }
+            15 => {
+                // The Provider rejects the Agent Selection of a prompted Turn.
+                if let Some(turn) = self.active()
+                    && self
+                        .snapshot()
+                        .turns
+                        .iter()
+                        .any(|held| held.id == turn && held.prompt_id.is_some())
+                {
+                    self.store
+                        .reject_agent_selection(
+                            session_id,
+                            turn,
+                            TrailingCommandOutput::new(),
+                            "the Model is unavailable".to_owned(),
+                        )
+                        .unwrap();
+                }
+            }
+            16 => {
+                // A native Subagent the working Turn spawns, working on.
+                if self.active().is_some() {
+                    self.subagents += 1;
+                    self.store
+                        .create_subagent(
+                            session_id,
+                            crate::sessions::StoredSubagentIdentity {
+                                provider: crate::protocol::ProviderId::new("codex"),
+                                subagent_id: crate::provider::ProviderSubagentId::new(format!(
+                                    "explorer-{}",
+                                    self.subagents
+                                )),
+                            },
+                            "explorer",
+                            "map the seams",
+                            None,
+                        )
+                        .unwrap();
+                }
+            }
+            17 => {
+                // A Subagent settles of itself.
+                for subagent in self.subagents_beneath() {
+                    if let Some(turn) = crate::sessions::projection::active_turn_id(
+                        &self.store.snapshot(subagent).unwrap(),
+                    )
+                    .unwrap()
+                    {
+                        settle(self.store, subagent, turn, TurnStatus::Completed);
+                        break;
+                    }
+                }
+            }
+            18 => {
+                // A Compaction asked for, refused unless the Session is idle.
+                let _ = self.store.begin_requested_compaction(session_id);
+            }
+            19 => {
+                // A Move applying binds a waiting Prompt's Skills anew, and
+                // fails it at its delivery where the destination has none.
+                let skilled = self.snapshot().prompts.into_iter().find(|prompt| {
+                    prompt.status == PromptStatus::Pending && !prompt.skill_invocations.is_empty()
+                });
+                if let Some(prompt) = skilled
+                    && self.active().is_none()
+                {
+                    self.store
+                        .deliver_prompt(
+                            session_id,
+                            prompt.id,
+                            None,
+                            DeliveredTurnStatus::Failed {
+                                message: "Destination Skills are unavailable".to_owned(),
+                            },
+                        )
+                        .unwrap();
                 }
             }
             _ => {
+                // While steers are carried, as often as not a Prompt owed a
+                // Turn of its own is begun ahead of them.
                 let failed = self.next(4) == 0;
-                let ahead = self.next(2) == 0;
+                let odds = if self.carried().is_empty() { 3 } else { 2 };
+                let ahead = (self.next(odds) == 0).then(|| self.next(4));
                 self.deliver(failed, ahead);
             }
         }
     }
 
     /// Drives the Session to rest as its actor and Provider would: each Turn
-    /// takes the steers bound to it and completes, and what is owed next
-    /// begins.
+    /// takes the steers bound to it and completes, a Subagent settles, and
+    /// what is owed next begins.
     fn rest(&mut self) {
-        for _ in 0..200 {
+        for _ in 0..400 {
+            for subagent in self.subagents_beneath() {
+                if let Some(turn) = crate::sessions::projection::active_turn_id(
+                    &self.store.snapshot(subagent).unwrap(),
+                )
+                .unwrap()
+                {
+                    settle(self.store, subagent, turn, TurnStatus::Completed);
+                }
+            }
             if let Some(turn) = self.active() {
-                while let Some(prompt) = self
+                while self
                     .store
                     .next_pending_steer(self.session_id, turn)
                     .unwrap()
+                    .is_some()
                 {
-                    self.store
-                        .deliver_steer(self.session_id, turn, prompt.id)
-                        .unwrap();
+                    self.ask(false);
                 }
                 settle(self.store, self.session_id, turn, TurnStatus::Completed);
-            } else if self.next_start(false).is_some() {
-                self.deliver(false, false);
+            } else if self.next_start(None).is_some() {
+                self.deliver(false, None);
             } else {
                 return;
             }
         }
-        panic!("the Session comes to rest");
+        panic!("seed {}: the Session comes to rest", self.seed);
     }
 
     /// Asserts the invariants of a waiting steer hold of the Session now.
-    fn holds(&self, seed: u64) {
+    fn holds(&self) {
+        let seed = self.seed;
         let state = self.store.state.lock().unwrap();
         let record = &state.sessions[&self.session_id];
         let snapshot = &record.snapshot;
         let active = crate::sessions::projection::active_turn_id(snapshot).unwrap();
         let carried = record.carried_ids();
+        let order = |id: &PromptId| {
+            snapshot
+                .prompts
+                .iter()
+                .find(|prompt| prompt.id == *id)
+                .map(|prompt| prompt.admission_order)
+        };
         if let Some(first) = carried.first() {
             let waiting = |id: &PromptId| {
                 snapshot
@@ -981,6 +1312,24 @@ impl Walk<'_> {
                     record.turn_start_admissions.contains_key(first),
                     "seed {seed}: the carried first is owed the next Turn's start"
                 );
+                assert!(
+                    carried[1..]
+                        .iter()
+                        .all(|id| !record.turn_start_admissions.contains_key(id)),
+                    "seed {seed}: the first alone of the carried steers is owed a Turn"
+                );
+                // A queued Prompt promoted while steers are carried was
+                // written as a steer when promoted, and joins behind them.
+                let written = carried
+                    .iter()
+                    .filter(|id| !self.promoted.contains(id))
+                    .collect::<Vec<_>>();
+                assert!(
+                    written
+                        .windows(2)
+                        .all(|pair| order(pair[0]) < order(pair[1])),
+                    "seed {seed}: the carried steers stand in the order written"
+                );
             } else {
                 assert!(
                     !carried.iter().any(waiting),
@@ -989,10 +1338,19 @@ impl Walk<'_> {
             }
         }
         for prompt in &snapshot.prompts {
+            // A Prompt a rejected Agent Selection restores carries its
+            // words under a new identity, so its Messages are told apart by
+            // nothing a reading holds: its words are passed over.
+            let restored = snapshot
+                .prompts
+                .iter()
+                .filter(|other| other.text == prompt.text)
+                .count()
+                > 1;
             let stood_in = snapshot
                 .messages
                 .iter()
-                .filter(|message| message.content == prompt.text)
+                .filter(|message| !restored && message.content == prompt.text)
                 .map(|message| message.turn_id)
                 .collect::<Vec<_>>();
             match prompt.status {
@@ -1014,12 +1372,14 @@ impl Walk<'_> {
                 PromptStatus::Delivered if prompt.delivery == PromptDelivery::Steer => {
                     let took = prompt.taken.map(|taken| taken.turn_id);
                     assert!(took.is_some(), "seed {seed}: {} was taken", prompt.text);
-                    assert_eq!(
-                        stood_in,
-                        took.into_iter().collect::<Vec<_>>(),
-                        "seed {seed}: {} stands in the Turn that took it alone",
-                        prompt.text
-                    );
+                    if !restored {
+                        assert_eq!(
+                            stood_in,
+                            took.into_iter().collect::<Vec<_>>(),
+                            "seed {seed}: {} stands in the Turn that took it alone",
+                            prompt.text
+                        );
+                    }
                 }
                 _ => {}
             }
