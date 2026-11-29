@@ -2365,3 +2365,285 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
     drop(studio);
     drop(local);
 }
+
+#[test]
+fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_servers() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-revoke-local-1"));
+    tokio
+        .block_on(local.user.mark_onboarded())
+        .expect("mark local Server onboarded");
+    let studio = tokio.block_on(TestServer::start("desktop-revoke-studio-1"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    tokio.block_on(local.pair_with("studio", &studio, serving_addr));
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let studio_ws = workspace(&holder);
+    let session_id = tokio.block_on(studio.begin(&studio_ws, "Open on studio before revocation"));
+
+    let (mut served, _local_holder) = on_its_landing(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let reference = SessionReference::new(remote.clone(), session_id);
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .any(|r| r.name == "studio")
+            .then_some(())
+    });
+
+    // --- End 1: revoked from THIS machine's Server (`local.user.remove_remote`) ---
+    served.rt.update(|w, _| {
+        w.composer.text = "Landing draft before local removal".to_owned();
+        w.composed();
+    });
+    served.pump();
+
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    let row = crate::sessions::key_of(&reference);
+    served.until("Remote Session row appears in Sidebar", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("Remote Session opens on studio", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+    served.rt.update(|w, _| {
+        w.composer.text = "Session draft before local removal".to_owned();
+        w.composed();
+    });
+    served.pump();
+
+    tokio
+        .block_on(local.user.remove_remote("studio"))
+        .expect("remove studio from local Server");
+
+    served.until(
+        "local removal leaves for Local Landing with notice strip",
+        |rt| {
+            (*rt.state.model.outlook() == shaman::protocol::Outlook::Local
+                && rt.state.model.open().route().is_none()
+                && find(rt, "notice-strip-text").is_some())
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        text_of(&served.rt, "notice-strip-text"),
+        "studio was removed from this machine."
+    );
+    assert_eq!(
+        served.rt.state.model.composer_line(),
+        None,
+        "composer line stays clean on Landing"
+    );
+    assert_eq!(
+        served.rt.state.composer.text,
+        "Session draft before local removal"
+    );
+    // Up at the start of the Landing composer recalls what the Landing held before.
+    served.rt.update(|w, _| {
+        w.composer.anchor = 0;
+        w.composer.focus = 0;
+        w.composer.focused = true;
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        served.rt.state.composer.text,
+        "Landing draft before local removal"
+    );
+    assert!(served.rt.state.model.remotes().named("studio").is_none());
+
+    // Dismiss the first notice before testing revocation from the Remote end.
+    press(&mut served.rt, "notice-strip-close");
+    served.pump();
+    assert!(find(&served.rt, "notice-strip-text").is_none());
+
+    // --- End 2: re-pair and revoke from the REMOTE Server (`studio.user.remove_peer`) ---
+    tokio.block_on(local.pair_with("studio", &studio, serving_addr));
+    served.until("re-paired studio appears", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .named("studio")
+            .is_some_and(|r| r.status == shaman::protocol::RemoteStatus::Available)
+            .then_some(())
+    });
+
+    served.rt.update(|w, _| {
+        w.composer.text = "Landing draft before remote revoke".to_owned();
+        w.composed();
+    });
+    served.pump();
+
+    served.rt.update({
+        let remote = remote.clone();
+        move |w, _| w.turn_outlook(remote)
+    });
+    served.until("Remote Session row appears again in Sidebar", |rt| {
+        find(rt, &row)
+    });
+    press(&mut served.rt, &row);
+    served.until("Remote Session opens again on studio", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+    served.rt.update(|w, _| {
+        w.composer.text = "Session draft before studio revoked".to_owned();
+        w.composed();
+    });
+    served.pump();
+
+    let peers = tokio
+        .block_on(studio.user.list_peers())
+        .expect("list Peers on studio");
+    assert_eq!(
+        peers.len(),
+        1,
+        "local Server is paired as one Peer on studio"
+    );
+    tokio
+        .block_on(studio.user.remove_peer(&peers[0].id))
+        .expect("revoke local Server on studio");
+
+    served.until(
+        "remote revocation leaves for Local Landing with notice strip",
+        |rt| {
+            (*rt.state.model.outlook() == shaman::protocol::Outlook::Local
+                && rt.state.model.open().route().is_none()
+                && find(rt, "notice-strip-text").is_some())
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        served.rt.state.notices.current().map(|n| n.text.as_str()),
+        Some("studio removed this machine. Pair with it again from `shaman` in a terminal.")
+    );
+    assert_eq!(
+        text_of(&served.rt, "notice-strip-text"),
+        "studio removed this machine. Pair with it again from shaman in a terminal."
+    );
+    assert_eq!(
+        served.rt.state.model.composer_line(),
+        None,
+        "composer line stays clean on Landing"
+    );
+    assert_eq!(
+        served.rt.state.composer.text,
+        "Session draft before studio revoked"
+    );
+    served.rt.update(|w, _| {
+        w.composer.anchor = 0;
+        w.composer.focus = 0;
+        w.composer.focused = true;
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        served.rt.state.composer.text,
+        "Landing draft before remote revoke"
+    );
+
+    served.close();
+    drop(studio);
+    drop(local);
+}
+
+#[test]
+fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_servers() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-revoke-local-2"));
+    tokio
+        .block_on(local.user.mark_onboarded())
+        .expect("mark local Server onboarded");
+    let studio = tokio.block_on(TestServer::start("desktop-revoke-studio-2"));
+    let serving_addr = tokio.block_on(studio.enable_serving());
+    tokio.block_on(local.pair_with("studio", &studio, serving_addr));
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let local_ws = workspace(&holder);
+    let studio_ws = workspace(&holder);
+    let local_session_id = tokio.block_on(local.begin(&local_ws, "Local session stays open"));
+    let studio_session_id = tokio.block_on(studio.begin(&studio_ws, "Studio row in Everywhere"));
+
+    let (mut served, _local_holder) = on_its_landing(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let local_ref = SessionReference::new(shaman::protocol::Outlook::Local, local_session_id);
+    let studio_ref = SessionReference::new(remote.clone(), studio_session_id);
+
+    served.until("paired Remote studio appears", |rt| {
+        rt.state.model.remotes().named("studio").map(|_| ())
+    });
+
+    // Open the Local Session and switch Sidebar scope to Everywhere so studio's row stands beside it.
+    served.rt.update(|w, _| {
+        w.choose_scope(shaman_client_model::sidebar::SidebarListingScope::Everywhere);
+    });
+    let local_row = crate::sessions::key_of(&local_ref);
+    let studio_row = crate::sessions::key_of(&studio_ref);
+    served.until("both Local and studio rows appear under Everywhere", |rt| {
+        (find(rt, &local_row).is_some() && find(rt, &studio_row).is_some()).then_some(())
+    });
+    press(&mut served.rt, &local_row);
+    served.until("Local Session opens", |rt| {
+        (rt.state.model.open().reference() == Some(&local_ref)).then_some(())
+    });
+
+    // Revoke from studio while Outlook is Local: studio's row leaves and nothing is said.
+    let peers = tokio
+        .block_on(studio.user.list_peers())
+        .expect("list Peers on studio");
+    tokio
+        .block_on(studio.user.remove_peer(&peers[0].id))
+        .expect("revoke local Server on studio");
+    served.until("revoked studio row leaves Everywhere Sidebar", |rt| {
+        find(rt, &studio_row).is_none().then_some(())
+    });
+    assert!(
+        find(&served.rt, "notice-strip-text").is_none(),
+        "nothing is said when Outlook was turned elsewhere"
+    );
+    assert_eq!(
+        served.rt.state.model.outlook(),
+        &shaman::protocol::Outlook::Local
+    );
+    assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
+
+    // Re-pair under `desk`, wait for its row under Everywhere, then remove from local Server:
+    // desk's row leaves and nothing is said.
+    tokio.block_on(local.pair_with("desk", &studio, serving_addr));
+    let desk_ref = SessionReference::new(
+        shaman::protocol::Outlook::Remote("desk".to_owned()),
+        studio_session_id,
+    );
+    let desk_row = crate::sessions::key_of(&desk_ref);
+    served.until("re-paired desk row appears under Everywhere", |rt| {
+        find(rt, &desk_row)
+    });
+    tokio
+        .block_on(local.user.remove_remote("desk"))
+        .expect("remove desk from local Server");
+    served.until("removed desk row leaves Everywhere Sidebar", |rt| {
+        find(rt, &desk_row).is_none().then_some(())
+    });
+    assert!(
+        find(&served.rt, "notice-strip-text").is_none(),
+        "nothing is said on local removal when Outlook was turned elsewhere"
+    );
+    assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
+
+    served.close();
+    drop(studio);
+    drop(local);
+}
