@@ -218,8 +218,11 @@ impl Window {
                 self.land_restart_stage(stage);
                 return;
             }
-            StartEvent::RestartFailed(failure) => {
-                self.land_restart_failed(failure);
+            StartEvent::RestartFailed {
+                failure,
+                stopped_old_server,
+            } => {
+                self.land_restart_failed(failure, stopped_old_server);
                 return;
             }
             // What the Server says lands in the model however the window stands, and its first answer and Settings
@@ -284,7 +287,7 @@ impl Window {
             | StartEvent::ServerLog(_)
             | StartEvent::ShellEnvironment(_)
             | StartEvent::RestartStage(_)
-            | StartEvent::RestartFailed(_)
+            | StartEvent::RestartFailed { .. }
             | StartEvent::Handed(_) => {}
         }
     }

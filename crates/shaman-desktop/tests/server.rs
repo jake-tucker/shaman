@@ -124,6 +124,11 @@ const TESTS: &[(&str, fn())] = &[
         "restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_starts_none",
         restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_starts_none,
     ),
+    #[cfg(unix)]
+    (
+        "a_manual_stop_during_restart_shell_read_does_not_wedge_a_subsequent_start_server",
+        a_manual_stop_during_restart_shell_read_does_not_wedge_a_subsequent_start_server,
+    ),
 ];
 
 fn main() -> ExitCode {
@@ -957,7 +962,7 @@ impl DrivenModel {
             }
             StartEvent::RestartStage(stage) => {
                 self.restart_stages.push(stage);
-                if stage == RestartStage::Restarting {
+                if stage == RestartStage::Stopping {
                     self.model.note_new_instance_asked();
                 }
             }
@@ -1444,12 +1449,12 @@ printf '%s' "$mark"
     );
 }
 
-/// Real OS Server process #1 is running with an attached desktop Client, an attached TUI Client,
-/// and a running Keeper. Requesting a Restart from the desktop Client:
+/// Real OS Server process #1 is running with an attached desktop app, an attached TUI Client,
+/// and a running Keeper. Requesting a Restart from the desktop app:
 /// - reads the shell's environment while Server #1 still serves (Unix),
 /// - stops Server #1 as a Replacement (recording no Manual stop),
 /// - launches real OS Server process #2 at once with the fresh environment,
-/// - keeps the desktop Client in its open Session with its draft and raises NO "server restarted"
+/// - keeps the desktop app in its open Session with its draft and raises NO "server restarted"
 ///   notice,
 /// - lets the attached TUI follow to Server #2 (not exiting) and DOES raise "server restarted",
 /// - causes the running Keeper to start NONE of its own.
@@ -1503,7 +1508,7 @@ fn restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_sta
     }
     let _keeper_guard = AbortKeeper(Some(keeper_task));
 
-    // Configure the desktop Client's start (with a stand-in shell on Unix that checks Server #1 is
+    // Configure the desktop app's start (with a stand-in shell on Unix that checks Server #1 is
     // still registered and serving during the shell read, and injects a fresh env marker).
     let carried = std::env::current_exe().expect("this executable");
     #[cfg(unix)]
@@ -1677,7 +1682,11 @@ printf '%s' "$mark"
     {
         assert_eq!(
             desktop.restart_stages,
-            [RestartStage::ReadingEnvironment, RestartStage::Restarting]
+            [
+                RestartStage::ReadingEnvironment,
+                RestartStage::Stopping,
+                RestartStage::Launching,
+            ]
         );
         assert_eq!(
             desktop.shell_env_outcomes,
@@ -1701,7 +1710,11 @@ printf '%s' "$mark"
     }
     #[cfg(not(unix))]
     {
-        assert_eq!(desktop.restart_stages, [RestartStage::Restarting]);
+        assert_eq!(
+            desktop.restart_stages,
+            [RestartStage::Stopping, RestartStage::Launching]
+        );
+        assert!(desktop.shell_env_outcomes.is_empty());
     }
 
     // Desktop stays in its open Session with its draft and raises NO "server restarted" notice.
@@ -1733,5 +1746,101 @@ printf '%s' "$mark"
         keeper_launches.load(Ordering::SeqCst),
         0,
         "running Keeper must not launch a Server of its own during or after a Restart"
+    );
+}
+
+/// Spec c2 regression: if a Manual stop lands while Restart is blocked in a slow shell read,
+/// `start::serve` cancels the in-flight Restart immediately when the attached run ends so a
+/// subsequent "Start server" starts cleanly without a stale `StartEvent::Stopped` wedging it.
+#[cfg(unix)]
+fn a_manual_stop_during_restart_shell_read_does_not_wedge_a_subsequent_start_server() {
+    let channel = Channel::new("desktop-test-restart-manual-stop-mid-read");
+    let plain_config = channel.client_config();
+    let mut server1 = SpawnedServer::spawn(&channel);
+    let first_health = server1.wait_ready(&plain_config);
+    let _launched = Launched(plain_config.clone());
+
+    let scratch = tempfile::tempdir().unwrap();
+    let read_started = scratch.path().join("read-started");
+    let count_file = scratch.path().join("count");
+    // First invocation (during Restart) touches `read_started` and sleeps 1.5s;
+    // second invocation (during subsequent "Start server") returns immediately.
+    let shell = write_stand_in_shell(
+        scratch.path(),
+        "zsh",
+        &format!(
+            r#"cmd=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-c" ]; then shift; cmd="$1"; break; fi
+    shift
+done
+mark=$(printf '%s' "$cmd" | sed 's/^printf \([^;]*\);.*/\1/')
+n=0
+if [ -f '{count}' ]; then n=$(cat '{count}'); fi
+n=$((n + 1))
+printf '%s' "$n" > '{count}'
+if [ "$n" -eq 1 ]; then
+    touch '{started}'
+    sleep 1.5
+fi
+printf '%s' "$mark"
+printf 'PATH=/after/manual-stop/bin:/usr/bin\0'
+printf '%s' "$mark"
+"#,
+            count = count_file.display(),
+            started = read_started.display(),
+        ),
+    );
+    let shell_env = shaman_desktop::shell_env::ShellEnvConfig::system()
+        .with_shell_env(Some(shell))
+        .with_passwd_shell(None)
+        .with_home_dir(Some(scratch.path().to_owned()))
+        .with_is_terminal(false)
+        .with_interactive_timeout(Duration::from_secs(5));
+    let carried = std::env::current_exe().expect("this executable");
+    let start_config = StartConfig::new(plain_config.clone(), carried).with_shell_env(shell_env);
+
+    let started = Started::with_start_config(start_config);
+    let (_, attached_health) = started.until_attached();
+    assert_eq!(
+        attached_health.identity.instance_id,
+        first_health.identity.instance_id
+    );
+
+    // Ask for Restart, wait until the slow shell read is actively running, then stop manually.
+    started.requests.ask(StartRequest::Restart);
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    while !read_started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "stand-in shell never started during Restart"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(matches!(
+        runtime().block_on(stop_server(&plain_config)),
+        Ok(ServerStop::Stopped(_))
+    ));
+    loop {
+        match started.next() {
+            Said::Start(StartEvent::Stopped) => break,
+            Said::Start(StartEvent::RestartStage(RestartStage::ReadingEnvironment))
+            | Said::Server(_) => {}
+            other => panic!("unexpected event while waiting for Manual stop: {other:?}"),
+        }
+    }
+
+    // Ask for "Start server" right away: it must attach cleanly to Server #2 without a stale
+    // StartEvent::Stopped from the cancelled Restart arriving to wedge it.
+    started.requests.ask(StartRequest::Start);
+    let (_stages, second_health, outcomes) = started.until_attached_with_shell_env();
+    assert_ne!(
+        second_health.identity.instance_id,
+        first_health.identity.instance_id
+    );
+    assert_eq!(
+        outcomes,
+        [shaman_desktop::shell_env::ShellEnvOutcome::Clean]
     );
 }

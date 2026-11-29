@@ -485,6 +485,10 @@ struct OriginListing {
     /// a straggler from a listing the reader has already moved past.
     pending_request: Option<SessionListRequest>,
     sessions: Vec<ListedSession>,
+    /// Sessions on this Origin reported as working via `SessionWorkingChanged`
+    /// that are not yet present in `sessions` (for example, a newly created
+    /// local Session that began working while Outlook was turned to a Remote).
+    unlisted_working: HashSet<SessionId>,
     loading: bool,
     error: Option<String>,
 }
@@ -627,6 +631,7 @@ impl SessionListing {
         Self::preserve_newer_availability(&origin.sessions, &mut sessions);
         Self::order(&mut sessions);
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
+        origin.unlisted_working.clear();
         origin.loading = false;
         origin.pending_request = None;
         is_current
@@ -704,6 +709,7 @@ impl SessionListing {
     pub fn clear(&mut self) {
         for origin in self.origins.values_mut() {
             origin.sessions.clear();
+            origin.unlisted_working.clear();
             origin.loading = false;
             origin.error = None;
             origin.pending_request = None;
@@ -785,8 +791,24 @@ impl SessionListing {
         session_id: SessionId,
         working_since: Option<SessionTimestamp>,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        let origin = self.origin_mut(outlook);
+        if let Some(summary) =
+            origin
+                .sessions
+                .iter_mut()
+                .find_map(|listed| match &mut listed.item {
+                    SessionListItem::Readable(summary) if summary.session.id == session_id => {
+                        Some(summary)
+                    }
+                    _ => None,
+                })
+        {
             summary.session.working_since = working_since;
+            origin.unlisted_working.remove(&session_id);
+        } else if working_since.is_some() {
+            origin.unlisted_working.insert(session_id);
+        } else {
+            origin.unlisted_working.remove(&session_id);
         }
     }
 
@@ -970,15 +992,45 @@ impl SessionListing {
     }
 
     fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
-        self.origin_mut(outlook)
-            .sessions
-            .retain(|summary| summary.id() != session_id);
+        let origin = self.origin_mut(outlook);
+        origin.sessions.retain(|summary| summary.id() != session_id);
+        origin.unlisted_working.remove(&session_id);
     }
 
     fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
-        self.origin_mut(outlook)
+        let origin = self.origin_mut(outlook);
+        origin
             .sessions
             .retain(|summary| session_ids.contains(&summary.id()));
+        origin
+            .unlisted_working
+            .retain(|session_id| session_ids.contains(session_id));
+    }
+
+    /// The Sessions currently working on `origin`, combining listed rows whose
+    /// `working_since` is set with any unlisted Sessions reported working on
+    /// `origin`'s catalog stream since the last listing loaded.
+    pub fn working_session_ids(&self, origin: &Outlook) -> HashSet<SessionId> {
+        let Some(origin) = self.origins.get(origin) else {
+            return HashSet::new();
+        };
+        let mut working: HashSet<SessionId> = origin
+            .sessions
+            .iter()
+            .filter(|listed| listed.working_since().is_some())
+            .map(|listed| listed.id())
+            .collect();
+        working.extend(origin.unlisted_working.iter().copied());
+        working
+    }
+
+    /// Forgets unlisted working Sessions recorded for `origin` (for example,
+    /// once a replacement Server connects and nothing from the old Server is
+    /// still running).
+    pub(crate) fn clear_unlisted_working(&mut self, origin: &Outlook) {
+        if let Some(origin) = self.origins.get_mut(origin) {
+            origin.unlisted_working.clear();
+        }
     }
 
     pub fn sessions(&self) -> &[ListedSession] {
@@ -1008,6 +1060,7 @@ impl SessionListing {
             }
             origin.pending_request = None;
             origin.sessions.clear();
+            origin.unlisted_working.clear();
             origin.loading = false;
             origin.error = None;
         }

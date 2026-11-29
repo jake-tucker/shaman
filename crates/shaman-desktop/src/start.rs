@@ -18,7 +18,10 @@
 //! the app starts. It names no Rune type.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use shaman_client_runtime::RuntimeTimings;
@@ -105,11 +108,15 @@ pub enum StartEvent {
     ServerLog(PathBuf),
     /// Outcome of reading the user's shell environment before launching or replacing a Server.
     ShellEnvironment(ShellEnvOutcome),
-    /// How far a requested Restart has come: reading the shell's environment (dialog button busy) or stopping and
-    /// launching the replacement ("Restarting Shaman…" overlay standing with no grace).
+    /// How far a requested Restart has come: reading the shell's environment (dialog button busy), stopping the old
+    /// Server ("Restarting Shaman…" overlay standing with no grace), or launching its successor.
     RestartStage(RestartStage),
-    /// A requested Restart did not finish before a successor became ready.
-    RestartFailed(StartFailure),
+    /// A requested Restart did not finish before a successor became ready; `stopped_old_server` says whether the old
+    /// Server had already released the Channel when the failure occurred.
+    RestartFailed {
+        failure: StartFailure,
+        stopped_old_server: bool,
+    },
     /// An event the run hands the window, to be taken and answered through the route [`StartEvent::Running`] brought.
     Handed(Box<Handed>),
 }
@@ -133,9 +140,13 @@ impl std::fmt::Debug for StartEvent {
             StartEvent::RestartStage(stage) => {
                 formatter.debug_tuple("RestartStage").field(stage).finish()
             }
-            StartEvent::RestartFailed(failure) => formatter
-                .debug_tuple("RestartFailed")
-                .field(failure)
+            StartEvent::RestartFailed {
+                failure,
+                stopped_old_server,
+            } => formatter
+                .debug_struct("RestartFailed")
+                .field("failure", failure)
+                .field("stopped_old_server", stopped_old_server)
                 .finish(),
             StartEvent::Handed(handed) => formatter
                 .debug_tuple("Handed")
@@ -333,11 +344,37 @@ async fn serve(
                 }
             }
             StartRequest::Restart => {
-                if attached.as_ref().is_some_and(|task| !task.is_finished())
-                    && let Ok(config) = &config
-                    && let Err(ended) = restart(config, land.clone()).await
-                {
-                    land(ended);
+                if let Some(mut task) = attached.take() {
+                    if !task.is_finished()
+                        && let Ok(config) = &config
+                    {
+                        let restarting = restart(config, land.clone());
+                        tokio::pin!(restarting);
+                        tokio::select! {
+                            biased;
+                            _ = &mut task => {
+                                // The attached run already ended (e.g. Manual stop during a slow
+                                // shell read) and landed its own terminal event. Drop the in-flight
+                                // Restart immediately so it cannot land a stale event after a
+                                // subsequent "Start server".
+                            }
+                            outcome = &mut restarting => {
+                                match outcome {
+                                    Ok(()) => attached = Some(task),
+                                    Err(ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_))) => {
+                                        task.abort();
+                                        land(ended);
+                                    }
+                                    Err(ended) => {
+                                        attached = Some(task);
+                                        land(ended);
+                                    }
+                                }
+                            }
+                        }
+                    } else if !task.is_finished() {
+                        attached = Some(task);
+                    }
                 }
             }
         }
@@ -370,7 +407,17 @@ async fn start_once(
 }
 
 /// Builds the [`ManagedClientConfig`] used for a launch or replacement, attaching the shell-environment reader on Unix.
-fn client_for_launch(config: &StartConfig, land: &Land) -> ManagedClientConfig {
+fn client_for_launch(
+    config: &StartConfig,
+    #[cfg_attr(
+        not(unix),
+        allow(
+            unused_variables,
+            reason = "only Unix attaches a shell environment source"
+        )
+    )]
+    land: &Land,
+) -> ManagedClientConfig {
     #[cfg_attr(
         not(unix),
         allow(unused_mut, reason = "only Unix attaches a shell environment source")
@@ -417,20 +464,27 @@ pub async fn restart(config: &StartConfig, land: Land) -> Result<(), StartEvent>
         let cause = Cause::Missing {
             carried: config.carried.clone(),
         };
-        return Err(StartEvent::RestartFailed(StartFailure::new(
-            cause,
-            None,
-            Some(&config.client),
-        )));
+        return Err(StartEvent::RestartFailed {
+            failure: StartFailure::new(cause, None, Some(&config.client)),
+            stopped_old_server: false,
+        });
     }
     let client = client_for_launch(config, &land);
-    shaman_managed_client::restart_server(&client, |stage| {
+    let stopped_old_server = Arc::new(AtomicBool::new(false));
+    let stopped_flag = Arc::clone(&stopped_old_server);
+    shaman_managed_client::restart_server(&client, move |stage| {
+        if stage == RestartStage::Launching {
+            stopped_flag.store(true, Ordering::Release);
+        }
         land(StartEvent::RestartStage(stage));
     })
     .await
     .map(|_| ())
     .map_err(|error| match of_connect(&error, &config.client) {
-        StartEvent::Failed(failure) => StartEvent::RestartFailed(failure),
+        StartEvent::Failed(failure) => StartEvent::RestartFailed {
+            failure,
+            stopped_old_server: stopped_old_server.load(Ordering::Acquire),
+        },
         other => other,
     })
 }
@@ -557,10 +611,15 @@ mod tests {
                 }),
             ))
             .expect_err("nothing to restart");
-        let StartEvent::RestartFailed(failure) = ended else {
+        let StartEvent::RestartFailed {
+            failure,
+            stopped_old_server,
+        } = ended
+        else {
             panic!("{ended:?}");
         };
         assert_eq!(failure.cause, Cause::Missing { carried });
+        assert!(!stopped_old_server);
         assert!(stages.lock().unwrap().is_empty());
     }
 }

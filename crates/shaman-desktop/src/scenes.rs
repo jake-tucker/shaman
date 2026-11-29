@@ -795,7 +795,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // Reconnect overlay reading "Restarting Shaman…" with no grace while replacing the Server.
     ("restarting", |w| {
         working(w, Platform::current());
-        w.land_restart_stage(shaman_managed_client::RestartStage::Restarting);
+        w.land_restart_stage(shaman_managed_client::RestartStage::Stopping);
     }),
 ];
 

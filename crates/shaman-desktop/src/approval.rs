@@ -383,11 +383,7 @@ fn approval_body(
 /// Key handler for the Approval panel (`on_key_preview` so keys work whether the panel group or one of its buttons
 /// holds focus).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.model.open_approval().is_none()
-        || window.reconnect_overlay_open()
-        || window.model.diff_sheet().is_some()
-        || window.has_picker_open()
-    {
+    if window.model.open_approval().is_none() || window.overlay_open() {
         return false;
     }
     // Esc dismisses even during the arming guard (unless a submission is already in flight).
@@ -588,10 +584,7 @@ impl Window {
     /// Opens the oldest pending Intervention, or cycles to the next pending Intervention when one is standing
     /// (`⌘I` / `Ctrl+I`).
     pub(crate) fn open_or_cycle_intervention(&mut self) -> bool {
-        if self.reconnect_overlay_open()
-            || self.model.diff_sheet().is_some()
-            || self.has_picker_open()
-        {
+        if self.overlay_open() {
             return false;
         }
         if self.model.pending_approval_count() == 0 {

@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use shaman_protocol::{Outlook, SessionId, SessionReference, SessionStatus};
+use shaman_protocol::{Outlook, SessionReference, SessionStatus};
 
 use super::ClientModel;
 use crate::{
@@ -45,19 +45,7 @@ impl ClientModel {
     /// the Outlook is turned to. Sessions working on paired Remotes are never
     /// counted.
     pub fn local_working_sessions(&self) -> usize {
-        let mut working: HashSet<SessionId> = self
-            .sidebar
-            .listing()
-            .sessions_across(&[Outlook::Local])
-            .into_iter()
-            .filter(|listed| {
-                listed.working_since().is_some()
-                    || listed
-                        .readable()
-                        .is_some_and(|summary| summary.session.status == SessionStatus::Active)
-            })
-            .map(|listed| listed.id())
-            .collect();
+        let mut working = self.sidebar.listing().working_session_ids(&Outlook::Local);
         if let Some(reference) = self.open.reference()
             && reference.origin == Outlook::Local
             && let Some(snapshot) = self.open.snapshot()
@@ -87,6 +75,7 @@ impl ClientModel {
         if let ManagedEvent::Remotes(remotes) = event {
             return self.hear_remotes(remotes.clone());
         }
+        self.sidebar.note_working_event(&Outlook::Local, event);
         self.take_departure(&Outlook::Local, event);
         self.take_server_loss(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
@@ -273,6 +262,9 @@ impl ClientModel {
             ManagedEvent::Connected(health) => {
                 if lifecycle_origin == &Outlook::Local {
                     self.local_onboarded = Some(health.onboarded);
+                    if matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })) {
+                        self.sidebar.clear_unlisted_working(&Outlook::Local);
+                    }
                     if matches!(news.lifecycle, Some(Lifecycle::Replaced { asked: false })) {
                         self.notices
                             .receive_server_restarted(*health.instance_id.as_bytes());

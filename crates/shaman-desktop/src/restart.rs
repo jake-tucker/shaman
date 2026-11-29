@@ -31,12 +31,41 @@ pub(crate) const CANCEL: &str = "Cancel";
 /// Maximum width of the Restart confirmation dialog, in points.
 const DIALOG_WIDTH: f32 = 460.0;
 
+/// What the window holds for a Restart in progress: the confirmation dialog,
+/// whether the "Restarting Shaman…" overlay stands immediately with no grace,
+/// and any post-stop failure reported while that overlay stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestartState {
+    pub(crate) dialog: Option<RestartDialog>,
+    pub(crate) restarting: bool,
+    pub(crate) overlay_error: Option<StartFailure>,
+}
+
+impl RestartState {
+    /// Clears all Restart UI state (for example, when the run ends).
+    pub(crate) fn clear(&mut self) {
+        self.dialog = None;
+        self.restarting = false;
+        self.overlay_error = None;
+    }
+
+    /// Clears the "Restarting Shaman…" overlay once a Server answers.
+    pub(crate) fn clear_overlay(&mut self) {
+        self.restarting = false;
+        self.overlay_error = None;
+    }
+}
+
 /// State of the "Restart server" confirmation dialog while it stands open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RestartDialog {
-    /// True while the start thread is reading the shell's environment before
-    /// stopping the old Server and launching its successor.
+    /// True once the reader confirmed Restart and the start thread has been
+    /// asked to replace the Server.
     pub(crate) busy: bool,
+    /// True once [`RestartStage::ReadingEnvironment`] has landed (Unix
+    /// non-terminal shell read), switching the busy button's label to
+    /// [`READING`].
+    pub(crate) reading_environment: bool,
     /// Failure from a Restart attempt that ended before the old Server stopped.
     pub(crate) error: Option<StartFailure>,
 }
@@ -69,11 +98,12 @@ fn bare(mods: Mods) -> bool {
 }
 
 /// Keys while the Restart confirmation dialog stands open: Return restarts and
-/// Esc cancels; while busy reading the shell, both are swallowed so nothing
-/// leaks beneath the modal.
+/// Esc cancels; while busy, both are swallowed so nothing leaks beneath the
+/// modal.
 fn dialog_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     let busy = window
-        .restart_dialog
+        .restart
+        .dialog
         .as_ref()
         .is_some_and(|dialog| dialog.busy);
     if ev.key == Key::Escape {
@@ -92,32 +122,42 @@ fn dialog_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 impl Window {
+    /// Whether the "Restart server" confirmation dialog is open over the panes.
+    pub(crate) fn restart_dialog_open(&self) -> bool {
+        self.restart.dialog.is_some()
+    }
+
     /// Opens the "Restart server" confirmation dialog while attached and not
     /// already behind the reconnect overlay.
     pub(crate) fn open_restart_dialog(&mut self) {
         if !matches!(self.server, ServerStanding::Attached) || self.reconnect_overlay_open() {
             return;
         }
-        if self.restart_dialog.is_some() {
+        if self.restart.dialog.is_some() {
             return;
         }
         self.composer.focused = false;
-        self.restart_dialog = Some(RestartDialog {
+        self.aside_focused = false;
+        self.restart.dialog = Some(RestartDialog {
             busy: false,
+            reading_environment: false,
             error: None,
         });
     }
 
-    /// Confirms the Restart: marks the dialog's button busy while the shell's
-    /// environment is read and asks the start thread to replace the Server.
+    /// Confirms the Restart: marks the dialog's button busy and asks the start
+    /// thread to replace the Server. Keeps the button label `"Restart server"`
+    /// until [`RestartStage::ReadingEnvironment`] actually arrives so Windows
+    /// and terminal-launched Unix never flash `"Reading environment…"`.
     pub(crate) fn confirm_restart_server(&mut self) {
-        let Some(dialog) = self.restart_dialog.as_mut() else {
+        let Some(dialog) = self.restart.dialog.as_mut() else {
             return;
         };
         if dialog.busy {
             return;
         }
         dialog.busy = true;
+        dialog.reading_environment = false;
         dialog.error = None;
         self.start.ask(StartRequest::Restart);
     }
@@ -126,16 +166,19 @@ impl Window {
     /// cleanly to the composer when no other overlay stands underneath.
     pub(crate) fn cancel_restart_dialog(&mut self) {
         if self
-            .restart_dialog
+            .restart
+            .dialog
             .as_ref()
             .is_some_and(|dialog| dialog.busy)
         {
             return;
         }
-        self.restart_dialog = None;
+        self.restart.dialog = None;
         if self.model.diff_sheet().is_none()
             && self.model.open_approval().is_none()
             && !self.has_picker_open()
+            && !self.model.is_subagent_session()
+            && !self.model.subagent_picker().is_open()
         {
             self.composer.focused = true;
         }
@@ -148,46 +191,47 @@ impl Window {
         }
         match stage {
             RestartStage::ReadingEnvironment => {
-                self.restart_dialog = Some(RestartDialog {
+                self.restart.dialog = Some(RestartDialog {
                     busy: true,
+                    reading_environment: true,
                     error: None,
                 });
             }
-            RestartStage::Restarting => {
-                self.restart_dialog = None;
-                self.restarting_server = true;
-                self.restart_overlay_error = None;
+            RestartStage::Stopping => {
+                self.restart.dialog = None;
+                self.restart.restarting = true;
+                self.restart.overlay_error = None;
                 self.note_new_instance_asked();
+            }
+            RestartStage::Launching => {
+                // Overlay is already standing from Stopping; keep it standing
+                // until the successor answers.
+                self.restart.dialog = None;
+                self.restart.restarting = true;
             }
         }
     }
 
-    /// Lands a failed Restart attempt from the start thread.
-    pub(crate) fn land_restart_failed(&mut self, failure: StartFailure) {
+    /// Lands a failed Restart attempt from the start thread. `stopped_old_server`
+    /// tells authoritatively whether the old Server had already released the
+    /// Channel (so post-stop launch failures stay on the "Restarting Shaman…"
+    /// overlay even if they arrive before `ManagedEvent::Recovering`, while
+    /// pre-stop failures return to the confirmation dialog).
+    pub(crate) fn land_restart_failed(&mut self, failure: StartFailure, stopped_old_server: bool) {
         if !matches!(self.server, ServerStanding::Attached) {
             return;
         }
-        if self.restarting_server {
-            let local_recovering = self
-                .model
-                .connection()
-                .recoveries()
-                .any(|(origin, _)| *origin == Outlook::Local);
-            if local_recovering {
-                self.restart_overlay_error = Some(failure);
-            } else {
-                // The old Server was never stopped and is still serving.
-                self.restarting_server = false;
-                self.restart_overlay_error = None;
-                self.model.forget_new_instance_asked();
-                self.restart_dialog = Some(RestartDialog {
-                    busy: false,
-                    error: Some(failure),
-                });
-            }
+        if stopped_old_server {
+            self.restart.dialog = None;
+            self.restart.restarting = true;
+            self.restart.overlay_error = Some(failure);
         } else {
-            self.restart_dialog = Some(RestartDialog {
+            self.restart.restarting = false;
+            self.restart.overlay_error = None;
+            self.model.forget_new_instance_asked();
+            self.restart.dialog = Some(RestartDialog {
                 busy: false,
+                reading_environment: false,
                 error: Some(failure),
             });
         }
@@ -197,7 +241,7 @@ impl Window {
 /// Pushes the "Restart server" confirmation dialog and its scrim into `layer`
 /// when open.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
-    let Some(dialog) = &window.restart_dialog else {
+    let Some(dialog) = &window.restart.dialog else {
         return;
     };
     let c = &kit.c;
@@ -274,8 +318,13 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
 
     let confirm = if busy {
+        let label = if dialog.reading_environment {
+            READING
+        } else {
+            TITLE
+        };
         let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        Button::new(READING)
+        Button::new(label)
             .variant(ButtonVariant::Loading)
             .control_size(ControlSize::Regular)
             .label_with(move |font, ink| {
@@ -283,7 +332,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .gap(6.0)
                     .center_y()
                     .child(spinner)
-                    .child(text(READING).font(font).color(ink))
+                    .child(text(label).font(font).color(ink))
             })
             .build(kit)
             .key("restart-server-confirm")
@@ -621,11 +670,19 @@ mod tests {
         });
         rt.frame(0.0);
 
-        // Open dialog and press Return: sends StartRequest::Restart and puts button in busy state.
+        // Open dialog and press Return: sends StartRequest::Restart and marks button busy without
+        // prematurely flashing "Reading environment…" before ReadingEnvironment lands.
         rt.update(|window, _| window.open_restart_dialog());
         rt.frame(0.0);
         key(&mut rt, Key::Enter);
         assert_eq!(requests.try_next(), Some(StartRequest::Restart));
+        assert!(is_disabled(&rt, "restart-server-confirm"));
+        assert!(is_busy(&rt, "restart-server-confirm"));
+        assert_eq!(
+            element(&rt, "restart-server-confirm").label.as_deref(),
+            Some(TITLE),
+            "button keeps 'Restart server' label until ReadingEnvironment actually lands"
+        );
 
         land(
             &mut rt,
@@ -649,9 +706,9 @@ mod tests {
         assert!(find(&rt, "restart-server-dialog").is_some());
         assert_eq!(requests.try_next(), None);
 
-        // Transition to Restarting: dialog closes, reconnect overlay stands IMMEDIATELY with NO
+        // Transition to Stopping: dialog closes, reconnect overlay stands IMMEDIATELY with NO
         // grace, reading "Restarting Shaman…", panes beneath it inert.
-        land(&mut rt, StartEvent::RestartStage(RestartStage::Restarting));
+        land(&mut rt, StartEvent::RestartStage(RestartStage::Stopping));
         assert!(find(&rt, "restart-server-dialog").is_none());
         assert!(find(&rt, "reconnect-scrim").is_some());
         let overlay = element(&rt, "reconnect-overlay");
@@ -660,6 +717,10 @@ mod tests {
         assert_eq!(text_of(&rt, "reconnect-title"), RESTARTING);
         assert!(element(&rt, "composer").inert);
         assert!(rt.state.model.connection().new_instance_asked());
+
+        land(&mut rt, StartEvent::RestartStage(RestartStage::Launching));
+        assert!(find(&rt, "reconnect-overlay").is_some());
+        assert_eq!(text_of(&rt, "reconnect-title"), RESTARTING);
 
         // New Server answers: overlay clears, draft stays, and NO "server restarted" notice stands.
         let second_instance = uuid::Uuid::new_v4();
@@ -684,16 +745,80 @@ mod tests {
         press(&mut rt, "restart-server-confirm");
         land(
             &mut rt,
-            StartEvent::RestartFailed(StartFailure::new(
-                Cause::Startup(StartupFailure::Unidentified),
-                None,
-                None,
-            )),
+            StartEvent::RestartFailed {
+                failure: StartFailure::new(
+                    Cause::Startup(StartupFailure::Unidentified),
+                    None,
+                    None,
+                ),
+                stopped_old_server: false,
+            },
         );
         assert!(find(&rt, "restart-server-dialog").is_some());
         assert!(!is_disabled(&rt, "restart-server-confirm"));
         assert!(!is_disabled(&rt, "restart-server-cancel"));
         assert!(find(&rt, "restart-server-error").is_some());
+    }
+
+    #[test]
+    fn a_post_stop_restart_failure_arriving_before_recovering_stays_on_the_restarting_overlay() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let _replies = running(&mut rt);
+
+        rt.update(|window, _| window.open_restart_dialog());
+        rt.frame(0.0);
+        press(&mut rt, "restart-server-confirm");
+        land(&mut rt, StartEvent::RestartStage(RestartStage::Stopping));
+        land(&mut rt, StartEvent::RestartStage(RestartStage::Launching));
+
+        // Failure arrives BEFORE ManagedEvent::Recovering has landed in the model:
+        // because stopped_old_server is true, the overlay stays standing with the error rather
+        // than reopening an interactive confirmation dialog over a dead Server.
+        assert!(rt.state.model.connection().recoveries().next().is_none());
+        land(
+            &mut rt,
+            StartEvent::RestartFailed {
+                failure: StartFailure::new(Cause::Startup(StartupFailure::Exited), None, None),
+                stopped_old_server: true,
+            },
+        );
+        assert!(find(&rt, "restart-server-dialog").is_none());
+        assert!(find(&rt, "reconnect-overlay").is_some());
+        assert_eq!(text_of(&rt, "reconnect-title"), RESTARTING);
+        assert_eq!(
+            text_of(&rt, "reconnect-error"),
+            "The server stopped before it was ready."
+        );
+        assert!(find(&rt, "reconnect-quit").is_some());
+    }
+
+    #[test]
+    fn a_pre_stop_failure_after_stopping_stage_returns_to_the_dialog_and_forgets_new_instance_asked()
+     {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let _replies = running(&mut rt);
+
+        rt.update(|window, _| window.open_restart_dialog());
+        rt.frame(0.0);
+        press(&mut rt, "restart-server-confirm");
+        land(&mut rt, StartEvent::RestartStage(RestartStage::Stopping));
+        assert!(rt.state.model.connection().new_instance_asked());
+
+        land(
+            &mut rt,
+            StartEvent::RestartFailed {
+                failure: StartFailure::new(
+                    Cause::Unexplained,
+                    Some("old server refused stop".to_owned()),
+                    None,
+                ),
+                stopped_old_server: false,
+            },
+        );
+        assert!(find(&rt, "reconnect-overlay").is_none());
+        assert!(find(&rt, "restart-server-dialog").is_some());
+        assert!(find(&rt, "restart-server-error").is_some());
+        assert!(!rt.state.model.connection().new_instance_asked());
     }
 
     #[test]

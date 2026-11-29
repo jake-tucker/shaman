@@ -181,9 +181,7 @@ impl Window {
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
-        self.restart_dialog = None;
-        self.restarting_server = false;
-        self.restart_overlay_error = None;
+        self.restart.clear();
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
         self.model.forget_new_instance_asked();
@@ -444,8 +442,7 @@ impl Window {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
         if matches!(event, ManagedEvent::Connected(_)) {
-            self.restarting_server = false;
-            self.restart_overlay_error = None;
+            self.restart.clear_overlay();
         }
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         self.model
@@ -846,7 +843,7 @@ impl Window {
                 && !self.model.is_subagent_session()
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
-                && self.restart_dialog.is_none()
+                && !self.restart_dialog_open()
             {
                 self.composer.focused |= replaced;
             }
@@ -890,13 +887,14 @@ impl Window {
         if !matches!(self.server, crate::whole_window::ServerStanding::Attached)
             || self.reconnect_overlay_open()
             || self
-                .restart_dialog
+                .restart
+                .dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy)
         {
             return;
         }
-        self.restart_dialog = None;
+        self.restart.dialog = None;
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();
         }

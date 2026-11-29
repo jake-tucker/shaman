@@ -48,7 +48,7 @@ impl Window {
     /// or with this machine's own Server lost past its 1-second grace.
     pub(crate) fn reconnect_overlay_open(&self) -> bool {
         matches!(self.server, ServerStanding::Attached)
-            && (self.restarting_server || self.model.connection().local_loss_presented())
+            && (self.restart.restarting || self.model.connection().local_loss_presented())
     }
 
     /// Reveals the Channel's `server.log` in the platform's file manager, when
@@ -69,7 +69,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let c = &kit.c;
-    let (title, dialog_label) = if window.restarting_server {
+    let (title, dialog_label) = if window.restart.restarting {
         (RESTARTING, "Restarting Shaman")
     } else {
         (RECONNECTING, "Reconnecting to Shaman")
@@ -110,7 +110,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .map(|failure| failure_sentence(failure, window.development))
         .or_else(|| {
             window
-                .restart_overlay_error
+                .restart
+                .overlay_error
                 .as_ref()
                 .map(|failure| whole_window::cause(&failure.cause, window.development))
         });

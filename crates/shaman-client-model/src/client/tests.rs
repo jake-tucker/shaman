@@ -1283,3 +1283,115 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
     );
     assert_eq!(model.local_working_sessions(), 1);
 }
+
+#[test]
+fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while_outlook_is_remote()
+{
+    use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary, SessionWorkingChanged};
+
+    let mut model = crate::fixtures::model();
+    let mut existing = snapshot().session;
+    existing.status = SessionStatus::Active;
+    existing.working_since = Some(SessionTimestamp(1_000));
+    let existing_id = existing.id;
+
+    model.sidebar_mut().ask_for_sessions();
+    let requests = model.sidebar_mut().take_listing_requests();
+    model.sidebar_mut().load(
+        &requests[0],
+        vec![SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session: existing,
+            title: "Already listed".to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(1_000),
+            updated_at: SessionTimestamp(1_000),
+        }))],
+    );
+    assert_eq!(model.local_working_sessions(), 1);
+
+    // Turn Outlook to a Remote.
+    crate::fixtures::act(
+        &mut model,
+        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+    );
+    model.sidebar_mut().adopt_outlook(studio_origin(), true);
+
+    // c1: The listed local Session finishes via SessionWorkingChanged { working_since: None }.
+    // Its stale `status == SessionStatus::Active` on the listed row must NOT keep it counted.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+                session_id: existing_id,
+                working_since: None,
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.local_working_sessions(),
+        0,
+        "a listed local Session whose working_since cleared is no longer counted"
+    );
+
+    // c4: A brand-new (unlisted) local Session starts working while Outlook is turned to a Remote.
+    let newly_created = SessionId::new();
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+                session_id: newly_created,
+                working_since: Some(SessionTimestamp(2_000)),
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.local_working_sessions(),
+        1,
+        "a newly created local Session working while Outlook is Remote must be counted"
+    );
+
+    // When that unlisted local Session finishes, the count drops back to 0.
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+                session_id: newly_created,
+                working_since: None,
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.local_working_sessions(), 0);
+
+    // Deleting a working unlisted local Session also clears it from the count.
+    let deleted_working = SessionId::new();
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+                session_id: deleted_working,
+                working_since: Some(SessionTimestamp(3_000)),
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.local_working_sessions(), 1);
+    crate::fixtures::apply(
+        &mut model,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SessionDeleted(SessionDeleted {
+                session_id: deleted_working,
+            })),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert_eq!(model.local_working_sessions(), 0);
+}

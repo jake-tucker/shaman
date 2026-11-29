@@ -188,6 +188,26 @@ impl SidebarListing {
         &self.listing
     }
 
+    /// Updates `origin`'s tracked working Sessions for a catalog event
+    /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`),
+    /// without asking for a catch-up listing.
+    pub(crate) fn note_working_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        if matches!(
+            event,
+            ManagedEvent::SessionWorkingChanged(_)
+                | ManagedEvent::SessionDeleted(_)
+                | ManagedEvent::SessionCatalogReconciled(_)
+        ) {
+            let _ = self.listing.take_catalog_event(origin, event);
+        }
+    }
+
+    /// Forgets unlisted working Sessions tracked for `origin` (for example,
+    /// once a replacement Server connects).
+    pub(crate) fn clear_unlisted_working(&mut self, origin: &Outlook) {
+        self.listing.clear_unlisted_working(origin);
+    }
+
     /// The Origins participating in Everywhere.
     pub fn everywhere_origins(&self) -> &[Outlook] {
         &self.everywhere_origins

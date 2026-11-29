@@ -118,13 +118,9 @@ pub(crate) struct Window {
     pub(crate) aside_state: aside::AsideState,
     /// Focus tracking for the Subagent Picker and Subagent bar.
     pub(crate) subagent_focus: crate::subagent::SubagentFocus,
-    /// The "Restart server" confirmation dialog, when open.
-    pub(crate) restart_dialog: Option<restart::RestartDialog>,
-    /// True once a Restart has moved past reading the shell and is replacing this machine's Server: stands the
-    /// reconnect overlay immediately with no grace, reading "Restarting Shaman…".
-    pub(crate) restarting_server: bool,
-    /// Failure from a Restart that failed after stopping the old Server while the overlay stands.
-    pub(crate) restart_overlay_error: Option<crate::start::StartFailure>,
+    /// What the window holds of an in-flight Restart: the confirmation dialog, the immediate "Restarting Shaman…"
+    /// overlay, and any post-stop failure.
+    pub(crate) restart: restart::RestartState,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -211,9 +207,7 @@ impl Window {
             aside_focused: false,
             aside_state: aside::AsideState::default(),
             subagent_focus: crate::subagent::SubagentFocus::default(),
-            restart_dialog: None,
-            restarting_server: false,
-            restart_overlay_error: None,
+            restart: restart::RestartState::default(),
         }
     }
 
@@ -241,7 +235,10 @@ impl Window {
     /// Whether a modal overlay (the reconnect overlay, the Diff Sheet, or a picker dialog) currently stands over the
     /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.reconnect_overlay_open() || self.model.diff_sheet().is_some() || self.has_picker_open()
+        self.reconnect_overlay_open()
+            || self.restart_dialog_open()
+            || self.model.diff_sheet().is_some()
+            || self.has_picker_open()
     }
 }
 
@@ -329,7 +326,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .on_key_preview(|window: &mut Window, ev, _| {
             if !matches!(window.server, ServerStanding::Attached)
                 || window.reconnect_overlay_open()
-                || window.restart_dialog.is_some()
+                || window.restart_dialog_open()
                 || window.model.diff_sheet().is_some()
             {
                 return false;

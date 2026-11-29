@@ -77,6 +77,22 @@ impl StopBaseline {
     }
 }
 
+/// Spawns the configured detached Server with `resolved_environment`, mapping
+/// spawn failures into a [`StartupError`] with [`StartupFailure::Unlaunchable`].
+fn spawn_server_or_startup_error(
+    config: &ManagedClientConfig,
+    baseline: StopBaseline,
+    resolved_environment: &[(OsString, OsString)],
+) -> Result<LaunchedServer> {
+    spawn_detached(config, baseline.0, resolved_environment).map_err(|spawn_error| {
+        startup_error(
+            config,
+            StartupFailure::Unlaunchable,
+            &format!("could not launch the detached Shaman server: {spawn_error:#}"),
+        )
+    })
+}
+
 /// Reads the configured [`crate::ServerEnvironmentSource`] once for a Server
 /// launch or replacement, reporting [`ConnectStage::ReadingEnvironment`] first,
 /// resetting `deadline` so the startup timeout counts from after the read, and
@@ -184,22 +200,11 @@ pub(super) async fn ensure_server(
                     baseline.ensure_not_stopped(config)?;
                     // Launch the replacement at once so the Channel is not left empty
                     // for an attached Client or Keeper.
-                    spawned = Some(
-                        spawn_detached(
-                            config,
-                            baseline.0,
-                            resolved_environment.as_deref().unwrap_or(&[]),
-                        )
-                        .map_err(|spawn_error| {
-                            startup_error(
-                                config,
-                                StartupFailure::Unlaunchable,
-                                &format!(
-                                    "could not launch the detached Shaman server: {spawn_error:#}"
-                                ),
-                            )
-                        })?,
-                    );
+                    spawned = Some(spawn_server_or_startup_error(
+                        config,
+                        baseline,
+                        resolved_environment.as_deref().unwrap_or(&[]),
+                    )?);
                     anyhow!("registered Shaman server is being replaced")
                 }
                 LifecycleState::Ready
@@ -249,22 +254,11 @@ pub(super) async fn ensure_server(
                         );
                     }
                     report_starting();
-                    spawned = Some(
-                        spawn_detached(
-                            config,
-                            baseline.0,
-                            resolved_environment.as_deref().unwrap_or(&[]),
-                        )
-                        .map_err(|spawn_error| {
-                            startup_error(
-                                config,
-                                StartupFailure::Unlaunchable,
-                                &format!(
-                                    "could not launch the detached Shaman server: {spawn_error:#}"
-                                ),
-                            )
-                        })?,
-                    );
+                    spawned = Some(spawn_server_or_startup_error(
+                        config,
+                        baseline,
+                        resolved_environment.as_deref().unwrap_or(&[]),
+                    )?);
                 }
                 error
             }
@@ -352,7 +346,7 @@ pub(super) async fn restart_server(
     // Announce the transition before stopping the old Server so the calling
     // Client puts up its overlay and notes the replacement before any successor
     // can answer.
-    stages(RestartStage::Restarting);
+    stages(RestartStage::Stopping);
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
 
     let replaced_instance_id = match lifecycle::inspect_registration(config).await? {
@@ -374,15 +368,13 @@ pub(super) async fn restart_server(
     };
     baseline.ensure_not_stopped(config)?;
 
-    let mut spawned = Some(
-        spawn_detached(config, baseline.0, &resolved_environment).map_err(|spawn_error| {
-            startup_error(
-                config,
-                StartupFailure::Unlaunchable,
-                &format!("could not launch the detached Shaman server: {spawn_error:#}"),
-            )
-        })?,
-    );
+    // The old Server has now released the Channel; launch its successor at once.
+    stages(RestartStage::Launching);
+    let mut spawned = Some(spawn_server_or_startup_error(
+        config,
+        baseline,
+        &resolved_environment,
+    )?);
 
     let mut poll_interval = config.initial_readiness_interval;
     loop {
@@ -647,16 +639,19 @@ pub enum ConnectStage {
 /// Where a connect reports its stages.
 pub(super) type Stages<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
 
-/// How far [`crate::restart_server`] has come, for a client that keeps its
-/// confirmation button busy while the shell is read and puts up its overlay
-/// with no grace once the old Server is being replaced.
+/// How far [`crate::restart_server`] has come — in the spec's read, stop, launch
+/// order — for a client that keeps its confirmation button busy while the shell
+/// is read, puts up its overlay with no grace once the old Server is stopping,
+/// and knows whether the old Server has already stopped on any failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestartStage {
     /// Asking the configured [`crate::ServerEnvironmentSource`] for a Server's
     /// environment while the old Server still serves.
     ReadingEnvironment,
-    /// Stopping the old Server as a replacement and launching its successor.
-    Restarting,
+    /// Stopping the old Server as a replacement.
+    Stopping,
+    /// The old Server has released the Channel; launching its successor at once.
+    Launching,
 }
 
 /// Where [`restart_server`] reports its stages.
@@ -1241,7 +1236,11 @@ mod tests {
         );
         assert_eq!(
             *stages.lock().unwrap(),
-            [RestartStage::ReadingEnvironment, RestartStage::Restarting]
+            [
+                RestartStage::ReadingEnvironment,
+                RestartStage::Stopping,
+                RestartStage::Launching,
+            ]
         );
         assert_eq!(
             config.runtime.last_stop().unwrap().stopped_instance(),
@@ -1267,7 +1266,10 @@ mod tests {
         .await
         .expect_err("fake binary cannot be launched");
 
-        assert_eq!(*stages.lock().unwrap(), [RestartStage::Restarting]);
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [RestartStage::Stopping, RestartStage::Launching]
+        );
         assert_eq!(
             error
                 .downcast_ref::<StartupError>()

@@ -129,7 +129,7 @@ fn ran(said: Vec<ManagedEvent>, then: Then) -> (Vec<Landed>, bool) {
             StartEvent::ServerLog(_)
             | StartEvent::ShellEnvironment(_)
             | StartEvent::RestartStage(_)
-            | StartEvent::RestartFailed(_) => None,
+            | StartEvent::RestartFailed { .. } => None,
             StartEvent::Stage(_) => unreachable!("a run reports no stage"),
         };
         kept.lock().unwrap().extend(read);

@@ -254,6 +254,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
 /// bar's buttons (`Subagents`, `Stop`, `Back`).
 fn handle_bar_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.reconnect_overlay_open()
+        || window.restart_dialog_open()
         || window.model.open_approval().is_some()
         || window.model.diff_sheet().is_some()
         || window.has_picker_open()
@@ -606,6 +607,7 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
 fn handle_picker_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !window.model.subagent_picker().is_open()
         || window.reconnect_overlay_open()
+        || window.restart_dialog_open()
         || window.model.diff_sheet().is_some()
         || window.has_picker_open()
     {
@@ -653,6 +655,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     let mut changed = false;
     let attached = matches!(window.server, ServerStanding::Attached);
     let overlay_open = window.reconnect_overlay_open()
+        || window.restart_dialog_open()
         || window.model.diff_sheet().is_some()
         || window.has_picker_open()
         || window.model.open_approval().is_some();

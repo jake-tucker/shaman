@@ -1032,6 +1032,7 @@ fn provider_display_name(provider: &ProviderId) -> String {
 /// - `Esc` returns focus to the composer (or Subagent bar).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.reconnect_overlay_open()
+        || window.restart_dialog_open()
         || window.model.diff_sheet().is_some()
         || window.has_picker_open()
     {
@@ -1136,6 +1137,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             || window.composer.focused
             || window.sidebar.search.focused
             || window.reconnect_overlay_open()
+            || window.restart_dialog_open()
             || window.model.diff_sheet().is_some()
             || window.has_picker_open()
             || window.model.open_approval().is_some()
@@ -1145,6 +1147,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             if aside_closed
                 && attached
                 && !window.reconnect_overlay_open()
+                && !window.restart_dialog_open()
                 && window.model.diff_sheet().is_none()
                 && !window.has_picker_open()
                 && window.model.open_approval().is_none()
