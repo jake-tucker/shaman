@@ -3050,7 +3050,12 @@ async fn run_provider_session(
             if provider.is_none() {
                 moves_to_follow.clear();
             }
-            let pending_prompt = pending_turn_starts.front().copied().or(deferred_prompt_id);
+            let pending_prompt = next_start(
+                &sessions,
+                session_id,
+                &pending_turn_starts,
+                deferred_prompt_id,
+            );
             if !std::mem::take(&mut idle_wait_kept) {
                 idle_wait_from = tokio::time::Instant::now();
             }
@@ -3093,8 +3098,9 @@ async fn run_provider_session(
                     }
                     _ = std::future::ready(()), if pending_prompt.is_some() && !move_holds_turns => {
                         taken_from_a_queue = true;
-                        let prompt_id = pending_turn_starts.pop_front()
-                            .or_else(|| deferred_prompt_id.take()).expect("pending Prompt");
+                        let prompt_id = take_next_start(
+                            &sessions, session_id, &mut pending_turn_starts, &mut deferred_prompt_id,
+                        ).expect("pending Prompt");
                         ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
                     }
                     _ = std::future::ready(()), if !pending_delegations.is_empty() && !move_holds_turns => {
@@ -3133,9 +3139,12 @@ async fn run_provider_session(
                     }
                 }
             } else if !move_holds_turns
-                && let Some(prompt_id) = pending_turn_starts
-                    .pop_front()
-                    .or_else(|| deferred_prompt_id.take())
+                && let Some(prompt_id) = take_next_start(
+                    &sessions,
+                    session_id,
+                    &mut pending_turn_starts,
+                    &mut deferred_prompt_id,
+                )
             {
                 taken_from_a_queue = true;
                 ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
@@ -4096,7 +4105,13 @@ async fn run_provider_session(
             let deliver_pending = active
                 .as_ref()
                 .is_some_and(|turn| turn.continuation.is_some() && !turn.interruption_acknowledged)
-                && (!pending_turn_starts.is_empty() || deferred_prompt_id.is_some());
+                && next_start(
+                    &sessions,
+                    session_id,
+                    &pending_turn_starts,
+                    deferred_prompt_id,
+                )
+                .is_some();
             // A held Delegation the Turn now active can take: the resume an
             // earlier one began, a Continuation to settle for its own resume,
             // or any Turn but the one whose steer it waits out.
@@ -4122,8 +4137,9 @@ async fn run_provider_session(
                         let (response, _) = oneshot::channel();
                         ActorInput::Command(Some(ProviderCommand::InterruptSession { response }))
                     } else {
-                        let prompt_id = pending_turn_starts.pop_front()
-                            .or_else(|| deferred_prompt_id.take()).expect("pending Prompt");
+                        let prompt_id = take_next_start(
+                            &sessions, session_id, &mut pending_turn_starts, &mut deferred_prompt_id,
+                        ).expect("pending Prompt");
                         ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
                     }
                 }
@@ -6322,6 +6338,43 @@ fn skill_prompt_delivery(prompt: &Prompt) -> SkillPromptDelivery {
     } else {
         SkillPromptDelivery::Queue
     }
+}
+
+/// The Prompt whose Turn the actor begins next: a steer a completed Turn left
+/// owed the next Turn's start, ahead of every start the actor holds, since
+/// it is that Turn's by the order written (ADR 0087); then the starts it
+/// holds, in the order it took them; then the one it set aside for the
+/// queue's path.
+fn next_start(
+    sessions: &SessionStore,
+    session_id: SessionId,
+    pending_turn_starts: &VecDeque<PromptId>,
+    deferred_prompt_id: Option<PromptId>,
+) -> Option<PromptId> {
+    sessions
+        .carried_steer_opener(session_id)
+        .or_else(|| pending_turn_starts.front().copied())
+        .or(deferred_prompt_id)
+}
+
+/// Takes [`next_start`]'s answer out of what the actor holds, wherever it
+/// held it.
+fn take_next_start(
+    sessions: &SessionStore,
+    session_id: SessionId,
+    pending_turn_starts: &mut VecDeque<PromptId>,
+    deferred_prompt_id: &mut Option<PromptId>,
+) -> Option<PromptId> {
+    if let Some(opener) = sessions.carried_steer_opener(session_id) {
+        pending_turn_starts.retain(|held| *held != opener);
+        if *deferred_prompt_id == Some(opener) {
+            *deferred_prompt_id = None;
+        }
+        return Some(opener);
+    }
+    pending_turn_starts
+        .pop_front()
+        .or_else(|| deferred_prompt_id.take())
 }
 
 fn next_queued_prompt(sessions: &SessionStore, session_id: SessionId) -> Option<PromptId> {

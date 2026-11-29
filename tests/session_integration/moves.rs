@@ -3009,3 +3009,143 @@ async fn a_move_that_waited_reads_where_it_settled_after_a_restart() {
     assert!(reads_last(&fixture.read().await), "and after a restart");
     fixture.shutdown().await;
 }
+
+/// Steers the working Turn of `fixture`'s Session with `text`, binding
+/// `skill_invocations`, which its Provider refuses where `refused`.
+async fn steer_with(
+    fixture: &mut IdleSession,
+    text: &str,
+    skill_invocations: Vec<SkillInvocation>,
+) -> PromptId {
+    let mut sending = prompt(text);
+    sending.skill_invocations = skill_invocations;
+    let id = sending.id;
+    fixture
+        .client
+        .admit_prompt(
+            fixture.session_id,
+            AdmitPromptRequest {
+                prompt: sending,
+                delivery: PromptDelivery::Steer,
+            },
+        )
+        .await
+        .expect("admit a steer");
+    id
+}
+
+/// Steers a completed Turn left waiting while a native Subagent holds a Move
+/// begin the next Turn, the first of them, the rest steering it, ahead of a
+/// steer binding a Skill sent while the Move waits, which keeps a Turn of
+/// its own and begins the one after: no start the actor read meanwhile goes
+/// ahead of the first, and nothing is left owed with nothing to deliver it
+/// (ADR 0087).
+#[tokio::test]
+async fn steers_a_completed_turn_left_waiting_behind_a_move_begin_the_next_turn_ahead_of_a_skills_steer()
+ {
+    let mut fixture = IdleSession::begin("move-carried-steers-test", "origin").await;
+    let destination = fixture.directory("destination");
+    with_native_subagent(&mut fixture).await;
+    let s1 = steer_with(&mut fixture, "S1 refused, begins the next Turn", Vec::new()).await;
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S1 is offered to the working Turn")
+        .fail("not now");
+    let s2 = steer_with(&mut fixture, "S2 refused, steers it", Vec::new()).await;
+    timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S2 is offered to the working Turn")
+        .fail("not now");
+    fixture
+        .session_where("both are refused", |snapshot| {
+            snapshot
+                .prompts
+                .iter()
+                .filter(|prompt| prompt.refused_in.is_some())
+                .count()
+                == 2
+        })
+        .await;
+    pending(fixture.ask_move(&destination).await.expect("take the Move"));
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let skilled = steer_with(
+        &mut fixture,
+        "$review K, a Skill's steer",
+        vec![SkillInvocation {
+            skill_id: SkillId::new("safe-review-id"),
+            name: "review".to_owned(),
+            scope: Some("Workspace".to_owned()),
+            span: TextSpan { start: 0, end: 7 },
+        }],
+    )
+    .await;
+    assert!(
+        fixture.provider_session.try_next_turn().is_none(),
+        "no Turn begins where the Session is leaving"
+    );
+
+    native_subagent_completes(&fixture).await;
+    continuation_comes_and_settles(&fixture, "The mapping is done.").await;
+    let start = timeout(PROGRESS_DEADLINE, fixture.provider.next_start())
+        .await
+        .expect("the next Turn starts the Provider again");
+    assert_eq!(start.execution_directory(), destination);
+    fixture.provider_session = start.succeed(identity());
+
+    let next = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the next Turn begins");
+    assert_eq!(
+        next.prompt(),
+        "S1 refused, begins the next Turn",
+        "the first waiting begins the next Turn, ahead of the Skill's steer"
+    );
+    next.succeed();
+    let steered = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_steer())
+        .await
+        .expect("S2 steers the next Turn");
+    assert_eq!(steered.prompt(), "S2 refused, steers it");
+    steered.succeed();
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let after = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the Skill's steer begins the Turn after");
+    assert_eq!(after.prompt(), "$review K, a Skill's steer");
+    after.succeed();
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+
+    let settled = fixture
+        .session_where("nothing is left owed", |snapshot| {
+            snapshot.session.working_since.is_none()
+        })
+        .await;
+    for (id, began) in [(s1, true), (s2, false), (skilled, true)] {
+        let read = settled
+            .prompts
+            .iter()
+            .find(|prompt| prompt.id == id)
+            .expect("the Session holds the steer");
+        assert_eq!(
+            read.status,
+            shaman::protocol::PromptStatus::Delivered,
+            "{}",
+            read.text
+        );
+        assert_eq!(
+            settled.turns.iter().any(|turn| turn.prompt_id == Some(id)),
+            began,
+            "{}",
+            read.text
+        );
+    }
+    fixture.shutdown().await;
+}

@@ -663,3 +663,52 @@ async fn an_interrupt_reaching_subagents_in_the_gap_withdraws_the_carried_steers
     assert_eq!(store.carried_steer_opener(session_id), None);
     writer.shutdown().await.unwrap();
 }
+
+/// A Turn begun ahead of the one an earlier completed Turn's steers were
+/// owed, which completes leaving steers of its own waiting, carries them
+/// behind the earlier, in the order written: the earlier first still begins
+/// the next Turn, owed it alone, and nothing carried is let go of unbegun.
+#[tokio::test]
+async fn steers_a_turn_begun_ahead_leaves_wait_behind_those_carried_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, first) = working(&workspace).await;
+    let opener = steer(&store, session_id, "O begins the next");
+    let behind = steer(&store, session_id, "S steers it");
+    settle(&store, session_id, first, TurnStatus::Completed);
+    // A Prompt owed a Turn of its own whose start reached the Provider first.
+    let (ahead, disposition) = send(&store, session_id, "K ahead", PromptDelivery::Queue);
+    assert_eq!(disposition, PromptAdmissionDisposition::StartImmediately);
+    let ahead_turn = store
+        .deliver_prompt(session_id, ahead, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("K begins a Turn ahead")
+        .turn_id;
+    let later = steer(&store, session_id, "R left by K's Turn");
+    settle(&store, session_id, ahead_turn, TurnStatus::Completed);
+
+    assert_eq!(store.carried_steer_opener(session_id), Some(opener));
+    let owed = |prompt| {
+        store.state.lock().unwrap().sessions[&session_id]
+            .turn_start_admissions
+            .contains_key(&prompt)
+    };
+    assert!(
+        owed(opener) && !owed(later),
+        "the earlier first alone is owed"
+    );
+    let next = store
+        .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("O begins the next Turn");
+    let mut steered = Vec::new();
+    while let Some(prompt) = store.next_pending_steer(session_id, next.turn_id).unwrap() {
+        steered.push(prompt.id);
+        store
+            .deliver_steer(session_id, next.turn_id, prompt.id)
+            .unwrap()
+            .expect("the steer is taken");
+    }
+    assert_eq!(steered, vec![behind, later], "in the order written");
+    writer.shutdown().await.unwrap();
+}

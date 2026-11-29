@@ -83,6 +83,23 @@ impl SessionRecord {
             .steers_waiting_for(turn_id)
             .into_iter()
             .map(|prompt| prompt.id);
+        // Steers an earlier completed Turn left still wait for the Turn their
+        // first was owed, which the actor begins ahead of any other: those
+        // this Turn leaves go behind them, in the order written, owed no
+        // Turn of their own, and nothing carried is let go of unbegun.
+        if let Some(earlier) = self
+            .carried_steers
+            .as_ref()
+            .filter(|carried| self.is_waiting(carried.opener))
+        {
+            let mut carried = earlier.clone();
+            carried.steers.extend(ids);
+            return WaitingSteerSettlement {
+                withdrawals: Vec::new(),
+                opener: None,
+                carried: Some(carried),
+            };
+        }
         let Some(opener) = ids.next() else {
             return WaitingSteerSettlement {
                 withdrawals: Vec::new(),
