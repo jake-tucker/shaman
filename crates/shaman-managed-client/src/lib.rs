@@ -208,11 +208,6 @@ impl ManagedClientConfig {
         self
     }
 
-    /// Whether a dynamic [`ServerEnvironmentSource`] is configured.
-    pub fn has_server_environment_source(&self) -> bool {
-        self.server_environment_source.is_some()
-    }
-
     /// Bounds how long connecting waits for a server to become ready; injectable
     /// so tests can exercise the deadline without waiting out the default.
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {

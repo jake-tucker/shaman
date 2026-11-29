@@ -694,7 +694,7 @@ mod tests {
         let config = ManagedClientConfig::new(state.path(), "issue-888-no-source")
             .unwrap()
             .with_startup_timeout(Duration::from_millis(50));
-        assert!(!config.has_server_environment_source());
+        assert!(config.server_environment_source.is_none());
         let baseline = StopBaseline::read(&config);
         let original = tokio::time::Instant::now() + Duration::from_millis(20);
         let mut deadline = original;
@@ -724,7 +724,7 @@ mod tests {
             .unwrap()
             .with_startup_timeout(timeout)
             .with_server_environment_source(source);
-        assert!(config.has_server_environment_source());
+        assert!(config.server_environment_source.is_some());
         let baseline = StopBaseline::read(&config);
         let before = tokio::time::Instant::now();
         let mut deadline = before + timeout;

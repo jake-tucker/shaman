@@ -151,14 +151,21 @@ mod unix {
         LoginOnly,
     }
 
+    /// Whether an OS input is read live on every [`read`] call or injected by a test.
+    #[derive(Clone, Debug)]
+    enum Source<T> {
+        Live,
+        Injected(T),
+    }
+
     /// Configuration for reading the user's shell environment, with every OS input and timeout
     /// injectable for tests.
     #[derive(Clone, Debug)]
     pub struct ShellEnvConfig {
-        shell_env: Option<PathBuf>,
-        passwd_shell: Option<PathBuf>,
-        home_dir: Option<PathBuf>,
-        is_terminal: bool,
+        shell_env: Source<Option<PathBuf>>,
+        passwd_shell: Source<Option<PathBuf>>,
+        home_dir: Source<Option<PathBuf>>,
+        is_terminal: Source<bool>,
         interactive_timeout: Duration,
         login_timeout: Duration,
         kill_grace: Duration,
@@ -166,22 +173,15 @@ mod unix {
     }
 
     impl ShellEnvConfig {
-        /// Reads the live OS inputs (`$SHELL`, passwd shell, home directory, standard stream TTY
-        /// status) with the production timeouts (20s interactive, 5s login, 500ms kill grace).
+        /// Reads live OS inputs (`$SHELL`, passwd entry, home directory, standard stream TTY
+        /// status) afresh on every [`read`] call, with the production timeouts (20s interactive,
+        /// 5s login, 500ms kill grace). Nothing is read or cached when constructed.
         pub fn system() -> Self {
-            let passwd = passwd_entry();
-            let shell_env = std::env::var_os("SHELL")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            let home_dir = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| passwd.as_ref().and_then(|entry| entry.home.clone()));
             Self {
-                shell_env,
-                passwd_shell: passwd.and_then(|entry| entry.shell),
-                home_dir,
-                is_terminal: any_std_stream_is_terminal(),
+                shell_env: Source::Live,
+                passwd_shell: Source::Live,
+                home_dir: Source::Live,
+                is_terminal: Source::Live,
                 interactive_timeout: DEFAULT_INTERACTIVE_TIMEOUT,
                 login_timeout: DEFAULT_LOGIN_TIMEOUT,
                 kill_grace: DEFAULT_KILL_GRACE,
@@ -191,25 +191,25 @@ mod unix {
 
         /// Injects the `$SHELL` path.
         pub fn with_shell_env(mut self, path: Option<PathBuf>) -> Self {
-            self.shell_env = path;
+            self.shell_env = Source::Injected(path);
             self
         }
 
         /// Injects the passwd entry's shell path.
         pub fn with_passwd_shell(mut self, path: Option<PathBuf>) -> Self {
-            self.passwd_shell = path;
+            self.passwd_shell = Source::Injected(path);
             self
         }
 
         /// Injects the home directory the shell runs in.
         pub fn with_home_dir(mut self, path: Option<PathBuf>) -> Self {
-            self.home_dir = path;
+            self.home_dir = Source::Injected(path);
             self
         }
 
         /// Injects whether any standard stream is a terminal.
         pub fn with_is_terminal(mut self, is_terminal: bool) -> Self {
-            self.is_terminal = is_terminal;
+            self.is_terminal = Source::Injected(is_terminal);
             self
         }
 
@@ -307,6 +307,22 @@ mod unix {
         pub(super) stderr_head: String,
     }
 
+    impl ReadLog {
+        fn new(outcome: &'static str, elapsed: Duration) -> Self {
+            Self {
+                outcome,
+                shell: None,
+                mode: None,
+                cause: None,
+                elapsed_ms: elapsed.as_millis() as u64,
+                exit_code: None,
+                exit_signal: None,
+                variable_count: 0,
+                stderr_head: String::new(),
+            }
+        }
+    }
+
     fn emit_log(record: &ReadLog, observer: &mut dyn FnMut(&ReadLog)) {
         observer(record);
         match record.outcome {
@@ -350,19 +366,13 @@ mod unix {
         observer: &mut dyn FnMut(&ReadLog),
     ) -> ShellEnvRead {
         let started = Instant::now();
-        if config.is_terminal {
+        let is_terminal = match config.is_terminal {
+            Source::Live => any_std_stream_is_terminal(),
+            Source::Injected(value) => value,
+        };
+        if is_terminal {
             emit_log(
-                &ReadLog {
-                    outcome: "skipped_terminal",
-                    shell: None,
-                    mode: None,
-                    cause: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    exit_code: None,
-                    exit_signal: None,
-                    variable_count: 0,
-                    stderr_head: String::new(),
-                },
+                &ReadLog::new("skipped_terminal", started.elapsed()),
                 observer,
             );
             return ShellEnvRead {
@@ -371,18 +381,34 @@ mod unix {
             };
         }
 
-        let Some(shell_path) = resolve_shell_path(config) else {
+        let needs_passwd =
+            matches!(config.passwd_shell, Source::Live) || matches!(config.home_dir, Source::Live);
+        let passwd = needs_passwd.then(passwd_entry).flatten();
+
+        let shell_env = match &config.shell_env {
+            Source::Live => std::env::var_os("SHELL")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            Source::Injected(value) => value.clone(),
+        };
+        let passwd_shell = match &config.passwd_shell {
+            Source::Live => passwd.as_ref().and_then(|entry| entry.shell.clone()),
+            Source::Injected(value) => value.clone(),
+        };
+        let home_dir = match &config.home_dir {
+            Source::Live => std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| passwd.as_ref().and_then(|entry| entry.home.clone())),
+            Source::Injected(value) => value.clone(),
+        };
+
+        let Some(shell_path) = resolve_shell_path(shell_env.as_deref(), passwd_shell.as_deref())
+        else {
             emit_log(
                 &ReadLog {
-                    outcome: "failed",
-                    shell: None,
-                    mode: None,
                     cause: Some("no_shell".to_owned()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    exit_code: None,
-                    exit_signal: None,
-                    variable_count: 0,
-                    stderr_head: String::new(),
+                    ..ReadLog::new("failed", started.elapsed())
                 },
                 observer,
             );
@@ -402,15 +428,9 @@ mod unix {
         let Some(kind) = classify_shell(shell_name.as_deref()) else {
             emit_log(
                 &ReadLog {
-                    outcome: "failed",
                     shell: shell_name.clone(),
-                    mode: None,
                     cause: Some("shell_not_supported".to_owned()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    exit_code: None,
-                    exit_signal: None,
-                    variable_count: 0,
-                    stderr_head: String::new(),
+                    ..ReadLog::new("failed", started.elapsed())
                 },
                 observer,
             );
@@ -429,21 +449,20 @@ mod unix {
                     &shell_path,
                     AttemptMode::InteractiveLogin,
                     config.interactive_timeout,
+                    home_dir.as_deref(),
                     config,
                 );
                 match interactive.parsed {
                     Some(overlay) => {
                         emit_log(
                             &ReadLog {
-                                outcome: "clean",
                                 shell: shell_name,
                                 mode: Some("login_interactive"),
-                                cause: None,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
                                 exit_code: interactive.exit_code,
                                 exit_signal: interactive.exit_signal,
                                 variable_count: overlay.len(),
                                 stderr_head: interactive.stderr_head,
+                                ..ReadLog::new("clean", started.elapsed())
                             },
                             observer,
                         );
@@ -456,15 +475,13 @@ mod unix {
                         let interactive_cause = interactive.failure_cause();
                         emit_log(
                             &ReadLog {
-                                outcome: "interactive_failed",
                                 shell: shell_name.clone(),
                                 mode: Some("login_interactive"),
                                 cause: Some(interactive_cause.phrase()),
-                                elapsed_ms: interactive.elapsed.as_millis() as u64,
                                 exit_code: interactive.exit_code,
                                 exit_signal: interactive.exit_signal,
-                                variable_count: 0,
                                 stderr_head: interactive.stderr_head,
+                                ..ReadLog::new("interactive_failed", interactive.elapsed)
                             },
                             observer,
                         );
@@ -472,21 +489,21 @@ mod unix {
                             &shell_path,
                             AttemptMode::LoginOnly,
                             config.login_timeout,
+                            home_dir.as_deref(),
                             config,
                         );
                         match login.parsed {
                             Some(overlay) => {
                                 emit_log(
                                     &ReadLog {
-                                        outcome: "login_fallback",
                                         shell: shell_name,
                                         mode: Some("login_only"),
                                         cause: Some(interactive_cause.phrase()),
-                                        elapsed_ms: started.elapsed().as_millis() as u64,
                                         exit_code: login.exit_code,
                                         exit_signal: login.exit_signal,
                                         variable_count: overlay.len(),
                                         stderr_head: login.stderr_head,
+                                        ..ReadLog::new("login_fallback", started.elapsed())
                                     },
                                     observer,
                                 );
@@ -504,15 +521,13 @@ mod unix {
                                     choose_combined_cause(interactive_cause, login_cause);
                                 emit_log(
                                     &ReadLog {
-                                        outcome: "failed",
                                         shell: shell_name,
                                         mode: Some("login_only"),
                                         cause: Some(reported_cause.phrase()),
-                                        elapsed_ms: started.elapsed().as_millis() as u64,
                                         exit_code: login.exit_code,
                                         exit_signal: login.exit_signal,
-                                        variable_count: 0,
                                         stderr_head: login.stderr_head,
+                                        ..ReadLog::new("failed", started.elapsed())
                                     },
                                     observer,
                                 );
@@ -533,21 +548,20 @@ mod unix {
                     &shell_path,
                     AttemptMode::LoginOnly,
                     config.login_timeout,
+                    home_dir.as_deref(),
                     config,
                 );
                 match login.parsed {
                     Some(overlay) => {
                         emit_log(
                             &ReadLog {
-                                outcome: "clean",
                                 shell: shell_name,
                                 mode: Some("login_only"),
-                                cause: None,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
                                 exit_code: login.exit_code,
                                 exit_signal: login.exit_signal,
                                 variable_count: overlay.len(),
                                 stderr_head: login.stderr_head,
+                                ..ReadLog::new("clean", started.elapsed())
                             },
                             observer,
                         );
@@ -560,15 +574,13 @@ mod unix {
                         let cause = login.failure_cause();
                         emit_log(
                             &ReadLog {
-                                outcome: "failed",
                                 shell: shell_name,
                                 mode: Some("login_only"),
                                 cause: Some(cause.phrase()),
-                                elapsed_ms: started.elapsed().as_millis() as u64,
                                 exit_code: login.exit_code,
                                 exit_signal: login.exit_signal,
-                                variable_count: 0,
                                 stderr_head: login.stderr_head,
+                                ..ReadLog::new("failed", started.elapsed())
                             },
                             observer,
                         );
@@ -598,16 +610,19 @@ mod unix {
             || std::io::stderr().is_terminal()
     }
 
-    fn resolve_shell_path(config: &ShellEnvConfig) -> Option<PathBuf> {
-        if let Some(shell) = &config.shell_env
+    fn resolve_shell_path(
+        shell_env: Option<&Path>,
+        passwd_shell: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(shell) = shell_env
             && shell.is_file()
         {
-            return Some(shell.clone());
+            return Some(shell.to_owned());
         }
-        if let Some(shell) = &config.passwd_shell
+        if let Some(shell) = passwd_shell
             && shell.is_file()
         {
-            return Some(shell.clone());
+            return Some(shell.to_owned());
         }
         None
     }
@@ -704,6 +719,7 @@ mod unix {
         shell: &Path,
         mode: AttemptMode,
         timeout: Duration,
+        home_dir: Option<&Path>,
         config: &ShellEnvConfig,
     ) -> AttemptResult {
         let started = Instant::now();
@@ -719,7 +735,7 @@ mod unix {
                 command.args(["-l", "-c", &script]);
             }
         }
-        if let Some(home) = &config.home_dir
+        if let Some(home) = home_dir
             && home.is_dir()
         {
             command.current_dir(home);
@@ -812,45 +828,48 @@ mod unix {
 
         // Wait for stdout to reach EOF within the remaining deadline. If a background grandchild
         // kept stdout open after the shell exited, end the process group at the deadline so we
-        // never hang.
-        let stdout_bytes = if timed_out {
-            stdout_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default()
+        // never hang. If a detached (`setsid`) descendant outside the process group still holds
+        // stdout open after the timeout, abandon the reader thread rather than blocking in join().
+        let (stdout_bytes, stdout_closed) = if timed_out {
+            // Timed out already: stdout is discarded, so only join if the reader finished promptly.
+            match stdout_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(bytes) => (bytes, true),
+                Err(_) => (Vec::new(), false),
+            }
         } else {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match stdout_rx.recv_timeout(remaining) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => (bytes, true),
                 Err(_) => {
                     timed_out = true;
                     let _ = kill_process_group(pid, &mut child, config.kill_grace);
-                    stdout_rx
-                        .recv_timeout(Duration::from_secs(1))
-                        .unwrap_or_default()
+                    match stdout_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(bytes) => (bytes, true),
+                        Err(_) => (Vec::new(), false),
+                    }
                 }
             }
         };
 
-        // Collect the head of stderr if its pipe closed cleanly; never block long if a detached
-        // grandchild kept stderr open after a clean stdout read.
+        // Collect the head of stderr if its pipe closed cleanly; never block long or join if a
+        // detached descendant kept stderr open.
         let stderr_wait = if timed_out {
-            Duration::from_millis(200)
+            Duration::from_millis(100)
         } else {
             deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100))
         };
-        let stderr_bytes = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
+        let (stderr_bytes, stderr_closed) = match stderr_rx.recv_timeout(stderr_wait) {
+            Ok(bytes) => (bytes, true),
+            Err(_) => (Vec::new(), false),
+        };
         let stderr_head = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
 
-        if let Some(handle) = stdout_handle
-            && (timed_out || !stdout_bytes.is_empty() || status.is_some())
-        {
+        if stdout_closed && let Some(handle) = stdout_handle {
             let _ = handle.join();
         }
-        if let Some(handle) = stderr_handle
-            && !stderr_bytes.is_empty()
-        {
+        if stderr_closed && let Some(handle) = stderr_handle {
             let _ = handle.join();
         }
 
@@ -1783,10 +1802,19 @@ esac
             home
         }
 
+        /// A `ShellEnvConfig` for non-timeout real-shell tests (`bash`, `zsh`, `sh`, `fish`), with
+        /// generous timeouts so parallel test load (e.g. `zsh`'s `compinit` into a fresh `ZDOTDIR`)
+        /// never triggers a spurious timeout.
+        fn real_shell_config(dir: &Path, shell: PathBuf) -> ShellEnvConfig {
+            base_config(dir, shell)
+                .with_interactive_timeout(Duration::from_secs(10))
+                .with_login_timeout(Duration::from_secs(5))
+        }
+
         fn real_bash_config(home: &Path) -> ShellEnvConfig {
             let bash = find_executable(&["/bin/bash", "/usr/bin/bash"])
                 .expect("bash must be installed on macOS and Linux runners");
-            base_config(home, bash)
+            real_shell_config(home, bash)
                 .with_extra_env("HOME", home.as_os_str())
                 .with_extra_env("BASH_ENV", "")
         }
@@ -1973,7 +2001,7 @@ sleep 60"#,
                 "export FROM_SH_PROFILE=yes\nexport PATH=\"/fixture/sh/bin:$PATH\"\n",
             )
             .unwrap();
-            let config = base_config(home.path(), sh).with_extra_env("HOME", home.path());
+            let config = real_shell_config(home.path(), sh).with_extra_env("HOME", home.path());
             let result = read(&config);
             assert_eq!(result.outcome, ShellEnvOutcome::Clean);
             let map = overlay_map(&result);
@@ -1999,7 +2027,7 @@ sleep 60"#,
                 "export FROM_ZSHRC=yes\nexport PATH=\"/fixture/zsh/rc:$PATH\"\n",
             )
             .unwrap();
-            let config = base_config(home.path(), zsh)
+            let config = real_shell_config(home.path(), zsh)
                 .with_extra_env("HOME", home.path())
                 .with_extra_env("ZDOTDIR", home.path());
             let result = read(&config);
@@ -2038,7 +2066,7 @@ end
 "#,
             )
             .unwrap();
-            let config = base_config(home.path(), fish.clone())
+            let config = real_shell_config(home.path(), fish.clone())
                 .with_extra_env("HOME", home.path())
                 .with_extra_env("XDG_CONFIG_HOME", home.path().join(".config"));
             let result = read(&config);
@@ -2076,6 +2104,105 @@ end
                 map.get(&OsString::from("FROM_FISH_LOGIN")),
                 Some(&OsString::from("yes"))
             );
+        }
+
+        // Regression test: a detached (`setsid`) descendant (e.g. a daemonized multiplexer server)
+        // holding stdout/stderr open past the timeout lives outside the shell's process group, so
+        // `read()` must not hang in `stdout_handle.join()` after killing the shell's group.
+        #[test]
+        fn detached_setsid_descendant_holding_stdout_open_does_not_hang_past_timeout() {
+            struct KillPidOnDrop(PathBuf);
+            impl Drop for KillPidOnDrop {
+                fn drop(&mut self) {
+                    if let Ok(raw) = std::fs::read_to_string(&self.0)
+                        && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                        && pid > 0
+                    {
+                        // SAFETY: cleanup of the detached test helper process.
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+
+            let python = find_executable(&["/usr/bin/python3", "/usr/local/bin/python3"])
+                .expect("python3 is available on macOS and Linux runners");
+
+            for (label, shell_after_spawn) in
+                [("shell_hangs", "sleep 60"), ("shell_exits_early", "exit 0")]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let pid_file = dir.path().join("detached.pid");
+                let _cleanup = KillPidOnDrop(pid_file.clone());
+                let shell = write_script(
+                    dir.path(),
+                    "bash",
+                    &format!(
+                        r#"is_interactive=no
+for arg in "$@"; do
+    if [ "$arg" = "-i" ]; then is_interactive=yes; fi
+done
+if [ "$is_interactive" = "yes" ]; then
+    '{python}' -c 'import os, sys, time
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    os.setsid()
+    with open(sys.argv[1], "w") as f:
+        f.write(str(os.getpid()))
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(60)
+else:
+    os.close(w)
+    os.read(r, 1)
+    os.close(r)
+' '{pid_file}'
+    {shell_after_spawn}
+fi
+{EXTRACT_MARK}
+printf '%s' "$mark"
+printf 'PATH=/after/detached/bin\0DETACHED_FALLBACK=yes\0'
+printf '%s' "$mark"
+"#,
+                        python = python.display(),
+                        pid_file = pid_file.display(),
+                        shell_after_spawn = shell_after_spawn,
+                    ),
+                );
+                let config = base_config(dir.path(), shell)
+                    .with_interactive_timeout(Duration::from_millis(500))
+                    .with_login_timeout(Duration::from_secs(2))
+                    .with_kill_grace(Duration::from_millis(60));
+                let started = Instant::now();
+                let result = read(&config);
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "{label}: read() must not block on detached stdout holder: {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(
+                    result.outcome,
+                    ShellEnvOutcome::FellShort {
+                        grade: ShellEnvGrade::LoginFallback,
+                        cause: ShellEnvCause::TimedOut,
+                    },
+                    "{label}"
+                );
+                let map = overlay_map(&result);
+                assert_eq!(
+                    map.get(&OsString::from("DETACHED_FALLBACK")),
+                    Some(&OsString::from("yes")),
+                    "{label}"
+                );
+                let detached_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                    .expect("detached descendant wrote its pid")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(detached_pid > 0, "{label}");
+            }
         }
     }
 }
