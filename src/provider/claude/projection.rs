@@ -232,9 +232,8 @@ impl ToolDisposition {
 }
 
 /// The file a use of Claude's own `Read` tool reads, from its `input`: the path it names in
-/// `file_path`. Claude numbers each line of a text file it reads as `cat -n` does, right-aligned
-/// with an arrow after the number. Any other tool, an MCP server's among them, reads none Shaman
-/// can tell.
+/// `file_path`. Claude numbers each line of a text file it reads as `cat -n` does, a number then a
+/// tab before each line. Any other tool, an MCP server's among them, reads none Shaman can tell.
 fn file_read(server: Option<&str>, tool: &str, input: &Value) -> Option<crate::protocol::FileRead> {
     if server.is_some() || tool != "Read" {
         return None;
@@ -711,6 +710,10 @@ struct RunningToolCall {
     tool: String,
     /// Whether the use's input is whole — its block closed — and so already on the row.
     input_known: bool,
+    /// The input on the row, and the file it names where the use is Claude's own `Read`: given
+    /// the row only as the use settles, and only where what it read was text, since Claude reads
+    /// a picture, a PDF or a notebook with the same tool.
+    read: Option<(ToolCallInput, crate::protocol::FileRead)>,
 }
 
 /// An edit whose row waits on its input, which says whether it is a File Change — the file it
@@ -2271,6 +2274,7 @@ impl ClaudeProjection {
         let (server, tool) = mcp_tool(name).map_or((None, name), |(server, tool)| {
             (Some(server.to_owned()), tool)
         });
+        let rendered = input.map(|input| ToolCallInput::of(server.as_deref(), tool, input));
         self.running_tool_calls.insert(
             tool_use_id.to_owned(),
             RunningToolCall {
@@ -2279,13 +2283,16 @@ impl ClaudeProjection {
                 server: server.clone(),
                 tool: tool.to_owned(),
                 input_known: input.is_some(),
+                read: rendered
+                    .clone()
+                    .zip(input.and_then(|input| file_read(server.as_deref(), tool, input))),
             },
         );
         Some(ProviderEvent::ToolCallStarted {
             activity_id: activity,
             name: tool.to_owned(),
-            read: input.and_then(|input| file_read(server.as_deref(), tool, input)),
-            input: input.map(|input| ToolCallInput::of(server.as_deref(), tool, input)),
+            read: None,
+            input: rendered,
             server,
         })
     }
@@ -2584,12 +2591,15 @@ impl ClaudeProjection {
             .get_mut(tool_use_id)
             .filter(|tool_call| !tool_call.input_known)?;
         tool_call.input_known = true;
+        let rendered = ToolCallInput::of(tool_call.server.as_deref(), &tool_call.tool, input);
+        tool_call.read = file_read(tool_call.server.as_deref(), &tool_call.tool, input)
+            .map(|read| (rendered.clone(), read));
         Some((
             tool_call.owner.clone(),
             ProviderEvent::ToolCallInputKnown {
                 activity_id: tool_call.activity.clone(),
-                input: ToolCallInput::of(tool_call.server.as_deref(), &tool_call.tool, input),
-                read: file_read(tool_call.server.as_deref(), &tool_call.tool, input),
+                input: rendered,
+                read: None,
             },
         ))
     }
@@ -2693,6 +2703,23 @@ impl ClaudeProjection {
             return;
         }
         if let Some(tool_call) = self.running_tool_calls.remove(tool_use_id) {
+            // A `Read` that read text, as its tool reports, is given the file it read; one that
+            // read a picture, a PDF or a notebook, or failed, reads as any Tool Call does.
+            let read_text = !is_error
+                && tool_use_result
+                    .and_then(|result| result.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("text");
+            if let Some((input, read)) = tool_call.read.filter(|_| read_text) {
+                projected.push(self.attributed(
+                    &tool_call.owner,
+                    ProviderEvent::ToolCallInputKnown {
+                        activity_id: tool_call.activity.clone(),
+                        input,
+                        read: Some(read),
+                    },
+                ));
+            }
             let output = content_text(content);
             if !output.is_empty() {
                 projected.push(self.attributed(
@@ -4615,34 +4642,89 @@ mod tests {
         }
     }
 
-    /// A use of Claude's own `Read` says the file it reads, numbered as Claude numbers what it
-    /// reads; any other tool, an MCP server's `read_file` among them, says none.
+    /// A use of Claude's own `Read` that read text says the file it read, numbered as Claude
+    /// numbers what it reads, as it settles; one that read a picture, a PDF or a notebook, as the
+    /// captures' results report them, or that failed, says none, and so does any other tool, an MCP
+    /// server's `read_file` among them.
     #[test]
-    fn a_use_of_read_says_the_file_it_reads() {
-        let reads = |name: &str, input: Value| {
+    fn a_use_of_read_says_the_file_it_read_as_it_settles_where_it_read_text() {
+        let reads = |name: &str, input: Value, kind: &str, content: Value, is_error: bool| {
             let mut projection = fresh_projection();
-            project(
+            let mut events = project(
                 &mut projection,
                 &streamed_tool_use(0, "toolu_use", name, input),
-            )
-            .into_iter()
-            .filter_map(|event| match event.event {
-                ProviderEvent::ToolCallStarted { read, .. }
-                | ProviderEvent::ToolCallInputKnown { read, .. } => read,
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+            );
+            events.extend(project(
+                &mut projection,
+                &[json!({
+                    "type": "user",
+                    "message": {"role": "user", "content": [{
+                        "type": "tool_result", "tool_use_id": "toolu_use", "content": content,
+                        "is_error": is_error,
+                    }]},
+                    "parent_tool_use_id": null,
+                    "tool_use_result": {"type": kind, "file": {"filePath": "src/lib.rs"}},
+                })],
+            ));
+            events
+                .into_iter()
+                .filter_map(|event| match event.event {
+                    ProviderEvent::ToolCallStarted { read, .. }
+                    | ProviderEvent::ToolCallInputKnown { read, .. } => read,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
+        let input = || json!({"file_path": "src/lib.rs", "limit": 20});
         assert_eq!(
-            reads("Read", json!({"file_path": "src/lib.rs", "limit": 20})),
+            reads(
+                "Read",
+                input(),
+                "text",
+                json!("1\tpub mod shaman;\n2\t"),
+                false
+            ),
             [crate::protocol::FileRead {
                 path: PathBuf::from("src/lib.rs"),
                 layout: crate::protocol::ReadLayout::Numbered,
             }]
         );
-        assert_eq!(reads("Grep", json!({"pattern": "fn", "path": "src"})), []);
+        for kind in ["image", "pdf", "notebook"] {
+            assert_eq!(
+                reads(
+                    "Read",
+                    input(),
+                    kind,
+                    json!("<cell id=\"cell-0\">show()</cell id=\"cell-0\">"),
+                    false
+                ),
+                [],
+                "a {kind} read is no file's text"
+            );
+        }
         assert_eq!(
-            reads("mcp__files__read_file", json!({"path": "src/lib.rs"})),
+            reads("Read", input(), "text", json!("File does not exist."), true),
+            [],
+            "a read that failed says what went wrong as any output does"
+        );
+        assert_eq!(
+            reads(
+                "Grep",
+                json!({"pattern": "fn", "path": "src"}),
+                "text",
+                json!("a"),
+                false
+            ),
+            []
+        );
+        assert_eq!(
+            reads(
+                "mcp__files__read_file",
+                json!({"path": "src/lib.rs"}),
+                "text",
+                json!("a"),
+                false
+            ),
             []
         );
     }
