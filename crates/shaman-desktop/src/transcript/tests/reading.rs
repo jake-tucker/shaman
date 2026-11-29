@@ -489,7 +489,7 @@ fn the_column_keeps_the_prototypes_cap_whatever_session_content_width_says() {
         rt.set_viewport((1_800.0, 900.0), 2.0);
         settle(&mut rt);
         let column = rect(&rt, "rows");
-        let composer = rect(&rt, "composer");
+        let composer = rect(&rt, "composer-box");
         assert_eq!(column.w, COLUMN, "{width:?}");
         assert_eq!(composer.w, COLUMN, "{width:?}");
         let main = rect(&rt, "session");

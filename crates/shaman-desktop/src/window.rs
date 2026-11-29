@@ -169,10 +169,12 @@ pub(crate) fn app(window: Window) -> App<Window> {
 }
 
 /// What the window does at the start of every frame, and again after any handler that changed its state: takes note of
-/// what the reader did to the panes, then waits on what a whole-window state waits on.
+/// what the reader did to the panes, lets an interrupt armed too long ago lapse, then waits on what a whole-window
+/// state waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.panes.settle();
-    whole_window::poll(window, clock, tx)
+    let lapsed = crate::composer::poll(window, tx);
+    whole_window::poll(window, clock, tx) || lapsed
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.

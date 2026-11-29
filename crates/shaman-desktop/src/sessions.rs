@@ -110,6 +110,8 @@ fn session_row(window: &Window, session: &ListedSession, kit: &Kit) -> El {
         .role("button")
         .label(title.clone())
         .on_press(move |window: &mut Window| window.open_session(reference.clone()))
+        // Opening it leaves the keys in the composer.
+        .preserve_focus_on_press(true)
         .child(
             text(title)
                 .font(kit.ty.body)

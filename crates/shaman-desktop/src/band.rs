@@ -41,7 +41,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         .help(label)
         .on_press(|window: &mut Window| window.panes.toggle_aside())
         .build(kit)
-        .key("aside-toggle");
+        .key("aside-toggle")
+        // A press leaves the keys where they were, in the composer as they rest.
+        .preserve_focus_on_press(true);
     Toolbar::new()
         .leading(header(window, kit))
         .trailing(toggle)

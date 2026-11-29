@@ -25,7 +25,7 @@
 
 use std::time::Instant;
 
-use rune::{TextEdit, Tx};
+use rune::Tx;
 use shaman_client_model::{
     commands::SemanticCommandId,
     entrance::{Applied, ClientEvent, ReaderAct, SemanticSessionCommand},
@@ -120,7 +120,7 @@ impl Window {
 
     /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
     /// ask anything of, and nothing is.
-    fn reply(&mut self, asks: Vec<Ask>) {
+    pub(crate) fn reply(&mut self, asks: Vec<Ask>) {
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -235,7 +235,7 @@ impl Window {
 
     /// Applies `event` to the model. What it cannot take, a stream's change landing on a Session it no longer holds
     /// as one that runs on past a Session left may send, it passes over, asking nothing.
-    fn apply(&mut self, event: ClientEvent) -> Applied {
+    pub(crate) fn apply(&mut self, event: ClientEvent) -> Applied {
         self.model.apply(event).unwrap_or_default()
     }
 
@@ -275,13 +275,14 @@ impl Window {
     }
 
     /// Shows the draft of the Session in view in the composer, where the Session in view is another than the one it
-    /// shows or the model has changed that draft since the reader last edited it.
+    /// shows or the model has changed that draft since the reader last edited it. The keys stay where they were, and
+    /// where the Session in view is another, the view under the field replaced, they are put in the composer again.
     pub(crate) fn show_draft(&mut self) {
         let key = self.model.draft_in_view();
-        let text = self.model.drafts().text(&key);
-        if self.composing.as_ref() != Some(&key) || text != self.composer.text {
-            self.composer = TextEdit::new(text);
-            self.composing = Some(key);
+        let replaced = self.composing.as_ref() != Some(&key);
+        if replaced || self.model.drafts().text(&key) != self.composer.text {
+            self.hand_draft_over(crate::composer::Caret::End);
+            self.composer.focused |= replaced;
         }
     }
 
@@ -292,11 +293,12 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Sends the draft of the Session in view to it as a Prompt, as Return asks. The model takes the draft as it sends
-    /// it, emptying the composer with it; a draft it refuses stays, and the line beneath the composer says why.
-    pub(crate) fn submit(&mut self) {
+    /// Sends the draft of the Session in view to it as a Prompt delivered as `delivery`, as Return or Alt+Return asks.
+    /// The model takes the draft as it sends it, emptying the composer with it; a draft it refuses stays, and the
+    /// composer line says why.
+    pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
-            delivery: PromptDelivery::Steer,
+            delivery,
             // Only a Session open is written to here, and a Prompt to one goes nowhere a Landing names.
             landing: LandingPlace {
                 execution_directory: None,

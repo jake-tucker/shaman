@@ -36,7 +36,7 @@ use std::rc::Rc;
 
 use rune::{
     El, GrowthSpec, PointerPress, PopupItem, PopupMenu, ScrollSpec, Spring, Tx, col, el, icon,
-    memo, row, text, text_input,
+    memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, Kit, Markdown, MarkdownStyle, Spinner};
 use shaman_client_model::commands::SemanticCommandId;
@@ -80,9 +80,6 @@ const MARKER_HEIGHT: f32 = 26.0;
 
 /// What the pane says while no Session is open.
 pub(crate) const CHOOSE: &str = "Choose a session to read it here";
-
-/// What the composer says while it is empty.
-pub(crate) const PLACEHOLDER: &str = "Write a prompt";
 
 /// What the main view says once a Session has been on its way open for longer than its quiet time.
 pub(crate) const LOADING: &str = "Loading";
@@ -161,7 +158,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         workspace: snapshot.session.execution_directory.path.clone(),
     });
     pane.child(transcript(window, reference, drawing, version))
-        .child(composer(window, kit))
+        .child(crate::composer::view(window, kit))
 }
 
 /// What the pane holds while no Session is open: the wordmark, the Channel where it is not the release one, and what
@@ -310,6 +307,9 @@ fn transcript(
         .px(INSET)
         .items_center()
         .scroll(ScrollSpec::stick_bottom())
+        // A press on a row, or on the space between, leaves the keys in the composer, or puts them back there.
+        .preserve_focus_on_press(true)
+        .on_press(|window: &mut Window| window.composer.focused = true)
         .child(rows)
 }
 
@@ -409,7 +409,9 @@ fn turn_fold(key: &str, marker: TurnMarker, work: &[TranscriptUnit<'_>], drawing
         .on_press_tx(move |window: &mut Window, tx| {
             tx.keep_on_screen(pressed.clone());
             window.toggle_turn(turn_id);
-        });
+        })
+        // A press opens or shuts it and leaves the keys in the composer.
+        .preserve_focus_on_press(true);
     let mut fold = col()
         .key(key.to_owned())
         .w_full()
@@ -562,7 +564,9 @@ fn group(
         .on_press_tx(move |window: &mut Window, tx| {
             tx.keep_on_screen(pressed.clone());
             window.press_group(group_id, !expanded);
-        });
+        })
+        // A press opens or shuts it and leaves the keys in the composer.
+        .preserve_focus_on_press(true);
     let mut drawn = col()
         .key(key.to_owned())
         .w_full()
@@ -879,40 +883,6 @@ impl Window {
     fn act(&mut self, act: ReaderAct) {
         self.apply_and_reply(ClientEvent::Reader(act));
     }
-}
-
-/// The composer: Return sends what it holds to the open Session, and the composer line over it says what became of
-/// that where the model has something to say. It stands in the column, no wider than its cap.
-fn composer(window: &Window, kit: &Kit) -> El {
-    let field = text_input(&window.composer, kit.ty.body)
-        .key("composer")
-        .label("Prompt")
-        .placeholder(PLACEHOLDER, kit.c.text_faint)
-        .color(kit.c.text_base)
-        .w_full()
-        .padding(12.0)
-        .radius(10.0)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_base)
-        .on_edit(|window: &mut Window| &mut window.composer)
-        .on_input_change(|window: &mut Window, _| window.composed())
-        .on_submit(|window: &mut Window, _| window.submit());
-    let mut foot = col().key("composer-foot").w_full().max_w(COLUMN).gap(6.0);
-    if let Some(said) = window.model.composer_line() {
-        foot = foot.child(
-            text(said.to_owned())
-                .key("composer-line")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        );
-    }
-    col()
-        .w_full()
-        .px(INSET)
-        .pb(INSET)
-        .items_center()
-        .child(foot.child(field))
 }
 
 #[cfg(test)]

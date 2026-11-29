@@ -26,6 +26,7 @@ mod app_icon;
 mod aside;
 mod band;
 mod carried;
+mod composer;
 #[cfg(any(debug_assertions, test))]
 mod fixtures;
 #[cfg(test)]
