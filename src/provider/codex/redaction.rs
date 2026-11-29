@@ -426,3 +426,44 @@ impl SecretRedactor {
         prefix
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::wire::NativeCommandStatus;
+    use super::*;
+
+    /// A secret the reader answered with stands nowhere in the file a command
+    /// reads: Codex's reading of the command is redacted as its text is.
+    #[test]
+    fn a_secret_in_the_path_a_command_reads_is_redacted_out_of_its_file_read() {
+        let mut redactor = SecretRedactor::default();
+        redactor.remember(["hunter2".to_owned()]);
+        let redacted = redactor.notification(Event::CommandStarted {
+            thread_id: "thread".to_owned(),
+            turn_id: "turn".to_owned(),
+            item_id: "item".to_owned(),
+            command: "cat secrets/hunter2.txt".to_owned(),
+            cwd: None,
+            status: NativeCommandStatus::InProgress,
+            command_actions: vec![serde_json::json!({
+                "type": "read",
+                "command": "cat secrets/hunter2.txt",
+                "name": "hunter2.txt",
+                "path": "secrets/hunter2.txt",
+            })],
+        });
+        let [
+            Event::CommandStarted {
+                command,
+                command_actions,
+                ..
+            },
+        ] = redacted.as_slice()
+        else {
+            panic!("the started command, got {} events", redacted.len());
+        };
+        let read = super::super::projection::command_file_read(command, command_actions)
+            .expect("the command reads one file");
+        assert_eq!(read.path, PathBuf::from("secrets/[redacted].txt"));
+    }
+}

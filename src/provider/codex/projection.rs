@@ -2310,31 +2310,124 @@ fn project_command_approval(
     ))
 }
 
-/// The file a command reads, where Codex reads the whole command as one read of one file: what it
-/// printed is that file's content, numbered where the read is `nl`'s or `cat -n`'s, as Codex
-/// often reads one. A command Codex reads as anything more, or as nothing it knows, reads no file.
-fn command_file_read(actions: &[Value]) -> Option<crate::protocol::FileRead> {
+/// The file `command` reads, where Codex reads it as one read of one file and what it printed is that file's
+/// lines: the read is one stage of the whole command, unwrapped from its launcher, and every other stage of its
+/// pipeline only picks lines out or numbers them (`nl`, `sed -n 'N,Mp'`, `head` or `tail` of no file of their own).
+/// Codex drops what it calls formatting before it reads a command, so a command that counts, sorts or prints
+/// anything beside the file (`cat f | wc -l`, `echo ---; cat f`) is no read of it. The read is numbered where a stage
+/// numbers its lines: `nl`, or `cat` given `-n`, `-b` or `--number`.
+pub(super) fn command_file_read(
+    command: &str,
+    actions: &[Value],
+) -> Option<crate::protocol::FileRead> {
     let [action] = actions else {
         return None;
     };
-    let CommandAction::Read { command, path, .. } = lower_command_action(action) else {
+    let CommandAction::Read {
+        command: read_command,
+        path,
+        ..
+    } = lower_command_action(action)
+    else {
         return None;
     };
-    let mut words = command.split_whitespace();
-    let numbered = match words.next() {
-        Some("nl") => true,
-        Some("cat") => {
-            words.any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('n'))
+    let script = strip_launcher_wrapper(command.to_owned());
+    let stages = pipeline_stages(&script)?
+        .into_iter()
+        .map(shlex::split)
+        .collect::<Option<Vec<_>>>()?;
+    let read = shlex::split(&read_command)?;
+    let at = stages.iter().position(|stage| *stage == read)?;
+    let picks_lines = |stage: &Vec<String>| match stage.first().map(String::as_str) {
+        Some("nl") => stage[1..].iter().all(|word| word.starts_with('-')),
+        Some("head" | "tail") => {
+            let flags = &stage[1..];
+            flags.iter().all(|word| {
+                word.starts_with('-') || word.starts_with('+') || word.parse::<u64>().is_ok()
+            })
         }
+        Some("sed") => match &stage[1..] {
+            [flag, script] => flag == "-n" && is_line_range(script),
+            _ => false,
+        },
+        _ => false,
+    };
+    if stages
+        .iter()
+        .enumerate()
+        .any(|(index, stage)| index != at && !picks_lines(stage))
+    {
+        return None;
+    }
+    let numbers = |stage: &Vec<String>| match stage.first().map(String::as_str) {
+        Some("nl") => true,
+        Some("cat") => stage[1..].iter().any(|word| {
+            matches!(word.as_str(), "--number" | "--number-nonblank")
+                || (word.starts_with('-')
+                    && !word.starts_with("--")
+                    && word[1..].chars().any(|flag| flag == 'n' || flag == 'b'))
+        }),
         _ => false,
     };
     Some(crate::protocol::FileRead {
         path,
-        layout: if numbered {
+        layout: if stages.iter().any(numbers) {
             crate::protocol::ReadLayout::Numbered
         } else {
             crate::protocol::ReadLayout::Plain
         },
+    })
+}
+
+/// The stages of `script`'s one pipeline, split at each `|` outside quotes, or none where it is anything more than
+/// one pipeline: a list (`;`, `&&`, `||`, a new line), something sent to the background, a redirection or a
+/// substitution.
+fn pipeline_stages(script: &str) -> Option<Vec<&str>> {
+    let mut stages = Vec::new();
+    let (mut quote, mut start, mut escaped) = (None, 0, false);
+    let bytes = script.as_bytes();
+    for (at, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, byte) {
+            (Some(b'\''), b'\'') => quote = None,
+            (Some(b'\''), _) => {}
+            (_, b'\\') => escaped = true,
+            (Some(b'"'), b'"') => quote = None,
+            (Some(b'"'), b'$' | b'`') => return None,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, b'|') => {
+                if bytes.get(at + 1) == Some(&b'|') || at == start {
+                    return None;
+                }
+                stages.push(&script[start..at]);
+                start = at + 1;
+            }
+            (None, b';' | b'&' | b'\n' | b'>' | b'<' | b'$' | b'`' | b'(' | b')') => return None,
+            (None, _) => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    stages.push(&script[start..]);
+    stages
+        .iter()
+        .all(|stage| !stage.trim().is_empty())
+        .then_some(stages)
+}
+
+/// Whether `script` is a `sed -n` script printing one line or one range of them: `12p` or `260,640p`.
+fn is_line_range(script: &str) -> bool {
+    script.strip_suffix('p').is_some_and(|range| {
+        let mut ends = range.split(',');
+        let all_digits = |end: &str| !end.is_empty() && end.chars().all(|c| c.is_ascii_digit());
+        ends.next().is_some_and(all_digits)
+            && ends.next().is_none_or(all_digits)
+            && ends.next().is_none()
     })
 }
 
@@ -3287,7 +3380,7 @@ fn project_command_started(
         &attribution,
         vec![ProviderEvent::CommandStarted {
             activity_id: ProviderActivityId::new(item_id),
-            read: command_file_read(command_actions),
+            read: command_file_read(&command, command_actions),
             command: strip_launcher_wrapper(command),
             cwd,
         }],
@@ -4106,14 +4199,14 @@ mod tests {
         }
     }
 
-    /// A command Codex reads as one read of one file says the file it reads, numbered where the
-    /// read is `nl`'s; one Codex reads as more than that, or as anything else, says none.
+    /// A command Codex reads as one read of one file says the file it reads where what it printed is that file's
+    /// lines, numbered where a stage numbers them; one that prints anything else, or is more than one pipeline, says
+    /// none, whatever Codex dropped as formatting before it read the command.
     #[test]
-    fn a_command_codex_reads_as_one_read_says_the_file_it_reads() {
-        let read = |command: &str, path: &str| serde_json::json!({ "type": "read", "command": command, "name": "lib.rs", "path": path });
-        let reads = |actions: Vec<serde_json::Value>| {
+    fn a_command_says_the_file_it_reads_only_where_it_prints_the_files_lines() {
+        let reads = |command: &str, actions: Vec<serde_json::Value>| {
             let mut correlation = reasoning_turn();
-            let mut started = command_started("read it");
+            let mut started = command_started(command);
             if let NativeNotification::CommandStarted {
                 command_actions, ..
             } = &mut started
@@ -4121,41 +4214,63 @@ mod tests {
                 *command_actions = actions;
             }
             match project(&mut correlation, started).into_iter().next() {
-                Some(ProviderEvent::CommandStarted { read, .. }) => read,
+                Some(ProviderEvent::CommandStarted { read, .. }) => read.map(|read| read.layout),
                 other => panic!("expected a started command, got {other:?}"),
             }
         };
-        let file_read = |layout| crate::protocol::FileRead {
-            path: std::path::PathBuf::from("src/lib.rs"),
-            layout,
+        let read = |command: &str| {
+            vec![serde_json::json!({
+                "type": "read", "command": command, "name": "lib.rs", "path": "src/lib.rs",
+            })]
         };
+        use crate::protocol::ReadLayout::{Numbered, Plain};
+        for (command, action, layout) in [
+            (
+                "sed -n '1,80p' src/lib.rs",
+                "sed -n 1,80p src/lib.rs",
+                Some(Plain),
+            ),
+            (
+                "/bin/bash -lc 'cat src/lib.rs'",
+                "cat src/lib.rs",
+                Some(Plain),
+            ),
+            ("nl -ba src/lib.rs", "nl -ba src/lib.rs", Some(Numbered)),
+            ("cat -n src/lib.rs", "cat -n src/lib.rs", Some(Numbered)),
+            (
+                "cat --number src/lib.rs",
+                "cat --number src/lib.rs",
+                Some(Numbered),
+            ),
+            (
+                "nl -ba src/lib.rs | sed -n '40,120p'",
+                "nl -ba src/lib.rs",
+                Some(Numbered),
+            ),
+            (
+                "sed -n '260,640p' src/lib.rs | nl -ba",
+                "sed -n 260,640p src/lib.rs",
+                Some(Numbered),
+            ),
+            ("cat src/lib.rs | head -n 20", "cat src/lib.rs", Some(Plain)),
+            // What Codex dropped as formatting printed something other than the file's lines.
+            ("cat src/lib.rs | wc -l", "cat src/lib.rs", None),
+            ("echo ---; cat src/lib.rs", "cat src/lib.rs", None),
+            ("cat src/lib.rs > copy.rs", "cat src/lib.rs", None),
+            ("cat src/lib.rs | sort", "cat src/lib.rs", None),
+        ] {
+            assert_eq!(reads(command, read(action)), layout, "{command}");
+        }
+        let two = [read("cat src/lib.rs"), read("cat src/main.rs")].concat();
         assert_eq!(
-            reads(vec![read("sed -n '1,80p' src/lib.rs", "src/lib.rs")]),
-            Some(file_read(crate::protocol::ReadLayout::Plain))
-        );
-        assert_eq!(
-            reads(vec![read("nl -ba src/lib.rs", "src/lib.rs")]),
-            Some(file_read(crate::protocol::ReadLayout::Numbered))
-        );
-        assert_eq!(
-            reads(vec![read("cat -n src/lib.rs", "src/lib.rs")]),
-            Some(file_read(crate::protocol::ReadLayout::Numbered))
-        );
-        assert_eq!(
-            reads(vec![
-                read("cat src/lib.rs", "src/lib.rs"),
-                read("cat src/main.rs", "src/main.rs"),
-            ]),
+            reads("cat src/lib.rs src/main.rs", two),
             None,
-            "two reads are no one file's content"
+            "two reads are no one file's lines"
         );
-        assert_eq!(
-            reads(vec![
-                serde_json::json!({ "type": "search", "command": "rg fn", "query": "fn" })
-            ]),
-            None
-        );
-        assert_eq!(reads(Vec::new()), None);
+        let search =
+            vec![serde_json::json!({ "type": "search", "command": "rg fn", "query": "fn" })];
+        assert_eq!(reads("rg fn", search), None);
+        assert_eq!(reads("cat src/lib.rs", Vec::new()), None);
     }
 
     #[test]
