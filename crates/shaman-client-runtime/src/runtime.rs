@@ -826,6 +826,7 @@ impl<C: Client> Runtime<C> {
             }
             // What succeeded reaches every Client on the Session's stream.
             SubmissionResult::OperationSucceeded => return None,
+            SubmissionResult::SessionSettled(session) => RuntimeEvent::SessionSettled { session },
             SubmissionResult::OperationFailed {
                 session,
                 asked_from,

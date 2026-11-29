@@ -94,6 +94,8 @@ pub(crate) enum SubmissionResult {
     /// What succeeded reaches every Client on the Session's stream, so it
     /// is answered with nothing.
     OperationSucceeded,
+    /// A Session this Client asked to settle was settled.
+    SessionSettled(SessionReference),
     OperationFailed {
         session: SessionReference,
         /// The Session open when it was asked for, whose composer its failure
@@ -801,16 +803,15 @@ impl SessionOperation {
                     error: error.to_string(),
                 },
             },
+            // Settled, the Client that asked it leaves the Session where its main view is on it, open or on its way;
+            // brought back, nothing moves but the row, which the catalog carries to every Client.
             Self::SettleSession {
                 session_id,
                 settled,
-            } => operation_result(
-                session,
-                commands
-                    .settle_session(session_id, settled)
-                    .await
-                    .map(|_| ()),
-            ),
+            } => match commands.settle_session(session_id, settled).await {
+                Ok(_) if settled => SubmissionResult::SessionSettled(session),
+                result => operation_result(session, result.map(|_| ())),
+            },
         }
     }
 }

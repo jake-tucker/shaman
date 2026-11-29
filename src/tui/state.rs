@@ -12702,6 +12702,11 @@ impl Application {
         self.state.model.open().reference().cloned()
     }
 
+    /// The Session the main view is on, open or on its way.
+    pub(super) fn session_route(&self) -> Option<SessionReference> {
+        self.state.model.open().route().cloned()
+    }
+
     /// The Title proposal the rename dialog still waits on, if any. Whatever
     /// closed the dialog or stopped the wait — Escape, a deleted Session, a
     /// new opening — the run loop abandons any other it holds.

@@ -119,8 +119,9 @@ async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
     client.stop().await;
 }
 
-/// A Client settles a listed Session and brings it back, and its listing
-/// follows as the Server's Session catalog reports each.
+/// A Client settles the Session it has open and brings it back: settled, it
+/// leaves that Session for the Landing, and its listing follows as the
+/// Server's Session catalog reports each change.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_settles_a_session_and_unsettles_it() {
     let server = TestServer::start("runtime-settle").await;
@@ -139,11 +140,24 @@ async fn a_client_settles_a_session_and_unsettles_it() {
     client
         .until("the Session is listed", move |held| settled_at(held))
         .await;
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the Session opens", move |held| {
+            (held.model.open().snapshot().map(|open| open.session.id) == Some(session))
+                .then_some(())
+        })
+        .await;
     client.act(move |held| held.settle(session, true)).await;
     client
         .until("the Session is settled", move |held| {
             settled_at(held).flatten()
         })
+        .await;
+    client
+        .until(
+            "the Client that settled it leaves it for the Landing",
+            |held| held.model.open().route().is_none().then_some(()),
+        )
         .await;
     client.act(move |held| held.settle(session, false)).await;
     client

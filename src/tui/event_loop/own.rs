@@ -312,16 +312,6 @@ impl TuiClient {
                 let session_id = session.session_id;
                 operation(session, OwnSessionOperation::DeleteSession { session_id });
             }
-            ApplicationTransition::SettleSession { session, settled } => {
-                let session_id = session.session_id;
-                operation(
-                    session,
-                    OwnSessionOperation::SettleSession {
-                        session_id,
-                        settled,
-                    },
-                );
-            }
             ApplicationTransition::SetSessionIcon { session, icon } => {
                 let session_id = session.session_id;
                 operation(
@@ -563,7 +553,6 @@ pub(super) enum OwnSubmissionResult {
     /// What succeeded reaches every Client on the Session's or the catalog's
     /// stream, so it is answered with nothing.
     OperationSucceeded,
-    SessionSettled(SessionReference),
     OperationFailed {
         session: SessionReference,
         /// The Session open when it was asked for, whose composer its failure
@@ -576,9 +565,7 @@ pub(super) enum OwnSubmissionResult {
         error: String,
     },
     /// What the edit left in force follows on the Server's own stream.
-    SettingMutated {
-        request: SettingRequest,
-    },
+    SettingMutated { request: SettingRequest },
     SettingMutationFailed {
         request: SettingRequest,
         error: String,
@@ -586,21 +573,13 @@ pub(super) enum OwnSubmissionResult {
     /// A user's chosen Workspace Icon was refused or could not be sent. A
     /// success carries no result of its own: it reaches every client,
     /// including this one, through the ordinary catalog stream instead.
-    WorkspaceIconSetFailed {
-        origin: Outlook,
-        error: String,
-    },
+    WorkspaceIconSetFailed { origin: Outlook, error: String },
     /// The Client's own Server kept a user's chosen Remote Icon. Nothing
     /// else carries a Remote's Icon to this Client, so the success is what
     /// it redraws from.
-    RemoteIconSet {
-        name: String,
-        icon: String,
-    },
+    RemoteIconSet { name: String, icon: String },
     /// A user's chosen Remote Icon was refused or could not be sent.
-    RemoteIconSetFailed {
-        error: String,
-    },
+    RemoteIconSetFailed { error: String },
     /// A Description the reader saved landed; the Description itself reaches
     /// every client through the catalog stream.
     WorkspaceDescriptionSaved {
@@ -1365,10 +1344,6 @@ enum OwnSessionOperation {
     DeleteSession {
         session_id: SessionId,
     },
-    SettleSession {
-        session_id: SessionId,
-        settled: bool,
-    },
     SetSessionIcon {
         session_id: SessionId,
         icon: String,
@@ -1436,15 +1411,6 @@ impl OwnSessionOperation {
                     session,
                     error: error.to_string(),
                 },
-            },
-            // The catalog carries the updated summary to every client. Only
-            // the client that settled the Session should start a new one.
-            Self::SettleSession {
-                session_id,
-                settled,
-            } => match commands.settle_session(session_id, settled).await {
-                Ok(_) if settled => OwnSubmissionResult::SessionSettled(session),
-                result => own_operation_result(session, result.map(|_| ())),
             },
             // The catalog carries the resulting `TitleChanged` change to
             // every client, this one included, so nothing further is done

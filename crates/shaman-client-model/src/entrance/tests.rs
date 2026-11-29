@@ -812,24 +812,61 @@ fn the_sessions_a_client_lists_beneath_the_open_one_keep_an_interrupt_standing_w
 }
 
 #[test]
-fn settling_a_listed_session_asks_its_server_to_and_moves_nothing_until_the_catalog_says_so() {
-    let mut model = crate::fixtures::model();
-    let session = SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+fn settling_a_session_asks_its_server_to_and_leaves_the_open_one_only_once_it_is_settled() {
+    let snapshot = crate::fixtures::snapshot();
+    let mut model = crate::fixtures::open_on(&snapshot);
+    let open = model.open().route().cloned().expect("a Session is open");
     for settled in [true, false] {
         let applied = crate::fixtures::act(
             &mut model,
             ReaderAct::Settle {
-                session: session.clone(),
+                session: open.clone(),
                 settled,
             },
         );
         assert_eq!(
             applied.transition,
             ClientTransition::SettleSession {
-                session: session.clone(),
+                session: open.clone(),
                 settled,
             }
         );
-        assert!(model.open().route().is_none(), "nothing opens");
+        assert_eq!(
+            model.open().route(),
+            Some(&open),
+            "asking moves nothing until the Server answers"
+        );
     }
+    // Another Session settled leaves the reader where they are.
+    let elsewhere = SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+    let applied = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::SessionSettled { session: elsewhere },
+    );
+    assert!(!applied.left);
+    assert_eq!(model.open().route(), Some(&open));
+    // The one open settled, the reader is left on the Landing, as beginning anew leaves them.
+    let applied = crate::fixtures::apply(
+        &mut model,
+        ClientEvent::SessionSettled {
+            session: open.clone(),
+        },
+    );
+    assert!(applied.left, "the stream of the Session left is let go of");
+    assert!(model.open().route().is_none(), "on the Landing");
+}
+
+#[test]
+fn a_session_settled_while_it_is_on_its_way_open_is_left_too() {
+    let mut model = crate::fixtures::model();
+    let opening = model.in_outlook(shaman_protocol::SessionId::new());
+    crate::fixtures::act(
+        &mut model,
+        ReaderAct::OpenSession(opening.clone(), crate::fixtures::moment()),
+    );
+    assert_eq!(model.open().route(), Some(&opening));
+    let applied =
+        crate::fixtures::apply(&mut model, ClientEvent::SessionSettled { session: opening });
+    assert!(applied.left);
+    assert!(model.open().route().is_none());
 }

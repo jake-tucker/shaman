@@ -211,6 +211,10 @@ pub enum RuntimeEvent {
         session: SessionReference,
         error: String,
     },
+    /// `session` was settled as this Client asked.
+    SessionSettled {
+        session: SessionReference,
+    },
     /// An operation asked of the Session open as `asked_from` failed.
     SessionOperationFailed {
         asked_from: Option<SessionReference>,

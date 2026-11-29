@@ -186,6 +186,10 @@ pub enum ClientEvent {
         session: SessionReference,
         error: String,
     },
+    /// `session` was settled as this Client asked: where it is the Session
+    /// the main view is on, open or on its way, the Client leaves it for a
+    /// new Session, as beginning anew does.
+    SessionSettled { session: SessionReference },
     /// An operation asked of the Session open as `asked_from` failed.
     SessionOperationFailed {
         asked_from: Option<SessionReference>,
@@ -698,6 +702,17 @@ impl ClientModel {
             ClientEvent::SessionMoveFailed { session, error } => {
                 self.take_move_refusal(&session, error);
                 Applied::default()
+            }
+            ClientEvent::SessionSettled { session } => {
+                if self.open().route() != Some(&session) {
+                    return Ok(Applied::default());
+                }
+                let (left, released) = self.open_landing();
+                Applied {
+                    left,
+                    released,
+                    ..Applied::default()
+                }
             }
             ClientEvent::SessionOperationFailed { asked_from, error } => {
                 self.take_operation_failure(asked_from.as_ref(), error);

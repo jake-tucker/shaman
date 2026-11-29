@@ -582,6 +582,12 @@ impl RunLoop {
                     request,
                 }));
             }
+            Transition::SettleSession { session, settled } => {
+                asks.push(Ask::Model(ClientTransition::SettleSession {
+                    session,
+                    settled,
+                }));
+            }
             Transition::ReadContextBreakdown {
                 session,
                 request_id,
@@ -1152,6 +1158,22 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::SessionMoveFailed { session, error })?;
             }
+            // Only the Client that settled the Session starts a new one, and
+            // only where its main view is still on it, open or on its way,
+            // as the model reads it. The TUI's way to a new Session carries
+            // surfaces of its own beside the model's, so it begins one as the
+            // reader would.
+            RuntimeEvent::SessionSettled { session } => {
+                if self.application.session_route().as_ref() == Some(&session) {
+                    self.needs_redraw = true;
+                    self.apply(
+                        ApplicationEvent::Command(CommandId::InvokeSemantic(
+                            SemanticCommandId::SessionNew,
+                        )),
+                        asks,
+                    )?;
+                }
+            }
             RuntimeEvent::SessionOperationFailed { asked_from, error } => {
                 self.needs_redraw = true;
                 self.application
@@ -1368,16 +1390,6 @@ impl RunLoop {
                     })?;
             }
             OwnSubmissionResult::OperationSucceeded => {}
-            OwnSubmissionResult::SessionSettled(session) => {
-                if self.application.session_reference().as_ref() == Some(&session) {
-                    self.apply(
-                        ApplicationEvent::Command(CommandId::InvokeSemantic(
-                            SemanticCommandId::SessionNew,
-                        )),
-                        asks,
-                    )?;
-                }
-            }
             OwnSubmissionResult::OperationFailed {
                 session,
                 asked_from,
@@ -4015,8 +4027,8 @@ mod ready_event_tests {
         managed_client::{ManagedClient, ManagedEvent, SessionEvent, SessionSubscription},
         protocol::{
             ModelAvailability, Outlook, SESSION_SNAPSHOT_EVENT, Session, SessionChange,
-            SessionDeleted, SessionErrorCode, SessionId, SessionRevision, SessionSnapshot,
-            SessionStatus, SessionTimestamp, SessionUpdate, Workspace,
+            SessionDeleted, SessionErrorCode, SessionId, SessionReference, SessionRevision,
+            SessionSnapshot, SessionStatus, SessionTimestamp, SessionUpdate, Workspace,
         },
         tui::{ApplicationEvent, ApplicationTransition, ModelListRequest, composer::DraftKey},
     };
@@ -4819,6 +4831,77 @@ mod ready_event_tests {
             .expect_err("the session is gone");
 
         assert_eq!(error.deleted_session(), Some(session_id));
+    }
+
+    /// Settling goes to the runtime as the model's ask, and its answer leaves
+    /// the Session the main view is on for a new one even while it is still
+    /// on its way open; a Session settled elsewhere leaves the reader where
+    /// they are.
+    #[test]
+    fn a_settle_is_asked_of_the_runtime_and_its_answer_leaves_a_session_on_its_way() {
+        use shaman_client_model::entrance::{ClientEvent, ClientTransition, ReaderAct};
+        use shaman_client_runtime::{Ask, RuntimeRequest};
+
+        let mut run = offline_run_loop(Application::default());
+        let opening = SessionReference::new(Outlook::Local, SessionId::new());
+        let mut asks = Vec::new();
+        run.asks_for(
+            ApplicationTransition::SettleSession {
+                session: opening.clone(),
+                settled: true,
+            },
+            &mut asks,
+        );
+        assert!(
+            matches!(
+                asks.as_slice(),
+                [Ask::Model(ClientTransition::SettleSession { session, settled: true })]
+                    if *session == opening
+            ),
+            "{asks:?}"
+        );
+
+        run.application
+            .state
+            .model
+            .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+                opening.clone(),
+                shaman_client_model::keys::Moment {
+                    now: std::time::Instant::now(),
+                    sessions_beneath_working: false,
+                },
+            )))
+            .expect("open the Session");
+        assert!(
+            run.application.session_reference().is_none(),
+            "nothing of it has landed"
+        );
+        assert_eq!(run.application.session_route(), Some(opening.clone()));
+
+        let mut exit = Exit::Now;
+        let mut asks = Vec::new();
+        let elsewhere = SessionReference::new(Outlook::Local, SessionId::new());
+        run.receive_runtime(
+            RuntimeEvent::SessionSettled { session: elsewhere },
+            &mut asks,
+            &mut exit,
+        )
+        .expect("take the answer");
+        assert_eq!(run.application.session_route(), Some(opening.clone()));
+        assert!(asks.is_empty(), "{asks:?}");
+
+        run.receive_runtime(
+            RuntimeEvent::SessionSettled { session: opening },
+            &mut asks,
+            &mut exit,
+        )
+        .expect("take the answer");
+        assert_eq!(run.application.session_route(), None, "on the Landing");
+        assert!(
+            asks.iter()
+                .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::LeaveSession))),
+            "the opening is let go of: {asks:?}"
+        );
     }
 
     /// A streaming Turn arrives as a run of small Session events. Every one
