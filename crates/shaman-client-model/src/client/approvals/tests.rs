@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject,
     CommandAction, Decision, ExecutionDirectory, FileChange, FileChangeDiffSummary,
-    FileChangeDiffs, FileDiff, FileDiffSummary, ModelAvailability, Outlook, Session, SessionId,
-    SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionTimestamp,
-    TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
+    FileChangeDiffs, FileDiff, FileDiffSummary, ModelAvailability, Outlook, Remote, RemoteStatus,
+    Session, SessionId, SessionReference, SessionRevision, SessionSnapshot, SessionStatus,
+    SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     client::ClientModel,
     commands::SemanticCommandId,
     entrance::{ClientEvent, ClientTransition, ReaderAct},
+    events::ManagedEvent,
     file_diffs::{FileChangeDiffReading, FileDiffSlot},
     keys::Moment,
 };
@@ -456,4 +457,180 @@ fn stale_revision_reconciliation_unblocks_submitting_and_surfaces_error_while_li
         model.composer_line(),
         Some("Decision was not delivered. Review and retry.")
     );
+}
+
+fn remote_entry(name: &str, fingerprint: &str) -> Remote {
+    Remote {
+        name: name.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+    }
+}
+
+fn open_remote_model(
+    remote: &str,
+    fingerprint: &str,
+    snapshot: SessionSnapshot,
+    now: Instant,
+) -> (ClientModel, SessionReference) {
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    model
+        .apply(ClientEvent::SettingsReported(Box::default()))
+        .unwrap();
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![remote_entry(
+                remote,
+                fingerprint,
+            )])),
+            moment: moment(now),
+        })
+        .unwrap();
+    let origin = Outlook::Remote(remote.to_owned());
+    model
+        .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
+        .unwrap();
+    let session = SessionReference::new(origin, snapshot.session.id);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session.clone(),
+            moment(now),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: moment(now),
+        })
+        .unwrap();
+    (model, session)
+}
+
+#[test]
+fn remote_rename_rekeys_approval_panel_dismissals_and_in_flight_reconciliation() {
+    let t0 = Instant::now();
+    let turn_id = TurnId::new();
+    let (id_a, act_a) = command_approval(turn_id, "echo a");
+    let (id_b, act_b) = command_approval(turn_id, "echo b");
+    let snapshot_a = make_snapshot(vec![act_a.clone()], vec![id_a], turn_id);
+    let (mut model, old_session) = open_remote_model("studio", "aa", snapshot_a.clone(), t0);
+
+    // Self-present id_a and dismiss it, recording it in dismissed_interventions.
+    model.present_approval(false, t0);
+    assert_eq!(model.approval_panel().id(), Some(id_a));
+    model
+        .apply(ClientEvent::Reader(ReaderAct::DismissApproval))
+        .unwrap();
+    assert!(model.open_approval().is_none());
+
+    // A new Approval id_b arrives on revision 2 -> self-presents id_b while id_a
+    // remains dismissed.
+    let mut snapshot_ab = snapshot_a;
+    snapshot_ab.revision = SessionRevision(2);
+    snapshot_ab.activities.push(act_b);
+    snapshot_ab.pending_approvals.push(id_b);
+    model
+        .apply(ClientEvent::Session {
+            event: crate::events::SessionEvent::snapshot(snapshot_ab.clone()),
+            moment: moment(t0 + Duration::from_millis(50)),
+        })
+        .unwrap();
+    model.present_approval(false, t0 + INTERVENTION_ARMING_DELAY);
+    assert_eq!(model.approval_panel().id(), Some(id_b));
+
+    let applied = model
+        .apply(ClientEvent::Reader(ReaderAct::ApprovalCommand(
+            SemanticCommandId::ApprovalAccept,
+        )))
+        .unwrap();
+    assert!(matches!(
+        applied.transition,
+        ClientTransition::SubmitDecision { id, decision: Decision::Accept, .. } if id == id_b
+    ));
+    assert!(model.approval_panel().is_submitting());
+
+    // Rename the Remote from "studio" to "desk".
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![remote_entry("desk", "aa")])),
+            moment: moment(t0 + Duration::from_millis(300)),
+        })
+        .unwrap();
+
+    let new_session =
+        SessionReference::new(Outlook::Remote("desk".to_owned()), old_session.session_id);
+    assert_eq!(model.open().reference(), Some(&new_session));
+    assert_eq!(model.approval_panel().owner(), Some(&new_session));
+    assert_eq!(model.approval_panel().id(), Some(id_b));
+    assert!(model.approval_panel().is_submitting());
+
+    // In-flight reconciliation stamped with the pre-rename `old_session` still
+    // resolves to `new_session` and reconciles the panel closed when decided.
+    let mut decided = snapshot_ab;
+    decided.revision = SessionRevision(3);
+    decided.pending_approvals = vec![id_a];
+    if let Activity::Approval {
+        outcome, decision, ..
+    } = &mut decided.activities[1]
+    {
+        *outcome = ApprovalOutcome::Decided;
+        *decision = Some(Decision::Accept);
+    }
+    model
+        .apply(ClientEvent::ApprovalSubmissionReconciled {
+            session: old_session,
+            id: id_b,
+            snapshot: Some(Box::new(decided)),
+            error: None,
+            moment: moment(t0 + Duration::from_millis(350)),
+        })
+        .unwrap();
+    assert!(model.open_approval().is_none());
+    // id_a's dismissal was re-keyed too, so id_a does not re-present itself.
+    model.present_approval(false, t0 + Duration::from_millis(400));
+    assert!(model.open_approval().is_none());
+}
+
+#[test]
+fn remote_removal_purges_approval_panel_guard_and_dismissals() {
+    let t0 = Instant::now();
+    let turn_id = TurnId::new();
+    let (id_a, act_a) = command_approval(turn_id, "echo a");
+    let (id_b, act_b) = command_approval(turn_id, "echo b");
+    let snapshot_a = make_snapshot(vec![act_a], vec![id_a], turn_id);
+    let (mut model, session) = open_remote_model("studio", "aa", snapshot_a.clone(), t0);
+
+    // Dismiss id_a, then let a new Approval id_b arrive and self-present (arming the guard).
+    model.present_approval(false, t0);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::DismissApproval))
+        .unwrap();
+    let mut snapshot_ab = snapshot_a;
+    snapshot_ab.revision = SessionRevision(2);
+    snapshot_ab.activities.push(act_b);
+    snapshot_ab.pending_approvals.push(id_b);
+    model
+        .apply(ClientEvent::Session {
+            event: crate::events::SessionEvent::snapshot(snapshot_ab),
+            moment: moment(t0 + Duration::from_millis(5)),
+        })
+        .unwrap();
+    model.present_approval(false, t0 + Duration::from_millis(10));
+    assert!(model.open_approval().is_some());
+    assert!(model.is_intervention_arming(t0 + Duration::from_millis(20)));
+
+    // Remove the Remote.
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(Vec::new())),
+            moment: moment(t0 + Duration::from_millis(50)),
+        })
+        .unwrap();
+
+    assert!(model.open_approval().is_none());
+    assert!(model.approval_panel().owner().is_none());
+    assert!(!model.is_intervention_arming(t0 + Duration::from_millis(50)));
+    assert!(!model.dismissed_interventions.contains_key(&session));
 }
