@@ -556,8 +556,7 @@ mod tests {
                     stages_for_land.lock().unwrap().push(format!("{event:?}"));
                 }),
             ))
-            .err()
-            .expect("nothing to restart");
+            .expect_err("nothing to restart");
         let StartEvent::RestartFailed(failure) = ended else {
             panic!("{ended:?}");
         };
