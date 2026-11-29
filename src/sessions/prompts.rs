@@ -1268,35 +1268,45 @@ impl SessionStore {
             }
             Promotable::Queued(prompt) => prompt.clone(),
         };
-        // A Prompt queued while no Turn ran was owed a Turn of its own as it
-        // was admitted, and keeps the moment it was first owed one. Its start
-        // is asked for again all the same: the actor may hold the queue's
-        // starts by their delivery rather than by the Prompt — behind a Move
-        // waiting, say — which this changes, and a start for a Prompt
-        // delivered meanwhile begins nothing.
-        let owed_a_turn = record.turn_start_admissions.contains_key(&prompt_id);
-        let steer_target = (!owed_a_turn)
-            .then(|| steerable_turn(&record.snapshot))
-            .flatten();
+        // Under a working Turn that takes a steer the Prompt is bound to it,
+        // whatever it was owed before: one queued while no Turn ran was owed
+        // a Turn of its own as it was admitted, and stops being owed one as
+        // it is bound, so the start its admission asked for comes to nothing.
+        // With no such Turn, one owed a Turn already keeps the moment it was
+        // first owed one, and its start is asked for again all the same: the
+        // actor may hold the queue's starts by their delivery rather than by
+        // the Prompt — behind a Move waiting, say — which this changes, and a
+        // start for a Prompt delivered meanwhile begins nothing.
+        let steer_target = steerable_turn(&record.snapshot);
         let disposition = match steer_target {
             Some(_) => PromptAdmissionDisposition::SteerActive,
             None => PromptAdmissionDisposition::StartImmediately,
         };
+        let owed_since = match steer_target {
+            Some(_) => record.turn_start_admissions.remove(&prompt_id),
+            None => None,
+        };
         let turn_start = (disposition == PromptAdmissionDisposition::StartImmediately
-            && !owed_a_turn)
-            .then_some(prompt_id);
+            && !record.turn_start_admissions.contains_key(&prompt_id))
+        .then_some(prompt_id);
         let reactivation = record.reactivate(session_id);
-        state
-            .commit_admission(
-                &self.storage,
-                session_id,
-                vec![SessionChange::PromptDeliveryChanged {
-                    prompt_id,
-                    delivery: PromptDelivery::Steer,
-                }],
-                turn_start,
-            )
-            .map_err(|error| PromptMutationError::Unrecorded(format!("{error:#}")))?;
+        if let Err(error) = state.commit_admission(
+            &self.storage,
+            session_id,
+            vec![SessionChange::PromptDeliveryChanged {
+                prompt_id,
+                delivery: PromptDelivery::Steer,
+            }],
+            turn_start,
+        ) {
+            // Nothing landed, so the Prompt is still owed what it was.
+            if let (Some(owed_since), Some(record)) =
+                (owed_since, state.sessions.get_mut(&session_id))
+            {
+                record.turn_start_admissions.insert(prompt_id, owed_since);
+            }
+            return Err(PromptMutationError::Unrecorded(format!("{error:#}")));
+        }
         if let Some(turn_id) = steer_target {
             state
                 .sessions
@@ -1596,9 +1606,171 @@ mod promotion_tests {
             AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, InitialPrompt,
             PromptDelivery, PromptId,
         },
-        sessions::{PromptAdmissionDisposition, SessionStore, StoreOutcome},
+        protocol::{AgentId, AgentIdentity, AgentSelection, ModelId, ProviderId, SessionId},
+        sessions::{
+            DeliveredTurnStatus, PromptAdmissionDisposition, PromptMutationError,
+            ProviderTurnOutcome, SessionStore, StoreOutcome, TrailingCommandOutput,
+        },
         storage::{RestoredSessions, StorageRepository, StorageWriter},
     };
+
+    fn agent() -> AgentIdentity {
+        AgentIdentity {
+            agent: AgentId::new("controlled-agent"),
+            selection: AgentSelection {
+                provider: ProviderId::new("controlled"),
+                model: ModelId::new("test"),
+                options: Vec::new(),
+            },
+        }
+    }
+
+    /// A store holding a Session begun asking `first`, whose Prompt is owed
+    /// a Turn and has none yet.
+    async fn begun(
+        workspace: &std::path::Path,
+        first: &str,
+    ) -> (StorageWriter, SessionStore, SessionId, PromptId) {
+        let repository = StorageRepository::open(workspace).await.unwrap();
+        let (writer, sink) = StorageWriter::spawn(repository);
+        let store = SessionStore::new(
+            RestoredSessions::default(),
+            sink,
+            Vec::new(),
+            Default::default(),
+        );
+        let StoreOutcome::Created(created) = store
+            .create(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.to_owned(),
+                },
+                prompt: asking(first),
+            })
+            .unwrap()
+        else {
+            panic!("the Session is begun");
+        };
+        let first = created.prompts[0].id;
+        (writer, store, created.session.id, first)
+    }
+
+    fn queue(store: &SessionStore, session_id: SessionId, text: &str) -> PromptId {
+        let StoreOutcome::Created(queued) = store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    prompt: asking(text),
+                    delivery: PromptDelivery::Queue,
+                },
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("the Prompt is admitted");
+        };
+        queued.prompt.id
+    }
+
+    /// Delivers `prompt` to begin a Turn and completes that Turn.
+    fn worked(store: &SessionStore, session_id: SessionId, prompt: PromptId) {
+        let turn = store
+            .deliver_prompt(session_id, prompt, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .expect("the Prompt begins a Turn")
+            .turn_id;
+        store
+            .finish_provider_turn(
+                session_id,
+                turn,
+                ProviderTurnOutcome::Completed {
+                    trailing_output: TrailingCommandOutput::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn stamp(store: &SessionStore, session_id: SessionId, prompt: PromptId) -> Option<u64> {
+        store.state.lock().unwrap().sessions[&session_id]
+            .turn_start_admissions
+            .get(&prompt)
+            .map(|stamp| stamp.0)
+    }
+
+    fn bound(store: &SessionStore, session_id: SessionId, prompt: PromptId) -> bool {
+        store.state.lock().unwrap().sessions[&session_id]
+            .steer_targets
+            .contains_key(&prompt)
+    }
+
+    /// A Prompt owed a Turn of its own, promoted under a Continuation, which
+    /// takes no steer, is bound to nothing and keeps the moment it was first
+    /// owed a Turn, and its start is asked for: it begins a Turn of its own.
+    #[tokio::test]
+    async fn a_prompt_owed_a_turn_promoted_under_a_continuation_begins_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store, session_id, first) = begun(&workspace, "A begins").await;
+        let owed = queue(&store, session_id, "B queued with no Turn");
+        let first_stamp = stamp(&store, session_id, owed).expect("B is owed a Turn");
+        worked(&store, session_id, first);
+        store.begin_continuation(session_id, agent()).unwrap();
+
+        let promotion = store.promote(session_id, owed).unwrap();
+        assert_eq!(
+            promotion.disposition,
+            PromptAdmissionDisposition::StartImmediately
+        );
+        assert!(
+            !bound(&store, session_id, owed),
+            "a Continuation takes no steer"
+        );
+        assert_eq!(stamp(&store, session_id, owed), Some(first_stamp));
+        writer.shutdown().await.unwrap();
+    }
+
+    /// Under the Turn a requested Compaction began, a promotion is refused
+    /// whatever the Prompt is owed, and changes nothing. A queued Prompt owed
+    /// a Turn cannot stand there — a Compaction is refused a Session at work,
+    /// which an owed Prompt keeps it, and one queued while it runs is owed
+    /// none — so the stamp is set by hand to show the refusal comes first.
+    #[tokio::test]
+    async fn a_promotion_under_a_requested_compaction_is_refused_whatever_the_prompt_is_owed() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store, session_id, first) = begun(&workspace, "A begins").await;
+        worked(&store, session_id, first);
+        store.begin_requested_compaction(session_id).unwrap();
+        let queued = queue(&store, session_id, "B queued behind the Compaction");
+        assert_eq!(
+            stamp(&store, session_id, queued),
+            None,
+            "queued while a Turn runs"
+        );
+        store
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .turn_start_admissions
+            .insert(queued, crate::protocol::SessionTimestamp(1));
+
+        assert_eq!(
+            store.promote(session_id, queued).err(),
+            Some(PromptMutationError::CompactionInProgress)
+        );
+        assert!(!bound(&store, session_id, queued));
+        assert_eq!(stamp(&store, session_id, queued), Some(1));
+        let snapshot = store.snapshot(session_id).unwrap();
+        let read = snapshot.prompts.iter().find(|p| p.id == queued).unwrap();
+        assert_eq!(read.delivery, PromptDelivery::Queue, "it stays queued");
+        writer.shutdown().await.unwrap();
+    }
 
     fn asking(text: &str) -> InitialPrompt {
         InitialPrompt {

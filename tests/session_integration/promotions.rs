@@ -633,3 +633,145 @@ async fn a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one() {
     drop(connected);
     server.shutdown().await.expect("shut down server");
 }
+
+/// A Prompt owed a Turn of its own — queued while no Turn ran, the Provider
+/// still starting — that is promoted once another's Turn works and takes a
+/// steer is bound to that Turn and steers it at once, as a steer admitted
+/// then would: delivered into it, beginning no Turn of its own, and sent to
+/// the Provider once, the start its admission asked for coming to nothing.
+#[tokio::test]
+async fn a_prompt_owed_a_turn_promoted_under_a_working_turn_steers_it() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (runtime, mut provider) = ControlledProvider::new();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state_dir.path(), "promotion-owed-under-working")
+            .expect("configure server"),
+        runtime,
+    )
+    .await
+    .expect("spawn server");
+    let descriptor = server.descriptor().clone();
+    let created = create_session(
+        &descriptor,
+        &CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: prompt("E begins the working Turn"),
+        },
+    )
+    .await;
+    let session_id = created.session.id;
+    let start = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Provider is starting");
+    let http = crate::support::loopback_client();
+    let queued = prompt("B queued while no Turn ran");
+    http.post(format!(
+        "{}/v1/sessions/{session_id}/prompts",
+        descriptor.base_url
+    ))
+    .bearer_auth(&descriptor.token)
+    .json(&AdmitPromptRequest {
+        prompt: queued.clone(),
+        delivery: PromptDelivery::Queue,
+    })
+    .send()
+    .await
+    .expect("queue a Prompt")
+    .error_for_status()
+    .expect("the Prompt is admitted");
+    assert!(
+        support::read_session(&descriptor, session_id)
+            .await
+            .turns
+            .is_empty(),
+        "B is queued while no Turn runs, so it is owed one"
+    );
+
+    let mut connected = start.succeed(AgentIdentity {
+        agent: AgentId::new("controlled-agent"),
+        selection: support::hosted_selection("controlled", "test"),
+    });
+    let first = timeout(PROGRESS_DEADLINE, connected.next_turn())
+        .await
+        .expect("E's Turn begins");
+    assert_eq!(first.prompt(), "E begins the working Turn");
+    first.succeed();
+    let working = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "E's Turn works and B still waits",
+        |snapshot| {
+            snapshot.turns.len() == 1
+                && snapshot.turns[0].status == TurnStatus::Active
+                && status_of(snapshot, queued.id) == PromptStatus::Pending
+        },
+    )
+    .await;
+    let working_turn = working.turns[0].id;
+
+    let promoted = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts/{}/promote",
+            descriptor.base_url, queued.id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("promote B")
+        .error_for_status()
+        .expect("B is promoted")
+        .json::<Prompt>()
+        .await
+        .expect("decode the promoted Prompt");
+    assert_eq!(promoted.delivery, PromptDelivery::Steer);
+    let steer = timeout(PROGRESS_DEADLINE, connected.next_steer())
+        .await
+        .expect("the Provider is asked to steer E's Turn with B at once");
+    assert_eq!(steer.prompt(), "B queued while no Turn ran");
+    steer.succeed();
+    let delivered = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "B is delivered into E's Turn",
+        |snapshot| status_of(snapshot, queued.id) == PromptStatus::Delivered,
+    )
+    .await;
+    assert!(
+        delivered.messages.iter().any(|message| {
+            message.turn_id == working_turn && message.content == "B queued while no Turn ran"
+        }),
+        "B stands in E's Turn"
+    );
+
+    connected
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let settled = support::read_session_until(
+        &http,
+        &descriptor,
+        session_id,
+        "E's Turn settles and nothing is left working",
+        |snapshot| {
+            snapshot.turns[0].status == TurnStatus::Completed
+                && snapshot.session.working_since.is_none()
+        },
+    )
+    .await;
+    assert_eq!(settled.turns.len(), 1, "B begins no Turn of its own");
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        connected.try_next_turn().is_none(),
+        "the start B's admission asked for comes to nothing"
+    );
+    assert!(connected.try_next_steer().is_none(), "B is sent once");
+    drop(connected);
+    server.shutdown().await.expect("shut down server");
+}
