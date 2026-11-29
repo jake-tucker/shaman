@@ -559,3 +559,30 @@ fn the_check_says_on_which_line() {
     let source = "fn view() {\n    let a = kit.c.text_base;\n    let b = Color::WHITE;\n}\n";
     assert_eq!(findings(source), [(3, Finding::Builds)]);
 }
+
+/// Closing the window quits the app and leaves its Server running. Rune ends `App::run` when its window closes, unless
+/// the app keeps running with no window (`keep_running`, which `windowless` implies), and `main` returns once it has,
+/// letting go of the start; and nothing of the app asks its Server to stop. `tests/server.rs` holds the rest: a start let
+/// go of leaves the Server it launched serving.
+#[test]
+fn closing_the_window_quits_the_app_and_asks_nothing_of_its_server() {
+    let mut wrong = Vec::new();
+    for file in crate_source() {
+        if !file.starts_with(root().join("src")) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (line, token) in tokens(&source) {
+            if let Token::Ident(name) = token
+                && ["keep_running", "windowless", "stop_server"].contains(&name.as_str())
+            {
+                wrong.push(format!("{}:{line} {name}", file.display()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the app outlives its window, or stops its Server:\n{}",
+        wrong.join("\n")
+    );
+}

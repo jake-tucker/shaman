@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::AppearanceMode;
 
+use crate::fixtures;
 use crate::lasting::DoesNotLast;
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
@@ -23,6 +24,19 @@ pub(crate) const SCENES: &[Scene] = &[
     // Attached, under Settings that pin a form: with `--theme` the other way, a form pinned against the OS's.
     ("pinned-light", |w| pinned(w, AppearanceMode::Light)),
     ("pinned-dark", |w| pinned(w, AppearanceMode::Dark)),
+    // This machine's Sessions listed, none open.
+    ("sessions", |w| {
+        attached(w, Platform::current());
+        listed(w);
+    }),
+    // A Session open, a Turn of it streaming in at the foot.
+    ("transcript", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::conversation(&mut snapshot, 3);
+        fixtures::open(w, snapshot);
+    }),
     // The first half second of a start: the band alone.
     ("opening", |w| {
         w.server = ServerStanding::opening();
@@ -88,14 +102,36 @@ fn stands(window: &mut Window, state: WholeWindow) {
 fn attached(window: &mut Window, platform: Platform) {
     window.platform = platform;
     window.server = ServerStanding::Attached;
-    window.mode = Some(AppearanceMode::System);
+    fixtures::settled(window, AppearanceMode::System);
 }
 
 /// Attached, laid out for this build's platform, under Settings that pin the form `mode` names. A scene sets no
 /// native frame, which a scene's picture does not hold: the frame is forced as Settings land.
 fn pinned(window: &mut Window, mode: AppearanceMode) {
     attached(window, Platform::current());
-    window.mode = Some(mode);
+    fixtures::settled(window, mode);
+}
+
+/// The Titles of the Sessions a scene lists.
+pub(crate) const TITLES: [&str; 4] = [
+    "Draw the first window",
+    "Keep a Transcript's rows in the model",
+    "Hand the start's client to the runtime",
+    "Measure a frame",
+];
+
+/// Lists a Session for each of [`TITLES`], answering the first.
+fn listed(window: &mut Window) -> shaman_protocol::Session {
+    let sessions = TITLES.map(|_| fixtures::session());
+    fixtures::listing(
+        window,
+        sessions
+            .iter()
+            .zip(TITLES)
+            .map(|(session, title)| fixtures::listed(session, title))
+            .collect(),
+    );
+    sessions[0].clone()
 }
 
 /// A development build's start that failed for `cause`, its log's tail shown where `log_open`.

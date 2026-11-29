@@ -3,8 +3,14 @@
 //! No Rune type appears outside this crate, and there is no layer over Rune inside it. What the app asks of its OS
 //! goes through [`os`]'s interfaces, the platform a window lays out for is [`platform::Platform`], a value, and the
 //! states the window is pictured and tested in are [`scenes`], compiled into debug and test builds only. The Server's
-//! start, [`start`], belongs to the process. `AGENTS.md` beside this crate's manifest says how to draw a scene, take
-//! its picture and run the crate's checks.
+//! start, [`start`], belongs to the process, and once attached hands its client to the run, [`run`], which drives the
+//! model the window holds and draws from ([`model`]). `AGENTS.md` beside this crate's manifest says how to draw a
+//! scene, take its picture and run the crate's checks.
+
+// The test executable links Rune, a Server of Shaman's own and the tests' debug information together, which on macOS
+// takes its unwind tables past what the linker's compact table encodes, and the linker says so. It is a note on the
+// test executable alone, which unwinds as it should.
+#![cfg_attr(test, allow(linker_messages))]
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,17 +19,28 @@ use anyhow::Context;
 
 mod app_icon;
 mod carried;
+#[cfg(any(debug_assertions, test))]
+mod fixtures;
+#[cfg(test)]
+mod frame_cost;
 mod lasting;
 mod launch;
+mod model;
 mod os;
 mod platform;
+#[doc(hidden)]
+pub mod run;
 #[cfg(any(debug_assertions, test))]
 mod scenes;
+#[cfg(test)]
+mod served;
+mod sessions;
 #[doc(hidden)]
 pub mod start;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod transcript;
 mod whole_window;
 mod window;
 

@@ -9,9 +9,10 @@
 //! the Server's Settings have arrived, within the attach limit, and a Server lost between answering and its first
 //! Settings is followed through the client's own recovery, which may launch the carried `shaman` again on its backoff
 //! for a Server that crashed, within that limit, but neither replaces a Server of another release nor passes a Manual
-//! stop. What that recovery comes to decides the start. A Manual stop and a Server of another release are not failures:
-//! whenever either lands, starting or attached, the start says so and lets go of its client, which then neither
-//! starts the Server again nor replaces it.
+//! stop. What that recovery comes to decides the start. Once the Settings have arrived the start hands its client over
+//! to the run ([`crate::run`]), on the same thread, which drives the window's model from there. A Manual stop and a
+//! Server of another release are not failures: whenever either lands, starting or attached, the start says so and lets
+//! go of its client, which then neither starts the Server again nor replaces it.
 //!
 //! Public, and hidden from the docs, for the Server-backed tests alone, whose test executable is also the `shaman`
 //! the app starts. It names no Rune type.
@@ -22,11 +23,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shaman_client_runtime::RuntimeTimings;
 use shaman_managed_client::{
     AnotherRelease, ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent, StartupError,
     StartupFailure, StoppedDuringLaunch,
 };
 use tokio::sync::mpsc;
+
+use crate::run::{Handed, Replier};
 
 /// How long a start waits, once a Server has been attached to, for its Settings: as long as the connect waits for a
 /// Server to be ready.
@@ -38,6 +42,7 @@ pub struct StartConfig {
     client: ManagedClientConfig,
     carried: PathBuf,
     attach_limit: Duration,
+    runtime: RuntimeTimings,
 }
 
 impl StartConfig {
@@ -50,6 +55,7 @@ impl StartConfig {
             client: client.with_server_executable(&carried),
             carried,
             attach_limit: ATTACH_LIMIT,
+            runtime: RuntimeTimings::default(),
         }
     }
 
@@ -59,10 +65,15 @@ impl StartConfig {
         self.attach_limit = limit;
         self
     }
+
+    /// Times the run's own timers by `timings`, which a test sets to milliseconds.
+    pub fn with_runtime_timings(mut self, timings: RuntimeTimings) -> StartConfig {
+        self.runtime = timings;
+        self
+    }
 }
 
 /// What a start says to the window as it goes.
-#[derive(Debug)]
 pub enum StartEvent {
     /// How far the connect has come.
     Stage(ConnectStage),
@@ -74,8 +85,34 @@ pub enum StartEvent {
     /// The Channel's Server is of another release and speaks a wire the app does not, which the app never replaces:
     /// found as the start launched, or after a `shaman` of that release replaced the one attached to.
     AnotherRelease(AnotherRelease),
-    /// What the attached Server said: first that it answered, then its Settings, then the rest.
+    /// What the attached Server said before the run took its client over: first that it answered, then its Settings.
     Server(Box<ManagedEvent>),
+    /// The start handed its client over to the run, the Server's Settings having arrived: the one route every reply
+    /// the window's model makes takes back to it, to every event the run hands the window and for every act of its
+    /// reader.
+    Running(Replier),
+    /// An event the run hands the window, to be taken and answered through the route [`StartEvent::Running`] brought.
+    Handed(Box<Handed>),
+}
+
+impl std::fmt::Debug for StartEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartEvent::Stage(stage) => formatter.debug_tuple("Stage").field(stage).finish(),
+            StartEvent::Failed(failure) => formatter.debug_tuple("Failed").field(failure).finish(),
+            StartEvent::Stopped => formatter.write_str("Stopped"),
+            StartEvent::AnotherRelease(release) => formatter
+                .debug_tuple("AnotherRelease")
+                .field(release)
+                .finish(),
+            StartEvent::Server(event) => formatter.debug_tuple("Server").field(event).finish(),
+            StartEvent::Running(_) => formatter.write_str("Running"),
+            StartEvent::Handed(handed) => formatter
+                .debug_tuple("Handed")
+                .field(&handed.event)
+                .finish(),
+        }
+    }
 }
 
 /// A start that failed.
@@ -253,7 +290,11 @@ async fn serve(
         if attached.as_ref().is_none_or(|task| task.is_finished()) {
             attached = match &config {
                 Ok(config) => match attach(config, &*land).await {
-                    Ok(client) => Some(tokio::spawn(follow(client, config.clone(), land.clone()))),
+                    Ok(client) => Some(tokio::spawn(serve_attached(
+                        client,
+                        config.clone(),
+                        land.clone(),
+                    ))),
                     Err(ended) => {
                         land(ended);
                         None
@@ -296,6 +337,14 @@ pub async fn attach(
     .map_err(|error| of_connect(&error, &config.client))
 }
 
+/// Follows the Server `client` attached to until its Settings have arrived, then hands it over to the run, which
+/// lasts until the window ends it or the Server leaves it nothing to draw from.
+async fn serve_attached(client: ManagedClient, config: StartConfig, land: Land) {
+    if let Some(client) = until_attached(client, &config, &land).await {
+        crate::run::run(client, config.runtime, land).await;
+    }
+}
+
 /// What the attached Server says, one event at a time: a [`ManagedClient`], or a test's stand-in for one.
 trait Events: Send + 'static {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<ManagedEvent>> + Send + '_>>;
@@ -307,21 +356,22 @@ impl Events for ManagedClient {
     }
 }
 
-/// Lands everything the attached Server says. Until its Settings have arrived the start is not over, and lasts at most
-/// [`StartConfig::with_attach_limit`], past which it fails. A Server lost before then (the client setting out to
-/// recover it) is followed through that recovery: a client always says it is recovering before saying what recovery
-/// found, a Server of another release or the Channel stopped by hand, and those are what decide the start, as a
-/// Server that answers afresh with its Settings does. A stream that fails or ends fails the start. A Manual stop, or a
-/// Server of another release, ends it whenever it lands, starting or attached, and says which. A start that ends lets
-/// go of `events`, which for a [`ManagedClient`] ends the recovery it would otherwise keep up, launching Servers on
-/// its backoff for as long as it is held.
-async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
+/// Lands what the attached Server says until its Settings have arrived, and hands `events` back then, for the run.
+/// Until then the start is not over, and lasts at most [`StartConfig::with_attach_limit`], past which it fails. A
+/// Server lost before then (the client setting out to recover it) is followed through that recovery: a client always
+/// says it is recovering before saying what recovery found, a Server of another release or the Channel stopped by
+/// hand, and those are what decide the start, as a Server that answers afresh with its Settings does. A stream that
+/// fails or ends fails the start. A Manual stop, or a Server of another release, ends it, and says which. A start that
+/// ends lets go of `events`, which for a [`ManagedClient`] ends the recovery it would otherwise keep up, launching
+/// Servers on its backoff for as long as it is held.
+async fn until_attached<E: Events>(mut events: E, config: &StartConfig, land: &Land) -> Option<E> {
     let failed = |cause| {
         land(StartEvent::Failed(StartFailure::new(
             cause,
             None,
             Some(&config.client),
         )));
+        None
     };
     let deadline = tokio::time::Instant::now() + config.attach_limit;
     loop {
@@ -331,9 +381,13 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
             return failed(Cause::Lost);
         };
         match event {
-            Some(ManagedEvent::ServerShutdown(_)) => return land(StartEvent::Stopped),
+            Some(ManagedEvent::ServerShutdown(_)) => {
+                land(StartEvent::Stopped);
+                return None;
+            }
             Some(ManagedEvent::AnotherRelease(release)) => {
-                return land(StartEvent::AnotherRelease(release));
+                land(StartEvent::AnotherRelease(release));
+                return None;
             }
             // Recovering says nothing yet of what recovery finds, which the start waits for within its limit.
             Some(ManagedEvent::Recovering(_)) => {}
@@ -342,23 +396,11 @@ async fn follow(mut events: impl Events, config: StartConfig, land: Land) {
             Some(event) => {
                 let attached = matches!(event, ManagedEvent::SettingsSnapshot(_));
                 land(StartEvent::Server(Box::new(event)));
+                // Attached: what the Server says from here is the run's to hand the window's model.
                 if attached {
-                    break;
+                    return Some(events);
                 }
             }
-        }
-    }
-    // Attached: what the Server says from here belongs to the window's model, and its loss to the reconnect overlay,
-    // but for the two that leave the window with no Server to draw from.
-    while let Some(event) = events.next().await {
-        match event {
-            // The only stop a client is told of: a replacement is followed to the Server that replaces it, and one
-            // whose wire matches is attached to as after any restart.
-            ManagedEvent::ServerShutdown(_) => return land(StartEvent::Stopped),
-            ManagedEvent::AnotherRelease(release) => {
-                return land(StartEvent::AnotherRelease(release));
-            }
-            event => land(StartEvent::Server(Box::new(event))),
         }
     }
 }
@@ -418,9 +460,10 @@ mod tests {
         ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())
     }
 
-    /// What `follow` landed of a Server that said `said` and then ended where `ends`, with an attach limit of a few
-    /// milliseconds, and whether it let go of the client.
-    fn followed(said: Vec<ManagedEvent>, ends: bool) -> (Vec<StartEvent>, bool) {
+    /// What `until_attached` landed of a Server that said `said` and then ended where `ends`, with an attach limit of
+    /// a few milliseconds; whether it let go of the client; and, where it handed the client back for the run, how much
+    /// of what the Server said it left unread there.
+    fn followed(said: Vec<ManagedEvent>, ends: bool) -> (Vec<StartEvent>, bool, Option<usize>) {
         let state = tempfile::tempdir().unwrap();
         let client = ManagedClientConfig::new(state.path(), "issue-858-follow").unwrap();
         let config = StartConfig::new(client, state.path().join("shaman"))
@@ -438,14 +481,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            // A start that never fails follows its Server for good; this one is done with it once it has attached.
-            let _ = tokio::time::timeout(Duration::from_millis(200), follow(events, config, land))
-                .await;
+        let handed_back = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                until_attached(events, &config, &land),
+            )
+            .await
+            .expect("the start ends or attaches within its limit")
         });
         drop(runtime);
         let landed = std::mem::take(&mut *landed.lock().unwrap());
-        (landed, dropped.load(Ordering::Acquire))
+        let let_go = dropped.load(Ordering::Acquire);
+        (landed, let_go, handed_back.map(|events| events.said.len()))
     }
 
     fn failed_for(landed: &[StartEvent]) -> Option<&Cause> {
@@ -482,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_server_stopped_between_answering_and_its_settings_ends_the_start_as_stopped() {
-        let (landed, let_go) = followed(vec![answered(), manual_stop()], false);
+        let (landed, let_go, _) = followed(vec![answered(), manual_stop()], false);
         assert!(
             matches!(&landed[..], [StartEvent::Server(_), StartEvent::Stopped]),
             "{landed:?}"
@@ -491,51 +538,33 @@ mod tests {
     }
 
     #[test]
-    fn a_server_stopped_once_attached_or_while_recovered_ends_the_start_as_stopped() {
-        for said in [
-            vec![answered(), settings(), manual_stop()],
-            // The client recovering its Server finds the Channel stopped, and says so as the Server would have.
-            vec![answered(), settings(), recovering(), manual_stop()],
-        ] {
-            let count = said.len();
-            let (landed, let_go) = followed(said, false);
-            assert_eq!(landed.len(), count, "{landed:?}");
-            assert!(
-                matches!(landed.last(), Some(StartEvent::Stopped)),
-                "{landed:?}"
-            );
-            assert!(let_go, "the client is let go of, and starts nothing");
-        }
-    }
-
-    #[test]
-    fn a_server_of_another_release_once_attached_ends_the_start_saying_which() {
-        for release in RELEASES {
-            let said = vec![
-                answered(),
-                settings(),
-                recovering(),
-                ManagedEvent::AnotherRelease(release),
-            ];
-            let (landed, let_go) = followed(said, false);
-            assert!(
-                matches!(landed.last(), Some(StartEvent::AnotherRelease(r)) if *r == release),
-                "{landed:?}"
-            );
-            assert!(let_go, "the client is let go of, and replaces nothing");
-        }
+    fn once_the_settings_have_arrived_the_client_is_handed_on_with_what_it_has_not_said() {
+        // What follows the Settings, a stop among it, is the run's to read: `run`'s tests say what it makes of it.
+        let said = vec![answered(), settings(), recovering(), manual_stop()];
+        let (landed, let_go, unread) = followed(said, false);
+        assert!(
+            matches!(
+                &landed[..],
+                [StartEvent::Server(answer), StartEvent::Server(settings)]
+                    if matches!(**answer, ManagedEvent::Connected(_))
+                        && matches!(**settings, ManagedEvent::SettingsSnapshot(_))
+            ),
+            "{landed:?}"
+        );
+        assert!(!let_go, "the client is held, for the run");
+        assert_eq!(unread, Some(2));
     }
 
     #[test]
     fn a_server_lost_before_its_settings_is_followed_through_recovery_within_the_attach_limit() {
         // Recovery that comes to nothing within the limit fails the start, and is let go of.
-        let (landed, let_go) = followed(vec![answered(), recovering()], false);
+        let (landed, let_go, _) = followed(vec![answered(), recovering()], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(answered_then_failed(&landed), "{landed:?}");
         assert!(let_go, "the client, and with it its recovery, is let go of");
         // Recovery that finds a Server, which answers afresh with its Settings, attaches.
         let said = vec![answered(), recovering(), answered(), settings()];
-        let (landed, _) = followed(said, false);
+        let (landed, _, _) = followed(said, false);
         assert_eq!(landed.len(), 3, "{landed:?}");
         assert!(
             matches!(
@@ -550,14 +579,14 @@ mod tests {
     #[test]
     fn a_stream_that_fails_or_ends_before_the_settings_fails_the_start() {
         let fatal = ManagedEvent::Fatal("server sent unknown event type 'future_event'".to_owned());
-        let (landed, _) = followed(vec![answered(), fatal], false);
+        let (landed, _, _) = followed(vec![answered(), fatal], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(answered_then_failed(&landed), "{landed:?}");
         let Some(StartEvent::Failed(failure)) = landed.last() else {
             unreachable!()
         };
         assert_eq!(failure.error, None, "a lost stream's words are not kept");
-        let (landed, _) = followed(vec![answered()], true);
+        let (landed, _, _) = followed(vec![answered()], true);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
     }
 
@@ -570,14 +599,14 @@ mod tests {
                 recovering(),
                 ManagedEvent::AnotherRelease(release),
             ];
-            let (landed, let_go) = followed(said, false);
+            let (landed, let_go, _) = followed(said, false);
             assert!(
                 matches!(&landed[..], [StartEvent::Server(_), StartEvent::AnotherRelease(r)] if *r == release),
                 "{landed:?}"
             );
             assert!(let_go, "the client is let go of, and replaces nothing");
         }
-        let (landed, let_go) = followed(vec![answered(), recovering(), manual_stop()], false);
+        let (landed, let_go, _) = followed(vec![answered(), recovering(), manual_stop()], false);
         assert!(
             matches!(&landed[..], [StartEvent::Server(_), StartEvent::Stopped]),
             "{landed:?}"
@@ -587,23 +616,9 @@ mod tests {
 
     #[test]
     fn a_server_that_goes_quiet_before_its_settings_fails_the_start_at_the_attach_limit() {
-        let (landed, let_go) = followed(vec![answered()], false);
+        let (landed, let_go, _) = followed(vec![answered()], false);
         assert_eq!(failed_for(&landed), Some(&Cause::Lost), "{landed:?}");
         assert!(let_go);
-    }
-
-    #[test]
-    fn once_the_settings_have_arrived_the_server_is_followed_and_nothing_fails() {
-        // A replacement whose wire matches is followed to the Server that replaces it, which answers afresh.
-        let said = vec![answered(), settings(), recovering(), answered(), settings()];
-        let (landed, _) = followed(said, false);
-        assert_eq!(landed.len(), 5, "{landed:?}");
-        assert!(
-            landed
-                .iter()
-                .all(|event| matches!(event, StartEvent::Server(_))),
-            "{landed:?}"
-        );
     }
 
     #[test]

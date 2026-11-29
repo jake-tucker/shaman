@@ -1,17 +1,24 @@
 //! The window: what it holds, how it is drawn, and the Rune app that opens it.
 //!
-//! Nothing a window shows is held in a static or in the process: it is all in [`Window`], Rune's state for the window.
+//! Nothing a window shows is held in a static or in the process: it is all in [`Window`], Rune's state for the window,
+//! the model it draws from among it.
 
-use rune::{App, AppSpec, Cx, El, Titlebar, Tx, col, row, text};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 
+use rune::{App, AppSpec, Cx, El, TextEdit, Titlebar, col, row, text};
+
+use shaman_client_model::client::ClientModel;
 use shaman_managed_client::channel::Channel;
-use shaman_protocol::{AppearanceMode, SettingsSnapshot};
+use shaman_protocol::Workspace;
 
 use crate::os::Services;
 use crate::platform::{Controls, Platform};
+use crate::run::{Ask, Replier};
 use crate::start::StartRequests;
 use crate::theme::{self, Theme};
 use crate::whole_window::{self, ServerStanding, Timings};
+use crate::{sessions, transcript};
 
 /// The size the window opens at, in points, the size the prototypes were drawn at.
 const OPENING_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -54,10 +61,16 @@ pub(crate) struct Window {
     pub(crate) development: bool,
     /// The theme the window is drawn in.
     pub(crate) theme: Theme,
-    /// What `appearance.mode` says in the Server's Settings, which picks the form the window paints in: None until
-    /// they arrive, when the window paints in the OS's form. Kept from each Settings snapshot landed until the window
-    /// holds a model, and then read from the model's Settings.
-    pub(crate) mode: Option<AppearanceMode>,
+    /// The model the window draws from, which every event its Server says lands in: its Settings, the Sessions it
+    /// lists, the Session open and the draft the composer sends.
+    pub(crate) model: ClientModel,
+    /// The one route every reply the model makes takes back to the run, while one runs.
+    pub(crate) replier: Option<Replier>,
+    /// What the model's outcomes owed before a run was there to carry it out, asked as one begins.
+    pub(crate) unsent: Vec<Ask>,
+    /// The composer's text as the reader edits it, with its caret and selection, which are the window's own: the
+    /// model holds the draft it is sent from.
+    pub(crate) composer: TextEdit,
 }
 
 impl Window {
@@ -75,21 +88,20 @@ impl Window {
             timings: Timings::default(),
             development: cfg!(debug_assertions),
             theme: Theme::NEUTRAL,
-            mode: None,
+            model: ClientModel::new(Workspace::directory(home())),
+            replier: None,
+            unsent: Vec::new(),
+            composer: TextEdit::new(""),
         }
     }
+}
 
-    /// Takes what the Server's Settings say of the window's appearance, as they arrive and whenever they change: the
-    /// mode that picks the form, and the native frame forced into the form it pins, or let follow the OS again where
-    /// it pins none. The frame is told only of a change, so under "system" nothing is ever forced.
-    pub(crate) fn take_settings(&mut self, tx: &mut Tx, snapshot: &SettingsSnapshot) {
-        let was = theme::pinned(self.mode);
-        self.mode = Some(snapshot.settings.appearance.mode);
-        let pinned = theme::pinned(self.mode);
-        if pinned != was {
-            self.services.appearance.force(tx, pinned);
-        }
-    }
+/// Where the window stands as its Workspace, which nothing it draws yet narrows to: its user's home, as a window
+/// opened from the OS has no other place of its own.
+fn home() -> PathBuf {
+    std::env::home_dir()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default()
 }
 
 /// The Rune app for a window opening as `window`, as the executable runs it and a test drives it headless.
@@ -131,7 +143,9 @@ fn scenes() -> &'static [Scene] {
 /// while there is no Server to draw from.
 pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     // The OS's form is read only where the mode pins none: what a pinned form forces on the frame echoes back as it.
-    let form = theme::form(window.mode, || window.services.appearance.system(cx.env()));
+    let form = theme::form(window.mode(), || {
+        window.services.appearance.system(cx.env())
+    });
     let styles = theme::styles(window.theme, form);
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
@@ -158,7 +172,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     }
     let beneath = match &window.server {
         ServerStanding::WholeWindow(state) => whole_window::view(window, state, kit),
-        ServerStanding::Attached => main(window, kit),
+        ServerStanding::Attached => main(window, kit, styles_version(window.theme, form)),
     };
     col()
         .key("window")
@@ -169,37 +183,32 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         .child(beneath)
 }
 
-/// The main view, once there is a Server to draw from.
-fn main(window: &Window, kit: &rune_kit::Kit) -> El {
-    let mut main = col()
+/// The main view, once there is a Server to draw from: the list of this machine's Sessions beside the Session open.
+/// It is laid out plainly, the two side by side, for the window's layout to lay out again as it is chosen.
+/// `version` names the styles it is drawn in.
+fn main(window: &Window, kit: &rune_kit::Kit, version: u64) -> El {
+    row()
         .key("main")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .center()
-        .gap(4.0)
-        .child(
-            text("Shaman")
-                .key("wordmark")
-                .font(kit.ty.body)
-                .color(kit.c.text_faint),
-        );
-    // Any Channel but the release one is named wherever the window stands; the release one, the ordinary case, is
-    // never named.
-    if !window.channel.is_release() {
-        main = main.child(
-            text(window.channel.as_str().to_owned())
-                .key("channel")
-                .font(kit.ty.small)
-                .color(kit.c.text_faint),
-        );
-    }
-    main
+        .child(sessions::view(window, kit))
+        .child(transcript::view(window, kit, version))
+}
+
+/// What names the styles a view is drawn in, the theme and its form, so a drawing kept against it is drawn again in
+/// other colours.
+fn styles_version(theme: Theme, form: theme::Form) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    theme.identity().hash(&mut hasher);
+    form.is_dark().hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use rune::Runtime;
+    use shaman_protocol::AppearanceMode;
 
     use super::*;
     use crate::os::Asked;

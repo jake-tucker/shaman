@@ -176,3 +176,37 @@ pub(crate) fn built_executable() -> PathBuf {
         .join("debug")
         .join("shaman-desktop")
 }
+
+/// The window attached, its Server having answered with Settings that say "system", and its run begun: what the run
+/// is answered with comes back on what this answers.
+pub(crate) fn running(
+    rt: &mut Runtime<Window>,
+) -> shaman_client_runtime::Replies<crate::run::Desktop> {
+    land(rt, answered());
+    land(rt, settings(AppearanceMode::System));
+    let (replier, replies) = shaman_client_runtime::replies();
+    land(rt, StartEvent::Running(replier));
+    replies
+}
+
+/// `event` handed the window by its run as the `handed`th, and drawn.
+pub(crate) fn hand(
+    rt: &mut Runtime<Window>,
+    handed: u64,
+    event: shaman_client_runtime::RuntimeEvent,
+) {
+    let handed = shaman_client_runtime::Handed::for_tests(
+        handed,
+        shaman_client_runtime::Event::Runtime(event),
+    );
+    land(rt, StartEvent::Handed(Box::new(handed)));
+}
+
+/// Everything the window asked of its run since this was last asked, in the order it asked.
+pub(crate) fn asked(
+    replies: &mut shaman_client_runtime::Replies<crate::run::Desktop>,
+) -> Vec<crate::run::Ask> {
+    std::iter::from_fn(|| replies.ready())
+        .flat_map(|reply| reply.asks)
+        .collect()
+}

@@ -30,6 +30,8 @@ use shaman::{
     },
     server::{self, ServerConfig, ServerTimings, ShutdownSignals},
 };
+use shaman_client_runtime::{Reply, Whereabouts};
+use shaman_desktop::run::Replier;
 use shaman_desktop::start::{
     Cause, ServerStart, StartConfig, StartEvent, StartRequest, StartRequests,
 };
@@ -64,6 +66,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_manual_stop_stands_stopped_until_start_server_launches_another",
         a_manual_stop_stands_stopped_until_start_server_launches_another,
+    ),
+    (
+        "a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running",
+        a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running,
     ),
 ];
 
@@ -321,7 +327,8 @@ impl Drop for Launched {
     }
 }
 
-/// The process's start on `config`, carrying this executable, and what it lands.
+/// The process's start on `config`, carrying this executable, and what it lands but for what the run hands a window
+/// once attached, which it answers as a window with nothing open would, asking nothing.
 struct Started {
     _start: ServerStart,
     requests: StartRequests,
@@ -334,11 +341,24 @@ impl Started {
         let (requests, received) = StartRequests::channel();
         let (landed, events) = mpsc::channel();
         let landed = std::sync::Mutex::new(landed);
+        let replier = std::sync::Mutex::new(None::<Replier>);
         let start = ServerStart::spawn(
             Ok(StartConfig::new(config, carried)),
             received,
-            Arc::new(move |event| {
-                let _ = landed.lock().unwrap().send(event);
+            Arc::new(move |event| match event {
+                StartEvent::Running(route) => *replier.lock().unwrap() = Some(route),
+                StartEvent::Handed(handed) => {
+                    let mut replier = replier.lock().unwrap();
+                    let replier = replier
+                        .as_mut()
+                        .expect("the run began before it handed anything");
+                    if let Some((ticket, _)) = replier.take(*handed, Whereabouts::default()) {
+                        replier.send(Reply::answering(ticket, Whereabouts::default(), []));
+                    }
+                }
+                event => {
+                    let _ = landed.lock().unwrap().send(event);
+                }
             }),
         )
         .expect("the start's thread");
@@ -374,6 +394,9 @@ impl Started {
                     }
                     _ => {}
                 },
+                StartEvent::Running(_) | StartEvent::Handed(_) => {
+                    unreachable!("answered as it lands")
+                }
             }
         }
     }
@@ -388,6 +411,9 @@ impl Started {
                 StartEvent::Server(event) => panic!("the start attached: {event:?}"),
                 ended @ (StartEvent::Stopped | StartEvent::AnotherRelease(_)) => {
                     panic!("the start ended: {ended:?}")
+                }
+                StartEvent::Running(_) | StartEvent::Handed(_) => {
+                    unreachable!("answered as it lands")
                 }
             }
         }
@@ -527,4 +553,39 @@ fn log_of(channel: &Channel) -> PathBuf {
     Path::new(channel.state.path())
         .join(channel.name)
         .join("server.log")
+}
+
+/// The app's window closing ends `App::run`, and `main` returns, letting go of the start, its run and its client, and
+/// the process ends. The Server it launched is a process of its own, which goes on serving.
+fn a_start_let_go_of_as_its_window_closes_leaves_the_server_it_launched_running() {
+    let channel = Channel::new("desktop-test-closes");
+    let started = Started::on(channel.client_config());
+    let _launched = Launched(channel.client_config());
+    let (_, attached) = started.until_attached();
+
+    let Started {
+        _start,
+        requests,
+        events,
+    } = started;
+    drop(_start);
+    drop(requests);
+    // The start ends once nothing is left to ask it for a start, which lets go of its client with it: what it says
+    // meanwhile is passed over, and it says nothing more once it has ended.
+    loop {
+        match events.recv_timeout(PROGRESS_DEADLINE) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the start did not end with its window"),
+        }
+    }
+    let status = runtime().block_on(server_status(&channel.client_config()));
+    assert!(
+        matches!(
+            &status,
+            Ok(ServerStatus::Ready(health))
+                if health.identity.instance_id == attached.identity.instance_id
+        ),
+        "the Server the app started serves on after it: {status:?}"
+    );
 }

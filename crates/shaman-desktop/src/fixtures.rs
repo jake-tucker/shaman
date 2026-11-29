@@ -1,0 +1,221 @@
+//! Sessions with no Server behind them, which the scenes pose the window in and the tests feed it: compiled where the
+//! scenes are, in debug and test builds only, so a released executable holds no fake Sessions.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent, keys::Moment};
+use shaman_protocol::{
+    AppearanceMode, ExecutionDirectory, Message, MessageId, MessageRole, MessageStatus,
+    ModelAvailability, Session, SessionId, SessionListItem, SessionRevision, SessionSnapshot,
+    SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot, TranscriptItem, Turn,
+    TurnId, TurnStatus, Workspace,
+};
+
+use crate::window::Window;
+
+/// Where the fixtures' Sessions work: a path absolute on the platform the build runs on.
+pub(crate) fn workspace() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Users\someone\work")
+    } else {
+        PathBuf::from("/Users/someone/work")
+    }
+}
+
+/// A Session with nothing in it, at rest.
+pub(crate) fn session() -> Session {
+    Session {
+        pending_move: None,
+        checkout: None,
+        context_fill: None,
+        prompt_cache: None,
+        id: SessionId::new(),
+        execution_directory: ExecutionDirectory { path: workspace() },
+        workspace: Workspace::directory(workspace()),
+        agent_selection: None,
+        agent_selection_availability: ModelAvailability::Available,
+        approval_posture: None,
+        status: SessionStatus::Idle,
+        working_since: None,
+        monitoring_since: None,
+        parent: None,
+        begun_by: None,
+    }
+}
+
+/// `session` as a listing names it, titled `title`.
+pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
+    SessionListItem::Readable(Box::new(SessionSummary {
+        checkout_state: None,
+        session: session.clone(),
+        title: title.to_owned(),
+        icon: None,
+        settled_at: None,
+        standing_inputs: Default::default(),
+        total_usage: None,
+        own_cost: None,
+        remote_subsessions: Vec::new(),
+        created_at: SessionTimestamp(1_000),
+        updated_at: SessionTimestamp(2_000),
+    }))
+}
+
+/// `session`'s snapshot, titled `title`, holding nothing yet.
+pub(crate) fn snapshot(session: &Session, title: &str) -> SessionSnapshot {
+    SessionSnapshot {
+        title: title.to_owned(),
+        icon: None,
+        session: session.clone(),
+        revision: SessionRevision::INITIAL,
+        prompts: Vec::new(),
+        turns: Vec::new(),
+        messages: Vec::new(),
+        activities: Vec::new(),
+        transcript: Vec::new(),
+        subagent_usage: None,
+        total_cost: None,
+        own_cost: None,
+        subagent_interventions: Vec::new(),
+        pending_approvals: Vec::new(),
+        submitting_approvals: Vec::new(),
+        pending_approvals_revision: SessionRevision(0),
+        watches: Vec::new(),
+        attachments: Vec::new(),
+        waiting_on_subagents: None,
+        current_model: None,
+    }
+}
+
+/// A Turn at `status`.
+pub(crate) fn turn(status: TurnStatus) -> Turn {
+    Turn {
+        id: TurnId::new(),
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status,
+        started_at: Some(SessionTimestamp(1_000)),
+        settled_at: (status != TurnStatus::Active).then_some(SessionTimestamp(4_000)),
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    }
+}
+
+/// Puts a Message of `role` saying `content` at the foot of `snapshot`, in its Turn `turn_id`, at `status`, and
+/// answers its id.
+pub(crate) fn say(
+    snapshot: &mut SessionSnapshot,
+    turn_id: TurnId,
+    role: MessageRole,
+    status: MessageStatus,
+    content: &str,
+) -> MessageId {
+    let id = MessageId::new();
+    snapshot.messages.push(Message {
+        id,
+        turn_id,
+        role,
+        status,
+        content: content.to_owned(),
+        model: None,
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        truncated: false,
+        pictures: Vec::new(),
+        author: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Message { message_id: id });
+    id
+}
+
+/// A conversation of `turns` settled Turns, each a question and its answer, and one more whose answer is still
+/// streaming in at the foot, answering that answer's id.
+pub(crate) fn conversation(snapshot: &mut SessionSnapshot, turns: usize) -> MessageId {
+    for at in 1..=turns {
+        let settled = turn(TurnStatus::Completed);
+        say(
+            snapshot,
+            settled.id,
+            MessageRole::User,
+            MessageStatus::Completed,
+            &format!("Question {at}: what does the module at step {at} do?"),
+        );
+        say(
+            snapshot,
+            settled.id,
+            MessageRole::Agent,
+            MessageStatus::Completed,
+            &format!(
+                "Answer {at}: it reads what the Server says and lands it in the model, one event at a time, \
+                 so the view draws from one place and nothing it shows is held anywhere else."
+            ),
+        );
+        snapshot.turns.push(settled);
+    }
+    let working = turn(TurnStatus::Active);
+    say(
+        snapshot,
+        working.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "And the window?",
+    );
+    let answer = say(
+        snapshot,
+        working.id,
+        MessageRole::Agent,
+        MessageStatus::Streaming,
+        "The window draws the rows the model keeps",
+    );
+    snapshot.turns.push(working);
+    snapshot.session.status = SessionStatus::Active;
+    answer
+}
+
+/// The moment the model is handed with what a fixture lands.
+fn moment() -> Moment {
+    Moment {
+        now: Instant::now(),
+        sessions_beneath_working: false,
+    }
+}
+
+/// The model takes Settings whose `appearance.mode` says `mode`, as its Server's would land, with no frame forced:
+/// a scene sets state, and the frame is the window's to force as Settings land.
+pub(crate) fn settled(window: &mut Window, mode: AppearanceMode) {
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.appearance.mode = mode;
+    let _ = window.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::SettingsSnapshot(snapshot)),
+        worktree_intended: false,
+        moment: moment(),
+    });
+}
+
+/// The listing the window's model holds is `sessions`, as their Server answered the window's ask for them.
+pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
+    let sidebar = window.model.sidebar_mut();
+    sidebar.ask_for_sessions();
+    for request in sidebar.take_listing_requests() {
+        sidebar.load(&request, sessions.clone());
+    }
+}
+
+/// The window's model has `snapshot` open, as its Server answered the window's opening it.
+pub(crate) fn open(window: &mut Window, snapshot: SessionSnapshot) {
+    let reference = window.model.in_outlook(snapshot.session.id);
+    let _ = window.model.apply(ClientEvent::Reader(
+        shaman_client_model::entrance::ReaderAct::OpenSession(reference),
+    ));
+    let _ = window.model.apply(ClientEvent::SessionAttached {
+        snapshot: Box::new(snapshot),
+        moment: moment(),
+    });
+}

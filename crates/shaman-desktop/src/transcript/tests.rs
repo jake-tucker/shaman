@@ -1,0 +1,437 @@
+//! The first window fed what its run would hand it, with no Server and no tokio: the Sessions listed, one opened, its
+//! Transcript drawn as the model's rows and streamed into at the foot, and a Prompt sent, each read off what is drawn
+//! by key and off what the window asked of its run.
+
+use rune::{Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::entrance::ClientTransition;
+use shaman_client_model::events::SessionEvent;
+use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{
+    MessageId, MessageRole, MessageStatus, Session, SessionChange, SessionReference,
+    SessionRevision, SessionSnapshot, SessionUpdate, TurnStatus,
+};
+
+use super::*;
+use crate::fixtures;
+use crate::testing::{asked, element, find, hand, opened, press, running, text_of};
+
+/// What a reader sees of a Session's row in the list, and of a Transcript's row, by key.
+fn listed_key(session: &Session) -> String {
+    format!("session-{}", session.id)
+}
+
+fn message_key(message: MessageId) -> String {
+    format!("message-{message}")
+}
+
+fn said(rt: &Runtime<Window>, message: MessageId) -> String {
+    text_of(rt, &format!("{}-text", message_key(message)))
+}
+
+/// A window whose run has listed `sessions`, each titled as `titles` says, answering what it asks of its run from
+/// here.
+fn listing(sessions: &[(Session, &str)]) -> (Runtime<Window>, Replies) {
+    let mut rt = opened().rt;
+    let mut replies = running(&mut rt);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListSessions(request)) => Some(request),
+            _ => None,
+        })
+        .expect("the window asks for this machine's Sessions as its run begins");
+    let sessions = sessions
+        .iter()
+        .map(|(session, title)| fixtures::listed(session, title))
+        .collect();
+    hand(
+        &mut rt,
+        1,
+        RuntimeEvent::SessionsListed { request, sessions },
+    );
+    (rt, replies)
+}
+
+type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
+
+/// A window with `snapshot` open, as its run answered the reader's opening it from the list.
+fn reading(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
+    let (mut rt, mut replies) = listing(&[(snapshot.session.clone(), &snapshot.title)]);
+    press(&mut rt, &listed_key(&snapshot.session));
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(asked)) if *asked == reference
+        )),
+        "opening a Session asks for its attach"
+    );
+    hand(
+        &mut rt,
+        2,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut rt);
+    // What it answered so far is read; a test reads what follows.
+    asked(&mut replies);
+    (rt, replies)
+}
+
+/// Frames until every row has eased to its height and the scroll to where it is going.
+fn settle(rt: &mut Runtime<Window>) {
+    rt.settle_all();
+    rt.frame(0.0);
+    for _ in 0..4 {
+        rt.frame(1.0);
+    }
+}
+
+/// `count` frames, a sixtieth of a second each.
+fn frames(rt: &mut Runtime<Window>, count: usize) {
+    for _ in 0..count {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+/// `changes` streamed into the open Session `snapshot` as `revision`, handed as the run's `handed`th event.
+fn stream(
+    rt: &mut Runtime<Window>,
+    handed: u64,
+    snapshot: &SessionSnapshot,
+    revision: u64,
+    changes: Vec<SessionChange>,
+) {
+    hand(
+        rt,
+        handed,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id: snapshot.session.id,
+            revision: SessionRevision(revision),
+            changes,
+        })),
+    );
+}
+
+fn appended(message: MessageId, content: &str) -> SessionChange {
+    SessionChange::MessageContentAppended {
+        message_id: message,
+        content: content.to_owned(),
+    }
+}
+
+/// A Session titled `title` holding a conversation of `turns` settled Turns and one still streaming its answer, and
+/// that answer's id.
+fn conversation(title: &str, turns: usize) -> (SessionSnapshot, MessageId) {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, title);
+    let answer = fixtures::conversation(&mut snapshot, turns);
+    (snapshot, answer)
+}
+
+#[test]
+fn a_reader_sees_this_machines_sessions_and_opens_one() {
+    let first = fixtures::session();
+    let second = fixtures::session();
+    let (mut rt, _replies) = listing(&[(first.clone(), "Draw the invite"), (second.clone(), "")]);
+
+    let row = element(&rt, &listed_key(&first));
+    assert_eq!(row.role, "button");
+    assert_eq!(row.label.as_deref(), Some("Draw the invite"));
+    // A Session not titled yet is named by its id.
+    assert_eq!(
+        element(&rt, &listed_key(&second)).label,
+        Some(second.id.to_string())
+    );
+    assert!(find(&rt, "choose-session").is_some(), "nothing is open yet");
+
+    let (snapshot, answer) = {
+        let mut snapshot = fixtures::snapshot(&first, "Draw the invite");
+        let answer = fixtures::conversation(&mut snapshot, 1);
+        (snapshot, answer)
+    };
+    press(&mut rt, &listed_key(&first));
+    assert!(
+        find(&rt, "choose-session").is_none(),
+        "carried into it at once"
+    );
+    hand(
+        &mut rt,
+        2,
+        RuntimeEvent::SessionAttached {
+            reference: SessionReference::new(Default::default(), first.id),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    assert_eq!(text_of(&rt, "session-title"), "Draw the invite");
+    assert_eq!(
+        said(&rt, answer),
+        "The window draws the rows the model keeps"
+    );
+    assert_eq!(
+        said(&rt, snapshot.messages[0].id),
+        "Question 1: what does the module at step 1 do?"
+    );
+}
+
+#[test]
+fn a_transcript_is_the_models_rows_each_drawn_under_its_key_and_only_in_view() {
+    let (snapshot, _) = conversation("Long", 200);
+    let (rt, _replies) = reading(&snapshot);
+
+    let rows = rt
+        .state
+        .model
+        .transcript_rows()
+        .expect("the Session is open")
+        .rows()
+        .iter()
+        .map(|row| row.key.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), snapshot.transcript.len(), "one row a unit");
+    let drawn = rt
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter_map(|element| element.key)
+        .filter(|key| rows.contains(key))
+        .collect::<Vec<_>>();
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn.len() < rows.len() / 2,
+        "only the rows around the view are built: {} of {}",
+        drawn.len(),
+        rows.len()
+    );
+    // At the foot, where a Session opens.
+    assert!(drawn.contains(rows.last().unwrap()), "{drawn:?}");
+    assert!(!drawn.contains(&rows[0]));
+}
+
+#[test]
+fn a_turn_streams_in_at_the_foot() {
+    let (snapshot, answer) = conversation("Streaming", 30);
+    let (mut rt, mut replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(
+        Default::default(),
+        snapshot.session.id,
+    ));
+
+    let words = " and grows as the Agent writes, line after line, until it is longer than the view is tall.";
+    let mut revision = snapshot.revision.0;
+    for handed in 3..43 {
+        revision += 1;
+        stream(
+            &mut rt,
+            handed,
+            &snapshot,
+            revision,
+            vec![appended(answer, words)],
+        );
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+
+    assert!(said(&rt, answer).ends_with(words.repeat(40).as_str()));
+    let view = element(&rt, &viewport).rect;
+    let foot = element(&rt, &message_key(answer)).rect;
+    assert!(
+        (foot[1] + foot[3] - (view[1] + view[3])).abs() <= 1.0,
+        "the foot follows the Message as it grows: the row ends at {} and the view at {}",
+        foot[1] + foot[3],
+        view[1] + view[3]
+    );
+    // Each event the run handed was answered, by its ticket.
+    let answered = std::iter::from_fn(|| replies.ready())
+        .filter(|reply| reply.answers.is_some())
+        .count();
+    assert_eq!(answered, 40);
+}
+
+#[test]
+fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
+    let (snapshot, answer) = conversation("Scrolled back", 40);
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(
+        Default::default(),
+        snapshot.session.id,
+    ));
+    let view = element(&rt, &viewport).rect;
+    let (x, y) = (view[0] + view[2] / 2.0, view[1] + view[3] / 2.0);
+
+    // Back a few screens, whichever way the wheel turns the list: the foot's row moves down as the reader goes back.
+    let before = rt.presented(&message_key(answer)).map(|(rect, _)| rect[1]);
+    rt.wheel(x, y, 40.0);
+    rt.frame(1.0 / 60.0);
+    let back = if rt.presented(&message_key(answer)).map(|(rect, _)| rect[1]) > before {
+        40.0
+    } else {
+        -40.0
+    };
+    for _ in 0..60 {
+        rt.wheel(x, y, back);
+        rt.frame(1.0 / 60.0);
+    }
+    // Time passes as frames do: settling every motion at once would also settle the scroll at the foot it sticks to.
+    frames(&mut rt, 60);
+    let foot = rt.presented(&message_key(answer)).map(|(rect, _)| rect[1]);
+    assert!(
+        foot.is_none_or(|top| top > view[1] + view[3]),
+        "the reader is back from the foot, which is out of view: {foot:?} below {view:?}"
+    );
+    // The row the reader is reading, in the middle of the view.
+    let reading = rt
+        .element_at(x, y)
+        .and_then(|picked| {
+            picked
+                .path()
+                .split('/')
+                .find(|part| part.starts_with("message-"))
+                .map(str::to_owned)
+        })
+        .expect("a row stands in the middle of the view");
+    let place = rt.presented(&reading).expect("drawn").0;
+
+    let mut revision = snapshot.revision.0;
+    for handed in 3..33 {
+        revision += 1;
+        stream(
+            &mut rt,
+            handed,
+            &snapshot,
+            revision,
+            vec![appended(answer, " more and more, below the reader.")],
+        );
+        rt.frame(1.0 / 60.0);
+    }
+    let added = MessageId::new();
+    revision += 1;
+    stream(
+        &mut rt,
+        33,
+        &snapshot,
+        revision,
+        vec![SessionChange::MessageAdded {
+            message: shaman_protocol::Message {
+                id: added,
+                turn_id: snapshot.turns.last().unwrap().id,
+                role: MessageRole::Agent,
+                status: MessageStatus::Streaming,
+                content: "And another Message below.".to_owned(),
+                model: None,
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                truncated: false,
+                pictures: Vec::new(),
+                author: None,
+            },
+        }],
+    );
+    frames(&mut rt, 600);
+
+    assert_eq!(
+        rt.presented(&reading).expect("still drawn").0[1],
+        place[1],
+        "{reading} stood where the reader left it"
+    );
+    assert!(said_in_model(&rt, answer).ends_with("below the reader."));
+}
+
+/// What the model holds of a Message, where the view may not have built its row.
+fn said_in_model(rt: &Runtime<Window>, message: MessageId) -> String {
+    rt.state
+        .model
+        .open()
+        .snapshot()
+        .and_then(|snapshot| snapshot.messages.iter().find(|m| m.id == message))
+        .map(|message| message.content.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_prompt_written_and_sent_asks_its_admission_and_stands_at_the_foot() {
+    let (mut snapshot, _) = conversation("Sending", 2);
+    // The Turn has settled, its answer written.
+    snapshot.turns.last_mut().unwrap().status = TurnStatus::Completed;
+    snapshot.messages.last_mut().unwrap().status = MessageStatus::Completed;
+    let (mut rt, mut replies) = reading(&snapshot);
+
+    press(&mut rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Text("Now draw the composer".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "composer"), "Now draw the composer");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+
+    let session = SessionReference::new(Default::default(), snapshot.session.id);
+    let admitted = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                session: to,
+                request,
+            }) if to == session => Some(request),
+            _ => None,
+        })
+        .expect("sending asks the Session to admit the Prompt");
+    assert_eq!(admitted.prompt.text, "Now draw the composer");
+    assert_eq!(
+        rt.state.composer.text, "",
+        "the composer is emptied as it sends"
+    );
+    // The Prompt stands at the foot as it will be delivered, before the Server has said anything.
+    let foot = rt
+        .state
+        .model
+        .transcript_rows()
+        .unwrap()
+        .rows()
+        .last()
+        .copied()
+        .unwrap();
+    assert_eq!(
+        foot.key.to_string(),
+        format!("provisional-{}", admitted.prompt.id)
+    );
+    assert_eq!(
+        text_of(&rt, &format!("{}-text", foot.key)),
+        "Now draw the composer"
+    );
+}
+
+#[test]
+fn a_prompt_with_nothing_in_it_is_refused_and_says_why() {
+    let (snapshot, _) = conversation("Refused", 1);
+    let (mut rt, mut replies) = reading(&snapshot);
+    asked(&mut replies);
+
+    press(&mut rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Text("   ".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Model(_))),
+        "nothing is asked of the Session"
+    );
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "Prompt must contain non-whitespace text"
+    );
+}

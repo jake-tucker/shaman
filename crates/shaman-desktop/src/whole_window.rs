@@ -157,19 +157,35 @@ impl Window {
     /// Lands what the process's start said: the one function every start event reaches the window through, from
     /// `AppHandle::update` in the executable and directly in a test.
     pub(crate) fn land(&mut self, tx: &mut Tx, event: StartEvent) {
-        // The Settings are taken however the window stands, since they change after it has attached too.
-        if let StartEvent::Server(event) = &event
-            && let ManagedEvent::SettingsSnapshot(snapshot) = &**event
-        {
-            self.take_settings(tx, snapshot);
+        let event = match event {
+            // Once attached, the run hands the window what its Server says, which lands in the model.
+            StartEvent::Running(replier) => return self.begin_run(replier),
+            StartEvent::Handed(handed) => return self.answer(tx, *handed),
+            event => event,
+        };
+        // What the Server says before the run is the model's however the window stands: its Settings first.
+        if let StartEvent::Server(event) = &event {
+            let owed = self.take_lifecycle(tx, (**event).clone());
+            self.unsent.extend(owed);
         }
         let event = match event {
             StartEvent::Stopped if self.server.has_a_start() => {
+                self.end_run();
                 self.server = ServerStanding::WholeWindow(WholeWindow::Stopped);
                 return;
             }
             StartEvent::AnotherRelease(release) if self.server.has_a_start() => {
+                self.end_run();
                 self.server = ServerStanding::WholeWindow(self.another_release(release));
+                return;
+            }
+            // A run that failed once attached leaves the window with no Server to draw from, as a start that failed.
+            StartEvent::Failed(failure) if matches!(self.server, ServerStanding::Attached) => {
+                self.end_run();
+                self.server = ServerStanding::WholeWindow(WholeWindow::StartFailed(StartFailed {
+                    failure,
+                    log_open: false,
+                }));
                 return;
             }
             event => event,
@@ -192,7 +208,10 @@ impl Window {
                 ManagedEvent::SettingsSnapshot(_) => starting.settings_arrived = true,
                 _ => {}
             },
-            StartEvent::Stopped | StartEvent::AnotherRelease(_) => {}
+            StartEvent::Stopped
+            | StartEvent::AnotherRelease(_)
+            | StartEvent::Running(_)
+            | StartEvent::Handed(_) => {}
         }
         if starting.answered && starting.settings_arrived {
             self.server = ServerStanding::Attached;
@@ -981,15 +1000,25 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_after_the_window_has_attached_changes_nothing() {
-        let Opened { mut rt, .. } = opened();
+    fn a_run_that_fails_once_attached_stands_failed_until_asked_again() {
+        // The start hands its client to the run once attached, and fails no more; the run fails where its client
+        // stops or the open Session's stream fails past mending, and leaves the window no Server to draw from.
+        let Opened {
+            mut rt,
+            mut requests,
+            ..
+        } = opened();
         land(&mut rt, answered());
         land(
             &mut rt,
             server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
         );
-        land(&mut rt, failed(exited()));
         assert!(find(&rt, "main").is_some());
+        land(&mut rt, failed(exited()));
+        assert!(find(&rt, "main").is_none());
+        assert_eq!(text_of(&rt, "failure-title"), START_FAILED);
+        press(&mut rt, "try-again");
+        assert_eq!(requests.try_next(), Some(StartRequest::Start));
     }
 
     #[test]

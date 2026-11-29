@@ -5688,6 +5688,7 @@ version = "0.4.2"
 dependencies = [
  "anyhow",
  "dunce",
+ "futures-util",
  "libc",
  "png 0.18.1",
  "rune",
@@ -5695,6 +5696,8 @@ dependencies = [
  "serde_json",
  "shaman",
  "shaman-build-id",
+ "shaman-client-model",
+ "shaman-client-runtime",
  "shaman-managed-client",
  "shaman-protocol",
  "tempfile",

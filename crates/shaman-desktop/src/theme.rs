@@ -54,6 +54,11 @@ impl Theme {
     pub(crate) const NEUTRAL: Theme = Theme {
         kit: |form| Kit::neutral(form.is_dark()),
     };
+
+    /// What tells this theme from another, for a drawing kept by the theme it was drawn in.
+    pub(crate) fn identity(self) -> usize {
+        self.kit as usize
+    }
 }
 
 /// What a view draws in: a theme in one form.

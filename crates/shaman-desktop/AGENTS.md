@@ -63,7 +63,10 @@ The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-manag
 so the two share one Server, and a development build on the `debug` Channel replaces a Server of another build there,
 the one its user works in: name a Channel of your own for any run, and stop its Server when done. The executable takes
 no argument of its own: anything Rune does not take is refused with exit code 2 before any window opens. A second
-launch on the same Channel hands itself to the window already open (`rune::single_instance`) and exits.
+launch on the same Channel hands itself to the window already open (`rune::single_instance`) and exits. Closing the
+window quits the app and leaves its Server running: Rune ends `App::run` as its one window closes, `main` returns and
+lets go of the start, and nothing of the app asks its Server to stop (`tests/source.rs` and `tests/server.rs` hold
+both).
 
 ## Scenes and pictures
 
@@ -76,7 +79,10 @@ A scene never reaches a Server. A run that names one, headless or in a window (`
 `--snap`), claims no instance and starts nothing (`launch::poses`), so the window stays as the scene set it and no
 Server on any Channel is attached to, started or replaced.
 
-To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. The OS's form (light or dark) is
+To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window holds. What a scene's Server would
+say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
+holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
+`open`); `sessions` and `transcript` are the first window's scenes. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
@@ -128,7 +134,7 @@ is still reported while it animates out, with `exiting` set; a test asking what 
 app's real spec. Rune's own guide to it is "Testing an app headless" in `crates/rune/README.md` of Rune's checkout
 (Cargo keeps one under `~/.cargo/git/checkouts/rune-*/<rev>/`).
 
-### Where the window's Server comes from
+### Where the window's Server comes from, and how what it says reaches the model
 
 The Server's start belongs to the process (`src/start.rs`): a tokio runtime on a thread of its own connects through
 `shaman-managed-client` and hands each `StartEvent` to the window by `AppHandle::update`, into `Window::land`, the one
@@ -143,8 +149,28 @@ and one still not attached at the limit fails it, the client let go of with its 
 Server of another release (`StartEvent::AnotherRelease`) are not failures: either ends the start whenever it lands,
 starting or attached, lets go of the client, and stands the window in its own state. A path that does not last
 (`src/lasting.rs`, through `os::Paths`) is decided before any start, and starts none.
-`follow` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing the
-window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
+`until_attached` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing
+the window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
+
+Once the Server's Settings have arrived the start hands its client to the run ([`src/run.rs`](src/run.rs)):
+`shaman-client-runtime`'s `Runtime`, on the start's thread, driving the model the window holds in Rune's state
+(`Window::model`, `shaman-client-model`'s `ClientModel`, the TUI's too). The run lands `StartEvent::Running` first,
+carrying the one `Replier` every reply of the window's goes back through, then each event it hands out as
+`StartEvent::Handed`, each by `Window::land` as before; a Manual stop or a Server of another release once attached
+ends the run as the start says them, and a run that fails stands the window failed. [`src/model.rs`](src/model.rs) is
+how a handed event lands in the model and is answered, and what a reader's act asks; its head says what of the
+runtime's contract the window keeps, and what it leaves to later surfaces. What the window draws reads the model in
+place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)) and the open Session's Transcript as the rows the
+model keeps, one a unit with a key and a revision ([`src/transcript.rs`](src/transcript.rs)).
+
+A fixture-fed test drives all of that with no Server and no tokio: `testing::running` begins a run on a `Replier` of
+the test's own, `testing::hand` lands an event as the run would hand it (`Handed::for_tests`, the runtime's
+`test-support`), and `testing::asked` reads what the window replied. `src/transcript/tests.rs` is the shape.
+
+[`src/served.rs`](src/served.rs) runs the window against a real Server in the test's own process, on a Channel of its
+own, whose one Provider is scripted: the start attaches and hands its client to the run, and each event lands in a
+headless window on the test's thread, from a Session listed to a Prompt the Agent answers drawn at the foot. It is a
+test of the library's own, beside the window's other tests, because it drives the window, which is the crate's alone.
 
 `tests/server.rs` runs the start against real Servers, each on a Channel of the test's own and never `debug` or the
 release Channel. Its executable is also the `shaman` the start launches: given `__server` it serves the Channel it is
@@ -169,8 +195,12 @@ it does not take, so a run it cannot honour fails rather than passing by running
   frame for a pinned form), quitting, and what the OS says of the path the app runs from are there (`Services` holds
   the ones a window reaches); Notifications, files dropped in and opening a link join them. What the OS says of a
   path is only read, so its stand-in, `PosedPaths`, answers as a test poses it and records nothing.
-- **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window. The
-  process holds only what there is one of however many windows are open, such as the Server's start.
+- **Nothing a window shows is held in a static** or in the process: it is in `Window`, Rune's state for the window, its
+  model among it. The process holds only what there is one of however many windows are open, such as the Server's
+  start and the run it hands its client to.
+- **What is not a window's is the model's.** Which rows a Transcript has, what each is keyed by and when it is drawn
+  again are `shaman-client-model`'s, where the TUI can read them too; how tall a row is and where the reader is
+  scrolled to are Rune's.
 - **Only [`src/theme.rs`](src/theme.rs) builds a kit or a colour**, and no code but a test's reads the OS's accent
   colour: its module doc says what a view draws in instead, and [`tests/source.rs`](tests/source.rs) holds every Rust
   file of the crate to it.
@@ -218,8 +248,9 @@ unless the user asks.
 
 1. **Before the pin moves**, on the Mac, at the pin as committed: every scene's picture in both forms, taken with the
    smoke into a directory of its own, and the frame-cost harness's medians, from a release build. The harness is an
-   ignored test of this crate's that streams a long Message and scrolls a long Transcript through the headless runtime,
-   as `tests/transcript_perf.rs` is for the TUI; where this crate has none yet, the pull request says so.
+   ignored test of this crate's, [`src/frame_cost.rs`](src/frame_cost.rs), that streams a long Message and scrolls a
+   long Transcript through the headless runtime, as `tests/transcript_perf.rs` is for the TUI:
+   `cargo nextest run --release -p shaman-desktop --run-ignored only frame_cost --no-capture`.
 2. **`scripts/bump-rune.sh <rev>`.** Its header says what it does, in order, and what each exit status means.
 3. **The toolchain.** Where the script says Rune's toolchain is above Shaman's, or that it cannot compare the two,
    `rust-toolchain.toml` is settled first, in a commit of its own.

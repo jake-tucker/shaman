@@ -23,6 +23,11 @@ shaman-managed-client = { path = "../shaman-managed-client" }
 anyhow = "1.0.99"
 # The mode `appearance.mode` picks, as a Server's Settings carry it, and the rest a test feeds the window.
 shaman-protocol = { path = "../shaman-protocol" }
+# The model the window draws from, the TUI's too, which lives in Rune's state for the window (ADR-0084).
+shaman-client-model = { path = "../shaman-client-model" }
+# What the window runs on besides its drawing once its Server has attached: it reads the Server's streams on the
+# start's thread and carries out what the model asks, handing each event to the window.
+shaman-client-runtime = { path = "../shaman-client-runtime" }
 # The runtime the Server's start runs on, on a thread of its own beside Rune's.
 tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
 # Resolves the path the app runs from, and its user's temporary directory, as the root package resolves a path,
@@ -49,7 +54,11 @@ serde_json = "1.0.143"
 tempfile = "3.21.0"
 # A connect's failure as the launcher fails, stood in by a test.
 shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
+# An event handed the window as the runtime would hand it, and the replies the window made, read with no runtime.
+shaman-client-runtime = { path = "../shaman-client-runtime", features = ["test-support"] }
 uuid = "1.18.1"
+# What the Server-backed tests' scripted Provider streams its events as.
+futures-util = "0.3.31"
 
 [build-dependencies]
 # Links the App icon and the manifest into the Windows executable through the resource compiler; `build.rs` calls it
