@@ -24,12 +24,12 @@ use tokio::time::{Duration, timeout};
 /// own id and taken up only once that idle is out, in a run of its own that answers `BRAVO`. Where
 /// the steer carries:
 ///
-/// - `ANSWER-LATE`, the answer to its send is written only behind the held idle, which is the
-///   probe's order: Shaman reads the idle, then the answer, then the steer taken up;
+/// - `ANSWER-LATE`, the answer to its send is written only behind the held idle, as the probe's
+///   shim held it back with the idle;
 /// - `HOLD-THE-RUN`, the run waits behind the `run` gate;
 /// - `ASK-A-COMMAND`, the run asks permission to run a command, and answers nothing;
 /// - `BLOCK-BY-POLICY`, a hook of the user's blocks it: Copilot warns that policy blocked the
-///   message, names it, and writes no `user.message` and no run for it.
+///   message, names it, writes no `user.message` and runs nothing for it, and then goes idle.
 ///
 /// Every later Prompt is answered `CHARLIE` at once.
 const SEND: &str = r#"    *'"method":"session.send"'*)
@@ -65,6 +65,7 @@ const SEND: &str = r#"    *'"method":"session.send"'*)
                 fi
                 if [ -e "$COPILOT_FIXTURE_LOG.steer-blocked" ]; then
                   event steer-blocked session.warning '{"warningType":"policy_blocked","message":"A hook blocked this prompt","originatingMessageId":"steer-message"}'
+                  event steer-blocked-idle session.idle '{}'
                   exit 0
                 fi
                 event steer-taken user.message '{"content":"","messageId":"steer-message","delivery":"idle"}'
@@ -261,7 +262,8 @@ async fn a_steer_copilot_takes_up_after_its_loop_went_idle_is_answered_in_the_tu
 }
 
 #[tokio::test]
-async fn a_late_steer_whose_answer_shaman_reads_after_the_idle_is_answered_in_the_turn_it_joined() {
+async fn a_late_steer_whose_answer_copilot_writes_behind_the_idle_is_answered_in_the_turn_it_joined()
+ {
     let copilot = copilot();
     let mut live = LiveTurn::start(
         CopilotRuntime::new(copilot.executable()),
@@ -273,8 +275,11 @@ async fn a_late_steer_whose_answer_shaman_reads_after_the_idle_is_answered_in_th
     let steer = steer_late(&mut live, text).await;
     reached(&copilot).await;
 
-    // The probe's order: Shaman reads the idle, then the answer to the steer's send, then the
-    // steer taken up.
+    // Copilot writes the answer to the steer's send only behind the idle, as the probe's shim held
+    // it. The answer reaches the projection from the Provider's actor and the idle from the
+    // timeline, so which Shaman reads first is not fixed here: the unit test
+    // `an_idle_read_before_a_steers_send_is_answered_does_not_settle_the_turn` holds the order
+    // where the idle comes first.
     copilot.release();
     let settled = live
         .wait_for("the steer's run settles the Turn it joined", |snapshot| {
@@ -401,7 +406,7 @@ async fn a_late_steer_a_policy_blocked_leaves_the_turn_it_joined_to_settle() {
     copilot.release();
     let settled = live
         .wait_for(
-            "the Turn settles once Copilot says it blocked the steer",
+            "the Turn settles on the idle after Copilot blocked the steer",
             |snapshot| snapshot.turns[0].status != TurnStatus::Active,
         )
         .await;
@@ -417,7 +422,7 @@ async fn a_late_steer_a_policy_blocked_leaves_the_turn_it_joined_to_settle() {
     );
     // Copilot says it blocked the steer only after answering its send, by which time the Provider
     // has told the Session it took the steer, and nothing carries the block back: the steer stands
-    // as one the Turn took, as it did before Shaman waited on it.
+    // as one the Turn took, as it did before Shaman waited on it (#902).
     let blocked = settled
         .prompts
         .iter()
