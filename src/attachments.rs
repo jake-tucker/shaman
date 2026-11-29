@@ -100,7 +100,21 @@ pub(crate) fn describe(bytes: &[u8]) -> Result<AttachmentDescriptor, UploadRefus
             }
         })
     })?;
-    Ok(AttachmentDescriptor {
+    Ok(descriptor(bytes, header))
+}
+
+/// Describes bytes as the Picture they would be kept as, from their header
+/// alone and whatever their length: `None` where they are no PNG, JPEG, GIF
+/// or WebP image whose header measures it. The caller holds them to a
+/// Picture's size (ADR-0086).
+pub(crate) fn describe_picture(bytes: &[u8]) -> Option<AttachmentDescriptor> {
+    image_header::read(bytes)
+        .ok()
+        .map(|header| descriptor(bytes, header))
+}
+
+fn descriptor(bytes: &[u8], header: image_header::ImageHeader) -> AttachmentDescriptor {
+    AttachmentDescriptor {
         id: AttachmentId::of_bytes(bytes),
         kind: AttachmentKind::Image {
             width: header.width,
@@ -108,15 +122,23 @@ pub(crate) fn describe(bytes: &[u8]) -> Result<AttachmentDescriptor, UploadRefus
         },
         mime_type: header.format.mime_type().to_owned(),
         byte_length: bytes.len() as u64,
-    })
+    }
 }
 
 /// Why a Prompt's Attachment bindings may not stand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BindingRefusal {
-    TooMany { count: usize },
+    TooMany {
+        count: usize,
+    },
     Invalid(String),
     Unknown(AttachmentId),
+    /// The bytes stored under an id it binds are past what an Attachment
+    /// may be: a Picture's, which may be larger (ADR-0088), bound as an
+    /// Attachment.
+    TooLarge {
+        byte_length: u64,
+    },
 }
 
 impl BindingRefusal {
@@ -129,6 +151,10 @@ impl BindingRefusal {
             Self::Unknown(id) => {
                 format!("Attachment {id} is not stored on this Server; attach it again")
             }
+            Self::TooLarge { byte_length } => UploadRefusal::TooLarge {
+                byte_length: Some(usize::try_from(*byte_length).unwrap_or(usize::MAX)),
+            }
+            .message(),
         }
     }
 }
@@ -220,6 +246,20 @@ impl AttachmentStore {
         })
     }
 
+    /// Stores a Picture's bytes once, as an Attachment's are, under the
+    /// descriptor [`describe_picture`] gave them, stamped as referenced now so
+    /// nothing reclaims them before the Session holding them joins them.
+    pub(crate) async fn keep_picture(
+        &self,
+        descriptor: AttachmentDescriptor,
+        bytes: Vec<u8>,
+    ) -> Result<(), StorageError> {
+        self.repository
+            .store_attachment(descriptor, bytes)
+            .await
+            .map(drop)
+    }
+
     /// An Attachment's bytes and the type they were sniffed as, where one is
     /// stored under that id.
     pub(crate) async fn fetch(
@@ -282,7 +322,8 @@ impl AttachmentStore {
     }
 
     /// Whether a Prompt's bindings may be admitted: sound against its text,
-    /// and each naming an Attachment this Server has stored. Reads only.
+    /// and each naming an Attachment this Server has stored, no larger than
+    /// an Attachment may be. Reads only.
     pub(crate) async fn check_prompt(
         &self,
         text: &str,
@@ -297,7 +338,7 @@ impl AttachmentStore {
             .stored_attachments(named(bindings))
             .await
             .map_err(PromptAttachmentError::Storage)?;
-        refuse_unknown(bindings, |id| stored.contains(id))
+        refuse_unknown_or_too_large(bindings, |id| stored.get(id).copied())
     }
 
     /// As [`Self::check_prompt`], stamping every Attachment the bindings name
@@ -318,8 +359,11 @@ impl AttachmentStore {
             .reference_attachments(named(bindings))
             .await
             .map_err(PromptAttachmentError::Storage)?;
-        refuse_unknown(bindings, |id| {
-            described.iter().any(|descriptor| &descriptor.id == id)
+        refuse_unknown_or_too_large(bindings, |id| {
+            described
+                .iter()
+                .find(|descriptor| &descriptor.id == id)
+                .map(|descriptor| descriptor.byte_length)
         })?;
         Ok(described)
     }
@@ -335,18 +379,29 @@ fn named(bindings: &[AttachmentBinding]) -> Vec<AttachmentId> {
         .collect()
 }
 
-/// Refuses the first binding naming an Attachment that is not `stored`.
-fn refuse_unknown(
+/// Refuses the first binding naming an Attachment that is not stored, as
+/// `stored_length` answers, and then the first naming one past what an
+/// Attachment may be.
+fn refuse_unknown_or_too_large(
     bindings: &[AttachmentBinding],
-    stored: impl Fn(&AttachmentId) -> bool,
+    stored_length: impl Fn(&AttachmentId) -> Option<u64>,
 ) -> Result<(), PromptAttachmentError> {
+    if let Some(unknown) = bindings
+        .iter()
+        .find(|binding| stored_length(&binding.attachment_id).is_none())
+    {
+        return Err(PromptAttachmentError::Refused(BindingRefusal::Unknown(
+            unknown.attachment_id.clone(),
+        )));
+    }
     match bindings
         .iter()
-        .find(|binding| !stored(&binding.attachment_id))
+        .filter_map(|binding| stored_length(&binding.attachment_id))
+        .find(|byte_length| *byte_length > MAX_ATTACHMENT_BYTES as u64)
     {
-        Some(unknown) => Err(PromptAttachmentError::Refused(BindingRefusal::Unknown(
-            unknown.attachment_id.clone(),
-        ))),
+        Some(byte_length) => Err(PromptAttachmentError::Refused(BindingRefusal::TooLarge {
+            byte_length,
+        })),
         None => Ok(()),
     }
 }
@@ -506,6 +561,53 @@ mod tests {
         assert_eq!(
             refusal.message(),
             "A Prompt may carry at most 10 Attachments, and this one carries 11"
+        );
+    }
+
+    /// A Picture may be larger than an Attachment, and is stored where an
+    /// Attachment is, under an id a Prompt could bind; a Prompt binding one
+    /// past an Attachment's size is refused as its upload would have been.
+    #[tokio::test]
+    async fn a_prompt_binding_bytes_past_an_attachments_size_is_refused_as_their_upload_would_be() {
+        let directory = tempfile::tempdir().expect("create data directory");
+        let repository = StorageRepository::open(directory.path())
+            .await
+            .expect("open repository");
+        let store = AttachmentStore::new(repository);
+        let mut bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        bytes.resize(6 * 1024 * 1024, 0);
+        let picture = describe_picture(&bytes).expect("a GIF of a Picture's size");
+        store
+            .keep_picture(picture.clone(), bytes)
+            .await
+            .expect("keep the Picture");
+        let text = "[Image 1]";
+        let bindings = [AttachmentBinding {
+            attachment_id: picture.id.clone(),
+            label: text.to_owned(),
+            span: TextSpan { start: 0, end: 9 },
+        }];
+        fn refused<T>(result: Result<T, PromptAttachmentError>) -> BindingRefusal {
+            match result {
+                Err(PromptAttachmentError::Refused(refusal)) => refusal,
+                Err(PromptAttachmentError::Storage(error)) => panic!("storage failed: {error}"),
+                Ok(_) => panic!("the Prompt was admitted"),
+            }
+        }
+        let checked = refused(store.check_prompt(text, &bindings).await);
+        assert_eq!(
+            checked,
+            BindingRefusal::TooLarge {
+                byte_length: 6 * 1024 * 1024
+            }
+        );
+        assert_eq!(
+            checked.message(),
+            "An image may be at most 5 MiB, and this one is 6 MiB"
+        );
+        assert_eq!(
+            refused(store.reference_prompt(text, &bindings).await),
+            checked
         );
     }
 

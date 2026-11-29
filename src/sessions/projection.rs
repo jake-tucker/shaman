@@ -173,6 +173,7 @@ impl SessionStoreState {
         }
         let update = record.commit(storage, revision, updated_at)?;
         let standing_inputs = record.summary.standing_inputs.clone();
+        self.follow_stopped_messages(session_id, &update.changes);
         // Whether this Session's own Interventions came or went, which its
         // entry in a subscribed tree says.
         let own_interventions_moved = previous_standing.pending_questionnaires

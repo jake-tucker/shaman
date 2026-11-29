@@ -17,7 +17,7 @@
 //! deleted.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::atomic::Ordering,
 };
 
@@ -173,21 +173,29 @@ impl StorageRepository {
         .await
     }
 
-    /// Which of the named Attachments are stored, without reading their
-    /// bytes.
+    /// Which of the named Attachments are stored, and how many bytes each
+    /// is, without reading their bytes.
     pub(crate) async fn stored_attachments(
         &self,
         ids: Vec<AttachmentId>,
-    ) -> Result<HashSet<AttachmentId>, StorageError> {
+    ) -> Result<HashMap<AttachmentId, u64>, StorageError> {
         let path = self.database_path.clone();
         on_blocking_task("find Attachments", move || {
             let mut connection = super::connect(&path)?;
             let stored = attachments::table
                 .filter(attachments::id.eq_any(ids.iter().map(AttachmentId::as_str)))
-                .select(attachments::id)
-                .load::<String>(&mut connection)
+                .select((attachments::id, attachments::byte_length))
+                .load::<(String, i64)>(&mut connection)
                 .map_err(|error| StorageError::Read(error.to_string()))?;
-            Ok(stored.into_iter().map(AttachmentId::new).collect())
+            Ok(stored
+                .into_iter()
+                .map(|(id, byte_length)| {
+                    (
+                        AttachmentId::new(id),
+                        u64::try_from(byte_length).unwrap_or(u64::MAX),
+                    )
+                })
+                .collect())
         })
         .await
     }
@@ -511,7 +519,9 @@ mod tests {
             repository
                 .stored_attachments(all())
                 .await
-                .expect("find Attachments"),
+                .expect("find Attachments")
+                .into_keys()
+                .collect::<HashSet<_>>(),
             HashSet::from([joined.clone(), young.clone()])
         );
 
@@ -528,7 +538,9 @@ mod tests {
             repository
                 .stored_attachments(all())
                 .await
-                .expect("find Attachments"),
+                .expect("find Attachments")
+                .into_keys()
+                .collect::<HashSet<_>>(),
             HashSet::from([joined.clone()]),
             "a joined Attachment stays however old"
         );

@@ -13,6 +13,7 @@ mod message_markdown;
 mod model_catalog;
 pub mod open_files;
 pub mod paths;
+mod pictures;
 pub mod pricing;
 mod process_tree;
 pub mod provider;

@@ -1,0 +1,146 @@
+[
+ {
+  "name": "design notes/login flow.png",
+  "named_as": "image"
+ },
+ {
+  "name": "design%20notes/monthly%20revenue.png",
+  "named_as": "image"
+ },
+ {
+  "name": "file:///tmp/acme/deps.png",
+  "named_as": "image"
+ },
+ {
+  "name": "file://localhost/tmp/acme/local.png",
+  "named_as": "image"
+ },
+ {
+  "name": "/private/tmp/acme/shot.png",
+  "named_as": "image"
+ },
+ {
+  "name": "docs/architecture.png",
+  "named_as": "image"
+ },
+ {
+  "name": "docs/reference.png",
+  "named_as": "image"
+ },
+ {
+  "name": "docs/a_b.png",
+  "named_as": "image"
+ },
+ {
+  "name": "https://example.com/web.png",
+  "named_as": "image"
+ },
+ {
+  "name": "data:image/png;base64,iVBORw0KGgo=",
+  "named_as": "image"
+ },
+ {
+  "name": "links/01.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/02.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/03.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/04.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/05.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/06.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/07.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/08.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/09.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/10.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/11.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/12.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/13.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/14.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/15.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/16.png",
+  "named_as": "link"
+ },
+ {
+  "name": "links/17.png",
+  "named_as": "link"
+ },
+ {
+  "name": "/Users/reader/acme/docs/revenue.png",
+  "named_as": "link"
+ },
+ {
+  "name": "docs/chart.png",
+  "named_as": "link"
+ },
+ {
+  "name": "exports/monthly_revenue.png",
+  "named_as": "code_span"
+ },
+ {
+  "name": "exports/padded.gif",
+  "named_as": "code_span"
+ },
+ {
+  "name": "open exports/q3.png",
+  "named_as": "code_span"
+ },
+ {
+  "name": "shots/Final.PNG",
+  "named_as": "code_span"
+ },
+ {
+  "name": "~/Pictures/team-photo.jpg",
+  "named_as": "code_span"
+ },
+ {
+  "name": "~reader/Pictures/team.jpg",
+  "named_as": "code_span"
+ },
+ {
+  "name": "revenue.png",
+  "named_as": "code_span"
+ }
+]

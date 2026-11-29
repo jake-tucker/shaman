@@ -15,6 +15,7 @@ mod file_change_diffs;
 mod hydration;
 mod icons;
 mod managed_client;
+mod message_pictures;
 mod model_catalog;
 mod model_shares;
 mod monitoring;

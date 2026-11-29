@@ -41,6 +41,7 @@ pub(crate) use eviction::{
 mod eviction_tests;
 mod file_diffs;
 mod hydration;
+mod message_pictures;
 mod outline;
 mod output;
 mod owed_output;
@@ -289,6 +290,9 @@ struct SessionStoreState {
     /// own that would begin a Turn, which skips a scheduled Compaction
     /// falling due then. Held in memory alone, as actors are.
     actors_owing_work: HashSet<SessionId>,
+    /// Where each Agent Message that stops being written goes to have its
+    /// pictures read (ADR-0086).
+    stopped_messages: message_pictures::StoppedMessages,
 }
 
 struct SessionRecord {
@@ -592,6 +596,7 @@ impl SessionStore {
             scheduled_compactions: Default::default(),
             scheduled_compaction_rules: None,
             actors_owing_work: Default::default(),
+            stopped_messages: Default::default(),
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be

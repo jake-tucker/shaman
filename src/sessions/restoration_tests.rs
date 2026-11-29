@@ -28,7 +28,7 @@ thread_local! {
     static WORK: Cell<usize> = const { Cell::new(0) };
 }
 
-fn turn(start: u64, end: Option<u64>, output: Option<u64>) -> Turn {
+pub(super) fn turn(start: u64, end: Option<u64>, output: Option<u64>) -> Turn {
     Turn {
         id: TurnId::new(),
         prompt_id: None,

@@ -138,12 +138,27 @@ fn attachment_not_found(attachment_id: &AttachmentId) -> Response {
 
 /// A Prompt whose Attachment bindings cannot stand, as the Session API
 /// refuses one: too many of them, a label its text does not carry where it is
-/// bound, or an Attachment this Server has not stored.
+/// bound, an Attachment this Server has not stored, or bytes past what an
+/// Attachment may be.
 pub(super) fn binding_refusal_response(refusal: &BindingRefusal) -> Response {
-    let code = match refusal {
-        BindingRefusal::TooMany { .. } => SessionErrorCode::TooManyAttachments,
-        BindingRefusal::Invalid(_) => SessionErrorCode::InvalidAttachmentBinding,
-        BindingRefusal::Unknown(_) => SessionErrorCode::AttachmentNotFound,
+    let (status, code) = match refusal {
+        BindingRefusal::TooMany { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            SessionErrorCode::TooManyAttachments,
+        ),
+        BindingRefusal::Invalid(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            SessionErrorCode::InvalidAttachmentBinding,
+        ),
+        BindingRefusal::Unknown(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            SessionErrorCode::AttachmentNotFound,
+        ),
+        // Answered as the upload of bytes past an Attachment's size is.
+        BindingRefusal::TooLarge { .. } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            SessionErrorCode::AttachmentTooLarge,
+        ),
     };
-    session_error_response(StatusCode::UNPROCESSABLE_ENTITY, code, refusal.message())
+    session_error_response(status, code, refusal.message())
 }

@@ -405,6 +405,10 @@ pub struct ServerTimings {
     /// sweeps of orphaned Attachments, since an upload alone never wakes the
     /// storage writer.
     pub attachment_sweep_interval: Duration,
+    /// How long one Agent Message's files are given together, as the
+    /// Message stops being written, to be read as its Pictures (ADR-0086).
+    /// An image not read by then could not be read.
+    pub message_picture_reading: Duration,
     /// How long the storage writer, holding a Session storage refused to
     /// save, waits before an idle tick tries it again.
     pub save_retry_interval: Duration,
@@ -487,6 +491,7 @@ impl Default for ServerTimings {
             workspace_clone_settle: Duration::from_secs(3),
             attachment_grace: crate::attachments::ATTACHMENT_GRACE,
             attachment_sweep_interval: crate::attachments::ATTACHMENT_SWEEP_INTERVAL,
+            message_picture_reading: crate::pictures::MESSAGE_PICTURE_READING,
             save_retry_interval: crate::storage::SAVE_RETRY_INTERVAL,
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
@@ -865,6 +870,13 @@ impl ServerTimings {
     /// deletion or the orphan sweep may reclaim it.
     pub fn with_attachment_grace(mut self, grace: Duration) -> Self {
         self.attachment_grace = grace;
+        self
+    }
+
+    /// Sets how long one Agent Message's files are given together to be read
+    /// as its Pictures.
+    pub fn with_message_picture_reading(mut self, within: Duration) -> Self {
+        self.message_picture_reading = within;
         self
     }
 
@@ -1848,6 +1860,14 @@ async fn start(
     )
     .with_settings(settings.subscribe())
     .with_sidekicks(sidekick_workspace.clone(), sidekick_acts);
+    // A Message a restart settled as it built the store is read too.
+    crate::pictures::MessagePictureReader::new(
+        sessions.clone(),
+        attachment_store.clone(),
+        config.home_dir(),
+        timings.message_picture_reading,
+    )
+    .spawn();
     operations::retire_landed_move_intents(&preparations, &sessions);
     let source_control = crate::source_control::SourceControlService::new(source_control)
         .with_sidekick_workspace(sidekick_workspace.clone())
