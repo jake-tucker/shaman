@@ -14,16 +14,28 @@
 //! moment it is admitted, while its send is out, and a report read before the answer that names
 //! the id is kept for the answer to find.
 //!
-//! Copilot reports what became of a message it accepted in one of three ways, each by the id: a
-//! `user.message` as a loop takes it up; a `session.warning` of type `policy_blocked`, written in
-//! place of any `user.message`, where a policy — a hook of the user's among them — blocked it; or
-//! a `session.error` naming it as the message whose request failed, which may come before any
-//! `user.message`. The SDK's own `send_and_wait` reads the same three. Each releases the steer.
+//! Copilot reports what became of a message it accepted in one of three ways, each by the id, and
+//! each releases the steer:
+//!
+//! - a `user.message` as a loop takes it up, which runs, and whose run's idle settles the Turn;
+//! - a `session.warning` of type `policy_blocked`, written in place of any `user.message` where a
+//!   policy — a hook of the user's among them — blocked it, which runs nothing, and after which
+//!   Copilot goes idle: that idle settles the Turn;
+//! - a `session.error` naming it as the message whose request failed, which may come before any
+//!   `user.message`: nothing shows an idle following it, so the Turn settles on it at once, on the
+//!   idle it held for that steer alone.
+//!
+//! The SDK's own `send_and_wait` reads the same three the same way: it takes the first two as the
+//! request starting and finishes on the `session.idle` after, and finishes at once on the error.
+//! A steer blocked after Copilot answered its send stands delivered in the Turn it joined, since
+//! that answer is what the Session was told (#902).
 //!
 //! A send Copilot answers with no id leaves nothing to wait on: no report could be told for it,
 //! and the Turn settles on its idle as it did before Copilot named its messages.
 //!
-//! An interrupt settles the Turn whatever steer is outstanding. A steer admitted before it whose
+//! An idle read once the reader's interrupt has sent its abort settles the Turn whatever steer is
+//! outstanding, and an abort that ends in no idle within the interrupt's bound leaves the
+//! interrupt to settle the Turn as interrupted. A steer admitted before it whose
 //! send reaches Copilot only after the abort is then run by Copilot with no Turn to show it in,
 //! and stands delivered in the interrupted Turn: Copilot's wire puts no order between a send and
 //! an abort, and a Prompt's own send has the same race.
