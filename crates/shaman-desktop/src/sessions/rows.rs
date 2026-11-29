@@ -1,0 +1,571 @@
+//! A row of the Sidebar, at each density `sidebar.rowDensity` chooses for an active one, and the slim line every
+//! settled one takes; the rule naming the settled shelf, the affordance closing it, and the card a one-line row shows
+//! while the pointer rests on it.
+//!
+//! - **Detailed**, three lines, as the TUI lays them: the Workspace and the right slot, then the Icon and Title with
+//!   the line to themselves, then the Checkout State.
+//! - **Balanced**, two lines: the Icon and Title, then the Workspace, the Checkout State and the right slot at the end.
+//! - **Compact**, one line: a mark for the Standing (a spinner while Working), the Icon, the Title, the Workspace where
+//!   the scope ranges past one, then a duration or an age; the card says the rest.
+//!
+//! Detailed and Balanced keep the Rail, and the Standing's word in its colour. The open Session's row is filled.
+//! `[unreadable]` follows a Title and is never cut: the Title is cut instead.
+
+use rune::{Align, Color, El, PointerPress, Side, Tx, col, el, row, text};
+use rune_kit::{Kit, Spinner};
+use shaman_client_model::checkouts_and_paths::{
+    CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading, workspace_name,
+};
+use shaman_client_model::listing::PresentedSession;
+use shaman_client_model::sidebar::SidebarListingScope;
+use shaman_client_model::sidebar::shelves::{
+    Settlement, ended_at, monitoring_since, working_since,
+};
+use shaman_client_model::sidebar::words::{
+    self, Feedback, Liveness, StandingSlot, standing_presentation,
+};
+use shaman_protocol::{SessionReference, SessionStanding, SidebarRowDensity};
+
+use super::{Entry, key_of, place, row_key, title};
+use crate::icons;
+use crate::window::Window;
+
+/// The width of an active row's Rail, in points.
+const RAIL: f32 = 3.0;
+
+/// The height of a slim row, a settled one's or a one-line active one's, in points.
+const SLIM: f32 = 28.0;
+
+/// The width of the card a one-line row shows beside it, in points.
+const CARD_WIDTH: f32 = 300.0;
+
+/// What every row of one frame is drawn against: the window, the density an active row takes, the moment ages are
+/// read at, the Session open and whether the scope ranges past one Workspace.
+pub(super) struct Drawing<'w> {
+    window: &'w Window,
+    density: SidebarRowDensity,
+    now: u64,
+    open: Option<&'w SessionReference>,
+    ranges_past_one: bool,
+}
+
+impl<'w> Drawing<'w> {
+    pub(super) fn of(window: &'w Window, settlement: Settlement) -> Drawing<'w> {
+        Drawing {
+            window,
+            density: window.model.settings().sidebar.row_density,
+            now: settlement.at().0,
+            open: window.model.open().route(),
+            ranges_past_one: !matches!(
+                window.model.sidebar().scope(),
+                SidebarListingScope::Workspace(_)
+            ),
+        }
+    }
+}
+
+/// What one row says, read once for whichever way it is laid out.
+struct Said {
+    reference: SessionReference,
+    key: String,
+    title: String,
+    icon: Option<char>,
+    unreadable: bool,
+    open: bool,
+    place: String,
+    workspace_icon: char,
+    checkout: Option<(Option<char>, String)>,
+    standing: Option<SessionStanding>,
+    slot: String,
+    updated_at: shaman_protocol::SessionTimestamp,
+}
+
+impl Said {
+    fn of(drawing: &Drawing<'_>, row: &PresentedSession<'_>, active: bool) -> Said {
+        let session = row.session();
+        let summary = session.readable();
+        let standing = active
+            .then(|| row.reading(drawing.open).standing())
+            .flatten();
+        let slot = if active {
+            words::active_slot(
+                standing,
+                Liveness {
+                    working_since: working_since(row),
+                    monitoring_since: monitoring_since(row),
+                },
+                session.updated_at(),
+                drawing.now,
+            )
+        } else {
+            words::compact_age(ended_at(session), drawing.now)
+        };
+        let mut checkout = summary
+            .and_then(|summary| summary.checkout_state.as_ref())
+            .and_then(CheckoutStateReading::of)
+            .map(|reading| {
+                let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
+                (reading.glyph(), label.text())
+            });
+        // Where a pending Move will take the Session once its Turn settles, as the TUI's row says beside it.
+        if let Some(destination) = summary.and_then(|summary| summary.session.pending_move.as_ref())
+        {
+            let bound_for = format!("→ {}", workspace_name(&destination.destination.path));
+            checkout = Some(match checkout {
+                Some((glyph, said)) => (glyph, format!("{said} {bound_for}")),
+                None => (None, bound_for),
+            });
+        }
+        Said {
+            reference: session.reference().clone(),
+            key: row_key(session),
+            title: title(session),
+            icon: session.icon().and_then(shaman_icons::glyph),
+            unreadable: summary.is_none(),
+            open: drawing.open.is_some_and(|open| row.stands_for(open)),
+            place: place(drawing.window, session),
+            workspace_icon: session
+                .workspace()
+                .and_then(|workspace| workspace.icon.as_deref())
+                .and_then(shaman_icons::glyph)
+                .unwrap_or(shaman_icons::FOLDER),
+            checkout,
+            standing,
+            slot,
+            updated_at: session.updated_at(),
+        }
+    }
+
+    /// The colour the Standing is drawn in, where there is one.
+    fn tone(&self, kit: &Kit) -> Option<Color> {
+        self.standing
+            .map(|standing| tone(standing_presentation(standing).feedback, kit))
+    }
+
+    /// What a screen reader is told of the row: its Title, then its Standing in words, or that it cannot be read.
+    fn spoken(&self, settled: bool) -> String {
+        let state = if self.unreadable {
+            Some("unreadable".to_owned())
+        } else if settled {
+            Some(words::SETTLED_DIVIDER.to_lowercase())
+        } else {
+            self.standing.map(|_| lowercase_first(&self.slot))
+        };
+        match state {
+            Some(state) => format!("{}, {state}", self.title),
+            None => self.title.clone(),
+        }
+    }
+}
+
+/// `said` with its first letter lower-cased, as it reads after a comma.
+fn lowercase_first(said: &str) -> String {
+    let mut chars = said.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
+}
+
+/// The colour a Standing's feedback is drawn in, from the kit's own roles.
+fn tone(feedback: Feedback, kit: &Kit) -> Color {
+    match feedback {
+        Feedback::Warning => kit.c.warning.icon,
+        Feedback::Info => kit.c.info.icon,
+        Feedback::Error => kit.c.danger.icon,
+        Feedback::Success => kit.c.success.icon,
+    }
+}
+
+/// A Session's Title, cut where it must be, and after it the marker no cut takes away.
+fn titled(said: &Said, style: rune::TextStyle, color: Color, kit: &Kit) -> El {
+    let mut line = row()
+        .key(format!("{}-name", said.key))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .child(
+            row().shrink().min_w(0.0).child(
+                text(said.title.clone())
+                    .key(format!("{}-title", said.key))
+                    .font(style)
+                    .color(color)
+                    .truncate(),
+            ),
+        );
+    if said.unreadable {
+        line = line.child(
+            text(words::UNREADABLE_MARKER)
+                .key(format!("{}-unreadable", said.key))
+                .font(style)
+                .color(kit.c.text_faint),
+        );
+    }
+    line
+}
+
+/// The Icon a row draws beside its Title, in a slot of its own whether or not it has one, so Titles line up.
+fn icon_slot(said: &Said, size: f32, color: Color) -> El {
+    let slot = row().w(size + 2.0).justify_center();
+    match said.icon {
+        Some(icon) => slot.child(icons::glyph(icon, size, color)),
+        None => slot,
+    }
+}
+
+/// Where the Session works: the Workspace's glyph and name.
+fn placed(said: &Said, kit: &Kit) -> El {
+    row()
+        .key(format!("{}-place", said.key))
+        .gap(5.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .child(icons::glyph(said.workspace_icon, 11.0, kit.c.icon_muted))
+        .child(
+            text(said.place.clone())
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate(),
+        )
+}
+
+/// The Checkout State, led by the glyph for what HEAD stands on; a directory outside source control keeps the line
+/// blank, as the TUI does.
+fn checked_out(said: &Said, kit: &Kit) -> El {
+    let line = row()
+        .key(format!("{}-checkout", said.key))
+        .gap(4.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .h(15.0);
+    match &said.checkout {
+        Some((glyph, state)) => line
+            .children(glyph.map(|glyph| icons::glyph(glyph, 11.0, kit.c.icon_faint)))
+            .child(
+                text(state.clone())
+                    .font(kit.ty.small)
+                    .color(kit.c.text_faint)
+                    .truncate(),
+            ),
+        None => line,
+    }
+}
+
+/// The right slot: the Standing's word in its colour, or how long ago the Session moved.
+fn slotted(said: &Said, kit: &Kit) -> El {
+    text(said.slot.clone())
+        .key(format!("{}-slot", said.key))
+        .font(kit.ty.small)
+        .color(said.tone(kit).unwrap_or(kit.c.text_faint))
+}
+
+/// An active row, laid out as `sidebar.rowDensity` says.
+pub(super) fn active(drawing: &Drawing<'_>, row: &PresentedSession<'_>, kit: &Kit) -> El {
+    let said = Said::of(drawing, row, true);
+    match drawing.density {
+        SidebarRowDensity::Detailed => detailed(&said, kit),
+        SidebarRowDensity::Balanced => balanced(&said, kit),
+        SidebarRowDensity::Compact => compact(drawing, &said, kit),
+    }
+}
+
+/// Three lines behind the Rail: the Workspace and the right slot, the Icon and Title, the Checkout State.
+fn detailed(said: &Said, kit: &Kit) -> El {
+    let first = row()
+        .gap(8.0)
+        .center_y()
+        .child(row().grow(1.0).min_w(0.0).child(placed(said, kit)))
+        .child(slotted(said, kit));
+    let second = row()
+        .gap(6.0)
+        .center_y()
+        .child(icon_slot(said, 14.0, kit.c.icon_base))
+        .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
+    railed(
+        said,
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(first)
+            .child(second)
+            .child(checked_out(said, kit)),
+        kit,
+    )
+}
+
+/// Two lines behind the Rail: the Icon and Title, then the Workspace, the Checkout State and the right slot.
+fn balanced(said: &Said, kit: &Kit) -> El {
+    let top = row()
+        .gap(6.0)
+        .center_y()
+        .child(icon_slot(said, 14.0, kit.c.icon_base))
+        .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
+    let place = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(placed(said, kit))
+        .children(said.checkout.is_some().then(|| checked_out(said, kit)));
+    let under = row()
+        .gap(8.0)
+        .center_y()
+        .pl(22.0)
+        .child(place)
+        .child(slotted(said, kit));
+    railed(
+        said,
+        col().grow(1.0).min_w(0.0).gap(3.0).child(top).child(under),
+        kit,
+    )
+}
+
+/// A row of lines beside the Rail, which stands in the Standing's colour, or in none.
+fn railed(said: &Said, lines: El, kit: &Kit) -> El {
+    let rail = el()
+        .key(format!("{}-rail", said.key))
+        .w(RAIL)
+        .self_stretch()
+        .radius(RAIL / 2.0)
+        .fill(said.tone(kit).unwrap_or(kit.c.bg_base.alpha(0.0)))
+        .a11y_hidden();
+    let built = row()
+        .w_full()
+        .gap(8.0)
+        .py(6.0)
+        .pl(2.0)
+        .pr(8.0)
+        .radius(kit.radius.md)
+        .child(rail)
+        .child(lines);
+    pressed(said, built, false, kit)
+}
+
+/// One line: the Standing's mark, the Icon, the Title, the Workspace where the scope ranges past one, then a duration
+/// or an age. Resting the pointer on it shows its card.
+fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
+    let mark = match (said.standing, said.tone(kit)) {
+        (Some(SessionStanding::Working), Some(color)) => {
+            Spinner::new().size(12.0).color(color).build(kit)
+        }
+        (_, Some(color)) => el().size(8.0, 8.0).radius(4.0).fill(color),
+        _ => el(),
+    };
+    let live = said.standing.is_some_and(|standing| {
+        matches!(
+            standing_presentation(standing).slot,
+            StandingSlot::WorkingDuration | StandingSlot::MonitoringDuration
+        )
+    });
+    // The duration a live row counts, without the word the card says; otherwise the age.
+    let after = if live {
+        text(
+            said.slot
+                .split_once(' ')
+                .map_or(said.slot.as_str(), |(_, duration)| duration)
+                .to_owned(),
+        )
+        .color(said.tone(kit).unwrap_or(kit.c.text_faint))
+    } else {
+        text(words::compact_age(said.updated_at, drawing.now)).color(kit.c.text_faint)
+    };
+    let title_color = if said.unreadable {
+        kit.c.text_muted
+    } else {
+        kit.c.text_base
+    };
+    let mut built = row()
+        .w_full()
+        .h(SLIM)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .child(
+            row()
+                .key(format!("{}-mark", said.key))
+                .w(14.0)
+                .justify_center()
+                .a11y_hidden()
+                .child(mark),
+        )
+        .child(icon_slot(said, 13.0, kit.c.icon_base))
+        .child(titled(said, kit.ty.ui, title_color, kit));
+    if drawing.ranges_past_one {
+        built = built.child(
+            text(said.place.clone())
+                .key(format!("{}-place", said.key))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
+    }
+    built = built.child(after.key(format!("{}-slot", said.key)).font(kit.ty.small));
+    let reference = said.reference.clone();
+    pressed(said, built, false, kit).on_hover_change(
+        move |window: &mut Window, over: bool, _: &mut Tx| {
+            let resting = &mut window.sidebar.resting_on;
+            if over {
+                *resting = Some(reference.clone());
+            } else if resting.as_ref() == Some(&reference) {
+                *resting = None;
+            }
+        },
+    )
+}
+
+/// A settled row: one slim line, with no Rail, at every density.
+pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &Kit) -> El {
+    let said = Said::of(drawing, row_, false);
+    let built = row()
+        .w_full()
+        .h(SLIM)
+        .pl(13.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .child(icon_slot(&said, 13.0, kit.c.icon_faint))
+        .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit))
+        .child(slotted(&said, kit));
+    pressed(&said, built, true, kit)
+}
+
+/// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read, named
+/// for a screen reader with its Standing, opening its Session on a press and its menu on a secondary press. A row the
+/// Client could not read opens nothing.
+fn pressed(said: &Said, built: El, settled: bool, kit: &Kit) -> El {
+    let mut built = built.key(said.key.clone()).label(said.spoken(settled));
+    if said.open {
+        built = built.fill(kit.c.layer_03);
+    }
+    if said.unreadable {
+        return built.role("listitem").opacity(0.6);
+    }
+    let opens = said.reference.clone();
+    let menu = said.reference.clone();
+    kit.interactive(built)
+        .role("button")
+        .on_press(move |window: &mut Window| window.open_session(opens.clone()))
+        // Opening it leaves the keys in the composer.
+        .preserve_focus_on_press(true)
+        .on_secondary_press(
+            move |window: &mut Window, press: PointerPress, _: &mut Tx| {
+                window.open_row_menu(menu.clone(), press);
+            },
+        )
+}
+
+/// The rule that closes the active rows and names the shelf beneath it.
+pub(super) fn divider(kit: &Kit) -> El {
+    row()
+        .key("settled-divider")
+        .w_full()
+        .pl(13.0)
+        .pr(8.0)
+        .pt(10.0)
+        .pb(4.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(words::SETTLED_DIVIDER)
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        )
+        .child(el().grow(1.0).h(1.0).fill(kit.c.border_base).a11y_hidden())
+}
+
+/// The affordance closing a settled shelf with more under it, bringing up `count` more.
+pub(super) fn show_more(count: usize, kit: &Kit) -> El {
+    let said = words::show_more(count);
+    kit.interactive(
+        row()
+            .key("show-more")
+            .w_full()
+            .h(26.0)
+            .pl(13.0)
+            .center_y()
+            .radius(kit.radius.md)
+            .child(
+                text(said.clone())
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            ),
+    )
+    .role("button")
+    .label(said)
+    .on_press(|window: &mut Window| window.show_more_settled())
+}
+
+/// The card a one-line active row shows beside it while the pointer rests on it: the whole Title, the Standing's word,
+/// the Workspace, the Checkout State and when the Session last moved. None at any other density, or where the row the
+/// pointer rested on has left the list.
+pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Option<El> {
+    if drawing.density != SidebarRowDensity::Compact {
+        return None;
+    }
+    let resting = drawing.window.sidebar.resting_on.as_ref()?;
+    let resting_row = body.iter().find_map(|entry| match entry {
+        Entry::Active(row) if row.reference() == resting => Some(row),
+        _ => None,
+    })?;
+    let said = Said::of(drawing, resting_row, true);
+    let c = &kit.c;
+    let mut title = row()
+        .gap(8.0)
+        .child(icon_slot(&said, 15.0, c.icon_base))
+        .child(
+            row().grow(1.0).min_w(0.0).child(
+                text(said.title.clone())
+                    .key("session-card-title")
+                    .font(kit.ty.ui_medium)
+                    .color(c.text_base)
+                    .wrap(),
+            ),
+        );
+    if said.unreadable {
+        title = title.child(
+            text(words::UNREADABLE_MARKER)
+                .font(kit.ty.ui_medium)
+                .color(c.text_faint),
+        );
+    }
+    let mut card = col()
+        .key("session-card")
+        .w(CARD_WIDTH)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(kit.radius.lg)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .shadow(8.0, 24.0, c.scrim)
+        .anchored(key_of(&said.reference), Side::Right, Align::Start, 10.0)
+        .child(title);
+    if let Some(standing) = said.standing {
+        card = card.child(
+            text(words::standing_word(standing))
+                .key("session-card-standing")
+                .font(kit.ty.small_medium)
+                .color(said.tone(kit).unwrap_or(c.text_muted)),
+        );
+    }
+    card = card.child(
+        text(said.place.clone())
+            .key("session-card-place")
+            .font(kit.ty.small)
+            .color(c.text_muted),
+    );
+    if said.checkout.is_some() {
+        card = card.child(checked_out(&said, kit).key("session-card-checkout"));
+    }
+    Some(
+        card.child(
+            text(words::last_moved(said.updated_at, drawing.now))
+                .key("session-card-moved")
+                .font(kit.ty.small)
+                .color(c.text_faint),
+        ),
+    )
+}

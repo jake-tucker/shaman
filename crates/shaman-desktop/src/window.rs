@@ -77,6 +77,10 @@ pub(crate) struct Window {
     pub(crate) composing: Option<DraftKey>,
     /// An interrupt armed, as the window times its lapse on the frame clock.
     pub(crate) armed: Option<crate::composer::Armed>,
+    /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
+    pub(crate) sidebar: sessions::Sidebar,
+    /// Whether the window's title has been set to name its Channel.
+    pub(crate) titled: bool,
 }
 
 impl Window {
@@ -125,6 +129,8 @@ impl Window {
             composer: TextEdit::new(""),
             composing: None,
             armed: None,
+            sidebar: sessions::Sidebar::default(),
+            titled: false,
         }
     }
 
@@ -171,13 +177,19 @@ pub(crate) fn app(window: Window) -> App<Window> {
     }
 }
 
-/// What the window does at the start of every frame, and again after any handler that changed its state: takes note of
-/// what the reader did to the panes, lets an interrupt armed too long ago lapse, then waits on what a whole-window
-/// state waits on.
+/// What the window does at the start of every frame, and again after any handler that changed its state: names its
+/// Channel in its title once, takes note of what the reader did to the panes, lets an interrupt armed too long ago
+/// lapse, draws the Sidebar again where its live work's durations have moved, then waits on what a whole-window state
+/// waits on.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    if !window.titled {
+        tx.set_title(sessions::window_title(&window.channel));
+        window.titled = true;
+    }
     window.panes.settle();
     let lapsed = crate::composer::poll(window, clock, tx);
-    whole_window::poll(window, clock, tx) || lapsed
+    let ticked = sessions::poll(window, clock, tx);
+    whole_window::poll(window, clock, tx) || lapsed || ticked
 }
 
 /// The scenes a debug or test build pictures and tests the window in; a release build holds none.
@@ -218,13 +230,17 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             .child(whole_window::view(window, state, kit)),
         ServerStanding::Attached => {
             let version = styles_version(window.theme, form);
-            root.child(panes(
+            // What stands over the panes: the Sidebar's card and menus.
+            let mut layer = Vec::new();
+            let panes = panes(
                 window,
                 &styles,
                 controls,
                 version,
                 cx.is_reduced_motion(),
-            ))
+                &mut layer,
+            );
+            rune_kit::root(root.child(panes), layer)
         }
     }
 }
@@ -263,6 +279,7 @@ fn panes(
     controls: Controls,
     version: u64,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
     let main = row()
@@ -275,7 +292,7 @@ fn panes(
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
-            sessions::view(window, kit),
+            sessions::view(window, kit, layer),
         )
         .inspector(
             &window.panes.aside,

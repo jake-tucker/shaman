@@ -1,23 +1,83 @@
-//! The list of this machine's Sessions, as the Sidebar's listing the model holds them: a row each, keyed by its
-//! Session, which opens that Session, standing in the Sidebar's pane (`src/layout.rs`). It is plain: how the Sidebar is
-//! drawn, its shelves, its densities and its scope, comes with the Sidebar's own issue, which takes this listing as it
-//! stands.
+//! The Sidebar: the column listing Sessions in the Sidebar's pane (`src/layout.rs`), as the TUI's Sidebar has it,
+//! drawn for a window. At its head a search box by Title, and under it the selector naming what the Sidebar answers
+//! for, with the new-Session affordance beside it ([`head`]); then the active rows, laid out as `sidebar.rowDensity`
+//! says ([`rows`]), and under a divider the settled shelf, open on its first rows and ending in "Show N more"; a card
+//! beside a one-line row the pointer rests on, and the menu a secondary press opens ([`menu`]); and at its foot the
+//! strip naming the Channel where that is not the release one ([`foot`]).
+//!
+//! What is listed, on which shelf, in what order and in which words is the model's (`shaman-client-model`'s
+//! `sidebar`, its `shelves` and `words`), which the TUI reads too. What the window holds of its own is here,
+//! [`Sidebar`]: what the reader has typed into the search box, how much of the settled shelf is on show, which row the
+//! pointer rests on and the menu open on a row.
 
-use std::borrow::Cow;
-use std::rc::Rc;
+use std::path::Path;
+use std::time::Duration;
 
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, text};
 use rune_kit::Kit;
-use shaman_client_model::listing::ListedSession;
+use shaman_client_model::listing::{ListedSession, PresentedSession};
+use shaman_client_model::sidebar::shelves::{
+    SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, monitoring_since, title_carries,
+    working_since,
+};
+use shaman_client_model::sidebar::{SidebarListingScope, words};
 use shaman_protocol::{SessionListItem, SessionReference};
 
+use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
-/// A row's height before it is measured, in points.
-const ROW_ESTIMATE: f32 = 36.0;
+mod foot;
+mod head;
+mod menu;
+mod rows;
+#[cfg(test)]
+mod tests;
 
-/// What the list says when the listing holds no Session.
-pub(crate) const NO_SESSIONS: &str = "No sessions yet";
+pub(crate) use foot::window_title;
+
+/// What the window holds of its Sidebar beside what the model lists: the reader's look at it.
+#[derive(Clone, Debug)]
+pub(crate) struct Sidebar {
+    /// What the reader has typed into the search box. While it says anything both shelves stand down and the Sidebar
+    /// answers with the Sessions whose Titles carry it.
+    pub(crate) search: TextEdit,
+    /// Whether the selector's menu stands open.
+    pub(crate) choosing_scope: bool,
+    /// How many of the settled shelf's rows are on show.
+    pub(crate) settled_on_show: usize,
+    /// The one-line row the pointer rests on, whose card stands beside it.
+    pub(crate) resting_on: Option<SessionReference>,
+    /// The menu a secondary press opened on a row, where one stands.
+    pub(crate) menu: Option<RowMenu>,
+    /// When, on the clock Rune polls with, the Sidebar was last drawn again for the live work it lists, while it lists
+    /// any.
+    pub(crate) ticked_at: Option<f64>,
+    /// How many times it has been.
+    pub(crate) ticks: u64,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Sidebar {
+            search: TextEdit::new(""),
+            choosing_scope: false,
+            settled_on_show: SETTLED_SHELF_OPENING,
+            resting_on: None,
+            menu: None,
+            ticked_at: None,
+            ticks: 0,
+        }
+    }
+}
+
+/// The menu a secondary press opened on a row: the Session it was opened on, held by identity so a listing moving
+/// behind it cannot retarget what it does, whether that Session stood settled, and where the press fell.
+#[derive(Clone, Debug)]
+pub(crate) struct RowMenu {
+    pub(crate) session: SessionReference,
+    pub(crate) settled: bool,
+    pub(crate) at: (f32, f32),
+}
 
 /// The key of the row that opens `session`.
 pub(crate) fn row_key(session: &ListedSession) -> String {
@@ -43,88 +103,240 @@ pub(crate) fn title(session: &ListedSession) -> String {
     }
 }
 
-/// The list: this machine's Sessions as the listing holds them, each row its own, built only where it is in view.
-pub(crate) fn view(window: &Window, kit: &Kit) -> El {
-    let listing = window.model.sidebar().listing();
-    let count = listing.sessions().len();
-    let mut list = col().key("sessions").w_full().h_full();
-    if let Some(error) = listing.error() {
+/// One entry of the Sidebar's body, top to bottom.
+pub(crate) enum Entry<'a> {
+    /// A Session still active, drawn at the row density the Settings choose.
+    Active(PresentedSession<'a>),
+    /// The rule closing the active rows and opening the settled shelf, which stands only where something is settled.
+    Divider,
+    /// A Session set aside, drawn slim.
+    Settled(PresentedSession<'a>),
+    /// The affordance closing a settled shelf with more under it, and how many rows it brings up.
+    ShowMore(usize),
+}
+
+/// The Sidebar's body as the window stands: the active rows, then the divider, as much of the settled shelf as is on
+/// show and the affordance bringing up more; or, while the reader searches, the rows whose Titles carry the search, as
+/// one flat list keeping each row's shelf and the order the shelves would draw them in.
+pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
+    let listed = window.model.sidebar();
+    let query = window.sidebar.search.text.trim();
+    let active = listed.active(settlement);
+    let settled = listed.settled(settlement);
+    if !query.is_empty() {
+        let carries = |row: &PresentedSession<'_>| title_carries(query, row.session().title());
+        return active
+            .into_iter()
+            .filter(carries)
+            .map(Entry::Active)
+            .chain(settled.into_iter().filter(carries).map(Entry::Settled))
+            .collect();
+    }
+    let mut body = active.into_iter().map(Entry::Active).collect::<Vec<_>>();
+    if settled.is_empty() {
+        return body;
+    }
+    let hidden = settled.len().saturating_sub(window.sidebar.settled_on_show);
+    body.push(Entry::Divider);
+    body.extend(
+        settled
+            .into_iter()
+            .take(window.sidebar.settled_on_show)
+            .map(Entry::Settled),
+    );
+    if hidden > 0 {
+        body.push(Entry::ShowMore(hidden.min(SETTLED_SHELF_BATCH)));
+    }
+    body
+}
+
+/// What the Sidebar says in place of a list there is nothing to draw, as the TUI's says it; none where the listing's
+/// error stands in its place.
+fn empty_reading(window: &Window) -> Option<&'static str> {
+    let listed = window.model.sidebar();
+    if listed.is_loading() {
+        return Some(words::LOADING);
+    }
+    if listed.listing().error().is_some() {
+        return None;
+    }
+    Some(
+        match (
+            window.sidebar.search.text.trim().is_empty(),
+            listed.is_narrowed(),
+        ) {
+            (false, _) => words::NO_MATCH,
+            (true, true) => words::NONE_IN_WORKSPACE,
+            (true, false) => words::NONE_YET,
+        },
+    )
+}
+
+/// The Sidebar: its head, the list beneath it and the strip at its foot. What stands over the window, the card beside
+/// a row and the menus, goes on `layer`.
+pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let settlement = Settlement::now(window.model.settings().sidebar.auto_settle);
+    let body = body(window, settlement);
+    let mut list = col().key("session-rows").w_full().px(6.0).pb(8.0).gap(1.0);
+    if let Some(error) = window.model.sidebar().listing().error() {
         list = list.child(
             text(error.to_owned())
                 .key("sessions-error")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap()
-                .padding(12.0),
+                .padding(8.0),
         );
-    } else if count == 0 && !listing.is_loading() {
-        list = list.child(
-            text(NO_SESSIONS)
+    }
+    if body.is_empty() {
+        list = list.children(empty_reading(window).map(|reading| {
+            text(reading)
                 .key("sessions-empty")
                 .font(kit.ty.small)
                 .color(kit.c.text_faint)
-                .padding(12.0),
-        );
+                .padding(8.0)
+        }));
     }
-    let kit = Rc::new(kit.clone());
-    let rows = col()
-        .key("session-rows")
+    let drawing = rows::Drawing::of(window, settlement);
+    for entry in &body {
+        list = list.child(match entry {
+            Entry::Active(row) => rows::active(&drawing, row, kit),
+            Entry::Divider => rows::divider(kit),
+            Entry::Settled(row) => rows::settled(&drawing, row, kit),
+            Entry::ShowMore(count) => rows::show_more(*count, kit),
+        });
+    }
+    if let Some(card) = rows::card(&drawing, &body, kit) {
+        layer.push(card);
+    }
+    let scrolled = col()
+        .key("session-list")
         .w_full()
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            count,
-            ROW_ESTIMATE,
-            |window: &Window, at| {
-                let sessions = window.model.sidebar().listing().sessions();
-                Cow::Owned(sessions.get(at).map(row_key).unwrap_or_default())
-            },
-            move |window: &Window, at| {
-                let sessions = window.model.sidebar().listing().sessions();
-                sessions
-                    .get(at)
-                    .map_or_else(el, |session| session_row(window, session, &kit))
-            },
-        );
-    list.child(
-        col()
-            .key("session-list")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(rows),
-    )
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+    col()
+        .key("sessions")
+        .w_full()
+        .h_full()
+        .child(head::view(window, kit, layer))
+        .child(menu::rows(window, scrolled, kit, layer))
+        .child(foot::view(window, kit))
 }
 
-/// One Session's row, which opens it; the Session the main view has open stands out.
-fn session_row(window: &Window, session: &ListedSession, kit: &Kit) -> El {
-    let reference = session.reference().clone();
-    let open = window.model.open().route() == Some(&reference);
-    let title = title(session);
-    let mut row = row()
-        .key(row_key(session))
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .role("button")
-        .label(title.clone())
-        .on_press(move |window: &mut Window| window.open_session(reference.clone()))
-        // Opening it leaves the keys in the composer.
-        .preserve_focus_on_press(true)
-        .child(
-            text(title)
-                .font(kit.ty.body)
-                .color(if open {
-                    kit.c.text_base
-                } else {
-                    kit.c.text_muted
-                })
-                .truncate()
-                .min_w(0.0),
-        );
-    if open {
-        row = row.fill(kit.c.layer_03);
+/// The name a row gives the place a Session works: its Workspace, preceded by its Remote where its Origin is one.
+pub(crate) fn place(window: &Window, session: &ListedSession) -> String {
+    let origin = &session.reference().origin;
+    let workspace = session.workspace().map(|workspace| {
+        window
+            .model
+            .checkouts_and_paths()
+            .workspace_name(origin, &workspace.path)
+    });
+    match (origin.remote_name(), workspace) {
+        (Some(remote), Some(workspace)) => format!("{remote} › {workspace}"),
+        (Some(remote), None) => remote.to_owned(),
+        (None, workspace) => workspace.unwrap_or_default(),
     }
-    row
+}
+
+/// What the selector calls `scope`, naming each Workspace as a row names it.
+pub(crate) fn scope_label(window: &Window, scope: &SidebarListingScope) -> String {
+    let origin = window.model.sidebar().listing().outlook().clone();
+    scope.label(&|path: &Path| {
+        window
+            .model
+            .checkouts_and_paths()
+            .workspace_name(&origin, path)
+    })
+}
+
+/// Draws the Sidebar again each `Timings::live_work_tick` while it lists work going on, a Session Working or Monitoring,
+/// so the durations its rows count move; true when it is time to. A Sidebar listing none asks for nothing.
+pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    let attached = matches!(window.server, ServerStanding::Attached);
+    if !attached || !lists_live_work(window) {
+        window.sidebar.ticked_at = None;
+        return false;
+    }
+    let tick = window.timings.live_work_tick.as_secs_f64();
+    let since = *window.sidebar.ticked_at.get_or_insert(clock);
+    let waited = clock - since;
+    if waited >= tick {
+        window.sidebar.ticked_at = Some(clock);
+        window.sidebar.ticks += 1;
+        tx.wake_after(window.timings.live_work_tick);
+        return true;
+    }
+    tx.wake_after(Duration::from_secs_f64(tick - waited));
+    false
+}
+
+/// Whether an active row in scope counts how long its Session has been Working or Monitoring.
+fn lists_live_work(window: &Window) -> bool {
+    let settlement = Settlement::now(window.model.settings().sidebar.auto_settle);
+    window
+        .model
+        .sidebar()
+        .active(settlement)
+        .iter()
+        .any(|row| working_since(row).is_some() || monitoring_since(row).is_some())
+}
+
+impl Window {
+    /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
+    /// how deep a reader walked into one Workspace's history says nothing about another's. Entering Everywhere lists
+    /// every Origin it ranges over afresh; any narrower scope draws from the listing already held.
+    pub(crate) fn choose_scope(&mut self, scope: SidebarListingScope) {
+        self.sidebar.choosing_scope = false;
+        let sidebar = self.model.sidebar_mut();
+        let entering_everywhere = scope == SidebarListingScope::Everywhere
+            && *sidebar.scope() != SidebarListingScope::Everywhere;
+        if !sidebar.choose_scope(scope) {
+            return;
+        }
+        self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+        if entering_everywhere {
+            self.model.sidebar_mut().ask_for_sessions();
+            let asks = self.listing_asks();
+            self.reply(asks);
+        }
+    }
+
+    /// Brings up the next of the settled shelf, as "Show N more" asks.
+    pub(crate) fn show_more_settled(&mut self) {
+        self.sidebar.settled_on_show = self
+            .sidebar
+            .settled_on_show
+            .saturating_add(SETTLED_SHELF_BATCH);
+    }
+
+    /// Opens the menu a secondary press asks for on `session`'s row, at `press`. A row the Client could not read offers
+    /// nothing yet, so none opens on it.
+    pub(crate) fn open_row_menu(&mut self, session: SessionReference, press: PointerPress) {
+        let Some(listed) = self.model.sidebar().listed_session(&session) else {
+            return;
+        };
+        if listed.readable().is_none() {
+            return;
+        }
+        let settlement = Settlement::now(self.model.settings().sidebar.auto_settle);
+        // The shelf item acts on the row's own Session, as the TUI's does.
+        let settled = settlement.settles(listed);
+        self.sidebar.menu = Some(RowMenu {
+            session,
+            settled,
+            at: (press.x, press.y),
+        });
+    }
+
+    /// Sets `session` aside on the settled shelf, or brings it back among the active where `settled` is false, as its
+    /// row's menu asks. The row moves as the Server's Session catalog says it has.
+    pub(crate) fn settle_session(&mut self, session: SessionReference, settled: bool) {
+        self.sidebar.menu = None;
+        self.apply_and_reply(shaman_client_model::entrance::ClientEvent::Reader(
+            shaman_client_model::entrance::ReaderAct::Settle { session, settled },
+        ));
+    }
 }

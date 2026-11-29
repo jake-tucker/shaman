@@ -8,7 +8,10 @@ use std::path::PathBuf;
 
 use shaman_client_model::entrance::ClientEvent;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
-use shaman_protocol::{AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SidebarVisibility};
+use shaman_protocol::{
+    AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SessionReference, SessionStanding,
+    SidebarRowDensity, SidebarVisibility,
+};
 
 use crate::fixtures;
 use crate::lasting::DoesNotLast;
@@ -71,6 +74,31 @@ pub(crate) const SCENES: &[Scene] = &[
     ("sessions", |w| {
         attached(w, Platform::current());
         listed(w);
+    }),
+    // The Sidebar at each row density, listing Sessions in each Standing, one unreadable, and a settled shelf longer
+    // than it opens on; the first open.
+    ("sidebar-detailed", |w| {
+        sidebar(w, SidebarRowDensity::Detailed);
+    }),
+    ("sidebar-balanced", |w| {
+        sidebar(w, SidebarRowDensity::Balanced);
+    }),
+    ("sidebar-compact", |w| {
+        sidebar(w, SidebarRowDensity::Compact);
+    }),
+    // One line a row, the pointer resting on the second, whose card stands beside it.
+    ("sidebar-card", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Compact);
+        w.sidebar.resting_on = Some(rows[1].clone());
+    }),
+    // The menu a secondary press opened on the second row.
+    ("sidebar-menu", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Detailed);
+        w.sidebar.menu = Some(crate::sessions::RowMenu {
+            session: rows[1].clone(),
+            settled: false,
+            at: (140.0, 220.0),
+        });
     }),
     // A Session open, a Turn of it streaming in at the foot.
     ("transcript", |w| {
@@ -262,6 +290,76 @@ fn listed(window: &mut Window) -> shaman_protocol::Session {
             .collect(),
     );
     sessions[0].clone()
+}
+
+/// The Sessions a Sidebar scene lists among the active: each Title, and the Standing it stands in.
+pub(crate) const SIDEBAR_ACTIVE: [(&str, Option<SessionStanding>); 5] = [
+    (
+        "Draw the Sidebar at three densities",
+        Some(SessionStanding::Working),
+    ),
+    (
+        "Migrate relay storage to SQLite",
+        Some(SessionStanding::NeedsIntervention),
+    ),
+    (
+        "Chase the flaky pairing test",
+        Some(SessionStanding::Failed),
+    ),
+    (
+        "Watch CI on the release branch",
+        Some(SessionStanding::Monitoring),
+    ),
+    ("Port the keymap to chords", None),
+];
+
+/// How many Sessions a Sidebar scene's settled shelf holds: more than the shelf opens on.
+pub(crate) const SIDEBAR_SETTLED: usize = 14;
+
+/// Attached, with `density` the row density its Settings choose, listing [`SIDEBAR_ACTIVE`], a Session it cannot read
+/// and [`SIDEBAR_SETTLED`] set aside, and the first open. Answers the active rows' Sessions, the unreadable one last.
+fn sidebar(window: &mut Window, density: SidebarRowDensity) -> Vec<SessionReference> {
+    window.platform = Platform::current();
+    window.server = ServerStanding::Attached;
+    let _ = window.model.apply(fixtures::settings_event(|settings| {
+        settings.sidebar.row_density = density;
+    }));
+    let sessions = (0..SIDEBAR_ACTIVE.len() + 1 + SIDEBAR_SETTLED)
+        .map(|_| fixtures::session())
+        .collect::<Vec<_>>();
+    let mut items = Vec::new();
+    for (at, (session, (title, standing))) in sessions.iter().zip(SIDEBAR_ACTIVE).enumerate() {
+        let mut item =
+            fixtures::on_branch(fixtures::listed(session, title), &format!("branch-{at}"));
+        // Newest created first: the first is the newest.
+        fixtures::summary_of(&mut item).created_at =
+            fixtures::ago((at as u64 + 1) * fixtures::MINUTE * 10);
+        if let Some(standing) = standing {
+            item = fixtures::standing(item, standing);
+        }
+        items.push(item);
+    }
+    let unreadable = &sessions[SIDEBAR_ACTIVE.len()];
+    items.push(fixtures::unreadable(
+        unreadable,
+        "Thread from an older Shaman that cannot be read",
+    ));
+    for (day, session) in sessions[SIDEBAR_ACTIVE.len() + 1..].iter().enumerate() {
+        let title = format!("Settled work {}", day + 1);
+        items.push(fixtures::set_aside(
+            fixtures::listed(session, &title),
+            day as u64 + 1,
+        ));
+    }
+    fixtures::listing(window, items);
+    fixtures::open(
+        window,
+        fixtures::snapshot(&sessions[0], SIDEBAR_ACTIVE[0].0),
+    );
+    sessions[..=SIDEBAR_ACTIVE.len()]
+        .iter()
+        .map(|session| window.model.in_outlook(session.id))
+        .collect()
 }
 
 /// A development build's start that failed for `cause`, its log's tail shown where `log_open`.

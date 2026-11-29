@@ -417,9 +417,11 @@ fn a_reader_opens_a_session_watches_its_turn_stream_in_and_sends_a_prompt_the_ag
     // This machine's Sessions are listed, and the reader opens one.
     let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
     served.until("the Session is listed", |rt| find(rt, &row));
-    assert_eq!(
-        crate::testing::element(&served.rt, &row).label.as_deref(),
-        Some("Draw the first window")
+    // Its name is its Title, then its Standing in words.
+    assert!(
+        crate::testing::element(&served.rt, &row)
+            .label
+            .is_some_and(|label| label.starts_with("Draw the first window")),
     );
     press(&mut served.rt, &row);
     let asked = served.until("the Session opens", |rt| {

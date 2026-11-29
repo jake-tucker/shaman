@@ -74,12 +74,15 @@ pub(crate) struct Timings {
     /// How long a start draws nothing but the band before saying it is starting, since attaching to a running
     /// Server takes milliseconds.
     pub(crate) quiet_start: Duration,
+    /// How often a Sidebar listing live work is drawn again, so the durations it counts move.
+    pub(crate) live_work_tick: Duration,
 }
 
 impl Default for Timings {
     fn default() -> Timings {
         Timings {
             quiet_start: Duration::from_millis(500),
+            live_work_tick: Duration::from_secs(1),
         }
     }
 }

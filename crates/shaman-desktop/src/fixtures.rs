@@ -13,6 +13,7 @@ use shaman_protocol::{
     SessionTimestamp, SettingsSnapshot, SourceControlAvailability, TranscriptItem, Turn, TurnId,
     TurnStatus, Workspace,
 };
+use shaman_protocol::{ApprovalId, LatestTurnStatus, SessionStanding, UnreadableSessionSummary};
 
 use crate::model::moment;
 use crate::window::Window;
@@ -47,7 +48,16 @@ pub(crate) fn session() -> Session {
     }
 }
 
-/// `session` as a listing names it, titled `title`.
+/// A minute, in the milliseconds a Session's timestamps are measured in.
+pub(crate) const MINUTE: u64 = 60_000;
+
+/// The moment `ago` milliseconds before now.
+pub(crate) fn ago(ago: u64) -> SessionTimestamp {
+    SessionTimestamp(SessionTimestamp::now().0.saturating_sub(ago))
+}
+
+/// `session` as a listing names it, titled `title`: begun an hour ago and last moving two minutes ago, so it stands
+/// among the active.
 pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         checkout_state: None,
@@ -59,9 +69,82 @@ pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
         total_usage: None,
         own_cost: None,
         remote_subsessions: Vec::new(),
-        created_at: SessionTimestamp(1_000),
-        updated_at: SessionTimestamp(2_000),
+        created_at: ago(60 * MINUTE),
+        updated_at: ago(2 * MINUTE),
     }))
+}
+
+/// The summary a readable listed Session carries, to pose it.
+pub(crate) fn summary_of(item: &mut SessionListItem) -> &mut SessionSummary {
+    match item {
+        SessionListItem::Readable(summary) => summary,
+        SessionListItem::Unreadable(_) => {
+            panic!("an unreadable Session carries no summary to pose")
+        }
+    }
+}
+
+/// `item` standing as `standing` says, as its listing would carry it.
+pub(crate) fn standing(mut item: SessionListItem, standing: SessionStanding) -> SessionListItem {
+    let summary = summary_of(&mut item);
+    let settled = |status| {
+        Some(LatestTurnStatus {
+            status,
+            settled_at: Some(ago(MINUTE)),
+        })
+    };
+    match standing {
+        SessionStanding::NeedsIntervention => {
+            summary
+                .standing_inputs
+                .pending_approvals
+                .push(ApprovalId::new());
+        }
+        SessionStanding::Working => summary.session.working_since = Some(ago(4 * MINUTE + 12_000)),
+        SessionStanding::Monitoring => summary.session.monitoring_since = Some(ago(18 * MINUTE)),
+        SessionStanding::Failed => {
+            summary.standing_inputs.latest_turn = settled(TurnStatus::Failed)
+        }
+        SessionStanding::Done => {
+            summary.standing_inputs.latest_turn = settled(TurnStatus::Completed)
+        }
+    }
+    item
+}
+
+/// `item` set aside by its reader `days` days ago.
+pub(crate) fn set_aside(mut item: SessionListItem, days: u64) -> SessionListItem {
+    let summary = summary_of(&mut item);
+    summary.settled_at = Some(ago(days * 24 * 60 * MINUTE));
+    item
+}
+
+/// `item` working in a main Worktree its listing reads as standing on `branch`.
+pub(crate) fn on_branch(mut item: SessionListItem, branch: &str) -> SessionListItem {
+    let summary = summary_of(&mut item);
+    summary.checkout_state = Some(CheckoutSummary {
+        association: worktree(workspace(), CheckoutKind::Main),
+        revision: Some(CheckoutRevision::Branch {
+            name: branch.to_owned(),
+            commit: Some("0123456789abcdef".to_owned()),
+        }),
+        availability: SourceControlAvailability::Available,
+    });
+    item
+}
+
+/// A Session the Client could not read, titled `title`.
+pub(crate) fn unreadable(session: &Session, title: &str) -> SessionListItem {
+    let SessionListItem::Readable(summary) = listed(session, title) else {
+        unreachable!("a listed Session is readable")
+    };
+    SessionListItem::Unreadable(UnreadableSessionSummary {
+        id: summary.session.id,
+        title: summary.title,
+        created_at: summary.created_at,
+        updated_at: summary.updated_at,
+        workspace: Some(summary.session.workspace),
+    })
 }
 
 /// `session`'s snapshot, titled `title`, holding nothing yet.

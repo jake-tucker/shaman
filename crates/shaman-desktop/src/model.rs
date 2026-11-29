@@ -220,7 +220,7 @@ impl Window {
     /// The listings the Sidebar's listing waits on, handed over once. Everywhere first waits on the Remotes this
     /// machine's Server is paired with, which the window does not ask for until it reaches Remotes at all (the
     /// Outlook's own issue): it answers that it knows of none, so Everywhere lists this machine's Sessions alone.
-    fn listing_asks(&mut self) -> Vec<Ask> {
+    pub(crate) fn listing_asks(&mut self) -> Vec<Ask> {
         let sidebar = self.model.sidebar_mut();
         let mut requests = sidebar
             .take_everywhere_remote_request()
@@ -254,10 +254,10 @@ impl Window {
         self.show_draft();
     }
 
-    /// Leaves the Session the main view has open for the list, as the reader beginning anew does, with no run to tell:
-    /// the next run begins with nothing open.
+    /// Leaves the Session the main view has open for the Landing, as the reader beginning anew does, the new-Session
+    /// affordance among them; with no run, the next run begins with nothing open.
     pub(crate) fn leave_session(&mut self) {
-        self.apply(ClientEvent::Reader(ReaderAct::Command(
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));
         self.show_draft();

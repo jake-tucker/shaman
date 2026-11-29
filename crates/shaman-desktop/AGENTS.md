@@ -83,9 +83,11 @@ To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
-(`fold-shut`, `fold-open`, `group-open`, `opening-loading`, `opening-failed`), and each layout of the panes is one
-(`landing`, `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing
-a Session open with its header in the band. The OS's form (light or dark) is
+(`fold-shut`, `fold-open`, `group-open`, `opening-loading`, `opening-failed`), the Sidebar is pictured at each row
+density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
+(`sidebar-card`) and a row's menu (`sidebar-menu`), and each layout of the panes is one (`landing`, `band-remote`,
+`aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session open with its
+header in the band. The OS's form (light or dark) is
 not part of a scene: it is `--theme` on the command line and `Opening::os` in a test, and the window paints in
 it unless the Settings a scene sets pin a form (`pinned-light`, `pinned-dark`, a form pinned against `--theme`'s). Nor
 is the theme: it is the window's own (`Window::theme`), and a test draws a scene in another with
@@ -175,11 +177,13 @@ its frames.
 
 [`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act asks;
 its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window draws reads
-the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's Transcript as the
-rows the model keeps, one a unit with a key and a revision but for a Turn Fold's work, which opens into the fold's row
-and into a row for each later run of it, there open or shut ([`src/transcript.rs`](src/transcript.rs), whose head says
-how each unit is drawn), and the composer over the model's draft for the Session in view, whose keys its field's own
-hook takes ([`src/composer.rs`](src/composer.rs)). When a Session on its way open
+the model in place: the Sidebar ([`src/sessions.rs`](src/sessions.rs)), whose shelves, their order and a row's words
+are the model's `sidebar::shelves` and `sidebar::words`, the TUI's too, laid out at the density `sidebar.rowDensity`
+chooses; the open Session's Transcript as the rows the model keeps, one a unit with a key and a revision but for a Turn
+Fold's work, which opens into the fold's row and into a row for each later run of it, there open or shut
+([`src/transcript.rs`](src/transcript.rs), whose head says how each unit is drawn); and the composer over the model's
+draft for the Session in view, whose keys its field's own hook takes ([`src/composer.rs`](src/composer.rs)). When a
+Session on its way open
 says it is loading is the model's too: the window wants the runtime to wake it as that Session's quiet time ends
 (`Wants::opening_loading`), and a test hands it `RuntimeEvent::OpeningLoadingDelayElapsed` itself, setting the quiet
 time to pass at once (`ClientModel::set_opening_loading_delay`) where it waits on none. They stand in the window's three
