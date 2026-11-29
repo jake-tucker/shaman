@@ -7,6 +7,8 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use shaman_client_model::working::WorkingState;
+
 use crate::protocol::{SessionId, SessionTimestamp};
 
 use super::commands::SemanticInvocation;
@@ -121,9 +123,6 @@ pub(super) struct PromptFooterSlotContext {
     pub(super) width: u16,
 }
 
-/// Which kind of work a Working Indicator stands for, as the model reads it.
-pub(super) use shaman_client_model::working::WorkingState as WorkingIndicatorState;
-
 /// Where the interrupt gesture stands, as the Working Indicator offers it:
 /// the model's reading, which the desktop app says too.
 pub(super) use shaman_client_model::keys::InterruptStage as WorkingIndicatorInterrupt;
@@ -132,7 +131,7 @@ pub(super) use shaman_client_model::keys::InterruptStage as WorkingIndicatorInte
 pub(super) struct WorkingIndicatorSlotContext {
     pub(super) session_id: SessionId,
     pub(super) width: u16,
-    pub(super) state: WorkingIndicatorState,
+    pub(super) state: WorkingState,
     /// When the state's elapsed time counts from: when Working began, or —
     /// Monitoring — when Monitoring did.
     pub(super) working_since: Option<SessionTimestamp>,

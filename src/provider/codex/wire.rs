@@ -798,6 +798,9 @@ pub(super) enum NativeItem {
         #[serde(default)]
         cwd: Option<PathBuf>,
         status: NativeCommandStatus,
+        /// Codex's own reading of what the command does, an action a part of it.
+        #[serde(default, rename = "commandActions")]
+        command_actions: Vec<Value>,
         #[serde(default, rename = "aggregatedOutput")]
         aggregated_output: Option<String>,
         #[serde(default, rename = "exitCode")]
@@ -1681,6 +1684,8 @@ pub(super) enum NativeNotification {
         command: String,
         cwd: Option<PathBuf>,
         status: NativeCommandStatus,
+        /// What Codex reads the command as doing, an action a part of it.
+        command_actions: Vec<Value>,
     },
     CommandOutputDelta {
         thread_id: String,

@@ -1725,8 +1725,8 @@ mod tests;
 mod words;
 
 pub use opening::{
-    ChangedPath, FileRead, LIVE_TAIL_LINES, OUTPUT_TRUNCATED, Opening, Output, PEEK_LINES,
-    PathChange, ShownOutput, earlier_lines, show_all_lines,
+    ChangedPath, LIVE_TAIL, OUTPUT_TRUNCATED, Opening, Output, PEEK_TAIL, PathChange, ShownOutput,
+    ShownRead, earlier_lines, output_disclosure, show_all_lines,
 };
 pub use output::{OutputLine, OutputRun, RunColour, RunStyle, output_lines};
 pub use rows::{KeysVersion, RowKey, RowRevision, TranscriptRow, TranscriptRows};

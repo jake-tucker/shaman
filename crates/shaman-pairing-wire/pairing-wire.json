@@ -1,5 +1,5 @@
 {
-  "protocol_version": 124,
+  "protocol_version": 125,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -894,6 +894,16 @@
               ],
               "format": "int32"
             },
+            "read": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileRead"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "kind": {
               "type": "string",
               "const": "command"
@@ -1008,6 +1018,16 @@
               "items": {
                 "$ref": "#/$defs/PictureOutcome"
               }
+            },
+            "read": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileRead"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "kind": {
               "type": "string",
@@ -3820,6 +3840,20 @@
         "removed"
       ]
     },
+    "FileRead": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "layout": {
+          "$ref": "#/$defs/ReadLayout"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
     "FreedShare": {
       "type": "object",
       "properties": {
@@ -6295,6 +6329,27 @@
           ]
         }
       ]
+    },
+    "ReadLayout": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "plain"
+        },
+        {
+          "type": "string",
+          "const": "numbered"
+        },
+        {
+          "type": "string",
+          "const": "unchanged_diff"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "ReadRefusal": {
       "oneOf": [
@@ -8858,6 +8913,16 @@
             },
             "input_truncated": {
               "type": "boolean"
+            },
+            "read": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileRead"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "type": {
               "type": "string",

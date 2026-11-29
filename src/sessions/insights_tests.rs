@@ -668,6 +668,7 @@ fn record(session: &mut PersistedSession, activity: Activity) {
 
 fn command(turn_id: TurnId, status: ActivityStatus) -> Activity {
     Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status,
@@ -696,6 +697,7 @@ fn tool_call(
     status: ActivityStatus,
 ) -> Activity {
     Activity::ToolCall {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status,

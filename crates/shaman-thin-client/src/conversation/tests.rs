@@ -84,6 +84,7 @@ impl Built {
 
     fn command(&mut self, turn: TurnId, command: &str, status: ActivityStatus) -> ActivityId {
         self.activity(Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: turn,
             status,
@@ -97,6 +98,7 @@ impl Built {
 
     fn tool(&mut self, turn: TurnId, name: &str, input: &str, status: ActivityStatus) {
         self.activity(Activity::ToolCall {
+            read: None,
             id: ActivityId::new(),
             turn_id: turn,
             status,

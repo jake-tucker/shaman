@@ -87,6 +87,7 @@ async fn tool_call_starts(fixture: &WorkingTurn, attribution: ProviderEventAttri
         .emit_attributed_and_wait_until_observed(
             attribution,
             ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: ProviderActivityId::new("screenshot"),
                 name: "screenshot".to_owned(),
                 server: Some("browser".to_owned()),
@@ -526,6 +527,7 @@ async fn a_cut_short_output_is_said_to_be_once_however_long_it_ran() {
         let activity_id = ProviderActivityId::new(call);
         for event in [
             ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: activity_id.clone(),
                 name: "big_picture".to_owned(),
                 server: Some("pictures".to_owned()),

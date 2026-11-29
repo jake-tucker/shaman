@@ -1,26 +1,44 @@
 //! What an Activity opens onto in place, at the step its Fold stands at: what
 //! a command printed or a Tool Call returned, the last of it or all of it; a
-//! file a Tool Call read, whole, for a Client to highlight by its path; the
-//! paths a File Change touched. It is how a Client that counts output by its
-//! lines reads it: the desktop app. The TUI counts what it shows by the rows
-//! it wraps to in its own terminal half, and opens onto the same things.
+//! file one of them read, whole, for a Client to highlight by its path; the
+//! paths a File Change touched. Each Client draws these in its own way, and
+//! counts a tail in its own unit: the TUI in the rows it wraps to, the
+//! desktop app in lines.
 //!
-//! A member of a work Group, of a Turn Fold's work or a lone Activity opens
-//! here alike. What its line says and how a press moves its step are
-//! elsewhere ([`super::MemberSummary`], [`crate::view::SessionView`]).
+//! Which Fold grammar an Activity offers, staged or binary, is decided here
+//! too ([`Opening::disclosure`]), so the step a press moves to and what that
+//! step opens onto are one rule. A member of a work Group, of a Turn Fold's
+//! work or a lone Activity opens alike.
 
 use std::path::Path;
 
-use shaman_protocol::{Activity, ActivityStatus, FileChange};
+use shaman_protocol::{Activity, ActivityStatus, FileChange, ReadLayout};
 
 use super::{FoldStep, OutputLine, output_lines, transcript_path};
+use crate::view::FoldDisclosure;
 
-/// How many of a settled command's or Tool Call's last lines its Peek shows.
-pub const PEEK_LINES: usize = 6;
+/// How much of the tail of a settled command's or Tool Call's output its Peek
+/// shows, in the unit its Client counts output in.
+pub const PEEK_TAIL: usize = 6;
 
-/// How many of a running command's or Tool Call's last lines stand on show
-/// once it has grown into view, as `transcript.commandAutoExpand` grows it.
-pub const LIVE_TAIL_LINES: usize = 3;
+/// How much of the tail of a running command's or Tool Call's output stands on
+/// show once it has grown into view, as `transcript.commandAutoExpand` grows
+/// it, in the unit its Client counts output in.
+pub const LIVE_TAIL: usize = 3;
+
+/// The Fold grammar a command's or a Tool Call's output offers at `step`: one
+/// still running opens at once onto all of it, from its line or from the live
+/// tail it grew into, and a settled one in stages, its Peek and then all of
+/// it.
+pub fn output_disclosure(status: ActivityStatus, step: FoldStep) -> FoldDisclosure {
+    if status == ActivityStatus::Active {
+        FoldDisclosure::Binary {
+            folded: step != FoldStep::Expanded,
+        }
+    } else {
+        FoldDisclosure::Staged(step)
+    }
+}
 
 /// What an Activity opens onto at the step its Fold stands at.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,8 +48,8 @@ pub enum Opening<'a> {
     Shut,
     /// What a command printed or a Tool Call returned.
     Output(Output<'a>),
-    /// A file a Tool Call read, whole.
-    FileRead(FileRead<'a>),
+    /// A file a command or a Tool Call read, whole.
+    FileRead(ShownRead<'a>),
     /// The paths a File Change touched, in the order it reported them.
     Paths(Vec<ChangedPath>),
 }
@@ -39,16 +57,17 @@ pub enum Opening<'a> {
 impl<'a> Opening<'a> {
     /// What `activity` opens onto at `step`, naming a path from `workspace`.
     ///
-    /// A command and a Tool Call open in stages, as their Fold does: their
-    /// last [`PEEK_LINES`] at the Peek, all of it expanded. One still running
-    /// shows its last [`LIVE_TAIL_LINES`] at the Peek it grows into and all
-    /// of it once the reader opens it. A file read and a File Change open
-    /// once, expanded, onto everything they hold.
+    /// A command and a Tool Call open in stages, as their Fold does: the last
+    /// [`PEEK_TAIL`] of their output at the Peek, all of it expanded. One
+    /// still running shows the last [`LIVE_TAIL`] at the Peek it grows into
+    /// and all of it once the reader opens it. One that read a file, as its
+    /// Provider says, opens once onto that file, and a File Change once onto
+    /// its paths.
     pub fn of(activity: &'a Activity, step: FoldStep, workspace: &Path) -> Self {
         if step == FoldStep::Folded {
             return Self::Shut;
         }
-        if let Some(read) = FileRead::of(activity) {
+        if let Some(read) = ShownRead::of(activity) {
             return if step == FoldStep::Expanded {
                 Self::FileRead(read)
             } else {
@@ -70,8 +89,8 @@ impl<'a> Opening<'a> {
             } => {
                 let tail = match (step, status) {
                     (FoldStep::Expanded, _) => None,
-                    (_, ActivityStatus::Active) => Some(LIVE_TAIL_LINES),
-                    _ => Some(PEEK_LINES),
+                    (_, ActivityStatus::Active) => Some(LIVE_TAIL),
+                    _ => Some(PEEK_TAIL),
                 };
                 Self::Output(Output {
                     output,
@@ -82,19 +101,41 @@ impl<'a> Opening<'a> {
             Activity::FileChange { changes, .. } if step == FoldStep::Expanded => Self::Paths(
                 changes
                     .iter()
-                    .filter_map(|change| ChangedPath::of(change, workspace))
+                    .map(|change| ChangedPath::of(change, workspace))
                     .collect(),
             ),
             _ => Self::Shut,
         }
     }
 
-    /// Whether `activity` opens onto anything at all at some step.
-    pub fn opens(activity: &Activity) -> bool {
-        matches!(
-            activity,
-            Activity::Command { .. } | Activity::ToolCall { .. } | Activity::FileChange { .. }
-        )
+    /// The Fold grammar `activity` offers at `step`, where it opens onto
+    /// anything: a command's or a Tool Call's output as
+    /// [`output_disclosure`] says; a file read and a File Change at once.
+    /// One that holds nothing to open onto offers none.
+    pub fn disclosure(activity: &Activity, step: FoldStep) -> Option<FoldDisclosure> {
+        let at_once = FoldDisclosure::Binary {
+            folded: step != FoldStep::Expanded,
+        };
+        match activity {
+            Activity::Command {
+                status,
+                output,
+                output_truncated,
+                ..
+            }
+            | Activity::ToolCall {
+                status,
+                output,
+                output_truncated,
+                ..
+            } if !output.is_empty() || *output_truncated => Some(if ShownRead::reads(activity) {
+                at_once
+            } else {
+                output_disclosure(*status, step)
+            }),
+            Activity::FileChange { changes, .. } if !changes.is_empty() => Some(at_once),
+            _ => None,
+        }
     }
 }
 
@@ -126,11 +167,6 @@ impl Output<'_> {
         lines.drain(..hidden);
         ShownOutput { hidden, lines }
     }
-
-    /// How many lines all of it holds.
-    pub fn line_count(&self) -> usize {
-        output_lines(self.output).len()
-    }
 }
 
 /// What a Peek of output says of the lines before the ones it shows.
@@ -150,155 +186,229 @@ pub fn show_all_lines(count: usize) -> String {
 /// cap cut what it stored short of what was sent.
 pub const OUTPUT_TRUNCATED: &str = "[output truncated]";
 
-/// A file a Tool Call read, as it read it: by a Tool known to read a file
-/// whole or in part, having finished, the file named in its input and what it
-/// returned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FileRead<'a> {
-    /// The file as the Tool was given it, whose name a Client highlights its
+/// A file a command or a Tool Call read, as its Provider said it read one,
+/// laid out as the file's own lines, each with its number where the output
+/// gave one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShownRead<'a> {
+    /// The file as the Provider named it, whose name a Client highlights its
     /// content by.
-    pub path: &'a str,
-    pub content: &'a str,
+    pub path: &'a Path,
+    /// Each line of the file the output holds, in order, with the number the
+    /// output gave it.
+    pub lines: Vec<(Option<u64>, &'a str)>,
     /// Whether Shaman's cap cut what is stored short of what was read.
     pub truncated: bool,
 }
 
-/// The Tools each Provider reads a file with, by name, and the argument that
-/// names the file: Claude's, Copilot's, and the one MCP's filesystem server
-/// and Shaman's fixtures name.
-const READING_TOOLS: [(&str, &str); 4] = [
-    ("Read", "file_path"),
-    ("view", "path"),
-    ("read_file", "path"),
-    ("read_text_file", "path"),
-];
+impl<'a> ShownRead<'a> {
+    /// Whether `activity` read a file, as its Provider says, and finished
+    /// with something to show of it: what it opens onto as that file.
+    pub fn reads(activity: &Activity) -> bool {
+        Self::read_of(activity).is_some()
+    }
 
-impl<'a> FileRead<'a> {
-    /// The file `activity` read, where it is a Tool Call that read one and
-    /// finished.
+    /// The file `activity` read, where it read one and finished with
+    /// something to show of it. A read that failed shows what went wrong as
+    /// any output is shown.
     pub fn of(activity: &'a Activity) -> Option<Self> {
-        let Activity::ToolCall {
+        let (read, output, truncated) = Self::read_of(activity)?;
+        Some(Self {
+            path: &read.path,
+            lines: laid_out(output, read.layout),
+            truncated,
+        })
+    }
+
+    fn read_of(activity: &Activity) -> Option<(&shaman_protocol::FileRead, &str, bool)> {
+        let (Activity::Command {
             status: ActivityStatus::Completed,
-            name,
-            input,
             output,
             output_truncated,
+            read: Some(read),
             ..
-        } = activity
+        }
+        | Activity::ToolCall {
+            status: ActivityStatus::Completed,
+            output,
+            output_truncated,
+            read: Some(read),
+            ..
+        }) = activity
         else {
             return None;
         };
-        let (_, argument) = READING_TOOLS.iter().find(|(tool, _)| tool == name)?;
-        let path = argument_value(input, argument)?;
-        (!output.is_empty()).then_some(Self {
-            path,
-            content: output,
-            truncated: *output_truncated,
-        })
+        (!output.is_empty()).then_some((read, output.as_str(), *output_truncated))
+    }
+
+    /// The file's lines, a line to a line.
+    pub fn code(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(_, line)| *line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Each line's number, right-aligned, a line to a line, or none where the
+    /// output numbered no line.
+    pub fn gutter(&self) -> Option<String> {
+        let widest = self.lines.iter().filter_map(|(number, _)| *number).max()?;
+        let width = widest.to_string().len();
+        Some(
+            self.lines
+                .iter()
+                .map(|(number, _)| match number {
+                    Some(number) => format!("{number:>width$}"),
+                    None => " ".repeat(width),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 }
 
-/// The value a Tool Call's input, as Shaman renders its arguments on one line
-/// (`key=value`, keys in order, a pair to a space), gives `key`: from after
-/// `key=` up to the next pair or the end. The rendering is display text, so
-/// this reads it only for a hint, a file's name to highlight its content by,
-/// and a value that runs into another pair's spelling is read short.
-fn argument_value<'a>(input: &'a str, key: &str) -> Option<&'a str> {
-    let starts = |at: usize| at == 0 || input[..at].ends_with(' ');
-    let pair = format!("{key}=");
-    let start = input
-        .match_indices(&pair)
-        .find(|(at, _)| starts(*at))
-        .map(|(at, _)| at + pair.len())?;
-    let rest = &input[start..];
-    let end = rest
-        .match_indices(' ')
-        .map(|(at, _)| at)
-        .find(|&at| {
-            let next = &rest[at + 1..];
-            next.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            })
-        })
-        .unwrap_or(rest.len());
-    let value = &rest[..end];
-    (!value.is_empty()).then_some(value)
+/// The file's lines `output` holds as `layout` lays them out, each with the
+/// number it gave it. A line that does not read as the layout says stands as
+/// it is, unnumbered, and an output none of whose lines do stands whole.
+fn laid_out(output: &str, layout: ReadLayout) -> Vec<(Option<u64>, &str)> {
+    let plain = || {
+        output
+            .trim_end_matches(['\n', '\r'])
+            .lines()
+            .map(|line| (None, line))
+            .collect::<Vec<_>>()
+    };
+    let lines = match layout {
+        ReadLayout::Plain | ReadLayout::Unknown => return plain(),
+        ReadLayout::Numbered => output
+            .trim_end_matches(['\n', '\r'])
+            .lines()
+            .map(|line| numbered(line).map_or((None, line), |(n, rest)| (Some(n), rest)))
+            .collect::<Vec<_>>(),
+        ReadLayout::UnchangedDiff => {
+            let mut lines = Vec::new();
+            let mut next = None;
+            for line in output.lines() {
+                if let Some(start) = hunk_start(line) {
+                    next = Some(start);
+                } else if let Some(at) = next.as_mut() {
+                    lines.push((Some(*at), line.strip_prefix(' ').unwrap_or(line)));
+                    *at += 1;
+                }
+            }
+            // The blank line a file's last line break leaves stands for nothing of it.
+            while lines.last().is_some_and(|(_, line)| line.trim().is_empty()) {
+                lines.pop();
+            }
+            lines
+        }
+    };
+    if lines.iter().any(|(number, _)| number.is_some()) {
+        lines
+    } else {
+        plain()
+    }
+}
+
+/// A line `cat -n` numbered: its number, right-aligned in spaces, then a tab
+/// or an arrow, then the line.
+fn numbered(line: &str) -> Option<(u64, &str)> {
+    let rest = line.trim_start_matches(' ');
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let number = rest[..digits].parse().ok()?;
+    let rest = &rest[digits..];
+    let rest = rest.strip_prefix('\t').or_else(|| rest.strip_prefix('→'))?;
+    Some((number, rest))
+}
+
+/// The number of the first line a hunk's header (`@@ -a,b +c,d @@`) names.
+fn hunk_start(line: &str) -> Option<u64> {
+    let after = line.strip_prefix("@@ ")?.split(' ').nth(1)?;
+    after.strip_prefix('+')?.split(',').next()?.parse().ok()
 }
 
 /// How a File Change touched one path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PathChange {
-    Added,
-    Deleted,
-    Edited,
-    /// Edited, or not, and moved to another path.
-    Moved,
+    Add,
+    Delete,
+    /// Moved to another path, and edited there or not.
+    Rename,
+    Edit,
+    /// A way this build does not know, from a side newer than it.
+    Unknown,
 }
 
 impl PathChange {
-    /// The word a reader is told the change in.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Deleted => "deleted",
-            Self::Edited => "edited",
-            Self::Moved => "moved",
+    /// What a File Change standing at `status` says it did to a path, in the
+    /// words the Transcript says it in: as it goes, as it went, or as it
+    /// failed or was stopped. A change of a way this build does not know is
+    /// said to have changed it.
+    pub const fn action(self, status: ActivityStatus) -> &'static str {
+        use ActivityStatus::{Active, Completed, Failed, Interrupted, Unknown};
+        match (self, status) {
+            (Self::Unknown, _) => "Changed",
+            (Self::Add, Active) => "Creating",
+            (Self::Delete, Active) => "Deleting",
+            (Self::Rename, Active) => "Renaming",
+            (Self::Edit, Active) => "Editing",
+            (Self::Add, Completed | Unknown) => "Created",
+            (Self::Delete, Completed | Unknown) => "Deleted",
+            (Self::Rename, Completed | Unknown) => "Renamed",
+            (Self::Edit, Completed | Unknown) => "Edited",
+            (Self::Add, Failed) => "Failed to create",
+            (Self::Delete, Failed) => "Failed to delete",
+            (Self::Rename, Failed) => "Failed to rename",
+            (Self::Edit, Failed) => "Failed to edit",
+            (Self::Add, Interrupted) => "Stopped creating",
+            (Self::Delete, Interrupted) => "Stopped deleting",
+            (Self::Rename, Interrupted) => "Stopped renaming",
+            (Self::Edit, Interrupted) => "Stopped editing",
         }
     }
 }
 
-/// One path a File Change touched, as a Transcript names it.
+/// One path a File Change touched, as a Transcript names it: from where the
+/// Session works, a move as where it was and where it went.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChangedPath {
     pub change: PathChange,
+    /// The path as a Transcript names it, before a Client makes it safe to
+    /// draw on one line.
     pub path: String,
-    /// Where a moved path went.
-    pub moved_to: Option<String>,
 }
 
 impl ChangedPath {
-    fn of(change: &FileChange, workspace: &Path) -> Option<Self> {
-        let named = |path: &Path| transcript_path(path, workspace).replace('\n', " ");
-        Some(match change {
+    pub fn of(change: &FileChange, workspace: &Path) -> Self {
+        let named = |path: &Path| transcript_path(path, workspace);
+        match change {
             FileChange::Add { path } => Self {
-                change: PathChange::Added,
+                change: PathChange::Add,
                 path: named(path),
-                moved_to: None,
             },
             FileChange::Delete { path } => Self {
-                change: PathChange::Deleted,
+                change: PathChange::Delete,
                 path: named(path),
+            },
+            FileChange::Update {
+                path,
+                moved_to: Some(moved_to),
+            } => Self {
+                change: PathChange::Rename,
+                path: format!("{} → {}", named(path), named(moved_to)),
+            },
+            FileChange::Update {
+                path,
                 moved_to: None,
-            },
-            FileChange::Update { path, moved_to } => Self {
-                change: if moved_to.is_some() {
-                    PathChange::Moved
-                } else {
-                    PathChange::Edited
-                },
+            } => Self {
+                change: PathChange::Edit,
                 path: named(path),
-                moved_to: moved_to.as_deref().map(named),
             },
-            FileChange::Unknown => return None,
-        })
-    }
-
-    /// The path, and where it moved to where it did, on one line.
-    pub fn line(&self) -> String {
-        match &self.moved_to {
-            Some(to) => format!("{} → {to}", self.path),
-            None => self.path.clone(),
-        }
-    }
-
-    /// The path and how it changed, in words.
-    pub fn spoken(&self) -> String {
-        match &self.moved_to {
-            Some(to) => format!("{} moved to {to}", self.path),
-            None => format!("{} {}", self.path, self.change.word()),
+            FileChange::Unknown => Self {
+                change: PathChange::Unknown,
+                path: "a file, in a way this Shaman does not know".to_owned(),
+            },
         }
     }
 }
@@ -307,7 +417,7 @@ impl ChangedPath {
 mod tests {
     use std::path::PathBuf;
 
-    use shaman_protocol::{ActivityId, TurnId};
+    use shaman_protocol::{ActivityId, FileRead, TurnId};
 
     use super::*;
 
@@ -321,22 +431,27 @@ mod tests {
             output: (1..=lines).map(|n| format!("line {n}\n")).collect(),
             output_truncated: false,
             exit_status: None,
+            read: None,
         }
     }
 
-    fn tool_call(name: &str, input: &str, output: &str) -> Activity {
+    fn reading(output: &str, layout: ReadLayout) -> Activity {
         Activity::ToolCall {
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
-            name: name.to_owned(),
+            name: "Read".to_owned(),
             server: None,
-            input: input.to_owned(),
+            input: "file_path=src/lib.rs".to_owned(),
             input_truncated: false,
             output: output.to_owned(),
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            read: Some(FileRead {
+                path: PathBuf::from("src/lib.rs"),
+                layout,
+            }),
         }
     }
 
@@ -356,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_opens_onto_its_last_six_lines_then_all_of_it() {
+    fn a_command_opens_onto_the_tail_of_its_output_then_all_of_it() {
         let ran = command(ActivityStatus::Completed, 10);
         assert_eq!(
             Opening::of(&ran, FoldStep::Folded, &workspace()),
@@ -372,10 +487,19 @@ mod tests {
         assert_eq!(shown(&all).1.len(), 10);
         assert_eq!(earlier_lines(4), "4 earlier lines");
         assert_eq!(show_all_lines(10), "Show all 10 lines");
+        assert_eq!(
+            Opening::disclosure(&ran, FoldStep::Peek),
+            Some(FoldDisclosure::Staged(FoldStep::Peek))
+        );
+        assert_eq!(
+            Opening::disclosure(&command(ActivityStatus::Completed, 0), FoldStep::Folded),
+            None,
+            "a command that printed nothing opens onto nothing"
+        );
     }
 
     #[test]
-    fn a_running_command_grows_into_its_last_three_lines() {
+    fn a_running_command_grows_into_its_live_tail_and_opens_at_once() {
         let running = command(ActivityStatus::Active, 5);
         assert_eq!(
             shown(&Opening::of(&running, FoldStep::Peek, &workspace())),
@@ -386,6 +510,10 @@ mod tests {
                 .1
                 .len(),
             5
+        );
+        assert_eq!(
+            Opening::disclosure(&running, FoldStep::Peek),
+            Some(FoldDisclosure::Binary { folded: true })
         );
     }
 
@@ -399,45 +527,74 @@ mod tests {
             panic!("output");
         };
         let shown = output.shown();
-        assert_eq!(shown.lines.len(), PEEK_LINES);
+        assert_eq!(shown.lines.len(), PEEK_TAIL);
         assert!(shown.lines.iter().all(|line| {
             line.runs[0].style.foreground == Some(super::super::RunColour::Ansi(2))
         }));
     }
 
     #[test]
-    fn a_file_read_opens_once_onto_the_file_it_read() {
-        let read = tool_call("Read", "file_path=src/lib.rs limit=20", "fn main() {}\n");
-        assert_eq!(
-            FileRead::of(&read).map(|read| read.path),
-            Some("src/lib.rs")
-        );
-        assert_eq!(
-            Opening::of(&read, FoldStep::Expanded, &workspace()),
-            Opening::FileRead(FileRead {
-                path: "src/lib.rs",
-                content: "fn main() {}\n",
-                truncated: false,
-            })
-        );
+    fn a_file_read_opens_once_onto_the_file_its_provider_says_it_read() {
+        let read = reading("fn main() {}\n", ReadLayout::Plain);
+        let Opening::FileRead(shown) = Opening::of(&read, FoldStep::Expanded, &workspace()) else {
+            panic!("a file read");
+        };
+        assert_eq!(shown.path, Path::new("src/lib.rs"));
+        assert_eq!(shown.code(), "fn main() {}");
+        assert_eq!(shown.gutter(), None);
         assert_eq!(
             Opening::of(&read, FoldStep::Peek, &workspace()),
             Opening::Shut
         );
-        // A path with a space in it, and Copilot's Tool.
-        let spaced = tool_call("view", "path=my dir/a.rs view_range=[1,2]", "x");
         assert_eq!(
-            FileRead::of(&spaced).map(|read| read.path),
-            Some("my dir/a.rs")
+            Opening::disclosure(&read, FoldStep::Folded),
+            Some(FoldDisclosure::Binary { folded: true })
         );
-        // Another Tool, or one that read nothing, is output like any other.
-        assert!(FileRead::of(&tool_call("grep", "path=src pattern=x", "a")).is_none());
-        assert!(FileRead::of(&tool_call("Read", "file_path=a.rs", "")).is_none());
-        assert!(FileRead::of(&tool_call("Read", "other_path=a.rs", "x")).is_none());
+        // A Tool Call its Provider says nothing of reads no file, whatever it is called.
+        let mut unsaid = read.clone();
+        if let Activity::ToolCall { read, .. } = &mut unsaid {
+            *read = None;
+        }
+        assert!(!ShownRead::reads(&unsaid));
+        assert_eq!(
+            Opening::disclosure(&unsaid, FoldStep::Folded),
+            Some(FoldDisclosure::Staged(FoldStep::Folded))
+        );
     }
 
     #[test]
-    fn a_file_change_opens_onto_its_paths() {
+    fn a_read_numbered_or_laid_out_as_a_diff_shows_the_files_lines_beside_their_numbers() {
+        let numbered = reading(
+            "     9\tfn main() {\n    10→    run();\n    11\t}\n",
+            ReadLayout::Numbered,
+        );
+        let shown = ShownRead::of(&numbered).unwrap();
+        assert_eq!(shown.code(), "fn main() {\n    run();\n}");
+        assert_eq!(shown.gutter().as_deref(), Some(" 9\n10\n11"));
+
+        let diff = reading(
+            concat!(
+                "\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 0000000..0000000 100644\n",
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n",
+                " fn main() {\n     run();\n }\n \n"
+            ),
+            ReadLayout::UnchangedDiff,
+        );
+        let shown = ShownRead::of(&diff).unwrap();
+        assert_eq!(shown.code(), "fn main() {\n    run();\n}");
+        assert_eq!(shown.gutter().as_deref(), Some("1\n2\n3"));
+
+        // An output that does not read as its layout says stands as it is.
+        let listing = reading("src/\nCargo.toml\n", ReadLayout::UnchangedDiff);
+        let shown = ShownRead::of(&listing).unwrap();
+        assert_eq!(
+            (shown.code().as_str(), shown.gutter()),
+            ("src/\nCargo.toml", None)
+        );
+    }
+
+    #[test]
+    fn a_file_change_opens_onto_its_paths_in_the_transcripts_words() {
         let root = workspace();
         let changed = Activity::FileChange {
             id: ActivityId::new(),
@@ -459,10 +616,24 @@ mod tests {
             panic!("paths");
         };
         assert_eq!(
-            paths.iter().map(ChangedPath::spoken).collect::<Vec<_>>(),
-            ["new.rs added", "old.rs moved to moved.rs"]
+            paths
+                .iter()
+                .map(|path| format!(
+                    "{} {}",
+                    path.change.action(ActivityStatus::Completed),
+                    path.path
+                ))
+                .collect::<Vec<_>>(),
+            [
+                "Created new.rs",
+                "Renamed old.rs → moved.rs",
+                "Changed a file, in a way this Shaman does not know"
+            ]
         );
-        assert_eq!(paths[1].line(), "old.rs → moved.rs");
+        assert_eq!(
+            PathChange::Edit.action(ActivityStatus::Interrupted),
+            "Stopped editing"
+        );
         assert_eq!(Opening::of(&changed, FoldStep::Peek, &root), Opening::Shut);
     }
 }

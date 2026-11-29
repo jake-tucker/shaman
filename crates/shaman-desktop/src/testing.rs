@@ -1,7 +1,9 @@
 //! What the crate's tests share: a window opened headless as the executable opens it, what it is fed, and what a test
 //! asks of what it draws.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{ElementInfo, Env, Runtime};
@@ -13,7 +15,7 @@ use crate::os::{PosedPaths, Recorded, Services};
 use crate::scenes;
 use crate::start::{ReceivedRequests, StartEvent, StartRequests};
 use crate::theme::{Form, Theme};
-use crate::window::{Window, app};
+use crate::window::{SessionClock, Window, app};
 
 /// Every side a Server of another release may be on.
 pub(crate) const RELEASES: [AnotherRelease; 3] = [
@@ -83,6 +85,8 @@ impl Opening {
             None => Window::opening(channel, start, services, &paths),
         };
         window.theme = self.theme;
+        // No test reads the wall clock by chance: a test that moves time sets a clock of its own.
+        window.session_clock = SessionClock::at(Rc::new(Cell::new(NOW)));
         let size = window.size.points();
         let mut rt = app(window).headless_runtime(size, Env::new(self.os.is_dark(), 2.0));
         rt.frame(0.0);
@@ -93,6 +97,10 @@ impl Opening {
         }
     }
 }
+
+/// What a test's window reads its Session's clock as, in milliseconds since the epoch, until a test sets a clock of
+/// its own.
+pub(crate) const NOW: u64 = 1_700_000_000_000;
 
 /// A window as it opens on the `debug` Channel, in the app's theme, under a light OS.
 pub(crate) fn opened() -> Opened {

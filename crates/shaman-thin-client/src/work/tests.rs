@@ -102,6 +102,7 @@ impl Built {
 
 fn command(turn: TurnId, command: &str, status: ActivityStatus) -> Activity {
     Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id: turn,
         status,
@@ -115,6 +116,7 @@ fn command(turn: TurnId, command: &str, status: ActivityStatus) -> Activity {
 
 fn tool(turn: TurnId, name: &str, input: &str) -> Activity {
     Activity::ToolCall {
+        read: None,
         id: ActivityId::new(),
         turn_id: turn,
         status: ActivityStatus::Completed,
@@ -359,6 +361,7 @@ fn a_command_is_its_line_where_it_ran_and_how_it_failed_and_its_detail_holds_its
     let turn = built.turn(TurnStatus::Failed, Some(12_000));
     let (cwd, cwd_shown) = inside(&["crates", "relay"]);
     let id = built.activity(Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id: turn,
         status: ActivityStatus::Failed,
@@ -443,6 +446,7 @@ fn a_tool_call_is_listed_by_its_tool_and_input_and_its_detail_says_what_its_resu
     let mut built = Built::new();
     let turn = built.turn(TurnStatus::Completed, Some(1_000));
     let id = built.activity(Activity::ToolCall {
+        read: None,
         id: ActivityId::new(),
         turn_id: turn,
         status: ActivityStatus::Completed,

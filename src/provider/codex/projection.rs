@@ -1991,6 +1991,7 @@ fn project_notification(
             command,
             cwd,
             status,
+            command_actions,
         } => project_command_started(
             correlation,
             &thread_id,
@@ -1998,6 +1999,7 @@ fn project_notification(
             item_id,
             command,
             cwd,
+            &command_actions,
             status,
         ),
         NativeNotification::CommandOutputDelta {
@@ -2306,6 +2308,34 @@ fn project_command_approval(
             tool_activity_id: Some(ProviderActivityId::new(params.item_id)),
         }],
     ))
+}
+
+/// The file a command reads, where Codex reads the whole command as one read of one file: what it
+/// printed is that file's content, numbered where the read is `nl`'s or `cat -n`'s, as Codex
+/// often reads one. A command Codex reads as anything more, or as nothing it knows, reads no file.
+fn command_file_read(actions: &[Value]) -> Option<crate::protocol::FileRead> {
+    let [action] = actions else {
+        return None;
+    };
+    let CommandAction::Read { command, path, .. } = lower_command_action(action) else {
+        return None;
+    };
+    let mut words = command.split_whitespace();
+    let numbered = match words.next() {
+        Some("nl") => true,
+        Some("cat") => {
+            words.any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('n'))
+        }
+        _ => false,
+    };
+    Some(crate::protocol::FileRead {
+        path,
+        layout: if numbered {
+            crate::protocol::ReadLayout::Numbered
+        } else {
+            crate::protocol::ReadLayout::Plain
+        },
+    })
 }
 
 fn lower_command_action(action: &Value) -> CommandAction {
@@ -3225,6 +3255,7 @@ fn project_agent_message_completed(
     Ok(attributed(&attribution, projected))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_command_started(
     correlation: &mut NativeCorrelation,
     thread_id: &str,
@@ -3232,6 +3263,7 @@ fn project_command_started(
     item_id: String,
     command: String,
     cwd: Option<PathBuf>,
+    command_actions: &[Value],
     status: NativeCommandStatus,
 ) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
     let Some((thread, attribution)) = correlation.item_thread(thread_id, turn_id) else {
@@ -3255,6 +3287,7 @@ fn project_command_started(
         &attribution,
         vec![ProviderEvent::CommandStarted {
             activity_id: ProviderActivityId::new(item_id),
+            read: command_file_read(command_actions),
             command: strip_launcher_wrapper(command),
             cwd,
         }],
@@ -3510,6 +3543,7 @@ fn project_tool_use_started(
     attributed(
         &attribution,
         vec![ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: ProviderActivityId::new(tool.item_id()),
             name: tool_call.name,
             server: tool_call.server,
@@ -3543,12 +3577,14 @@ fn project_tool_use_completed(
                 .filter(|input| opened.input.as_ref() != Some(input))
             {
                 projected.push(ProviderEvent::ToolCallInputKnown {
+                    read: None,
                     activity_id: activity_id.clone(),
                     input,
                 });
             }
         }
         None => projected.push(ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: activity_id.clone(),
             name: tool_call.name,
             server: tool_call.server,
@@ -3882,6 +3918,7 @@ mod tests {
             command: command.to_owned(),
             cwd: None,
             status: NativeCommandStatus::InProgress,
+            command_actions: Vec::new(),
         }
     }
 
@@ -3934,6 +3971,7 @@ mod tests {
         assert_eq!(
             project(&mut correlation, tool_use_started(web_search(""))),
             [ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: ProviderActivityId::new(ITEM),
                 name: "web_search".to_owned(),
                 server: None,
@@ -3944,6 +3982,7 @@ mod tests {
             project(&mut correlation, tool_use_completed(web_search("rust"))),
             [
                 ProviderEvent::ToolCallInputKnown {
+                    read: None,
                     activity_id: ProviderActivityId::new(ITEM),
                     input: ToolCallInput::rendered("query=rust"),
                 },
@@ -3967,6 +4006,7 @@ mod tests {
                 tool_use_started(mcp_call("inProgress", serde_json::Value::Null))
             ),
             [ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: ProviderActivityId::new(ITEM),
                 name: "create_issue".to_owned(),
                 server: Some("github".to_owned()),
@@ -4014,6 +4054,7 @@ mod tests {
             ),
             [
                 ProviderEvent::ToolCallStarted {
+                    read: None,
                     activity_id: ProviderActivityId::new(ITEM),
                     name: "view_image".to_owned(),
                     server: None,
@@ -4063,6 +4104,58 @@ mod tests {
         ] {
             assert!(project(&mut correlation, notification).is_empty());
         }
+    }
+
+    /// A command Codex reads as one read of one file says the file it reads, numbered where the
+    /// read is `nl`'s; one Codex reads as more than that, or as anything else, says none.
+    #[test]
+    fn a_command_codex_reads_as_one_read_says_the_file_it_reads() {
+        let read = |command: &str, path: &str| serde_json::json!({ "type": "read", "command": command, "name": "lib.rs", "path": path });
+        let reads = |actions: Vec<serde_json::Value>| {
+            let mut correlation = reasoning_turn();
+            let mut started = command_started("read it");
+            if let NativeNotification::CommandStarted {
+                command_actions, ..
+            } = &mut started
+            {
+                *command_actions = actions;
+            }
+            match project(&mut correlation, started).into_iter().next() {
+                Some(ProviderEvent::CommandStarted { read, .. }) => read,
+                other => panic!("expected a started command, got {other:?}"),
+            }
+        };
+        let file_read = |layout| crate::protocol::FileRead {
+            path: std::path::PathBuf::from("src/lib.rs"),
+            layout,
+        };
+        assert_eq!(
+            reads(vec![read("sed -n '1,80p' src/lib.rs", "src/lib.rs")]),
+            Some(file_read(crate::protocol::ReadLayout::Plain))
+        );
+        assert_eq!(
+            reads(vec![read("nl -ba src/lib.rs", "src/lib.rs")]),
+            Some(file_read(crate::protocol::ReadLayout::Numbered))
+        );
+        assert_eq!(
+            reads(vec![read("cat -n src/lib.rs", "src/lib.rs")]),
+            Some(file_read(crate::protocol::ReadLayout::Numbered))
+        );
+        assert_eq!(
+            reads(vec![
+                read("cat src/lib.rs", "src/lib.rs"),
+                read("cat src/main.rs", "src/main.rs"),
+            ]),
+            None,
+            "two reads are no one file's content"
+        );
+        assert_eq!(
+            reads(vec![
+                serde_json::json!({ "type": "search", "command": "rg fn", "query": "fn" })
+            ]),
+            None
+        );
+        assert_eq!(reads(Vec::new()), None);
     }
 
     #[test]

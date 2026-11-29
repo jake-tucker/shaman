@@ -6822,6 +6822,7 @@ fn project_provider_event(
                 })
             }
             ProviderEvent::CommandStarted {
+read,
                 activity_id,
                 command,
                 cwd,
@@ -6837,6 +6838,7 @@ fn project_provider_event(
                             session_id,
                             SessionChange::ActivityAdded {
                                 activity: Activity::Command {
+read,
                                     id: command_activity_id,
                                     turn_id: active.turn_id,
                                     status: ActivityStatus::Active,
@@ -7042,6 +7044,7 @@ fn project_provider_event(
                     })
             }
             ProviderEvent::ToolCallStarted {
+read,
                 activity_id,
                 name,
                 server,
@@ -7060,6 +7063,7 @@ fn project_provider_event(
                             session_id,
                             SessionChange::ActivityAdded {
                                 activity: Activity::ToolCall {
+read,
                                     id: tool_call_activity_id,
                                     turn_id: active.turn_id,
                                     status: ActivityStatus::Active,
@@ -7088,7 +7092,7 @@ fn project_provider_event(
                         })
                 }
             }
-            ProviderEvent::ToolCallInputKnown { activity_id, input } => {
+            ProviderEvent::ToolCallInputKnown { read, activity_id, input } => {
                 let Some(tool_call) = active.tool_call_activities.get(&activity_id) else {
                     return fail_invalid_provider_event(
                         sessions,
@@ -7102,6 +7106,7 @@ fn project_provider_event(
                     .publish_agent_output(
                         session_id,
                         SessionChange::ToolCallInputChanged {
+read,
                             activity_id: tool_call.id,
                             input: input.content,
                             input_truncated: input.truncated,
@@ -8082,6 +8087,7 @@ mod tests {
 
         for event in [
             ProviderEvent::CommandStarted {
+                read: None,
                 activity_id: command.clone(),
                 command: "cargo test".to_owned(),
                 cwd: None,
@@ -8268,6 +8274,7 @@ running 1 test",
         let command = super::super::ProviderActivityId::new("exec-1");
         for event in [
             ProviderEvent::CommandStarted {
+                read: None,
                 activity_id: command.clone(),
                 command: "cargo test".to_owned(),
                 cwd: None,

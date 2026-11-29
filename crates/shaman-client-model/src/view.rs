@@ -28,6 +28,32 @@ pub enum FoldDisclosure {
     Staged(FoldStep),
 }
 
+impl FoldDisclosure {
+    /// A press on the line an Activity drawn with this grammar stands as,
+    /// for a Client that draws it a line: on its header, holding its content
+    /// back while it stands shut, so a shut one opens one step and an open
+    /// one shuts.
+    pub fn header_press(self) -> UnitPress {
+        UnitPress {
+            on_marker: false,
+            on_header: true,
+            hides_content: match self {
+                Self::Staged(step) => step == FoldStep::Folded,
+                Self::Binary { folded } => folded,
+            },
+        }
+    }
+
+    /// A press on what opens a Peek the rest of the way: its fold marker.
+    pub fn marker_press(self) -> UnitPress {
+        UnitPress {
+            on_marker: true,
+            on_header: false,
+            hides_content: true,
+        }
+    }
+}
+
 /// Where in a drawn unit the reader pressed, resolved by the Client that drew
 /// it: whether on the row its fold marker was drawn on, whether among its
 /// header rows, and whether the unit as drawn holds content back.

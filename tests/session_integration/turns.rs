@@ -305,6 +305,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
     turn_request.succeed();
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("fixture-command"),
             command: "cargo test --test session_integration".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -488,6 +489,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
     failing_turn_request.succeed();
 
     provider_session.emit(ProviderEvent::CommandStarted {
+        read: None,
         activity_id: ProviderActivityId::new("failed-command"),
         command: "cargo test --all".to_owned(),
         cwd: None,
@@ -603,6 +605,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
 
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("normalized-command"),
             command: "printf output".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -636,6 +639,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
             exit_status: Some(0),
         },
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("truncated-command"),
             command: "emit oversized styled output".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -654,6 +658,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
             exit_status: Some(0),
         },
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("progress-command"),
             command: "show progress".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -676,6 +681,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
             exit_status: Some(0),
         },
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("redrawn-command"),
             command: "redraw a styled progress bar".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -983,6 +989,7 @@ async fn an_interrupted_command_stores_its_final_unterminated_output_line() {
 
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("interrupted-command"),
             command: "report progress".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -1101,6 +1108,7 @@ async fn a_provider_actor_ending_settles_the_command_it_left_in_flight() {
 
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("abandoned-command"),
             command: "report progress".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -1223,6 +1231,7 @@ async fn a_restart_settles_the_turn_it_cut_off_and_the_command_it_left_in_flight
     });
     provider_session.next_turn().await.succeed();
     provider_session.emit(ProviderEvent::CommandStarted {
+        read: None,
         activity_id: ProviderActivityId::new("abandoned-command"),
         command: "report progress".to_owned(),
         cwd: Some(workspace.path().to_owned()),
@@ -2264,6 +2273,7 @@ async fn events_attributed_to_an_unknown_subagent_leave_the_session_untouched() 
             content: "A stranger's narration".to_owned(),
         },
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("strangers-command"),
             command: "echo not mine".to_owned(),
             cwd: None,

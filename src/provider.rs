@@ -1289,6 +1289,9 @@ pub enum ProviderEvent {
         activity_id: ProviderActivityId,
         command: String,
         cwd: Option<PathBuf>,
+        /// The file the command reads, where the Provider's own reading of it
+        /// says it reads one.
+        read: Option<crate::protocol::FileRead>,
     },
     CommandOutputDelta {
         activity_id: ProviderActivityId,
@@ -1342,11 +1345,16 @@ pub enum ProviderEvent {
         /// The MCP server hosting the Tool, where it has one.
         server: Option<String>,
         input: Option<ToolCallInput>,
+        /// The file the Tool reads, where the Provider knows the Tool for one
+        /// that reads a file and its arguments name it.
+        read: Option<crate::protocol::FileRead>,
     },
-    /// A started Tool Call's input, once known.
+    /// A started Tool Call's input, once known, with the file it reads where
+    /// that input names one.
     ToolCallInputKnown {
         activity_id: ProviderActivityId,
         input: ToolCallInput,
+        read: Option<crate::protocol::FileRead>,
     },
     ToolCallOutputDelta {
         activity_id: ProviderActivityId,

@@ -558,6 +558,7 @@ fn finished_command(id: ActivityId) -> (SessionSnapshot, shaman_protocol::TurnId
     let mut session = snapshot();
     let settled = turn(None, TurnStatus::Completed);
     session.activities.push(Activity::Command {
+        read: None,
         id,
         turn_id: settled.id,
         status: ActivityStatus::Completed,

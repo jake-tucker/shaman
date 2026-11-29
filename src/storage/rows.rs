@@ -1853,6 +1853,7 @@ impl StoredActivityPayload<'_> {
                 output_truncated,
                 exit_status,
             } => Activity::Command {
+                read: None,
                 id,
                 turn_id: turn_id?,
                 status,
@@ -1884,6 +1885,7 @@ impl StoredActivityPayload<'_> {
                 omitted_parts,
                 pictures,
             } => Activity::ToolCall {
+                read: None,
                 id,
                 turn_id: turn_id?,
                 status,

@@ -22,8 +22,8 @@
 //!   ([`shaman_client_model::transcript::Opening`]): a command or a Tool Call onto its last six lines and then all of
 //!   it, painted in the colours its escapes name (an ANSI colour from the theme's 16, any other as given); one still
 //!   running onto its last three once `transcript.commandAutoExpand` grows it, as a tick past its delay does; a file a
-//!   Tool Call read onto the file, highlighted by its name; and a File Change onto its paths, its diff being the Diff
-//!   Sheet's. Opening one moves no row's key and draws again only the row it stands in.
+//!   command or a Tool Call read, as its Provider says, onto the file, highlighted by its name, any numbers the read
+//!   gave its lines in a gutter beside it; and a File Change onto its paths, its diff being the Diff Sheet's. Opening one moves no row's key and draws again only the row it stands in.
 //! - **The Working Indicator** stands after the latest row: which kind of work is under way, the Model working, and how
 //!   long it has been under way, counted on the Session's clock as each second ends ([`poll`]).
 //!
@@ -58,14 +58,14 @@ use shaman_client_model::entrance::{
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::transcript::{
-    ChangedPath, CutShort, FileRead, FoldStep, GroupableKind, KeysVersion, MemberSummary,
-    OUTPUT_TRUNCATED, Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle,
-    SettledTally, TranscriptUnit, TurnMarker, WorkTally, activity_kind, earlier_lines,
-    reasoning_header, reasoning_label, running_member, show_all_lines, unknown_activity,
+    ChangedPath, CutShort, FoldStep, GroupableKind, KeysVersion, MemberSummary, OUTPUT_TRUNCATED,
+    Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle, SettledTally, ShownRead,
+    TranscriptUnit, TurnMarker, WorkTally, activity_kind, earlier_lines, reasoning_header,
+    reasoning_label, running_member, show_all_lines, unknown_activity,
 };
 use shaman_client_model::view::{FoldDisclosure, PressedUnit, UnitPress};
 use shaman_client_model::working::{
-    WorkingIndicator, WorkingState, until_elapsed_moves, working_elapsed,
+    WorkingIndicator, model_named, until_elapsed_moves, working_elapsed,
 };
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, MessageRole, MessageStatus, SessionReference,
@@ -388,8 +388,8 @@ fn transcript(
 
 /// The Working Indicator, after the latest row: the Spinner, which kind of work is under way, what a Monitoring
 /// Session waits on, the Model working in the Turn under way and how long it has been under way. It names the Model
-/// its Provider says works where it says one, and otherwise the one the Turn began with, so changing the Agent
-/// Selection while the Turn works leaves it as it was. Its words are read where a screen reader lands on it, and
+/// its Provider says works, where it says one, and never the Agent Selection, so changing that while the Turn works
+/// leaves it as it was. Its words are read where a screen reader lands on it, and
 /// never spoken by themselves.
 fn working_indicator(indicator: &WorkingIndicator, now: SessionTimestamp, k: &Kit) -> El {
     let c = &k.c;
@@ -397,10 +397,9 @@ fn working_indicator(indicator: &WorkingIndicator, now: SessionTimestamp, k: &Ki
     if let Some(watching) = &indicator.watching {
         said.push(watching.clone());
     }
-    if indicator.state == WorkingState::Working
-        && let Some(model) = indicator.model_named()
-    {
-        said.push(model.to_owned());
+    // Named by its id until the window reads the catalog, which comes with the Model Picker (E7).
+    if let Some(model) = indicator.working_model() {
+        said.push(model_named(model).to_owned());
     }
     if let Some(since) = indicator.since {
         said.push(working_elapsed(since, now));
@@ -837,10 +836,10 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, model: &Clien
     let k = &drawing.kit;
     let c = &k.c;
     let status = activity.status();
-    // A line done is drawn quiet; any other standing in its mark's colour.
+    // A line done, or saying nothing of how it stands, is drawn quiet; any other standing in its mark's colour.
     let tint = match WorkStanding::of_activity(activity) {
-        WorkStanding::Done => c.icon_muted,
-        standing => mark(standing, k).1,
+        None | Some(WorkStanding::Done) => c.icon_muted,
+        Some(standing) => mark(standing, k).1,
     };
     let what = activity_line(activity, &drawing.workspace);
     // An Activity of a kind this build does not know says what kind it was sent as in its line, which is all it says.
@@ -878,70 +877,26 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, model: &Clien
         );
     let drawn = col().w_full().min_w(0.0).gap(4.0);
     let step = model.fold_step(activity);
-    let Some(fold) = disclosure(activity, step) else {
+    let Some(fold) = Opening::disclosure(activity, step) else {
         return drawn.child(line.role("group").label(spoken.join(", ")));
     };
     let opening = Opening::of(activity, step, &drawing.workspace);
     let open = opening != Opening::Shut;
     let activity_id = activity.id();
-    let hides_content = match fold {
-        FoldDisclosure::Staged(step) => step == FoldStep::Folded,
-        FoldDisclosure::Binary { folded } => folded,
-    };
     let line = k
         .interactive(line)
         .role("button")
         .label(spoken.join(", "))
         .expanded(open)
         .on_press(move |window: &mut Window| {
-            window.press_activity(
-                activity_id,
-                fold,
-                UnitPress {
-                    on_marker: false,
-                    on_header: true,
-                    hides_content,
-                },
-            );
+            window.press_activity(activity_id, fold, fold.header_press());
         });
     let drawn = drawn.child(line);
-    match opened(key, &opening, activity_id, fold, drawing) {
+    let status = status.unwrap_or(ActivityStatus::Unknown);
+    match opened(key, &opening, activity_id, fold, status, drawing) {
         Some(opened) => drawn.child(opened),
         None => drawn,
     }
-}
-
-/// The Fold grammar an Activity's line offers at `step`, where it opens onto anything at all: a command's or a Tool
-/// Call's output in stages, its Peek and then all of it, as the TUI's does; one still running, a file read and a
-/// File Change at once, onto everything they hold.
-pub(crate) fn disclosure(activity: &Activity, step: FoldStep) -> Option<FoldDisclosure> {
-    let holds = match activity {
-        Activity::Command {
-            output,
-            output_truncated,
-            ..
-        }
-        | Activity::ToolCall {
-            output,
-            output_truncated,
-            ..
-        } => !output.is_empty() || *output_truncated,
-        Activity::FileChange { changes, .. } => !changes.is_empty(),
-        _ => false,
-    };
-    if !holds || !Opening::opens(activity) {
-        return None;
-    }
-    let at_once = FileRead::of(activity).is_some()
-        || matches!(activity, Activity::FileChange { .. })
-        || activity.status() == Some(ActivityStatus::Active);
-    Some(if at_once {
-        FoldDisclosure::Binary {
-            folded: step != FoldStep::Expanded,
-        }
-    } else {
-        FoldDisclosure::Staged(step)
-    })
 }
 
 /// What the Activity keyed `key` opens onto, under its line, while it stands open.
@@ -950,6 +905,7 @@ fn opened(
     opening: &Opening<'_>,
     activity_id: ActivityId,
     fold: FoldDisclosure,
+    status: ActivityStatus,
     drawing: &Drawing,
 ) -> Option<El> {
     let k = &drawing.kit;
@@ -1008,14 +964,19 @@ fn opened(
             }
         }
         Opening::FileRead(read) => {
-            let content = read.content.trim_end_matches(['\n', '\r']);
-            let lang = rune_kit::syntax::lang_for_path(read.path);
-            let highlights = rune_kit::syntax::highlight(lang, content);
-            let mut code_block = block().child(code(
-                content.to_owned(),
-                drawing.syntax.spans(&highlights, 0),
-                c.text_base,
-            ));
+            let (content, spans) = highlighted(read, drawing);
+            let mut lines = row().w_full().min_w(0.0).gap(12.0);
+            // The numbers the read gave its lines stand in a gutter of their own, outside what is highlighted.
+            if let Some(gutter) = read.gutter() {
+                lines = lines.child(
+                    text(gutter)
+                        .key(format!("{key}-gutter"))
+                        .font(k.ty.mono)
+                        .color(c.text_faint)
+                        .nowrap(),
+                );
+            }
+            let mut code_block = block().child(lines.child(code(content, spans, c.text_base)));
             if read.truncated {
                 code_block =
                     code_block.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
@@ -1025,7 +986,7 @@ fn opened(
         Opening::Paths(paths) => {
             let mut list = col().w_full().min_w(0.0).gap(2.0);
             for path in paths {
-                list = list.child(changed_path(path, k));
+                list = list.child(changed_path(path, status, k));
             }
             opened.child(list)
         }
@@ -1059,46 +1020,54 @@ fn show_all(
             .role("button")
             .label(said)
             .on_press(move |window: &mut Window| {
-                window.press_activity(
-                    activity_id,
-                    fold,
-                    UnitPress {
-                        on_marker: true,
-                        on_header: false,
-                        hides_content: true,
-                    },
-                );
+                window.press_activity(activity_id, fold, fold.marker_press());
             }),
         ),
     )
 }
 
 /// One path a File Change touched: the mark of how, in the theme's success for one added and its danger for one
-/// deleted, then the path; and in words the path and how it changed.
-fn changed_path(path: &ChangedPath, k: &Kit) -> El {
+/// deleted, then what the change did to it and the path, in the Transcript's words, which it also says.
+fn changed_path(path: &ChangedPath, status: ActivityStatus, k: &Kit) -> El {
     let c = &k.c;
     let (sign, tint) = match path.change {
-        PathChange::Added => ("+", theme::role(k, StatusRole::Success)),
-        PathChange::Deleted => ("−", theme::role(k, StatusRole::Error)),
-        PathChange::Edited => ("~", c.icon_muted),
-        PathChange::Moved => ("→", c.icon_muted),
+        PathChange::Add => ("+", theme::role(k, StatusRole::Success)),
+        PathChange::Delete => ("−", theme::role(k, StatusRole::Error)),
+        PathChange::Rename => ("→", c.icon_muted),
+        PathChange::Edit | PathChange::Unknown => ("~", c.icon_muted),
     };
+    let said = format!(
+        "{} {}",
+        path.change.action(status),
+        path.path.replace('\n', " ")
+    );
     row()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
         .center_y()
         .role("group")
-        .label(path.spoken())
+        .label(said.clone())
         .child(text(sign).font(k.ty.mono).color(tint))
         .child(
-            text(path.line())
+            text(said)
                 .font(k.ty.mono)
                 .color(c.text_muted)
                 .selectable(true)
                 .truncate()
                 .min_w(0.0),
         )
+}
+
+/// A file read's lines as one text, a line to a line, and the spans that colour it as code of the language its
+/// name says, from the theme's syntax colours: what the view draws a file read as.
+fn highlighted(read: &ShownRead<'_>, drawing: &Drawing) -> (String, Vec<Span>) {
+    let content = read.code();
+    let lang = rune_kit::syntax::lang_for_path(&read.path.to_string_lossy());
+    let spans = drawing
+        .syntax
+        .spans(&rune_kit::syntax::highlight(lang, &content), 0);
+    (content, spans)
 }
 
 /// The lines of a command's output as one text, a line to a line, and the spans that paint each run of it in the
@@ -1214,20 +1183,27 @@ fn activity_line(activity: &Activity, workspace: &std::path::Path) -> String {
 /// Counts the time the open Session's work has been under way, as its Working Indicator says it: wakes the window as
 /// the second under way ends, and answers whether what it says has moved since it was last drawn.
 pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
-    let counted = window
-        .model
-        .working_indicator()
-        .and_then(|indicator| indicator.since)
-        .map(|since| {
-            let now = window.session_clock.now();
-            tx.wake_after(Duration::from_millis(until_elapsed_moves(since, now)));
-            working_elapsed(since, now)
-        });
+    let counting = counting(window);
+    if let Some((_, wake)) = &counting {
+        tx.wake_after(*wake);
+    }
+    let counted = counting.map(|(said, _)| said);
     if counted == window.counted {
         return false;
     }
     window.counted = counted;
     true
+}
+
+/// What the Working Indicator says of how long its work has been under way, now, and how long until that moves: none
+/// where it counts no time.
+fn counting(window: &Window) -> Option<(String, Duration)> {
+    let since = window.model.working_indicator()?.since?;
+    let now = window.session_clock.now();
+    Some((
+        working_elapsed(since, now),
+        Duration::from_millis(until_elapsed_moves(since, now)),
+    ))
 }
 
 impl Window {
@@ -1252,6 +1228,27 @@ impl Window {
             fold,
             press,
         }));
+    }
+
+    /// Opens the open Session's Activity `activity_id` one step further, as the reader does: a shut one as a press on
+    /// its line does, and a Peek the rest of the way as its "Show all" does.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn open_further(&mut self, activity_id: ActivityId) {
+        let Some(fold) = self
+            .model
+            .open()
+            .snapshot()
+            .and_then(|snapshot| snapshot.activities.iter().find(|a| a.id() == activity_id))
+            .and_then(|found| Opening::disclosure(found, self.model.fold_step(found)))
+        else {
+            return;
+        };
+        let press = if fold == FoldDisclosure::Staged(FoldStep::Peek) {
+            fold.marker_press()
+        } else {
+            fold.header_press()
+        };
+        self.press_activity(activity_id, fold, press);
     }
 
     /// Opens a Group holding its members back, or collapses one standing open, as pressing its marker does.

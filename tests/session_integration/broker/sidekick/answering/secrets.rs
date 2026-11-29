@@ -84,6 +84,7 @@ async fn recorded_call(
     let activity_id = ProviderActivityId::new(native_id);
     sidekick_provider
         .emit_and_wait_until_observed(ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: activity_id.clone(),
             name: "answer_questionnaire".to_owned(),
             server: Some("shaman".to_owned()),
@@ -95,6 +96,7 @@ async fn recorded_call(
         // the block closes.
         sidekick_provider
             .emit_and_wait_until_observed(ProviderEvent::ToolCallInputKnown {
+                read: None,
                 activity_id: activity_id.clone(),
                 input: recorded_input(&arguments),
             })

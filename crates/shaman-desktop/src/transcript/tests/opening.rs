@@ -182,19 +182,51 @@ fn a_commands_output_is_drawn_in_its_colours_and_without_its_escapes() {
     let key = activity_key(ids[0]);
     press(&mut rt, &line_key(&key));
     assert_eq!(opened_text(&rt, &key), "ok 3 passed\nerror: given");
+
+    // What is drawn is the text the view paints, run by run, in the window's own styles. Rune reports no span of a
+    // drawn text, so the spans are read from the one function the view draws them with.
+    let styles = styles(rt.state.theme, crate::theme::Form::Light);
+    let drawing = drawing_in(&styles);
+    let Opening::Output(output) = Opening::of(
+        &snapshot.activities[0],
+        FoldStep::Peek,
+        &fixtures::workspace(),
+    ) else {
+        panic!("its output");
+    };
+    let (content, spans) = painted(&output.shown().lines, &drawing);
+    assert_eq!(content, opened_text(&rt, &key));
+    let colours = spans
+        .iter()
+        .map(|span| span.color.map(|colour| colour.hex()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        colours,
+        [
+            Some(styles.ansi.color(2).hex()),
+            Some(styles.ansi.color(9).hex()),
+            Some("#010203ff".to_owned()),
+        ],
+        "green, bold red brightened, and one given outright"
+    );
+}
+
+/// What the Transcript is drawn in, under `styles`.
+fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
+    Drawing {
+        kit: styles.kit.clone(),
+        markdown: styles.markdown.clone(),
+        syntax: styles.syntax,
+        ansi: styles.ansi,
+        workspace: fixtures::workspace(),
+    }
 }
 
 #[test]
 fn each_run_is_painted_from_the_themes_16_ansi_colours_and_a_colour_given_outright_as_given() {
     for theme in [Theme::NEUTRAL, crate::theme::tests::ODD] {
         let styles = styles(theme, crate::theme::Form::Dark);
-        let drawing = Drawing {
-            kit: styles.kit.clone(),
-            markdown: styles.markdown.clone(),
-            syntax: styles.syntax,
-            ansi: styles.ansi,
-            workspace: fixtures::workspace(),
-        };
+        let drawing = drawing_in(&styles);
         let lines = shaman_client_model::transcript::output_lines(
             "\x1b[31mred\x1b[0m plain \x1b[1;32mbold\x1b[0m\n\x1b[38;2;1;2;3mgiven\x1b[0m \x1b[38;5;196mindexed\x1b[4;44mback",
         );
@@ -240,17 +272,32 @@ fn a_running_command_keeps_its_last_three_lines_on_show_once_command_auto_expand
         working_on(|turn| vec![printed(turn, 5, ActivityStatus::Active)], 1_000);
     let key = activity_key(ids[0]);
 
-    // With the Setting at no delay, a tick grows it, and nothing more is owed.
-    let (mut rt, mut replies) = lone(&snapshot, |settings| {
-        settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(0);
-    });
+    // With the Setting at no delay, the reply that lands the Session wants ticks, and a tick grows it.
+    let (mut rt, mut replies, _) =
+        listing_under(&[(snapshot.session.clone(), "Opening")], |settings| {
+            settings.transcript.groups = GroupPosture::Off;
+            settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(0);
+        });
+    let reference = carried_into(&mut rt, &mut replies, &snapshot.session);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut rt);
+    let landed = std::iter::from_fn(|| replies.ready())
+        .filter_map(|reply| reply.wants)
+        .last()
+        .expect("the Session's landing is answered");
+    assert!(
+        landed.ticking,
+        "the window wants ticks while it is owed its growth"
+    );
     assert!(
         !drawn(&rt, &opened_key(&key)),
         "it enters on its line alone"
-    );
-    assert!(
-        rt.state.model.owes_live_output_growth(),
-        "the window wants ticks while it is owed its growth"
     );
     let before = revisions(&rt);
     hand(&mut rt, RuntimeEvent::Tick);
@@ -296,9 +343,22 @@ fn a_file_read_opens_onto_the_file_it_read_and_a_file_change_onto_its_paths() {
         !drawn(&rt, &format!("{key}-earlier")),
         "a file read is shown whole"
     );
-    assert_eq!(
-        rune_kit::syntax::lang_for_path("src/transcript.rs"),
-        Some("rust")
+    assert!(
+        !drawn(&rt, &format!("{key}-gutter")),
+        "its lines were read unnumbered"
+    );
+    // Highlighted as Rust by its name, in the theme's syntax colours. Rune reports no span of a drawn text, so the
+    // spans are read from the one function the view draws them with.
+    let styles = styles(rt.state.theme, crate::theme::Form::Light);
+    let read_activity = snapshot.activities.iter().find(|a| a.id() == read).unwrap();
+    let shown = ShownRead::of(read_activity).expect("a file read");
+    let (content, spans) = highlighted(&shown, &drawing_in(&styles));
+    assert_eq!(content, opened_text(&rt, &key));
+    let keyword = content.find("use").unwrap();
+    assert!(
+        spans.iter().any(|span| span.start as usize == keyword
+            && span.color == Some(styles.syntax.color(rune_kit::syntax::Syntax::Keyword))),
+        "`use` is a keyword: {spans:?}"
     );
     settle(&mut rt);
     press(&mut rt, &line_key(&key));
@@ -313,12 +373,40 @@ fn a_file_read_opens_onto_the_file_it_read_and_a_file_change_onto_its_paths() {
     );
     assert_eq!(
         group_name(&rt, &opened_key(&key)),
-        (format!("{edited} edited"), None),
-        "its diff is the Diff Sheet's to come"
+        (format!("Edited {edited}"), None),
+        "in the Transcript's words; its diff is the Diff Sheet's to come"
     );
 }
 
-/// The model `turn` began with, as its Agent Selection named it then.
+#[test]
+fn a_numbered_read_draws_its_numbers_in_a_gutter_beside_the_code() {
+    let (snapshot, _, ids) = working_on(
+        |turn| {
+            let mut read = fixtures::command(turn, "nl -ba src/lib.rs", ActivityStatus::Completed);
+            if let Activity::Command {
+                output,
+                read: reads,
+                ..
+            } = &mut read
+            {
+                *output = "     9\tfn main() {\n    10\t    run();\n    11\t}\n".to_owned();
+                *reads = Some(shaman_protocol::FileRead {
+                    path: "src/lib.rs".into(),
+                    layout: shaman_protocol::ReadLayout::Numbered,
+                });
+            }
+            vec![read]
+        },
+        1_000,
+    );
+    let (mut rt, _) = lone(&snapshot, |_| ());
+    let key = activity_key(ids[0]);
+    press(&mut rt, &line_key(&key));
+    assert_eq!(opened_text(&rt, &key), "fn main() {\n    run();\n}");
+    assert_eq!(text_of(&rt, &format!("{key}-gutter")), " 9\n10\n11");
+}
+
+/// The Model `turn` began with, as its Agent Selection named it then.
 fn began_with(snapshot: &mut SessionSnapshot, turn: TurnId, model: &str) {
     let turn = snapshot.turns.iter_mut().find(|t| t.id == turn).unwrap();
     turn.agent = Some(AgentIdentity {
@@ -333,44 +421,13 @@ fn began_with(snapshot: &mut SessionSnapshot, turn: TurnId, model: &str) {
 
 #[test]
 fn the_working_indicator_stands_after_the_latest_row_naming_its_model_and_counting_its_time() {
-    let since = 1_700_000_000_000;
+    let since = crate::testing::NOW;
     let (mut snapshot, turn, ids) = working_on(
         |turn| vec![printed(turn, 1, ActivityStatus::Completed)],
         since,
     );
     began_with(&mut snapshot, turn, "claude-fable-5-2");
-    let (mut rt, _) = lone(&snapshot, |_| ());
-    let now = Rc::new(Cell::new(since + 12_400));
-    rt.update(|window, _| window.session_clock = SessionClock::at(now.clone()));
-    rt.frame(0.0);
-
-    let detail = format!("{WORKING_INDICATOR}-detail");
-    assert_eq!(
-        text_of(&rt, &format!("{WORKING_INDICATOR}-label")),
-        "Working"
-    );
-    assert_eq!(text_of(&rt, &detail), "claude-fable-5-2 · 12s");
-    assert_eq!(
-        element(&rt, WORKING_INDICATOR).label.as_deref(),
-        Some("Working, claude-fable-5-2, 12s")
-    );
-    let latest = crate::testing::rect(&rt, &activity_key(ids[0]));
-    assert!(
-        crate::testing::rect(&rt, WORKING_INDICATOR).y >= latest.bottom(),
-        "after the latest row"
-    );
-
-    // Its time counts on, the window woken as each second ends and drawn then.
-    now.set(since + 13_000);
-    rt.frame(0.6);
-    assert_eq!(text_of(&rt, &detail), "claude-fable-5-2 · 13s");
-    now.set(since + 61_000);
-    rt.frame(1.0);
-    assert_eq!(text_of(&rt, &detail), "claude-fable-5-2 · 1m 01s");
-
-    // Where its Provider says which Model works, that one, whatever the Turn began with.
-    let mut evidenced = snapshot.clone();
-    evidenced.current_model = Some(WorkingModel {
+    snapshot.current_model = Some(WorkingModel {
         turn_id: turn,
         model: ModelAttribution {
             provider: ProviderId::new("claude"),
@@ -378,10 +435,64 @@ fn the_working_indicator_stands_after_the_latest_row_naming_its_model_and_counti
             actual: ModelId::new("claude-opus-5-5"),
         },
     });
-    let (mut rt, _) = lone(&evidenced, |_| ());
-    rt.update(|window, _| window.session_clock = SessionClock::at(Rc::new(Cell::new(since))));
+    let (mut rt, _) = lone(&snapshot, |_| ());
+    let now = Rc::new(Cell::new(since + 12_400));
+    rt.update(|window, _| window.session_clock = SessionClock::at(now.clone()));
     rt.frame(0.0);
+
+    // It names the Model its Provider says works, beneath the selection the Turn began with.
+    let detail = format!("{WORKING_INDICATOR}-detail");
+    assert_eq!(
+        text_of(&rt, &format!("{WORKING_INDICATOR}-label")),
+        "Working"
+    );
+    assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 12s");
+    assert_eq!(
+        element(&rt, WORKING_INDICATOR).label.as_deref(),
+        Some("Working, claude-opus-5-5, 12s")
+    );
+    let latest = crate::testing::rect(&rt, &activity_key(ids[0]));
+    assert!(
+        crate::testing::rect(&rt, WORKING_INDICATOR).y >= latest.bottom(),
+        "after the latest row"
+    );
+
+    // The window is woken as the second under way ends: 0.6 s on at 12.4 s, 0.1 s on at 12.9 s. Rune's own
+    // deadline is the next frame here, which the window's other parts ask for, so what the indicator asks is read
+    // from the one function its poll asks by.
+    assert_eq!(
+        counting(&rt.state),
+        Some(("12s".to_owned(), std::time::Duration::from_millis(600)))
+    );
+    now.set(since + 12_900);
+    rt.frame(0.0);
+    assert_eq!(
+        counting(&rt.state),
+        Some(("12s".to_owned(), std::time::Duration::from_millis(100)))
+    );
+    assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 12s");
+    now.set(since + 13_000);
+    rt.frame(0.1);
+    assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 13s");
+    now.set(since + 61_000);
+    rt.frame(1.0);
+    assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 1m 01s");
+
+    // Changing the Agent Selection while the Turn works leaves what it names as it was.
+    let mut reselected = snapshot.clone();
+    reselected.session.agent_selection = Some(AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-haiku-5-5"),
+        options: Vec::new(),
+    });
+    let (rt, _) = lone(&reselected, |_| ());
     assert_eq!(text_of(&rt, &detail), "claude-opus-5-5 · 0s");
+
+    // With no evidence of which Model works, it names none, as an absent Model asserts nothing.
+    let mut unevidenced = snapshot.clone();
+    unevidenced.current_model = None;
+    let (rt, _) = lone(&unevidenced, |_| ());
+    assert_eq!(text_of(&rt, &detail), "0s");
 
     // Settled, there is none.
     let mut settled = snapshot.clone();

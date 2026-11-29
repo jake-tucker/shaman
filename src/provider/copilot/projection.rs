@@ -4383,6 +4383,7 @@ fn project_tool_started(
                 streamed_output: String::new(),
             },
             vec![ProviderEvent::CommandStarted {
+                read: None,
                 activity_id,
                 command,
                 cwd,
@@ -4411,6 +4412,7 @@ fn project_tool_started(
                     name,
                     server,
                     input: Some(input),
+                    read: super::tools::file_read(started),
                 }],
             )
         }
@@ -4536,6 +4538,7 @@ fn surface_withheld_spawn(
         input,
     } = withheld;
     let mut projected = vec![ProviderEvent::ToolCallStarted {
+        read: None,
         activity_id: activity_id.clone(),
         name,
         server,
@@ -6618,6 +6621,7 @@ mod tests {
                 }),
             ),
             [ProviderEvent::CommandStarted {
+                read: None,
                 activity_id: command.clone(),
                 command: "cargo nextest run".to_owned(),
                 cwd: None,
@@ -6658,6 +6662,43 @@ mod tests {
         );
     }
 
+    /// Copilot's own `view` says the file it reads, laid out as the diff that changes nothing its
+    /// result's detailed content is; an MCP server's tool of the same name says none.
+    #[test]
+    fn a_view_says_the_file_it_reads() {
+        let reads = |started: serde_json::Value| {
+            let mut correlation = in_turn();
+            project(&mut correlation, "tool.execution_start", started)
+                .into_iter()
+                .filter_map(|event| match event {
+                    ProviderEvent::ToolCallStarted { read, .. } => read,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reads(json!({
+                "toolCallId": "t1",
+                "toolName": "view",
+                "arguments": { "path": "src/lib.rs", "view_range": [1, 20] },
+            })),
+            [crate::protocol::FileRead {
+                path: std::path::PathBuf::from("src/lib.rs"),
+                layout: crate::protocol::ReadLayout::UnchangedDiff,
+            }]
+        );
+        assert_eq!(
+            reads(json!({
+                "toolCallId": "t2",
+                "toolName": "files-view",
+                "mcpServerName": "files",
+                "mcpToolName": "view",
+                "arguments": { "path": "src/lib.rs" },
+            })),
+            []
+        );
+    }
+
     #[test]
     fn a_tool_call_streams_its_output_and_settles_counting_what_it_left_out() {
         let mut correlation = in_turn();
@@ -6675,6 +6716,7 @@ mod tests {
                 }),
             ),
             [ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: tool_call.clone(),
                 name: "screenshot".to_owned(),
                 server: Some("browser".to_owned()),
@@ -7296,6 +7338,7 @@ mod tests {
             [AttributedProviderEvent {
                 attribution: subagent("agent-1"),
                 event: ProviderEvent::CommandStarted {
+                    read: None,
                     activity_id: tool_activity_id("t-sub"),
                     command: "cargo audit".to_owned(),
                     cwd: None,
@@ -7584,6 +7627,7 @@ mod tests {
             ),
             [
                 ProviderEvent::ToolCallStarted {
+                    read: None,
                     activity_id: tool_activity_id("t-spawn"),
                     name: "task".to_owned(),
                     server: None,
@@ -7636,6 +7680,7 @@ mod tests {
             project(&mut correlation, "session.idle", json!({})),
             [
                 ProviderEvent::ToolCallStarted {
+                    read: None,
                     activity_id: tool_activity_id("t-spawn"),
                     name: "task".to_owned(),
                     server: None,
@@ -8341,6 +8386,7 @@ mod tests {
                 }),
             ),
             [ProviderEvent::ToolCallStarted {
+                read: None,
                 activity_id: tool_activity_id("t-linear"),
                 name: "list_issues".to_owned(),
                 server: Some("linear".to_owned()),

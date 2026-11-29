@@ -979,6 +979,7 @@ fn a_folded_turn_in_a_subagent_session_keeps_its_delegation_visible() {
     child.messages.insert(0, spawn);
     child.messages.push(answer);
     child.activities.push(Activity::Command {
+        read: None,
         id: command_id,
         turn_id,
         status: ActivityStatus::Completed,

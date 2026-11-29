@@ -88,6 +88,7 @@ async fn run_command(
     let activity_id = ProviderActivityId::new(command);
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: activity_id.clone(),
             command: command.to_owned(),
             cwd: None,

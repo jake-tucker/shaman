@@ -1311,6 +1311,7 @@ mod tests {
 
     fn command(turn_id: TurnId, status: ActivityStatus, output: &str) -> Activity {
         Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id,
             status,
@@ -1750,6 +1751,7 @@ mod tests {
         let with_tool_call = || {
             let mut persisted = session(directory.path());
             let activity = Activity::ToolCall {
+                read: None,
                 id: ActivityId::new(),
                 turn_id: persisted.snapshot.turns[1].id,
                 status: ActivityStatus::Active,
@@ -1963,6 +1965,7 @@ mod tests {
                 diff_summary: None,
             },
             Activity::ToolCall {
+                read: None,
                 id: ActivityId::new(),
                 turn_id: working,
                 status: ActivityStatus::Active,
@@ -2169,6 +2172,7 @@ mod tests {
                     }],
                 },
                 SessionChange::ToolCallInputChanged {
+                    read: None,
                     activity_id: tool_call,
                     input: "{\"query\":\"sqlite upsert\"}".to_owned(),
                     input_truncated: false,

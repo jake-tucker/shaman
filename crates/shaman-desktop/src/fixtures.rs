@@ -253,6 +253,7 @@ pub(crate) fn act(snapshot: &mut SessionSnapshot, activity: Activity) -> Activit
 /// A command of `turn_id`'s that ran `command` and stands at `status`.
 pub(crate) fn command(turn_id: TurnId, command: &str, status: ActivityStatus) -> Activity {
     Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status,
@@ -267,6 +268,7 @@ pub(crate) fn command(turn_id: TurnId, command: &str, status: ActivityStatus) ->
 /// A Tool Call of `turn_id`'s, of the Tool `name` given `input`, settled.
 pub(crate) fn tool_call(turn_id: TurnId, name: &str, input: &str) -> Activity {
     Activity::ToolCall {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status: ActivityStatus::Completed,
@@ -281,12 +283,21 @@ pub(crate) fn tool_call(turn_id: TurnId, name: &str, input: &str) -> Activity {
     }
 }
 
-/// A Tool Call of `turn_id`'s reading the file `file`, as the Tool fixtures and MCP's filesystem server name, that read
-/// what `content` says.
+/// A Tool Call of `turn_id`'s reading the file `file`, its input rendered as Shaman renders `{"path": file}`, that
+/// read what `content` says, its lines as they stand, as its Provider says.
 pub(crate) fn read(turn_id: TurnId, file: &str, content: &str) -> Activity {
     let mut read = tool_call(turn_id, "read_file", &format!("path={file}"));
-    if let Activity::ToolCall { output, .. } = &mut read {
+    if let Activity::ToolCall {
+        output,
+        read: reads,
+        ..
+    } = &mut read
+    {
         *output = content.to_owned();
+        *reads = Some(shaman_protocol::FileRead {
+            path: PathBuf::from(file),
+            layout: shaman_protocol::ReadLayout::Plain,
+        });
     }
     read
 }

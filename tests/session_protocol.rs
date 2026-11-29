@@ -2208,6 +2208,7 @@ fn command_activity_lifecycle_uses_typed_incremental_updates() {
             revision: SessionRevision(8),
             changes: vec![SessionChange::ActivityAdded {
                 activity: Activity::Command {
+                    read: None,
                     id: activity_id,
                     turn_id,
                     status: ActivityStatus::Active,
@@ -2312,6 +2313,7 @@ fn tool_call_activity_lifecycle_uses_typed_incremental_updates() {
             revision: SessionRevision(8),
             changes: vec![SessionChange::ActivityAdded {
                 activity: Activity::ToolCall {
+                    read: None,
                     id: activity_id,
                     turn_id,
                     status: ActivityStatus::Active,
@@ -2330,6 +2332,7 @@ fn tool_call_activity_lifecycle_uses_typed_incremental_updates() {
             session_id,
             revision: SessionRevision(9),
             changes: vec![SessionChange::ToolCallInputChanged {
+                read: None,
                 activity_id,
                 input: "title=Fix the seam".to_owned(),
                 input_truncated: true,

@@ -45,8 +45,9 @@ pub(super) use shaman_client_model::transcript::{
     TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, UnitKey,
 };
 use shaman_client_model::transcript::{
-    GroupableKind, OUTPUT_TRUNCATED, RunColour, RunStyle, SettledTurn, TranscriptUnit, TurnMarker,
-    WorkKind, output_lines, reasoning_heading, resolved_fold_step,
+    ChangedPath, GroupableKind, LIVE_TAIL, OUTPUT_TRUNCATED, PEEK_TAIL, RunColour, RunStyle,
+    SettledTurn, TranscriptUnit, TurnMarker, WorkKind, output_disclosure, output_lines,
+    reasoning_heading, resolved_fold_step,
 };
 
 use crate::{
@@ -77,12 +78,13 @@ use super::{
 const MAX_TRANSCRIPT_SOURCE_LINE_ROWS: usize = 1_000;
 
 /// Wrapped rows of output tail a settled command Activity's or Tool Call's
-/// Peek shows below its fold marker.
-const PEEK_OUTPUT_ROWS: usize = 6;
+/// Peek shows below its fold marker: the model's tail, counted in rows.
+const PEEK_OUTPUT_ROWS: usize = PEEK_TAIL;
 
 /// Wrapped rows of live tail an Active command Activity or Tool Call shows
-/// while it streams, before it settles into its folded single row.
-const LIVE_TAIL_ROWS: usize = 3;
+/// while it streams, before it settles into its folded single row: the
+/// model's live tail, counted in rows.
+const LIVE_TAIL_ROWS: usize = LIVE_TAIL;
 
 /// The gutter an Activity's subordinate content sits in, so a fold or
 /// truncation marker lines up with the lines it stands in for.
@@ -2130,34 +2132,12 @@ fn provisional_fingerprint(provisional: &[&PendingPrompt]) -> u64 {
     hasher.finish()
 }
 
-enum ContentToken {
-    Text(String),
-    Tab,
-    LineBreak,
-}
-
-/// Reduces Session content to printable text and layout controls. Every
-/// escape/control sequence omitted here stays invisible in the strip-only
-/// rendering path, as the styled one ([`output_lines`]) leaves it too.
-fn content_tokens(text: &str) -> impl Iterator<Item = ContentToken> {
-    AnsiScanner::default()
-        .feed(text)
-        .into_iter()
-        .filter_map(|fragment| match fragment.into_role() {
-            FragmentRole::Text(text) => Some(ContentToken::Text(text)),
-            FragmentRole::Tab => Some(ContentToken::Tab),
-            FragmentRole::LineBreak => Some(ContentToken::LineBreak),
-            FragmentRole::Sgr(_)
-            | FragmentRole::Hyperlink(_)
-            | FragmentRole::CarriageReturn
-            | FragmentRole::Invisible => None,
-        })
-}
-
 /// Removes terminal control sequences from Session content before it becomes
 /// cell symbols. Provider output can carry raw ANSI escapes (colored build
 /// logs, cursor movement); written verbatim they desynchronize the terminal
-/// from ratatui's cell model, leaving stale characters on screen.
+/// from ratatui's cell model, leaving stale characters on screen. Every
+/// escape or control sequence is left out, as the styled path
+/// ([`output_lines`]) leaves out what it does not read.
 fn sanitize_content(text: &str) -> std::borrow::Cow<'_, str> {
     if !text
         .chars()
@@ -2166,11 +2146,15 @@ fn sanitize_content(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    for token in content_tokens(text) {
-        match token {
-            ContentToken::Text(text) => out.push_str(&text),
-            ContentToken::Tab => out.push_str("    "),
-            ContentToken::LineBreak => out.push('\n'),
+    for fragment in AnsiScanner::default().feed(text) {
+        match fragment.into_role() {
+            FragmentRole::Text(text) => out.push_str(&text),
+            FragmentRole::Tab => out.push_str("    "),
+            FragmentRole::LineBreak => out.push('\n'),
+            FragmentRole::Sgr(_)
+            | FragmentRole::Hyperlink(_)
+            | FragmentRole::CarriageReturn
+            | FragmentRole::Invisible => {}
         }
     }
     std::borrow::Cow::Owned(out)
@@ -3356,13 +3340,7 @@ fn push_output_fold(
         hides_content,
         // A still-streaming entry's tail is not a staged Fold the reader
         // chose, so one click still opens the whole stream.
-        fold: if status == ActivityStatus::Active {
-            FoldDisclosure::Binary {
-                folded: step != FoldStep::Expanded,
-            }
-        } else {
-            FoldDisclosure::Staged(step)
-        },
+        fold: output_disclosure(status, step),
         marker_source_line,
     }
 }
@@ -3553,13 +3531,6 @@ fn push_annotation(lines: &mut Vec<StyledLine>, text: &str, indent: &str, theme:
     ]));
 }
 
-struct FileChangeActions {
-    create: &'static str,
-    delete: &'static str,
-    rename: &'static str,
-    edit: &'static str,
-}
-
 /// Projects a FileChange Activity as one compact row per changed file. A
 /// folded entry lists the first few rows and reports the rest through the same
 /// fold marker and the same per-entry Fold state a command Activity uses,
@@ -3575,61 +3546,16 @@ fn push_file_change_activity(
 ) -> UnitAnchor {
     use crate::protocol::ActivityStatus;
 
-    let (marker, style, actions) = match status {
-        ActivityStatus::Active => (
-            spinner::MARKER,
-            theme.accent.primary,
-            FileChangeActions {
-                create: "Creating",
-                delete: "Deleting",
-                rename: "Renaming",
-                edit: "Editing",
-            },
-        ),
-        ActivityStatus::Completed => (
-            "✓ ",
-            theme.feedback.success,
-            FileChangeActions {
-                create: "Created",
-                delete: "Deleted",
-                rename: "Renamed",
-                edit: "Edited",
-            },
-        ),
-        ActivityStatus::Failed => (
-            "× ",
-            theme.feedback.error,
-            FileChangeActions {
-                create: "Failed to create",
-                delete: "Failed to delete",
-                rename: "Failed to rename",
-                edit: "Failed to edit",
-            },
-        ),
-        // Cut off by an interrupt: the face an interrupted Turn wears, so the
-        // stop reads as a stop rather than as the change going wrong, and
-        // agrees with the Group header counting it as stopped.
-        ActivityStatus::Interrupted => (
-            "× ",
-            theme.feedback.warning,
-            FileChangeActions {
-                create: "Stopped creating",
-                delete: "Stopped deleting",
-                rename: "Stopped renaming",
-                edit: "Stopped editing",
-            },
-        ),
-        ActivityStatus::Unknown => (
-            "? ",
-            theme.text.subdued,
-            FileChangeActions {
-                create: "Created",
-                delete: "Deleted",
-                rename: "Renamed",
-                edit: "Edited",
-            },
-        ),
+    let marker = match status {
+        ActivityStatus::Active => spinner::MARKER,
+        ActivityStatus::Completed => "✓ ",
+        ActivityStatus::Failed | ActivityStatus::Interrupted => "× ",
+        ActivityStatus::Unknown => "? ",
     };
+    // The model's role for it, a stop taking the face an interrupted Turn
+    // wears, so it agrees with the Group header counting it as stopped.
+    let style =
+        StatusRole::of_status(status).map_or(theme.text.subdued, |role| role_style(role, theme));
     let header_start = lines.len();
     let listed = if folded {
         changes.len().min(FOLDED_FILE_CHANGE_PATHS)
@@ -3637,29 +3563,8 @@ fn push_file_change_activity(
         changes.len()
     };
     for change in &changes[..listed] {
-        let (action, path) = match change {
-            FileChange::Add { path } => (actions.create, transcript_path(path, workspace)),
-            FileChange::Delete { path } => (actions.delete, transcript_path(path, workspace)),
-            FileChange::Update {
-                path,
-                moved_to: Some(moved_to),
-            } => (
-                actions.rename,
-                format!(
-                    "{} → {}",
-                    transcript_path(path, workspace),
-                    transcript_path(moved_to, workspace)
-                ),
-            ),
-            FileChange::Update {
-                path,
-                moved_to: None,
-            } => (actions.edit, transcript_path(path, workspace)),
-            FileChange::Unknown => (
-                "Changed",
-                "a file, in a way this Shaman does not know".to_owned(),
-            ),
-        };
+        let ChangedPath { change, path } = ChangedPath::of(change, workspace);
+        let action = change.action(status);
         let marker_lead = format!("  {marker}");
         let path = sanitize_content(&path).replace('\n', " ");
         let row_width = usize::from(width);
@@ -4265,15 +4170,20 @@ pub(super) fn subagent_marker(
 ) -> (&'static str, Style) {
     use crate::protocol::ActivityStatus;
 
-    match status {
-        ActivityStatus::Active => (spinner::MARKER, theme.accent.primary),
-        ActivityStatus::Completed => ("✓ ", theme.text.subdued),
-        ActivityStatus::Failed => ("× ", theme.feedback.error),
-        // Stopped on request: the same face an interrupted Turn wears, so a
-        // stop reads as a stop rather than as the Subagent going wrong.
-        ActivityStatus::Interrupted => ("× ", theme.feedback.warning),
-        ActivityStatus::Unknown => ("? ", theme.text.subdued),
-    }
+    let marker = match status {
+        ActivityStatus::Active => spinner::MARKER,
+        ActivityStatus::Completed => "✓ ",
+        ActivityStatus::Failed | ActivityStatus::Interrupted => "× ",
+        ActivityStatus::Unknown => "? ",
+    };
+    // The model's role for it, a stop taking the face an interrupted Turn
+    // wears; a Subagent done is kept quiet rather than painted as a success,
+    // and one of a status this build does not know is drawn subdued too.
+    let style = match StatusRole::of_status(status) {
+        Some(StatusRole::Success) | None => theme.text.subdued,
+        Some(role) => role_style(role, theme),
+    };
+    (marker, style)
 }
 
 /// Places already-styled Reasoning content in the Activity gutter.
@@ -5033,6 +4943,7 @@ mod tests {
     #[test]
     fn activity_base_ansi_colors_follow_theme_palette() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5080,6 +4991,7 @@ mod tests {
     #[test]
     fn bold_promotes_only_normal_ansi_foregrounds_to_bright_palette() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5212,6 +5124,7 @@ mod tests {
     #[test]
     fn transcript_cache_rebuilds_when_only_the_theme_changes() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5278,6 +5191,7 @@ mod tests {
     #[test]
     fn transcript_cache_rebuilds_when_only_the_fold_state_changes() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5390,6 +5304,7 @@ mod tests {
     #[test]
     fn command_output_truncation_marker_renders_apart_from_the_output() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5433,6 +5348,7 @@ mod tests {
     #[test]
     fn tool_call_markers_and_note_render_apart_from_its_output() {
         let activity = Activity::ToolCall {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5618,6 +5534,7 @@ mod tests {
     #[test]
     fn command_output_ending_in_the_marker_text_renders_as_ordinary_output() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5703,6 +5620,7 @@ mod tests {
     #[test]
     fn activity_projection_retains_osc_8_link_targets() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -5795,6 +5713,7 @@ mod tests {
 
     fn command(command: &str, output: &str) -> Activity {
         Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Completed,
@@ -7764,6 +7683,7 @@ mod tests {
     #[test]
     fn a_commands_marker_gutters_prefixes_and_fold_marker_are_chrome() {
         let activity = Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id: TurnId::new(),
             status: ActivityStatus::Failed,
@@ -8520,6 +8440,7 @@ mod tests {
                     for cwd in [None, Some(PathBuf::from("work"))] {
                         let hides_content = !output.is_empty() || output_truncated || cwd.is_some();
                         let activity = Activity::Command {
+                            read: None,
                             id: ActivityId::new(),
                             turn_id: TurnId::new(),
                             status,
@@ -8579,6 +8500,7 @@ mod tests {
                         || output_truncated
                         || omitted_parts > 0;
                     let activity = Activity::ToolCall {
+                        read: None,
                         id: ActivityId::new(),
                         turn_id: TurnId::new(),
                         status,
@@ -8772,6 +8694,7 @@ mod tests {
         let long_output = "\x1b[32mok\x1b[0m line of output\n".repeat(2_000);
         let activities = [
             Activity::Command {
+                read: None,
                 id: ActivityId::new(),
                 turn_id: TurnId::new(),
                 status: ActivityStatus::Active,
@@ -8782,6 +8705,7 @@ mod tests {
                 exit_status: None,
             },
             Activity::ToolCall {
+                read: None,
                 id: ActivityId::new(),
                 turn_id: TurnId::new(),
                 status: ActivityStatus::Completed,

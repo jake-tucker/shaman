@@ -442,16 +442,19 @@ impl ValidatedChanges {
                 SessionChange::ToolCallInputChanged {
                     input,
                     input_truncated,
+                    read,
                     ..
                 } => {
                     let Activity::ToolCall {
                         input: current_input,
                         input_truncated: current_input_truncated,
+                        read: current_read,
                         ..
                     } = &mut next.activities[resolved()]
                     else {
                         unreachable!("{RESOLVED}");
                     };
+                    current_read.clone_from(read);
                     current_input.clone_from(input);
                     *current_input_truncated = *input_truncated;
                 }
@@ -3050,6 +3053,7 @@ mod tests {
         snapshot.turns.push(active_continuation(turn_id));
         let id = ActivityId::new();
         let added = |pictures| Activity::ToolCall {
+            read: None,
             id,
             turn_id,
             status: ActivityStatus::Active,

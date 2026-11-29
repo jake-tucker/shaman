@@ -140,6 +140,7 @@ fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnap
             },
         ]);
         snapshot.activities.push(Activity::Command {
+            read: None,
             id: activity_id,
             turn_id,
             status: ActivityStatus::Completed,

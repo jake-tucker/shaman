@@ -303,6 +303,7 @@ async fn subagent_attributed_content_fills_the_child_session_and_never_the_paren
         },
         ProviderEvent::AgentMessageCompleted,
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("child-command"),
             command: "cargo tree".to_owned(),
             cwd: None,

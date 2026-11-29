@@ -258,6 +258,7 @@ fn transcript_content_with_terminal_escapes_renders_sanitized_cells() {
         .content = "\x1b[31mPrompt section 1\x1b[0m".to_owned();
     let activity_id = ActivityId::new();
     snapshot.activities.push(Activity::Command {
+        read: None,
         id: activity_id,
         turn_id,
         status: ActivityStatus::Completed,
@@ -407,6 +408,7 @@ pub(super) fn application_with_ansi_palette_output(
         output.push('\n');
     }
     snapshot.activities.push(Activity::Command {
+        read: None,
         id: activity_id,
         turn_id: snapshot.turns[0].id,
         status: ActivityStatus::Completed,
@@ -447,6 +449,7 @@ fn escape_laden_transcript_stays_clean_after_scroll_and_session_switch() {
     set_turn_in_flight(&mut escaped, turn_id);
     let activity_id = ActivityId::new();
     escaped.activities.push(Activity::Command {
+        read: None,
         id: activity_id,
         turn_id,
         status: ActivityStatus::Completed,
@@ -518,6 +521,7 @@ fn activity_sgr_styles_patch_over_each_activity_base_style() {
             text: "failure \x1b[4;7munder reversed\x1b[0m plain error".to_owned(),
         },
         Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id,
             status: ActivityStatus::Completed,
@@ -580,6 +584,7 @@ fn named_themes_leave_extended_sgr_foregrounds_and_backgrounds_untouched() {
     let turn_id = snapshot.turns[0].id;
     set_turn_in_flight(&mut snapshot, turn_id);
     let activity = Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status: ActivityStatus::Completed,
@@ -626,6 +631,7 @@ fn command_output_osc_8_hyperlinks_render_with_link_style() {
     let turn_id = snapshot.turns[0].id;
     set_turn_in_flight(&mut snapshot, turn_id);
     let activity = Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status: ActivityStatus::Completed,
@@ -982,6 +988,7 @@ fn command_activities_render_active_successful_and_failed_states_at_responsive_w
         set_turn_in_flight(&mut snapshot, turn_id);
         let activity_id = snapshot.activities[0].id();
         snapshot.activities[0] = Activity::Command {
+            read: None,
             id: activity_id,
             turn_id,
             status,
@@ -1202,6 +1209,7 @@ fn streaming_command_updates_reuse_one_folded_projected_transcript_row() {
     let turn_id = snapshot.turns[0].id;
     let activity_id = snapshot.activities[0].id();
     snapshot.activities[0] = Activity::Command {
+        read: None,
         id: activity_id,
         turn_id,
         status: ActivityStatus::Active,
@@ -1798,6 +1806,7 @@ fn command_activity_session(
     set_turn_in_flight(&mut snapshot, turn_id);
     let activity_id = snapshot.activities[0].id();
     snapshot.activities[0] = Activity::Command {
+        read: None,
         id: activity_id,
         turn_id,
         status,
@@ -4046,6 +4055,7 @@ fn tool_call_activity_session(
     set_turn_in_flight(&mut snapshot, turn_id);
     let activity_id = snapshot.activities[0].id();
     snapshot.activities[0] = Activity::ToolCall {
+        read: None,
         id: activity_id,
         turn_id,
         status,
@@ -6369,6 +6379,7 @@ fn command_run_snapshot(
             RunEntry::Command(status, exit_status) => {
                 command_number += 1;
                 Activity::Command {
+                    read: None,
                     id: ActivityId::new(),
                     turn_id,
                     status: *status,
@@ -6382,6 +6393,7 @@ fn command_run_snapshot(
             RunEntry::ToolCall(status) => {
                 tool_number += 1;
                 Activity::ToolCall {
+                    read: None,
                     id: ActivityId::new(),
                     turn_id,
                     status: *status,

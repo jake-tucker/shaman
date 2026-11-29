@@ -22,7 +22,7 @@ use shaman_client_model::sidebar::shelves::{
     Settlement, ended_at, monitoring_since, working_since,
 };
 use shaman_client_model::sidebar::words::{
-    self, Feedback, Liveness, RightSlot, RowSays, standing_presentation,
+    self, Liveness, RightSlot, RowSays, standing_presentation,
 };
 use shaman_protocol::{SessionReference, SessionStanding, SidebarRowDensity};
 
@@ -143,7 +143,7 @@ impl Said {
     /// The colour the Standing is drawn in, where there is one.
     fn tone(&self, kit: &Kit) -> Option<Color> {
         self.standing
-            .map(|standing| tone(standing_presentation(standing).feedback, kit))
+            .map(|standing| crate::theme::role(kit, standing_presentation(standing).feedback))
     }
 
     /// What a screen reader is told of the row: its Title, then its Standing in words, that it is settled, or that it is
@@ -162,16 +162,6 @@ impl Said {
             RowSays::Nothing
         };
         words::row_name(&self.title, says)
-    }
-}
-
-/// The colour a Standing's feedback is drawn in, from the kit's own roles.
-fn tone(feedback: Feedback, kit: &Kit) -> Color {
-    match feedback {
-        Feedback::Warning => kit.c.warning.icon,
-        Feedback::Info => kit.c.info.icon,
-        Feedback::Error => kit.c.danger.icon,
-        Feedback::Success => kit.c.success.icon,
     }
 }
 

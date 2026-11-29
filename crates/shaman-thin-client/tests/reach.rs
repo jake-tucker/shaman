@@ -146,6 +146,7 @@ async fn on_return_a_connection_gone_silent_is_redialled_and_streams_resume_by_a
     let script = desk.script().await;
     script
         .send(Ok(ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("build"),
             command: "cargo build".to_owned(),
             cwd: None,

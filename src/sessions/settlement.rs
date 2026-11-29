@@ -842,6 +842,7 @@ mod tests {
 
     fn command(turn_id: TurnId, status: ActivityStatus) -> Activity {
         Activity::Command {
+            read: None,
             id: ActivityId::new(),
             turn_id,
             status,
@@ -922,6 +923,7 @@ mod tests {
             diff_summary: None,
         };
         let tool_call = Activity::ToolCall {
+            read: None,
             id: ActivityId::new(),
             turn_id,
             status: ActivityStatus::Active,

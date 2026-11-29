@@ -231,6 +231,24 @@ impl ToolDisposition {
     }
 }
 
+/// The file a use of Claude's own `Read` tool reads, from its `input`: the path it names in
+/// `file_path`. Claude numbers each line of a text file it reads as `cat -n` does, right-aligned
+/// with an arrow after the number. Any other tool, an MCP server's among them, reads none Shaman
+/// can tell.
+fn file_read(server: Option<&str>, tool: &str, input: &Value) -> Option<crate::protocol::FileRead> {
+    if server.is_some() || tool != "Read" {
+        return None;
+    }
+    let path = input
+        .get("file_path")?
+        .as_str()
+        .filter(|path| !path.is_empty())?;
+    Some(crate::protocol::FileRead {
+        path: PathBuf::from(path),
+        layout: crate::protocol::ReadLayout::Numbered,
+    })
+}
+
 /// Splits Claude's name for an MCP server's tool into the server and the tool's own name. A name
 /// in any other shape is no MCP tool's.
 fn mcp_tool(name: &str) -> Option<(&str, &str)> {
@@ -2266,6 +2284,7 @@ impl ClaudeProjection {
         Some(ProviderEvent::ToolCallStarted {
             activity_id: activity,
             name: tool.to_owned(),
+            read: input.and_then(|input| file_read(server.as_deref(), tool, input)),
             input: input.map(|input| ToolCallInput::of(server.as_deref(), tool, input)),
             server,
         })
@@ -2473,6 +2492,7 @@ impl ClaudeProjection {
         };
         let PresentedCommand { command, cwd } = present_command(command.to_owned());
         projected.push(ProviderEvent::CommandStarted {
+            read: None,
             activity_id: activity_id.clone(),
             command: command.clone(),
             cwd: Some(cwd.unwrap_or_else(|| self.execution_directory.clone())),
@@ -2569,6 +2589,7 @@ impl ClaudeProjection {
             ProviderEvent::ToolCallInputKnown {
                 activity_id: tool_call.activity.clone(),
                 input: ToolCallInput::of(tool_call.server.as_deref(), &tool_call.tool, input),
+                read: file_read(tool_call.server.as_deref(), &tool_call.tool, input),
             },
         ))
     }
@@ -4592,6 +4613,38 @@ mod tests {
                 "the row an Approval of {name} links to"
             );
         }
+    }
+
+    /// A use of Claude's own `Read` says the file it reads, numbered as Claude numbers what it
+    /// reads; any other tool, an MCP server's `read_file` among them, says none.
+    #[test]
+    fn a_use_of_read_says_the_file_it_reads() {
+        let reads = |name: &str, input: Value| {
+            let mut projection = fresh_projection();
+            project(
+                &mut projection,
+                &streamed_tool_use(0, "toolu_use", name, input),
+            )
+            .into_iter()
+            .filter_map(|event| match event.event {
+                ProviderEvent::ToolCallStarted { read, .. }
+                | ProviderEvent::ToolCallInputKnown { read, .. } => read,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reads("Read", json!({"file_path": "src/lib.rs", "limit": 20})),
+            [crate::protocol::FileRead {
+                path: PathBuf::from("src/lib.rs"),
+                layout: crate::protocol::ReadLayout::Numbered,
+            }]
+        );
+        assert_eq!(reads("Grep", json!({"pattern": "fn", "path": "src"})), []);
+        assert_eq!(
+            reads("mcp__files__read_file", json!({"path": "src/lib.rs"})),
+            []
+        );
     }
 
     /// Claude asking whether its use `tool` of the tool `name` may run with `input`.

@@ -484,6 +484,7 @@ fn running_command(id: ActivityId) -> SessionSnapshot {
     let mut session = snapshot();
     let working = turn(None, TurnStatus::Active);
     session.activities.push(Activity::Command {
+        read: None,
         id,
         turn_id: working.id,
         status: ActivityStatus::Active,
@@ -555,6 +556,84 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
     land(&mut model, &settled);
     let view = model.view(&target).expect("the open Session's view");
     assert!(view.can_auto_promote(command), "its growth was let go");
+}
+
+/// The model opened on `session` under Settings that grow a running command at
+/// once, its Groups as `groups` says.
+fn growing_under(session: &SessionSnapshot, groups: shaman_protocol::GroupPosture) -> ClientModel {
+    let mut model = model();
+    let mut settings = EffectiveSettings::default();
+    settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(0);
+    settings.transcript.groups = groups;
+    apply(
+        &mut model,
+        ClientEvent::SettingsReported(Box::new(SettingsSnapshot {
+            settings,
+            pinned: Default::default(),
+            diagnostics: Vec::new(),
+        })),
+    );
+    let target = model.in_outlook(session.session.id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(target, crate::fixtures::moment()),
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            moment: moment(),
+        },
+    );
+    model
+}
+
+#[test]
+fn a_running_command_is_owed_its_growth_only_where_the_reader_sees_it_and_set_it_no_step() {
+    let command = ActivityId::new();
+    let mut session = running_command(command);
+    // A second command beside it, so the two stand as one Group.
+    let mut beside = session.activities[0].clone();
+    let other = ActivityId::new();
+    if let Activity::Command { id, .. } = &mut beside {
+        *id = other;
+    }
+    session.activities.push(beside);
+    session
+        .transcript
+        .push(TranscriptItem::Activity { activity_id: other });
+
+    let model = growing_under(&session, shaman_protocol::GroupPosture::Collapsed);
+    assert!(
+        !model.owes_live_output_growth(),
+        "hidden in a collapsed Group, it is owed nothing until the Group opens"
+    );
+
+    let mut model = growing_under(&session, shaman_protocol::GroupPosture::Off);
+    assert!(
+        model.owes_live_output_growth(),
+        "shown, it is owed its growth"
+    );
+    act(
+        &mut model,
+        ReaderAct::Press(PressedUnit::Activity {
+            activity_id: command,
+            fold: FoldDisclosure::Binary { folded: true },
+            press: FoldDisclosure::Binary { folded: true }.header_press(),
+        }),
+    );
+    act(
+        &mut model,
+        ReaderAct::Press(PressedUnit::Activity {
+            activity_id: other,
+            fold: FoldDisclosure::Binary { folded: true },
+            press: FoldDisclosure::Binary { folded: true }.header_press(),
+        }),
+    );
+    assert!(
+        !model.owes_live_output_growth(),
+        "a step the reader set is owed no growth"
+    );
 }
 
 #[test]

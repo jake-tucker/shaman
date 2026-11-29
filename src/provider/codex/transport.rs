@@ -746,6 +746,7 @@ pub(super) fn decode_notification(
                     command,
                     cwd,
                     status,
+                    command_actions,
                     ..
                 } => Ok(Some(NativeNotification::CommandStarted {
                     thread_id: params.thread_id,
@@ -754,6 +755,7 @@ pub(super) fn decode_notification(
                     command,
                     cwd,
                     status,
+                    command_actions,
                 })),
                 NativeItem::FileChange {
                     id,

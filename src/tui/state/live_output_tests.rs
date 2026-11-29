@@ -148,6 +148,7 @@ fn replaced(snapshot: &SessionSnapshot, activities: Vec<Activity>) -> SessionSna
 
 fn command(turn_id: TurnId, name: &str, status: ActivityStatus) -> Activity {
     Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status,

@@ -163,6 +163,26 @@ impl PictureCopy {
     }
 }
 
+/// The file a use of Copilot's built-in `view` reads, from the `path` its arguments name. Its result
+/// lays the file out as a diff that changes nothing, which is what Shaman keeps of it: a header,
+/// then each hunk's header naming the lines it holds, then each line led by a space. An MCP
+/// server's tool reads none Shaman can tell.
+pub(super) fn file_read(started: &ToolExecutionStartData) -> Option<crate::protocol::FileRead> {
+    if mcp_server(started).is_some() || started.tool_name != VIEW_TOOL {
+        return None;
+    }
+    let path = started
+        .arguments
+        .as_ref()?
+        .get("path")?
+        .as_str()
+        .filter(|path| !path.is_empty())?;
+    Some(crate::protocol::FileRead {
+        path: PathBuf::from(path),
+        layout: crate::protocol::ReadLayout::UnchangedDiff,
+    })
+}
+
 /// The MCP server hosting the Tool, when one does.
 fn mcp_server(started: &ToolExecutionStartData) -> Option<&str> {
     started

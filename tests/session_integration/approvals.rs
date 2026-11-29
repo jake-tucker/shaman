@@ -485,6 +485,7 @@ async fn approval_links_to_an_existing_tool_activity_through_provider_identity()
     let live = working_turn(directory.path(), channel).await;
     let native_id = ProviderActivityId::new("native-command");
     live.provider_session.emit(ProviderEvent::CommandStarted {
+        read: None,
         activity_id: native_id.clone(),
         command: "cargo check".into(),
         cwd: None,
@@ -535,6 +536,7 @@ async fn approval_links_to_a_live_tool_call_through_provider_identity() {
     let live = working_turn(directory.path(), channel).await;
     let native_id = ProviderActivityId::new("native-tool-call");
     live.provider_session.emit(ProviderEvent::ToolCallStarted {
+        read: None,
         activity_id: native_id.clone(),
         name: "WebFetch".into(),
         server: None,

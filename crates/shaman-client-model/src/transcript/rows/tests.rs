@@ -234,6 +234,7 @@ fn a_fresh_snapshot_draws_every_row_again() {
 /// A command of `turn_id`'s, settled as `status`.
 fn command(turn_id: TurnId, status: ActivityStatus) -> Activity {
     Activity::Command {
+        read: None,
         id: ActivityId::new(),
         turn_id,
         status,

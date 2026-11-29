@@ -160,6 +160,7 @@ fn session_with_foldable_command(
     snapshot.turns[0].status = TurnStatus::Active;
     snapshot.turns[0].settled_at = None;
     snapshot.activities[0] = Activity::Command {
+        read: None,
         id: activity_id,
         turn_id,
         status: ActivityStatus::Completed,

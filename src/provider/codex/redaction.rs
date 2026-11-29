@@ -311,11 +311,19 @@ impl SecretRedactor {
                         && stream.channel != Channel::Reasoning(*summary_index)
                 }));
             }
-            Event::CommandStarted { command, cwd, .. } => {
+            Event::CommandStarted {
+                command,
+                cwd,
+                command_actions,
+                ..
+            } => {
                 *command = self.text(command);
                 if let Some(cwd) = cwd {
                     self.path(cwd);
                 }
+                command_actions
+                    .iter_mut()
+                    .for_each(|action| self.json(action));
             }
             Event::CommandApprovalRequested { params, .. } => {
                 params.reason = params.reason.as_ref().map(|text| self.text(text));

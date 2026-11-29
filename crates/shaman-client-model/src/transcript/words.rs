@@ -583,6 +583,7 @@ mod tests {
     fn a_running_members_summary_is_its_first_line_or_its_first_path() {
         let workspace = std::path::Path::new("/work");
         let command = Activity::Command {
+            read: None,
             id: shaman_protocol::ActivityId::new(),
             turn_id: shaman_protocol::TurnId::new(),
             status: ActivityStatus::Active,
@@ -594,6 +595,7 @@ mod tests {
         };
         assert_eq!(MemberSummary::of(&command, workspace).line(), "cargo test");
         let tool = Activity::ToolCall {
+            read: None,
             id: shaman_protocol::ActivityId::new(),
             turn_id: shaman_protocol::TurnId::new(),
             status: ActivityStatus::Active,

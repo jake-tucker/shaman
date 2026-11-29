@@ -235,6 +235,7 @@ async fn insights_are_read_over_the_api_and_a_backwards_interval_is_refused() {
             model_shares: Vec::new(),
         },
         ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: issue.clone(),
             name: "create_issue".to_owned(),
             server: Some("github".to_owned()),

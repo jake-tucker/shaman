@@ -56,6 +56,7 @@ fn running_tool_call(
     input: &str,
 ) -> ActivityId {
     let tool_call = Activity::ToolCall {
+        read: None,
         id: ActivityId::new(),
         turn_id: snapshot.turns[0].id,
         status: ActivityStatus::Active,
@@ -149,6 +150,7 @@ fn work_of_the_turns_own_beside_the_wait_reads_working_until_it_settles() {
         &mut revision,
         vec![SessionChange::ActivityAdded {
             activity: Activity::Command {
+                read: None,
                 id: command,
                 turn_id,
                 status: ActivityStatus::Active,

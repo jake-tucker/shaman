@@ -1880,6 +1880,7 @@ mod tests {
 
         fn command(&mut self, turn_id: TurnId, command: &str, output: &str) {
             self.activity(Activity::Command {
+                read: None,
                 id: ActivityId::new(),
                 turn_id,
                 status: ActivityStatus::Completed,
@@ -1956,6 +1957,7 @@ mod tests {
             diff_summary: None,
         });
         fixture.activity(Activity::ToolCall {
+            read: None,
             id: ActivityId::new(),
             turn_id: third,
             status: ActivityStatus::Completed,

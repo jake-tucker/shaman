@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 124;
+pub const PROTOCOL_VERSION: u32 = 125;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -4067,6 +4067,12 @@ pub enum Activity {
         /// sent, so a client can say so without reading it out of `output`.
         output_truncated: bool,
         exit_status: Option<i32>,
+        /// The file the command reads, where its Provider says it reads one
+        /// whole or in part, so that a Client may draw what it printed as
+        /// that file's content. Absent for any other command, and on one
+        /// recorded by a Server that did not say (added at protocol 125).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<FileRead>,
     },
     FileChange {
         id: ActivityId,
@@ -4111,6 +4117,13 @@ pub enum Activity {
         /// a Tool Call reads by its count alone.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<PictureOutcome>,
+        /// The file the Tool reads, where its Provider says the Tool reads
+        /// one, so that a Client may draw what it returned as that file's
+        /// content. Absent for any other Tool, while the Tool's input is not
+        /// yet known, and on one recorded by a Server that did not say
+        /// (added at protocol 125).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<FileRead>,
     },
     /// One block of Reasoning the Provider reported while working the Turn.
     Reasoning {
@@ -4423,6 +4436,46 @@ impl<'de> Deserialize<'de> for Activity {
         let UnknownActivity { kind, id, turn_id } =
             UnknownActivity::deserialize(value).map_err(D::Error::custom)?;
         Ok(Self::Unknown { id, turn_id, kind })
+    }
+}
+
+/// A file a command or a Tool Call reads, as the Provider that ran it says:
+/// what a Client draws the output as, that file's content.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FileRead {
+    /// The file, as the Provider named it.
+    pub path: PathBuf,
+    /// How the output lays the file's lines out.
+    #[serde(default, skip_serializing_if = "ReadLayout::is_plain")]
+    pub layout: ReadLayout,
+}
+
+/// How the output of a command or a Tool Call that read a file lays the
+/// file's lines out, as its Provider says.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum ReadLayout {
+    /// The file's lines as they stand.
+    #[default]
+    Plain,
+    /// Each line led by its number, as `cat -n` numbers it: right-aligned in
+    /// spaces, then a tab or an arrow (`→`), before the line itself.
+    Numbered,
+    /// As a diff that changes nothing: a header, then each hunk's header
+    /// naming the lines it holds, then each of those lines led by a space.
+    UnchangedDiff,
+    /// A layout this build does not know, from a side newer than it: the
+    /// output is drawn as it stands, as a plain one is.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ReadLayout {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::Plain
     }
 }
 
@@ -5030,6 +5083,7 @@ mod newer_kind_tests {
                 calls: Vec::new(),
             },
             Activity::Command {
+                read: None,
                 id: id(),
                 turn_id,
                 status: ActivityStatus::Active,
@@ -5047,6 +5101,7 @@ mod newer_kind_tests {
                 diff_summary: None,
             },
             Activity::ToolCall {
+                read: None,
                 id: id(),
                 turn_id,
                 status: ActivityStatus::Active,
@@ -7745,6 +7800,11 @@ pub enum SessionChange {
         activity_id: ActivityId,
         input: String,
         input_truncated: bool,
+        /// The file the Tool reads, as its Provider says once the input names
+        /// it, in place of whatever the row held before (added at protocol
+        /// 125).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<FileRead>,
     },
     ToolCallOutputAppended {
         activity_id: ActivityId,

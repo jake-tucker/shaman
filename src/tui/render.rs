@@ -18,8 +18,9 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::header::SessionHeader;
-use shaman_client_model::sidebar::words::{self as sidebar_words, Feedback, standing_presentation};
-use shaman_client_model::working::{WorkingIndicator, working_elapsed};
+use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
+use shaman_client_model::status::StatusRole;
+use shaman_client_model::working::{WorkingIndicator, WorkingState, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -83,8 +84,8 @@ use super::{
         ApplicationNoticeSlotContext, LandingFooterSlotContext, PromptContextSlotContext,
         PromptFooterSlotContext, RenderSlots, RenderedSlot, SessionComposerTopSlotContext,
         SlotPress, SlotText, WorkingIndicatorInterrupt, WorkingIndicatorSlotContext,
-        WorkingIndicatorState, truncate_from_left_to_width, truncate_middle_to_width,
-        truncate_slot_text, truncate_to_width,
+        truncate_from_left_to_width, truncate_middle_to_width, truncate_slot_text,
+        truncate_to_width,
     },
     spinner,
     state::{
@@ -5852,13 +5853,14 @@ struct StandingRail {
     focused: bool,
 }
 
-/// The style a Standing's feedback is drawn in, from the TUI's theme.
-const fn feedback_style(feedback: Feedback, theme: &Theme) -> Style {
-    match feedback {
-        Feedback::Warning => theme.feedback.warning,
-        Feedback::Info => theme.feedback.info,
-        Feedback::Error => theme.feedback.error,
-        Feedback::Success => theme.feedback.success,
+/// The style a Standing's role is drawn in, from the TUI's theme: the model
+/// maps a Standing to its role ([`StatusRole::of_standing`]).
+const fn feedback_style(role: StatusRole, theme: &Theme) -> Style {
+    match role {
+        StatusRole::Warning => theme.feedback.warning,
+        StatusRole::Info => theme.feedback.info,
+        StatusRole::Error => theme.feedback.error,
+        StatusRole::Success => theme.feedback.success,
     }
 }
 
@@ -7128,7 +7130,7 @@ enum SessionTail {
     /// Nothing: the Session is not Working and nothing was refused.
     Quiet,
     Working {
-        state: WorkingIndicatorState,
+        state: WorkingState,
         /// Absent in a claim, whose Working began at a moment only the Server
         /// knows. For a Session that is Monitoring, when Monitoring began.
         working_since: Option<SessionTimestamp>,
@@ -7193,11 +7195,9 @@ fn render_provisional_session(
         ClaimState::Claimed { interrupt_intent } => SessionTail::Working {
             state: match claim.phase() {
                 super::state::ProvisionalSessionPhase::PreparingWorktree => {
-                    WorkingIndicatorState::CreatingWorktree
+                    WorkingState::CreatingWorktree
                 }
-                super::state::ProvisionalSessionPhase::CreatingSession => {
-                    WorkingIndicatorState::Working
-                }
+                super::state::ProvisionalSessionPhase::CreatingSession => WorkingState::Working,
             },
             working_since: None,
             executing: None,
@@ -7272,13 +7272,13 @@ fn render_session(
             state: indicator.state,
             working_since: indicator.since,
             interrupt: match (indicator.state, indicator.since) {
-                (WorkingIndicatorState::Monitoring, Some(since))
+                (WorkingState::Monitoring, Some(since))
                     if state.watch_stop_requested(session_reference, since) =>
                 {
                     Some(WorkingIndicatorInterrupt::Requested)
                 }
-                (WorkingIndicatorState::Monitoring, _) => Some(interrupt_guidance(state)),
-                (WorkingIndicatorState::Moving, _) => None,
+                (WorkingState::Monitoring, _) => Some(interrupt_guidance(state)),
+                (WorkingState::Moving, _) => None,
                 _ => (!subagent_view).then(|| interrupt_guidance(state)),
             },
             watching: indicator.watching,
@@ -7903,10 +7903,10 @@ fn working_indicator_line(
     // so elapsed time is a prefix to it rather than a case of its own.
     let elapsed = context
         .working_since
-        .map(|since| working_indicator_elapsed(since, now));
+        .map(|since| working_elapsed(since, SessionTimestamp(now)));
     // Interrupting a Monitoring Session stops its Watches and nothing else,
     // so the gesture is offered as stopping them.
-    let monitoring = context.state == WorkingIndicatorState::Monitoring;
+    let monitoring = context.state == WorkingState::Monitoring;
     let guidance = context.interrupt.map(|interrupt| {
         shaman_client_model::keys::interrupt_guidance(interrupt, monitoring, interrupt_binding)
     });
@@ -7972,11 +7972,6 @@ pub(super) fn shimmered_label_spans(
         ))
         .map(|(character, style)| Span::styled(character.to_string(), style))
         .collect()
-}
-
-/// Codex's compact elapsed form, as the model words it ([`working_elapsed`]).
-fn working_indicator_elapsed(since: SessionTimestamp, now: u64) -> String {
-    working_elapsed(since, SessionTimestamp(now))
 }
 
 /// The open Session's header, as the model reads it ([`SessionHeader`]), laid
@@ -8939,7 +8934,7 @@ mod tests {
         },
         state::{Application, ApplicationEvent},
     };
-    use super::{session_footer_metrics_text, truncate_middle_to_width, working_indicator_elapsed};
+    use super::{session_footer_metrics_text, truncate_middle_to_width};
     use crate::{
         managed_client::{ManagedEvent, SessionEvent},
         protocol::{
@@ -9482,15 +9477,6 @@ mod tests {
         let screen = rendered_rows(&application).join("\n");
         assert!(screen.contains("composer extension width 60"));
         assert!(screen.contains("footer extension width 60"));
-    }
-
-    #[test]
-    fn working_elapsed_uses_codex_compact_units() {
-        let since = SessionTimestamp(10_000);
-        assert_eq!(working_indicator_elapsed(since, 10_000), "0s");
-        assert_eq!(working_indicator_elapsed(since, 69_000), "59s");
-        assert_eq!(working_indicator_elapsed(since, 78_000), "1m 08s");
-        assert_eq!(working_indicator_elapsed(since, 3_733_000), "1h 02m 03s");
     }
 
     #[test]

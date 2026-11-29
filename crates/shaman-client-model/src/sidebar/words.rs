@@ -1,6 +1,6 @@
 //! The words a Sidebar row says of its Session, where those words name no
-//! cell, no style and no glyph: what its Standing is called and in which
-//! colour of feedback it is drawn, what its right slot reads, how a duration
+//! cell, no style and no glyph: what its Standing is called and the
+//! status role it is drawn in, what its right slot reads, how a duration
 //! and an age are put, and what the Sidebar's own affordances say. Each Client
 //! draws them its own way; they are said one way in both.
 
@@ -10,6 +10,7 @@ use std::path::Path;
 use shaman_protocol::{SessionStanding, SessionTimestamp};
 
 use crate::checkouts_and_paths::workspace_name;
+use crate::status::StatusRole;
 
 /// The word for a Session the Client could not read, spelled once for the
 /// marker a sighted reader sees and the name a screen reader is told.
@@ -58,16 +59,6 @@ pub fn bound_for(destination: &Path) -> String {
     format!("→ {}", workspace_name(destination))
 }
 
-/// Which colour of feedback a Standing is drawn in: a Client paints each from
-/// its own theme.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Feedback {
-    Warning,
-    Info,
-    Error,
-    Success,
-}
-
 /// The live work a Standing counts the duration of, and so the moment it
 /// counts from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,12 +69,12 @@ pub enum Counted {
     Monitoring,
 }
 
-/// How a Session in a Standing is presented: the feedback its Rail and word
-/// are drawn in, its word, and the live work its right slot counts beside the
-/// word, where it counts any.
+/// How a Session in a Standing is presented: the status role its Rail and
+/// word are drawn in, which a Client paints from its own theme, its word, and
+/// the live work its right slot counts beside the word, where it counts any.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StandingPresentation {
-    pub feedback: Feedback,
+    pub feedback: StatusRole,
     pub word: &'static str,
     pub counts: Option<Counted>,
 }
@@ -94,15 +85,15 @@ pub struct StandingPresentation {
 /// Input remain tied to the reserved Needs Intervention variant under issue #168
 /// (<https://github.com/jake-tucker/shaman/issues/168>).
 pub const fn standing_presentation(standing: SessionStanding) -> StandingPresentation {
-    let (feedback, word, counts) = match standing {
-        SessionStanding::NeedsIntervention => (Feedback::Warning, "Needs intervention", None),
-        SessionStanding::Working => (Feedback::Info, "Working", Some(Counted::Working)),
-        SessionStanding::Failed => (Feedback::Error, "Failed", None),
-        SessionStanding::Monitoring => (Feedback::Info, "Monitoring", Some(Counted::Monitoring)),
-        SessionStanding::Done => (Feedback::Success, "Done", None),
+    let (word, counts) = match standing {
+        SessionStanding::NeedsIntervention => ("Needs intervention", None),
+        SessionStanding::Working => ("Working", Some(Counted::Working)),
+        SessionStanding::Failed => ("Failed", None),
+        SessionStanding::Monitoring => ("Monitoring", Some(Counted::Monitoring)),
+        SessionStanding::Done => ("Done", None),
     };
     StandingPresentation {
-        feedback,
+        feedback: StatusRole::of_standing(standing),
         word,
         counts,
     }
@@ -303,13 +294,13 @@ mod tests {
         for (standing, feedback, word) in [
             (
                 SessionStanding::NeedsIntervention,
-                Feedback::Warning,
+                StatusRole::Warning,
                 "Needs intervention",
             ),
-            (SessionStanding::Working, Feedback::Info, "Working"),
-            (SessionStanding::Failed, Feedback::Error, "Failed"),
-            (SessionStanding::Monitoring, Feedback::Info, "Monitoring"),
-            (SessionStanding::Done, Feedback::Success, "Done"),
+            (SessionStanding::Working, StatusRole::Info, "Working"),
+            (SessionStanding::Failed, StatusRole::Error, "Failed"),
+            (SessionStanding::Monitoring, StatusRole::Info, "Monitoring"),
+            (SessionStanding::Done, StatusRole::Success, "Done"),
         ] {
             assert_eq!(standing_presentation(standing).feedback, feedback);
             assert_eq!(standing_presentation(standing).word, word);

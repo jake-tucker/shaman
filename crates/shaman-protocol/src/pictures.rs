@@ -250,6 +250,7 @@ mod tests {
     #[test]
     fn a_tool_call_with_no_list_travels_and_reads_as_before() {
         let tool_call = |pictures| crate::Activity::ToolCall {
+            read: None,
             id: crate::ActivityId::new(),
             turn_id: crate::TurnId::new(),
             status: crate::ActivityStatus::Completed,

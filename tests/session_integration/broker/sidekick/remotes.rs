@@ -1442,6 +1442,7 @@ async fn a_remotes_session_reads_through_the_pairing_as_the_same_read_reads_on_t
     let command = ProviderActivityId::new("cargo test");
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: command.clone(),
             command: "cargo test -p ledger".to_owned(),
             cwd: None,

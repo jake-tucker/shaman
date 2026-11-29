@@ -200,6 +200,7 @@ async fn a_live_turn_reads_as_it_works_its_answer_streaming_and_settles_into_its
             },
             ProviderEvent::AgentMessageCompleted,
             ProviderEvent::CommandStarted {
+                read: None,
                 activity_id: command.clone(),
                 command: "cargo test qr".to_owned(),
                 cwd: None,
@@ -343,6 +344,7 @@ async fn a_turns_work_and_a_running_commands_detail_cross_while_their_screens_ar
             },
             ProviderEvent::AgentMessageCompleted,
             ProviderEvent::CommandStarted {
+                read: None,
                 activity_id: build.clone(),
                 command: "cargo build -p shaman-relay".to_owned(),
                 cwd: None,
@@ -466,6 +468,7 @@ async fn a_stopped_turn_reads_how_long_it_ran_behind_its_card() {
     say(
         &script,
         [ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("build"),
             command: "cargo build".to_owned(),
             cwd: None,
@@ -762,6 +765,7 @@ async fn a_prompt_sent_to_a_live_turn_steers_it_and_the_bar_says_it_works_until_
     say(
         &script,
         [ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("qr"),
             command: "cargo test qr".to_owned(),
             cwd: None,
@@ -842,6 +846,7 @@ async fn a_queued_prompt_waits_at_the_foot_and_is_steered_now_or_cancelled() {
     say(
         &script,
         [ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("build"),
             command: "cargo build".to_owned(),
             cwd: None,
@@ -1007,6 +1012,7 @@ async fn on_an_unreachable_origin_a_send_waits_marked_as_sending_and_goes_when_i
     say(
         &script,
         [ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("qr"),
             command: "cargo test qr".to_owned(),
             cwd: None,

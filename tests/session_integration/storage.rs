@@ -527,6 +527,7 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
         .succeed();
     for event in [
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("persisted-command"),
             command: "cargo test".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -545,6 +546,7 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
             exit_status: Some(0),
         },
         ProviderEvent::CommandStarted {
+            read: None,
             activity_id: ProviderActivityId::new("capped-command"),
             command: "emit unbounded output".to_owned(),
             cwd: Some(workspace.path().to_owned()),
@@ -752,6 +754,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
     let search = ProviderActivityId::new("persisted-search");
     for event in [
         ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: read.clone(),
             name: "Read".to_owned(),
             server: None,
@@ -772,12 +775,14 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: issue.clone(),
             name: "create_issue".to_owned(),
             server: Some("github".to_owned()),
             input: None,
         },
         ProviderEvent::ToolCallInputKnown {
+            read: None,
             activity_id: issue.clone(),
             input: ToolCallInput::of(
                 Some("github"),
@@ -796,6 +801,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: note.clone(),
             name: "save".to_owned(),
             server: Some("notes".to_owned()),
@@ -812,6 +818,7 @@ async fn tool_calls_are_readable_after_a_server_restart() {
             pictures: Default::default(),
         },
         ProviderEvent::ToolCallStarted {
+            read: None,
             activity_id: search,
             name: "WebSearch".to_owned(),
             server: None,

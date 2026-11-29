@@ -201,6 +201,7 @@ impl Entry {
                 settled_at: None,
             }),
             Self::Command(command, status) => Built::Activity(Activity::Command {
+                read: None,
                 id: ActivityId::new(),
                 turn_id,
                 status,
@@ -211,6 +212,7 @@ impl Entry {
                 exit_status: None,
             }),
             Self::ToolCall(name) => Built::Activity(Activity::ToolCall {
+                read: None,
                 id: ActivityId::new(),
                 turn_id,
                 status: ActivityStatus::Completed,

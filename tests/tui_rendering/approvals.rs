@@ -92,6 +92,7 @@ fn every_typed_subject_renders_all_available_detail_reason_and_tool_link() {
     let (_, mut snapshot, turn_id) = enter_active_session(&mut app, workspace.path());
     let command_id = ActivityId::new();
     snapshot.activities.push(Activity::Command {
+        read: None,
         id: command_id,
         turn_id,
         status: shaman::protocol::ActivityStatus::Active,
@@ -186,6 +187,7 @@ fn every_typed_subject_renders_all_available_detail_reason_and_tool_link() {
     add_activity(
         &mut snapshot,
         Activity::ToolCall {
+            read: None,
             id: tool_call_id,
             turn_id,
             status: shaman::protocol::ActivityStatus::Active,
