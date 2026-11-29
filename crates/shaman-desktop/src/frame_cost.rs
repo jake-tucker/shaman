@@ -1,7 +1,13 @@
 //! What a frame costs the window as a long Message streams in and a long Transcript scrolls, through Rune's headless
 //! runtime: the view, layout, text shaping and paint list on the CPU, with nothing drawn on a GPU. Each event lands as
 //! the run hands it, by the one function that lands it. It prints medians and gates nothing, as `tests/transcript_perf.rs`
-//! is for the TUI. Run it from a release build:
+//! is for the TUI. What streams is shaped as an Agent writes, headings, prose, lists, code and tables, as the prototype
+//! that chose Rune streamed it (`prototype/rune-transcript`), so its numbers stand beside that one's.
+//!
+//! A streaming Message costs more a frame as it grows: each update moves its row's revision, and the first window draws
+//! a Message as one wrapped text that Rune shapes and breaks whole on every commit. Drawing a Message as Markdown,
+//! which the Transcript's own sub-issue does, is where that is answered; a later number lower than this one's is that
+//! work, and the same is no regression. Run it from a release build:
 //!
 //! ```sh
 //! cargo nextest run --release -p shaman-desktop --run-ignored only frame_cost --no-capture
@@ -11,6 +17,7 @@ use std::time::Instant;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::events::SessionEvent;
+use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     MessageId, MessageRole, MessageStatus, SessionChange, SessionReference, SessionRevision,
@@ -109,7 +116,8 @@ fn long_transcript() -> (SessionSnapshot, MessageId) {
     (snapshot, answer)
 }
 
-/// The window with `snapshot` open as its run would answer opening it, and the run's next ticket.
+/// The window with `snapshot` open as its run would answer opening it, and how long, in milliseconds, its snapshot took
+/// to land and be drawn.
 fn opened_on(snapshot: &SessionSnapshot) -> (Runtime<Window>, f64) {
     let mut rt = opened().rt;
     let mut replies = running(&mut rt);
@@ -127,7 +135,13 @@ fn opened_on(snapshot: &SessionSnapshot) -> (Runtime<Window>, f64) {
             sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
         },
     );
-    press(&mut rt, &format!("session-{}", snapshot.session.id));
+    press(
+        &mut rt,
+        &crate::sessions::key_of(&SessionReference::new(
+            Default::default(),
+            snapshot.session.id,
+        )),
+    );
     let began = Instant::now();
     hand(
         &mut rt,
@@ -186,8 +200,8 @@ fn frame_cost() {
     let reference = SessionReference::new(Default::default(), snapshot.session.id);
     let view = crate::testing::element(&rt, &viewport_key(&reference)).rect;
     let at = (view[0] + view[2] / 2.0, view[1] + view[3] / 2.0);
-    let head = format!("message-{}", snapshot.messages[0].id);
-    let foot = format!("message-{answer}");
+    let head = UnitKey::Message(snapshot.messages[0].id).to_string();
+    let foot = UnitKey::Message(answer).to_string();
     let before = top(&rt, &snapshot_last_settled(&snapshot));
     rt.wheel(at.0, at.1, 40.0);
     rt.frame(FRAME);
@@ -216,8 +230,9 @@ fn frame_cost() {
     // A long Message streamed in at the foot, a commit for every update: the cost of landing each and drawing it.
     let mut costs = Vec::new();
     let mut revision = snapshot.revision.0;
-    let words: Vec<String> = (0..WORDS).map(|at| format!("word{at} ")).collect();
-    for (handed, chunk) in (3..).zip(words.chunks(WORDS_AN_UPDATE)) {
+    let written = agent_text(WORDS);
+    let words: Vec<&str> = written.split_inclusive(' ').collect();
+    for chunk in words.chunks(WORDS_AN_UPDATE) {
         revision += 1;
         let began = Instant::now();
         hand(
@@ -248,8 +263,38 @@ fn frame_cost() {
     println!("- at rest {resting} frames after the last update");
 }
 
+/// About `words` words of what an Agent writes as it answers: a heading a step, a paragraph, then a list, a code block
+/// or a table in turn. The prototype's script, so the two stream the same.
+fn agent_text(words: usize) -> String {
+    let mut text = String::new();
+    let mut section = 0;
+    while text.split_whitespace().count() < words {
+        section += 1;
+        text.push_str(&format!(
+            "## Step {section}\n\nThe change in step {section} moves the **projection** out from under the terminal, \
+             so the view reads the model in place and a keystroke plans nothing again. It touches `transcript.rs` \
+             and the tests that drive it, and leaves the wire exactly as it was.\n\n"
+        ));
+        match section % 3 {
+            0 => text.push_str(&format!(
+                "- first, the units of step {section} take stable keys\n- then the plan is memoized in the model\n- \
+                 last, the view asks for rows by key\n\n"
+            )),
+            1 => text.push_str(&format!(
+                "```rust\nfn plan_units_{section}(snapshot: &SessionSnapshot) -> Vec<Unit> {{\n    // each unit \
+                 keeps its key for the Session's whole life\n    snapshot.transcript.iter().map(Unit::from).collect()\n}}\n```\n\n"
+            )),
+            _ => text.push_str(&format!(
+                "| Surface | Lines | Step |\n|---|---:|---:|\n| Transcript | 4120 | {section} |\n| Composer | 2310 | \
+                 {section} |\n\n"
+            )),
+        }
+    }
+    text
+}
+
 /// The key of the last settled answer's row, which moves as the reader scrolls.
 fn snapshot_last_settled(snapshot: &SessionSnapshot) -> String {
     let message = &snapshot.messages[snapshot.messages.len() - 3];
-    format!("message-{}", message.id)
+    UnitKey::Message(message.id).to_string()
 }

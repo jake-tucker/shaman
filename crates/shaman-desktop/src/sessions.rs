@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 use rune_kit::Kit;
 use shaman_client_model::listing::ListedSession;
-use shaman_protocol::SessionListItem;
+use shaman_protocol::{SessionListItem, SessionReference};
 
 use crate::window::Window;
 
@@ -23,7 +23,12 @@ pub(crate) const NO_SESSIONS: &str = "No sessions yet";
 
 /// The key of the row that opens `session`.
 pub(crate) fn row_key(session: &ListedSession) -> String {
-    format!("session-{}", session.reference().session_id)
+    key_of(session.reference())
+}
+
+/// The key of the row that opens the Session `session` names: the one spelling of it.
+pub(crate) fn key_of(session: &SessionReference) -> String {
+    format!("session-{}", session.session_id)
 }
 
 /// What a row says of its Session: its Title, or, where it has none yet, the Session's id, as it is known before its

@@ -560,23 +560,51 @@ fn the_check_says_on_which_line() {
     assert_eq!(findings(source), [(3, Finding::Builds)]);
 }
 
-/// Closing the window quits the app and leaves its Server running. Rune ends `App::run` when its window closes, unless
-/// the app keeps running with no window (`keep_running`, which `windowless` implies), and `main` returns once it has,
-/// letting go of the start; and nothing of the app asks its Server to stop. `tests/server.rs` holds the rest: a start let
-/// go of leaves the Server it launched serving.
+/// What would keep the app running once its window closes, or intercept the close, at Rune's pin: an app that runs
+/// on with no window (`keep_running`, and `windowless`, which implies it), a close asked first and deferred
+/// (`on_close_request`), a quit asked first and deferred (`on_quit_request`), work done as the window closes or the app
+/// quits (`on_close`, `on_quit`), and a window hidden rather than closed (`hide`).
+const OUTLIVES_ITS_WINDOW: [&str; 7] = [
+    "keep_running",
+    "windowless",
+    "on_close_request",
+    "on_quit_request",
+    "on_close",
+    "on_quit",
+    "hide",
+];
+
+/// What would stop the app's Server, in `shaman-managed-client`: a stop asked of it (`stop_server`), one recorded for
+/// a Channel with none serving (`stop_with_no_server`), and a stop recorded by hand (`record_stop`).
+const STOPS_ITS_SERVER: [&str; 3] = ["stop_server", "stop_with_no_server", "record_stop"];
+
+/// Closing the window quits the app and leaves its Server running. Rune ends `App::run` when its one window closes,
+/// unless the app has it otherwise, and `main` returns once it has, letting go of the start; `tests/server.rs` holds
+/// that a start let go of leaves the Server it launched serving. This holds that no code of the app's names what would
+/// have it otherwise ([`OUTLIVES_ITS_WINDOW`]) or what would stop its Server ([`STOPS_ITS_SERVER`]), and that no
+/// string of it names the route a stop is asked by. It reads names, not what code does: it cannot see one of these
+/// reached under another name (an alias, a macro, a function of another crate that calls it), nor a request built
+/// from parts. It holds every file of `src/` to it but `src/served.rs`, the tests that stop their own Server by hand as
+/// its user would.
 #[test]
 fn closing_the_window_quits_the_app_and_asks_nothing_of_its_server() {
     let mut wrong = Vec::new();
     for file in crate_source() {
-        if !file.starts_with(root().join("src")) {
+        if !file.starts_with(root().join("src")) || file == root().join("src").join("served.rs") {
             continue;
         }
         let source = std::fs::read_to_string(&file).unwrap();
         for (line, token) in tokens(&source) {
             if let Token::Ident(name) = token
-                && ["keep_running", "windowless", "stop_server"].contains(&name.as_str())
+                && (OUTLIVES_ITS_WINDOW.contains(&name.as_str())
+                    || STOPS_ITS_SERVER.contains(&name.as_str()))
             {
                 wrong.push(format!("{}:{line} {name}", file.display()));
+            }
+        }
+        for (at, text) in source.lines().enumerate() {
+            if text.contains("/server/stop") {
+                wrong.push(format!("{}:{} the stop's route", file.display(), at + 1));
             }
         }
     }

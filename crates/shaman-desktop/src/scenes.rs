@@ -54,6 +54,11 @@ pub(crate) const SCENES: &[Scene] = &[
         let carried = PathBuf::from("target/debug/shaman");
         failed(w, Cause::Missing { carried }, false);
     }),
+    // A run that ended once attached, the Server having started: its client stopped, or the open Session's stream
+    // failed past mending.
+    ("run-ended", |w| {
+        failed(w, Cause::Ended, false);
+    }),
     // A development build whose `shaman` was built from other source than the app.
     ("start-failed-wire", |w| {
         failed(w, Cause::AnotherRelease(AnotherRelease::Updated), false);

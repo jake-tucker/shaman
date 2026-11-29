@@ -1,8 +1,8 @@
 //! What the window holds of its Server: the shared model (`shaman-client-model`'s [`ClientModel`], the TUI's too),
 //! living in Rune's state for the window, how what the run hands over lands in it, and what the reader's acts ask.
 //!
-//! The model lives on another thread than the runtime, which drives it through the app's Client of the runtime
-//! ([`crate::run::Desktop`]). So the window keeps the contract [`shaman_client_runtime::Runtime::run`] states for a
+//! The model lives on another thread than the runtime, which drives it through what the app supplies the runtime
+//! ([`crate::run::Desktop`]). So what lands here keeps the contract [`shaman_client_runtime::Runtime::run`] states for a
 //! model held so: every reply goes back through the one [`Replier`] the run handed over
 //! ([`StartEvent::Running`](crate::start::StartEvent::Running)); each handed event is taken through [`Replier::take`],
 //! which refuses it where the model has moved past it; a reader's act is replied to as it is applied, before the model

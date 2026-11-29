@@ -12,7 +12,10 @@ use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, col, el, memo, text, text_input};
 use rune_kit::Kit;
-use shaman_client_model::transcript::{GroupableKind, SettledTurn, TranscriptUnit};
+use shaman_client_model::transcript::{
+    GroupableKind, KeysVersion, TranscriptUnit, humanized_duration, reasoning_header,
+    reasoning_label, work_counts,
+};
 use shaman_protocol::{Activity, MessageRole, MessageStatus, SessionReference};
 
 use crate::window::Window;
@@ -28,6 +31,12 @@ pub(crate) const CHOOSE: &str = "Choose a session to read it here";
 
 /// What the composer says while it is empty.
 pub(crate) const PLACEHOLDER: &str = "Write a prompt";
+
+/// The key of the text a Transcript's row keyed `row` says, its row's key being its unit's
+/// ([`shaman_client_model::transcript::UnitKey`]'s spelling).
+pub(crate) fn text_key(row: &str) -> String {
+    format!("{row}-text")
+}
 
 /// The key of the scroll viewport a Session's Transcript is read in: one for each Session, so each opens at its foot.
 pub(crate) fn viewport_key(session: &SessionReference) -> String {
@@ -112,7 +121,7 @@ fn transcript(window: &Window, session: &SessionReference, kit: &Kit, version: u
     let (count, keys_version) = window
         .model
         .transcript_rows()
-        .map_or((0, Default::default()), |rows| {
+        .map_or((0, KeysVersion::default()), |rows| {
             (rows.len(), rows.keys_version())
         });
     let kit = Rc::new(kit.clone());
@@ -150,7 +159,7 @@ fn transcript(window: &Window, session: &SessionReference, kit: &Kit, version: u
                 })
             },
         )
-        .virtual_rows_version((window.model.transcript_generation(), keys_version))
+        .virtual_rows_version(keys_version)
         .virtual_rows_append_only();
     col()
         .key(viewport_key(session))
@@ -163,7 +172,7 @@ fn transcript(window: &Window, session: &SessionReference, kit: &Kit, version: u
 }
 
 /// One unit as a row, keyed `key`: a Message as its text, the reader's own on a card; anything else as one line
-/// saying what it is. What a row says is its text, keyed `<key>-text`.
+/// saying what it is. What a row says is its text, keyed as [`text_key`] says.
 fn unit_row(key: &str, unit: &TranscriptUnit<'_>, kit: &Kit) -> El {
     let row = col()
         .key(key.to_owned())
@@ -173,7 +182,7 @@ fn unit_row(key: &str, unit: &TranscriptUnit<'_>, kit: &Kit) -> El {
         .py(6.0);
     let body = |said: String, color| {
         text(said)
-            .key(format!("{key}-text"))
+            .key(text_key(key))
             .font(kit.ty.body)
             .color(color)
             .selectable(true)
@@ -221,60 +230,55 @@ fn unit_row(key: &str, unit: &TranscriptUnit<'_>, kit: &Kit) -> El {
     }
 }
 
-/// The one line a unit that is not a Message says of itself.
+/// The one line a unit that is not a Message says of itself, in the words the model gives for it where it gives any.
 fn line(unit: &TranscriptUnit<'_>) -> String {
     match unit {
         TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
             activity_line(activity)
         }
-        TranscriptUnit::Group { kind, members, .. } => {
-            let count = members.len();
-            match kind {
-                GroupableKind::Reasoning => format!("Thought {count} {}", times(count)),
-                GroupableKind::Work => format!("{count} {}", steps(count)),
-            }
-        }
-        TranscriptUnit::TurnFold(marker) => {
-            let settled = match marker.outcome {
-                SettledTurn::Completed => "Worked",
-                SettledTurn::Interrupted => "Interrupted",
-                SettledTurn::Failed => "Failed",
-            };
-            match marker.duration_ms {
-                Some(ms) => format!("{settled} for {}s", ms.div_ceil(1000)),
-                None => settled.to_owned(),
-            }
-        }
+        TranscriptUnit::Group {
+            kind: GroupableKind::Work,
+            members,
+            ..
+        } => work_counts(members).join(" · "),
+        // A run of Reasoning reads as where it arrived: its latest block.
+        TranscriptUnit::Group {
+            kind: GroupableKind::Reasoning,
+            members,
+            ..
+        } => members
+            .last()
+            .map(|latest| activity_line(latest))
+            .unwrap_or_default(),
+        TranscriptUnit::TurnFold(marker) => marker.label(),
         TranscriptUnit::Message(message, _) => message.content.clone(),
         TranscriptUnit::Provisional(pending) => pending.prompt.text.clone(),
         TranscriptUnit::TurnMember(inner) => line(inner),
     }
 }
 
-fn times(count: usize) -> &'static str {
-    if count == 1 { "time" } else { "times" }
-}
-
-fn steps(count: usize) -> &'static str {
-    if count == 1 { "step" } else { "steps" }
-}
-
 /// What an Activity was, in a line.
 fn activity_line(activity: &Activity) -> String {
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     match activity {
-        Activity::Command { command, .. } => format!("$ {}", first(command)),
+        Activity::Command { command, .. } => first(command),
         Activity::ToolCall { name, .. } => name.clone(),
-        Activity::Reasoning { title, .. } => title.clone().unwrap_or_else(|| "Thinking".to_owned()),
-        Activity::FileChange { changes, .. } => {
-            let count = changes.len();
-            format!(
-                "Changed {count} {}",
-                if count == 1 { "file" } else { "files" }
-            )
+        Activity::Reasoning {
+            status,
+            title,
+            duration_ms,
+            ..
+        } => {
+            let mut said = reasoning_header(reasoning_label(*status), title.as_deref());
+            if let Some(duration_ms) = duration_ms {
+                said.push_str(" · ");
+                said.push_str(&humanized_duration(*duration_ms));
+            }
+            said
         }
+        Activity::FileChange { .. } => work_counts(&[activity]).join(""),
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
-        Activity::Subagent { name, .. } => format!("Subagent {name}"),
+        Activity::Subagent { name, .. } => format!("Subagent: {name}"),
         Activity::Approval { .. } => "Approval".to_owned(),
         Activity::Questionnaire { .. } => "Question".to_owned(),
         Activity::Compaction { .. } => "Compaction".to_owned(),

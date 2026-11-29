@@ -5,6 +5,7 @@
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::events::SessionEvent;
+use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     MessageId, MessageRole, MessageStatus, Session, SessionChange, SessionReference,
@@ -17,15 +18,15 @@ use crate::testing::{asked, element, find, hand, opened, press, running, text_of
 
 /// What a reader sees of a Session's row in the list, and of a Transcript's row, by key.
 fn listed_key(session: &Session) -> String {
-    format!("session-{}", session.id)
+    crate::sessions::key_of(&SessionReference::new(Default::default(), session.id))
 }
 
 fn message_key(message: MessageId) -> String {
-    format!("message-{message}")
+    UnitKey::Message(message).to_string()
 }
 
 fn said(rt: &Runtime<Window>, message: MessageId) -> String {
-    text_of(rt, &format!("{}-text", message_key(message)))
+    text_of(rt, &text_key(&message_key(message)))
 }
 
 /// A window whose run has listed `sessions`, each titled as `titles` says, answering what it asks of its run from
@@ -268,13 +269,22 @@ fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
         "the reader is back from the foot, which is out of view: {foot:?} below {view:?}"
     );
     // The row the reader is reading, in the middle of the view.
+    let rows = rt
+        .state
+        .model
+        .transcript_rows()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| row.key.to_string())
+        .collect::<Vec<_>>();
     let reading = rt
         .element_at(x, y)
         .and_then(|picked| {
             picked
                 .path()
                 .split('/')
-                .find(|part| part.starts_with("message-"))
+                .find(|part| rows.iter().any(|row| row == part))
                 .map(str::to_owned)
         })
         .expect("a row stands in the middle of the view");
@@ -386,7 +396,7 @@ fn a_prompt_written_and_sent_asks_its_admission_and_stands_at_the_foot() {
         format!("provisional-{}", admitted.prompt.id)
     );
     assert_eq!(
-        text_of(&rt, &format!("{}-text", foot.key)),
+        text_of(&rt, &text_key(&foot.key.to_string())),
         "Now draw the composer"
     );
 }

@@ -18,8 +18,8 @@ use shaman::{
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
         Decision, ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId,
-        QuestionnaireId, QuestionnaireSubmission, ServerShutdown, SessionId, ShutdownReason,
-        SkillCatalog,
+        QuestionnaireId, QuestionnaireSubmission, ServerShutdown, SessionId, SessionReference,
+        ShutdownReason, SkillCatalog,
     },
     provider::{
         AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
@@ -119,7 +119,7 @@ impl TestServer {
             .id
     }
 
-    /// The Prompts each Turn began with, once there are `count`.
+    /// The Prompts each Turn has begun with so far.
     fn prompts(&self) -> Vec<String> {
         self.provider.prompts.lock().unwrap().clone()
     }
@@ -387,7 +387,7 @@ fn workspace(holder: &tempfile::TempDir) -> PathBuf {
 
 /// The text drawn in the row keyed `row`, if it is drawn.
 fn row_text(rt: &Runtime<Window>, row: &str) -> Option<String> {
-    find(rt, &format!("{row}-text")).and_then(|element| element.text)
+    find(rt, &crate::transcript::text_key(row)).and_then(|element| element.text)
 }
 
 /// The key of the row of the open Session's Transcript whose unit is a Message saying `said`, as the model holds it.
@@ -397,7 +397,7 @@ fn row_saying(rt: &Runtime<Window>, said: &str) -> Option<String> {
         .messages
         .iter()
         .find(|message| message.content == said)?;
-    Some(format!("message-{}", message.id))
+    Some(shaman_client_model::transcript::UnitKey::Message(message.id).to_string())
 }
 
 #[test]
@@ -409,7 +409,7 @@ fn a_reader_opens_a_session_watches_its_turn_stream_in_and_sends_a_prompt_the_ag
     let mut served = Served::on(&server);
 
     // This machine's Sessions are listed, and the reader opens one.
-    let row = format!("session-{session}");
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
     served.until("the Session is listed", |rt| find(rt, &row));
     assert_eq!(
         crate::testing::element(&served.rt, &row).label.as_deref(),

@@ -7,10 +7,15 @@
 //! model the window holds and draws from ([`model`]). `AGENTS.md` beside this crate's manifest says how to draw a
 //! scene, take its picture and run the crate's checks.
 
-// The test executable links Rune, a Server of Shaman's own and the tests' debug information together, which on macOS
-// takes its unwind tables past what the linker's compact table encodes, and the linker says so. It is a note on the
-// test executable alone, which unwinds as it should.
-#![cfg_attr(test, allow(linker_messages))]
+#![cfg_attr(
+    all(test, target_os = "macos"),
+    allow(
+        linker_messages,
+        reason = "the test executable links Rune, a Server of Shaman's own (`served`) and the tests' debug information \
+                  together, which takes its unwind tables past what macOS's linker encodes compactly, and the linker \
+                  says so; the executable unwinds as it should"
+    )
+)]
 
 use std::process::ExitCode;
 use std::sync::Arc;

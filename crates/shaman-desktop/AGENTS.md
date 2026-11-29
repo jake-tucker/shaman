@@ -140,28 +140,32 @@ The Server's start belongs to the process (`src/start.rs`): a tokio runtime on a
 `shaman-managed-client` and hands each `StartEvent` to the window by `AppHandle::update`, into `Window::land`, the one
 function every event reaches the window through. A test calls `land` itself, through `testing::land`, feeding the window
 what a start would say; `whole_window`'s tests are the shape. The window asks for a start again through the
-`StartRequests` it holds, and a test keeps the receiving end to see what was asked. Until the Server has answered and
-its Settings have arrived the window is in a whole-window state (`src/whole_window.rs`), each a case of `WholeWindow`.
-Until then the start is still a start, bounded by `StartConfig::with_attach_limit`. The start itself retries nothing,
-but a Server lost between answering and its first Settings is followed through the client's own recovery, which may
-launch the carried `shaman` again for one that crashed, within that limit; what recovery comes to decides the start,
-and one still not attached at the limit fails it, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a
-Server of another release (`StartEvent::AnotherRelease`) are not failures: either ends the start whenever it lands,
-starting or attached, lets go of the client, and stands the window in its own state. A path that does not last
+`StartRequests` it holds, and a test keeps the receiving end to see what was asked. A path that does not last
 (`src/lasting.rs`, through `os::Paths`) is decided before any start, and starts none.
-`until_attached` reads the Server through `Events`, so `start`'s tests drive it with a scripted stand-in. Every timing
-the window waits on is in its `Timings`, and a test passes time as the `dt` of its frames.
 
-Once the Server's Settings have arrived the start hands its client to the run ([`src/run.rs`](src/run.rs)):
-`shaman-client-runtime`'s `Runtime`, on the start's thread, driving the model the window holds in Rune's state
-(`Window::model`, `shaman-client-model`'s `ClientModel`, the TUI's too). The run lands `StartEvent::Running` first,
-carrying the one `Replier` every reply of the window's goes back through, then each event it hands out as
-`StartEvent::Handed`, each by `Window::land` as before; a Manual stop or a Server of another release once attached
-ends the run as the start says them, and a run that fails stands the window failed. [`src/model.rs`](src/model.rs) is
-how a handed event lands in the model and is answered, and what a reader's act asks; its head says what of the
-runtime's contract the window keeps, and what it leaves to later surfaces. What the window draws reads the model in
-place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)) and the open Session's Transcript as the rows the
-model keeps, one a unit with a key and a revision ([`src/transcript.rs`](src/transcript.rs)).
+As its client attaches, the start hands it to the run ([`src/run.rs`](src/run.rs)): `shaman-client-runtime`'s
+`Runtime`, on the start's thread, driving the model the window holds in Rune's state (`Window::model`,
+`shaman-client-model`'s `ClientModel`, the TUI's too). The run lands `StartEvent::Running` first, carrying the one
+`Replier` every reply of the window's goes back through, then each event it hands out as `StartEvent::Handed`, the
+Server's first answer and its Settings among them, so the runtime does at the first attach what it does at every one.
+Until the Server has answered and its Settings have arrived the window is in a whole-window state
+(`src/whole_window.rs`), each a case of `WholeWindow`, and the start is still a start, bounded by
+`StartConfig::with_attach_limit`: the run judges each event it hands out against it (`run::judged`). The start retries
+nothing, but a Server lost between answering and its first Settings is followed through the client's own recovery,
+which may launch the carried `shaman` again for one that crashed, within that limit; one still not attached at the
+limit fails, the client let go of with its recovery. A Manual stop (`StartEvent::Stopped`) and a Server of another
+release (`StartEvent::AnotherRelease`) are not failures: either ends the run whenever it lands, starting or attached,
+lets go of the client, and stands the window in its own state. A run that fails once attached stands the window in a
+failure of its own words ("Shaman lost its connection to its server"), with "Try again", and the next run asks for
+the stream of the Session the model still has open. `run`'s tests drive it over a client whose lifecycle they feed
+(`ManagedClient::fed_by`). Every timing the window waits on is in its `Timings`, and a test passes time as the `dt` of
+its frames.
+
+[`src/model.rs`](src/model.rs) is how a handed event lands in the model and is answered, and what a reader's act
+asks; its head says what of the runtime's contract it keeps, and what it leaves to later surfaces. What the window
+draws reads the model in place: the Sidebar's listing ([`src/sessions.rs`](src/sessions.rs)), the open Session's
+Transcript as the rows the model keeps, one a unit with a key and a revision, and the composer over the model's draft
+for the Session in view ([`src/transcript.rs`](src/transcript.rs)).
 
 A fixture-fed test drives all of that with no Server and no tokio: `testing::running` begins a run on a `Replier` of
 the test's own, `testing::hand` lands an event as the run would hand it (`Handed::for_tests`, the runtime's
@@ -170,7 +174,10 @@ the test's own, `testing::hand` lands an event as the run would hand it (`Handed
 [`src/served.rs`](src/served.rs) runs the window against a real Server in the test's own process, on a Channel of its
 own, whose one Provider is scripted: the start attaches and hands its client to the run, and each event lands in a
 headless window on the test's thread, from a Session listed to a Prompt the Agent answers drawn at the foot. It is a
-test of the library's own, beside the window's other tests, because it drives the window, which is the crate's alone.
+test of the library's own rather than beside `tests/server.rs` because it drives the window, its model and its test
+helpers, which are the crate's alone and would otherwise be made public for it. Linking a Server into the library's
+test executable makes macOS's linker note the size of its unwind tables, which `src/lib.rs` allows there alone, with
+its reason.
 
 `tests/server.rs` runs the start against real Servers, each on a Channel of the test's own and never `debug` or the
 release Channel. Its executable is also the `shaman` the start launches: given `__server` it serves the Channel it is
