@@ -404,6 +404,12 @@ impl ProviderTextNormalizer {
         }
     }
 
+    /// Whether the cap has cut the stream short, which the first
+    /// [`NormalizedText`] it cut has already said.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// Ends the stream, committing the line withheld from the emitted output.
     /// Every path that settles a normalizer built with
     /// [`Self::with_line_overwrite`] must call this, or the unterminated line
@@ -1060,9 +1066,14 @@ mod tests {
     fn truncation_is_reported_once_rather_than_on_every_later_push() {
         let mut normalizer = ProviderTextNormalizer::with_max_chars(3);
 
+        assert!(!normalizer.is_truncated());
         assert!(normalizer.push("kept, then dropped").truncated);
         assert!(!normalizer.push("ignored").truncated);
         assert!(!normalizer.finish().truncated);
+        assert!(
+            normalizer.is_truncated(),
+            "though it says so once, it stays cut"
+        );
     }
 
     #[test]

@@ -406,9 +406,10 @@ pub struct ServerTimings {
     /// storage writer.
     pub attachment_sweep_interval: Duration,
     /// How long one Agent Message's files are given together, as the
-    /// Message stops being written, to be read as its Pictures (ADR-0086).
-    /// An image not read by then could not be read.
-    pub message_picture_reading: Duration,
+    /// Message stops being written, to be read as its Pictures (ADR-0086),
+    /// and one Tool Call's, as it settles, to be read as the Pictures it
+    /// returned (ADR-0088). A picture not read by then could not be read.
+    pub picture_file_reading: Duration,
     /// How long the storage writer, holding a Session storage refused to
     /// save, waits before an idle tick tries it again.
     pub save_retry_interval: Duration,
@@ -491,7 +492,7 @@ impl Default for ServerTimings {
             workspace_clone_settle: Duration::from_secs(3),
             attachment_grace: crate::attachments::ATTACHMENT_GRACE,
             attachment_sweep_interval: crate::attachments::ATTACHMENT_SWEEP_INTERVAL,
-            message_picture_reading: crate::pictures::MESSAGE_PICTURE_READING,
+            picture_file_reading: crate::pictures::PICTURE_FILE_READING,
             save_retry_interval: crate::storage::SAVE_RETRY_INTERVAL,
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
@@ -873,10 +874,10 @@ impl ServerTimings {
         self
     }
 
-    /// Sets how long one Agent Message's files are given together to be read
-    /// as its Pictures.
-    pub fn with_message_picture_reading(mut self, within: Duration) -> Self {
-        self.message_picture_reading = within;
+    /// Sets how long one Agent Message's files, or one Tool Call's, are given
+    /// together to be read as its Pictures.
+    pub fn with_picture_file_reading(mut self, within: Duration) -> Self {
+        self.picture_file_reading = within;
         self
     }
 
@@ -1860,12 +1861,15 @@ async fn start(
     )
     .with_settings(settings.subscribe())
     .with_sidekicks(sidekick_workspace.clone(), sidekick_acts);
+    // Every file read for a picture, a Message's or a Tool Call's, is read
+    // on the same few threads.
+    let picture_keeper =
+        crate::pictures::PictureKeeper::new(attachment_store.clone(), timings.picture_file_reading);
     // A Message a restart settled as it built the store is read too.
     crate::pictures::MessagePictureReader::new(
         sessions.clone(),
-        attachment_store.clone(),
+        picture_keeper.clone(),
         config.home_dir(),
-        timings.message_picture_reading,
     )
     .spawn();
     operations::retire_landed_move_intents(&preparations, &sessions);
@@ -2024,6 +2028,7 @@ async fn start(
         timings.clock.clone(),
         broker_access.clone(),
         attachment_store.clone(),
+        picture_keeper,
     );
     // A Provider may know no prices until its harness has run, which is when
     // its catalog comes; a Lapse Penalty that found none is asked again then.

@@ -1352,6 +1352,12 @@ pub enum ProviderEvent {
         activity_id: ProviderActivityId,
         content: String,
     },
+    /// The output a Tool Call has sent so far is all of it the Provider will
+    /// send: it cut the rest away, as Codex does an MCP result past about
+    /// 1 MiB.
+    ToolCallOutputTruncated {
+        activity_id: ProviderActivityId,
+    },
     ToolCallCompleted {
         activity_id: ProviderActivityId,
         status: ProviderToolCallStatus,

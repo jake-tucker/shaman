@@ -22,17 +22,22 @@
 //! - [`MAX_PICTURE_BYTES_TOGETHER`](allowance::MAX_PICTURE_BYTES_TOGETHER) of
 //!   Pictures together, the same bytes counted once. A Picture past what is
 //!   left is too large, and a later one that fits is still kept.
-//! - One Message's files are given [`MESSAGE_PICTURE_READING`] together,
-//!   injectable as `ServerTimings::message_picture_reading`. An image not
-//!   read by then could not be read.
-//! - [`MESSAGE_PICTURE_READINGS_AT_ONCE`] Messages are read at once, each
-//!   reading its files one after another, each read on a thread of its own
-//!   so that no read, however long it is held, holds up the runtime or the
-//!   process's exit. A read still running when its Message's time is out is
-//!   left to finish where it stands, and the Log is told. At most
-//!   [`MAX_PICTURE_READS_AT_ONCE`] reads run at once, stuck or not; while
-//!   that many do, no new read begins, an image that would have been read
-//!   could not be, and the Log is told once each time they fill.
+//! - One Message's files are given [`PICTURE_FILE_READING`] together,
+//!   injectable as `ServerTimings::picture_file_reading`. An image not
+//!   read by then could not be read. A Tool Call's files are given as long.
+//!   Every file read for a picture, a Message's or a Tool Call's, is read by
+//!   one [`PictureFileReads`] the Server holds.
+//! - [`MESSAGE_PICTURE_READINGS_AT_ONCE`] Messages are read at once, and
+//!   [`TOOL_CALL_PICTURE_READINGS_AT_ONCE`] Tool Calls' files, each reading
+//!   its files one after another, each read on a thread of its own so that
+//!   no read, however long it is held, holds up the runtime or the process's
+//!   exit. A Message waits its turn; a Tool Call waits its turn within its
+//!   own time. A read still running when its Message's or its Tool Call's
+//!   time is out is left to finish where it stands, and the Log is told. At
+//!   most [`MAX_PICTURE_READS_AT_ONCE`] reads run at once, stuck or not,
+//!   which reads only ever reach while one is left running past its time;
+//!   while that many do, no new read begins, a picture that would have been
+//!   read could not be, and the Log is told once each time they fill.
 //!
 //! An image not kept says why, an image naming another user's home or a
 //! file on another host among them, which could not be read. A link or a
@@ -72,18 +77,24 @@ use allowance::{Allowance, Taken};
 pub(crate) use places::Places;
 pub use tool_calls::ToolCallPictures;
 
-/// How long one Message's files are given together.
-pub(crate) const MESSAGE_PICTURE_READING: Duration = Duration::from_secs(5);
+/// How long one Message's files, or one Tool Call's, are given together.
+pub(crate) const PICTURE_FILE_READING: Duration = Duration::from_secs(5);
 
 /// How many Messages have their pictures read at once.
 pub(crate) const MESSAGE_PICTURE_READINGS_AT_ONCE: usize = 4;
 
+/// How many Tool Calls have the files their pictures are named by read at
+/// once.
+pub(crate) const TOOL_CALL_PICTURE_READINGS_AT_ONCE: usize = 4;
+
 /// The most reads running on their own threads at once, stuck past their
-/// Message's time or not, so a mount gone quiet holds at most this many
-/// threads however many Messages name it. Twice as many as Messages are read
-/// at once, each reading one file at a time, so as many reads stuck as that
-/// still leave each Message read at once its own.
-pub(crate) const MAX_PICTURE_READS_AT_ONCE: usize = 2 * MESSAGE_PICTURE_READINGS_AT_ONCE;
+/// time or not, so a mount gone quiet holds at most this many threads however
+/// many Messages and Tool Calls name it. As many as Messages and Tool Calls
+/// read at once, each reading one file at a time, so reads reach it only
+/// while one is left running past its time, and a read refused for want of
+/// room is refused for reads that are stuck.
+pub(crate) const MAX_PICTURE_READS_AT_ONCE: usize =
+    MESSAGE_PICTURE_READINGS_AT_ONCE + TOOL_CALL_PICTURE_READINGS_AT_ONCE;
 
 /// An Agent's Message that has just stopped being written, as the Session
 /// store hands it over to have its pictures read.
@@ -98,32 +109,76 @@ pub(crate) struct StoppedMessage {
     pub(crate) worktree_root: Option<PathBuf>,
 }
 
+/// Where the pictures a Message names or a Tool Call returned are read and
+/// kept: each file one is named by, by the Server's [`PictureFileReads`], and
+/// their bytes, where an Attachment's are kept. One for the Server.
+#[derive(Clone)]
+pub(crate) struct PictureKeeper {
+    attachments: AttachmentStore,
+    reads: PictureFileReads,
+}
+
+impl PictureKeeper {
+    /// Keeping pictures in `attachments`, giving each Message's files, or
+    /// each Tool Call's, `within`.
+    pub(crate) fn new(attachments: AttachmentStore, within: Duration) -> Self {
+        Self {
+            attachments,
+            reads: PictureFileReads::new(within),
+        }
+    }
+}
+
+/// How the Server reads the files pictures are named by: how long one
+/// Message's files, or one Tool Call's, are given together, how many of each
+/// are read at once, and the threads every such read runs on, so however
+/// many Messages and Tool Calls name a mount gone quiet, at most
+/// [`MAX_PICTURE_READS_AT_ONCE`] threads are held on it. One for the Server,
+/// shared by every reading.
+#[derive(Clone, Debug)]
+pub(crate) struct PictureFileReads {
+    within: Duration,
+    threads: ReadThreads,
+    messages: Arc<Semaphore>,
+    tool_calls: Arc<Semaphore>,
+}
+
+impl PictureFileReads {
+    /// Reads giving each Message's files, or each Tool Call's, `within`.
+    pub(crate) fn new(within: Duration) -> Self {
+        Self {
+            within,
+            threads: ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
+            messages: Arc::new(Semaphore::new(MESSAGE_PICTURE_READINGS_AT_ONCE)),
+            tool_calls: Arc::new(Semaphore::new(TOOL_CALL_PICTURE_READINGS_AT_ONCE)),
+        }
+    }
+
+    /// What says the files read from now on are out of time.
+    fn time_out(&self) -> impl Future<Output = ()> + use<> {
+        time_out_after(self.within)
+    }
+}
+
 /// Reads the pictures of every Agent Message the Session store says has
 /// stopped being written, keeps them, and says on the Message what became
 /// of each.
 pub(crate) struct MessagePictureReader {
     sessions: SessionStore,
-    attachments: AttachmentStore,
+    keeper: PictureKeeper,
     home: Option<PathBuf>,
-    within: Duration,
-    at_once: Arc<Semaphore>,
-    reads: ReadThreads,
 }
 
 impl MessagePictureReader {
     pub(crate) fn new(
         sessions: SessionStore,
-        attachments: AttachmentStore,
+        keeper: PictureKeeper,
         home: Option<PathBuf>,
-        within: Duration,
     ) -> Self {
         Self {
             sessions,
-            attachments,
+            keeper,
             home,
-            within,
-            at_once: Arc::new(Semaphore::new(MESSAGE_PICTURE_READINGS_AT_ONCE)),
-            reads: ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
         }
     }
 
@@ -142,7 +197,8 @@ impl MessagePictureReader {
     }
 
     async fn read(&self, message: StoppedMessage) {
-        let Ok(_reading) = self.at_once.acquire().await else {
+        let reads = &self.keeper.reads;
+        let Ok(_reading) = reads.messages.acquire().await else {
             return;
         };
         let places = Places {
@@ -153,12 +209,12 @@ impl MessagePictureReader {
         let read = read_message(
             &message.content,
             &places,
-            time_out_after(self.within),
-            &self.reads,
+            reads.time_out(),
+            &reads.threads,
             files::read_first,
         )
         .await;
-        let pictures = keep(&self.attachments, read).await;
+        let pictures = keep(&self.keeper.attachments, read).await;
         if pictures.is_empty() {
             return;
         }
@@ -205,9 +261,9 @@ impl ReadThreads {
         if !began && !self.full.swap(true, Ordering::SeqCst) {
             tracing::warn!(
                 reads = self.limit,
-                "as many reads of a Message's pictures are running as may be, held past their \
-                 Messages' time; no other begins until one finishes, and each image that would \
-                 have been read until then could not be"
+                "as many reads of a picture's file are running as may be, held past the time \
+                 their Message or Tool Call was given; no other begins until one finishes, and \
+                 each picture that would have been read until then could not be"
             );
         }
         began
@@ -227,10 +283,70 @@ impl ReadThreads {
     }
 }
 
+/// One Message's reading of its files, or one Tool Call's: each read on a
+/// thread of its own, until the time it was given is out, and none after.
+struct FileReading<'a, T> {
+    time_out: std::pin::Pin<&'a mut T>,
+    timed_out: bool,
+    threads: &'a ReadThreads,
+}
+
+impl<'a, T: Future<Output = ()>> FileReading<'a, T> {
+    /// A reading whose time is out once `time_out` says so, its reads taking
+    /// room among `threads`.
+    fn new(time_out: std::pin::Pin<&'a mut T>, threads: &'a ReadThreads) -> Self {
+        Self {
+            time_out,
+            timed_out: false,
+            threads,
+        }
+    }
+
+    /// Waits for `turn`, within the time given: `None` where it ran out
+    /// first, and then nothing more is read.
+    async fn wait_for<X>(&mut self, turn: impl Future<Output = X>) -> Option<X> {
+        if self.timed_out {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.time_out.as_mut() => {
+                self.timed_out = true;
+                None
+            }
+            turned = turn => Some(turned),
+        }
+    }
+
+    /// Reads `candidates` with `read`, which could not be read once the time
+    /// given is out.
+    async fn read<R>(
+        &mut self,
+        candidates: Vec<PathBuf>,
+        read: R,
+    ) -> Result<files::ReadPicture, PictureNotKept>
+    where
+        R: Fn(&[PathBuf]) -> Result<files::ReadPicture, PictureNotKept> + Send + 'static,
+    {
+        if self.timed_out || is_out(self.time_out.as_mut()) {
+            self.timed_out = true;
+            return Err(PictureNotKept::Unreadable);
+        }
+        match read_on_its_own_thread(candidates, read, self.time_out.as_mut(), self.threads).await {
+            Some(outcome) => outcome,
+            None => {
+                self.timed_out = true;
+                Err(PictureNotKept::Unreadable)
+            }
+        }
+    }
+}
+
 /// Reads `candidates` with `read` on a thread of its own, holding room among
 /// `reads` until it finishes, until `time_out` says the Message's time is
-/// out; `None` where the time ran out first, and the read is then left to
-/// finish where it stands. Could not be read where there is no room.
+/// out, a Message's or a Tool Call's; `None` where the time ran out first,
+/// and the read is then left to finish where it stands. Could not be read
+/// where there is no room.
 async fn read_on_its_own_thread<R>(
     candidates: Vec<PathBuf>,
     read: R,
@@ -264,7 +380,8 @@ where
         () = time_out => {
             tracing::warn!(
                 running = reads.running.load(Ordering::SeqCst),
-                "a read of a Message's picture is left running past the Message's time"
+                "a read of a picture's file is left running past the time its Message or \
+                 Tool Call was given"
             );
             None
         }
@@ -272,8 +389,9 @@ where
     }
 }
 
-/// What says a Message's time is out, `within` of now: at once where that
-/// is no time at all, as a timer would not until its driver next turns.
+/// What says a Message's or a Tool Call's time is out, `within` of now: at
+/// once where that is no time at all, as a timer would not until its driver
+/// next turns.
 fn time_out_after(within: Duration) -> impl Future<Output = ()> {
     let deadline = tokio::time::Instant::now() + within;
     async move {
@@ -283,8 +401,8 @@ fn time_out_after(within: Duration) -> impl Future<Output = ()> {
     }
 }
 
-/// Whether `time_out` says a Message's time is already out, asked without
-/// waiting on it.
+/// Whether `time_out` says a Message's or a Tool Call's time is already out,
+/// asked without waiting on it.
 fn is_out(time_out: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
     use futures_util::FutureExt;
     time_out.now_or_never().is_some()
@@ -312,8 +430,8 @@ async fn read_message<R>(
 where
     R: Fn(&[PathBuf]) -> Result<files::ReadPicture, PictureNotKept> + Clone + Send + 'static,
 {
-    let mut time_out = std::pin::pin!(time_out);
-    let mut timed_out = false;
+    let time_out = std::pin::pin!(time_out);
+    let mut reading = FileReading::new(time_out, reads);
     let mut message = ReadMessage::default();
     let mut allowance = Allowance::default();
     for named in names::names(content) {
@@ -326,18 +444,7 @@ where
         let outcome = match candidates {
             _ if allowance.is_full() => Err(PictureNotKept::TooMany),
             None => Err(PictureNotKept::Unreadable),
-            Some(_) if timed_out || is_out(time_out.as_mut()) => {
-                timed_out = true;
-                Err(PictureNotKept::Unreadable)
-            }
-            Some(candidates) => {
-                read_on_its_own_thread(candidates, read.clone(), time_out.as_mut(), reads)
-                    .await
-                    .unwrap_or_else(|| {
-                        timed_out = true;
-                        Err(PictureNotKept::Unreadable)
-                    })
-            }
+            Some(candidates) => reading.read(candidates, read.clone()).await,
         };
         let outcome = outcome.and_then(|picture| {
             let descriptor = picture.descriptor.clone();

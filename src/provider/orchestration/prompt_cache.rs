@@ -82,6 +82,7 @@ fn cache_output(event: &ProviderEvent) -> Option<CacheOutput> {
         | ProviderEvent::ToolCallStarted { .. }
         | ProviderEvent::ToolCallInputKnown { .. }
         | ProviderEvent::ToolCallOutputDelta { .. }
+        | ProviderEvent::ToolCallOutputTruncated { .. }
         | ProviderEvent::ToolCallCompleted { .. }
         | ProviderEvent::ReasoningStarted { .. }
         | ProviderEvent::ReasoningTitleChanged { .. }

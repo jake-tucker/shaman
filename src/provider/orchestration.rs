@@ -48,6 +48,7 @@ use super::{
 use crate::ansi::{NormalizedText, ProviderTextNormalizer, normalize_provider_text};
 use crate::attachments::AttachmentStore;
 use crate::broker::{BrokerAccess, BrokerGrant};
+use crate::pictures::PictureKeeper;
 use crate::protocol::{
     Activity, ActivityId, ActivityStatus, AgentIdentity, AgentSelection, CompactionRequest,
     ContextBreakdown, InterruptOutcome, Message, MessageId, MessageRole, MessageStatus, Prompt,
@@ -215,6 +216,8 @@ pub(crate) struct ProviderOrchestrator {
     broker: BrokerAccess,
     /// Where the bytes of a delivered Prompt's Attachments are read from.
     attachments: AttachmentStore,
+    /// Where a Tool Call's pictures are read and kept.
+    pictures: PictureKeeper,
     /// Who settles a Session's pending Move once its Turn has settled, which
     /// reads what this orchestrator does not reach; see
     /// [`Self::settle_moves_through`].
@@ -584,6 +587,7 @@ struct ProviderSessionContext {
     settings: watch::Receiver<SettingsSnapshot>,
     broker: BrokerAccess,
     attachments: AttachmentStore,
+    pictures: PictureKeeper,
     /// The actor released for this Session that had yet to stop when this
     /// one was started, which this one waits for before it does anything.
     predecessor: Option<watch::Receiver<bool>>,
@@ -1671,6 +1675,7 @@ impl ProviderOrchestrator {
         clock: crate::clock::ServerClock,
         broker: BrokerAccess,
         attachments: AttachmentStore,
+        pictures: PictureKeeper,
     ) -> Self {
         assert!(
             !runtimes.is_empty(),
@@ -1711,6 +1716,7 @@ impl ProviderOrchestrator {
             connected_incarnations: Default::default(),
             broker,
             attachments,
+            pictures,
             move_settlements: Default::default(),
         };
         // Every Report the store comes to hold is handed on to the
@@ -2080,6 +2086,7 @@ impl ProviderOrchestrator {
                 settings: self.settings.clone(),
                 broker: self.broker.clone(),
                 attachments: self.attachments.clone(),
+                pictures: self.pictures.clone(),
                 move_settlements: self.move_settlements.clone(),
                 predecessor,
                 released: released.clone(),
@@ -2905,6 +2912,7 @@ async fn run_provider_session(
         settings,
         broker,
         attachments,
+        pictures,
         move_settlements,
         predecessor,
         released,
@@ -3168,7 +3176,7 @@ async fn run_provider_session(
                     }
                 }
                 ActorInput::Event(Some(Ok(mut attributed))) => {
-                    if !keep_returned_pictures(&mut attributed, &attachments, &mut shutdown).await {
+                    if !keep_returned_pictures(&mut attributed, &pictures, &mut shutdown).await {
                         break 'actor;
                     }
                     let identity = provider
@@ -4734,7 +4742,7 @@ async fn run_provider_session(
             }
             ActorInput::Event(mut event) => {
                 if let Some(Ok(attributed)) = &mut event
-                    && !keep_returned_pictures(attributed, &attachments, &mut shutdown).await
+                    && !keep_returned_pictures(attributed, &pictures, &mut shutdown).await
                 {
                     break 'actor;
                 }
@@ -6372,11 +6380,12 @@ pub(crate) fn skill_delivery_failure_message(error: SkillCatalogError) -> String
 /// is taken from its Provider and before anything of it is published, so the
 /// completion that says what became of each hands no Client an id it cannot
 /// fetch (ADR-0088). The Session the completion is published to joins them,
-/// a native Subagent's own among them. Answers whether the actor goes on:
-/// not where it was asked to stop while they were being kept.
+/// a native Subagent's own among them. A picture part named by a file is
+/// read now. Answers whether the actor goes on: not where it was asked to
+/// stop while they were being kept.
 async fn keep_returned_pictures(
     attributed: &mut AttributedProviderEvent,
-    attachments: &AttachmentStore,
+    keeper: &PictureKeeper,
     shutdown: &mut ProviderShutdown,
 ) -> bool {
     let ProviderEvent::ToolCallCompleted { pictures, .. } = &mut attributed.event else {
@@ -6388,7 +6397,7 @@ async fn keep_returned_pictures(
     tokio::select! {
         biased;
         () = shutdown.wait() => false,
-        () = pictures.keep(attachments) => true,
+        () = pictures.keep(keeper) => true,
     }
 }
 
@@ -7015,6 +7024,30 @@ fn project_provider_event(
                         tool_call_output_changes(tool_call.id, content),
                     )
                     .map(|_| ProviderEventProjection::Continue)
+            }
+            ProviderEvent::ToolCallOutputTruncated { activity_id } => {
+                let Some(tool_call) = active.tool_call_activities.get(&activity_id) else {
+                    return fail_invalid_provider_event(
+                        sessions,
+                        session_id,
+                        active,
+                        "Provider cut Tool Call output short before starting the Activity",
+                    );
+                };
+                // Output past Shaman's own cap was said to be cut short as it
+                // was cut, and is not said so twice.
+                if tool_call.output_normalizer.is_truncated() {
+                    Ok(ProviderEventProjection::Continue)
+                } else {
+                    sessions
+                        .publish_agent_output(
+                            session_id,
+                            SessionChange::ToolCallOutputTruncated {
+                                activity_id: tool_call.id,
+                            },
+                        )
+                        .map(|_| ProviderEventProjection::Continue)
+                }
             }
             ProviderEvent::ToolCallCompleted {
                 activity_id,
@@ -8937,7 +8970,11 @@ running 1 test",
                     .expect("read the data root"),
                 crate::memories::MemoryStore::new(repository.clone()),
             ),
-            AttachmentStore::new(repository),
+            AttachmentStore::new(repository.clone()),
+            PictureKeeper::new(
+                AttachmentStore::new(repository),
+                crate::pictures::PICTURE_FILE_READING,
+            ),
         );
         HandFixture {
             _data_dir: data_dir,

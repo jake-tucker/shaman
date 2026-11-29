@@ -405,7 +405,7 @@ async fn a_message_whose_time_is_out_before_its_files_are_read_says_its_image_co
     let fixture = working_turn_with_timings(
         state_dir.path(),
         "message-pictures-time-test",
-        ServerTimings::default().with_message_picture_reading(Duration::ZERO),
+        ServerTimings::default().with_picture_file_reading(Duration::ZERO),
     )
     .await;
     let directory = execution_directory(&fixture).await;

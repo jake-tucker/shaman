@@ -400,3 +400,199 @@ async fn a_tool_call_that_never_completes_holds_no_picture() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
 }
+
+/// A picture part named by a file, as Codex's `view_image` and a generated
+/// picture with no bytes hand one over, is read as the Tool Call settles and
+/// before its completion is published, and kept as any other; one the Server
+/// cannot read says why. A text its Provider cut short is said to be.
+#[tokio::test]
+async fn a_file_a_tool_call_names_is_read_as_it_settles_and_kept() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let fixture = working_turn_with_timings(
+        state_dir.path(),
+        "tool-call-picture-files-test",
+        ServerTimings::default(),
+    )
+    .await;
+    let descriptor = fixture.server.descriptor().clone();
+    let files = tempfile::tempdir().expect("create a directory to read");
+    let viewed = png(32, 16);
+    let path = files.path().join("chart.png");
+    std::fs::write(&path, &viewed).expect("write the viewed file");
+
+    tool_call_starts(&fixture, ProviderEventAttribution::OwningSession).await;
+    let mut pictures = ToolCallPictures::new();
+    pictures.push_file(path.to_str().expect("a path of text"));
+    pictures.push_file(files.path().join("gone.png").to_str().unwrap());
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallOutputDelta {
+            activity_id: ProviderActivityId::new("screenshot"),
+            content: r#"{"content":[{"type":"text","text":"…"#.to_owned(),
+        })
+        .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallOutputTruncated {
+            activity_id: ProviderActivityId::new("screenshot"),
+        })
+        .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallCompleted {
+            activity_id: ProviderActivityId::new("screenshot"),
+            status: ProviderToolCallStatus::Completed,
+            omitted_parts: 2,
+            pictures,
+        })
+        .await;
+
+    // The file is read before the completion is published, after the event
+    // is taken from the Provider.
+    let snapshot = read_session_until(
+        &fixture.client,
+        &descriptor,
+        fixture.session_id,
+        "the Tool Call settles",
+        |snapshot| the_tool_call(snapshot).0 != ActivityStatus::Active,
+    )
+    .await;
+    let (status, omitted_parts, pictures) = the_tool_call(&snapshot);
+    assert_eq!((status, omitted_parts), (ActivityStatus::Completed, 2));
+    assert_eq!(
+        pictures[0].kept_picture().map(|kept| kept.byte_length),
+        Some(viewed.len() as u64)
+    );
+    assert_eq!(pictures[1].reason_not_kept(), Some(PictureNotKept::NoFile));
+    assert_eq!(
+        fetched(&descriptor, &pictures[0]).await,
+        (StatusCode::OK, viewed)
+    );
+    assert!(
+        snapshot.activities.iter().any(|activity| matches!(
+            activity,
+            Activity::ToolCall {
+                output_truncated: true,
+                ..
+            }
+        )),
+        "the output is marked as cut short"
+    );
+
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
+/// A Provider's mark that it cut a Tool Call's output short reaches the
+/// Session's stream once, whether the output it sent was short or, as every
+/// cut text Codex sends is, past what Shaman keeps of an output, which says
+/// so as it cuts it.
+#[tokio::test]
+async fn a_cut_short_output_is_said_to_be_once_however_long_it_ran() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let fixture = working_turn_with_timings(
+        state_dir.path(),
+        "tool-call-cut-output-test",
+        ServerTimings::default(),
+    )
+    .await;
+    let descriptor = fixture.server.descriptor().clone();
+    let events = fixture
+        .client
+        .get(format!(
+            "{}/v1/sessions/{}/events",
+            descriptor.base_url, fixture.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("open the Session's stream")
+        .error_for_status()
+        .expect("the Session's stream opens");
+    let mut events = events.bytes_stream().eventsource();
+
+    let opening = r#"{"content":[{"type":"text","text":"#;
+    for (call, output) in [
+        ("short", format!("{opening}…3 chars truncated…\"}}]}}")),
+        (
+            "long",
+            format!(
+                "{opening}{}…7342995 chars truncated…{}\"}}]}}",
+                "A".repeat(35_000),
+                "A".repeat(35_000)
+            ),
+        ),
+    ] {
+        let activity_id = ProviderActivityId::new(call);
+        for event in [
+            ProviderEvent::ToolCallStarted {
+                activity_id: activity_id.clone(),
+                name: "big_picture".to_owned(),
+                server: Some("pictures".to_owned()),
+                input: None,
+            },
+            ProviderEvent::ToolCallOutputDelta {
+                activity_id: activity_id.clone(),
+                content: output,
+            },
+            ProviderEvent::ToolCallOutputTruncated {
+                activity_id: activity_id.clone(),
+            },
+            ProviderEvent::ToolCallCompleted {
+                activity_id,
+                status: ProviderToolCallStatus::Completed,
+                omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
+            },
+        ] {
+            fixture
+                .provider_session
+                .emit_and_wait_until_observed(event)
+                .await;
+        }
+
+        let marks = timeout(PROGRESS_DEADLINE, async {
+            let mut marks = 0;
+            loop {
+                let event = events
+                    .next()
+                    .await
+                    .expect("the Session's stream stays open")
+                    .expect("an event of the Session's stream");
+                if event.event != SESSION_UPDATED_EVENT {
+                    continue;
+                }
+                let update = serde_json::from_str::<SessionUpdate>(&event.data).expect("an update");
+                for change in update.changes {
+                    match change {
+                        SessionChange::ToolCallOutputTruncated { .. } => marks += 1,
+                        SessionChange::ToolCallStatusChanged { .. } => return marks,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the Tool Call settles");
+        assert_eq!(marks, 1, "{call}: said once");
+    }
+
+    let snapshot = read_session(&descriptor, fixture.session_id).await;
+    let cut = snapshot
+        .activities
+        .iter()
+        .filter(|activity| {
+            matches!(
+                activity,
+                Activity::ToolCall {
+                    output_truncated: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(cut, 2, "both are cut short");
+
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}

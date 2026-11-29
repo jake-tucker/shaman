@@ -73,7 +73,7 @@ async fn read_in(directory: &Path, content: &str) -> ReadMessage {
     read_message(
         content,
         &places_in(directory),
-        time_out_after(MESSAGE_PICTURE_READING),
+        time_out_after(PICTURE_FILE_READING),
         &ReadThreads::new(MAX_PICTURE_READS_AT_ONCE),
         files::read_first,
     )
@@ -455,13 +455,13 @@ async fn no_read_begins_while_as_many_reads_run_as_may_and_the_log_is_told_once(
     drop(log);
     let told = std::fs::read_to_string(&log_path).expect("read the Log");
     assert_eq!(
-        told.matches("is left running past the Message's time")
+        told.matches("is left running past the time its Message or")
             .count(),
         1,
         "{told}"
     );
     assert_eq!(
-        told.matches("as many reads of a Message's pictures are running as may be")
+        told.matches("as many reads of a picture's file are running as may be")
             .count(),
         1,
         "told once as the reads fill, not for each image refused: {told}"

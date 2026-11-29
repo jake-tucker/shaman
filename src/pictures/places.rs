@@ -98,6 +98,18 @@ pub(crate) fn reading(name: &str, places: &Places) -> Reading {
     read_from(&bases, &written)
 }
 
+/// How a path a Tool read a picture from is read (ADR-0088): the file
+/// Codex's `view_image` showed its Model, or the one a generated picture was
+/// saved to. Its Provider names it as an absolute path it has already
+/// resolved, so it is read where it stands, as an absolute name a Message
+/// gives is, and refused where it is spelt as on a host, as a Message's is.
+/// One that is not absolute is refused too: only the Provider knew what it
+/// was relative to. `None` where it is refused.
+pub(crate) fn reading_a_tools_path(path: &str) -> Option<PathBuf> {
+    let named = Path::new(path);
+    (!is_spelt_on_a_host(path) && named.is_absolute()).then(|| named.to_path_buf())
+}
+
 /// How `written` is read from `bases`: each where it stands where it is
 /// absolute, and otherwise from each base in turn; refused where every way
 /// of reading it is, and naming no file where none names one.
@@ -327,6 +339,35 @@ mod tests {
         );
         let plain = root().join("tmp").join("shot.png");
         assert_eq!(read(plain.to_str().unwrap()), from([plain]));
+    }
+
+    /// A Tool's path is the Provider's own, already resolved: read as it
+    /// stands, never percent-decoded, never joined to a place.
+    #[test]
+    fn a_tools_path_is_read_where_it_stands_and_only_where_it_is_absolute() {
+        let absolute = root().join("tmp").join("shot%20one.png");
+        assert_eq!(
+            reading_a_tools_path(absolute.to_str().unwrap()),
+            Some(absolute)
+        );
+        for relative in ["shot.png", "docs/shot.png", "~/shot.png", ""] {
+            assert_eq!(reading_a_tools_path(relative), None, "{relative}");
+        }
+        if cfg!(windows) {
+            for on_a_host in [
+                r"\\host\share\a.png",
+                r"//host/share/a.png",
+                r"\\?\C:\a.png",
+            ] {
+                assert_eq!(reading_a_tools_path(on_a_host), None, "{on_a_host}");
+            }
+        } else {
+            assert_eq!(
+                reading_a_tools_path("//host/share/a.png"),
+                Some(PathBuf::from("//host/share/a.png")),
+                "off Windows `//` is the root's"
+            );
+        }
     }
 
     #[test]
