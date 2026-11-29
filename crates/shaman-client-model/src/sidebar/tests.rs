@@ -512,6 +512,74 @@ mod shelves {
         assert_eq!(titles(listed.active(settlement)), ["in a", "in b"]);
     }
 
+    /// `item` begun by the Sidekick whose Session is `sidekick`.
+    fn begun_by(mut item: SessionListItem, sidekick: SessionId) -> SessionListItem {
+        let SessionListItem::Readable(summary) = &mut item else {
+            unreachable!("a summary is readable")
+        };
+        summary.session.begun_by = Some(shaman_protocol::Author::Sidekick {
+            session_id: sidekick,
+            title: "Sidekick".to_owned(),
+        });
+        item
+    }
+
+    /// `item` Working since `since`.
+    fn working(mut item: SessionListItem, since: u64) -> SessionListItem {
+        let SessionListItem::Readable(summary) = &mut item else {
+            unreachable!("a summary is readable")
+        };
+        summary.session.working_since = Some(SessionTimestamp(since));
+        item
+    }
+
+    fn id_of(item: &SessionListItem) -> SessionId {
+        item.readable().expect("a summary is readable").session.id
+    }
+
+    #[test]
+    fn a_sidekicks_row_stands_where_the_subsessions_it_hides_hold_it() {
+        let now = 10 * DAY;
+        let settlement = Settlement::new(AutoSettle::Idle(3), SessionTimestamp(now));
+        let sidekick = dated("Sidekick", "sidekick", 1, now, Some(now - DAY));
+        let quiet = begun_by(
+            dated("quiet", "a", 2, now - 5 * DAY, None),
+            id_of(&sidekick),
+        );
+        // Settled with nothing to say beneath it, the Sidekick's row is settled.
+        let mut listed = holding(vec![sidekick.clone(), quiet.clone()]);
+        listed.adopt_hide_subsessions(true, true);
+        assert_eq!(titles(listed.settled(settlement)), ["Sidekick"]);
+        assert!(listed.active(settlement).is_empty());
+        // A Subsession it hides at work holds it among the active, though its own Session stays settled.
+        let busy = working(
+            begun_by(dated("busy", "a", 3, now, None), id_of(&sidekick)),
+            now - 1_000,
+        );
+        let mut listed = holding(vec![sidekick.clone(), quiet.clone(), busy.clone()]);
+        listed.adopt_hide_subsessions(true, true);
+        assert_eq!(titles(listed.active(settlement)), ["Sidekick"]);
+        assert!(settlement.settles(&sidekick));
+        // Narrowed to where only its Subsessions are rooted, the row goes where they would: settled while each
+        // settles, active while one does not.
+        let a = |listed: &SidebarListing| {
+            listed
+                .scopes()
+                .into_iter()
+                .find(|scope| matches!(scope, SidebarListingScope::Workspace(w) if w.path.ends_with("a")))
+                .expect("the Workspace the Subsessions are rooted in")
+        };
+        let mut listed = holding(vec![sidekick.clone(), quiet.clone()]);
+        listed.adopt_hide_subsessions(true, true);
+        listed.choose_scope(a(&listed));
+        assert_eq!(titles(listed.settled(settlement)), ["Sidekick"]);
+        let fresh = begun_by(dated("fresh", "a", 4, now - 1_000, None), id_of(&sidekick));
+        let mut listed = holding(vec![sidekick, quiet, fresh]);
+        listed.adopt_hide_subsessions(true, true);
+        listed.choose_scope(a(&listed));
+        assert_eq!(titles(listed.active(settlement)), ["Sidekick"]);
+    }
+
     #[test]
     fn a_search_keeps_the_titles_that_carry_it_whatever_their_case() {
         assert!(title_carries("relay", "Migrate Relay storage"));
