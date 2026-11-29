@@ -90,11 +90,9 @@ pub enum ClientEvent {
     },
     /// The route's Session could not be attached, for `error`.
     SessionAttachFailed(String),
-    /// An event of the Client's own Server's lifecycle stream, with whether
-    /// the Landing intends a new Worktree as it arrives.
+    /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
-        worktree_intended: bool,
         moment: Moment,
     },
     /// An event of `origin`'s catalog stream.
@@ -423,6 +421,13 @@ pub struct Applied {
     pub ended: Option<SessionReference>,
     /// What a lifecycle event said of the Client's own Server.
     pub lifecycle: Option<Lifecycle>,
+    /// Whether the Client's own Server answered as a new instance this Client
+    /// did not ask for, whatever stopped the one before it: the Client tells
+    /// its reader so in a Notice, in the words of
+    /// [`SERVER_RESTARTED`](crate::connection::SERVER_RESTARTED). A new
+    /// instance it asked for, as a start after a Manual stop or a Restart is,
+    /// raises none (see [`ClientModel::note_new_instance_asked`]).
+    pub restarted: bool,
     /// The problems a Server found in its configuration, where the event
     /// pushed Settings.
     pub diagnostics: Option<Vec<SettingsDiagnostic>>,
@@ -526,13 +531,9 @@ impl ClientModel {
             }
             // What a Server says may leave nothing for the composer's mode to
             // hold, so it is settled once the event is taken.
-            ClientEvent::Lifecycle {
-                event,
-                worktree_intended,
-                moment,
-            } => {
+            ClientEvent::Lifecycle { event, moment } => {
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
-                let news = self.take_lifecycle_event(&event, worktree_intended);
+                let news = self.take_lifecycle_event(&event);
                 self.settle_composer_mode(moment);
                 news
             }

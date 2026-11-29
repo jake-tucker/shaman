@@ -188,6 +188,14 @@ impl Keys {
         };
     }
 
+    /// Takes down the interrupt's confirmation, where it stands: what it would
+    /// stop has stopped.
+    pub(crate) fn disarm_interrupt(&mut self) {
+        if self.confirming() {
+            self.mode = ComposerMode::Draft;
+        }
+    }
+
     /// Whether the interrupt's confirmation stands.
     pub(crate) fn confirming(&self) -> bool {
         matches!(self.mode, ComposerMode::InterruptConfirmation { .. })

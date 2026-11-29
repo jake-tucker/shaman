@@ -1254,9 +1254,12 @@ impl RunLoop {
             // Connecting resolves the exact launch context on its owning
             // Server before subsequent Workspace filters use its identity;
             // effective settings decide whether the Sidebar opens, and an
-            // open Sidebar asks for the Sessions it lists.
+            // open Sidebar asks for the Sessions it lists. A Server answering
+            // again is asked for a Worktree preparation it did not hear
+            // through.
             transition @ (ApplicationTransition::Continue
             | ApplicationTransition::SessionEnded
+            | ApplicationTransition::PrepareCheckout { .. }
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }

@@ -282,7 +282,8 @@ impl ClientModel {
                 request.provider = selection.provider.clone();
             }
             let attempt = PreparationAttempt::fresh();
-            self.submissions.await_preparation(attempt);
+            self.submissions
+                .await_preparation(attempt, request.clone(), self.outlook.clone());
             return ClientTransition::PrepareCheckout {
                 attempt,
                 prompt_id: prompt.id,
@@ -347,7 +348,10 @@ impl ClientModel {
         )
     }
 
-    /// Takes the failure of the preparation `attempt` for `prompt_id`.
+    /// Takes the failure of the preparation `attempt` for `prompt_id`. One
+    /// that failed as the Client's own Server went away is held to be asked
+    /// again once a Server answers there, which takes the preparation up
+    /// where it was left, and nothing is given back meanwhile.
     pub(crate) fn take_preparation_failure(
         &mut self,
         attempt: PreparationAttempt,
@@ -356,6 +360,16 @@ impl ClientModel {
     ) -> Applied {
         if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
             return Applied::default();
+        }
+        if self.connection.local_away()
+            && self
+                .submissions
+                .hold_interrupted_preparation(attempt, &Outlook::Local)
+        {
+            return Applied {
+                answered: true,
+                ..Applied::default()
+            };
         }
         Applied {
             answered: true,

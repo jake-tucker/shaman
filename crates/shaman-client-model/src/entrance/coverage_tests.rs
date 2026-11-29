@@ -53,7 +53,6 @@ fn lifecycle_at(model: &mut ClientModel, event: ManagedEvent, moment: Moment) ->
         model,
         ClientEvent::Lifecycle {
             event: Box::new(event),
-            worktree_intended: false,
             moment,
         },
     )
@@ -396,7 +395,8 @@ fn an_interrupt_for_subagents_alone_stands_while_they_work_and_lapses_once_they_
 }
 
 #[test]
-fn a_replaced_server_lets_go_of_every_steer_refusal_and_selection_asked_of_the_session_left() {
+fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_steers_and_refusals()
+ {
     let session = snapshot();
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
@@ -411,15 +411,13 @@ fn a_replaced_server_lets_go_of_every_steer_refusal_and_selection_asked_of_the_s
     else {
         panic!("the steer goes to the open Session");
     };
-    land(
-        &mut model,
-        &holding(
-            &session,
-            &steer.prompt,
-            PromptDelivery::Steer,
-            PromptStatus::Pending,
-        ),
+    let held = holding(
+        &session,
+        &steer.prompt,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
     );
+    land(&mut model, &held);
     write(&mut model, "Refused");
     let ClientTransition::AdmitPrompt {
         request: refused, ..
@@ -447,13 +445,31 @@ fn a_replaced_server_lets_go_of_every_steer_refusal_and_selection_asked_of_the_s
         moment(),
     );
 
-    assert!(model.pending_prompts(session.session.id).is_empty());
     assert!(!model.selection_update_pending());
     assert_eq!(
-        model.drafts().text(&DraftKey::Landing),
+        model.drafts().text(&DraftKey::Session(reference.clone())),
         "Refused",
-        "the open Session's draft comes home to the Landing"
+        "the open Session keeps its draft"
     );
+    assert_eq!(
+        model.pending_prompts(session.session.id).len(),
+        1,
+        "the steer waits for the new Server's reading to say what became of it"
+    );
+
+    // The new Server withdrew the steer as it settled the stop, and does not
+    // hold the refused Prompt: the steer comes back behind the draft, and the
+    // refusal stays the draft's to send again.
+    let mut restored = held.clone();
+    restored.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
+    restored.prompts[0].status = PromptStatus::Cancelled;
+    land(&mut model, &restored);
+
+    assert!(model.pending_prompts(session.session.id).is_empty());
+    let draft = model.drafts_mut().draft_mut(DraftKey::Session(reference));
+    assert_eq!(draft.text(), "Refused");
+    assert!(draft.recall_previous().is_some());
+    assert_eq!(draft.text(), "A steer");
 }
 
 #[test]

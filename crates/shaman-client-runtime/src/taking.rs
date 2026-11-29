@@ -17,22 +17,16 @@ use shaman_client_model::{entrance::ClientEvent, keys::Moment};
 
 use crate::RuntimeEvent;
 
-/// The model's own event for `event`, at `moment`, a lifecycle event arriving
-/// while the Landing intends a new Worktree where `worktree_intended`; or
-/// `event` back, where the model's entrance does not take it as it stands.
+/// The model's own event for `event`, at `moment`; or `event` back, where the
+/// model's entrance does not take it as it stands.
 #[expect(
     clippy::result_large_err,
     reason = "the event handed back is the one handed in, unboxed as the runtime hands it out"
 )]
-pub fn model_event(
-    event: RuntimeEvent,
-    moment: Moment,
-    worktree_intended: bool,
-) -> Result<ClientEvent, RuntimeEvent> {
+pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, RuntimeEvent> {
     Ok(match event {
         RuntimeEvent::Lifecycle(event) => ClientEvent::Lifecycle {
             event: Box::new(event),
-            worktree_intended,
             moment,
         },
         // A stream that failed for good says so as its Origin's catalog

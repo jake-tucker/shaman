@@ -273,7 +273,6 @@ mod tests {
     fn lifecycle(event: ManagedEvent) -> ClientEvent {
         ClientEvent::Lifecycle {
             event: Box::new(event),
-            worktree_intended: false,
             moment: moment(),
         }
     }

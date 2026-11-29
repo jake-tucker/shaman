@@ -79,10 +79,10 @@ impl Window {
     }
 
     /// A run began, its client just attached: the window lists this machine's Sessions, and stays in the Session it
-    /// had open, if any, as a run that ended left it, asking the new run to attach it afresh. A Session that is gone
-    /// meanwhile answers as any opening that fails does, saying so where it stood; should this run's Server be another
-    /// than the one that Session was read from, the model ends the Session as that Server answers, as it ends any
-    /// Session a replaced Server held.
+    /// had open, if any, as a run that ended left it, asking the new run to attach it afresh. A Session keeps its id
+    /// across Servers, so it is attached afresh from whichever Server this run's is. One that is gone meanwhile answers
+    /// as any opening that fails does, saying so where it stood; one this run's Server does not hold where the Server
+    /// it was read from went away since sends the reader to the list with their draft, as the model has it.
     pub(crate) fn begin_run(&mut self, replier: Replier) {
         self.replier = Some(replier);
         self.model.sidebar_mut().ask_for_sessions();
@@ -98,6 +98,12 @@ impl Window {
     /// run's Server says otherwise.
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
+    }
+
+    /// The reader asked for a start, as "Start server" after a Manual stop and "Try again" do: the Server the next run
+    /// attaches to is one this window asked for, whose answering tells the reader of no restart.
+    pub(crate) fn ask_for_new_instance(&mut self) {
+        self.model.note_new_instance_asked();
     }
 
     /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
@@ -163,7 +169,7 @@ impl Window {
             event => event,
         };
         // What no surface of the first window asks for, or is still the TUI's to take, the model does not take.
-        let Ok(event) = taking::model_event(event, moment(), false) else {
+        let Ok(event) = taking::model_event(event, moment()) else {
             return Vec::new();
         };
         let mut asks = owed::owed(self.apply(event));
@@ -181,7 +187,7 @@ impl Window {
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
-        let applied = match taking::model_event(RuntimeEvent::Lifecycle(event), moment(), false) {
+        let applied = match taking::model_event(RuntimeEvent::Lifecycle(event), moment()) {
             Ok(event) => self.apply(event),
             Err(_) => unreachable!("the model takes every lifecycle event"),
         };

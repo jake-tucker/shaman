@@ -22,6 +22,10 @@
 //! A Remote newer than this Client sending a change it does not know says so
 //! once for each Remote, quietly: nothing went wrong and there is nothing to
 //! do here, but some of what that Remote moves may not show (ADR-0078).
+//!
+//! The Client's own Server answering as a new instance this Client did not
+//! ask for says that it restarted and that work in progress was stopped,
+//! once for each instance, in the shared model's words.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -195,6 +199,17 @@ impl ApplicationNotice {
                 "{} runs a newer Shaman; some things may not show",
                 shown(remote, 40)
             ),
+        );
+    }
+
+    /// Reports that the Client's own Server answered as `instance`, a new
+    /// instance this Client did not ask for, which stopped whatever was at
+    /// work. Each instance is its own condition.
+    pub(super) fn receive_server_restarted(&mut self, instance: Uuid) {
+        self.raise(
+            NoticeIdentity::ServerRestarted(instance),
+            SettingsDiagnosticSeverity::Warning,
+            shaman_client_model::connection::SERVER_RESTARTED.to_owned(),
         );
     }
 
@@ -384,6 +399,9 @@ pub(super) enum NoticeIdentity {
     /// The Remote so named is newer than this Client, and sent a change it
     /// does not know.
     NewerRemote(String),
+    /// The Client's own Server answered as this instance, which this Client
+    /// did not ask for.
+    ServerRestarted(Uuid),
 }
 
 impl NoticeIdentity {

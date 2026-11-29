@@ -2630,32 +2630,44 @@ fn managed_preparation_carries_attachment_bindings_for_the_server_to_name_the_wo
 }
 
 #[test]
-fn server_replacement_restores_draft_and_retries_the_same_worktree_intent_after_edits() {
+fn server_replacement_asks_the_same_worktree_preparation_again_by_itself() {
     let layout = Layout::new();
     let mut app = layout.app();
     choose_new(&mut app, &layout);
     type_terminal_text(&mut app, "Original draft");
-    let ApplicationTransition::PrepareCheckout { request, .. } = key(&mut app, KeyCode::Enter)
+    let ApplicationTransition::PrepareCheckout {
+        request,
+        attempt_id: first,
+        ..
+    } = key(&mut app, KeyCode::Enter)
     else {
         panic!("prepare")
     };
-    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-        layout.health(uuid::Uuid::new_v4(), 43_424),
-    )))
-    .unwrap();
-    assert!(text(&app).contains("Original draft"));
-    type_terminal_text(&mut app, " edited");
+
     let ApplicationTransition::PrepareCheckout {
         request: retry,
         attempt_id,
         prompt_id,
-    } = key(&mut app, KeyCode::Enter)
+    } = app
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+            layout.health(uuid::Uuid::new_v4(), 43_424),
+        )))
+        .unwrap()
     else {
-        panic!("retry is usable after replacement")
+        panic!("the replaced server is asked for the preparation again")
     };
-    assert_eq!(retry.id, request.id);
-    assert_eq!(retry.source, request.source);
-    assert!(retry.prompt.text.contains("edited"));
+    assert_ne!(attempt_id, first, "as an attempt of its own");
+    assert_eq!(retry, request, "the same preparation, asked as before");
+    let screen = text(&app);
+    assert!(
+        screen.contains("Shaman's server restarted. Work in progress was stopped."),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("submit again to resume"),
+        "nothing is the reader's to submit again: {screen}"
+    );
+
     let mut result = prepared(&layout, &retry);
     let intended = result.preparation.intended_session;
     result.preparation.admitted_session = Some(intended);
@@ -2668,9 +2680,10 @@ fn server_replacement_restores_draft_and_retries_the_same_worktree_intent_after_
         })
         .unwrap()
     else {
-        panic!("admitted retry rejoins through existing creation")
+        panic!("the preparation taken up rejoins through its creation")
     };
     assert_eq!(create.preparation_id, Some(request.id));
+    assert_eq!(create.prompt.text, "Original draft");
 }
 
 /// What the Worktree Selector's box holds, without the Landing beneath it.

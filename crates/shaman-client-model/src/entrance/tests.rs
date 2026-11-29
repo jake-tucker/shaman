@@ -35,12 +35,11 @@ fn admitted(applied: &Applied) -> (SessionReference, AdmitPromptRequest) {
     }
 }
 
-fn lifecycle(model: &mut ClientModel, event: ManagedEvent, worktree_intended: bool) -> Applied {
+fn lifecycle(model: &mut ClientModel, event: ManagedEvent) -> Applied {
     apply(
         model,
         ClientEvent::Lifecycle {
             event: Box::new(event),
-            worktree_intended,
             moment: moment(),
         },
     )
@@ -241,14 +240,16 @@ fn a_root_session_whose_turn_settles_while_open_is_reported_viewed() {
 }
 
 #[test]
-fn a_replaced_server_ends_the_open_session_and_brings_its_draft_home() {
-    let session = snapshot();
+fn a_replaced_server_keeps_the_reader_in_the_open_session_with_its_draft() {
+    let mut session = snapshot();
+    let working = turn(None, TurnStatus::Active);
+    session.turns = vec![working.clone()];
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
     let mut model = open_on(&session);
     let reference = model.in_outlook(session.session.id);
     lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
     write(&mut model, "half written");
     act(
@@ -263,75 +264,357 @@ fn a_replaced_server_ends_the_open_session_and_brings_its_draft_home() {
     let applied = lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
 
     assert_eq!(
         applied.lifecycle,
         Some(Lifecycle::Connected { replaced: true })
     );
-    assert_eq!(applied.ended, Some(reference.clone()));
-    assert!(model.open().route().is_none());
-    assert!(model.view(&reference).is_none());
-    assert!(!model.selection_update_pending());
-    assert_eq!(model.drafts().text(&DraftKey::Landing), "half written");
+    assert!(applied.restarted, "a restart this Client did not ask for");
+    assert_eq!(applied.ended, None);
+    assert_eq!(applied.transition, ClientTransition::Continue);
+    assert_eq!(model.open().route(), Some(&reference));
+    assert!(model.view(&reference).is_some());
+    assert!(
+        !model.selection_update_pending(),
+        "what was asked of the old Server is the new one's reading to say"
+    );
+    assert_eq!(
+        model.drafts().text(&DraftKey::Session(reference)),
+        "half written"
+    );
+    assert!(model.drafts().is_empty(&DraftKey::Landing));
     assert_eq!(
         model.composer_line(),
-        Some("Session ended because the shared server was replaced")
+        None,
+        "the model says nothing of its own"
     );
     assert!(
-        applied.landing_selection_taken,
-        "the Landing is in view again"
+        !applied.landing_selection_taken,
+        "the Landing is not in view"
+    );
+
+    // The new Server reads the Session afresh as it settled it: the Turn the
+    // stop left open failed, saying why, which the Transcript's own rows say.
+    let mut restored = session.clone();
+    restored.revision = shaman_protocol::SessionRevision(session.revision.0 + 1);
+    restored.session.working_since = None;
+    restored.turns[0].status = TurnStatus::Failed;
+    let error = ActivityId::new();
+    restored.activities.push(Activity::Error {
+        id: error,
+        turn_id: working.id,
+        text: "The server stopped before this Turn finished.".to_owned(),
+    });
+    restored
+        .transcript
+        .push(TranscriptItem::Activity { activity_id: error });
+    land(&mut model, &restored);
+
+    let rows = model.transcript_rows().expect("the Session is read").len();
+    let said = (0..rows)
+        .filter_map(|index| {
+            model.read_transcript_unit(index, |unit| match unit {
+                crate::transcript::TranscriptUnit::Activity(Activity::Error { text, .. }) => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(said, ["The server stopped before this Turn finished."]);
+    assert_eq!(model.composer_line(), None);
+    assert_eq!(
+        model
+            .drafts()
+            .text(&DraftKey::Session(model.in_outlook(session.session.id))),
+        "half written"
     );
 }
 
 #[test]
-fn a_replaced_server_interrupts_a_worktree_preparation_and_gives_its_prompt_back() {
+fn a_new_instance_this_client_asked_for_raises_no_notice_and_the_next_unasked_one_does() {
     let mut model = model();
     lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
-    write(&mut model, "Begin");
-    act(
+
+    model.note_new_instance_asked();
+    let asked = lifecycle(
         &mut model,
-        ReaderAct::Submit {
-            delivery: PromptDelivery::Steer,
-            landing: crate::submission::LandingPlace {
-                new_worktree: Some(shaman_protocol::PrepareCheckoutRequest {
-                    id: shaman_protocol::PreparationId::default(),
-                    source: shaman_protocol::ExecutionDirectory {
-                        path: root().to_path_buf(),
-                    },
-                    prompt: shaman_protocol::PreparationPrompt {
-                        text: String::new(),
-                        skill_invocations: Vec::new(),
-                        attachments: Vec::new(),
-                    },
-                    provider: shaman_protocol::ProviderId::new("codex"),
-                    intended_session: None,
-                }),
-                ..crate::fixtures::landing()
-            },
-        },
+        ManagedEvent::Connected(health(SessionId::new())),
     );
+    assert_eq!(
+        asked.lifecycle,
+        Some(Lifecycle::Connected { replaced: true })
+    );
+    assert!(!asked.restarted, "this Client asked for it");
+
+    let unasked = lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    assert!(
+        unasked.restarted,
+        "the ask was answered by the instance before"
+    );
+}
+
+#[test]
+fn an_ask_answered_by_the_same_instance_is_spent_all_the_same() {
+    let mut model = model();
+    let instance = SessionId::new();
+    lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+    lifecycle(
+        &mut model,
+        ManagedEvent::Recovering(crate::fixtures::recovering(1)),
+    );
+
+    model.note_new_instance_asked();
+    let same = lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+    assert!(
+        !same.restarted,
+        "the same instance answering again restarted nothing"
+    );
+
+    let unasked = lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    assert!(unasked.restarted);
+}
+
+#[test]
+fn a_first_answer_raises_no_notice() {
+    let mut model = model();
 
     let applied = lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        true,
     );
 
-    assert!(applied.released.is_some());
-    assert!(model.provisional().is_none());
-    assert_eq!(model.drafts().text(&DraftKey::Landing), "Begin");
+    assert!(!applied.restarted);
+}
+
+/// The reader submits from the Landing with a new Worktree intended: a
+/// preparation is asked, and answers the request asked and its attempt.
+fn preparing(
+    model: &mut ClientModel,
+) -> (
+    crate::submission::PreparationAttempt,
+    PromptId,
+    shaman_protocol::PrepareCheckoutRequest,
+) {
+    write(model, "Begin");
+    let applied = act(
+        model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: crate::submission::LandingPlace {
+                new_worktree: Some(crate::fixtures::intent()),
+                ..crate::fixtures::landing()
+            },
+        },
+    );
+    match applied.transition {
+        ClientTransition::PrepareCheckout {
+            attempt,
+            prompt_id,
+            request,
+        } => (attempt, prompt_id, request),
+        other => panic!("expected a preparation, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_worktree_preparation_in_progress_is_asked_again_of_a_replaced_server() {
+    let mut model = model();
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    let (first, prompt_id, request) = preparing(&mut model);
+
+    let applied = lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+
+    let ClientTransition::PrepareCheckout {
+        attempt,
+        prompt_id: asked_for,
+        request: asked,
+    } = applied.transition
+    else {
+        panic!(
+            "the preparation is asked again, got {:?}",
+            applied.transition
+        );
+    };
+    assert_ne!(attempt, first, "as an attempt of its own");
+    assert_eq!(asked_for, prompt_id);
+    assert_eq!(
+        asked, request,
+        "the same request, naming the same preparation"
+    );
+    assert!(applied.released.is_none());
+    assert!(model.provisional().is_some(), "the claim stands, preparing");
+    assert!(
+        model.drafts().is_empty(&DraftKey::Landing),
+        "nothing is given back"
+    );
+    assert_eq!(model.composer_line(), None);
+
+    // The first attempt's failure, as its connection went, answers nothing.
+    let late = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt: first,
+            prompt_id,
+            error: "connection reset".to_owned(),
+        },
+    );
+    assert!(!late.answered);
+    assert!(model.awaits_preparation(attempt, prompt_id));
+}
+
+#[test]
+fn a_preparation_that_fails_as_its_server_goes_away_is_asked_again_when_it_answers() {
+    let mut model = model();
+    let instance = SessionId::new();
+    lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+    let (first, prompt_id, request) = preparing(&mut model);
+
+    lifecycle(
+        &mut model,
+        ManagedEvent::Recovering(crate::fixtures::recovering(1)),
+    );
+    let failed = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt: first,
+            prompt_id,
+            error: "connection reset".to_owned(),
+        },
+    );
+    assert!(failed.released.is_none(), "the claim is not let go of");
+    assert!(model.provisional().is_some());
+    assert!(model.drafts().is_empty(&DraftKey::Landing));
+
+    let applied = lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+
+    match applied.transition {
+        ClientTransition::PrepareCheckout {
+            prompt_id: asked_for,
+            request: asked,
+            ..
+        } => {
+            assert_eq!(asked_for, prompt_id);
+            assert_eq!(asked, request);
+        }
+        other => panic!("the preparation is asked again, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_preparation_in_progress_at_the_same_instance_answering_again_is_left_to_its_answer() {
+    let mut model = model();
+    let instance = SessionId::new();
+    lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+    let (attempt, prompt_id, _) = preparing(&mut model);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Recovering(crate::fixtures::recovering(1)),
+    );
+
+    let applied = lifecycle(&mut model, ManagedEvent::Connected(health(instance)));
+
+    assert_eq!(applied.transition, ClientTransition::Continue);
+    assert!(model.awaits_preparation(attempt, prompt_id));
+}
+
+#[test]
+fn a_preparation_that_fails_while_its_server_answers_refuses_the_claim() {
+    let mut model = model();
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    let (attempt, prompt_id, _) = preparing(&mut model);
+
+    let failed = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt,
+            prompt_id,
+            error: "The directory is not a Repository".to_owned(),
+        },
+    );
+
+    assert!(failed.answered);
+    assert!(
+        model
+            .provisional()
+            .is_some_and(crate::submission::ProvisionalSession::refused),
+        "refused as any failure is, for Return to ask again"
+    );
+}
+
+#[test]
+fn a_session_the_new_server_does_not_hold_sends_its_reader_to_the_landing_with_the_draft() {
+    let mut session = snapshot();
+    session.turns = vec![turn(None, TurnStatus::Active)];
+    session.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
+    let mut model = open_on(&session);
+    let reference = model.in_outlook(session.session.id);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    write(&mut model, "Queued");
+    let (_, queued) = admitted(&submit(&mut model, PromptDelivery::Queue));
+    land(
+        &mut model,
+        &holding(
+            &session,
+            &queued.prompt,
+            PromptDelivery::Queue,
+            PromptStatus::Pending,
+        ),
+    );
+    write(&mut model, "half written");
+
+    lifecycle(
+        &mut model,
+        ManagedEvent::Connected(health(SessionId::new())),
+    );
+    let applied = lifecycle(
+        &mut model,
+        ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
+            workspace_paths: WorkspacePaths::default(),
+            revision: SessionCatalogRevision::INITIAL,
+            session_ids: Vec::new(),
+            checkout_states: Vec::new(),
+        }),
+    );
+
+    assert_eq!(applied.ended, Some(reference.clone()));
+    assert!(model.open().route().is_none());
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "half written");
+    let landing = model.drafts_mut().draft_mut(DraftKey::Landing);
+    assert!(landing.recall_previous().is_some());
+    assert_eq!(
+        landing.text(),
+        "Queued",
+        "the Prompt no Server holds comes back with it"
+    );
     assert_eq!(
         model.composer_line(),
-        Some(
-            "Worktree preparation interrupted by server replacement; submit again to resume the same preparation"
-        )
+        Some("Session ended because the restarted server does not hold it")
     );
+    assert!(!model.drafts().holds(&DraftKey::Session(reference)));
 }
 
 #[test]
@@ -349,7 +632,6 @@ fn a_deleted_open_session_ends_with_its_draft_and_what_was_asked_of_it() {
         ManagedEvent::SessionDeleted(SessionDeleted {
             session_id: session.session.id,
         }),
-        false,
     );
 
     assert_eq!(applied.ended, Some(reference.clone()));
@@ -383,7 +665,6 @@ fn a_reconciled_catalog_without_the_open_session_ends_it_too() {
             session_ids: Vec::new(),
             checkout_states: Vec::new(),
         }),
-        false,
     );
 
     assert_eq!(applied.ended, Some(model.in_outlook(session.session.id)));
@@ -399,7 +680,6 @@ fn another_sessions_deletion_leaves_the_open_one_alone() {
         ManagedEvent::SessionDeleted(SessionDeleted {
             session_id: SessionId::new(),
         }),
-        false,
     );
 
     assert!(applied.ended.is_none());
@@ -801,12 +1081,11 @@ fn an_origins_change_passed_over_says_it_is_newer() {
 }
 
 #[test]
-fn a_replaced_server_gives_back_an_interrupt_armed_for_the_subagents_of_the_session_it_ended() {
+fn a_replaced_server_takes_down_an_interrupt_armed_in_the_open_session() {
     let mut model = open_on(&kept_going_by_a_subagent());
     lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
     act(&mut model, ReaderAct::RequestInterrupt(moment()));
     assert_eq!(
@@ -818,13 +1097,12 @@ fn a_replaced_server_gives_back_an_interrupt_armed_for_the_subagents_of_the_sess
         "the Subagents the snapshot shows are the model's own to read"
     );
 
-    // The Client's half, read as the event arrives while the Session is
-    // still open, counts for nothing once the replacement has left it.
+    // The Client's half, read as the event arrives, still says work goes on
+    // beneath the Session; it counts for nothing once the stop has ended it.
     apply(
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
             moment: Moment {
                 now: crate::fixtures::start(),
                 sessions_beneath_working: true,
@@ -832,7 +1110,7 @@ fn a_replaced_server_gives_back_an_interrupt_armed_for_the_subagents_of_the_sess
         },
     );
 
-    assert!(model.open().route().is_none());
+    assert!(model.open().route().is_some(), "the Session stays open");
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
 
@@ -842,14 +1120,12 @@ fn the_leader_stands_across_a_replaced_server() {
     lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
     act(&mut model, ReaderAct::BeginLeader);
 
     lifecycle(
         &mut model,
         ManagedEvent::Connected(health(SessionId::new())),
-        false,
     );
 
     assert_eq!(model.composer_mode(), ComposerMode::Leader);

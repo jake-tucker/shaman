@@ -113,7 +113,6 @@ mod tests {
             match origin {
                 Outlook::Local => ClientEvent::Lifecycle {
                     event,
-                    worktree_intended: false,
                     moment: moment(),
                 },
                 Outlook::Remote(_) => ClientEvent::Catalog {

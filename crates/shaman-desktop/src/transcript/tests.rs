@@ -571,6 +571,74 @@ fn a_prompt_the_model_gives_back_lands_in_the_composer() {
     );
 }
 
+/// The Server answering as `instance`.
+fn connected(instance: uuid::Uuid) -> RuntimeEvent {
+    RuntimeEvent::Lifecycle(shaman_client_model::events::ManagedEvent::Connected(
+        shaman_protocol::Health::new(
+            shaman_protocol::ServerIdentity {
+                instance_id: instance,
+                pid: 1,
+                protocol_version: shaman_protocol::PROTOCOL_VERSION,
+                build_identity: "shaman-build-v1:test".to_owned(),
+            },
+            shaman_protocol::LifecycleState::Ready,
+        ),
+    ))
+}
+
+#[test]
+fn a_server_replaced_in_a_run_keeps_the_reader_in_the_session_its_stream_reads_afresh() {
+    let (snapshot, answer) = conversation("Stays open", 1);
+    let (mut rt, mut replies) = reading(&snapshot);
+    let reference = SessionReference::new(Default::default(), snapshot.session.id);
+    hand(&mut rt, connected(uuid::Uuid::new_v4()));
+    write(&mut rt, "half written");
+    asked(&mut replies);
+
+    hand(&mut rt, connected(uuid::Uuid::new_v4()));
+
+    assert_eq!(text_of(&rt, "band-title"), "Stays open");
+    assert_eq!(text_of(&rt, "composer"), "half written");
+    assert!(
+        !asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(
+                RuntimeRequest::EndSubscription
+                    | RuntimeRequest::LeaveSession
+                    | RuntimeRequest::Detach
+            )
+        )),
+        "nothing of the Session's stream is let go of"
+    );
+
+    // The old Server's stream ends, and is asked for again of the new one, which reads the Session afresh.
+    hand(&mut rt, RuntimeEvent::SessionStreamEnded);
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::Subscribe(asked)) if *asked == reference
+        )),
+        "the open Session's stream is asked for again"
+    );
+    let mut restored = snapshot.clone();
+    restored.revision = SessionRevision(snapshot.revision.0 + 1);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::snapshot(restored.clone())),
+    );
+    stream(
+        &mut rt,
+        &restored,
+        restored.revision.0 + 1,
+        vec![appended(answer, ", again")],
+    );
+    assert_eq!(
+        said(&rt, answer),
+        "The window draws the rows the model keeps, again"
+    );
+    assert_eq!(text_of(&rt, "composer"), "half written");
+}
+
 #[test]
 fn after_a_run_ends_try_again_stays_in_the_open_session_and_reads_it_live_again() {
     let (snapshot, answer) = conversation("Stays open", 1);

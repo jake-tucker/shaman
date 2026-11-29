@@ -350,21 +350,14 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
             ready_health(replacement_instance, 84_848),
         )))
         .expect("connect attached client to replacement");
-    let recovered_collision = rendered_application_rows(&attached_with_landing_draft).join("\n");
-    assert!(recovered_collision.contains("Recovered Session draft"));
-    let previous_draft = command_for_terminal_event(InputEvent::Key(KeyEvent::new(
-        KeyCode::Up,
-        KeyModifiers::NONE,
-    )))
-    .expect("map Up to local draft history");
-    assert_eq!(previous_draft, CommandId::HistoryPrevious);
-    attached_with_landing_draft
-        .handle_event(ApplicationEvent::Command(previous_draft))
-        .expect("recall the displaced landing draft");
+    let stayed = rendered_application_rows(&attached_with_landing_draft).join("\n");
     assert!(
-        rendered_application_rows(&attached_with_landing_draft)
-            .join("\n")
-            .contains("Saved landing draft")
+        stayed.contains("Recovered Session draft"),
+        "the Session's draft stays in its composer: {stayed}"
+    );
+    assert!(
+        !stayed.contains("Saved landing draft"),
+        "the Landing's draft is left where it was: {stayed}"
     );
 
     application
@@ -381,16 +374,26 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
             ready_health(replacement_instance, 84_848),
         )))
         .expect("handle replacement connection");
-    assert_eq!(replacement_transition, ApplicationTransition::SessionEnded);
+    assert_ne!(replacement_transition, ApplicationTransition::SessionEnded);
+    // The Session keeps its id across Servers, and its stream reads it afresh
+    // from the one that replaced its own.
     application
-        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(created)))
-        .expect("ignore a queued event from the ended Session");
+        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
+            authoritative.as_ref().clone(),
+        )))
+        .expect("read the Session afresh from the replacement");
     let after_replacement = rendered_application_rows(&application).join("\n");
     assert!(!after_replacement.contains("▄█▄▀▀█"));
     assert!(after_replacement.contains("Keep this unsent draft"));
-    assert!(after_replacement.contains("Session ended because the shared server was replaced"));
-    assert!(!after_replacement.contains("Explain this workspace"));
-    assert!(!after_replacement.contains("No Agent is selected"));
+    assert!(
+        after_replacement.contains("Shaman's server restarted. Work in progress was stopped."),
+        "{after_replacement}"
+    );
+    assert!(!after_replacement.contains("Session ended because the shared server was replaced"));
+    assert!(
+        after_replacement.contains("Explain this workspace"),
+        "the Session stays open: {after_replacement}"
+    );
 
     drop(subscription);
     drop(client);

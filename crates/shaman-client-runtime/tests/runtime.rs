@@ -3,11 +3,13 @@
 //! thread of its own, and each event crosses to it and each reply back, as
 //! the desktop app's would. What it does is what the desktop app's first
 //! cut needs: list Sessions, open one, read it live as a Turn runs, send a
-//! Prompt, and come back when its Server is replaced.
+//! Prompt, and stay in it when its Server is replaced.
 
 mod support;
 
 use shaman::provider::ProviderEvent;
+use shaman_client_model::transcript::TranscriptUnit;
+use shaman_protocol::Activity;
 use support::{TestClient, TestServer, say};
 
 /// A directory named for the Session working in it, which the scripted
@@ -325,17 +327,18 @@ async fn a_session_created_after_the_outlook_turned_away_lands_nowhere() {
     client.stop().await;
 }
 
-/// A Client whose Server is replaced follows it to the new one: the Session
-/// it had open ends, as the TUI's does, and it lists, opens and reads it
-/// again from the Server now serving, and sends it a Prompt there.
+/// A Client whose Server is replaced follows it to the new one and stays in
+/// the Session it had open, which keeps its id across Servers: its stream
+/// reads it afresh from the Server now serving, the Turn the stop cut short
+/// settled there, the draft still in the composer, and the model says the
+/// Server restarted once. It reads it live from there, and sends it a Prompt.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_comes_back_when_its_server_is_replaced() {
+async fn a_client_stays_in_its_session_when_its_server_is_replaced() {
     let mut server = TestServer::start("runtime-replaced").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let workspace = workspace(&holder);
     let session = server.begin(&workspace, "Draw the invite").await;
-    let script = server.script_after(0).await;
-    say(&script, [ProviderEvent::TurnCompleted]);
+    server.script_after(0).await;
     let client = TestClient::start(server.connect().await, &workspace);
     client.act(|held| held.list()).await;
     client
@@ -345,36 +348,78 @@ async fn a_client_comes_back_when_its_server_is_replaced() {
         .await;
     client.act(move |held| held.open(session)).await;
     client
-        .until("the Session opens", |held| {
-            held.model.open().snapshot().map(|_| ())
+        .until("the Session opens, its Turn at work", |held| {
+            let snapshot = held.model.open().snapshot()?;
+            snapshot.session.working_since.is_some().then_some(())
+        })
+        .await;
+    client
+        .act(|held| {
+            let key = held.model.draft_in_view();
+            held.model
+                .drafts_mut()
+                .draft_mut(key)
+                .replace(0..0, "Half written")
+                .expect("the start is a span");
+            Vec::new()
         })
         .await;
 
     server.replace().await;
     client
-        .until("the Session ends with its Server", |held| {
-            (held.model.open().reference().is_none()
-                && held.model.composer_line()
-                    == Some("Session ended because the shared server was replaced"))
-            .then_some(())
+        .until(
+            "the Session is read afresh from the new Server, its Turn settled",
+            move |held| {
+                let snapshot = held.model.open().snapshot()?;
+                (held.restarts == 1
+                    && snapshot.session.id == session
+                    && snapshot.session.working_since.is_none()
+                    && snapshot
+                        .turns
+                        .iter()
+                        .all(|turn| turn.status != shaman_protocol::TurnStatus::Active))
+                .then_some(())
+            },
+        )
+        .await;
+    let (open, said, draft, cut_short) = client
+        .read(|held| {
+            let rows = held.model.transcript_rows().map_or(0, |rows| rows.len());
+            // What the Transcript's own rows say of the Turn the stop cut short.
+            let cut_short = (0..rows)
+                .filter_map(|index| {
+                    held.model.read_transcript_unit(index, |unit| match unit {
+                        TranscriptUnit::Activity(Activity::Error { text, .. }) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                })
+                .flatten()
+                .collect::<Vec<_>>();
+            (
+                held.model.open().reference().map(|open| open.session_id),
+                held.model.composer_line().map(str::to_owned),
+                held.model
+                    .drafts()
+                    .text(&held.model.draft_in_view())
+                    .to_owned(),
+                cut_short,
+            )
         })
         .await;
-
-    client.act(|held| held.list()).await;
+    assert!(
+        cut_short.iter().any(|said| said.contains("stopped")),
+        "the Transcript says the Turn was stopped: {cut_short:?}"
+    );
+    assert_eq!(open, Some(session), "the Session never left");
+    assert_eq!(said, None, "the model says nothing of it besides");
+    assert_eq!(draft, "Half written", "the draft stays in the composer");
     client
-        .until("the new Server lists the Session", move |held| {
-            held.listing
-                .sessions()
-                .iter()
-                .any(|listed| listed.reference().session_id == session)
-                .then_some(())
-        })
-        .await;
-    client.act(move |held| held.open(session)).await;
-    client
-        .until("the Session opens from the new Server", move |held| {
-            (held.model.open().snapshot().map(|open| open.session.id) == Some(session))
-                .then_some(())
+        .act(|held| {
+            let key = held.model.draft_in_view();
+            held.model.drafts_mut().draft_mut(key).clear();
+            Vec::new()
         })
         .await;
 

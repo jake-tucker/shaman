@@ -9,22 +9,31 @@ use shaman_protocol::{Outlook, SessionReference};
 
 use super::ClientModel;
 use crate::{
-    connection::Lifecycle, draft::DraftKey, entrance::Applied, events::ManagedEvent,
-    sidebar::SidebarListingScope, submission::ProvisionalSession,
+    connection::Lifecycle,
+    draft::DraftKey,
+    entrance::{Applied, ClientTransition},
+    events::ManagedEvent,
+    sidebar::SidebarListingScope,
+    submission::ProvisionalSession,
 };
 
-/// The words the composer line gives a Worktree preparation a replaced Server
-/// interrupted.
-const PREPARATION_INTERRUPTED: &str = "Worktree preparation interrupted by server replacement; submit again to resume the same preparation";
+/// The words the composer line says where the open Session is one the Server
+/// now answering does not hold, the Server it was read from having gone.
+const NOT_HELD: &str = "Session ended because the restarted server does not hold it";
 
 impl ClientModel {
-    /// Takes an event of the Client's own Server's lifecycle stream, the
-    /// Landing intending a new Worktree where `worktree_intended`.
-    pub(crate) fn take_lifecycle_event(
-        &mut self,
-        event: &ManagedEvent,
-        worktree_intended: bool,
-    ) -> Applied {
+    /// Notes that this Client asked for a new instance of its own Server, as
+    /// a start after a Manual stop or a Restart asks: the next to answer is
+    /// that instance, and its answering raises no Notice that the Server
+    /// restarted ([`Applied::restarted`]). It stays the Client's own Server's
+    /// answer in all else, the open Session read afresh from it as from any
+    /// other.
+    pub fn note_new_instance_asked(&mut self) {
+        self.connection.ask_for_new_instance();
+    }
+
+    /// Takes an event of the Client's own Server's lifecycle stream.
+    pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent) -> Applied {
         self.take_departure(&Outlook::Local, event);
         self.take_server_loss(&Outlook::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
@@ -35,7 +44,7 @@ impl ClientModel {
         {
             return Applied::default();
         }
-        self.take_news(&Outlook::Local, event, worktree_intended)
+        self.take_news(&Outlook::Local, event)
     }
 
     /// Takes an event of `origin`'s catalog stream.
@@ -69,7 +78,7 @@ impl ClientModel {
         if origin != &self.outlook {
             return Applied::default();
         }
-        self.take_news(origin, event, false)
+        self.take_news(origin, event)
     }
 
     /// What `event` says of `origin`'s Server going away, stopping or no
@@ -122,12 +131,7 @@ impl ClientModel {
 
     /// What an event of the Server the Outlook is turned toward says of the
     /// Client's own Server, its Settings and the open Session.
-    fn take_news(
-        &mut self,
-        origin: &Outlook,
-        event: &ManagedEvent,
-        worktree_intended: bool,
-    ) -> Applied {
+    fn take_news(&mut self, origin: &Outlook, event: &ManagedEvent) -> Applied {
         // A fatal error, and a Server of another release, are the managed
         // Client's own, whichever way they reached the Client, so they are the
         // Client's own Server's to take.
@@ -151,14 +155,18 @@ impl ClientModel {
         };
         match event {
             ManagedEvent::Connected(health) => {
-                if news.lifecycle == Some(Lifecycle::Connected { replaced: true }) {
-                    let (ended, released) = self.server_replaced(worktree_intended);
-                    news.ended = ended;
-                    news.released = released;
-                } else if same_instance {
-                    // The instance last heard answers again: whatever its
-                    // stream lost, nothing stopped.
-                    self.submissions.forget_loss(&Outlook::Local);
+                if lifecycle_origin == &Outlook::Local {
+                    let asked = self.connection.take_new_instance_asked();
+                    let replaced = news.lifecycle == Some(Lifecycle::Connected { replaced: true });
+                    if replaced {
+                        self.server_replaced();
+                        news.restarted = !asked;
+                    } else if same_instance {
+                        // The instance last heard answers again: whatever its
+                        // stream lost, nothing stopped.
+                        self.submissions.forget_loss(&Outlook::Local);
+                    }
+                    news.transition = self.ask_preparation_again(replaced);
                 }
                 news.landing_selection_taken =
                     self.take_server_landing_selection(health.landing_agent_selection.clone());
@@ -181,58 +189,64 @@ impl ClientModel {
         news
     }
 
-    /// The Client's own Server was replaced by another: a Worktree
-    /// preparation the Landing intends is interrupted and its Prompt given
-    /// back, the open Session's draft comes home to the Landing, and the
-    /// Session is left, with what was asked of it.
+    /// The Client's own Server answers as another instance than the one last
+    /// heard, which stopped whatever was at work there. The reader stays
+    /// where they were: in the open Session, which keeps its id across
+    /// Servers and which its stream reads afresh from the new Server, its
+    /// draft in the composer, or at the Landing. Nothing is said of the
+    /// Session here: the Transcript's own rows say what was cut short, as
+    /// the new Server settled it (ADR-0029), and what a Client tells its
+    /// reader of the restart it tells as `Applied::restarted` says.
     ///
-    /// Where the open Session is the Client's own Server's, no Prompt this
-    /// Client admitted to it and followed as pending, nor one it asked it to
-    /// withdraw, outlives that Server: the new one withdrew whatever still
-    /// waited, or never held it. Each goes back to the Session's draft once,
-    /// by the rule a withdrawn Prompt has, those followed in the order
-    /// admitted, ahead of the draft coming home, so the reader finds it there
-    /// and nothing is sent again by itself. The Session is left unread, so
-    /// nothing reads what the new Server holds of it. Those followed in the
-    /// Client's own Server's other Sessions are settled as each is next read.
-    ///
-    /// Where it is a Remote's, it is left all the same, but its Server was not
-    /// the one replaced: the Prompts followed there are kept, still waiting
-    /// for all this Client knows, to settle as that Session is next read.
-    fn server_replaced(
-        &mut self,
-        worktree_intended: bool,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
-        let mut released = None;
-        if worktree_intended && let Some(prompt_id) = self.pending_prompt_id() {
-            released = self.fail_pending_submission(prompt_id, PREPARATION_INTERRUPTED.to_owned());
-        }
+    /// What this Client follows waiting in the Client's own Server's
+    /// Sessions, and what it asked them to withdraw, is settled as each is
+    /// next read afresh, the open one by its stream's reading, by the rule a
+    /// Prompt waiting at a stop has: one the new Server withdrew, or does not
+    /// hold, goes back to the composer it was written in, and one it still
+    /// holds to deliver, as it keeps the first Prompt of a Session whose
+    /// Worktree preparation can still be rejoined, is left to it. What was
+    /// asked of the open Session's Agent Selection is let go of, the new
+    /// Server's reading saying where it stands, and an interrupt armed has
+    /// nothing left to stop.
+    fn server_replaced(&mut self) {
         self.submissions.note_server_gone(&Outlook::Local);
-        let ended = self.open.reference().cloned();
-        if let Some(reference) = &ended {
-            if reference.origin == Outlook::Local {
-                for prompt in self.submissions.give_back_waiting_in(reference) {
-                    self.drafts
-                        .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
-                }
-            }
-            self.drafts.recover_session_to_landing(reference.clone());
-            self.drop_view(reference);
+        if let Some(reference) = self
+            .open
+            .reference()
+            .filter(|reference| reference.origin == Outlook::Local)
+            .cloned()
+        {
+            self.selections.forget_selections_of(&reference);
+            self.keys.disarm_interrupt();
         }
-        let (_, left_claim) = self.leave_session();
-        self.selections.forget_session_selections();
-        self.block_session_events();
-        self.say(if worktree_intended {
-            PREPARATION_INTERRUPTED
-        } else {
-            "Session ended because the shared server was replaced"
-        });
-        (ended, released.or(left_claim))
+    }
+
+    /// Asks the Client's own Server again for the Worktree preparation in
+    /// progress the Prompt on its way waits on there, where that Server was
+    /// `replaced` by another, which never heard it through, or where it
+    /// failed as that Server went away: the request is the one asked before,
+    /// so the Server takes up the preparation it names where it was left.
+    fn ask_preparation_again(&mut self, replaced: bool) -> ClientTransition {
+        self.submissions
+            .ask_preparation_again(&Outlook::Local, replaced)
+            .map_or(
+                ClientTransition::Continue,
+                |(attempt, prompt_id, request)| ClientTransition::PrepareCheckout {
+                    attempt,
+                    prompt_id,
+                    request,
+                },
+            )
     }
 
     /// The open Session, where it is `session_id` on the Server the Outlook
-    /// is turned toward, was deleted: its draft, its view and what was asked
-    /// of it go with it, and the reader is told why it ended.
+    /// is turned toward, is not held there. Where that Server is the one the
+    /// Session was last read from, it was deleted: its draft, its view and
+    /// what was asked of it go with it, and the reader is told why it ended.
+    /// Where that Server went away since, the one answering now does not
+    /// hold it: the reader goes to the Landing with what they had written,
+    /// and the Prompts this Client followed waiting there, which no Server
+    /// holds to deliver, come back to that draft first.
     fn session_deleted(
         &mut self,
         session_id: shaman_protocol::SessionId,
@@ -245,14 +259,27 @@ impl ClientModel {
         else {
             return (None, None);
         };
-        self.drafts.discard_session(reference.clone());
+        let not_held = self.submissions.unread_since_loss(&reference);
+        if not_held {
+            for prompt in self.submissions.give_back_waiting_in(&reference) {
+                self.drafts
+                    .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
+            }
+            self.drafts.recover_session_to_landing(reference.clone());
+        } else {
+            self.drafts.discard_session(reference.clone());
+        }
         self.drop_view(&reference);
         self.submissions.forget_to(&reference);
         self.selections.forget_selections_of(&reference);
         let (_, released) = self.leave_session();
         self.block_session_events();
         self.keys.close();
-        self.say("Session ended because it was deleted");
+        self.say(if not_held {
+            NOT_HELD
+        } else {
+            "Session ended because it was deleted"
+        });
         (Some(reference), released)
     }
 

@@ -1367,7 +1367,8 @@ fn a_draft_set_aside_in_history_when_the_move_arrives_follows_it_back() {
 }
 
 /// A draft handed to the Landing leaves the Session it was carried with:
-/// there no name retargets it, as the Landing's rule has it.
+/// there no name retargets it, as the Landing's rule has it. A Session the
+/// Server that replaced its own does not hold hands its draft there.
 #[test]
 fn a_carried_draft_recovered_to_the_landing_is_judged_by_the_landings_rule() {
     let directories = directories();
@@ -1391,7 +1392,17 @@ fn a_carried_draft_recovered_to_the_landing_is_judged_by_the_landings_rule() {
                 },
             )),
         )))
-        .expect("a replaced server sends the draft to the landing");
+        .expect("a server replaces the one the session was read from");
+    application
+        .handle_event(ApplicationEvent::Managed(
+            ManagedEvent::SessionCatalogReconciled(shaman::protocol::SessionCatalogSnapshot {
+                workspace_paths: shaman::protocol::WorkspacePaths::default(),
+                revision: shaman::protocol::SessionCatalogRevision::INITIAL,
+                session_ids: Vec::new(),
+                checkout_states: Vec::new(),
+            }),
+        ))
+        .expect("the new server does not hold the session, so its draft goes to the landing");
     offer_skills(
         &mut application,
         "codex",

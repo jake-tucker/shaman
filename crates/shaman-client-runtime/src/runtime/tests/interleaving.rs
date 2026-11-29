@@ -637,7 +637,6 @@ impl Schedule {
                     .model
                     .apply(ClientEvent::Lifecycle {
                         event: Box::new(event),
-                        worktree_intended: false,
                         moment,
                     })
                     .map_err(|refused| format!("a lifecycle event was refused: {refused:?}"))?;

@@ -254,6 +254,7 @@ impl Window {
         {
             self.leave_session();
         }
+        self.ask_for_new_instance();
         self.start.ask(StartRequest::Start);
         self.server = ServerStanding::opening();
     }
@@ -1211,6 +1212,51 @@ mod tests {
             server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
         );
         assert!(find(&rt, "main").is_some());
+    }
+
+    /// Whether the model, handed the Server answering as an instance it has not heard, says the Server restarted
+    /// unasked.
+    fn a_new_instance_restarts_unasked(rt: &mut Runtime<Window>) -> bool {
+        let identity = shaman_protocol::ServerIdentity {
+            instance_id: uuid::Uuid::new_v4(),
+            pid: 2,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        };
+        rt.state
+            .model
+            .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::Connected(shaman_protocol::Health::new(
+                    identity,
+                    shaman_protocol::LifecycleState::Ready,
+                ))),
+                moment: crate::model::moment(),
+            })
+            .expect("the model takes the answer")
+            .restarted
+    }
+
+    #[test]
+    fn the_server_start_server_asks_for_is_no_restart_to_tell_of() {
+        let Opened { mut rt, .. } = attached();
+        land(&mut rt, StartEvent::Stopped);
+        press(&mut rt, "start-server");
+        assert!(
+            !a_new_instance_restarts_unasked(&mut rt),
+            "the window asked for the instance that answers"
+        );
+        assert!(
+            a_new_instance_restarts_unasked(&mut rt),
+            "and one after it, which it did not ask for, is a restart"
+        );
+    }
+
+    #[test]
+    fn the_server_try_again_asks_for_is_no_restart_to_tell_of() {
+        let Opened { mut rt, .. } = attached();
+        land(&mut rt, failed(exited()));
+        press(&mut rt, "try-again");
+        assert!(!a_new_instance_restarts_unasked(&mut rt));
     }
 
     #[test]

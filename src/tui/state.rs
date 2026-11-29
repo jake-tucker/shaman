@@ -1797,13 +1797,16 @@ impl TuiState {
         )
     }
 
-    pub fn apply(&mut self, event: ManagedEvent) {
+    /// Applies an event of the Client's own Server's lifecycle stream, and
+    /// answers what the model asks of a Server for it: a Worktree
+    /// preparation asked again of a Server that did not hear it through.
+    pub fn apply(&mut self, event: ManagedEvent) -> ClientTransition {
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Lifecycle {
             event: Box::new(event.clone()),
-            worktree_intended: self.new_worktree.is_some(),
             moment,
         });
+        let transition = applied.transition.clone();
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
@@ -1819,9 +1822,10 @@ impl TuiState {
                     self.apply_session_picker_catalog_event(&Outlook::Local, &event);
                 }
             }
-            return;
+            return transition;
         }
         self.apply_managed_event(event, &applied);
+        transition
     }
 
     fn apply_origin_catalog(&mut self, outlook: &Outlook, event: ManagedEvent) {
@@ -2295,6 +2299,10 @@ impl TuiState {
                 if *self.model.outlook() == Outlook::Local {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
+                }
+                if applied.restarted {
+                    self.application_notice
+                        .receive_server_restarted(health.instance_id);
                 }
                 if lifecycle == (Lifecycle::Connected { replaced: true }) {
                     self.short_code = crate::protocol::ShortCodeStanding::default();
@@ -9375,7 +9383,7 @@ impl Application {
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
-                self.state.apply(event);
+                let asked = self.state.apply(event);
                 if resolve_launch {
                     self.state.initial_context_resolved = true;
                     let request_id = self
@@ -9400,6 +9408,10 @@ impl Application {
                 }
                 if had_session && self.state.model.open().projection().is_none() {
                     Ok(ApplicationTransition::SessionEnded)
+                } else if asked != ClientTransition::Continue {
+                    // The listing's ask, if any, waits for the Client to
+                    // take it after this one.
+                    Ok(application_transition(asked))
                 } else {
                     Ok(self.take_session_listing_transition())
                 }

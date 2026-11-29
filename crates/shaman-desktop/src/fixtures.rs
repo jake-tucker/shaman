@@ -200,7 +200,6 @@ pub(crate) fn settings_pushed(edit: impl FnOnce(&mut EffectiveSettings)) -> Mana
 pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> ClientEvent {
     ClientEvent::Lifecycle {
         event: Box::new(settings_pushed(edit)),
-        worktree_intended: false,
         moment: moment(),
     }
 }
@@ -259,11 +258,7 @@ pub(crate) fn reads_branch(
     }));
     let moment = moment();
     let _ = window.model.apply(match origin {
-        Outlook::Local => ClientEvent::Lifecycle {
-            event,
-            worktree_intended: false,
-            moment,
-        },
+        Outlook::Local => ClientEvent::Lifecycle { event, moment },
         Outlook::Remote(_) => ClientEvent::Catalog {
             origin: origin.clone(),
             event,

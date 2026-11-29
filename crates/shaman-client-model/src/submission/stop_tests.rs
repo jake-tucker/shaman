@@ -55,7 +55,6 @@ fn lose_local_server(model: &mut ClientModel) {
         model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Recovering(recovering(1))),
-            worktree_intended: false,
             moment: moment(),
         },
     );
@@ -68,7 +67,6 @@ fn connect_to_a_new_instance(model: &mut ClientModel) -> crate::entrance::Applie
         model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Connected(health(SessionId::new()))),
-            worktree_intended: false,
             moment: moment(),
         },
     )
@@ -394,18 +392,17 @@ fn a_prompt_interrupted_and_withdrawn_at_a_stop_comes_back_once() {
 
 #[test]
 fn a_prompt_interrupted_and_lost_to_a_replacement_comes_back_once() {
-    let (mut model, _, key) = interrupted_before_the_stop();
+    let (mut model, held, key) = interrupted_before_the_stop();
     connect_to_a_new_instance(&mut model);
     let before = handed_back(&model, &key);
 
     connect_to_a_new_instance(&mut model);
+    let mut restored = as_restored(&held);
+    restored.prompts.clear();
+    land(&mut model, &restored);
 
-    assert_eq!(model.drafts().text(&DraftKey::Landing), "Go");
-    assert_eq!(
-        handed_back(&model, &DraftKey::Landing),
-        before + 1,
-        "once, not twice"
-    );
+    assert_eq!(model.drafts().text(&key), "Go");
+    assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
 }
 
 /// The Prompt that began a Session is this Client's as much as any it sent
@@ -481,39 +478,119 @@ fn a_prompt_given_back_after_a_stop_keeps_the_attachment_it_binds() {
     assert_eq!(model.drafts().bound_attachments(&key), vec![image]);
 }
 
+/// A replaced Server leaves the reader in the open Session, which its stream
+/// reads afresh from the new one: the Prompts this Client followed waiting
+/// there come back by that reading, as after any stop, and not before it.
 #[test]
-fn a_replaced_server_gives_back_the_prompts_waiting_in_the_session_it_ends() {
+fn a_replaced_server_gives_back_the_prompts_the_new_one_withdrew_as_the_session_is_read_afresh() {
     let session = working();
     let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
     connect_to_a_new_instance(&mut model);
     let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
-    admit(&mut model, &held, "Steering", PromptDelivery::Steer);
+    let (_, held) = admit(&mut model, &held, "Steering", PromptDelivery::Steer);
 
     let applied = connect_to_a_new_instance(&mut model);
-
-    assert!(applied.ended.is_some(), "the Session is left");
-    assert_eq!(
-        model.drafts().text(&DraftKey::Landing),
-        "Queued",
-        "the first comes home with the Session's draft"
+    assert!(applied.ended.is_none(), "the Session is not left");
+    assert!(
+        model.drafts().is_empty(&key),
+        "nothing is given back before the new Server is read"
     );
-    assert_eq!(recalled(&mut model, DraftKey::Landing)[0], "Steering");
+
+    land(&mut model, &as_restored(&held));
+
+    assert_eq!(
+        model.drafts().text(&key),
+        "Queued",
+        "the first admitted fills the empty composer"
+    );
+    assert_eq!(recalled(&mut model, key)[0], "Steering");
 }
 
 #[test]
 fn a_replaced_server_leaves_a_draft_being_written_and_sets_its_prompts_in_history() {
     let session = working();
     let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
     connect_to_a_new_instance(&mut model);
-    admit(&mut model, &session, "Queued", PromptDelivery::Queue);
+    let (_, held) = admit(&mut model, &session, "Queued", PromptDelivery::Queue);
     write(&mut model, "Half written");
-    let before = handed_back(&model, &draft_key(&model, &session));
+    let before = handed_back(&model, &key);
 
     connect_to_a_new_instance(&mut model);
+    land(&mut model, &as_restored(&held));
 
-    assert_eq!(model.drafts().text(&DraftKey::Landing), "Half written");
-    assert_eq!(handed_back(&model, &DraftKey::Landing), before + 1);
-    assert_eq!(recalled(&mut model, DraftKey::Landing)[0], "Queued");
+    assert_eq!(model.drafts().text(&key), "Half written");
+    assert_eq!(handed_back(&model, &key), before + 1);
+    assert_eq!(recalled(&mut model, key)[0], "Queued");
+}
+
+/// A steer its Turn took in the last instant before the stop was delivered,
+/// which the new Server's reading says: it is not given back as well.
+#[test]
+fn a_prompt_delivered_just_before_a_replacement_is_not_given_back() {
+    let session = working();
+    let mut model = open_on(&session);
+    let key = draft_key(&model, &session);
+    connect_to_a_new_instance(&mut model);
+    let (_, held) = admit(&mut model, &session, "Taken", PromptDelivery::Steer);
+    let before = handed_back(&model, &key);
+
+    connect_to_a_new_instance(&mut model);
+    let mut restored = as_restored(&held);
+    for prompt in &mut restored.prompts {
+        prompt.status = PromptStatus::Delivered;
+    }
+    land(&mut model, &restored);
+
+    assert!(
+        model.drafts().is_empty(&key),
+        "delivered, so not given back"
+    );
+    assert_eq!(handed_back(&model, &key), before);
+}
+
+/// The new Server keeps the first Prompt of a Session whose Worktree
+/// preparation can still be rejoined, to deliver as that preparation is: it
+/// is shown waiting as the Session reports it, and not given back.
+#[test]
+fn a_first_prompt_the_new_server_keeps_to_deliver_is_not_given_back() {
+    let mut model = crate::fixtures::model();
+    connect_to_a_new_instance(&mut model);
+    write(&mut model, "Begin here");
+    let request = match submit(&mut model, PromptDelivery::Steer).transition {
+        ClientTransition::CreateSession(request) => request,
+        other => panic!("expected a creation, got {other:?}"),
+    };
+    let made = holding(
+        &snapshot(),
+        &request.prompt,
+        PromptDelivery::Steer,
+        PromptStatus::Pending,
+    );
+    apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(made.clone()),
+            moment: moment(),
+        },
+    );
+    let key = draft_key(&model, &made);
+
+    connect_to_a_new_instance(&mut model);
+    let mut kept = made.clone();
+    kept.revision = shaman_protocol::SessionRevision(made.revision.0 + 1);
+    land(&mut model, &kept);
+
+    assert!(
+        model.drafts().is_empty(&key),
+        "kept to deliver, not given back"
+    );
+    assert_eq!(
+        model.pending_prompts(made.session.id).len(),
+        1,
+        "still drawn waiting, as the Session reports it"
+    );
 }
 
 #[test]
@@ -850,7 +927,6 @@ fn the_same_instance_answering_again_forgets_the_loss() {
             model,
             ClientEvent::Lifecycle {
                 event: Box::new(ManagedEvent::Connected(health(instance))),
-                worktree_intended: false,
                 moment: moment(),
             },
         );
@@ -928,9 +1004,9 @@ fn a_pairing_that_ends_forgets_what_was_held_waiting_there() {
     assert!(model.drafts().is_empty(&key), "nothing held there is left");
 }
 
-/// The Client's own Server replaced with a Remote's Session open: that
-/// Session is left, but its Server was not the one replaced, so what is
-/// followed there is kept to settle when it is next read.
+/// The Client's own Server replaced with a Remote's Session open: the reader
+/// stays in it, and its Server was not the one replaced, so what is followed
+/// there is kept to settle when it is next read after that Remote's own loss.
 #[test]
 fn a_replaced_local_server_keeps_what_is_followed_in_a_remotes_open_session() {
     let session = working();
@@ -940,9 +1016,9 @@ fn a_replaced_local_server_keeps_what_is_followed_in_a_remotes_open_session() {
     let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
 
     let applied = connect_to_a_new_instance(&mut model);
-    assert!(applied.ended.is_some(), "the Session is left");
+    assert!(applied.ended.is_none(), "the Session is not left");
     assert!(
-        model.drafts().is_empty(&DraftKey::Landing),
+        model.drafts().is_empty(&key),
         "nothing of the Remote's is given back for the local Server's sake"
     );
 
@@ -952,7 +1028,7 @@ fn a_replaced_local_server_keeps_what_is_followed_in_a_remotes_open_session() {
         ManagedEvent::Recovering(recovering(1)),
     );
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
-    open_as(&mut model, &session, &as_restored(&held));
+    land(&mut model, &as_restored(&held));
 
     assert_eq!(model.drafts().text(&key), "Queued there");
 }

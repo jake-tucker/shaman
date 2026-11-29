@@ -12,6 +12,11 @@ use crate::events::{ManagedEvent, RecoveryStatus};
 #[cfg(test)]
 mod tests;
 
+/// What a Client tells its reader where its own Server answers as a new
+/// instance this Client did not ask for: whatever was at work there was
+/// stopped, and the Transcript's own rows say what was cut short.
+pub const SERVER_RESTARTED: &str = "Shaman's server restarted. Work in progress was stopped.";
+
 /// One Origin's Server recovering: the schedule its stream last reported, and
 /// whether that loss has outlived its grace period and so is the reader's to
 /// see. A loss inside the grace is held but never drawn, which is what keeps a
@@ -47,6 +52,10 @@ pub struct Connection {
     manually_stopped: bool,
     fatal_error: Option<String>,
     another_release: Option<AnotherRelease>,
+    /// Whether this Client asked for a new instance of its own Server, as a
+    /// start after a Manual stop or a Restart asks, which the next to answer
+    /// is: its answering stopped nothing the reader did not ask to stop.
+    new_instance_asked: bool,
 }
 
 /// What one event of the Client's own Server's lifecycle came to, where a
@@ -85,6 +94,25 @@ impl Connection {
     /// is of another release, until it connects again.
     pub fn another_release(&self) -> Option<AnotherRelease> {
         self.another_release
+    }
+
+    /// Whether this machine's own Server is away: no longer answering, or
+    /// stopped by its user, and not answered since.
+    pub(crate) fn local_away(&self) -> bool {
+        self.manually_stopped || self.recovering.contains_key(&Outlook::Local)
+    }
+
+    /// This Client asked for a new instance of its own Server, which the next
+    /// to answer is.
+    pub(crate) fn ask_for_new_instance(&mut self) {
+        self.new_instance_asked = true;
+    }
+
+    /// Whether this Client asked for the instance now answering, which a
+    /// Server's answering takes: the ask is answered by the first to answer
+    /// after it, whichever instance that is.
+    pub(crate) fn take_new_instance_asked(&mut self) -> bool {
+        std::mem::take(&mut self.new_instance_asked)
     }
 
     /// Takes one event of the Client's own Server's lifecycle, heard from

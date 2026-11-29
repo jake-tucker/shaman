@@ -269,7 +269,7 @@ fn a_queued_prompt_another_client_wrote_shows_as_the_server_reports_it() {
 }
 
 #[test]
-fn a_replaced_server_brings_the_prompts_waiting_in_its_session_home_to_the_landing() {
+fn a_replaced_server_keeps_the_session_open_and_its_reading_gives_back_the_prompts_waiting() {
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
     application
@@ -278,13 +278,19 @@ fn a_replaced_server_brings_the_prompts_waiting_in_its_session_home_to_the_landi
         )))
         .expect("connect to the first server");
     let (_, session, _) = enter_active_session(&mut application, workspace.path());
+    let workspace_name = workspace
+        .path()
+        .file_name()
+        .expect("the workspace is named")
+        .to_string_lossy()
+        .into_owned();
     let held = send(
         &mut application,
         &session,
         "Queued before the replacement",
         CommandId::SubmitQueue,
     );
-    send(
+    let held = send(
         &mut application,
         &held,
         "Steered before the replacement",
@@ -297,14 +303,46 @@ fn a_replaced_server_brings_the_prompts_waiting_in_its_session_home_to_the_landi
         )))
         .expect("connect to the server that replaced it");
 
-    assert_eq!(transition, ApplicationTransition::SessionEnded);
-    let after = rendered_application_rows(&application).join("\n");
+    assert_ne!(transition, ApplicationTransition::SessionEnded);
+    let replaced = rendered_application_rows(&application).join("\n");
     assert!(
-        after.contains("Queued before the replacement"),
-        "the earliest stands in the landing's composer: {after}"
+        replaced.contains("Shaman's server restarted. Work in progress was stopped."),
+        "{replaced}"
     );
     assert!(
-        !after.contains("Steered before the replacement"),
+        !replaced.contains("Session ended because the shared server was replaced"),
+        "{replaced}"
+    );
+    assert!(
+        replaced.contains("Pending"),
+        "the session stays open, its prompts waiting until it is read: {replaced}"
+    );
+
+    // The Session's stream reads it afresh from the new Server, which
+    // withdrew both as it settled the stop.
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
+            as_restored(&held),
+        )))
+        .expect("read the session afresh from the new server");
+
+    let after = rendered_application_rows(&application).join("\n");
+    assert!(
+        !after.contains("Pending"),
+        "nothing waits on the session: {after}"
+    );
+    assert!(
+        after.contains(&workspace_name),
+        "still the session: {after}"
+    );
+    assert_eq!(
+        drawn(&application, "Queued before the replacement"),
+        1,
+        "the earliest stands in the session's composer: {after}"
+    );
+    assert_eq!(
+        drawn(&application, "Steered before the replacement"),
+        0,
         "the later one waits in history: {after}"
     );
     application

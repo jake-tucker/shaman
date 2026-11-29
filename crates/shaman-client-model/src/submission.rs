@@ -181,7 +181,21 @@ pub(crate) struct PendingSubmission {
     pub(crate) source: DraftKey,
     pub(crate) target: SubmissionTarget,
     pub(crate) prompt: InitialPrompt,
-    preparation_attempt: Option<PreparationAttempt>,
+    preparation: Option<PreparationAsked>,
+}
+
+/// A Worktree preparation a Prompt on its way waits on, as it was asked: the
+/// attempt whose answer is awaited, the request, and the Origin asked, so
+/// that it can be asked again, under its own identity, of a Server that did
+/// not hear it through.
+#[derive(Clone, Debug)]
+struct PreparationAsked {
+    attempt: PreparationAttempt,
+    request: PrepareCheckoutRequest,
+    origin: Outlook,
+    /// Whether the attempt failed as its Server went away, so that it is
+    /// asked again once that Server answers rather than given up.
+    interrupted: bool,
 }
 
 /// A Prompt refused on its way, waiting to be found admitted after all.
@@ -379,7 +393,11 @@ impl Submissions {
         prompt_id: PromptId,
     ) -> bool {
         self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id && pending.preparation_attempt == Some(attempt)
+            pending.prompt.id == prompt_id
+                && pending
+                    .preparation
+                    .as_ref()
+                    .is_some_and(|asked| asked.attempt == attempt)
         })
     }
 
@@ -420,15 +438,67 @@ impl Submissions {
             source,
             target,
             prompt,
-            preparation_attempt: None,
+            preparation: None,
         });
     }
 
-    /// The Prompt on its way waits on the preparation `attempt`.
-    pub(crate) fn await_preparation(&mut self, attempt: PreparationAttempt) {
+    /// The Prompt on its way waits on the preparation `attempt`, asked of
+    /// `origin` as `request`.
+    pub(crate) fn await_preparation(
+        &mut self,
+        attempt: PreparationAttempt,
+        request: PrepareCheckoutRequest,
+        origin: Outlook,
+    ) {
         if let Some(pending) = self.pending.as_mut() {
-            pending.preparation_attempt = Some(attempt);
+            pending.preparation = Some(PreparationAsked {
+                attempt,
+                request,
+                origin,
+                interrupted: false,
+            });
         }
+    }
+
+    /// The preparation the Prompt on its way waits on failed, as attempt
+    /// `attempt`, while its Server was away: it is held to be asked again
+    /// once that Server answers. Answers whether it was held.
+    pub(crate) fn hold_interrupted_preparation(
+        &mut self,
+        attempt: PreparationAttempt,
+        origin: &Outlook,
+    ) -> bool {
+        let Some(asked) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.preparation.as_mut())
+            .filter(|asked| asked.attempt == attempt && asked.origin == *origin)
+        else {
+            return false;
+        };
+        asked.interrupted = true;
+        true
+    }
+
+    /// Asks again, as a fresh attempt, the preparation in progress the Prompt
+    /// on its way waits on of `origin`, where its Server is `replaced` by
+    /// another, which never heard it through, or where it failed as its
+    /// Server went away. The request is the one asked before, so the Server
+    /// takes up the preparation it names where a stop left it. Answers the
+    /// attempt, the Prompt and the request to ask.
+    pub(crate) fn ask_preparation_again(
+        &mut self,
+        origin: &Outlook,
+        replaced: bool,
+    ) -> Option<(PreparationAttempt, PromptId, PrepareCheckoutRequest)> {
+        let pending = self.pending.as_mut()?;
+        let asked = pending
+            .preparation
+            .as_mut()
+            .filter(|asked| asked.origin == *origin && (replaced || asked.interrupted))?;
+        asked.attempt = PreparationAttempt::fresh();
+        asked.interrupted = false;
+        Some((asked.attempt, pending.prompt.id, asked.request.clone()))
     }
 
     /// The Prompt on its way, where one is.
@@ -466,8 +536,12 @@ impl Submissions {
         };
     }
 
-    /// The Worktree prepared for `prepared.id` is the claim's.
+    /// The Worktree prepared for `prepared.id` is the claim's, and the
+    /// preparation, answered, is in progress no longer.
     pub(crate) fn take_preparation(&mut self, prepared: Prepared) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.preparation = None;
+        }
         if let Some(claim) = self.provisional.as_mut() {
             claim.prepared = Some(prepared);
         }
@@ -756,11 +830,18 @@ impl Submissions {
         self.losses.read_afresh(session);
     }
 
+    /// Whether `session`'s Server went away since the Session was last read
+    /// afresh, so that what the next Server says of it is said of a Session
+    /// this Client last read from another.
+    pub(crate) fn unread_since_loss(&self, session: &SessionReference) -> bool {
+        self.losses.unread_since_loss(session)
+    }
+
     /// Lets go of every Prompt followed to `session`, and of every withdrawal
-    /// owed from it, on a Server that has been replaced and which the reader
-    /// leaves unread, answering each once, those followed in the order
-    /// admitted: none was delivered, since the new Server withdrew whatever
-    /// still waited, or never held it.
+    /// owed from it, a Session the Server that came after the one it was
+    /// last read from does not hold, answering each once, those followed in
+    /// the order admitted: none was delivered, since that Server never held
+    /// it.
     pub(crate) fn give_back_waiting_in(
         &mut self,
         session: &SessionReference,
