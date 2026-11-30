@@ -13,6 +13,7 @@ use shaman_client_model::{
     file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
+    model_picker::ModelListRequest,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -25,12 +26,12 @@ use shaman_managed_client::{
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
-    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, MoveOutcome,
+    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ModelCatalog, MoveOutcome,
     MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutRequest,
     RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
     SessionListItem, SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest,
-    UpdateAgentSelectionRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
-    WorkspaceId, WorkspaceListing,
+    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -184,6 +185,18 @@ pub(crate) enum ListingOrAttach {
     },
     WorkspaceListingFailed {
         request: WorkspaceListRequest,
+        error: String,
+    },
+    ModelsListed {
+        request: ModelListRequest,
+        catalog: ModelCatalog,
+    },
+    ModelsRefreshed {
+        request: ModelListRequest,
+        catalog: ModelCatalog,
+    },
+    ModelListingFailed {
+        request: ModelListRequest,
         error: String,
     },
     Attached {
@@ -1199,6 +1212,65 @@ pub(crate) fn spawn_remove_checkout(
             request_id,
             result,
         }));
+    });
+}
+
+/// Asks the Server `request` names for its cached Model Catalog and then
+/// refreshes it, reporting each stage as it arrives.
+pub(crate) fn spawn_model_listing(
+    commands: SessionCommands,
+    request: ModelListRequest,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let listing_error = match commands.list_models().await {
+            Ok(catalog) => {
+                if arrivals
+                    .send(Arrival::Picker(ListingOrAttach::ModelsListed {
+                        request: request.clone(),
+                        catalog,
+                    }))
+                    .is_err()
+                {
+                    return;
+                }
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        let result = match commands.refresh_models().await {
+            Ok(catalog) => ListingOrAttach::ModelsRefreshed { request, catalog },
+            Err(error) => ListingOrAttach::ModelListingFailed {
+                request,
+                error: listing_error.map_or_else(
+                    || error.to_string(),
+                    |listing| format!("{listing}; refresh failed: {error}"),
+                ),
+            },
+        };
+        let _ = arrivals.send(Arrival::Picker(result));
+    })
+}
+
+/// Asks `session`'s Server to apply `request` as its Approval Posture.
+pub(crate) fn spawn_approval_posture_update(
+    commands: SessionCommands,
+    session: SessionReference,
+    request: UpdateApprovalPostureRequest,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands
+            .update_approval_posture(session.session_id, request)
+            .await
+        {
+            Ok(_) => RuntimeEvent::ApprovalPostureUpdated { session },
+            Err(error) => RuntimeEvent::ApprovalPostureUpdateFailed {
+                session,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
     });
 }
 

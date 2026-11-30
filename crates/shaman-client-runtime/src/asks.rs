@@ -12,13 +12,14 @@ use shaman_client_model::{
     directory_browser::DirectoryListingId,
     entrance::ClientTransition,
     listing::SessionListRequest,
+    model_picker::ModelListRequest,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_protocol::{
     ActivityId, AttachmentId, CheckoutRemovalTarget, InsightsQuery, ListDirectoryRequest, Outlook,
     RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference, SkillCatalogRequest,
-    UsageMetricsQuery, WorkspaceId,
+    UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
 };
 
 use crate::Client;
@@ -399,6 +400,15 @@ pub enum RuntimeRequest {
         outlook: Outlook,
         request_id: CheckoutRemovalId,
         request: Box<RemoveCheckoutRequest>,
+    },
+    /// List and refresh the Model Catalog of the Server `request` names,
+    /// superseding any Model listing already in flight.
+    ListModels(ModelListRequest),
+    /// Ask `session`'s Server to apply an Approval Posture override or follow
+    /// the Provider's Setting.
+    UpdateApprovalPosture {
+        session: SessionReference,
+        request: UpdateApprovalPostureRequest,
     },
 }
 

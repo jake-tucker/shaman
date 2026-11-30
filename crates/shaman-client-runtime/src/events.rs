@@ -9,6 +9,7 @@ use shaman_client_model::{
     file_diffs::FileChangeDiffFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
+    model_picker::ModelListRequest,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -16,10 +17,10 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
-    AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport, MoveOutcome,
-    Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutResult, ResolvedWorkspace,
-    SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot, SkillCatalog,
-    SkillCatalogRequest, UsageMetricsReport, WorkspaceId, WorkspaceListing,
+    AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport,
+    ModelCatalog, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutResult,
+    ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot,
+    SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceId, WorkspaceListing,
 };
 
 use crate::Client;
@@ -303,5 +304,29 @@ pub enum RuntimeEvent {
     CheckoutRemoval {
         request_id: CheckoutRemovalId,
         result: Result<Box<RemoveCheckoutResult>, String>,
+    },
+    /// Initial cached Model Catalog listing answered for `request`.
+    ModelsListed {
+        request: ModelListRequest,
+        catalog: ModelCatalog,
+    },
+    /// Fresh Model Catalog answered for `request`, completing it.
+    ModelsRefreshed {
+        request: ModelListRequest,
+        catalog: ModelCatalog,
+    },
+    /// Model Catalog listing or refresh failed for `request`.
+    ModelListingFailed {
+        request: ModelListRequest,
+        error: String,
+    },
+    /// The Server accepted an Approval Posture update for `session`.
+    ApprovalPostureUpdated {
+        session: SessionReference,
+    },
+    /// The Server refused or failed an Approval Posture update for `session`.
+    ApprovalPostureUpdateFailed {
+        session: SessionReference,
+        error: String,
     },
 }

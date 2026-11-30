@@ -1374,7 +1374,12 @@ impl RunLoop {
             // The frame reads Loading off the presentation clock, so the
             // wakeup only has to draw it.
             RuntimeEvent::TreeLoadingDelayElapsed => self.needs_redraw = true,
-            RuntimeEvent::NotificationHoldElapsed => {}
+            RuntimeEvent::NotificationHoldElapsed
+            | RuntimeEvent::ModelsListed { .. }
+            | RuntimeEvent::ModelsRefreshed { .. }
+            | RuntimeEvent::ModelListingFailed { .. }
+            | RuntimeEvent::ApprovalPostureUpdated { .. }
+            | RuntimeEvent::ApprovalPostureUpdateFailed { .. } => {}
             RuntimeEvent::Tick => {
                 self.needs_redraw = true;
                 let transition = self

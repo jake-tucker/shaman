@@ -73,6 +73,7 @@ pub mod landing;
 pub mod listing;
 pub mod matching;
 pub mod metrics;
+pub mod model_picker;
 pub mod moves;
 pub mod notice;
 pub mod notifications;

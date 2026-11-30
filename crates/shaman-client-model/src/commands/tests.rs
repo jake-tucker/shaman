@@ -332,6 +332,46 @@ fn a_draft_spelling_no_command_is_refused_unless_it_reads_as_a_path() {
 }
 
 #[test]
+fn bare_slash_commands_and_their_aliases_resolve_cleanly() {
+    assert_eq!(
+        slash_command_invocation("/models"),
+        Some(SemanticCommandId::ModelList)
+    );
+    assert_eq!(
+        slash_command_invocation("/mo "),
+        Some(SemanticCommandId::ModelList)
+    );
+    assert_eq!(
+        slash_command_invocation(" /mo "),
+        None,
+        "leading whitespace is an ordinary prompt"
+    );
+    assert_eq!(
+        slash_command_invocation("/options"),
+        Some(SemanticCommandId::ModelOptions)
+    );
+    assert_eq!(
+        slash_command_invocation("/variants"),
+        Some(SemanticCommandId::ModelOptions)
+    );
+    assert_eq!(
+        slash_command_invocation("/posture"),
+        Some(SemanticCommandId::ApprovalPostureOpen)
+    );
+    assert_eq!(
+        slash_command_invocation("/approvals"),
+        Some(SemanticCommandId::ApprovalPostureOpen)
+    );
+    assert_eq!(
+        slash_command_invocation("/pair"),
+        Some(SemanticCommandId::PairOpen)
+    );
+    assert_eq!(slash_command_invocation("/models extra"), None);
+    assert_eq!(slash_command_invocation("models"), None);
+    assert_eq!(slash_command_invocation("/"), None);
+}
+
+#[test]
 fn every_window_chord_matches_the_specs_table_on_every_platform() {
     use crate::chord::{Key, Modifiers};
 

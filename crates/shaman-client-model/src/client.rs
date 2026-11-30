@@ -10,8 +10,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    EffectiveSettings, Outlook, RemoteStatus, SessionId, SessionReference, SettingsDiagnostic,
-    SettingsSnapshot, Workspace,
+    ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ModelDescriptor, Outlook,
+    RemoteStatus, SessionChange, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
+    TurnStatus, UpdateApprovalPostureRequest, Workspace,
 };
 
 use crate::{
@@ -25,6 +26,9 @@ use crate::{
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
     listing::SessionListRequest,
+    model_picker::{
+        AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureStatus, posture_plain_words,
+    },
     moves::MovesInFlight,
     notice::ModelNotices,
     notifications::{NotificationChange, Notifications},
@@ -187,6 +191,13 @@ pub struct ClientModel {
     pub(crate) aside_focus: AsideFocusState,
     /// The Command Palette's open state, search query, and highlight.
     pub(crate) command_palette: CommandPalette,
+    /// The Model Picker's state, per-Outlook catalog cache, and staged edits.
+    pub(crate) model_picker: ModelPicker,
+    /// The Session and request whose Approval Posture update is currently in flight.
+    posture_in_flight: Option<(SessionReference, UpdateApprovalPostureRequest)>,
+    /// The most recent Approval Posture update request refused by the Server
+    /// for a Session, kept so `"Try again"` can resend it.
+    posture_failed: Option<(SessionReference, UpdateApprovalPostureRequest)>,
 }
 
 /// How long a Session on its way open says nothing before it says it is
@@ -207,6 +218,9 @@ impl ClientModel {
             subagent_picker: SubagentPicker::default(),
             aside_focus: AsideFocusState::default(),
             command_palette: CommandPalette::default(),
+            model_picker: ModelPicker::default(),
+            posture_in_flight: None,
+            posture_failed: None,
             outlook: Outlook::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
@@ -334,10 +348,208 @@ impl ClientModel {
         &mut self.directory_browser
     }
 
+    /// The Model Picker's state and per-Outlook Model Catalog cache.
+    pub fn model_picker(&self) -> &ModelPicker {
+        &self.model_picker
+    }
+
+    /// The Model Picker's state, to drive.
+    pub fn model_picker_mut(&mut self) -> &mut ModelPicker {
+        &mut self.model_picker
+    }
+
+    /// The concrete `ModelDescriptor` for the current Agent Selection (or the
+    /// unique default Model when none is chosen yet), from the cached catalog.
+    pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.model_picker
+            .current_model_descriptor(self.agent_selection())
+    }
+
+    /// Notes that an Approval Posture update request for `session` is on its way.
+    pub fn note_posture_update_started(
+        &mut self,
+        session: SessionReference,
+        request: UpdateApprovalPostureRequest,
+    ) {
+        self.posture_in_flight = Some((session.clone(), request));
+        if self
+            .posture_failed
+            .as_ref()
+            .is_some_and(|(failed_session, _)| failed_session == &session)
+        {
+            self.posture_failed = None;
+        }
+    }
+
+    /// Notes that an Approval Posture update request for `session` was accepted
+    /// by the Server.
+    pub fn note_posture_update_succeeded(&mut self, session: &SessionReference) {
+        if self
+            .posture_in_flight
+            .as_ref()
+            .is_some_and(|(in_flight_session, _)| in_flight_session == session)
+        {
+            self.posture_in_flight = None;
+        }
+        if self
+            .posture_failed
+            .as_ref()
+            .is_some_and(|(failed_session, _)| failed_session == session)
+        {
+            self.posture_failed = None;
+        }
+    }
+
+    /// Notes that an Approval Posture update request for `session` failed or
+    /// was refused by the Server, preserving the in-flight request so
+    /// `"Try again"` can resend it.
+    pub fn note_posture_update_failed(&mut self, session: SessionReference) {
+        let in_flight = self
+            .posture_in_flight
+            .take_if(|(in_flight_session, _)| in_flight_session == &session);
+        if let Some((session, request)) = in_flight {
+            self.posture_failed = Some((session, request));
+        }
+    }
+
+    /// The request `"Try again"` should resend for the open Session's failed
+    /// posture update, if one can be retried.
+    pub fn retry_posture_request(
+        &self,
+    ) -> Option<(SessionReference, UpdateApprovalPostureRequest)> {
+        let reference = self.open.reference()?;
+        if let Some((failed_session, request)) = &self.posture_failed
+            && failed_session == reference
+        {
+            return Some((reference.clone(), request.clone()));
+        }
+        let posture = self.open.snapshot()?.session.approval_posture?;
+        if posture.application != ApprovalPostureApplication::Failed {
+            return None;
+        }
+        if posture.pinned {
+            posture.value.is_known().then(|| {
+                (
+                    reference.clone(),
+                    UpdateApprovalPostureRequest {
+                        posture: Some(posture.value),
+                    },
+                )
+            })
+        } else {
+            Some((
+                reference.clone(),
+                UpdateApprovalPostureRequest { posture: None },
+            ))
+        }
+    }
+
+    /// Everything the single reading under the composer's field shows: Provider
+    /// glyph, Provider/Model/Options summary, `"from the next turn"` when a
+    /// change was made while a Turn works, Approval Posture in plain words (or
+    /// `"Unknown posture"`), and posture application status.
+    pub fn composer_agent_reading(&self) -> ComposerAgentReading {
+        let selection = self.agent_selection();
+        let provider = selection.map(|sel| sel.provider.clone());
+        let selection_parts = match selection {
+            Some(sel) => self
+                .model_picker
+                .selection_readings(sel, true)
+                .into_iter()
+                .map(|reading| reading.text)
+                .collect(),
+            None => vec![AGENT_UNAVAILABLE.to_owned()],
+        };
+        let unreachable = self.connection.is_unreachable(&self.outlook);
+
+        if self.open.route().is_none() {
+            // Provisional Session or Landing.
+            let interactive = self.provisional().is_none() && !unreachable;
+            let posture_words = (self.outlook == Outlook::Local)
+                .then(|| {
+                    selection.and_then(|sel| {
+                        ApprovalPosture::for_provider(&sel.provider, &self.settings)
+                            .map(posture_plain_words)
+                    })
+                })
+                .flatten();
+            return ComposerAgentReading {
+                provider,
+                selection_parts,
+                from_next_turn: false,
+                posture_words,
+                posture_unknown: false,
+                posture_status: None,
+                interactive,
+            };
+        }
+
+        let Some((reference, snapshot)) = self.open.reference().zip(self.open.snapshot()) else {
+            return ComposerAgentReading {
+                provider,
+                selection_parts,
+                from_next_turn: false,
+                posture_words: None,
+                posture_unknown: false,
+                posture_status: None,
+                interactive: false,
+            };
+        };
+
+        let from_next_turn = snapshot
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| turn.status == TurnStatus::Active)
+            .and_then(|turn| turn.agent.as_ref())
+            .is_some_and(|agent| selection.is_some_and(|sel| &agent.selection != sel));
+
+        let posture = snapshot.session.approval_posture;
+        let posture_unknown = posture.is_some_and(|p| !p.value.is_known());
+        let posture_words = posture.map(|p| posture_plain_words(p.value));
+        let posture_status = if self
+            .posture_in_flight
+            .as_ref()
+            .is_some_and(|(in_flight_session, _)| in_flight_session == reference)
+        {
+            Some(PostureStatus::Applying)
+        } else if self
+            .posture_failed
+            .as_ref()
+            .is_some_and(|(failed_session, _)| failed_session == reference)
+        {
+            Some(PostureStatus::Failed { can_retry: true })
+        } else {
+            posture.and_then(|p| match p.application {
+                ApprovalPostureApplication::Applying => Some(PostureStatus::Applying),
+                ApprovalPostureApplication::NextTurn => Some(PostureStatus::NextTurn),
+                ApprovalPostureApplication::Failed => Some(PostureStatus::Failed {
+                    can_retry: !p.pinned || p.value.is_known(),
+                }),
+                ApprovalPostureApplication::Applied | ApprovalPostureApplication::Unknown => None,
+            })
+        };
+
+        let interactive = !snapshot.session.is_subagent() && !unreachable;
+        ComposerAgentReading {
+            provider,
+            selection_parts,
+            from_next_turn,
+            posture_words,
+            posture_unknown,
+            posture_status,
+            interactive,
+        }
+    }
+
     /// Takes what an event of `origin`'s says of Workspaces and their Icons,
     /// Descriptions, and path facts.
     pub(crate) fn take_workspace_news(&mut self, origin: &Outlook, event: &ManagedEvent) {
         match event {
+            ManagedEvent::ModelCatalog(catalog) => {
+                self.model_picker
+                    .adopt_catalog(origin.clone(), catalog.clone());
+            }
             ManagedEvent::WorkspaceListing(listing) => {
                 self.workspace_picker.hear(origin.clone(), listing.clone());
             }
@@ -531,6 +743,21 @@ impl ClientModel {
         self.dismissed_interventions
             .retain(|reference, _| reference.origin != *origin);
         self.workspace_picker.forget_origin(origin);
+        self.model_picker.forget_origin(origin);
+        if self
+            .posture_in_flight
+            .as_ref()
+            .is_some_and(|(r, _)| r.origin == *origin)
+        {
+            self.posture_in_flight = None;
+        }
+        if self
+            .posture_failed
+            .as_ref()
+            .is_some_and(|(r, _)| r.origin == *origin)
+        {
+            self.posture_failed = None;
+        }
         self.forget_own_loss_origin(origin);
         self.notices.forget_origin(origin);
         self.subagent_tree.forget_origin(origin);
@@ -597,6 +824,13 @@ impl ClientModel {
         self.workspace_picker.rename_origins(renames);
         self.worktree_picker.rename_origins(renames);
         self.directory_browser.rename_origins(renames);
+        self.model_picker.rename_origins(renames);
+        if let Some((session, _)) = &mut self.posture_in_flight {
+            renames.apply_reference(session);
+        }
+        if let Some((session, _)) = &mut self.posture_failed {
+            renames.apply_reference(session);
+        }
         self.notices.rename_origins(renames);
         self.subagent_tree.rename_origins(renames);
         self.subagent_picker.rename_origins(renames);
@@ -751,6 +985,7 @@ impl ClientModel {
     pub(crate) fn turn_to(&mut self, outlook: Outlook) {
         self.outlook = outlook.clone();
         self.workspace_picker.adopt_outlook(outlook.clone());
+        self.model_picker.adopt_outlook(outlook.clone());
         if let Some(paths) = self.checkouts_and_paths.paths_for(&outlook) {
             self.workspace_picker.adopt_workspace_paths(paths);
         }
@@ -1068,7 +1303,30 @@ impl ClientModel {
         if self.session_event_releases_claim(&event) {
             self.release_claim();
         }
+        let posture_landed = match &event {
+            SessionEvent::Snapshot(_) => true,
+            SessionEvent::Updated(update) => update
+                .changes
+                .iter()
+                .any(|change| matches!(change, SessionChange::ApprovalPostureChanged { .. })),
+        };
         let taken = self.open.take_event(&self.outlook, event)?;
+        if posture_landed && let Some(reference) = self.open.reference() {
+            if self
+                .posture_in_flight
+                .as_ref()
+                .is_some_and(|(in_flight_session, _)| in_flight_session == reference)
+            {
+                self.posture_in_flight = None;
+            }
+            if self
+                .posture_failed
+                .as_ref()
+                .is_some_and(|(failed_session, _)| failed_session == reference)
+            {
+                self.posture_failed = None;
+            }
+        }
         // A Session landing as the main view's is held as a view from then on,
         // and what is drawn of it is drawn afresh.
         if let Some(hydrated) = &taken.hydrated {

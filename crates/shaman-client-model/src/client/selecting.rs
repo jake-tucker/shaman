@@ -48,6 +48,7 @@ impl ClientModel {
         if self.open.is_loading() {
             return None;
         }
+        self.model_picker.remember_selection(Some(&selection));
         let Some(session) = self.open.reference().cloned() else {
             return self.selections.choose_for_landing(selection);
         };

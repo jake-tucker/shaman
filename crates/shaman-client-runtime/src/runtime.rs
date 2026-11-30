@@ -813,8 +813,15 @@ impl<C: Client> Runtime<C> {
                 return None;
             }
             Arrival::Answer(mut event) => {
-                if let RuntimeEvent::WorkspaceDescriptionSaved { origin, .. } = &mut event {
-                    *origin = self.known_remotes.resolve_origin(origin);
+                match &mut event {
+                    RuntimeEvent::WorkspaceDescriptionSaved { origin, .. } => {
+                        *origin = self.known_remotes.resolve_origin(origin);
+                    }
+                    RuntimeEvent::ApprovalPostureUpdated { session }
+                    | RuntimeEvent::ApprovalPostureUpdateFailed { session, .. } => {
+                        session.origin = self.known_remotes.resolve_origin(&session.origin);
+                    }
+                    _ => {}
                 }
                 event
             }
@@ -1040,6 +1047,17 @@ impl<C: Client> Runtime<C> {
             ListingOrAttach::WorkspaceListingFailed { request, error } => {
                 self.tasks.finish_listing_workspaces(&request);
                 RuntimeEvent::WorkspaceListingFailed { request, error }
+            }
+            ListingOrAttach::ModelsListed { request, catalog } => {
+                RuntimeEvent::ModelsListed { request, catalog }
+            }
+            ListingOrAttach::ModelsRefreshed { request, catalog } => {
+                self.tasks.finish_listing_models(&request);
+                RuntimeEvent::ModelsRefreshed { request, catalog }
+            }
+            ListingOrAttach::ModelListingFailed { request, error } => {
+                self.tasks.finish_listing_models(&request);
+                RuntimeEvent::ModelListingFailed { request, error }
             }
             // An attach the reader moved on from is dropped whole, before
             // anything reads it: its snapshot never becomes the open
@@ -1443,6 +1461,18 @@ impl<C: Client> Runtime<C> {
                 *request,
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::ListModels(request) => {
+                let commands = self.commands_for(request.outlook().clone());
+                self.tasks.list_models(commands, request, &self.arrivals);
+            }
+            RuntimeRequest::UpdateApprovalPosture { session, request } => {
+                crate::spawn::spawn_approval_posture_update(
+                    self.commands_for(session.origin.clone()),
+                    session,
+                    request,
+                    self.arrivals.clone(),
+                );
+            }
         }
     }
 

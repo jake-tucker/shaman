@@ -12,6 +12,7 @@ use anyhow::Result;
 use shaman_client_model::{
     attachments::ThumbnailRequest,
     listing::SessionListRequest,
+    model_picker::ModelListRequest,
     submission::CreationAttempt,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
@@ -24,7 +25,7 @@ use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use crate::{
     attach::{AttachOperationId, AttachOutcome, SessionAttach},
     spawn::{
-        Arrival, SkillCatalogOperation, finish_listing, replace_listing,
+        Arrival, SkillCatalogOperation, finish_listing, replace_listing, spawn_model_listing,
         spawn_origin_catalog_forwarder, spawn_session_attach, spawn_session_listing,
         spawn_session_subscription, spawn_skill_catalog_operation, spawn_workspace_listing,
         spawn_workspace_resolution,
@@ -55,6 +56,9 @@ pub(crate) struct SessionTasks {
     /// The Workspace Picker's one listing in flight, superseded by the next
     /// opening.
     listing_workspaces: Option<(WorkspaceListRequest, JoinHandle<()>)>,
+    /// The Model Picker's one listing in flight, superseded by the next
+    /// opening or retry.
+    listing_models: Option<(ModelListRequest, JoinHandle<()>)>,
     listing_skills: Option<((Outlook, SkillCatalogRequest), JoinHandle<()>)>,
     catalog_sequence: u64,
     catalog_origins: HashMap<Outlook, (u64, JoinHandle<()>)>,
@@ -498,6 +502,22 @@ impl SessionTasks {
         });
     }
 
+    pub(crate) fn finish_listing_models(&mut self, request: &ModelListRequest) {
+        finish_listing(&mut self.listing_models, request);
+    }
+
+    pub(crate) fn list_models(
+        &mut self,
+        commands: SessionCommands,
+        request: ModelListRequest,
+        arrivals: &UnboundedSender<Arrival>,
+    ) {
+        let arrivals = arrivals.clone();
+        replace_listing(&mut self.listing_models, request, |request| {
+            spawn_model_listing(commands, request, arrivals)
+        });
+    }
+
     pub(crate) fn list_sessions(
         &mut self,
         commands: SessionCommands,
@@ -575,6 +595,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         if let Some((_, task)) = self.listing_workspaces.take() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.listing_models.take() {
             task.abort();
         }
         if let Some((_, task)) = self.listing_skills.take() {
