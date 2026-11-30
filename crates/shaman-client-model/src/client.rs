@@ -279,6 +279,9 @@ impl ClientModel {
         if self.model_picker.is_open() {
             return KeySurface::ModelPicker;
         }
+        if self.worktree_picker.open && self.worktree_picker.asks_which() {
+            return KeySurface::WorktreePicker;
+        }
         if self.directory_browser.is_open() {
             return KeySurface::DirectoryBrowser;
         }

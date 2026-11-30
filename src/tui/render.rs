@@ -1849,22 +1849,20 @@ fn render_context_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let overlay = &state.context_overlay;
     let lines = match overlay.view() {
         ContextOverlayView::Reading => vec![Line::styled(
-            "Asking the provider what fills this session's context…",
+            super::context_overlay::READING_TEXT,
             theme.text.subdued,
         )],
         ContextOverlayView::Failed(message) => {
             vec![Line::styled(message.to_owned(), theme.feedback.error)]
         }
-        ContextOverlayView::Unsupported { provider, fill } => {
-            let provider = provider.unwrap_or("This session's provider");
-            fill.map(|fill| Line::styled(fill, theme.text.primary.add_modifier(Modifier::BOLD)))
-                .into_iter()
-                .chain([Line::styled(
-                    format!("{provider} does not say what fills its context."),
-                    theme.text.subdued,
-                )])
-                .collect()
-        }
+        ContextOverlayView::Unsupported { provider, fill } => fill
+            .map(|fill| Line::styled(fill, theme.text.primary.add_modifier(Modifier::BOLD)))
+            .into_iter()
+            .chain([Line::styled(
+                super::context_overlay::unsupported_sentence(provider),
+                theme.text.subdued,
+            )])
+            .collect(),
         ContextOverlayView::Rows(rows) => {
             let width = usize::from(main.width.saturating_sub(4).min(72).saturating_sub(2));
             rows.iter()

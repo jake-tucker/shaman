@@ -3915,22 +3915,8 @@ fn push_move_activity(
     error: Option<&str>,
     theme: &Theme,
 ) {
-    use crate::protocol::ActivityStatus;
-
     let (marker, style) = subagent_marker(status, theme);
-    let text = match status {
-        ActivityStatus::Active => format!("Moving from {from} to {to} once the session settles"),
-        ActivityStatus::Completed => format!("Moved from {from} to {to}"),
-        ActivityStatus::Failed => match error {
-            Some(error) => format!("Move from {from} to {to} failed: {error}"),
-            None => format!("Move from {from} to {to} failed"),
-        },
-        ActivityStatus::Interrupted => match error {
-            Some(error) => format!("Move from {from} to {to} did not apply: {error}"),
-            None => format!("Move from {from} to {to} did not apply"),
-        },
-        ActivityStatus::Unknown => format!("Move from {from} to {to}"),
-    };
+    let text = shaman_client_model::transcript::move_activity_line(status, from, to, error);
     push_prefixed_lines_with_indent(lines, &format!("  {marker}"), "    ", &text, style);
 }
 
@@ -3996,42 +3982,14 @@ fn push_compaction_activity(
     width: u16,
     hyperlinks: bool,
 ) -> Option<UnitAnchor> {
-    use crate::protocol::{ActivityStatus, CompactionTrigger};
-
     let (marker, style) = subagent_marker(compaction.status, theme);
-    let text = match compaction.status {
-        ActivityStatus::Active => "Compacting context".to_owned(),
-        ActivityStatus::Completed => {
-            let mut text = "Compacted context".to_owned();
-            if compaction.before_tokens.is_some() || compaction.after_tokens.is_some() {
-                let side = |tokens: Option<u64>| tokens.map(super::usage::compact_count);
-                let change = [
-                    side(compaction.before_tokens),
-                    Some("→".to_owned()),
-                    side(compaction.after_tokens),
-                ];
-                text.push_str(" · ");
-                text.push_str(&change.into_iter().flatten().collect::<Vec<_>>().join(" "));
-            }
-            match compaction.trigger {
-                CompactionTrigger::Automatic => text.push_str(" (automatic)"),
-                CompactionTrigger::Scheduled => text.push_str(" (scheduled)"),
-                CompactionTrigger::Manual => {}
-                CompactionTrigger::Unknown => {}
-            }
-            text
-        }
-        ActivityStatus::Failed => match compaction
-            .error
-            .map(str::trim)
-            .filter(|error| !error.is_empty())
-        {
-            Some(error) => format!("Compaction failed: {error}"),
-            None => "Compaction failed".to_owned(),
-        },
-        ActivityStatus::Interrupted => "Compaction stopped".to_owned(),
-        ActivityStatus::Unknown => "Compaction".to_owned(),
-    };
+    let text = shaman_client_model::transcript::compaction_activity_line(
+        compaction.status,
+        compaction.trigger,
+        compaction.before_tokens,
+        compaction.after_tokens,
+        compaction.error,
+    );
     let header_start = lines.len();
     push_prefixed_lines_with_indent(lines, &format!("  {marker}"), "    ", &text, style);
     let header_source_lines = lines.len() - header_start;

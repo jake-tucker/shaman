@@ -1741,7 +1741,7 @@ pub use opening::{
 pub use output::{OutputLine, OutputRun, RunColour, RunStyle, output_lines};
 pub use rows::{KeysVersion, RevealedActivity, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
-    CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, humanized_duration,
-    reasoning_header, reasoning_label, running_member, spoken_duration, tool_call_label,
-    transcript_path, unknown_activity, work_counted,
+    CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, compaction_activity_line,
+    humanized_duration, move_activity_line, reasoning_header, reasoning_label, running_member,
+    spoken_duration, tool_call_label, transcript_path, unknown_activity, work_counted,
 };

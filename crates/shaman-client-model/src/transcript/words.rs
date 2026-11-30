@@ -7,9 +7,10 @@
 
 use std::{borrow::Cow, path::Path};
 
-use shaman_protocol::{Activity, ActivityStatus};
+use shaman_protocol::{Activity, ActivityStatus, CompactionTrigger, MoveLocation};
 
 use super::{SettledTurn, TurnMarker, WorkKind, WorkTally, reasoning_heading};
+use crate::figures::compact_count;
 
 /// What a Reasoning block is called in each of its states. Shaman's own word
 /// for the concept is Reasoning, but the Transcript speaks the reader's: an
@@ -107,6 +108,67 @@ pub fn unknown_activity(kind: &str) -> String {
         return "Not shown: something from a newer Shaman".to_owned();
     }
     format!("Not shown: {kind}, from a newer Shaman")
+}
+
+/// What a Move Activity's row says in both Clients: where the Session worked
+/// before it and where it works from then on, with the error where it failed
+/// or did not apply.
+pub fn move_activity_line(
+    status: ActivityStatus,
+    from: &MoveLocation,
+    to: &MoveLocation,
+    error: Option<&str>,
+) -> String {
+    match status {
+        ActivityStatus::Active => format!("Moving from {from} to {to} once the session settles"),
+        ActivityStatus::Completed => format!("Moved from {from} to {to}"),
+        ActivityStatus::Failed => match error {
+            Some(error) => format!("Move from {from} to {to} failed: {error}"),
+            None => format!("Move from {from} to {to} failed"),
+        },
+        ActivityStatus::Interrupted => match error {
+            Some(error) => format!("Move from {from} to {to} did not apply: {error}"),
+            None => format!("Move from {from} to {to} did not apply"),
+        },
+        ActivityStatus::Unknown => format!("Move from {from} to {to}"),
+    }
+}
+
+/// What a Compaction Activity's header line says in both Clients.
+pub fn compaction_activity_line(
+    status: ActivityStatus,
+    trigger: CompactionTrigger,
+    before_tokens: Option<u64>,
+    after_tokens: Option<u64>,
+    error: Option<&str>,
+) -> String {
+    match status {
+        ActivityStatus::Active => "Compacting context".to_owned(),
+        ActivityStatus::Completed => {
+            let mut text = "Compacted context".to_owned();
+            if before_tokens.is_some() || after_tokens.is_some() {
+                let change = [
+                    before_tokens.map(compact_count),
+                    Some("→".to_owned()),
+                    after_tokens.map(compact_count),
+                ];
+                text.push_str(" · ");
+                text.push_str(&change.into_iter().flatten().collect::<Vec<_>>().join(" "));
+            }
+            match trigger {
+                CompactionTrigger::Automatic => text.push_str(" (automatic)"),
+                CompactionTrigger::Scheduled => text.push_str(" (scheduled)"),
+                CompactionTrigger::Manual | CompactionTrigger::Unknown => {}
+            }
+            text
+        }
+        ActivityStatus::Failed => match error.map(str::trim).filter(|error| !error.is_empty()) {
+            Some(error) => format!("Compaction failed: {error}"),
+            None => "Compaction failed".to_owned(),
+        },
+        ActivityStatus::Interrupted => "Compaction stopped".to_owned(),
+        ActivityStatus::Unknown => "Compaction".to_owned(),
+    }
 }
 
 /// What a work Group's marker says of its running member, as its own row
@@ -654,6 +716,89 @@ mod tests {
                 (CutShort::Failed, "1 failed".to_owned()),
                 (CutShort::Stopped, "2 stopped".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn move_and_compaction_activity_lines_spell_every_status() {
+        let from = MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory {
+                path: std::path::PathBuf::from("work/main"),
+            },
+            branch: Some("main".to_owned()),
+        };
+        let to = MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory {
+                path: std::path::PathBuf::from("work/feature"),
+            },
+            branch: Some("feature".to_owned()),
+        };
+        assert_eq!(
+            move_activity_line(ActivityStatus::Active, &from, &to, None),
+            "Moving from work/main (main) to work/feature (feature) once the session settles"
+        );
+        assert_eq!(
+            move_activity_line(ActivityStatus::Completed, &from, &to, None),
+            "Moved from work/main (main) to work/feature (feature)"
+        );
+        assert_eq!(
+            move_activity_line(ActivityStatus::Failed, &from, &to, Some("path missing")),
+            "Move from work/main (main) to work/feature (feature) failed: path missing"
+        );
+        assert_eq!(
+            move_activity_line(ActivityStatus::Interrupted, &from, &to, Some("cancelled")),
+            "Move from work/main (main) to work/feature (feature) did not apply: cancelled"
+        );
+
+        assert_eq!(
+            compaction_activity_line(
+                ActivityStatus::Active,
+                CompactionTrigger::Manual,
+                None,
+                None,
+                None
+            ),
+            "Compacting context"
+        );
+        assert_eq!(
+            compaction_activity_line(
+                ActivityStatus::Completed,
+                CompactionTrigger::Manual,
+                Some(120_000),
+                Some(24_000),
+                None
+            ),
+            "Compacted context · 120K → 24K"
+        );
+        assert_eq!(
+            compaction_activity_line(
+                ActivityStatus::Completed,
+                CompactionTrigger::Automatic,
+                None,
+                None,
+                None
+            ),
+            "Compacted context (automatic)"
+        );
+        assert_eq!(
+            compaction_activity_line(
+                ActivityStatus::Failed,
+                CompactionTrigger::Manual,
+                None,
+                None,
+                Some("timeout")
+            ),
+            "Compaction failed: timeout"
+        );
+        assert_eq!(
+            compaction_activity_line(
+                ActivityStatus::Interrupted,
+                CompactionTrigger::Manual,
+                None,
+                None,
+                None
+            ),
+            "Compaction stopped"
         );
     }
 }
