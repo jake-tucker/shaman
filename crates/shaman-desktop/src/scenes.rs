@@ -994,6 +994,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("pictures-viewer", |w| {
         pose_pictures_viewer(w);
     }),
+    // An opened Tool Call row showing its output, a kept picture beneath it, an oversize frame ("Too tall to show"),
+    // grouped not-kept lines of words with no frame, and an unentered non-text part count.
+    ("pictures-tool-call", |w| {
+        pose_pictures_tool_call(w);
+    }),
     // The unified Model Picker open over an open Session: Claude Models on the left, catalog entry with warning box,
     // prices, limits, Model Options and Approval Posture rows on the right.
     ("model-picker", |w| {
@@ -2226,6 +2231,115 @@ fn pose_pictures_viewer(window: &mut Window) {
             occurrence: 0,
         },
     });
+}
+
+fn pose_pictures_tool_call(window: &mut Window) {
+    attached(window, Platform::current());
+    let _ = window.model.apply(fixtures::settings_event(|settings| {
+        settings.transcript.groups = shaman_protocol::GroupPosture::Off;
+    }));
+    let session = fixtures::session();
+    let now = window.session_clock.now();
+    fixtures::listing(
+        window,
+        vec![fixtures::listed_at(&session, "Tool call pictures", now)],
+    );
+    let mut snapshot = fixtures::snapshot(&session, "Tool call pictures");
+    let turn_id = shaman_protocol::TurnId::new();
+    let user_id = shaman_protocol::MessageId::new();
+    let tool_id = shaman_protocol::ActivityId::new();
+    let agent_id = shaman_protocol::MessageId::new();
+
+    let shot = seed_scene_png(window, 420, 220, [68, 148, 184]);
+    let tall = shaman_protocol::AttachmentDescriptor {
+        id: shaman_protocol::AttachmentId::new("scene-tool-tall"),
+        kind: shaman_protocol::AttachmentKind::Image {
+            width: 800,
+            height: 12_000,
+        },
+        mime_type: "image/png".to_owned(),
+        byte_length: 4096,
+    };
+
+    snapshot.turns = vec![shaman_protocol::Turn {
+        id: turn_id,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: shaman_protocol::TurnStatus::Completed,
+        started_at: Some(shaman_protocol::SessionTimestamp(
+            now.0.saturating_sub(2_000),
+        )),
+        settled_at: Some(now),
+        last_output_at: Some(now),
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    }];
+    snapshot.messages = vec![
+        shaman_protocol::Message {
+            id: user_id,
+            turn_id,
+            role: shaman_protocol::MessageRole::User,
+            status: shaman_protocol::MessageStatus::Completed,
+            content: "Capture the dashboard.".to_owned(),
+            model: None,
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            pictures: Vec::new(),
+            truncated: false,
+            author: None,
+        },
+        shaman_protocol::Message {
+            id: agent_id,
+            turn_id,
+            role: shaman_protocol::MessageRole::Agent,
+            status: shaman_protocol::MessageStatus::Completed,
+            content: "Captured the current dashboard view.".to_owned(),
+            model: None,
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            pictures: Vec::new(),
+            truncated: false,
+            author: None,
+        },
+    ];
+    snapshot.activities = vec![shaman_protocol::Activity::ToolCall {
+        id: tool_id,
+        turn_id,
+        status: shaman_protocol::ActivityStatus::Completed,
+        name: "mcp__browser__screenshot".to_owned(),
+        server: None,
+        input: "full_page=true".to_owned(),
+        input_truncated: false,
+        output: "Captured viewport and full page.".to_owned(),
+        output_truncated: false,
+        omitted_parts: 6,
+        pictures: vec![
+            shaman_protocol::PictureOutcome::kept(shot),
+            shaman_protocol::PictureOutcome::kept(tall),
+            shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::TooMany),
+            shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::TooMany),
+            shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::TooMany),
+        ],
+        read: None,
+    }];
+    snapshot.transcript = vec![
+        shaman_protocol::TranscriptItem::Message {
+            message_id: user_id,
+        },
+        shaman_protocol::TranscriptItem::Activity {
+            activity_id: tool_id,
+        },
+        shaman_protocol::TranscriptItem::Message {
+            message_id: agent_id,
+        },
+    ];
+    fixtures::open(window, snapshot);
+    window.toggle_turn(turn_id);
+    window.open_further(tool_id);
 }
 
 /// Poses an open Claude Session with the Model Picker standing over it, optionally in narrow single-column mode or

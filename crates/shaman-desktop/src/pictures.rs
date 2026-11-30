@@ -16,6 +16,7 @@
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod assets;
 pub(crate) mod markdown;
+pub(crate) mod tool_call;
 pub(crate) mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -25,12 +26,13 @@ use std::sync::Arc;
 use rune::{Image, ImageCache, Tx};
 use rune_kit::ImageZoom;
 use shaman_client_model::attachments::ThumbnailRequest;
+use shaman_client_model::client::ClientModel;
 use shaman_client_model::pictures::{
     GalleryPicture, PictureByteCache, PictureSource, message_tiles, readable_dimensions,
     session_gallery,
 };
-use shaman_client_model::transcript::TranscriptUnit;
-use shaman_protocol::{AttachmentId, MessageRole, Outlook, SessionReference};
+use shaman_client_model::transcript::{Opening, TranscriptUnit};
+use shaman_protocol::{Activity, AttachmentId, MessageRole, Outlook, SessionReference};
 
 use crate::run::Ask;
 use crate::window::Window;
@@ -73,6 +75,24 @@ pub(crate) fn inline_image_key(row: &str, occurrence: usize) -> String {
 /// `row`.
 pub(crate) fn message_tile_key(row: &str, index: usize) -> String {
     format!("{row}-tile-{index}")
+}
+
+/// Element key for the kept picture at `index` in a Tool Call's `pictures`
+/// list under opened Tool Call unit `unit`.
+pub(crate) fn tool_call_picture_key(unit: &str, index: usize) -> String {
+    format!("{unit}-picture-{index}")
+}
+
+/// Element key for the `index`th grouped not-kept line of words under opened
+/// Tool Call unit `unit`.
+pub(crate) fn tool_call_not_kept_key(unit: &str, index: usize) -> String {
+    format!("{unit}-pictures-not-kept-{index}")
+}
+
+/// Element key for the line counting non-text parts with no Picture entry
+/// under opened Tool Call unit `unit`.
+pub(crate) fn tool_call_omitted_parts_key(unit: &str) -> String {
+    format!("{unit}-omitted-parts")
 }
 
 /// Element key for the `"Try again"` button inside the failed picture frame
@@ -563,16 +583,22 @@ impl Window {
         }
     }
 
-    /// Whether Transcript row `at` contains any Prompt Attachment or Agent
-    /// Message picture (so its `memo` key tracks `pictures.revision()`).
+    /// Whether Transcript row `at` contains any Prompt Attachment, Agent
+    /// Message picture, or opened Tool Call picture (so its `memo` key tracks
+    /// `pictures.revision()`).
     pub(crate) fn row_has_pictures(&self, at: usize) -> bool {
         self.model
-            .read_transcript_row(at, |units| units.iter().any(unit_has_pictures))
+            .read_transcript_row(at, |units| {
+                units
+                    .iter()
+                    .any(|unit| unit_has_pictures(&self.model, unit))
+            })
             .unwrap_or(false)
     }
 
     /// Collects every readable picture/attachment id present in Transcript row
-    /// `at` (skipping not-kept entries and anything past 8,192 px).
+    /// `at` (skipping collapsed Tool Calls, not-kept entries, and anything
+    /// past 8,192 px).
     fn collect_row_readable_pictures(&self, at: usize, out: &mut Vec<AttachmentId>) {
         let Some(snapshot) = self.model.open().snapshot() else {
             return;
@@ -580,7 +606,7 @@ impl Window {
         let drafts = self.model.drafts();
         self.model.read_transcript_row(at, |units| {
             for unit in units {
-                collect_unit_readable_pictures(unit, snapshot, drafts, out);
+                collect_unit_readable_pictures(unit, &self.model, snapshot, drafts, out);
             }
         });
     }
@@ -614,22 +640,32 @@ impl Window {
     }
 }
 
-fn unit_has_pictures(unit: &TranscriptUnit<'_>) -> bool {
+fn tool_call_is_open(model: &ClientModel, activity: &Activity) -> bool {
+    let Activity::ToolCall { .. } = activity else {
+        return false;
+    };
+    let step = model.fold_step(activity);
+    Opening::disclosure(activity, step).is_some() && Opening::of(activity, step) != Opening::Shut
+}
+
+fn unit_has_pictures(model: &ClientModel, unit: &TranscriptUnit<'_>) -> bool {
     match unit {
         TranscriptUnit::Message(message, _) => {
             !message.attachments.is_empty() || !message.pictures.is_empty()
         }
         TranscriptUnit::Provisional(pending) => !pending.prompt.attachments.is_empty(),
-        TranscriptUnit::TurnMember(inner) => unit_has_pictures(inner),
-        TranscriptUnit::Activity(_)
-        | TranscriptUnit::Group { .. }
-        | TranscriptUnit::GroupMember(_)
-        | TranscriptUnit::TurnFold(_) => false,
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
+            matches!(activity, Activity::ToolCall { pictures, .. } if !pictures.is_empty())
+                && tool_call_is_open(model, activity)
+        }
+        TranscriptUnit::TurnMember(inner) => unit_has_pictures(model, inner),
+        TranscriptUnit::Group { .. } | TranscriptUnit::TurnFold(_) => false,
     }
 }
 
 fn collect_unit_readable_pictures(
     unit: &TranscriptUnit<'_>,
+    model: &ClientModel,
     snapshot: &shaman_protocol::SessionSnapshot,
     drafts: &shaman_client_model::draft::Drafts,
     out: &mut Vec<AttachmentId>,
@@ -669,6 +705,20 @@ fn collect_unit_readable_pictures(
                 }
             }
         }
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
+            if let Activity::ToolCall { pictures, .. } = activity
+                && !pictures.is_empty()
+                && tool_call_is_open(model, activity)
+            {
+                for outcome in pictures {
+                    if let Some(descriptor) = outcome.kept_picture()
+                        && readable_dimensions(descriptor).is_some()
+                    {
+                        out.push(descriptor.id.clone());
+                    }
+                }
+            }
+        }
         TranscriptUnit::Provisional(pending) => {
             for binding in &pending.prompt.attachments {
                 if let Some(descriptor) = drafts.uploaded_attachment(&binding.attachment_id)
@@ -679,7 +729,7 @@ fn collect_unit_readable_pictures(
             }
         }
         TranscriptUnit::TurnMember(inner) => {
-            collect_unit_readable_pictures(inner, snapshot, drafts, out);
+            collect_unit_readable_pictures(inner, model, snapshot, drafts, out);
         }
         _ => {}
     }

@@ -1271,28 +1271,40 @@ fn opened(
     Some(match opening {
         Opening::Shut => return None,
         Opening::Output(output) => {
-            let shown = output.shown();
-            let mut shown_block = block();
-            if shown.hidden > 0 {
-                shown_block = shown_block.child(
-                    text(format!("… {}", earlier_lines(shown.hidden)))
-                        .key(format!("{key}-earlier"))
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                );
+            let mut opened = opened;
+            if !output.output.is_empty() || output.truncated {
+                let shown = output.shown();
+                let mut shown_block = block();
+                if shown.hidden > 0 {
+                    shown_block = shown_block.child(
+                        text(format!("… {}", earlier_lines(shown.hidden)))
+                            .key(format!("{key}-earlier"))
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    );
+                }
+                let (content, spans) = painted(&shown.lines, drawing);
+                shown_block = shown_block.child(code(content, spans, c.text_muted));
+                if output.truncated {
+                    shown_block = shown_block
+                        .child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
+                }
+                opened = opened.child(shown_block);
+                let all = shown.hidden + shown.lines.len();
+                if let Some(more) = show_all(key, all, shown.hidden, activity_id, fold, k) {
+                    opened = opened.child(more);
+                }
             }
-            let (content, spans) = painted(&shown.lines, drawing);
-            shown_block = shown_block.child(code(content, spans, c.text_muted));
-            if output.truncated {
-                shown_block =
-                    shown_block.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
+            if let Some(pictures) = crate::pictures::tool_call::view_under_row(
+                key,
+                activity,
+                &drawing.origin,
+                k,
+                window,
+            ) {
+                opened = opened.child(pictures);
             }
-            let opened = opened.child(shown_block);
-            let all = shown.hidden + shown.lines.len();
-            match show_all(key, all, shown.hidden, activity_id, fold, k) {
-                Some(more) => opened.child(more),
-                None => opened,
-            }
+            opened
         }
         Opening::FileRead(read) => {
             let (content, spans) = highlighted(read, drawing);
@@ -1312,7 +1324,17 @@ fn opened(
                 code_block =
                     code_block.child(text(OUTPUT_TRUNCATED).font(k.ty.small).color(c.text_faint));
             }
-            opened.child(code_block)
+            let mut opened = opened.child(code_block);
+            if let Some(pictures) = crate::pictures::tool_call::view_under_row(
+                key,
+                activity,
+                &drawing.origin,
+                k,
+                window,
+            ) {
+                opened = opened.child(pictures);
+            }
+            opened
         }
         Opening::FileChangeDiff => {
             let body = diff_sheet::inline_view(window, key, activity, &drawing.workspace, k)?;
