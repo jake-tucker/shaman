@@ -1322,6 +1322,14 @@ pub(super) struct TaskRosterSource {
     pub(super) request_timeout: Duration,
 }
 
+/// The approval bridge and the channel its permission handler delivers paired Approvals over,
+/// passed together into [`provider_events`] so queued File Change proposals always drain ahead of
+/// the Approvals that gate them.
+pub(super) struct ApprovalFeed {
+    pub(super) approvals: Arc<super::approval::CopilotApprovals>,
+    pub(super) requests: mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
+}
+
 /// Streams the Provider events projected from one Copilot Session's timeline, failing the stream
 /// when the shared harness process hosting it dies, beside where the Session puts Copilot's
 /// answers to its manual compactions and steers on that timeline.
@@ -1331,8 +1339,7 @@ pub(super) fn provider_events(
     drain: EventDrainCheckpoint,
     correlation: Arc<StdMutex<CopilotCorrelation>>,
     skills: CopilotSkills,
-    approvals: Arc<super::approval::CopilotApprovals>,
-    approval_requests: mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
+    approvals: ApprovalFeed,
     roster: TaskRosterSource,
 ) -> (ProviderEventStream, TimelineAnswers) {
     // The SDK drops the oldest events on a subscriber that falls behind, and a dropped delta is
@@ -1355,8 +1362,8 @@ pub(super) fn provider_events(
             drain,
             correlation,
             skills,
-            approvals,
-            approval_requests,
+            approvals: approvals.approvals,
+            approval_requests: approvals.requests,
             roster,
             pending: VecDeque::new(),
             ended: false,

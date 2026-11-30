@@ -40,7 +40,7 @@ use super::{
     catalog::{AUTO_MODEL_ID, model_descriptors, tier_id},
     copilot_error, copilot_error_context,
     projection::{
-        CopilotCorrelation, ManualCompactionAnswer, SteerAdmission, TaskRosterSource,
+        ApprovalFeed, CopilotCorrelation, ManualCompactionAnswer, SteerAdmission, TaskRosterSource,
         TimelineAnswers, provider_events,
     },
     skills::CopilotSkills,
@@ -228,8 +228,10 @@ pub(super) async fn start_copilot_session(
         event_drain,
         correlation.clone(),
         skills.clone(),
-        approvals.clone(),
-        approval_rx,
+        ApprovalFeed {
+            approvals: approvals.clone(),
+            requests: approval_rx,
+        },
         TaskRosterSource {
             native: native.clone(),
             request_timeout: interrupt_request_timeout,
