@@ -15,8 +15,9 @@ use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::model_picker::{
     LOADING_MODELS, ModelPickerRow, NO_MODELS_FOUND, OptionRowView, PostureDimensionGroup,
-    PostureSection, ReasoningCycle, compact_count, cycle_reasoning_effort, plain_links,
-    price_category_words, price_glyph, price_table,
+    PostureSection, ReasoningCycle, UNKNOWN_POSTURE_UPDATE_NOTICE, compact_count,
+    cycle_reasoning_effort, plain_links, price_category_words, price_glyph, price_table,
+    remote_new_session_posture_update_notice,
 };
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
@@ -880,6 +881,17 @@ fn posture_section_view(section: &PostureSection, target_unreachable: bool, kit:
         );
     }
 
+    if let Some(notice) = &section.remote_update_notice {
+        container = container.child(
+            text(notice.clone())
+                .key("model-picker-posture-remote-update-notice")
+                .font(kit.ty.small)
+                .color(c.warning.fg)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+
     container
 }
 
@@ -927,7 +939,7 @@ fn posture_group_view(
                     } else {
                         kit.ty.small
                     })
-                    .color(c.text_base),
+                    .color(if editable { c.text_base } else { c.text_faint }),
             )
             .child(
                 text(choice.native)
@@ -945,7 +957,7 @@ fn posture_group_view(
                 text(choice.meaning)
                     .key(format!("{row_key}-meaning"))
                     .font(kit.ty.small)
-                    .color(c.text_muted)
+                    .color(if editable { c.text_muted } else { c.text_faint })
                     .wrap()
                     .min_w(0.0),
             );
@@ -1006,13 +1018,14 @@ fn posture_group_view(
                     } else {
                         kit.ty.small
                     })
-                    .color(c.text_base),
+                    .color(if editable { c.text_base } else { c.text_faint }),
             );
         if let Some(words) = &follow.setting_words {
             label_row = label_row.child(
                 text(words.clone())
+                    .key("model-picker-posture-follow-words")
                     .font(kit.ty.small)
-                    .color(c.text_muted)
+                    .color(if editable { c.text_muted } else { c.text_faint })
                     .truncate()
                     .min_w(0.0),
             );
@@ -1183,16 +1196,21 @@ impl Window {
         let current = self.model.agent_selection().cloned();
         let open_snapshot = self.model.open().snapshot();
         let in_open_session = open_snapshot.is_some();
-        let provider_scope = open_snapshot
-            .and_then(|_| current.as_ref().map(|selection| selection.provider.clone()));
-        let session_posture = open_snapshot.and_then(|snap| snap.session.approval_posture);
-
-        let request = self.model.model_picker_mut().open(
-            current.as_ref(),
-            provider_scope,
-            session_posture,
-            in_open_session,
-        );
+        let request = if in_open_session {
+            let provider_scope = current.as_ref().map(|selection| selection.provider.clone());
+            let session_posture = open_snapshot.and_then(|snap| snap.session.approval_posture);
+            self.model.model_picker_mut().open(
+                current.as_ref(),
+                provider_scope,
+                session_posture,
+                true,
+            )
+        } else {
+            let landing_posture = self.model.landing_approval_posture();
+            self.model
+                .model_picker_mut()
+                .open_landing(current.as_ref(), landing_posture)
+        };
         self.composer.focused = false;
         self.pickers.model_search = TextEdit::new("");
         self.pickers.model_search.focused = true;
@@ -1238,6 +1256,10 @@ impl Window {
             && let Some(session) = self.model.open().reference().cloned()
         {
             self.send_posture_update(session, posture_request, &mut asks);
+        } else if let Some(landing_posture) = applied.landing_posture
+            && self.model.open().reference().is_none()
+        {
+            self.model.set_landing_approval_posture(landing_posture);
         }
         if !asks.is_empty() {
             self.reply(asks);
@@ -1267,14 +1289,53 @@ impl Window {
         }
     }
 
-    /// Cycles the open Session's Approval Posture (`⌘G` / `Ctrl+G`).
+    /// Cycles the Approval Posture (`⌘G` / `Ctrl+G`) in the open Session or on
+    /// the Landing.
     pub(crate) fn cycle_approval_posture(&mut self) {
         if self.refuse_if_unreachable() {
             return;
         }
         let Some(session) = self.model.open().reference().cloned() else {
-            self.model
-                .say("Open a session to change its approval posture".to_owned());
+            if self.model.provisional().is_some() {
+                self.model.say(
+                    "This session has not started yet, so its approval posture cannot be changed"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(provider) = self.model.landing_posture_provider() else {
+                self.model
+                    .say("No provider is selected to change its approval posture".to_owned());
+                return;
+            };
+            if self
+                .model
+                .model_picker()
+                .remote_lacks_new_session_posture(&provider)
+            {
+                if let Some(remote) = self.model.outlook().remote_name() {
+                    self.model
+                        .say(remote_new_session_posture_update_notice(remote));
+                }
+                return;
+            }
+            let Some(current) = self
+                .model
+                .landing_approval_posture()
+                .filter(|posture| posture.provider() == provider)
+                .or_else(|| self.model.landing_setting_posture(&provider))
+            else {
+                self.model
+                    .say("This provider does not report an approval posture".to_owned());
+                return;
+            };
+            let next = current.cycle_primary();
+            if next == ApprovalPosture::Unknown || !next.is_known() {
+                self.model.say(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+                return;
+            }
+            self.model.set_landing_approval_posture(Some(next));
+            self.model.clear_composer_line();
             return;
         };
         let Some(posture) = self
@@ -1289,8 +1350,7 @@ impl Window {
         };
         let next = posture.value.cycle_primary();
         if next == ApprovalPosture::Unknown || !next.is_known() {
-            self.model
-                .say(shaman_client_model::model_picker::UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+            self.model.say(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
             return;
         }
         let mut asks = Vec::new();

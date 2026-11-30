@@ -1754,3 +1754,659 @@ fn posture_only_use_succeeds_while_catalog_is_loading_in_open_session() {
         "Use commits posture alone while catalog is loading: {sent:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #878: Begin a Session under a posture chosen on the Landing
+// ---------------------------------------------------------------------------
+
+fn fresh_catalog_with_postures(
+    claude_posture: Option<ApprovalPosture>,
+    codex_posture: Option<ApprovalPosture>,
+    copilot_posture: Option<ApprovalPosture>,
+) -> ModelCatalog {
+    let mut catalog = fresh_catalog_all_providers();
+    for provider in &mut catalog.providers {
+        provider.approval_posture = match provider.provider.as_str() {
+            "claude" => claude_posture,
+            "codex" => codex_posture,
+            "copilot" => copilot_posture,
+            _ => None,
+        };
+    }
+    catalog
+}
+
+fn take_create_session(
+    replies: &mut DesktopReplies,
+) -> Option<(
+    shaman_client_model::submission::CreationAttempt,
+    shaman_protocol::CreateSessionRequest,
+)> {
+    asked(replies).into_iter().find_map(|ask| match ask {
+        Ask::Model(shaman_client_model::entrance::ClientTransition::CreateSession {
+            attempt,
+            request,
+        }) => Some((attempt, request)),
+        _ => None,
+    })
+}
+
+#[test]
+fn landing_posture_pins_setting_value_follows_setting_and_spends_on_session_created() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let catalog = fresh_catalog_with_postures(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Auto,
+        }),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        }),
+        Some(ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Auto,
+        }),
+    );
+    deliver_catalog(&mut rt, catalog.clone());
+    // Select Claude Sonnet on the Landing.
+    rt.update(|w, _| {
+        let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+            shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                "claude-sonnet-4-6",
+                "medium",
+            )),
+        ));
+    });
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    assert_eq!(text_of(&rt, "composer-agent-posture"), "Auto");
+
+    // Open Model Picker on Landing -> posture rows are editable!
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    if let Some(req) = take_list_models_request(&mut replies) {
+        hand(
+            &mut rt,
+            RuntimeEvent::ModelsRefreshed {
+                request: req,
+                catalog: catalog.clone(),
+            },
+        );
+        settled(&mut rt);
+    }
+    assert!(!is_disabled(&rt, "model-picker-posture-row-0-4"));
+    assert!(is_checked(&rt, "model-picker-posture-follow"));
+
+    // Pick row 4 ("Auto", the VERY value Claude's Setting gives) and press "Use": still pins it!
+    scroll_detail_to(&mut rt, "model-picker-posture-row-0-4");
+    press(&mut rt, "model-picker-posture-row-0-4");
+    settled(&mut rt);
+    assert!(!is_checked(&rt, "model-picker-posture-follow"));
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert!(!rt.state.model.model_picker().is_open());
+    let pinned_setting_value = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::Auto,
+    };
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        Some(pinned_setting_value)
+    );
+
+    // Submit a Prompt -> CreateSessionRequest carries approval_posture: Some(Auto).
+    send_text(&mut rt, "Pin setting value");
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    let (_attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
+    assert_eq!(req.approval_posture, Some(pinned_setting_value));
+    // Still NOT spent while Provisional Session waits for Server answer!
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        Some(pinned_setting_value)
+    );
+
+    // Server answers with the created Session -> NOW the Landing override is spent!
+    let mut created = fixtures::snapshot(&fixtures::session(), "Pin setting value");
+    created.prompts.push(shaman_protocol::Prompt {
+        id: req.prompt.id,
+        text: "Pin setting value".to_owned(),
+        delivery: shaman_protocol::PromptDelivery::Steer,
+        status: shaman_protocol::PromptStatus::Delivered,
+        admission_order: shaman_protocol::PromptOrder(1),
+        taken: None,
+        refused_in: None,
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        author: None,
+        withdrawal: None,
+    });
+    created.session.agent_selection = Some(claude_selection("claude-sonnet-4-6", "medium"));
+    created.session.approval_posture = Some(SessionApprovalPosture {
+        value: pinned_setting_value,
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+    });
+    hand(&mut rt, RuntimeEvent::SessionCreated(Box::new(created)));
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        None,
+        "Landing override is spent when Server answers with the Session"
+    );
+
+    // Return to Landing (⌘N), choose Accept edits then switch back to "Follow Claude setting" -> sends None.
+    send_chord(&mut rt, Platform::Mac, 'n', false);
+    settled(&mut rt);
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    if let Some(req) = take_list_models_request(&mut replies) {
+        hand(
+            &mut rt,
+            RuntimeEvent::ModelsRefreshed {
+                request: req,
+                catalog: catalog.clone(),
+            },
+        );
+        settled(&mut rt);
+    }
+    scroll_detail_to(&mut rt, "model-picker-posture-row-0-1");
+    press(&mut rt, "model-picker-posture-row-0-1");
+    settled(&mut rt);
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
+
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    if let Some(req) = take_list_models_request(&mut replies) {
+        hand(
+            &mut rt,
+            RuntimeEvent::ModelsRefreshed {
+                request: req,
+                catalog,
+            },
+        );
+        settled(&mut rt);
+    }
+    scroll_detail_to(&mut rt, "model-picker-posture-follow");
+    press(&mut rt, "model-picker-posture-follow");
+    settled(&mut rt);
+    assert!(is_checked(&rt, "model-picker-posture-follow"));
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert_eq!(rt.state.model.landing_approval_posture(), None);
+
+    send_text(&mut rt, "Follow setting");
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    let (_attempt2, req2) = take_create_session(&mut replies).expect("second CreateSession");
+    assert_eq!(req2.approval_posture, None);
+}
+
+#[test]
+fn landing_posture_provider_switch_remembers_while_open_and_carries_nothing_across() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let catalog = fresh_catalog_with_postures(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        }),
+        Some(ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Ask,
+        }),
+    );
+    deliver_catalog(&mut rt, catalog.clone());
+    rt.update(|w, _| {
+        let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+            shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                "claude-sonnet-4-6",
+                "medium",
+            )),
+        ));
+        w.model
+            .set_landing_approval_posture(Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            }));
+    });
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    if let Some(req) = take_list_models_request(&mut replies) {
+        hand(
+            &mut rt,
+            RuntimeEvent::ModelsRefreshed {
+                request: req,
+                catalog: catalog.clone(),
+            },
+        );
+        settled(&mut rt);
+    }
+
+    // Claude starts with Accept edits overridden; flip to Codex -> starts following Setting!
+    assert!(is_checked(&rt, "model-picker-posture-row-0-1"));
+    press(&mut rt, "model-picker-model-codex-gpt-5.4");
+    settled(&mut rt);
+    assert!(is_checked(&rt, "model-picker-posture-follow"));
+
+    // Pick "Never ask" for Codex, flip back to Claude -> still remembers Accept edits!
+    scroll_detail_to(&mut rt, "model-picker-posture-row-0-2");
+    press(&mut rt, "model-picker-posture-row-0-2");
+    settled(&mut rt);
+    assert!(!is_checked(&rt, "model-picker-posture-follow"));
+    press(&mut rt, "model-picker-model-claude-claude-sonnet-4-6");
+    settled(&mut rt);
+    assert!(is_checked(&rt, "model-picker-posture-row-0-1"));
+
+    // Flip back to Codex -> still remembers Never ask! Press "Use" -> holds Codex override only.
+    press(&mut rt, "model-picker-model-codex-gpt-5.4");
+    settled(&mut rt);
+    assert!(is_checked(&rt, "model-picker-posture-row-0-2"));
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        })
+    );
+    assert_eq!(
+        text_of(&rt, "composer-agent-posture"),
+        "Never ask · Write in workspace"
+    );
+
+    // Now switch Provider to Copilot without picking a Copilot posture -> clears Codex override!
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    if let Some(req) = take_list_models_request(&mut replies) {
+        hand(
+            &mut rt,
+            RuntimeEvent::ModelsRefreshed {
+                request: req,
+                catalog,
+            },
+        );
+        settled(&mut rt);
+    }
+    press(&mut rt, "model-picker-model-copilot-auto");
+    settled(&mut rt);
+    assert!(is_checked(&rt, "model-picker-posture-follow"));
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        None,
+        "switching Provider carries nothing across"
+    );
+    assert_eq!(text_of(&rt, "composer-agent-posture"), "Auto");
+}
+
+#[test]
+fn landing_posture_provisional_reading_non_interactive_and_cycle_chord() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        let (mut rt, mut replies) = attached_window(platform);
+        let catalog = fresh_catalog_with_postures(
+            Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Auto,
+            }),
+            None,
+            None,
+        );
+        deliver_catalog(&mut rt, catalog);
+        rt.update(|w, _| {
+            let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+                shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                    "claude-sonnet-4-6",
+                    "medium",
+                )),
+            ));
+        });
+        settled(&mut rt);
+        let _ = asked(&mut replies);
+
+        // ⌘G / Ctrl+G on the Landing cycles Claude from Auto -> Default -> AcceptEdits and pins it!
+        send_chord(&mut rt, platform, 'g', false);
+        settled(&mut rt);
+        assert_eq!(
+            rt.state.model.landing_approval_posture(),
+            Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Default,
+            })
+        );
+        send_chord(&mut rt, platform, 'g', false);
+        settled(&mut rt);
+        let accept_edits = ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::AcceptEdits,
+        };
+        assert_eq!(
+            rt.state.model.landing_approval_posture(),
+            Some(accept_edits)
+        );
+        assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
+
+        // Submit Prompt -> Provisional Session reads "Accept edits" and takes no press!
+        send_text(&mut rt, "Start provisional");
+        send_key(&mut rt, Key::Enter, BARE);
+        settled(&mut rt);
+        assert!(rt.state.model.provisional().is_some());
+        assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
+        assert!(
+            is_disabled(&rt, "composer-agent-reading"),
+            "Provisional Session reading takes no press until the Session arrives"
+        );
+        press(&mut rt, "composer-agent-reading");
+        settled(&mut rt);
+        assert!(!rt.state.model.model_picker().is_open());
+
+        // ⌘G / Ctrl+G during Provisional Session does not change the posture.
+        send_chord(&mut rt, platform, 'g', false);
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
+        assert!(find(&rt, "composer-line").is_some());
+
+        // Once the Session arrives, the reading becomes interactive again!
+        let (_attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
+        assert_eq!(req.approval_posture, Some(accept_edits));
+        let mut created = fixtures::snapshot(&fixtures::session(), "Start provisional");
+        created.prompts.push(shaman_protocol::Prompt {
+            id: req.prompt.id,
+            text: "Start provisional".to_owned(),
+            delivery: shaman_protocol::PromptDelivery::Steer,
+            status: shaman_protocol::PromptStatus::Delivered,
+            admission_order: shaman_protocol::PromptOrder(1),
+            taken: None,
+            refused_in: None,
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            author: None,
+            withdrawal: None,
+        });
+        created.session.agent_selection = Some(claude_selection("claude-sonnet-4-6", "medium"));
+        created.session.approval_posture = Some(SessionApprovalPosture {
+            value: accept_edits,
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        });
+        hand(&mut rt, RuntimeEvent::SessionCreated(Box::new(created)));
+        settled(&mut rt);
+        assert!(!is_disabled(&rt, "composer-agent-reading"));
+        press(&mut rt, "composer-agent-reading");
+        settled(&mut rt);
+        assert!(rt.state.model.model_picker().is_open());
+    }
+}
+
+#[test]
+fn landing_posture_toward_modern_and_older_remotes_refreshes_and_disables_rows() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let studio = fixtures::remote(
+        "studio",
+        "fp-studio",
+        shaman_protocol::RemoteStatus::Available,
+    );
+    let legacy = fixtures::remote(
+        "legacy",
+        "fp-legacy",
+        shaman_protocol::RemoteStatus::Available,
+    );
+    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let legacy_outlook = Outlook::Remote("legacy".to_owned());
+    rt.update(|w, _| {
+        fixtures::remotes(w, vec![studio, legacy]);
+    });
+    settled(&mut rt);
+
+    // 1. Modern Remote "studio": catalog reports DontAsk ("Never ask"), refreshed on open.
+    let studio_catalog = fresh_catalog_with_postures(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::DontAsk,
+        }),
+        None,
+        None,
+    );
+    let studio_catalog_updated = fresh_catalog_with_postures(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Auto,
+        }),
+        None,
+        None,
+    );
+    rt.update({
+        let studio_outlook = studio_outlook.clone();
+        move |w, _| {
+            w.turn_outlook(studio_outlook);
+            let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+                shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                    "claude-sonnet-4-6",
+                    "medium",
+                )),
+            ));
+        }
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio_outlook.clone(),
+            event: ManagedEvent::ModelCatalog(studio_catalog),
+        },
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    assert_eq!(text_of(&rt, "composer-agent-posture"), "Never ask");
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    let req = take_list_models_request(&mut replies)
+        .expect("opening picker on Remote asks to read its catalog again");
+    assert_eq!(req.outlook(), &studio_outlook);
+    // Remote answers with updated Setting posture Auto -> picker updates live!
+    hand(
+        &mut rt,
+        RuntimeEvent::ModelsRefreshed {
+            request: req,
+            catalog: studio_catalog_updated,
+        },
+    );
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "model-picker-posture-follow-words"), "Auto");
+    assert!(!is_disabled(&rt, "model-picker-posture-row-0-1"));
+    press(&mut rt, "model-picker-cancel");
+    settled(&mut rt);
+
+    // 2. Older Remote "legacy": catalog omits approval_posture (< 127).
+    let legacy_catalog = fresh_catalog_with_postures(None, None, None);
+    rt.update({
+        let legacy_outlook = legacy_outlook.clone();
+        move |w, _| {
+            w.turn_outlook(legacy_outlook);
+            let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+                shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                    "claude-sonnet-4-6",
+                    "medium",
+                )),
+            ));
+        }
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: legacy_outlook.clone(),
+            event: ManagedEvent::ModelCatalog(legacy_catalog.clone()),
+        },
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    // Reading says legacy's Setting decides, with no value.
+    assert_eq!(
+        text_of(&rt, "composer-agent-posture"),
+        "legacy's setting decides"
+    );
+
+    // ⌘G on legacy's Landing refuses naming legacy (never saying version/floor).
+    send_chord(&mut rt, Platform::Mac, 'g', false);
+    settled(&mut rt);
+    let cycle_refusal = text_of(&rt, "composer-line");
+    assert!(cycle_refusal.contains("legacy"), "{cycle_refusal}");
+    assert!(
+        !cycle_refusal.to_lowercase().contains("version")
+            && !cycle_refusal.to_lowercase().contains("floor"),
+        "{cycle_refusal}"
+    );
+    assert_eq!(rt.state.model.landing_approval_posture(), None);
+
+    // Open Model Picker on legacy -> catalog read again; posture rows disabled; update notice names legacy!
+    press(&mut rt, "composer-agent-reading");
+    settled(&mut rt);
+    let req = take_list_models_request(&mut replies)
+        .expect("opening picker on legacy Remote reads catalog again");
+    assert_eq!(req.outlook(), &legacy_outlook);
+    hand(
+        &mut rt,
+        RuntimeEvent::ModelsRefreshed {
+            request: req,
+            catalog: legacy_catalog,
+        },
+    );
+    settled(&mut rt);
+
+    assert!(is_disabled(&rt, "model-picker-posture-row-0-0"));
+    assert!(is_disabled(&rt, "model-picker-posture-row-0-1"));
+    assert!(is_disabled(&rt, "model-picker-posture-follow"));
+    let notice = text_of(&rt, "model-picker-posture-remote-update-notice");
+    assert!(
+        notice.contains("Update Shaman on legacy"),
+        "notice names legacy as side to update: {notice}"
+    );
+    assert!(
+        !notice.to_lowercase().contains("version") && !notice.to_lowercase().contains("floor"),
+        "notice never says version or floor: {notice}"
+    );
+
+    // Pressing a disabled posture row does nothing; submitting begins under Remote's Setting (None).
+    scroll_detail_to(&mut rt, "model-picker-posture-row-0-1");
+    press(&mut rt, "model-picker-posture-row-0-1");
+    settled(&mut rt);
+    assert!(rt.state.model.model_picker().is_open());
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+    assert_eq!(rt.state.model.landing_approval_posture(), None);
+
+    send_text(&mut rt, "Begin on legacy");
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    let (_attempt, create_req) =
+        take_create_session(&mut replies).expect("CreateSession sent to legacy");
+    assert_eq!(create_req.approval_posture, None);
+}
+
+#[test]
+fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_posture() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let studio = fixtures::remote(
+        "studio",
+        "fp-studio",
+        shaman_protocol::RemoteStatus::Available,
+    );
+    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_catalog = fresh_catalog_with_postures(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        None,
+        None,
+    );
+    let accept_edits = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    rt.update({
+        let studio_outlook = studio_outlook.clone();
+        move |w, _| {
+            fixtures::remotes(w, vec![studio]);
+            w.turn_outlook(studio_outlook);
+            let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+                shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
+                    "claude-sonnet-4-6",
+                    "medium",
+                )),
+            ));
+            w.model.set_landing_approval_posture(Some(accept_edits));
+        }
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio_outlook,
+            event: ManagedEvent::ModelCatalog(studio_catalog),
+        },
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    send_text(&mut rt, "Audit remote build");
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    let (attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
+    assert_eq!(req.prompt.text, "Audit remote build");
+    assert_eq!(req.approval_posture, Some(accept_edits));
+
+    // Server refuses forwarding a posture to an older Remote (exact src/serving.rs wording).
+    let server_reason =
+        "studio cannot begin a session under an approval posture yet; update Shaman on studio";
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionCreationFailed {
+            attempt,
+            prompt_id: req.prompt.id,
+            code: Some(shaman_protocol::SessionErrorCode::ServerTooOld),
+            error: server_reason.to_owned(),
+        },
+    );
+    settled(&mut rt);
+
+    // Provisional Session shows its error row with the Server's reason naming studio.
+    let error_text = text_of(&rt, "provisional-error");
+    assert!(
+        error_text.contains(server_reason),
+        "Provisional Session error row shows refusal reason: {error_text}"
+    );
+    assert!(
+        !error_text.to_lowercase().contains("version")
+            && !error_text.to_lowercase().contains("floor"),
+        "refusal wording never says version or floor: {error_text}"
+    );
+    assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
+
+    // Pressing "Try again" resends the EXACT same Prompt and posture!
+    press(&mut rt, "provisional-retry");
+    settled(&mut rt);
+    let (attempt2, req2) = take_create_session(&mut replies).expect("retried CreateSession sent");
+    assert_eq!(req2.prompt.id, req.prompt.id);
+    assert_eq!(req2.prompt.text, "Audit remote build");
+    assert_eq!(req2.approval_posture, Some(accept_edits));
+
+    // Refuse again and leave the failed Provisional Session -> draft and posture both stay!
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionCreationFailed {
+            attempt: attempt2,
+            prompt_id: req.prompt.id,
+            code: Some(shaman_protocol::SessionErrorCode::ServerTooOld),
+            error: server_reason.to_owned(),
+        },
+    );
+    settled(&mut rt);
+    send_chord(&mut rt, Platform::Mac, 'n', false);
+    settled(&mut rt);
+    assert!(rt.state.model.provisional().is_none());
+    assert_eq!(rt.state.composer.text, "Audit remote build");
+    assert_eq!(
+        rt.state.model.landing_approval_posture(),
+        Some(accept_edits)
+    );
+}

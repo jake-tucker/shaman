@@ -75,13 +75,43 @@ impl TestServer {
         TestServer::start_in(state, config_root, data_dir, channel).await
     }
 
+    async fn start_claude(channel: &'static str) -> TestServer {
+        let state = tempfile::tempdir().expect("the Server's state directory");
+        let config_root = tempfile::tempdir().expect("the Server's config root");
+        let data_dir = tempfile::tempdir().expect("the Server's data directory");
+        TestServer::start_with_provider(
+            state,
+            config_root,
+            data_dir,
+            channel,
+            Arc::new(Scripted::claude()),
+        )
+        .await
+    }
+
     async fn start_in(
         state: tempfile::TempDir,
         config_root: tempfile::TempDir,
         data_dir: tempfile::TempDir,
         channel: &'static str,
     ) -> TestServer {
-        let provider = Arc::new(Scripted::default());
+        TestServer::start_with_provider(
+            state,
+            config_root,
+            data_dir,
+            channel,
+            Arc::new(Scripted::default()),
+        )
+        .await
+    }
+
+    async fn start_with_provider(
+        state: tempfile::TempDir,
+        config_root: tempfile::TempDir,
+        data_dir: tempfile::TempDir,
+        channel: &'static str,
+        provider: Arc<Scripted>,
+    ) -> TestServer {
         let config = ServerConfig::new(state.path(), channel)
             .expect("a Channel")
             .with_config_dir(config_root.path())
@@ -191,6 +221,11 @@ impl TestServer {
     /// The Approval Decisions delivered to the scripted Provider so far.
     fn decisions(&self) -> Vec<(ApprovalId, Decision)> {
         self.provider.decisions.lock().unwrap().clone()
+    }
+
+    /// The Approval Postures passed to `ProviderRuntime::start_session` so far.
+    fn started_postures(&self) -> Vec<Option<ApprovalPosture>> {
+        self.provider.started_postures.lock().unwrap().clone()
     }
 
     /// Configures whether the scripted Provider refuses steer attempts.
@@ -306,25 +341,70 @@ pub(crate) fn say(script: &Script, events: impl IntoIterator<Item = ProviderEven
 
 /// The one Provider of a [`TestServer`]: each Session starts, scripted by the test, and each Turn begun is recorded
 /// by its Prompt's text.
-#[derive(Default)]
 struct Scripted {
+    provider_name: &'static str,
+    display: &'static str,
+    models: Vec<shaman::protocol::ModelDescriptor>,
     scripts: Arc<Mutex<Vec<Script>>>,
     prompts: Arc<Mutex<Vec<String>>>,
     decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
+    started_postures: Arc<Mutex<Vec<Option<ApprovalPosture>>>>,
     refuse_steers: Arc<AtomicBool>,
+}
+
+impl Default for Scripted {
+    fn default() -> Self {
+        Self {
+            provider_name: "none",
+            display: "none",
+            models: Vec::new(),
+            scripts: Arc::new(Mutex::new(Vec::new())),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+            decisions: Arc::new(Mutex::new(Vec::new())),
+            started_postures: Arc::new(Mutex::new(Vec::new())),
+            refuse_steers: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Scripted {
+    fn claude() -> Self {
+        Self {
+            provider_name: "claude",
+            display: "Claude",
+            models: vec![shaman::protocol::ModelDescriptor {
+                provider: ProviderId::new("claude"),
+                id: ModelId::new("claude-sonnet-4-6"),
+                display_name: "Sonnet 4.6".to_owned(),
+                description: "Scripted Claude model".to_owned(),
+                is_default: true,
+                availability: shaman::protocol::ModelAvailability::Available,
+                options: Vec::new(),
+                details: shaman::protocol::ModelDetails::default(),
+            }],
+            ..Self::default()
+        }
+    }
 }
 
 impl ProviderRuntime for Scripted {
     fn provider_id(&self) -> ProviderId {
-        ProviderId::new("none")
+        ProviderId::new(self.provider_name)
     }
 
     fn display_name(&self) -> &str {
-        "none"
+        self.display
     }
 
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
-        Box::pin(async { Err(ProviderError::new("Model discovery is unavailable.")) })
+        let models = self.models.clone();
+        Box::pin(async move {
+            if models.is_empty() {
+                Err(ProviderError::new("Model discovery is unavailable."))
+            } else {
+                Ok(ProviderModelDiscovery::new(models))
+            }
+        })
     }
 
     fn skill_catalog(&self, _workspace: &Path) -> ProviderFuture<'_, SkillCatalog> {
@@ -333,13 +413,23 @@ impl ProviderRuntime for Scripted {
 
     fn start_session(
         &self,
-        _request: ProviderSessionRequest,
+        request: ProviderSessionRequest,
     ) -> ProviderFuture<'_, ProviderSessionConnection> {
+        let provider_name = self.provider_name;
+        let model_id = self
+            .models
+            .first()
+            .map_or_else(|| "scripted".to_owned(), |m| m.id.as_str().to_owned());
         let scripts = self.scripts.clone();
         let prompts = self.prompts.clone();
         let decisions = self.decisions.clone();
+        let started_postures = self.started_postures.clone();
         let refuse_steers = self.refuse_steers.clone();
         Box::pin(async move {
+            started_postures
+                .lock()
+                .unwrap()
+                .push(request.approval_posture);
             let (script, events) = tokio_mpsc::unbounded_channel();
             scripts.lock().unwrap().push(script.clone());
             let events: ProviderEventStream =
@@ -350,8 +440,8 @@ impl ProviderRuntime for Scripted {
                 AgentIdentity {
                     agent: AgentId::new("scripted"),
                     selection: AgentSelection {
-                        provider: ProviderId::new("none"),
-                        model: ModelId::new("scripted"),
+                        provider: ProviderId::new(provider_name),
+                        model: ModelId::new(model_id),
                         options: Vec::new(),
                     },
                 },
@@ -2776,6 +2866,209 @@ fn a_message_picture_is_kept_by_the_server_fetched_over_http_drawn_and_opened_in
     });
     served.rt.frame(0.0);
     assert!(!served.rt.state.viewer_open());
+
+    served.close();
+    drop(server);
+}
+
+#[test]
+fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
+    use shaman::protocol::{
+        ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, SessionApprovalPosture,
+    };
+
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start_claude("desktop-landing-posture"));
+    let (mut served, _holder) = on_its_landing(&server);
+
+    // Wait for the real Server's Claude catalog to arrive so the Landing reading shows its Setting ("Auto").
+    served.until("Claude catalog arrives on Landing", |rt| {
+        (find(rt, "composer-agent-posture").is_some()
+            && text_of(rt, "composer-agent-posture") == "Auto")
+            .then_some(())
+    });
+
+    // 1. Open Model Picker, pick "Accept edits" (override), press "Use", and submit a Prompt.
+    press(&mut served.rt, "composer-agent-reading");
+    served.until("Model Picker opens with Claude posture rows", |rt| {
+        find(rt, "model-picker-posture-row-0-1")
+    });
+    press(&mut served.rt, "model-picker-posture-row-0-1");
+    served.rt.frame(0.0);
+    press(&mut served.rt, "model-picker-use");
+    served.rt.frame(0.0);
+    assert!(!served.rt.state.model.model_picker().is_open());
+    assert_eq!(
+        text_of(&served.rt, "composer-agent-posture"),
+        "Accept edits"
+    );
+
+    served.rt.key(KeyEvent {
+        key: Key::Text("Begin under accept edits".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+
+    // Provisional Session names the chosen posture and its reading takes no press.
+    assert!(served.rt.state.model.provisional().is_some());
+    assert_eq!(
+        text_of(&served.rt, "composer-agent-posture"),
+        "Accept edits"
+    );
+    let reading_disabled = served
+        .rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("composer-agent-reading"))
+        .is_some_and(|(_, node)| node.is_disabled());
+    assert!(
+        reading_disabled,
+        "Provisional Session's posture reading must be disabled until the Session arrives"
+    );
+
+    // Real Server creates the Session under the pinned AcceptEdits override!
+    let accept_edits = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    let created_posture: SessionApprovalPosture = served.until(
+        "Session opens with pinned AcceptEdits posture from real Server",
+        |rt| {
+            let snap = rt.state.model.open().snapshot()?;
+            snap.session
+                .approval_posture
+                .filter(|p| p.pinned && p.value == accept_edits)
+        },
+    );
+    assert_eq!(created_posture.value, accept_edits);
+    assert!(created_posture.pinned);
+    assert_eq!(server.started_postures(), vec![Some(accept_edits)]);
+
+    // Returning to Landing shows the override was spent (back to following Claude's Setting).
+    served.rt.update(|w, _| w.new_session());
+    served.rt.frame(0.0);
+    assert_eq!(served.rt.state.model.landing_approval_posture(), None);
+    assert_eq!(text_of(&served.rt, "composer-agent-posture"), "Auto");
+
+    // 2. Picking the very value the Setting gives (Auto / "Auto") still pins it!
+    press(&mut served.rt, "composer-agent-reading");
+    served.until("Model Picker reopens on Landing", |rt| {
+        find(rt, "model-picker-posture-row-0-4")
+    });
+    press(&mut served.rt, "model-picker-posture-row-0-4");
+    served.rt.frame(0.0);
+    press(&mut served.rt, "model-picker-use");
+    served.rt.frame(0.0);
+    let setting_posture = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::Auto,
+    };
+    assert_eq!(
+        served.rt.state.model.landing_approval_posture(),
+        Some(setting_posture)
+    );
+    served.rt.key(KeyEvent {
+        key: Key::Text("Pin setting value".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    let pinned_default = served.until(
+        "Session created under Setting's own value is still pinned",
+        |rt| {
+            let snap = rt.state.model.open().snapshot()?;
+            snap.session
+                .approval_posture
+                .filter(|p| p.pinned && p.value == setting_posture)
+        },
+    );
+    assert!(pinned_default.pinned);
+
+    // 2b. Returning to Landing without choosing an override follows the Setting (`pinned == false`).
+    served.rt.update(|w, _| w.new_session());
+    served.rt.frame(0.0);
+    assert_eq!(served.rt.state.model.landing_approval_posture(), None);
+    served.rt.key(KeyEvent {
+        key: Key::Text("Follow setting posture".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    let followed_setting = served.until(
+        "Session created without Landing override follows Setting unpinned",
+        |rt| {
+            let snap = rt.state.model.open().snapshot()?;
+            snap.session
+                .approval_posture
+                .filter(|p| !p.pinned && p.value == setting_posture)
+        },
+    );
+    assert!(!followed_setting.pinned);
+
+    // 3. Return to Landing and meet a real Server refusal (cross-Provider posture refused with 409).
+    served.rt.update(|w, _| w.new_session());
+    served.rt.frame(0.0);
+    let refused_posture = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::ReadOnly,
+    };
+    served.rt.update(move |w, _| {
+        w.model.set_landing_approval_posture(Some(refused_posture));
+    });
+    served.rt.frame(0.0);
+    served.rt.key(KeyEvent {
+        key: Key::Text("Refused cross-provider posture".to_owned()),
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.rt.frame(0.0);
+
+    let first_error = served.until(
+        "Provisional Session shows real Server's refusal reason",
+        |rt| find(rt, "provisional-error").map(|_| text_of(rt, "provisional-error")),
+    );
+    assert!(
+        first_error.contains("Approval posture belongs to another provider"),
+        "expected Server's refusal reason on Provisional Session row, got: {first_error}"
+    );
+    assert!(find(&served.rt, "provisional-retry").is_some());
+
+    // Pressing "Try again" sends the exact same Prompt and posture to the real Server and meets the refusal again!
+    press(&mut served.rt, "provisional-retry");
+    served.rt.frame(0.0);
+    assert!(
+        find(&served.rt, "provisional-error").is_none(),
+        "retrying clears the refusal row while the new attempt is in flight"
+    );
+    let retried_error = served.until(
+        "retried attempt with same Prompt and posture meets the real Server's refusal again",
+        |rt| find(rt, "provisional-error").map(|_| text_of(rt, "provisional-error")),
+    );
+    assert!(
+        retried_error.contains("Approval posture belongs to another provider"),
+        "retry sent the same posture and met the same refusal: {retried_error}"
+    );
+    assert_eq!(
+        served.rt.state.model.landing_approval_posture(),
+        Some(refused_posture),
+        "refused posture stays held on the Landing"
+    );
 
     served.close();
     drop(server);
