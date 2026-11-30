@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use copilot_sdk::{
@@ -16,8 +19,7 @@ use copilot_sdk::{
         PermissionDecisionApproveForSessionApprovalCommands,
         PermissionDecisionApproveForSessionApprovalCustomTool,
         PermissionDecisionApproveForSessionApprovalMcp,
-        PermissionDecisionApproveForSessionApprovalRead,
-        PermissionDecisionApproveForSessionApprovalWrite, PermissionDecisionRequest,
+        PermissionDecisionApproveForSessionApprovalRead, PermissionDecisionRequest,
         PermissionsSetModeRequest,
     },
     session::Session as NativeSession,
@@ -48,6 +50,10 @@ struct Shared {
     pending: Mutex<Pending>,
     settlements: Arc<AsyncMutex<()>>,
     permissions: Mutex<CopilotPermissions>,
+    /// Whether the reader accepted writes for the rest of this open Copilot session (ADR-0085).
+    /// Held in memory only: never stored, never cleared by a Turn's settle, interrupt, or posture
+    /// change, and gone when this Copilot session closes.
+    writes_approved_for_session: AtomicBool,
     /// The mode Copilot's permission service last reported applying, held across the request
     /// that changes it so postures adopted in quick succession reach Copilot in order.
     native_mode: AsyncMutex<Option<PermissionMode>>,
@@ -83,6 +89,7 @@ impl CopilotApprovals {
                 pending: Mutex::new(Pending::default()),
                 settlements: Arc::new(AsyncMutex::new(())),
                 permissions: Mutex::new(permissions),
+                writes_approved_for_session: AtomicBool::new(false),
                 native_mode: AsyncMutex::new(None),
                 execution_directory,
             }),
@@ -223,9 +230,29 @@ impl CopilotApprovals {
             .approvals
             .remove(&id)
             .ok_or_else(|| ProviderError::decision_rejected("Copilot Approval is unavailable"))?;
-        let result = native_decision(decision, &approval.data);
+        // A write answered Accept for Session reaches Copilot as approved once so Copilot keeps
+        // asking before every later write (carrying its whole, uncut diff), while Shaman keeps
+        // the write approval in memory and approves later write requests itself (ADR-0085).
+        let keep_writes = decision == Decision::AcceptForSession
+            && approval.data.kind == Some(PermissionRequestKind::Write);
+        let result = if keep_writes {
+            PermissionDecision::ApproveOnce(PermissionDecisionApproveOnce::default())
+        } else {
+            native_decision(decision, &approval.data)
+        };
         let settlement = self.shared.settlements.clone().lock_owned().await;
-        let applied = native
+        // Enable the kept write approval ahead of sending the RPC so an immediate follow-up
+        // write request (such as the next file of an `apply_patch`) is already covered before the
+        // RPC reply finishes unwinding; roll it back if Copilot refuses or had already resolved
+        // the request.
+        let previously_approved_writes = if keep_writes {
+            self.shared
+                .writes_approved_for_session
+                .swap(true, Ordering::AcqRel)
+        } else {
+            false
+        };
+        let applied = match native
             .rpc()
             .permissions()
             .handle_pending_permission_request(PermissionDecisionRequest {
@@ -234,8 +261,25 @@ impl CopilotApprovals {
                 result,
             })
             .await
-            .map_err(|error| copilot_error(format!("Copilot Approval delivery failed: {error}")))?;
+        {
+            Ok(applied) => applied,
+            Err(error) => {
+                if keep_writes && !previously_approved_writes {
+                    self.shared
+                        .writes_approved_for_session
+                        .store(false, Ordering::Release);
+                }
+                return Err(copilot_error(format!(
+                    "Copilot Approval delivery failed: {error}"
+                )));
+            }
+        };
         if !applied.success {
+            if keep_writes && !previously_approved_writes {
+                self.shared
+                    .writes_approved_for_session
+                    .store(false, Ordering::Release);
+            }
             return Err(ProviderError::decision_withdrawn(
                 "Copilot Approval was already resolved",
             ));
@@ -268,15 +312,23 @@ impl PermissionHandler for CopilotApprovals {
             .permissions
             .lock()
             .expect("Copilot Approval Posture lock is not poisoned");
-        let managed_user_decision =
-            permissions == CopilotPermissions::AllowAll && managed_settings_enabled;
+        let auto_approves = permissions == CopilotPermissions::AllowAll
+            || (data.kind == Some(PermissionRequestKind::Write)
+                && self
+                    .shared
+                    .writes_approved_for_session
+                    .load(Ordering::Acquire));
+        let managed_user_decision = auto_approves && managed_settings_enabled;
         if !managed_user_decision && data.managed_approval_required == Some(true) {
             return PermissionResult::no_result();
         }
-        if permissions == CopilotPermissions::AllowAll && !managed_user_decision {
+        if auto_approves && !managed_user_decision {
             return PermissionResult::approve_once();
         }
-        if permissions == CopilotPermissions::Auto && judge_approves(&data) {
+        if !managed_user_decision
+            && permissions == CopilotPermissions::Auto
+            && judge_approves(&data)
+        {
             return PermissionResult::approve_once().with_context(PermissionDecisionContext {
                 outcome: PermissionDecisionOutcome::AutoApproved,
                 response_capability: None,
@@ -477,11 +529,8 @@ fn session_decision(data: &PermissionRequestData) -> PermissionDecision {
                 PermissionDecisionApproveForSessionApprovalRead::default(),
             ))
         }
-        Some(PermissionRequestKind::Write) => {
-            Some(PermissionDecisionApproveForSessionApproval::Write(
-                PermissionDecisionApproveForSessionApprovalWrite::default(),
-            ))
-        }
+        // Writes are kept in memory by Shaman and answered `approve-once` (ADR-0085), never
+        // handed to Copilot as a session-wide write rule.
         Some(PermissionRequestKind::Mcp) => Some(PermissionDecisionApproveForSessionApproval::Mcp(
             PermissionDecisionApproveForSessionApprovalMcp {
                 server_name: value["serverName"].as_str().unwrap_or_default().to_owned(),

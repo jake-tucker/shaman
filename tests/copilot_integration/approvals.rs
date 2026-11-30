@@ -540,9 +540,11 @@ async fn native_permission_families_keep_their_typed_detail_and_all_decisions() 
             .await
             .unwrap();
     }
+    // ADR-0085: a write answered Accept for Session reaches Copilot as approved once while Shaman
+    // keeps the write approval itself; every other kind still carries Copilot's session rule.
     assert_eq!(
         native_response(&copilot, "write").await["result"],
-        serde_json::json!({"kind":"approve-for-session","approval":{"kind":"write"}})
+        serde_json::json!({"kind":"approve-once"})
     );
     assert_eq!(
         native_response(&copilot, "read").await["result"]["kind"],
