@@ -28,6 +28,16 @@ impl BoundPaste {
     pub(super) fn is_written_as(&self, text: &str) -> bool {
         text == self.label
     }
+
+    /// The label standing for this Collapsed Paste in the draft's text.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The full pasted words hidden behind this Collapsed Paste's label.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 /// Whether pasted `text` is large enough to stand in a draft as a label. Text
@@ -80,6 +90,43 @@ impl TextBindings {
     /// Binds the pasted `text` to the `label` written at `span`.
     pub fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) {
         self.bind(span, BindingKind::Paste(BoundPaste { label, text }));
+    }
+
+    /// Binds a Collapsed Paste at `span` unless the same binding already stands
+    /// there or another binding overlaps `span`. Answers whether a new binding
+    /// was added.
+    pub(crate) fn bind_paste_if_absent(
+        &mut self,
+        span: Range<usize>,
+        label: String,
+        text: String,
+    ) -> bool {
+        if self.0.iter().any(|binding| {
+            binding.span == span
+                && matches!(
+                    &binding.kind,
+                    BindingKind::Paste(existing)
+                        if existing.label == label && existing.text == text
+                )
+        }) {
+            return false;
+        }
+        if self.overlaps(&span) {
+            return false;
+        }
+        self.bind_paste(span, label, text);
+        true
+    }
+
+    /// Keeps only Collapsed Paste bindings accepted by `keep`, leaving Skills
+    /// and Attachments intact. Answers whether any binding was removed.
+    pub(crate) fn retain_pastes(&mut self, mut keep: impl FnMut(&Range<usize>) -> bool) -> bool {
+        let before = self.0.len();
+        self.0.retain(|binding| match &binding.kind {
+            BindingKind::Paste(_) => keep(&binding.span),
+            _ => true,
+        });
+        self.0.len() != before
     }
 
     /// Each Collapsed Paste whose label still stands in `text`, in text order.

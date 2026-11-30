@@ -167,3 +167,33 @@ fn two_fresh_drafts_never_share_a_generation() {
         drafts.generation(&session)
     );
 }
+
+#[test]
+fn explicit_attachment_and_paste_bindings_sync_and_retain_cleanly() {
+    let mut drafts = Drafts::default();
+    let draft = drafts.draft_mut(DraftKey::Landing);
+    assert_eq!(draft.allocate_image_number(), 1);
+    assert_eq!(draft.allocate_image_number(), 2);
+    assert_eq!(draft.allocate_paste_number(), 1);
+
+    let id = AttachmentId::new("img-1");
+    draft.replace(0..0, "[Image 1] [Paste 1: 3 lines]");
+    assert!(draft.bind_attachment(0..9, id.clone(), "[Image 1]".to_owned()));
+    assert!(!draft.bind_attachment(0..9, id.clone(), "[Image 1]".to_owned()));
+    assert!(draft.bind_paste(
+        10..28,
+        "[Paste 1: 3 lines]".to_owned(),
+        "a\nb\nc".to_owned()
+    ));
+    assert!(!draft.bind_paste(
+        10..28,
+        "[Paste 1: 3 lines]".to_owned(),
+        "a\nb\nc".to_owned()
+    ));
+
+    assert_eq!(draft.expanded_text(), "[Image 1] a\nb\nc");
+    draft.retain_attachments(|span, _| span == &(0..9));
+    draft.retain_pastes(|_| false);
+    assert_eq!(draft.expanded_text(), "[Image 1] [Paste 1: 3 lines]");
+    assert_eq!(draft.bindings().attachments().count(), 1);
+}

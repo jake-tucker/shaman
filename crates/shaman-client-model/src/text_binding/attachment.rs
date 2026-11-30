@@ -68,6 +68,46 @@ impl TextBindings {
         );
     }
 
+    /// Binds `attachment_id` with `label` at `span` unless the same binding
+    /// already stands there or another binding overlaps `span`. Answers
+    /// whether a new binding was added.
+    pub(crate) fn bind_attachment_if_absent(
+        &mut self,
+        span: Range<usize>,
+        attachment_id: AttachmentId,
+        label: String,
+    ) -> bool {
+        if self.0.iter().any(|binding| {
+            binding.span == span
+                && matches!(
+                    &binding.kind,
+                    BindingKind::Attachment(existing)
+                        if existing.attachment_id == attachment_id && existing.label == label
+                )
+        }) {
+            return false;
+        }
+        if self.overlaps(&span) {
+            return false;
+        }
+        self.bind_attachment(span, attachment_id, label);
+        true
+    }
+
+    /// Keeps only Attachment bindings accepted by `keep`, leaving Skills and
+    /// Collapsed Pastes intact. Answers whether any binding was removed.
+    pub(crate) fn retain_attachments(
+        &mut self,
+        mut keep: impl FnMut(&Range<usize>, &BoundAttachment) -> bool,
+    ) -> bool {
+        let before = self.0.len();
+        self.0.retain(|binding| match &binding.kind {
+            BindingKind::Attachment(attachment) => keep(&binding.span, attachment),
+            _ => true,
+        });
+        self.0.len() != before
+    }
+
     /// Each Attachment bound beside the text, in text order.
     pub fn attachments(&self) -> impl Iterator<Item = (&Range<usize>, &BoundAttachment)> {
         self.0.iter().filter_map(TextBinding::attachment)

@@ -258,6 +258,94 @@ impl Draft {
         }
     }
 
+    /// Allocates the next monotonic `[Image N]` number for this draft, so a
+    /// label removed before submission is never reused until the draft is
+    /// submitted or cleared.
+    pub fn allocate_image_number(&mut self) -> u32 {
+        let number = self
+            .highest_image_number
+            .max(self.bindings.highest_image_number())
+            + 1;
+        self.highest_image_number = number;
+        number
+    }
+
+    /// Allocates the next monotonic `[Paste N: …]` number for this draft,
+    /// kept monotonic as image numbers are.
+    pub fn allocate_paste_number(&mut self) -> u32 {
+        let number = self
+            .highest_paste_number
+            .max(self.bindings.highest_paste_number())
+            + 1;
+        self.highest_paste_number = number;
+        number
+    }
+
+    /// Binds an uploaded Attachment at `span` in the draft's text (as a
+    /// toolkit editor's inline pill syncs back into the draft, e.g. on upload
+    /// completion or undo), where the text at `span` reads exactly as `label`.
+    /// Answers whether a new binding was added.
+    pub fn bind_attachment(
+        &mut self,
+        span: Range<usize>,
+        attachment_id: AttachmentId,
+        label: String,
+    ) -> bool {
+        if self.text.get(span.clone()) != Some(label.as_str()) {
+            return false;
+        }
+        if self
+            .bindings
+            .bind_attachment_if_absent(span, attachment_id, label)
+        {
+            self.highest_image_number = self
+                .highest_image_number
+                .max(self.bindings.highest_image_number());
+            self.invalidate_retry_after_edit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops any Attachment binding rejected by `keep`, leaving Skills and
+    /// Collapsed Pastes intact.
+    pub fn retain_attachments(
+        &mut self,
+        keep: impl FnMut(&Range<usize>, &BoundAttachment) -> bool,
+    ) {
+        if self.bindings.retain_attachments(keep) {
+            self.invalidate_retry_after_edit();
+        }
+    }
+
+    /// Binds a Collapsed Paste at `span` in the draft's text (as a toolkit
+    /// editor's inline pill syncs back into the draft, e.g. on paste or undo),
+    /// where the text at `span` reads exactly as `label`. Answers whether a
+    /// new binding was added.
+    pub fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) -> bool {
+        if self.text.get(span.clone()) != Some(label.as_str()) {
+            return false;
+        }
+        if self.bindings.bind_paste_if_absent(span, label, text) {
+            self.highest_paste_number = self
+                .highest_paste_number
+                .max(self.bindings.highest_paste_number());
+            self.invalidate_retry_after_edit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops any Collapsed Paste binding whose span `keep` rejects, leaving
+    /// Skills and Attachments intact.
+    pub fn retain_pastes(&mut self, keep: impl FnMut(&Range<usize>) -> bool) {
+        if self.bindings.retain_pastes(keep) {
+            self.invalidate_retry_after_edit();
+        }
+    }
+
     /// Writes the next `[Image N]` label and a space in place of `range`,
     /// bound to `attachment_id`, and answers where the edit ends.
     pub fn insert_attachment(
@@ -265,11 +353,7 @@ impl Draft {
         range: Range<usize>,
         attachment_id: AttachmentId,
     ) -> Option<usize> {
-        let number = self
-            .highest_image_number
-            .max(self.bindings.highest_image_number())
-            + 1;
-        self.highest_image_number = number;
+        let number = self.allocate_image_number();
         let label = image_label(number);
         let start = range.start;
         let end = self.replace(range, &format!("{label} "))?;
@@ -282,11 +366,7 @@ impl Draft {
     /// `[Paste N: …]` label and a space, bound to the text — and answers
     /// where the edit ends.
     pub fn insert_paste(&mut self, range: Range<usize>, pasted: &str) -> Option<usize> {
-        let number = self
-            .highest_paste_number
-            .max(self.bindings.highest_paste_number())
-            + 1;
-        self.highest_paste_number = number;
+        let number = self.allocate_paste_number();
         let label = paste_label(number, pasted);
         let start = range.start;
         let end = self.replace(range, &format!("{label} "))?;
