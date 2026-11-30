@@ -2269,9 +2269,17 @@ pub(crate) async fn proxy_remote(
         })
     };
     if *request.method() == Method::POST && forward_path.as_deref() == Some("/v1/sessions") {
+        use axum::body::HttpBody as _;
         use http_body_util::{BodyExt as _, Limited};
 
         let (parts, body) = request.into_parts();
+        let declared = body
+            .size_hint()
+            .exact()
+            .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
+        if declared.is_some_and(|length| length > limit) {
+            return Ok(too_large());
+        }
         let bytes = match Limited::new(body, limit).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(error) if error.is::<http_body_util::LengthLimitError>() => {

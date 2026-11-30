@@ -466,7 +466,10 @@ async fn a_client_restoring_its_server_that_meets_one_of_its_build_on_another_wi
     let told = timeout(PROGRESS_DEADLINE, async {
         loop {
             let event = attached.next().await.expect("managed client remains open");
-            if !matches!(event, ManagedEvent::Recovering(_)) {
+            if !matches!(
+                event,
+                ManagedEvent::Recovering(_) | ManagedEvent::RecoveryAttemptFailed(_)
+            ) {
                 break event;
             }
         }
@@ -801,16 +804,21 @@ async fn recovery_backoff_is_exponential_and_capped() {
     let mut previous_nonzero_wait = None;
     let mut observed_cap = false;
     for expected_attempt in 1..=10 {
-        let event = timeout(
+        let status = timeout(
             previous_nonzero_wait.unwrap_or(Duration::ZERO) + Duration::from_secs(2),
-            client.next(),
+            async {
+                loop {
+                    let event = client.next().await.expect("managed client remains open");
+                    match event {
+                        ManagedEvent::Recovering(status) => break status,
+                        ManagedEvent::RecoveryAttemptFailed(_) => continue,
+                        other => panic!("expected recovering event, got {other:?}"),
+                    }
+                }
+            },
         )
         .await
-        .expect("next recovery state arrives")
-        .expect("managed client remains open");
-        let ManagedEvent::Recovering(status) = event else {
-            panic!("expected recovering event, got {event:?}");
-        };
+        .expect("next recovery state arrives");
         assert_eq!(status.attempt, expected_attempt);
         assert!(status.retry_in <= MAX_BACKOFF);
         if expected_attempt == 1 {
@@ -855,15 +863,20 @@ async fn dropping_a_recovering_client_cancels_its_next_network_attempt_promptly(
     };
     assert_eq!(status.attempt, 1);
     assert_eq!(status.retry_in, Duration::ZERO);
-    let second = timeout(PROGRESS_DEADLINE, client.next())
-        .await
-        .expect("scheduled retry state arrives")
-        .expect("managed client remains open");
-    let ManagedEvent::Recovering(status) = second else {
-        panic!("expected recovering event, got {second:?}");
-    };
-    assert_eq!(status.attempt, 2);
-    assert_eq!(status.retry_in, Duration::from_millis(50));
+    let second = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let event = client.next().await.expect("managed client remains open");
+            match event {
+                ManagedEvent::Recovering(status) => break status,
+                ManagedEvent::RecoveryAttemptFailed(_) => continue,
+                other => panic!("expected recovering event, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("scheduled retry state arrives");
+    assert_eq!(second.attempt, 2);
+    assert_eq!(second.retry_in, Duration::from_millis(50));
     let requests_before_drop = fixture.event_requests();
 
     let drop_started = std::time::Instant::now();
