@@ -272,7 +272,7 @@ RELEASES_URL="http://127.0.0.1:$PORT/releases"
 
 # Runs install.sh detached from any controlling terminal (no /dev/tty).
 run_no_tty() {
-  python3 - "$INSTALL_SH" "$@" <<'PY'
+  python3 - "$INSTALL_SH" <<'PY'
 import os, subprocess, sys
 script = sys.argv[1]
 env = os.environ.copy()
@@ -823,7 +823,7 @@ if command -v desktop-file-validate > /dev/null 2>&1; then
 fi
 pass "Linux installs both binaries, desktop entry with full Exec path, and hicolor icons"
 
-# 3b. Linux install directory with spaces quotes Exec properly.
+# 3b. Linux install directory with spaces and '$' quotes and escapes Exec properly.
 c=$(new_case linux-spaces)
 space_bin="$c/my tools/bin"
 HOME="$c/home" \
@@ -839,7 +839,23 @@ assert_contains "$(cat "$space_desktop")" "Exec=\"$space_bin/shaman-desktop\"" "
 if command -v desktop-file-validate > /dev/null 2>&1; then
   desktop-file-validate "$space_desktop" || fail_test "desktop-file-validate failed on spaced Exec path"
 fi
-pass "Linux quotes Exec path containing spaces"
+
+c=$(new_case linux-dollar)
+dollar_bin="$c/my \$tools/bin"
+HOME="$c/home" \
+  PATH="${LINUX_STUB_PREFIX}$dollar_bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$dollar_bin" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=1 \
+  run_no_tty > /dev/null
+dollar_desktop="$c/xdg/applications/ai.shaman.desktop.desktop"
+assert_contains "$(cat "$dollar_desktop")" "Exec=\"$c/my \\\\\$tools/bin/shaman-desktop\"" "Linux Exec escapes \$ as \\\\\$ inside Desktop Entry string"
+if command -v desktop-file-validate > /dev/null 2>&1; then
+  desktop-file-validate "$dollar_desktop" || fail_test "desktop-file-validate failed on \$ Exec path"
+fi
+pass "Linux quotes and escapes Exec paths containing spaces and \$"
 
 # 3c. Linux upgrade from v0.1.0 to v0.2.0 asks nothing, upgrades both binaries; missing asset v0.3.0 stops.
 c=$(new_case linux-upgrade)

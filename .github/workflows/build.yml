@@ -87,10 +87,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
       - name: Test install.sh
         run: bash scripts/test-install.sh
-      - name: Analyze PowerShell scripts
+      - name: Analyze install.ps1
         shell: pwsh
-        # The scripts talk to the person running them, which is what Write-Host is for.
-        run: Invoke-ScriptAnalyzer -Path scripts/install.ps1, scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
+        # The script talks to the person running it, which is what Write-Host is for.
+        run: Invoke-ScriptAnalyzer -Path scripts/install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
+      - name: Analyze test-install.ps1
+        shell: pwsh
+        run: Invoke-ScriptAnalyzer -Path scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
 
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR

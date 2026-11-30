@@ -188,8 +188,8 @@ function Install-Shaman {
         $resolved = (Resolve-Path $ExecutablePath).Path
         @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $resolved })
     }
-    $appRunning = @(Get-RunningProcess 'shaman-desktop' $desktopDest).Count -gt 0
-    $shamanRunning = @(Get-RunningProcess 'shaman' $dest).Count -gt 0
+    $appRunning = @(Get-RunningProcess -ProcessName 'shaman-desktop' -ExecutablePath $desktopDest).Count -gt 0
+    $shamanRunning = @(Get-RunningProcess -ProcessName 'shaman' -ExecutablePath $dest).Count -gt 0
     $running = $appRunning -or $shamanRunning
     if ($running) {
         $answer = Confirm-Step 'Shaman is running. Stopping it will interrupt any work in progress. Stop it and continue?'
@@ -229,25 +229,28 @@ function Install-Shaman {
         # Quit the desktop app before stopping the Server so the window closes cleanly first.
         if ($appRunning) {
             Write-Host 'Closing Shaman'
-            $runningApps = @(Get-RunningProcess 'shaman-desktop' $desktopDest)
+            $runningApps = @(Get-RunningProcess -ProcessName 'shaman-desktop' -ExecutablePath $desktopDest)
             foreach ($proc in $runningApps) {
                 try { $proc.CloseMainWindow() | Out-Null } catch { Write-Verbose "CloseMainWindow failed: $_" }
             }
             if ($runningApps.Count -gt 0) {
                 $runningApps | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
             }
-            $leftApps = @(Get-RunningProcess 'shaman-desktop' $desktopDest)
+            $leftApps = @(Get-RunningProcess -ProcessName 'shaman-desktop' -ExecutablePath $desktopDest)
             if ($leftApps.Count -gt 0) {
                 $leftApps | Stop-Process -Force -ErrorAction SilentlyContinue
                 $leftApps | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
             }
+            if (@(Get-RunningProcess -ProcessName 'shaman-desktop' -ExecutablePath $desktopDest).Count -gt 0) {
+                throw "Could not close Shaman; $kept stays installed."
+            }
         }
 
-        if ($shamanRunning -or ($appRunning -and @(Get-RunningProcess 'shaman' $dest).Count -gt 0)) {
+        if ($shamanRunning -or ($appRunning -and @(Get-RunningProcess -ProcessName 'shaman' -ExecutablePath $dest).Count -gt 0)) {
             Write-Host 'Stopping Shaman'
             # The Server is asked to shut down cleanly; whatever is still running after that is ended.
             try { & $dest server stop *> $null } catch { Write-Verbose "Shaman server stop failed: $_" }
-            $left = @(Get-RunningProcess 'shaman' $dest)
+            $left = @(Get-RunningProcess -ProcessName 'shaman' -ExecutablePath $dest)
             if ($left.Count -gt 0) {
                 $left | Stop-Process -Force -ErrorAction SilentlyContinue
                 $left | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
@@ -257,9 +260,9 @@ function Install-Shaman {
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         if ($wantDesktop) {
             $pkgDir = Join-Path $tmp "shaman-desktop-$tag-$target"
-            Copy-FileWithRetry (Join-Path $pkgDir 'shaman.exe') $dest
-            Copy-FileWithRetry (Join-Path $pkgDir 'shaman-desktop.exe') $desktopDest
-            Copy-FileWithRetry (Join-Path $pkgDir 'app-icon-256.png') $iconDest
+            Copy-FileWithRetry -Source (Join-Path $pkgDir 'shaman.exe') -Destination $dest
+            Copy-FileWithRetry -Source (Join-Path $pkgDir 'shaman-desktop.exe') -Destination $desktopDest
+            Copy-FileWithRetry -Source (Join-Path $pkgDir 'app-icon-256.png') -Destination $iconDest
 
             # The desktop app registers its own AppUserModelId on start, so the shortcut carries no identity.
             New-Item -ItemType Directory -Path $startMenuPrograms -Force | Out-Null
@@ -284,7 +287,7 @@ function Install-Shaman {
         }
         else {
             $binary = Join-Path $tmp "shaman-$tag-$target\shaman.exe"
-            Copy-FileWithRetry $binary $dest
+            Copy-FileWithRetry -Source $binary -Destination $dest
         }
     }
     finally {

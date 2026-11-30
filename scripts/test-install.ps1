@@ -51,7 +51,7 @@ function Find-CSharpCompiler {
     return $null
 }
 
-function Write-FakeExecutables([string] $OutDir, [string] $Version) {
+function Write-FakeBinarySet([string] $OutDir, [string] $Version) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $shamanExe = Join-Path $OutDir 'shaman.exe'
     $desktopExe = Join-Path $OutDir 'shaman-desktop.exe'
@@ -235,13 +235,13 @@ try {
         $binDir = Join-Path $work "bins\$tag"
         $tagDir = Join-Path $fixtures $tag
         New-Item -ItemType Directory -Path $tagDir -Force | Out-Null
-        Write-FakeExecutables $binDir $ver
+        Write-FakeBinarySet -OutDir $binDir -Version $ver
 
         $bareStem = "shaman-$tag-$target"
         $bareStage = Join-Path $work "stage\$bareStem"
         New-Item -ItemType Directory -Path $bareStage -Force | Out-Null
         Copy-Item -Path (Join-Path $binDir 'shaman.exe') -Destination (Join-Path $bareStage 'shaman.exe') -Force
-        Write-ArchiveWithSha256 $bareStage (Join-Path $tagDir "$bareStem.zip")
+        Write-ArchiveWithSha256 -SourceDir $bareStage -ArchivePath (Join-Path $tagDir "$bareStem.zip")
 
         if ($ver -ne '0.3.0') {
             $deskStem = "shaman-desktop-$tag-$target"
@@ -250,17 +250,17 @@ try {
             Copy-Item -Path (Join-Path $binDir 'shaman.exe') -Destination (Join-Path $deskStage 'shaman.exe') -Force
             Copy-Item -Path (Join-Path $binDir 'shaman-desktop.exe') -Destination (Join-Path $deskStage 'shaman-desktop.exe') -Force
             Copy-Item -Path $iconSource -Destination (Join-Path $deskStage 'app-icon-256.png') -Force
-            Write-ArchiveWithSha256 $deskStage (Join-Path $tagDir "$deskStem.zip")
+            Write-ArchiveWithSha256 -SourceDir $deskStage -ArchivePath (Join-Path $tagDir "$deskStem.zip")
         }
     }
 
-    # Find an ephemeral port and start a local HttpListener in a background runspace.
+    # Find an ephemeral port and start a local HttpListener bound to localhost (permitted for non-admin users).
     $tcp = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
     $tcp.Start()
     $port = $tcp.LocalEndpoint.Port
     $tcp.Stop()
 
-    $prefix = "http://127.0.0.1:$port/"
+    $prefix = "http://localhost:$port/"
     $listener = New-Object System.Net.HttpListener
     $listener.Prefixes.Add($prefix)
     $listener.Start()
@@ -279,7 +279,7 @@ try {
                 $path = $req.Url.AbsolutePath
                 if ($path -eq '/releases/latest') {
                     $resp.StatusCode = 302
-                    $resp.RedirectLocation = "http://127.0.0.1:$listenPort/releases/tag/v0.2.0"
+                    $resp.RedirectLocation = "http://localhost:$listenPort/releases/tag/v0.2.0"
                 }
                 elseif ($path.StartsWith('/releases/tag/')) {
                     $tagName = $path.Substring('/releases/tag/'.Length)
@@ -311,7 +311,7 @@ try {
     }).AddArgument($listener).AddArgument($fixtures).AddArgument($port)
     $serverAsync = $serverPs.BeginInvoke()
 
-    $releasesUrl = "http://127.0.0.1:$port/releases"
+    $releasesUrl = "http://localhost:$port/releases"
 
     # Dot-source install.ps1 to load Install-Shaman for interactive -Prompt tests.
     . $installScript
@@ -380,7 +380,7 @@ try {
     # 2. Interactive with SHAMAN_YES=1 still asks desktop question, Enter defaults to no.
     $box = Get-Sandbox 'interactive-yes-still-asks'
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_YES = '1' } {
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_YES = '1' } -Prompt {
         param($q)
         [void]$asked.Add($q)
         return ''
@@ -393,7 +393,7 @@ try {
     # 3. SHAMAN_DESKTOP=0 silences question and installs bare only.
     $box = Get-Sandbox 'desktop-0'
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } {
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } -Prompt {
         param($q)
         [void]$asked.Add($q)
         return 'y'
@@ -405,7 +405,7 @@ try {
     # 4. SHAMAN_DESKTOP=1 silences question and installs both exes, PNG, and Start menu Shaman.lnk.
     $box = Get-Sandbox 'desktop-1'
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '1' } {
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '1' } -Prompt {
         param($q)
         [void]$asked.Add($q)
         return 'n'
@@ -423,30 +423,30 @@ try {
     # 5. Invalid SHAMAN_DESKTOP throws cleanly.
     $box = Get-Sandbox 'desktop-invalid'
     $threw = $false
-    try { Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = 'maybe' } { return 'n' } }
+    try { Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = 'maybe' } -Prompt { return 'n' } }
     catch { $threw = $_.Exception.Message -like '*SHAMAN_DESKTOP must be 0 or 1*' }
     Test-Condition $threw 'invalid SHAMAN_DESKTOP must throw'
     Write-Pass 'invalid SHAMAN_DESKTOP fails cleanly'
 
     # 6. Bare shaman.exe already at tag still asks desktop question BEFORE already-installed return.
     $box = Get-Sandbox 'bare-already-installed'
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } { return 'n' }
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } -Prompt { return 'n' }
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0' } {
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0' } -Prompt {
         param($q)
         [void]$asked.Add($q)
         return 'n'
     }
     Test-Condition ($asked.Count -eq 1 -and $asked[0] -eq 'Install the desktop app as well?') 're-run at same tag must ask desktop question'
     Test-Condition (-not (Test-Path $box.Desktop)) 'declining stays bare'
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0' } { return 'y' }
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0' } -Prompt { return 'y' }
     Test-Condition (Test-Path $box.Desktop) 'accepting installs desktop app at same tag'
     Test-Condition (Test-Path $box.ShortcutPath) 'accepting creates Shaman.lnk'
     Write-Pass 'bare install at same tag asks desktop question before already-installed return'
 
     # 7. Upgrade when desktop app is already installed asks nothing and upgrades to latest (v0.2.0).
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case $box @{} {
+    Invoke-Case -Box $box -Vars @{} -Prompt {
         param($q)
         [void]$asked.Add($q)
         return 'n'
@@ -458,7 +458,7 @@ try {
 
     # 8. Missing desktop asset guard: v0.3.0 has bare shaman.exe only -> stops and upgrades nothing.
     $threw = $false
-    try { Invoke-Case $box @{ SHAMAN_VERSION = 'v0.3.0' } { return 'y' } }
+    try { Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.3.0' } -Prompt { return 'y' } }
     catch { $threw = $_.Exception.Message -like '*nothing was upgraded*' }
     Test-Condition $threw 'missing desktop asset must throw with nothing-was-upgraded message'
     Test-Condition ((& $box.Shaman --version) -eq 'shaman 0.2.0') 'missing asset leaves shaman.exe at v0.2.0'
@@ -467,7 +467,7 @@ try {
 
     # 9. Running desktop app + running shaman.exe upgrade: quits app BEFORE stopping Server, says to open again.
     $box = Get-Sandbox 'running-upgrade'
-    Invoke-Case $box @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '1' } { return 'n' }
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '1' } -Prompt { return 'n' }
     $serverFile = Join-Path $box.Dir 'server.running'
     $eventLog = Join-Path $box.Dir 'events.log'
     Set-Content -Path $serverFile -Value 'running' -Encoding Ascii
@@ -483,12 +483,12 @@ try {
     $asked = New-Object System.Collections.ArrayList
     $threw = $false
     try {
-        Invoke-Case $box @{
+        Invoke-Case -Box $box -Vars @{
             SHAMAN_VERSION          = 'v0.2.0'
             SHAMAN_TEST_SERVER_FILE = $serverFile
             SHAMAN_TEST_EVENT_LOG   = $eventLog
             SHAMAN_TEST_APP_PID     = [string]$appProc.Id
-        } {
+        } -Prompt {
             param($q)
             [void]$asked.Add($q)
             return 'n'
@@ -501,12 +501,12 @@ try {
     Test-Condition ((& $box.Shaman --version) -eq 'shaman 0.1.0') 'declining keeps v0.1.0'
 
     # 9b. Accepting running prompt quits app BEFORE stopping Server, upgrades to v0.2.0, and says to open again.
-    $upgradeOut = Invoke-Case $box @{
+    $upgradeOut = Invoke-Case -Box $box -Vars @{
         SHAMAN_VERSION          = 'v0.2.0'
         SHAMAN_TEST_SERVER_FILE = $serverFile
         SHAMAN_TEST_EVENT_LOG   = $eventLog
         SHAMAN_TEST_APP_PID     = [string]$appProc.Id
-    } { return 'y' } 6>&1
+    } -Prompt { return 'y' } 6>&1
     $upgradeText = ($upgradeOut | ForEach-Object { [string]$_ }) -join "`n"
     Test-Condition ($upgradeText -like '*Open Shaman again*') "expected reopen message, got: $upgradeText"
     Test-Condition $appProc.HasExited 'accepting must close running shaman-desktop.exe'

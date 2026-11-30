@@ -229,20 +229,41 @@ quit_linux_app() {
 }
 
 # Quotes and escapes an executable path for a Desktop Entry Exec= key when needed.
+# Uses a character-by-character loop rather than awk gsub() so backslash counts are identical on BSD awk, mawk, and gawk.
 format_desktop_exec() {
   awk '
     BEGIN {
       p = ARGV[1]
       ARGV[1] = ""
-      gsub(/%/, "%%", p)
-      if (p ~ /[[:space:]\042\047\134><~|&;$*?#()\140]/) {
-        gsub(/\\/, "\\\\\\\\", p)
-        gsub(/\042/, "\\\\\042", p)
-        gsub(/\140/, "\\\\\140", p)
-        gsub(/\$/, "\\\\$", p)
-        printf "\"%s\"\n", p
+      out = ""
+      need_quote = 0
+      n = length(p)
+      for (i = 1; i <= n; i++) {
+        c = substr(p, i, 1)
+        if (c ~ /[[:space:]\042\047\134><~|&;$*?#()\140]/) {
+          need_quote = 1
+        }
+      }
+      for (i = 1; i <= n; i++) {
+        c = substr(p, i, 1)
+        if (c == "%") {
+          out = out "%%"
+        } else if (need_quote && c == "\\") {
+          out = out "\\\\\\\\"
+        } else if (need_quote && c == "\"") {
+          out = out "\\\\\""
+        } else if (need_quote && c == "\140") {
+          out = out "\\\\\140"
+        } else if (need_quote && c == "$") {
+          out = out "\\\\$"
+        } else {
+          out = out c
+        }
+      }
+      if (need_quote) {
+        printf "\"%s\"\n", out
       } else {
-        printf "%s\n", p
+        printf "%s\n", out
       }
       exit
     }
