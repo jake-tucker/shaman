@@ -1739,7 +1739,7 @@ pub use opening::{
     ShownRead, earlier_lines, output_disclosure, show_all_lines,
 };
 pub use output::{OutputLine, OutputRun, RunColour, RunStyle, output_lines};
-pub use rows::{KeysVersion, RowKey, RowRevision, TranscriptRow, TranscriptRows};
+pub use rows::{KeysVersion, RevealedActivity, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
     CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, humanized_duration,
     reasoning_header, reasoning_label, running_member, spoken_duration, tool_call_label,

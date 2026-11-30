@@ -10,7 +10,7 @@
 //! revision.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, DiffNotKept, FileChange, FileChangeDiffSummary,
@@ -61,12 +61,42 @@ pub struct FileChangeDiffRequest {
     pub revision: u32,
 }
 
-/// The Diff Sheet standing over the window, opened on one Turn's Activities.
+/// What the open Diff Sheet's side list presents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiffSheetSource {
+    /// Opened from a Transcript row or Approval: the Turn's work Activities in
+    /// Transcript order.
+    Turn(TurnId),
+    /// Opened from an entry in the Changes Section: every made File Change
+    /// that touched this file, newest first.
+    File(PathBuf),
+}
+
+/// The Diff Sheet standing over the window, opened either on a Turn's work or
+/// on one file's history from the Changes Section.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiffSheet {
-    pub turn_id: TurnId,
+    pub source: DiffSheetSource,
     pub selected: ActivityId,
     pub layout: DiffLayout,
+}
+
+impl DiffSheet {
+    /// The Turn id when the sheet was opened on a Turn's work.
+    pub const fn turn_id(&self) -> Option<TurnId> {
+        match &self.source {
+            DiffSheetSource::Turn(turn_id) => Some(*turn_id),
+            DiffSheetSource::File(_) => None,
+        }
+    }
+
+    /// The file path when the sheet was opened from the Changes Section.
+    pub fn file_path(&self) -> Option<&Path> {
+        match &self.source {
+            DiffSheetSource::Turn(_) => None,
+            DiffSheetSource::File(path) => Some(path.as_path()),
+        }
+    }
 }
 
 /// What a view draws in a File Change's diff place, in place under its row or
@@ -583,6 +613,91 @@ impl FileDiffStore {
                     }
                 } else if diffs.revision == summary.revision {
                     FileChangeDiffReading::Ready(slots_for(changes, summary, &diffs.files))
+                } else {
+                    waiting_or_loading(unreachable_remote)
+                }
+            }
+            Some(DiffState::Failed { revision }) if *revision == summary.revision => {
+                if let Some(remote) = unreachable_remote {
+                    FileChangeDiffReading::Unreachable { remote }
+                } else {
+                    FileChangeDiffReading::Failed
+                }
+            }
+            Some(DiffState::WaitingForRemote { remote, .. }) => {
+                FileChangeDiffReading::Unreachable {
+                    remote: remote.as_str(),
+                }
+            }
+            Some(DiffState::Loading { .. } | DiffState::Failed { .. }) | None => {
+                waiting_or_loading(unreachable_remote)
+            }
+        }
+    }
+
+    /// What a view draws in the Diff Sheet for one specific file (`target_path`)
+    /// inside `activity`, as when opened from the Changes Section.
+    pub(crate) fn reading_for_file<'a>(
+        &'a self,
+        activity: &'a Activity,
+        target_path: &Path,
+        unreachable_remote: Option<&'a str>,
+        allow_active: bool,
+    ) -> FileChangeDiffReading<'a> {
+        let Activity::FileChange {
+            id,
+            status,
+            changes,
+            diff_summary: Some(summary),
+            ..
+        } = activity
+        else {
+            return FileChangeDiffReading::NoDiff;
+        };
+        if *status == ActivityStatus::Active && !allow_active {
+            return FileChangeDiffReading::NoDiff;
+        }
+        let Some(change) = changes.iter().find(|change| {
+            change_path(change) == Some(target_path)
+                || matches!(
+                    change,
+                    FileChange::Update {
+                        moved_to: Some(dest),
+                        ..
+                    } if dest == target_path
+                )
+        }) else {
+            return FileChangeDiffReading::NoDiff;
+        };
+        let file_summary = summary
+            .file(target_path)
+            .or_else(|| change_path(change).and_then(|path| summary.file(path)));
+        let Some(file_summary) = file_summary else {
+            return FileChangeDiffReading::NoDiff;
+        };
+        if file_summary.reason_not_kept() == Some(DiffNotKept::TooLarge) {
+            return FileChangeDiffReading::Ready(vec![FileDiffSlot::TooLarge {
+                change,
+                summary: file_summary,
+            }]);
+        }
+        if !file_summary.is_kept() {
+            return FileChangeDiffReading::NoDiff;
+        }
+        match self.entries.get(id).map(|entry| &entry.state) {
+            Some(DiffState::Loaded(diffs)) => {
+                if diffs.revision == 0 && diffs.files.is_empty() {
+                    FileChangeDiffReading::NoDiff
+                } else if diffs.revision == summary.revision {
+                    if let Some(diff) = diffs.files.iter().find(|d| d.path == file_summary.path()) {
+                        FileChangeDiffReading::Ready(vec![FileDiffSlot::Kept {
+                            change,
+                            summary: file_summary,
+                            patch: &diff.patch,
+                        }])
+                    } else {
+                        FileChangeDiffReading::NoDiff
+                    }
                 } else {
                     waiting_or_loading(unreachable_remote)
                 }

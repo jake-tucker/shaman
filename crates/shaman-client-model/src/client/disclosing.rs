@@ -2,11 +2,14 @@
 //! unit by unit and posture by posture. Which unit a press on screen falls
 //! on is the Client's to resolve; what pressing it does is the model's.
 
-use shaman_protocol::Activity;
+use shaman_protocol::{Activity, ActivityId, TurnStatus};
 
 use super::ClientModel;
 use crate::{
-    transcript::{FoldStep, Grouping, TranscriptFolds, resolved_fold_step},
+    transcript::{
+        FoldStep, GroupableKind, Grouping, RevealedActivity, TranscriptFolds, TranscriptUnit,
+        UnitKey, resolved_fold_step,
+    },
     view::{PressedUnit, SessionView, Unfolding},
 };
 
@@ -53,5 +56,99 @@ impl ClientModel {
             Unfolding::ToggleGroupPosture => view.toggle_group_posture(),
             Unfolding::ToggleTurnPosture => view.toggle_turn_posture(),
         }
+    }
+
+    /// Reveals `activity_id` in the open Session's Transcript: closes any open
+    /// Diff Sheet, opens whatever Turn Fold and Group hide the Activity's row,
+    /// and returns the row and unit keys for the Client to scroll to.
+    pub(crate) fn reveal_activity(&mut self, activity_id: ActivityId) -> Option<RevealedActivity> {
+        self.close_diff_sheet();
+        let reference = self.open.reference()?.clone();
+        let settled_turn = {
+            let snapshot = self.open.snapshot()?;
+            let activity = snapshot
+                .activities
+                .iter()
+                .find(|activity| activity.id() == activity_id)?;
+            activity.turn_id().filter(|turn_id| {
+                snapshot
+                    .turns
+                    .iter()
+                    .any(|turn| turn.id == *turn_id && turn.status != TurnStatus::Active)
+            })
+        };
+        let view = self.hold_view(reference.clone());
+        if let Some(turn_id) = settled_turn {
+            view.expand_turn(turn_id);
+        }
+
+        let collapsed_group = self
+            .reading_transcript(|snapshot, _, provisional, disclosure| {
+                let units = self.transcript_plan.units(
+                    self.transcript_generation,
+                    snapshot,
+                    provisional,
+                    disclosure,
+                );
+                units
+                    .iter()
+                    .find_map(|unit| collapsed_group_hiding(unit, activity_id))
+            })
+            .flatten();
+        if let Some(group_id) = collapsed_group {
+            self.hold_view(reference).expand_group(group_id);
+        }
+
+        let row_keys: Vec<_> = self
+            .transcript_rows()?
+            .rows()
+            .iter()
+            .map(|row| row.key)
+            .collect();
+        for (at, row_key) in row_keys.into_iter().enumerate() {
+            let found = self
+                .read_transcript_row(at, |units| {
+                    units
+                        .iter()
+                        .find_map(|unit| revealed_unit_key(unit, activity_id))
+                })
+                .flatten();
+            if let Some(unit_key) = found {
+                return Some(RevealedActivity { row_key, unit_key });
+            }
+        }
+        None
+    }
+}
+
+fn collapsed_group_hiding(
+    unit: &TranscriptUnit<'_>,
+    activity_id: ActivityId,
+) -> Option<ActivityId> {
+    match unit {
+        TranscriptUnit::Group {
+            members,
+            expanded: false,
+            ..
+        } if members.iter().any(|member| member.id() == activity_id) => Some(members[0].id()),
+        TranscriptUnit::TurnMember(inner) => collapsed_group_hiding(inner, activity_id),
+        _ => None,
+    }
+}
+
+fn revealed_unit_key(unit: &TranscriptUnit<'_>, activity_id: ActivityId) -> Option<UnitKey> {
+    match unit {
+        TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity)
+            if activity.id() == activity_id =>
+        {
+            Some(unit.key())
+        }
+        TranscriptUnit::Group {
+            kind: GroupableKind::Reasoning,
+            members,
+            ..
+        } if members.iter().any(|member| member.id() == activity_id) => Some(unit.key()),
+        TranscriptUnit::TurnMember(inner) => revealed_unit_key(inner, activity_id),
+        _ => None,
     }
 }

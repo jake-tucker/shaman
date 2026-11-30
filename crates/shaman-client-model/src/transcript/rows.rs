@@ -45,6 +45,17 @@ pub struct TranscriptRow {
     count: usize,
 }
 
+/// The Transcript row and unit keys to scroll to after revealing an Activity's
+/// row (opening whatever Turn Fold and Group hid it).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RevealedActivity {
+    /// The virtual row holding the Activity (its own row, or the Turn Fold /
+    /// later FoldRun row that disclosed it).
+    pub row_key: RowKey,
+    /// The Activity's own unit key inside that row.
+    pub unit_key: UnitKey,
+}
+
 /// A row's identity across rebuilds.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RowKey {

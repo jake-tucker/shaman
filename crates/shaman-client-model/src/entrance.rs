@@ -72,7 +72,7 @@ use crate::{
         CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure,
         Prepared, ProvisionalSession,
     },
-    transcript::FoldStep,
+    transcript::{FoldStep, RevealedActivity},
     view::{PressedUnit, Unfolding},
 };
 
@@ -326,6 +326,13 @@ pub enum ReaderAct {
     },
     /// Open the Diff Sheet on `0` in the open Session.
     OpenDiffSheet(ActivityId),
+    /// Open the Diff Sheet from an entry in the Changes Section on the latest
+    /// made File Change for `0`, with that file's history as the side list.
+    OpenFileDiffSheet(PathBuf),
+    /// Reveal `0` in the open Session's Transcript: close any open Diff Sheet,
+    /// open whatever Turn Fold and Group hide the Activity's row, and report
+    /// the row and unit keys to scroll to.
+    RevealActivity(ActivityId),
     /// Shut the Diff Sheet.
     CloseDiffSheet,
     /// Step the open Diff Sheet's side-list selection by `0` (negative up,
@@ -611,6 +618,9 @@ pub struct Applied {
     /// top-level Session) and standing Notifications withdrawn by this event.
     /// The TUI ignores these.
     pub notifications: Vec<NotificationChange>,
+    /// The Transcript row and unit keys to scroll to after
+    /// [`ReaderAct::RevealActivity`].
+    pub revealed_activity: Option<RevealedActivity>,
 }
 
 /// What an event that may end the open Session came to: the Session it
@@ -1191,6 +1201,18 @@ impl ClientModel {
                 file_change_diffs: self.open_diff_sheet(activity_id).into_iter().collect(),
                 ..Applied::default()
             },
+            ReaderAct::OpenFileDiffSheet(path) => Applied {
+                file_change_diffs: self.open_file_diff_sheet(path).into_iter().collect(),
+                ..Applied::default()
+            },
+            ReaderAct::RevealActivity(activity_id) => {
+                let revealed_activity = self.reveal_activity(activity_id);
+                self.keys.focus_surface(FocusedSurface::Main);
+                Applied {
+                    revealed_activity,
+                    ..Applied::default()
+                }
+            }
             ReaderAct::CloseDiffSheet => {
                 self.close_diff_sheet();
                 self.keys.focus_surface(FocusedSurface::Main);

@@ -2,15 +2,18 @@
 //! on-demand fetching, invalidation when an Activity's diffs move, and
 //! automatic loading when an Unreachable Remote answers again.
 
+use std::path::{Path, PathBuf};
+
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, FileChangeDiffs, Outlook, SessionReference,
 };
 
 use super::ClientModel;
 use crate::{
+    changes::{ChangedFile, ChangesReading, FileChangeHistoryEntry, derive_changed_files},
     file_diffs::{
-        DiffLayout, DiffSheet, FileChangeDiffFailure, FileChangeDiffReading, FileChangeDiffRequest,
-        activity_can_open_diff, summary_has_too_large, turn_side_list,
+        DiffLayout, DiffSheet, DiffSheetSource, FileChangeDiffFailure, FileChangeDiffReading,
+        FileChangeDiffRequest, activity_can_open_diff, summary_has_too_large, turn_side_list,
     },
     transcript::FoldStep,
 };
@@ -83,6 +86,38 @@ impl ClientModel {
         )
     }
 
+    /// What the Diff Sheet draws for one specific file (`target_path`) inside
+    /// `activity`, when opened from the Changes Section.
+    pub fn file_change_diff_reading_for_file<'a>(
+        &'a self,
+        activity: &'a Activity,
+        target_path: &Path,
+    ) -> FileChangeDiffReading<'a> {
+        let allow_active = self.is_gated_by_live_approval(activity.id());
+        self.file_diffs.reading_for_file(
+            activity,
+            target_path,
+            self.open_session_unreachable_remote(),
+            allow_active,
+        )
+    }
+
+    /// The open Session's changed files, derived from its Transcript:
+    /// `ChangesReading::AwaitingTranscript` while a Session is opening and has
+    /// no snapshot yet, and `ChangesReading::Ready` otherwise (empty on the
+    /// Landing, beside a Provisional Session, or when nothing has changed).
+    pub fn changed_files(&self) -> ChangesReading {
+        if self.open.route().is_none() {
+            return ChangesReading::Ready(Vec::new());
+        }
+        let Some(snapshot) = self.open.snapshot() else {
+            return ChangesReading::AwaitingTranscript;
+        };
+        ChangesReading::Ready(derive_changed_files(snapshot, |activity_id| {
+            self.file_diffs.answered_empty(activity_id)
+        }))
+    }
+
     /// Monotonic version of the cached diff state for `activity_id` in the open
     /// Session, bumping whenever its fetched diff, failure, or revision changes.
     pub fn file_change_diff_version(&self, activity_id: ActivityId) -> u64 {
@@ -94,14 +129,62 @@ impl ClientModel {
         self.diff_sheet.as_ref()
     }
 
-    /// The Activities listed in the open Diff Sheet's side list: the work
-    /// Activities of its Turn, in Transcript order. Empty when the sheet is
-    /// shut or its Session is not hydrated.
+    /// The Activities listed in the open Diff Sheet's side list: the Turn's
+    /// work Activities in Transcript order when opened from a Transcript row,
+    /// or the file's made File Changes newest first when opened from the
+    /// Changes Section. Empty when the sheet is shut or its Session is not
+    /// hydrated.
     pub fn diff_sheet_side_list(&self) -> Vec<&Activity> {
         let (Some(sheet), Some(snapshot)) = (&self.diff_sheet, self.open.snapshot()) else {
             return Vec::new();
         };
-        turn_side_list(snapshot, sheet.turn_id)
+        match &sheet.source {
+            DiffSheetSource::Turn(turn_id) => turn_side_list(snapshot, *turn_id),
+            DiffSheetSource::File(path) => {
+                let Some(entry) = self
+                    .changed_files()
+                    .entries()
+                    .iter()
+                    .find(|file| file.path == *path)
+                    .cloned()
+                else {
+                    return Vec::new();
+                };
+                entry
+                    .history
+                    .iter()
+                    .filter_map(|item| {
+                        snapshot
+                            .activities
+                            .iter()
+                            .find(|activity| activity.id() == item.activity_id)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The [`ChangedFile`] entry whose history the open Diff Sheet is showing,
+    /// or `None` when the sheet is shut or was opened from a Transcript row.
+    pub fn diff_sheet_file_entry(&self) -> Option<ChangedFile> {
+        let sheet = self.diff_sheet.as_ref()?;
+        let path = sheet.file_path()?;
+        self.changed_files()
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .cloned()
+    }
+
+    /// The selected history entry when the Diff Sheet is showing a file's
+    /// history from the Changes Section.
+    pub fn diff_sheet_selected_history_entry(&self) -> Option<FileChangeHistoryEntry> {
+        let sheet = self.diff_sheet.as_ref()?;
+        let entry = self.diff_sheet_file_entry()?;
+        entry
+            .history
+            .into_iter()
+            .find(|item| item.activity_id == sheet.selected)
     }
 
     /// The Activity currently selected in the open Diff Sheet.
@@ -166,11 +249,34 @@ impl ClientModel {
             .find(|activity| activity.id() == activity_id)
             .and_then(Activity::turn_id)?;
         self.diff_sheet = Some(DiffSheet {
-            turn_id,
+            source: DiffSheetSource::Turn(turn_id),
             selected: activity_id,
             layout: self.diff_sheet_layout,
         });
         self.request_file_change_diffs(activity_id, false)
+    }
+
+    /// Opens the Diff Sheet from an entry in the Changes Section on `path`'s
+    /// latest made File Change, with the file's history as its side list.
+    /// Does nothing when none of the file's made File Changes has a showable
+    /// diff.
+    pub(crate) fn open_file_diff_sheet(&mut self, path: PathBuf) -> Option<FileChangeDiffRequest> {
+        let entry = self
+            .changed_files()
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)?
+            .clone();
+        if !entry.can_open || entry.history.is_empty() {
+            return None;
+        }
+        let latest = entry.latest_activity_id();
+        self.diff_sheet = Some(DiffSheet {
+            source: DiffSheetSource::File(entry.path),
+            selected: latest,
+            layout: self.diff_sheet_layout,
+        });
+        self.request_file_change_diffs(latest, false)
     }
 
     /// Shuts the Diff Sheet.
@@ -270,10 +376,14 @@ impl ClientModel {
     }
 
     /// Reconciles cached File Change diffs against the open Session's latest
-    /// snapshot: drops any whose summary revision moved, and requests diffs
-    /// for every File Change that is currently displayed (open in place,
-    /// selected in the Diff Sheet, or gated by the open Approval).
+    /// snapshot: drops any whose summary revision moved, keeps an open Diff
+    /// Sheet following renames, and requests diffs for every File Change that
+    /// is currently displayed (open in place, selected in the Diff Sheet, or
+    /// gated by the open Approval).
     pub(crate) fn reconcile_file_change_diffs(&mut self) -> Vec<FileChangeDiffRequest> {
+        if self.diff_sheet.is_some() {
+            self.reconcile_diff_sheet_selection();
+        }
         let (Some(session), Some(snapshot)) = (self.open.reference(), self.open.snapshot()) else {
             return Vec::new();
         };
@@ -341,25 +451,59 @@ impl ClientModel {
     }
 
     /// Keeps the open Diff Sheet's selected Activity valid after a fresh
-    /// snapshot hydrates the same Session (for example on reattach): falls
-    /// back to the first Activity in the Turn's side list, or closes the sheet
-    /// if the Turn holds no work Activities.
+    /// snapshot hydrates or updates the same Session: follows a renamed file in
+    /// file-history mode, falls back to the first Activity in the side list, or
+    /// closes the sheet if the side list is empty.
     pub(crate) fn reconcile_diff_sheet_selection(&mut self) {
-        let Some(selected) = self.diff_sheet.as_ref().map(|sheet| sheet.selected) else {
+        let Some(sheet) = self.diff_sheet.clone() else {
             return;
         };
+        if let DiffSheetSource::File(path) = &sheet.source {
+            let files = self.changed_files();
+            let matched = files
+                .entries()
+                .iter()
+                .find(|entry| entry.path == *path)
+                .or_else(|| {
+                    files.entries().iter().find(|entry| {
+                        entry
+                            .history
+                            .iter()
+                            .any(|item| item.activity_id == sheet.selected)
+                    })
+                });
+            match matched {
+                Some(entry) if !entry.history.is_empty() => {
+                    let selected = if entry
+                        .history
+                        .iter()
+                        .any(|item| item.activity_id == sheet.selected)
+                    {
+                        sheet.selected
+                    } else {
+                        entry.latest_activity_id()
+                    };
+                    if let Some(current) = self.diff_sheet.as_mut() {
+                        current.source = DiffSheetSource::File(entry.path.clone());
+                        current.selected = selected;
+                    }
+                }
+                _ => self.diff_sheet = None,
+            }
+            return;
+        }
         let ids: Vec<ActivityId> = self
             .diff_sheet_side_list()
             .into_iter()
             .map(Activity::id)
             .collect();
-        if ids.contains(&selected) {
+        if ids.contains(&sheet.selected) {
             return;
         }
         match ids.first().copied() {
             Some(first) => {
-                if let Some(sheet) = self.diff_sheet.as_mut() {
-                    sheet.selected = first;
+                if let Some(current) = self.diff_sheet.as_mut() {
+                    current.selected = first;
                 }
             }
             None => self.diff_sheet = None,

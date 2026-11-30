@@ -1050,3 +1050,348 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
         }]
     );
 }
+
+#[test]
+fn changed_files_reading_is_ready_empty_on_landing_awaiting_while_opening_and_derived_once_hydrated()
+ {
+    use crate::changes::ChangesReading;
+
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    assert_eq!(model.changed_files(), ChangesReading::Ready(Vec::new()));
+
+    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_ref.clone(),
+            now(),
+        )))
+        .unwrap();
+    assert_eq!(model.changed_files(), ChangesReading::AwaitingTranscript);
+
+    let turn_id = TurnId::new();
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/lib.rs",
+        Some(kept_summary("src/lib.rs", 1)),
+    );
+    let mut snapshot = make_snapshot(vec![edit], turn_id);
+    snapshot.session.id = session_ref.session_id;
+    snapshot.turns[0].status = TurnStatus::Completed;
+    snapshot.turns[0].settled_at = Some(SessionTimestamp(5_000));
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: now(),
+        })
+        .unwrap();
+
+    let ChangesReading::Ready(files) = model.changed_files() else {
+        panic!("expected ready reading");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_name, "lib.rs");
+    assert!(files[0].can_open);
+}
+
+#[test]
+fn file_history_diff_sheet_opens_steps_filters_multi_file_changes_and_follows_rename() {
+    use std::path::Path;
+
+    use crate::file_diffs::DiffSheetSource;
+
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let t1 = TurnId::new();
+    let t2 = TurnId::new();
+    let mut snapshot = make_snapshot(Vec::new(), t1);
+    snapshot.session.id = session_ref.session_id;
+    snapshot.turns[0].status = TurnStatus::Completed;
+    snapshot.turns[0].started_at = Some(SessionTimestamp(1_000));
+    snapshot.turns[0].settled_at = Some(SessionTimestamp(2_000));
+    snapshot.turns.push(Turn {
+        id: t2,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: TurnStatus::Completed,
+        started_at: Some(SessionTimestamp(3_000)),
+        settled_at: Some(SessionTimestamp(4_000)),
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    });
+
+    let a_path = workspace().join("src/a.rs");
+    let b_path = workspace().join("src/b.rs");
+    let other_path = workspace().join("src/other.rs");
+    let plain_path = workspace().join("src/plain.rs");
+
+    let first_id = ActivityId::new();
+    snapshot.activities.push(Activity::FileChange {
+        id: first_id,
+        turn_id: t1,
+        status: ActivityStatus::Completed,
+        changes: vec![
+            FileChange::Add {
+                path: a_path.clone(),
+            },
+            FileChange::Update {
+                path: other_path.clone(),
+                moved_to: None,
+            },
+        ],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![
+                FileDiffSummary::kept(a_path.clone(), 10, 0),
+                FileDiffSummary::kept(other_path.clone(), 1, 1),
+            ],
+        }),
+    });
+    snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: first_id,
+    });
+
+    let second_id = ActivityId::new();
+    snapshot.activities.push(Activity::FileChange {
+        id: second_id,
+        turn_id: t2,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: a_path.clone(),
+            moved_to: None,
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::not_kept_because(
+                a_path.clone(),
+                400,
+                50,
+                DiffNotKept::TooLarge,
+            )],
+        }),
+    });
+    snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: second_id,
+    });
+
+    let plain = file_change(t2, ActivityStatus::Completed, "src/plain.rs", None);
+    let plain_id = plain.id();
+    snapshot.activities.push(plain);
+    snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: plain_id,
+    });
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_ref.clone(),
+            now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot.clone()),
+            moment: now(),
+        })
+        .unwrap();
+
+    // Non-openable entry refuses to open the sheet.
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::OpenFileDiffSheet(
+            plain_path,
+        )))
+        .unwrap()
+        .file_change_diffs;
+    assert!(asks.is_empty());
+    assert!(model.diff_sheet().is_none());
+
+    // Opening src/a.rs opens on its latest File Change (second_id, TooLarge), with history newest first.
+    let asks = model
+        .apply(ClientEvent::Reader(ReaderAct::OpenFileDiffSheet(
+            a_path.clone(),
+        )))
+        .unwrap()
+        .file_change_diffs;
+    assert!(asks.is_empty(), "TooLarge needs no fetch");
+    assert_eq!(
+        model.diff_sheet().map(|s| (&s.source, s.selected)),
+        Some((&DiffSheetSource::File(a_path.clone()), second_id))
+    );
+    assert_eq!(
+        model
+            .diff_sheet_side_list()
+            .into_iter()
+            .map(Activity::id)
+            .collect::<Vec<_>>(),
+        [second_id, first_id]
+    );
+    assert!(matches!(
+        model.file_change_diff_reading_for_file(
+            model.diff_sheet_selected().unwrap(),
+            Path::new(&a_path)
+        ),
+        FileChangeDiffReading::Ready(slots) if matches!(slots.as_slice(), [FileDiffSlot::TooLarge { .. }])
+    ));
+
+    // Stepping down moves to the earlier File Change (first_id) and requests its diffs.
+    let step_asks = model
+        .apply(ClientEvent::Reader(ReaderAct::StepDiffSheet(1)))
+        .unwrap()
+        .file_change_diffs;
+    assert_eq!(step_asks.len(), 1);
+    assert_eq!(step_asks[0].activity_id, first_id);
+
+    // Deliver both files of first_id; reading_for_file returns ONLY src/a.rs.
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session_ref,
+            activity_id: first_id,
+            revision: 1,
+            result: Ok(FileChangeDiffs {
+                revision: 1,
+                files: vec![
+                    FileDiff {
+                        path: a_path.clone(),
+                        patch: "--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+hi\n".to_owned(),
+                    },
+                    FileDiff {
+                        path: other_path,
+                        patch: "--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-x\n+y\n"
+                            .to_owned(),
+                    },
+                ],
+            }),
+        })
+        .unwrap();
+    let reading =
+        model.file_change_diff_reading_for_file(model.diff_sheet_selected().unwrap(), &a_path);
+    let FileChangeDiffReading::Ready(slots) = reading else {
+        panic!("expected Ready, got {reading:?}");
+    };
+    assert_eq!(slots.len(), 1);
+    assert!(matches!(
+        &slots[0],
+        FileDiffSlot::Kept { summary, .. } if summary.path() == a_path.as_path()
+    ));
+
+    // A later rename of src/a.rs -> src/b.rs keeps the open sheet attached to the renamed file.
+    let rename_id = ActivityId::new();
+    snapshot.revision = SessionRevision(2);
+    snapshot.activities.push(Activity::FileChange {
+        id: rename_id,
+        turn_id: t2,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: a_path.clone(),
+            moved_to: Some(b_path.clone()),
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::kept(a_path, 0, 0)],
+        }),
+    });
+    snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: rename_id,
+    });
+    model
+        .apply(ClientEvent::Session {
+            event: SessionEvent::Snapshot(Box::new(snapshot)),
+            moment: now(),
+        })
+        .unwrap();
+    assert_eq!(
+        model.diff_sheet().map(|s| (&s.source, s.selected)),
+        Some((&DiffSheetSource::File(b_path), first_id))
+    );
+}
+
+#[test]
+fn reveal_activity_closes_diff_sheet_and_opens_hiding_turn_fold_and_group() {
+    use crate::transcript::{RowKey, TranscriptUnit, UnitKey};
+
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let turn_id = TurnId::new();
+    // Adjacent Command + FileChange in a settled Turn -> hidden behind BOTH Turn Fold AND collapsed Work Group!
+    let cmd_id = ActivityId::new();
+    let cmd = Activity::Command {
+        id: cmd_id,
+        turn_id,
+        status: ActivityStatus::Completed,
+        command: "cargo check".to_owned(),
+        cwd: None,
+        output: "ok".to_owned(),
+        output_truncated: false,
+        exit_status: Some(0),
+        read: None,
+    };
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/lib.rs",
+        Some(kept_summary("src/lib.rs", 1)),
+    );
+    let edit_id = edit.id();
+    let mut snapshot = make_snapshot(vec![cmd, edit], turn_id);
+    snapshot.session.id = session_ref.session_id;
+    snapshot.turns[0].status = TurnStatus::Completed;
+    snapshot.turns[0].settled_at = Some(SessionTimestamp(5_000));
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_ref,
+            now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: now(),
+        })
+        .unwrap();
+
+    // Open the Diff Sheet first.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenFileDiffSheet(
+            workspace().join("src/lib.rs"),
+        )))
+        .unwrap();
+    assert!(model.diff_sheet().is_some());
+
+    // Before reveal: Turn Fold is shut, so edit_id does not appear in any Transcript row.
+    let visible_before = model.transcript_rows().unwrap().len();
+    assert_eq!(visible_before, 1, "only the shut Turn Fold marker row");
+
+    // Reveal opens BOTH the Turn Fold AND the Work Group, closes the sheet, and reports keys.
+    let applied = model
+        .apply(ClientEvent::Reader(ReaderAct::RevealActivity(edit_id)))
+        .unwrap();
+    assert!(
+        model.diff_sheet().is_none(),
+        "RevealActivity closes the sheet"
+    );
+    let revealed = applied.revealed_activity.expect("revealed row keys");
+    assert_eq!(revealed.row_key, RowKey::Unit(UnitKey::TurnFold(turn_id)));
+    assert_eq!(revealed.unit_key, UnitKey::Activity(edit_id));
+
+    // Verify edit_id is now present as a GroupMember inside the disclosed Turn Fold row!
+    let has_edit = model
+        .read_transcript_row(0, |units| {
+            units.iter().any(|unit| {
+                matches!(
+                    unit,
+                    TranscriptUnit::TurnMember(inner)
+                        if matches!(inner.as_ref(), TranscriptUnit::GroupMember(a) if a.id() == edit_id)
+                )
+            })
+        })
+        .unwrap_or(false);
+    assert!(
+        has_edit,
+        "Turn Fold and Work Group both opened to disclose edit_id"
+    );
+}
