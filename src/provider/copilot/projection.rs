@@ -5023,6 +5023,8 @@ fn decode<T: serde::de::DeserializeOwned>(event: &SessionEvent) -> Result<T, Pro
 }
 
 #[cfg(test)]
+mod file_change_diff_tests;
+#[cfg(test)]
 mod tool_call_picture_tests;
 
 #[cfg(test)]

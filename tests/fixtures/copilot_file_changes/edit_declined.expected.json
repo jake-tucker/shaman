@@ -1,0 +1,29 @@
+{
+  "toolu_013SsytRP2Zfgf2sydjYt7hg": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,5 +1,5 @@\n # notes\n-colour = red\n+colour = blue\n size = 1\n shape = square\n weight = heavy\n"
+          }
+        ]
+      }
+    ],
+    "settled": "failed",
+    "reported": null
+  }
+}

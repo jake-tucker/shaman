@@ -1,0 +1,338 @@
+{
+  "toolu_013SsytRP2Zfgf2sydjYt7hg": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,5 +1,5 @@\n # notes\n-colour = red\n+colour = blue\n size = 1\n shape = square\n weight = heavy\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,5 +1,5 @@\n # notes\n-colour = red\n+colour = blue\n size = 1\n shape = square\n weight = heavy\n"
+        }
+      ]
+    }
+  },
+  "toolu_016EaCqd9QiTW1JKY2YrT5kD": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/created.txt",
+            "kept": true,
+            "added": 3,
+            "removed": 0
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/created.txt",
+            "patch": "--- /dev/null\n+++ b/{workspace}/work/created.txt\n@@ -1,0 +1,3 @@\n+alpha\n+beta\n+gamma\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/created.txt",
+          "kept": true,
+          "added": 3,
+          "removed": 0
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/created.txt",
+          "patch": "--- /dev/null\n+++ b/{workspace}/work/created.txt\n@@ -1,0 +1,3 @@\n+alpha\n+beta\n+gamma\n"
+        }
+      ]
+    }
+  },
+  "toolu_016Gd7Z5spYuuue4aVg3hXdV": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,6 +1,6 @@\n # notes\n colour = blue\n-size = 1\n+size = 2\n shape = square\n weight = heavy\n last = line\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,6 +1,6 @@\n # notes\n colour = blue\n-size = 1\n+size = 2\n shape = square\n weight = heavy\n last = line\n"
+        }
+      ]
+    }
+  },
+  "toolu_018M6Y64cYDrT6tPJpPAKyMZ": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/notes.txt",
+            "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,7 +1,7 @@\n # notes\n colour = blue\n size = 2\n-shape = square\n+shape = round\n weight = heavy\n last = line\n \n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/notes.txt",
+          "patch": "--- a/{workspace}/work/notes.txt\n+++ b/{workspace}/work/notes.txt\n@@ -1,7 +1,7 @@\n # notes\n colour = blue\n size = 2\n-shape = square\n+shape = round\n weight = heavy\n last = line\n \n"
+        }
+      ]
+    }
+  },
+  "toolu_018SmGoqRzq3ketTkuukZ3a6": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/config.toml",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/config.toml",
+            "patch": "--- a/{workspace}/work/config.toml\n+++ b/{workspace}/work/config.toml\n@@ -1,4 +1,4 @@\n [build]\n-debug = false\n+debug = true\n jobs = 4\n \n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/config.toml",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/config.toml",
+          "patch": "--- a/{workspace}/work/config.toml\n+++ b/{workspace}/work/config.toml\n@@ -1,4 +1,4 @@\n [build]\n-debug = false\n+debug = true\n jobs = 4\n \n"
+        }
+      ]
+    }
+  },
+  "toolu_01TYnC3x88PzxSJTMXxhXic9": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/outside/outside.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 0
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/outside/outside.txt",
+            "patch": "--- /dev/null\n+++ b/{workspace}/outside/outside.txt\n@@ -1,0 +1,1 @@\n+outside\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/outside/outside.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 0
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/outside/outside.txt",
+          "patch": "--- /dev/null\n+++ b/{workspace}/outside/outside.txt\n@@ -1,0 +1,1 @@\n+outside\n"
+        }
+      ]
+    }
+  },
+  "toolu_01UsGDDT6tVpKXRpsyW1EFUJ": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/added.txt",
+            "kept": true,
+            "added": 2,
+            "removed": 0
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/added.txt",
+            "patch": "--- /dev/null\n+++ b/{workspace}/work/added.txt\n@@ -1,0 +1,2 @@\n+one\n+two\n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/added.txt",
+          "kept": true,
+          "added": 2,
+          "removed": 0
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/added.txt",
+          "patch": "--- /dev/null\n+++ b/{workspace}/work/added.txt\n@@ -1,0 +1,2 @@\n+one\n+two\n"
+        }
+      ]
+    }
+  },
+  "toolu_01WT3QKGUCwfTzr3sM1qKa7F": {
+    "events": [
+      "started",
+      "proposed",
+      "settled"
+    ],
+    "proposed": [
+      {
+        "summaries": [
+          {
+            "path": "{workspace}/work/latin1.txt",
+            "kept": true,
+            "added": 1,
+            "removed": 1
+          }
+        ],
+        "diffs": [
+          {
+            "path": "{workspace}/work/latin1.txt",
+            "patch": "--- a/{workspace}/work/latin1.txt\n+++ b/{workspace}/work/latin1.txt\n@@ -1,4 +1,4 @@\n name = caf�\n-value = 2\n+value = 3\n end = yes\n \n"
+          }
+        ]
+      }
+    ],
+    "settled": "completed",
+    "reported": {
+      "summaries": [
+        {
+          "path": "{workspace}/work/latin1.txt",
+          "kept": true,
+          "added": 1,
+          "removed": 1
+        }
+      ],
+      "diffs": [
+        {
+          "path": "{workspace}/work/latin1.txt",
+          "patch": "--- a/{workspace}/work/latin1.txt\n+++ b/{workspace}/work/latin1.txt\n@@ -1,4 +1,4 @@\n name = caf�\n-value = 2\n+value = 3\n end = yes\n \n"
+        }
+      ]
+    }
+  }
+}
