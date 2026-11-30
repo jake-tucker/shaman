@@ -422,7 +422,13 @@ fn write_scripted_claude(bin: &Path) {
 
     std::fs::create_dir_all(bin).expect("make the directory Claude is installed in");
     let claude = bin.join("claude");
-    std::fs::write(&claude, "#!/bin/sh\necho '0.0.1 (Claude Code)'\n").expect("write the CLI");
+    // Consume one request line before answering so the availability probe's stdin write
+    // cannot race process exit with EPIPE and make two identical probes report different errors.
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\nIFS= read -r _\necho '0.0.1 (Claude Code)'\n",
+    )
+    .expect("write the CLI");
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700))
         .expect("make the CLI runnable");
 }

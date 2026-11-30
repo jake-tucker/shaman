@@ -826,7 +826,8 @@ mod disk_image {
     /// Whether `path` is on a disk image, or None where the volume holding it or its description cannot be read.
     pub(super) fn holds(path: &Path) -> Option<bool> {
         let volume = volume(path)?;
-        Some(device_model(&volume)?.trim() == DISK_IMAGE)
+        let model = device_model(&volume)?;
+        Some(model.as_deref().is_some_and(|m| m.trim() == DISK_IMAGE))
     }
 
     /// Where the volume holding `path` is mounted, as the OS says: on a Mac's own disk, a folder at its root such as
@@ -845,7 +846,11 @@ mod disk_image {
     }
 
     /// The device model Disk Arbitration describes the volume mounted at `volume` with.
-    fn device_model(volume: &[u8]) -> Option<String> {
+    ///
+    /// Returns `None` if Disk Arbitration cannot describe the volume at all, `Some(None)` if the volume's
+    /// description omits a device model (as virtual block devices under Apple Virtualization.framework do),
+    /// and `Some(Some(model))` when a model string is present.
+    fn device_model(volume: &[u8]) -> Option<Option<String>> {
         // SAFETY: each call is given what it documents, a null allocator being the default one, and every object
         // created or copied is released by `Owned`. The model is read out of the description while it is held.
         unsafe {
@@ -864,17 +869,17 @@ mod disk_image {
             let description = Owned::new(DADiskCopyDescription(disk.0))?;
             let model = CFDictionaryGetValue(description.0, kDADiskDescriptionDeviceModelKey);
             if model.is_null() || CFGetTypeID(model) != CFStringGetTypeID() {
-                return None;
+                return Some(None);
             }
             let mut buffer = [0 as c_char; 256];
             if CFStringGetCString(model, buffer.as_mut_ptr(), buffer.len() as isize, UTF8) == 0 {
-                return None;
+                return Some(None);
             }
-            Some(
+            Some(Some(
                 CStr::from_ptr(buffer.as_ptr())
                     .to_string_lossy()
                     .into_owned(),
-            )
+            ))
         }
     }
 }

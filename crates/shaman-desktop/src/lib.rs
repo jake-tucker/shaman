@@ -268,7 +268,6 @@ fn resolved(executable: PathBuf) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Platform;
 
     #[test]
     fn a_launch_that_poses_a_scene_opens_its_window_and_starts_nothing() {
@@ -313,6 +312,7 @@ mod tests {
         use std::path::Path;
 
         use super::*;
+        use crate::platform::Platform;
 
         /// An executable file at `path`, its directories made.
         fn executable(path: &Path) {

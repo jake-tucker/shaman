@@ -8115,6 +8115,7 @@ mod tests {
                     path: path.into(),
                     moved_to: None,
                 }],
+                diff_summary: None,
             };
             let mut snapshot = transcript_snapshot(vec![Entry::Activity(activity)]);
             snapshot.session.execution_directory.path = workspace.into();

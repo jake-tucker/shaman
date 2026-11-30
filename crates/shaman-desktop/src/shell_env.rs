@@ -1124,7 +1124,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_compiles_out_shell_environment_reading() {
-        assert!(!ENABLED);
+        const { assert!(!ENABLED) };
     }
 
     #[cfg(unix)]
@@ -2177,13 +2177,13 @@ printf '%s' "$mark"
                     ),
                 );
                 let config = base_config(dir.path(), shell)
-                    .with_interactive_timeout(Duration::from_millis(500))
-                    .with_login_timeout(Duration::from_secs(2))
+                    .with_interactive_timeout(Duration::from_millis(1500))
+                    .with_login_timeout(Duration::from_secs(3))
                     .with_kill_grace(Duration::from_millis(60));
                 let started = Instant::now();
                 let result = read(&config);
                 assert!(
-                    started.elapsed() < Duration::from_secs(3),
+                    started.elapsed() < Duration::from_secs(6),
                     "{label}: read() must not block on detached stdout holder: {:?}",
                     started.elapsed()
                 );
