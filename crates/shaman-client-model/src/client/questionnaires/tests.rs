@@ -13,9 +13,9 @@ use crate::{
     approval::{INTERVENTION_ARMING_DELAY, InterventionId},
     client::ClientModel,
     entrance::{ClientEvent, ClientTransition, ReaderAct},
-    events::ManagedEvent,
+    events::{ManagedEvent, SessionEvent},
     keys::{KeySurface, Moment},
-    questionnaire,
+    questionnaire::{self, QuestionText},
     transcript::{FoldStep, Opening},
 };
 
@@ -397,7 +397,7 @@ fn multi_question_steps_validation_back_and_submit() {
     // Type text then omit optional Q3 -> clears draft to Omitted.
     model
         .apply(ClientEvent::Reader(ReaderAct::QuestionnaireSetText(
-            "temp note".to_owned(),
+            QuestionText::from("temp note"),
         )))
         .unwrap();
     model
@@ -478,7 +478,7 @@ fn freeform_exclusive_and_combined_rules_match_tui() {
     );
     model
         .apply(ClientEvent::Reader(ReaderAct::QuestionnaireSetText(
-            "custom".to_owned(),
+            QuestionText::from("custom"),
         )))
         .unwrap();
     assert!(
@@ -513,7 +513,7 @@ fn freeform_exclusive_and_combined_rules_match_tui() {
         .unwrap();
     model
         .apply(ClientEvent::Reader(ReaderAct::QuestionnaireSetText(
-            "extra context".to_owned(),
+            QuestionText::from("extra context"),
         )))
         .unwrap();
     let applied = model
@@ -584,13 +584,18 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
         })
         .unwrap();
 
-    // Present and stage secret text.
+    // Present and stage secret text; verify ClientEvent/ReaderAct Debug is redacted too.
     model.present_intervention(false, t0);
-    model
-        .apply(ClientEvent::Reader(ReaderAct::QuestionnaireSetText(
-            "super-secret-value".to_owned(),
-        )))
-        .unwrap();
+    let set_text_event = ClientEvent::Reader(ReaderAct::QuestionnaireSetText(QuestionText::new(
+        "super-secret-value",
+    )));
+    let event_debug = format!("{set_text_event:?}");
+    assert!(
+        !event_debug.contains("super-secret-value"),
+        "ReaderAct::QuestionnaireSetText Debug must redact secret text: {event_debug}"
+    );
+    assert!(event_debug.contains("redacted"));
+    model.apply(set_text_event).unwrap();
     // Debug formatting redacts QuestionDraft.
     let debug = format!(
         "{:?}",
@@ -882,4 +887,131 @@ fn transcript_row_text_and_opening_respect_secrets_and_outcomes() {
         questionnaire::author_text(QuestionnaireOutcome::Answered, &author),
         "Answered by sidekick · Helper"
     );
+}
+
+#[test]
+fn unconfirmed_submission_unlocks_on_reconnect_snapshot_and_live_submission_rejected() {
+    let t0 = Instant::now();
+    let turn_id = TurnId::new();
+    let (qid, activity) = questionnaire_activity(
+        turn_id,
+        vec![single_choice_question("env", "Which environment?", true)],
+        QuestionnaireOutcome::Pending,
+        None,
+    );
+    let mut snapshot = make_snapshot(vec![activity], Vec::new(), turn_id, TurnStatus::Active);
+    let (mut model, session) = open_model(snapshot.clone(), t0);
+
+    // Path (a): User submits, both delivery and authoritative read fail (snapshot: None),
+    // then reconnect delivers an authoritative SessionAttached snapshot still Pending.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenQuestionnaire(qid)))
+        .unwrap();
+    model
+        .apply(ClientEvent::Reader(ReaderAct::QuestionnaireToggleChoice(
+            Some(0),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::Reader(ReaderAct::QuestionnaireAdvanceOrSubmit))
+        .unwrap();
+    assert!(model.questionnaire_panel().awaits_confirmation());
+    assert!(model.questionnaire_panel().is_submitting());
+
+    model
+        .apply(ClientEvent::QuestionnaireSubmissionReconciled {
+            session: session.clone(),
+            id: qid,
+            snapshot: None,
+            error: Some(
+                "Submission status is unconfirmed. Reconnect to check before retrying.".to_owned(),
+            ),
+            moment: moment(t0 + Duration::from_secs(1)),
+        })
+        .unwrap();
+    // Still locked until an authoritative snapshot lands.
+    assert!(model.questionnaire_panel().awaits_confirmation());
+
+    snapshot.revision = SessionRevision(2);
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot.clone()),
+            moment: moment(t0 + Duration::from_secs(2)),
+        })
+        .unwrap();
+    assert!(
+        !model.questionnaire_panel().awaits_confirmation(),
+        "authoritative SessionAttached snapshot must unlock Pending Questionnaire"
+    );
+    assert!(!model.questionnaire_panel().is_submitting());
+
+    // Path (b): User retries, authoritative read observes Submitting (stays locked),
+    // then live stream sends ActivityUpdated with SubmissionRejected -> must unlock for retry & Esc.
+    model
+        .apply(ClientEvent::Reader(ReaderAct::QuestionnaireAdvanceOrSubmit))
+        .unwrap();
+    assert!(model.questionnaire_panel().awaits_confirmation());
+
+    snapshot.revision = SessionRevision(3);
+    if let Activity::Questionnaire { outcome, .. } = &mut snapshot.activities[0] {
+        *outcome = QuestionnaireOutcome::Submitting;
+    }
+    model
+        .apply(ClientEvent::QuestionnaireSubmissionReconciled {
+            session,
+            id: qid,
+            snapshot: Some(Box::new(snapshot.clone())),
+            error: None,
+            moment: moment(t0 + Duration::from_secs(3)),
+        })
+        .unwrap();
+    assert!(model.questionnaire_panel().awaits_confirmation());
+    assert!(model.questionnaire_panel().is_submitting());
+
+    snapshot.revision = SessionRevision(4);
+    let rejected_activity = {
+        let mut act = snapshot.activities[0].clone();
+        if let Activity::Questionnaire { outcome, .. } = &mut act {
+            *outcome = QuestionnaireOutcome::SubmissionRejected;
+        }
+        act
+    };
+    let update = shaman_protocol::SessionUpdate {
+        session_id: snapshot.session.id,
+        revision: SessionRevision(4),
+        changes: vec![shaman_protocol::SessionChange::QuestionnaireSettled {
+            activity_id: rejected_activity.id(),
+            outcome: QuestionnaireOutcome::SubmissionRejected,
+            answer: None,
+            author: None,
+            settled_at: None,
+        }],
+    };
+    model
+        .apply(ClientEvent::Session {
+            event: SessionEvent::Updated(update),
+            moment: moment(t0 + Duration::from_secs(4)),
+        })
+        .unwrap();
+    assert!(
+        !model.questionnaire_panel().awaits_confirmation(),
+        "live SubmissionRejected must clear awaiting_confirmation"
+    );
+    assert!(
+        !model.questionnaire_panel().is_submitting(),
+        "live SubmissionRejected must clear submitting"
+    );
+    assert!(
+        model
+            .questionnaire_panel()
+            .active_draft()
+            .unwrap()
+            .submission_rejected()
+    );
+
+    // Esc dismissal now works again (not wedged).
+    model
+        .apply(ClientEvent::Reader(ReaderAct::DismissIntervention))
+        .unwrap();
+    assert!(model.open_questionnaire().is_none());
 }

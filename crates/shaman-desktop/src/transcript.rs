@@ -1025,6 +1025,17 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
     {
         spoken.push(standing.to_owned());
     }
+    // Whoever answered or declined a Questionnaire on the user's behalf is spoken even when the row is folded.
+    if let Activity::Questionnaire {
+        outcome,
+        author: Some(author),
+        ..
+    } = activity
+    {
+        spoken.push(shaman_client_model::questionnaire::author_text(
+            *outcome, author,
+        ));
+    }
     let mut line = row()
         .key(line_key(key))
         .w_full()
@@ -1248,7 +1259,28 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
     } else {
         line_button
     };
-    let drawn = drawn.child(head);
+    let mut drawn = drawn.child(head);
+    // Whoever answered or declined a Questionnaire on the user's behalf is named beneath its row,
+    // folded or not, so its Answer is never mistaken for the user's (matching the TUI).
+    if let Activity::Questionnaire {
+        outcome,
+        author: Some(author),
+        ..
+    } = activity
+    {
+        drawn = drawn.child(
+            el().w_full().min_w(0.0).pl(OPENED_INDENT).child(
+                text(shaman_client_model::questionnaire::author_text(
+                    *outcome, author,
+                ))
+                .key(format!("{key}-author"))
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap()
+                .min_w(0.0),
+            ),
+        );
+    }
     match opened(key, &opening, activity, fold, drawing, window) {
         Some(opened) => drawn.child(opened),
         None => drawn,
@@ -1403,26 +1435,13 @@ fn opened(
         Opening::QuestionnaireDetail => {
             let Activity::Questionnaire {
                 questionnaire,
-                outcome,
                 answer,
-                author,
                 ..
             } = activity
             else {
                 return None;
             };
             let mut detail_block = block().gap(6.0);
-            if let Some(author) = author {
-                detail_block = detail_block.child(
-                    text(shaman_client_model::questionnaire::author_text(
-                        *outcome, author,
-                    ))
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .wrap()
-                    .min_w(0.0),
-                );
-            }
             let entries =
                 shaman_client_model::questionnaire::detail_entries(questionnaire, answer.as_ref());
             let numbered = entries.len() > 1;

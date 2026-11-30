@@ -67,6 +67,7 @@ use crate::{
     keys::{FocusedSurface, Interrupted, Moment, QueuedPromptStep},
     listing::SessionListRequest,
     notifications::NotificationChange,
+    questionnaire::QuestionText,
     session::{AttachFailure, SessionEventTaken, UpdateRefused},
     submission::{
         CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure,
@@ -383,8 +384,9 @@ pub enum ReaderAct {
     /// Toggle/select choice `0` (or the current cursor if `None`) on the
     /// current Question.
     QuestionnaireToggleChoice(Option<usize>),
-    /// Set the freeform written answer text for the current Question.
-    QuestionnaireSetText(String),
+    /// Set the freeform written answer text for the current Question (redacted
+    /// in `Debug` so secret answers never leak into logs or panic output).
+    QuestionnaireSetText(QuestionText),
     /// Omit the current Question when permitted (`⌘O` / `Ctrl+O`).
     QuestionnaireOmit,
     /// Step back to the previous Question (`Shift+Return`).
@@ -744,6 +746,7 @@ impl ClientModel {
                 }
             }
             ClientEvent::Session { event, moment } => {
+                let is_snapshot = matches!(event, SessionEvent::Snapshot(_));
                 let released = self
                     .session_event_releases_claim(&event)
                     .then(|| self.provisional().cloned())
@@ -760,7 +763,11 @@ impl ClientModel {
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
                 let edited_prompt = self.take_edited_prompt();
-                self.reconcile_interventions();
+                if is_snapshot && taken.landed {
+                    self.reconcile_interventions_authoritative();
+                } else {
+                    self.reconcile_interventions();
+                }
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -792,7 +799,7 @@ impl ClientModel {
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
                 let edited_prompt = self.take_edited_prompt();
-                self.reconcile_interventions();
+                self.reconcile_interventions_authoritative();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -992,7 +999,7 @@ impl ClientModel {
                 let taken = self.take_landing(SessionEvent::Snapshot(snapshot))?;
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
-                self.reconcile_interventions();
+                self.reconcile_interventions_authoritative();
                 let transition = self.send_held_interrupt(claim.as_ref());
                 let notifications = self
                     .open()
@@ -1368,7 +1375,7 @@ impl ClientModel {
                 Applied::default()
             }
             ReaderAct::QuestionnaireSetText(text) => {
-                self.questionnaire_set_text(text);
+                self.questionnaire_set_text(text.into_inner());
                 Applied::default()
             }
             ReaderAct::QuestionnaireOmit => {

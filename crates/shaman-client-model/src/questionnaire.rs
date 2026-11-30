@@ -10,6 +10,43 @@ use shaman_protocol::{
 
 use crate::remotes::RemoteRenames;
 
+/// Written freeform text for a [`Question`] whose [`Debug`] formatting is
+/// always redacted so secret answers never appear in logs or diagnostic output.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct QuestionText(String);
+
+impl QuestionText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for QuestionText {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl From<&str> for QuestionText {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for QuestionText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QuestionText(<redacted>)")
+    }
+}
+
 /// Client-local staged draft for a single [`Question`].
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct QuestionDraft {
@@ -288,11 +325,16 @@ impl QuestionnairePanel {
                 continue;
             };
             if let Some(draft) = self.drafts.get_mut(&(session.clone(), questionnaire.id)) {
-                draft.submitting =
-                    draft.awaiting_confirmation || *outcome == QuestionnaireOutcome::Submitting;
-                if outcome.is_answerable() {
-                    draft.submission_rejected =
-                        *outcome == QuestionnaireOutcome::SubmissionRejected;
+                if *outcome == QuestionnaireOutcome::SubmissionRejected {
+                    draft.awaiting_confirmation = false;
+                    draft.submitting = false;
+                    draft.submission_rejected = true;
+                } else {
+                    draft.submitting =
+                        draft.awaiting_confirmation || *outcome == QuestionnaireOutcome::Submitting;
+                    if outcome.is_answerable() {
+                        draft.submission_rejected = false;
+                    }
                 }
             }
         }
@@ -302,6 +344,26 @@ impl QuestionnairePanel {
             .is_some_and(|(owner, id)| owner == session && !is_live_in(snapshot, *id))
         {
             self.visible = None;
+        }
+    }
+
+    /// Reconciles an authoritative Session snapshot (attach or full-snapshot
+    /// landing): any Questionnaire that the authoritative snapshot reports as
+    /// still answerable clears `awaiting_confirmation` and `submitting` so a
+    /// previously unconfirmed submission never wedges after reconnecting.
+    pub fn reconcile_authoritative_snapshot(
+        &mut self,
+        session: &SessionReference,
+        snapshot: &SessionSnapshot,
+    ) {
+        self.reconcile(session, snapshot);
+        for activity in pending(snapshot) {
+            if let Activity::Questionnaire { questionnaire, .. } = activity
+                && let Some(draft) = self.drafts.get_mut(&(session.clone(), questionnaire.id))
+            {
+                draft.awaiting_confirmation = false;
+                draft.submitting = false;
+            }
         }
     }
 

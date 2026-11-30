@@ -12,10 +12,10 @@ use shaman_client_model::keys::KeySurface;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent};
 use shaman_protocol::{
-    Activity, ActivityId, Answer, ApprovalSubject, GroupPosture, Outlook, Question, QuestionAnswer,
-    QuestionChoice, Questionnaire, QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission,
-    Remote, RemoteStatus, SessionReference, SessionRevision, SessionSnapshot, SessionTimestamp,
-    TurnId,
+    Activity, ActivityId, Answer, ApprovalSubject, Author, GroupPosture, Outlook, Question,
+    QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireId, QuestionnaireOutcome,
+    QuestionnaireSubmission, Remote, RemoteStatus, SessionId, SessionReference, SessionRevision,
+    SessionSnapshot, SessionTimestamp, TurnId,
 };
 
 use super::*;
@@ -971,9 +971,169 @@ fn cycling_between_approval_and_questionnaire_preserves_staged_answers() {
     assert!(find(&rt, QUESTIONNAIRE_PANEL_KEY).is_some());
     assert_eq!(rt.state.questionnaire_input.text, "keep me");
 
-    // Dismissing shows the Approval way-back since an Approval is also pending.
+    // Dismissing shows the combined pending-interventions way-back naming the oldest (Approval).
     send_key(&mut rt, Key::Escape, BARE);
     assert!(find(&rt, APPROVAL_WAY_BACK_KEY).is_some());
+    assert!(
+        said_by(&rt, APPROVAL_WAY_BACK_KEY)
+            .as_deref()
+            .is_some_and(|s| s.contains("2 interventions pending")),
+        "mixed way-back should reflect both pending interventions"
+    );
+}
+
+#[test]
+fn mixed_way_back_with_questionnaire_oldest_reports_combined_interventions_and_opens_questionnaire()
+{
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Mixed questionnaire-first");
+    let (turn_id, _) = fixtures::still_working(&mut snapshot);
+    let (qid, _) = fixtures::pending_questionnaire(
+        &mut snapshot,
+        turn_id,
+        vec![freeform_q("note", "Any note?", false, false)],
+    );
+    let (_aid, _) = fixtures::pending_approval(
+        &mut snapshot,
+        turn_id,
+        ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        None,
+    );
+    let (mut rt, _replies, _session) = open_session(&snapshot);
+    rt.frame(0.3);
+
+    // Dismissing when Questionnaire is oldest uses QUESTIONNAIRE_WAY_BACK_KEY with combined wording
+    // and pressing it opens the oldest Intervention (the Questionnaire).
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(find(&rt, APPROVAL_WAY_BACK_KEY).is_none());
+    let way_back_text = said_by(&rt, QUESTIONNAIRE_WAY_BACK_KEY).unwrap_or_default();
+    assert!(
+        way_back_text.contains("2 interventions pending"),
+        "expected combined wording, got: {way_back_text:?}"
+    );
+    press(&mut rt, QUESTIONNAIRE_WAY_BACK_KEY);
+    assert!(find(&rt, QUESTIONNAIRE_PANEL_KEY).is_some());
+    assert_eq!(rt.state.model.questionnaire_panel().id(), Some(qid));
+}
+
+#[test]
+fn arrow_stepping_scrolls_highlighted_choice_into_view_on_long_list() {
+    let many_choices: Vec<QuestionChoice> = (0..18)
+        .map(|i| {
+            choice(
+                &format!("c{i}"),
+                &format!("Choice number {i}"),
+                Some("A detailed description line explaining this choice clearly"),
+                i == 0,
+            )
+        })
+        .collect();
+    let (snapshot, _turn, _qid, _act_id) = snapshot_with_questionnaire(vec![Question {
+        id: "long".to_owned(),
+        title: Some("Long question".to_owned()),
+        text: "Pick one of the many choices below:".to_owned(),
+        choices: many_choices,
+        multiple: false,
+        freeform: false,
+        combine_freeform: false,
+        secret: false,
+        required: true,
+    }]);
+    let (mut rt, _replies, _session) = open_session(&snapshot);
+    rt.frame(0.3);
+
+    // Focus sits on the Questionnaire panel container; step down to choice 15.
+    assert_eq!(focused_key(&rt).as_deref(), Some(QUESTIONNAIRE_PANEL_KEY));
+    let body_rect = element(&rt, QUESTIONNAIRE_BODY_KEY).rect;
+    let body_top = body_rect[1];
+    let body_bottom = body_rect[1] + body_rect[3];
+    let last_before = element(&rt, &choice_key(15)).rect;
+    assert!(
+        last_before[1] >= body_bottom,
+        "choice 15 should start below the scrollable body viewport"
+    );
+
+    for _ in 0..15 {
+        send_key(&mut rt, Key::Down, BARE);
+    }
+    settle_frames(&mut rt);
+
+    let last_after = element(&rt, &choice_key(15)).rect;
+    assert!(
+        last_after[1] >= body_top && last_after[1] + last_after[3] <= body_bottom + 2.0,
+        "choice 15 should scroll into view (body={body_top}..{body_bottom}, choice={}..{})",
+        last_after[1],
+        last_after[1] + last_after[3]
+    );
+}
+
+#[test]
+fn collapsed_sidekick_answered_questionnaire_row_names_author_below_line() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Sidekick answered questionnaire");
+    let (turn_id, _) = fixtures::still_working(&mut snapshot);
+    let sidekick_id = SessionId::new();
+    let act_id = fixtures::act(
+        &mut snapshot,
+        Activity::Questionnaire {
+            id: ActivityId::new(),
+            turn_id,
+            questionnaire: Questionnaire {
+                id: QuestionnaireId::new(),
+                questions: vec![single_choice_q("env", "Which environment?", true)],
+            },
+            outcome: QuestionnaireOutcome::Answered,
+            answer: Some(Answer {
+                questions: vec![QuestionAnswer::Selected {
+                    choices: vec!["staging".to_owned()],
+                }],
+            }),
+            author: Some(Author::Sidekick {
+                session_id: sidekick_id,
+                title: "Release assistant".to_owned(),
+            }),
+            asked_at: Some(SessionTimestamp(2_000)),
+            settled_at: Some(SessionTimestamp(2_100)),
+        },
+    );
+
+    let (mut rt, _replies, _session) = open_session(&snapshot);
+    let unit_key = UnitKey::SidekickAnswer {
+        row: act_id,
+        sidekick: sidekick_id,
+    }
+    .to_string();
+    let author_el_key = format!("{unit_key}-author");
+
+    // Visible while collapsed, and spoken in the accessibility tree.
+    assert!(find(&rt, &opened_key(&unit_key)).is_none());
+    assert_eq!(
+        text_of(&rt, &author_el_key),
+        "Answered by sidekick · Release assistant"
+    );
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Answered by sidekick · Release assistant")
+    );
+
+    // Expanding shows the Question/Answer detail without duplicating the author line.
+    press(&mut rt, &line_key(&unit_key));
+    let opened = opened_key(&unit_key);
+    assert!(find(&rt, &opened).is_some());
+    assert_eq!(
+        text_of(&rt, &author_el_key),
+        "Answered by sidekick · Release assistant"
+    );
+    let detail_text = said_by(&rt, &opened).unwrap_or_default();
+    assert!(detail_text.contains("Which environment?"));
+    assert!(detail_text.contains("Staging"));
+    assert!(!detail_text.contains("Answered by sidekick"));
 }
 
 #[test]

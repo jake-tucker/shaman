@@ -224,80 +224,85 @@ fn line(window: &Window, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    if !window.model.has_open_intervention() {
-        let pending_approvals = window.model.pending_approval_count();
-        let pending_questionnaires = window.model.pending_questionnaire_count();
-        if pending_approvals > 0 {
-            let prompt = way_back_text(pending_approvals, window.platform);
-            let label = way_back_label(pending_approvals, window.platform);
-            let way_back = kit
-                .interactive(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .px(6.0)
-                        .py(4.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(kit.radius.sm)
-                        .child(crate::icons::glyph(
-                            shaman_icons::activity::APPROVAL,
-                            12.0,
-                            theme::role(kit, shaman_client_model::status::StatusRole::Warning),
-                        ))
-                        .child(
-                            text(prompt)
-                                .font(kit.ty.small_medium)
-                                .color(kit.c.text_base)
-                                .wrap()
-                                .min_w(0.0),
-                        ),
-                )
-                .key(APPROVAL_WAY_BACK_KEY)
-                .role("button")
-                .label(label)
-                .on_press(|window: &mut Window| {
-                    window.open_or_cycle_intervention();
-                });
-            region = region.child(way_back);
-        } else if pending_questionnaires > 0 {
-            let prompt =
-                crate::questionnaire::way_back_text(pending_questionnaires, window.platform);
-            let label =
-                crate::questionnaire::way_back_label(pending_questionnaires, window.platform);
-            let way_back = kit
-                .interactive(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .px(6.0)
-                        .py(4.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(kit.radius.sm)
-                        .child(crate::icons::glyph(
-                            shaman_icons::activity::QUESTIONNAIRE,
-                            12.0,
-                            theme::role(kit, shaman_client_model::status::StatusRole::Warning),
-                        ))
-                        .child(
-                            text(prompt)
-                                .font(kit.ty.small_medium)
-                                .color(kit.c.text_base)
-                                .wrap()
-                                .min_w(0.0),
-                        ),
-                )
-                .key(crate::questionnaire::QUESTIONNAIRE_WAY_BACK_KEY)
-                .role("button")
-                .label(label)
-                .on_press(|window: &mut Window| {
-                    window.open_or_cycle_intervention();
-                });
-            region = region.child(way_back);
-        }
+    if !window.model.has_open_intervention()
+        && let Some((key, glyph, prompt, label)) = intervention_way_back(window)
+    {
+        let way_back = kit
+            .interactive(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(kit.radius.sm)
+                    .child(crate::icons::glyph(
+                        glyph,
+                        12.0,
+                        theme::role(kit, shaman_client_model::status::StatusRole::Warning),
+                    ))
+                    .child(
+                        text(prompt)
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .min_w(0.0),
+                    ),
+            )
+            .key(key)
+            .role("button")
+            .label(label)
+            .on_press(|window: &mut Window| {
+                window.open_or_cycle_intervention();
+            });
+        region = region.child(way_back);
     }
     region
+}
+
+/// Key, icon glyph, visible wording, and accessible label for the composer line's dismissed-Intervention way back.
+/// When both Approvals and Questionnaires are pending, reports the combined count and matches the oldest Intervention
+/// that `⌘I` / `Ctrl+I` (or pressing the way back) will open first.
+fn intervention_way_back(window: &Window) -> Option<(&'static str, char, String, String)> {
+    let pending = window.model.pending_interventions();
+    let oldest = *pending.first()?;
+    let approvals = window.model.pending_approval_count();
+    let questionnaires = window.model.pending_questionnaire_count();
+    let platform = window.platform;
+    Some(match (approvals, questionnaires) {
+        (a, 0) => (
+            APPROVAL_WAY_BACK_KEY,
+            shaman_icons::activity::APPROVAL,
+            way_back_text(a, platform),
+            way_back_label(a, platform),
+        ),
+        (0, q) => (
+            crate::questionnaire::QUESTIONNAIRE_WAY_BACK_KEY,
+            shaman_icons::activity::QUESTIONNAIRE,
+            crate::questionnaire::way_back_text(q, platform),
+            crate::questionnaire::way_back_label(q, platform),
+        ),
+        (a, q) => {
+            let total = a + q;
+            let chord = crate::approval::intervention_chord_label(platform);
+            let (key, glyph) = match oldest {
+                shaman_client_model::approval::InterventionId::Approval(_) => {
+                    (APPROVAL_WAY_BACK_KEY, shaman_icons::activity::APPROVAL)
+                }
+                shaman_client_model::approval::InterventionId::Questionnaire(_) => (
+                    crate::questionnaire::QUESTIONNAIRE_WAY_BACK_KEY,
+                    shaman_icons::activity::QUESTIONNAIRE,
+                ),
+            };
+            (
+                key,
+                glyph,
+                format!("{total} interventions pending · Press {chord} to open"),
+                format!("Open pending interventions ({chord})"),
+            )
+        }
+    })
 }
 
 /// The one reading under the composer's field (spec E7): the Provider's glyph, the Model and its Model Options,

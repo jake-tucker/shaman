@@ -590,16 +590,18 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .active_draft()
             .and_then(|draft| draft.current_question().map(|q| q.cursor()))
         {
+            let target_key = choice_key(cursor);
+            tx.scroll_into_view_in(QUESTIONNAIRE_BODY_KEY, target_key.clone());
             if window.questionnaire_input.focused
                 || tx.focused() == Some(QUESTIONNAIRE_FREEFORM_KEY)
             {
                 window.questionnaire_input.focused = false;
-                tx.focus_when_shown(choice_key(cursor), false);
+                tx.focus_when_shown(target_key, false);
             } else if tx
                 .focused()
                 .is_some_and(|key| key.starts_with("questionnaire-choice-"))
             {
-                tx.focus_when_shown(choice_key(cursor), false);
+                tx.focus_when_shown(target_key, false);
             }
         }
         return true;
@@ -752,7 +754,7 @@ impl Window {
             self.sync_questionnaire_input();
             return;
         }
-        let text = self.questionnaire_input.text.clone();
+        let text = questionnaire::QuestionText::new(self.questionnaire_input.text.clone());
         let applied = self.apply(ClientEvent::Reader(ReaderAct::QuestionnaireSetText(text)));
         self.reply(owed::owed(applied));
     }

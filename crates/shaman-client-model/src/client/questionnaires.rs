@@ -121,14 +121,22 @@ impl ClientModel {
     /// Interventions against the open Session's current state.
     pub(crate) fn reconcile_interventions(&mut self) {
         self.reconcile_approvals();
-        self.reconcile_questionnaires();
+        self.reconcile_questionnaires(false);
+    }
+
+    /// Reconciles both panels against an authoritative full snapshot (attach or
+    /// authoritative snapshot landing), unlocking any Questionnaire submission
+    /// whose authoritative outcome is still answerable.
+    pub(crate) fn reconcile_interventions_authoritative(&mut self) {
+        self.reconcile_approvals();
+        self.reconcile_questionnaires(true);
     }
 
     /// Reconciles the Questionnaire panel against the open Session's current
     /// state. When the Origin is Unreachable, hides the panel while keeping
     /// staged drafts so the Questionnaire retakes the composer's place intact
     /// once the Remote answers again (spec E14).
-    pub(crate) fn reconcile_questionnaires(&mut self) {
+    pub(crate) fn reconcile_questionnaires(&mut self, authoritative: bool) {
         if self.interventions_are_held() {
             self.questionnaires.hide();
             self.intervention_armed_until = None;
@@ -143,7 +151,12 @@ impl ClientModel {
             return;
         };
         let snapshot = snapshot.clone();
-        self.questionnaires.reconcile(&owner, &snapshot);
+        if authoritative {
+            self.questionnaires
+                .reconcile_authoritative_snapshot(&owner, &snapshot);
+        } else {
+            self.questionnaires.reconcile(&owner, &snapshot);
+        }
         if !self.has_open_intervention() {
             self.intervention_armed_until = None;
         }
@@ -319,16 +332,7 @@ impl ClientModel {
             {
                 self.questionnaires
                     .reconcile_submission(&session, id, &current);
-                let confirmed = current.activities.iter().any(|activity| {
-                    matches!(
-                        activity,
-                        Activity::Questionnaire {
-                            questionnaire,
-                            outcome: QuestionnaireOutcome::Answered | QuestionnaireOutcome::Declined,
-                            ..
-                        } if questionnaire.id == id
-                    )
-                });
+                let confirmed = is_confirmed_in(&current, id);
                 self.set_composer_line(if confirmed { None } else { error });
                 self.reconcile_interventions();
                 return Ok(diffs);
@@ -349,18 +353,10 @@ impl ClientModel {
             }
         }
         if self.open.reference() == Some(&session) {
-            let confirmed = self.open.snapshot().is_some_and(|current| {
-                current.activities.iter().any(|activity| {
-                    matches!(
-                        activity,
-                        Activity::Questionnaire {
-                            questionnaire,
-                            outcome: QuestionnaireOutcome::Answered | QuestionnaireOutcome::Declined,
-                            ..
-                        } if questionnaire.id == id
-                    )
-                })
-            });
+            let confirmed = self
+                .open
+                .snapshot()
+                .is_some_and(|current| is_confirmed_in(current, id));
             self.set_composer_line(if confirmed { None } else { error });
         }
         self.reconcile_interventions();
@@ -373,6 +369,19 @@ impl ClientModel {
             _ => None,
         }
     }
+}
+
+fn is_confirmed_in(snapshot: &SessionSnapshot, id: QuestionnaireId) -> bool {
+    snapshot.activities.iter().any(|activity| {
+        matches!(
+            activity,
+            Activity::Questionnaire {
+                questionnaire,
+                outcome: QuestionnaireOutcome::Answered | QuestionnaireOutcome::Declined,
+                ..
+            } if questionnaire.id == id
+        )
+    })
 }
 
 pub(crate) fn find_questionnaire(
