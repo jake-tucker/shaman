@@ -1191,13 +1191,29 @@ impl ClientModel {
         &mut self,
         snapshot: SettingsSnapshot,
     ) -> (Vec<SettingsDiagnostic>, Vec<NotificationChange>) {
-        // Session views already open keep the posture they opened at: a
-        // default is what a view starts from, not something that reaches back
-        // and moves what the reader is looking at. An Active Command no longer
-        // grows by itself, though, once the Setting that grew it is off.
+        // A change to `transcript.defaultFoldPosture` or `transcript.groups`
+        // refolds every Session view this Client holds at once, the open
+        // Transcript included, giving up the manual folds the reader had made
+        // on that axis. Unchanged fold Settings leave those folds intact. An
+        // Active Command also stops growing by itself once the Setting that
+        // grew it is off.
+        let previous_fold_posture = self.settings.transcript.default_fold_posture;
+        let previous_groups = self.settings.transcript.groups;
         self.settings = snapshot.settings;
         self.settings_received = true;
         self.pinned_settings = snapshot.pinned.into_keys().collect();
+        if self.settings.transcript.default_fold_posture != previous_fold_posture {
+            let posture = self.settings.transcript.default_fold_posture;
+            for view in self.views.values() {
+                view.refold_activities(posture);
+            }
+        }
+        if self.settings.transcript.groups != previous_groups {
+            let groups = self.settings.transcript.groups;
+            for view in self.views.values() {
+                view.refold_groups(groups);
+            }
+        }
         if self
             .settings
             .transcript

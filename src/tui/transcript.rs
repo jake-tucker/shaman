@@ -469,8 +469,7 @@ struct ViewKey {
     /// rather than the reader's clicks. It is a rendering input outside the
     /// Session snapshot all the same, so ADR 0007 puts it in the key: a reader
     /// asking for Reasoning, or hiding Tool Calls, mid-Session moves the
-    /// Transcript already on screen, where a default Fold posture only decides
-    /// where a fresh view starts.
+    /// Transcript already on screen.
     visibility: ActivityVisibility,
     /// Whether runs gather into Groups, a Setting acting on the Transcript
     /// already on screen for the same reason visibility does.

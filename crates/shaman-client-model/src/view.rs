@@ -14,7 +14,7 @@ use std::{
     time::Instant,
 };
 
-use shaman_protocol::{ActivityId, TranscriptSettings, TurnId};
+use shaman_protocol::{ActivityId, FoldPosture, GroupPosture, TranscriptSettings, TurnId};
 
 use crate::transcript::{FoldStep, TranscriptFolds, TranscriptGroups, TranscriptTurnFolds};
 
@@ -254,6 +254,12 @@ impl SessionView {
         self.folds.borrow_mut().toggle_posture();
     }
 
+    /// Refolds the Fold axis to `posture`, giving up every per-Activity fold
+    /// the reader had made (and any automatic promotion).
+    pub(crate) fn refold_activities(&self, posture: FoldPosture) {
+        self.folds.borrow_mut().reset_to(posture);
+    }
+
     /// Whether this view's fold posture is currently expanded-by-default.
     pub fn fold_posture_is_open(&self) -> bool {
         self.folds.borrow().is_open()
@@ -299,6 +305,12 @@ impl SessionView {
     /// The reader flips every Group's opening posture.
     pub fn toggle_group_posture(&self) {
         self.groups.borrow_mut().toggle_posture();
+    }
+
+    /// Refolds the Group axis to `posture`, giving up every per-Group fold the
+    /// reader had made.
+    pub(crate) fn refold_groups(&self, posture: GroupPosture) {
+        self.groups.borrow_mut().reset_to(posture);
     }
 
     /// Whether this view's group posture is currently expanded-by-default.

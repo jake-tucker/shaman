@@ -651,21 +651,412 @@ fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
 }
 
 #[test]
-fn a_view_already_held_keeps_the_posture_it_opened_at_when_the_settings_change() {
-    use shaman_protocol::{FoldPosture, SettingsSnapshot};
+fn changing_default_fold_posture_refolds_every_held_view_and_drops_manual_folds() {
+    use shaman_protocol::{FoldPosture, GroupPosture, SettingsSnapshot};
 
-    let mut model = model();
-    let held = another_on(Outlook::Local);
-    model.hold_view(held.clone());
-    let mut expanded = SettingsSnapshot::default();
+    use crate::{
+        entrance::ClientEvent,
+        transcript::{FoldStep, RowKey, UnitKey},
+    };
+
+    let mut session = snapshot();
+    let active_turn = turn(TurnStatus::Active);
+    let command_id = ActivityId::new();
+    session.turns.push(active_turn.clone());
+    session.activities.push(Activity::Command {
+        id: command_id,
+        turn_id: active_turn.id,
+        status: ActivityStatus::Completed,
+        command: "cargo test".to_owned(),
+        cwd: None,
+        output: "line 1\nline 2\n".to_owned(),
+        output_truncated: false,
+        exit_status: Some(0),
+        read: None,
+    });
+    session.transcript.push(TranscriptItem::Activity {
+        activity_id: command_id,
+    });
+
+    let mut model = open_on(&session);
+    // Turn grouping off so the open Session's command stands as its own row.
+    let mut ungrouped = SettingsSnapshot::default();
+    ungrouped.settings.transcript.groups = GroupPosture::Off;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(ungrouped.clone())))
+        .expect("apply ungrouped settings");
+
+    let open = model.in_outlook(session.session.id);
+    let parked_local = another_on(Outlook::Local);
+    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
+
+    let (folded_by_hand, expanded_by_hand, opened_group, opened_turn) = (
+        ActivityId::new(),
+        ActivityId::new(),
+        ActivityId::new(),
+        TurnId::new(),
+    );
+    for reference in &all_views {
+        let view = model.hold_view(reference.clone());
+        view.fold_activity(folded_by_hand);
+        view.expand_activity(expanded_by_hand);
+        view.expand_group(opened_group);
+        view.expand_turn(opened_turn);
+    }
+
+    // Prime the open Transcript's row cache under Folded.
+    let row_before = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .find(|row| row.key == RowKey::Unit(UnitKey::Activity(command_id)))
+        .copied()
+        .expect("command row present");
+    assert_eq!(
+        model.fold_step(&session.activities[0]),
+        FoldStep::Folded,
+        "command starts folded"
+    );
+
+    // Changing defaultFoldPosture to Expanded refolds every held view at once.
+    let mut expanded = ungrouped.clone();
     expanded.settings.transcript.default_fold_posture = FoldPosture::Expanded;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(expanded.clone())))
+        .expect("apply expanded fold posture");
 
-    model.take_settings(expanded);
+    for reference in &all_views {
+        let view = model.view(reference).expect("view still held");
+        assert!(
+            view.fold_posture_is_open(),
+            "view {reference:?} refolded to expanded posture"
+        );
+        assert!(
+            !view.is_folded(folded_by_hand),
+            "manual fold in {reference:?} was dropped"
+        );
+        assert!(
+            !view.is_folded(command_id),
+            "untouched activity in {reference:?} is expanded"
+        );
+        assert!(
+            !view.is_collapsed(opened_group),
+            "unchanged Group axis in {reference:?} keeps its manual expand"
+        );
+        assert!(
+            !view.is_turn_folded(opened_turn),
+            "Turn Fold axis in {reference:?} is left alone"
+        );
+    }
+    assert_eq!(model.fold_step(&session.activities[0]), FoldStep::Expanded);
+    let row_expanded = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .find(|row| row.key == RowKey::Unit(UnitKey::Activity(command_id)))
+        .copied()
+        .expect("command row present");
+    assert_ne!(
+        row_expanded.revision, row_before.revision,
+        "open Transcript row revision advances so cached drawings redraw expanded"
+    );
 
-    let activity = ActivityId::new();
-    assert!(model.view(&held).expect("held").is_folded(activity));
-    let opened_since = another_on(Outlook::Local);
-    assert!(!model.hold_view(opened_since).is_folded(activity));
+    // Make fresh manual overrides under Expanded, then switch back to Folded
+    // through the lifecycle stream.
+    for reference in &all_views {
+        let view = model.view(reference).expect("view held");
+        view.fold_activity(command_id);
+        view.expand_activity(expanded_by_hand);
+    }
+    let mut folded = expanded;
+    folded.settings.transcript.default_fold_posture = FoldPosture::Folded;
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SettingsSnapshot(folded)),
+            moment: crate::fixtures::moment(),
+        })
+        .expect("apply folded posture over lifecycle stream");
+
+    for reference in &all_views {
+        let view = model.view(reference).expect("view still held");
+        assert!(
+            !view.fold_posture_is_open(),
+            "view {reference:?} refolded to folded posture"
+        );
+        assert!(
+            view.is_folded(expanded_by_hand),
+            "manual expand in {reference:?} was dropped"
+        );
+        assert!(view.is_folded(command_id));
+    }
+    let row_refolded = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .find(|row| row.key == RowKey::Unit(UnitKey::Activity(command_id)))
+        .copied()
+        .expect("command row present");
+    assert_ne!(
+        row_refolded.revision, row_expanded.revision,
+        "open Transcript row revision advances again on refolding back"
+    );
+}
+
+#[test]
+fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp() {
+    use shaman_protocol::{GroupPosture, SettingsSnapshot};
+
+    use crate::{
+        entrance::ClientEvent,
+        transcript::{RowKey, UnitKey},
+    };
+
+    let mut session = snapshot();
+    let active_turn = turn(TurnStatus::Active);
+    let first_cmd = ActivityId::new();
+    let second_cmd = ActivityId::new();
+    session.turns.push(active_turn.clone());
+    for (id, cmd) in [(first_cmd, "cargo check"), (second_cmd, "cargo test")] {
+        session.activities.push(Activity::Command {
+            id,
+            turn_id: active_turn.id,
+            status: ActivityStatus::Completed,
+            command: cmd.to_owned(),
+            cwd: None,
+            output: "ok\n".to_owned(),
+            output_truncated: false,
+            exit_status: Some(0),
+            read: None,
+        });
+        session
+            .transcript
+            .push(TranscriptItem::Activity { activity_id: id });
+    }
+
+    let mut model = open_on(&session);
+    let open = model.in_outlook(session.session.id);
+    let parked_local = another_on(Outlook::Local);
+    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
+
+    let (other_group, manual_activity) = (ActivityId::new(), ActivityId::new());
+    for reference in &all_views {
+        let view = model.hold_view(reference.clone());
+        view.expand_group(other_group);
+        view.expand_activity(manual_activity);
+    }
+
+    // Prime the planner & rows cache under default Collapsed grouping.
+    let collapsed_keys: Vec<RowKey> = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(
+        collapsed_keys,
+        vec![RowKey::Unit(UnitKey::Group(first_cmd))],
+        "collapsed Group stands as its single header row"
+    );
+
+    // Switch transcript.groups to Expanded: every held view expands its Groups
+    // and the open Transcript immediately projects the Group's members.
+    let mut expanded = SettingsSnapshot::default();
+    expanded.settings.transcript.groups = GroupPosture::Expanded;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(expanded)))
+        .expect("apply expanded groups");
+
+    for reference in &all_views {
+        let view = model.view(reference).expect("view held");
+        assert!(
+            view.group_posture_is_open(),
+            "view {reference:?} refolded groups to expanded"
+        );
+        assert!(!view.is_collapsed(first_cmd));
+        assert!(!view.is_collapsed(other_group));
+        assert!(
+            !view.is_folded(manual_activity),
+            "unchanged Fold axis in {reference:?} keeps its manual expand"
+        );
+    }
+    let expanded_keys: Vec<RowKey> = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(
+        expanded_keys,
+        vec![
+            RowKey::Unit(UnitKey::Group(first_cmd)),
+            RowKey::Unit(UnitKey::Activity(first_cmd)),
+            RowKey::Unit(UnitKey::Activity(second_cmd)),
+        ],
+        "open Transcript immediately plans the expanded Group's members"
+    );
+
+    // Manually collapse first_cmd in every view, then switch to Off and back
+    // to Collapsed: Off lays out standalone rows, and returning to Collapsed
+    // gives up any earlier manual overrides.
+    for reference in &all_views {
+        model
+            .view(reference)
+            .expect("held")
+            .expand_group(other_group);
+        model
+            .view(reference)
+            .expect("held")
+            .collapse_group(first_cmd);
+    }
+    let mut off = SettingsSnapshot::default();
+    off.settings.transcript.groups = GroupPosture::Off;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(off)))
+        .expect("apply groups off");
+    let off_keys: Vec<RowKey> = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(
+        off_keys,
+        vec![
+            RowKey::Unit(UnitKey::Activity(first_cmd)),
+            RowKey::Unit(UnitKey::Activity(second_cmd)),
+        ],
+        "groups off lays out each command as its own row"
+    );
+
+    let mut collapsed = SettingsSnapshot::default();
+    collapsed.settings.transcript.groups = GroupPosture::Collapsed;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(collapsed)))
+        .expect("apply groups collapsed");
+    for reference in &all_views {
+        let view = model.view(reference).expect("view held");
+        assert!(!view.group_posture_is_open());
+        assert!(
+            view.is_collapsed(first_cmd) && view.is_collapsed(other_group),
+            "manual Group overrides in {reference:?} were dropped"
+        );
+    }
+    let regrouped_keys: Vec<RowKey> = model
+        .transcript_rows()
+        .expect("open Session rows")
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(
+        regrouped_keys,
+        vec![RowKey::Unit(UnitKey::Group(first_cmd))],
+        "returning to Collapsed folds every Group back to its header"
+    );
+}
+
+#[test]
+fn unchanged_fold_settings_leave_manual_folds_and_groups_intact() {
+    use shaman_protocol::{AppearanceMode, SettingsSnapshot, SidebarRowDensity};
+
+    use crate::entrance::ClientEvent;
+
+    let session = snapshot();
+    let mut model = open_on(&session);
+    let open = model.in_outlook(session.session.id);
+    let parked_local = another_on(Outlook::Local);
+    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let all_views = [open, parked_local, parked_remote];
+
+    let (activity, group) = (ActivityId::new(), ActivityId::new());
+    for reference in &all_views {
+        let view = model.hold_view(reference.clone());
+        view.expand_activity(activity);
+        view.expand_group(group);
+    }
+
+    // Changing unrelated Settings (appearance.mode, sidebar.rowDensity) does
+    // not disturb manual folds or Group overrides in any held view.
+    let mut unrelated = SettingsSnapshot::default();
+    unrelated.settings.appearance.mode = AppearanceMode::Dark;
+    unrelated.settings.sidebar.row_density = SidebarRowDensity::Compact;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(unrelated.clone())))
+        .expect("apply unrelated settings");
+
+    // Re-reporting identical Settings on reconnect does not disturb them either.
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::SettingsSnapshot(unrelated)),
+            moment: crate::fixtures::moment(),
+        })
+        .expect("re-report identical settings");
+
+    for reference in &all_views {
+        let view = model.view(reference).expect("view held");
+        assert!(
+            !view.is_folded(activity),
+            "manual Activity expand in {reference:?} survived unchanged fold Settings"
+        );
+        assert!(
+            !view.is_collapsed(group),
+            "manual Group expand in {reference:?} survived unchanged fold Settings"
+        );
+    }
+}
+
+#[test]
+fn settings_reported_expanding_default_fold_posture_requests_newly_displayed_file_diffs() {
+    use shaman_protocol::{
+        FileChange, FileChangeDiffSummary, FileDiffSummary, FoldPosture, GroupPosture,
+        SettingsSnapshot,
+    };
+
+    use crate::entrance::ClientEvent;
+
+    let mut session = snapshot();
+    let active_turn = turn(TurnStatus::Active);
+    let edit_id = ActivityId::new();
+    session.turns.push(active_turn.clone());
+    session.activities.push(Activity::FileChange {
+        id: edit_id,
+        turn_id: active_turn.id,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: root().join("src/lib.rs"),
+            moved_to: None,
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            files: vec![FileDiffSummary::kept(root().join("src/lib.rs"), 3, 1)],
+        }),
+    });
+    session.transcript.push(TranscriptItem::Activity {
+        activity_id: edit_id,
+    });
+
+    let mut model = open_on(&session);
+    let mut expanded = SettingsSnapshot::default();
+    expanded.settings.transcript.groups = GroupPosture::Off;
+    expanded.settings.transcript.default_fold_posture = FoldPosture::Expanded;
+    let applied = model
+        .apply(ClientEvent::SettingsReported(Box::new(expanded)))
+        .expect("apply expanded posture via SettingsReported");
+
+    assert_eq!(
+        applied.file_change_diffs.len(),
+        1,
+        "expanding defaultFoldPosture via SettingsReported fetches the newly displayed diff"
+    );
+    assert_eq!(applied.file_change_diffs[0].activity_id, edit_id);
 }
 
 #[test]

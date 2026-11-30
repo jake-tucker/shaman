@@ -914,9 +914,11 @@ impl ClientModel {
                 let (diagnostics, notifications) = self.take_settings(*snapshot);
                 self.notices_mut()
                     .receive_settings_diagnostics(&diagnostics);
+                let file_change_diffs = self.reconcile_file_change_diffs();
                 Applied {
                     diagnostics: Some(diagnostics),
                     notifications,
+                    file_change_diffs,
                     ..Applied::default()
                 }
             }

@@ -101,10 +101,17 @@ impl<Id: Copy + Eq + Hash> DisclosureAxis<Id> {
     /// Per-entry overrides are dropped so one invocation always reaches a
     /// posture the reader can predict.
     fn toggle_posture(&mut self) {
-        self.posture = match self.posture {
+        let next = match self.posture {
             DisclosurePosture::Closed => DisclosurePosture::Open,
             DisclosurePosture::Open => DisclosurePosture::Closed,
         };
+        self.reset_to(next);
+    }
+
+    /// Resets the whole axis to `posture`, dropping every per-entry override
+    /// and moving the stamp so any cached plan re-reads the axis.
+    fn reset_to(&mut self, posture: DisclosurePosture) {
+        self.posture = posture;
         self.overrides.clear();
         self.stamp = next_disclosure_stamp();
     }
@@ -174,6 +181,9 @@ pub enum FoldStep {
 pub struct TranscriptFolds {
     posture: DisclosurePosture,
     overrides: HashMap<ActivityId, FoldOverride>,
+    /// Moves with every change to the two fields above; see
+    /// [`next_disclosure_stamp`].
+    stamp: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +206,17 @@ impl TranscriptFolds {
         Self {
             posture: posture.into(),
             overrides: HashMap::new(),
+            stamp: next_disclosure_stamp(),
         }
+    }
+
+    /// Resets the whole axis to `posture`, dropping every per-Activity
+    /// override — manual folds and automatic promotions alike — and moving the
+    /// stamp so cached rows re-read the axis.
+    pub fn reset_to(&mut self, posture: FoldPosture) {
+        self.posture = posture.into();
+        self.overrides.clear();
+        self.stamp = next_disclosure_stamp();
     }
 
     /// The step an entry presents at: the reader's override if they set one,
@@ -244,6 +264,7 @@ impl TranscriptFolds {
             DisclosurePosture::Open => DisclosurePosture::Closed,
         };
         self.overrides.clear();
+        self.stamp = next_disclosure_stamp();
     }
 
     pub fn set_step(&mut self, activity_id: ActivityId, step: FoldStep) {
@@ -254,6 +275,7 @@ impl TranscriptFolds {
                 source: FoldOverrideSource::Persistent,
             },
         );
+        self.stamp = next_disclosure_stamp();
     }
 
     /// Whether an automatic live-tail promotion may claim this Activity. Any
@@ -273,6 +295,7 @@ impl TranscriptFolds {
                     source: FoldOverrideSource::Automatic,
                 },
             );
+            self.stamp = next_disclosure_stamp();
         }
     }
 
@@ -280,9 +303,13 @@ impl TranscriptFolds {
     /// settled. A persistent Fold step carries its provenance beside the step,
     /// so it survives the same status transition.
     pub fn retain_automatic_promotions(&mut self, active: &HashSet<ActivityId>) {
+        let before = self.overrides.len();
         self.overrides.retain(|activity_id, fold_override| {
             fold_override.source != FoldOverrideSource::Automatic || active.contains(activity_id)
         });
+        if self.overrides.len() != before {
+            self.stamp = next_disclosure_stamp();
+        }
     }
 
     pub fn clear_automatic_promotions(&mut self) {
@@ -313,6 +340,10 @@ impl TranscriptFolds {
         digest.hash(&mut hasher);
         hasher.finish()
     }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
 }
 
 /// Order-independent digest of a set of ids, so a view-state fingerprint over
@@ -334,18 +365,28 @@ fn id_set_digest<Id: Hash>(ids: &HashSet<Id>) -> u64 {
 pub struct TranscriptGroups(DisclosureAxis<ActivityId>);
 
 impl TranscriptGroups {
+    const fn posture_of(posture: GroupPosture) -> DisclosurePosture {
+        match posture {
+            GroupPosture::Expanded => DisclosurePosture::Open,
+            GroupPosture::Collapsed | GroupPosture::Off => DisclosurePosture::Closed,
+        }
+    }
+
     /// A fresh Session view's Group state, leaning the way the
     /// `transcript.groups` Setting says a view opens. Under `off` no Group
     /// forms, so the posture it leans to is one nothing reads.
     pub fn opening_at(posture: GroupPosture) -> Self {
         Self(DisclosureAxis {
-            posture: match posture {
-                GroupPosture::Expanded => DisclosurePosture::Open,
-                GroupPosture::Collapsed | GroupPosture::Off => DisclosurePosture::Closed,
-            },
+            posture: Self::posture_of(posture),
             overrides: HashSet::new(),
             stamp: next_disclosure_stamp(),
         })
+    }
+
+    /// Resets the whole axis to `posture`, dropping every per-Group override
+    /// the reader made and moving the stamp so cached plans re-read the axis.
+    pub fn reset_to(&mut self, posture: GroupPosture) {
+        self.0.reset_to(Self::posture_of(posture));
     }
 
     pub fn is_collapsed(&self, group_id: ActivityId) -> bool {
@@ -450,11 +491,10 @@ pub struct TranscriptDisclosure<'a> {
 }
 
 /// Whether a Transcript gathers runs of Activities into Groups at all, read
-/// off the `transcript.groups` Setting. Where the posture a view's Groups open
-/// at only decides where a fresh view starts, this acts on arrival: turning
-/// grouping off lays every Activity out as its own row in the Transcript
-/// already on screen, and turning it back on gathers them again at whatever
-/// posture that view holds.
+/// off the `transcript.groups` Setting. Turning grouping off lays every
+/// Activity out as its own row in the Transcript already on screen, and any
+/// change to `transcript.groups` refolds every held Session view's Group axis
+/// to the new posture at once.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Grouping {
     Formed,

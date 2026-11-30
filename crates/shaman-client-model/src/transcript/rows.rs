@@ -164,7 +164,7 @@ pub(super) struct KeptRows {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RowsKey {
     plan: PlanKey,
-    folds: u64,
+    folds_stamp: u64,
     provisional: u64,
     file_diffs: u64,
     unreachable: bool,
@@ -212,7 +212,7 @@ impl TranscriptPlanner {
     ) -> Ref<'_, TranscriptRows> {
         let key = RowsKey {
             plan: PlanKey::of(generation, snapshot, disclosure),
-            folds: disclosure.folds.fingerprint(),
+            folds_stamp: disclosure.folds.stamp(),
             provisional: provisional_digest(provisional),
             file_diffs,
             unreachable,
