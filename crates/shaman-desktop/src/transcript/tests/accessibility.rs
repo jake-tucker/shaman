@@ -8,7 +8,8 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 use serde_json::Value;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::SessionEvent;
-use shaman_client_model::keys::KeySurface;
+use shaman_client_model::keys::{FocusedSurface, KeySurface};
+use shaman_client_model::notice::NoticeSeverity;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::RuntimeEvent;
 use shaman_protocol::{
@@ -26,11 +27,15 @@ use super::{conversation, message_key, reading, reading_under};
 use crate::approval::APPROVAL_PANEL_KEY;
 use crate::composer::queue::QUEUED_PROMPTS_KEY;
 use crate::fixtures;
+use crate::notice_strip::{StripNotice, StripNoticeId, StripNoticeKind};
 use crate::pictures::{inline_image_key, message_tile_key, tool_call_picture_key};
 use crate::platform::Platform;
 use crate::questionnaire::QUESTIONNAIRE_PANEL_KEY;
+use crate::subagent::SUBAGENT_BAR_KEY;
 use crate::testing::{find, hand};
-use crate::transcript::{WORKING_INDICATOR, marker_key, opened_key, viewport_key};
+use crate::transcript::{
+    WORKING_INDICATOR, marker_key, message_focus_key, opened_key, viewport_key,
+};
 use crate::window::{SessionClock, Window};
 
 const BARE: Mods = Mods {
@@ -167,7 +172,7 @@ fn shift_tab_from_draft_lands_on_queue_then_transcript_latest_row_and_is_one_tab
     send_key(&mut rt, Key::Tab, SHIFT);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(last_msg).as_str()),
+        Some(message_focus_key(&message_key(last_msg)).as_str()),
         "Shift+Tab from queue lands on the Transcript's latest row"
     );
     assert_eq!(rt.state.model.key_surface(), KeySurface::Transcript);
@@ -191,7 +196,7 @@ fn shift_tab_from_draft_lands_on_queue_then_transcript_latest_row_and_is_one_tab
     send_key(&mut rt_plain, Key::Tab, SHIFT);
     assert_eq!(
         focused_key(&rt_plain).as_deref(),
-        Some(message_key(plain_last).as_str()),
+        Some(message_focus_key(&message_key(plain_last)).as_str()),
         "Shift+Tab from draft with no queue lands directly on Transcript's latest row"
     );
     assert_eq!(rt_plain.state.model.key_surface(), KeySurface::Transcript);
@@ -226,7 +231,7 @@ fn arrows_home_end_mount_virtual_rows_and_esc_and_focus_transcript_work() {
     assert_eq!(rt.state.model.key_surface(), KeySurface::Transcript);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(last_msg).as_str()),
+        Some(message_focus_key(&message_key(last_msg)).as_str()),
         "Focus transcript lands on the latest row"
     );
 
@@ -241,7 +246,7 @@ fn arrows_home_end_mount_virtual_rows_and_esc_and_focus_transcript_work() {
     settle_frames(&mut rt);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(last_msg).as_str())
+        Some(message_focus_key(&message_key(last_msg)).as_str())
     );
 
     // On macOS, ⌃P and ⌃N step too.
@@ -273,7 +278,7 @@ fn arrows_home_end_mount_virtual_rows_and_esc_and_focus_transcript_work() {
     settle_frames(&mut rt);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(second_msg).as_str())
+        Some(message_focus_key(&message_key(second_msg)).as_str())
     );
 
     // Opening Command Palette from row 1 and dismissing with Esc restores focus to row 1.
@@ -287,7 +292,7 @@ fn arrows_home_end_mount_virtual_rows_and_esc_and_focus_transcript_work() {
     assert!(!rt.state.model.command_palette().is_open());
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(second_msg).as_str()),
+        Some(message_focus_key(&message_key(second_msg)).as_str()),
         "dismissing Command Palette restores focus to the visited Transcript row"
     );
 
@@ -296,7 +301,7 @@ fn arrows_home_end_mount_virtual_rows_and_esc_and_focus_transcript_work() {
     settle_frames(&mut rt);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some(message_key(last_msg).as_str()),
+        Some(message_focus_key(&message_key(last_msg)).as_str()),
         "End mounts and focuses the latest row"
     );
 
@@ -600,12 +605,15 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
     let tree = rt.accessibility_json();
     let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
 
-    // Transcript list container.
+    // Transcript list container carries the unified setSize (virtual rows + Working Indicator).
+    let expected_total = (rt.state.model.transcript_rows().unwrap().len() + 1) as u64;
     let list_node = a11y_find(&tree, &viewport_key(&reference)).expect("Transcript list node");
     assert_eq!(list_node["role"], "list");
     assert_eq!(list_node["name"], "Transcript");
+    assert_eq!(list_node["setSize"].as_u64(), Some(expected_total));
 
-    // Prompt row: "You", its text, then "2 attachments", plus position & setSize.
+    // Prompt row: "You", its text, then "2 attachments", plus position; setSize is owned uniformly
+    // by the `"Transcript"` list container (no conflicting per-row virtual setSize).
     let prompt_node = a11y_find(&tree, &message_key(prompt_id)).expect("Prompt row");
     assert_eq!(prompt_node["role"], "list-item");
     assert_eq!(
@@ -613,7 +621,10 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
         "You, Check these screenshots, 2 attachments"
     );
     assert_eq!(prompt_node["position"], 1);
-    assert!(prompt_node["setSize"].as_u64().unwrap() >= 8);
+    assert!(
+        prompt_node["setSize"].is_null(),
+        "virtual row must not carry a conflicting setSize when Working Indicator is present: {prompt_node:?}"
+    );
 
     // Turn Fold row: marker's spoken words, collapsed, position & setSize.
     let fold_node = a11y_find(&tree, &fold_key(t1)).expect("Turn Fold row");
@@ -1214,5 +1225,437 @@ fn surface_accessibility_properties_and_transcript_row_actions() {
             ) if reference.session_id == subagent_session.id
         )),
         "Return on a Subagent row asks the runtime to attach the Subagent Session: {commands:?}"
+    );
+}
+
+#[test]
+fn markdown_links_keep_transcript_one_tab_stop_in_every_direction() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Links in messages");
+    let t1 = fixtures::turn(TurnStatus::Completed);
+    let t1_id = t1.id;
+    snapshot.turns.push(t1);
+    fixtures::say(
+        &mut snapshot,
+        t1_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Share the docs links",
+    );
+    fixtures::say(
+        &mut snapshot,
+        t1_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Read [Rune](https://example.com/rune) and [Shaman](https://example.com/shaman).",
+    );
+    let t2 = fixtures::turn(TurnStatus::Completed);
+    let t2_id = t2.id;
+    snapshot.turns.push(t2);
+    fixtures::say(
+        &mut snapshot,
+        t2_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "One more link",
+    );
+    let last_msg = fixtures::say(
+        &mut snapshot,
+        t2_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "See [Guide](https://example.com/guide) for details.",
+    );
+
+    let (mut rt, _) = reading(&snapshot);
+    rt.set_full_keyboard_access(true);
+    rt.update(|w, _| {
+        w.notices.raise(StripNotice {
+            kind: StripNoticeKind::Custom("links-tab"),
+            id: StripNoticeId::Custom("links-tab", 1),
+            severity: NoticeSeverity::Warning,
+            text: "Notice above transcript".to_owned(),
+            action: None,
+        });
+    });
+    settle_frames(&mut rt);
+
+    let latest_stop = message_focus_key(&message_key(last_msg));
+
+    // 1. Shift+Tab from composer enters Transcript directly on latest row (not a Markdown link).
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(latest_stop.as_str()),
+        "Shift+Tab from composer lands on latest row stop, never a Markdown link"
+    );
+    assert_eq!(rt.state.model.key_surface(), KeySurface::Transcript);
+
+    // 2. Shift+Tab leaving Transcript crosses in one stop directly to notice-strip-close (never
+    //    stepping backward into earlier Markdown links).
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("notice-strip-close"),
+        "Shift+Tab leaves Transcript in a single stop directly to the Notice Strip"
+    );
+    assert_eq!(rt.state.model.key_surface(), KeySurface::NoticeStrip);
+
+    // 3. Tab entering Transcript forward from Notice Strip lands on the Transcript's roving stop,
+    //    never on the first Markdown link.
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(latest_stop.as_str()),
+        "Tab from Notice Strip enters Transcript on its roving stop, never a Markdown link"
+    );
+    assert_eq!(rt.state.model.key_surface(), KeySurface::Transcript);
+
+    // 4. Tab leaving Transcript forward crosses in one stop directly to composer.
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("composer"),
+        "Tab leaves Transcript in a single stop directly to composer"
+    );
+
+    // 5. Shift+Tab from a standing Approval panel (with no queue) enters Transcript on latest row.
+    let t3 = TurnId::new();
+    let pending_approval_act_id = ActivityId::new();
+    let cur_rev = rt.state.model.open().snapshot().unwrap().revision;
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id: session.id,
+            revision: SessionRevision(cur_rev.0 + 1),
+            changes: vec![
+                SessionChange::TurnAdded {
+                    turn: Turn {
+                        id: t3,
+                        prompt_id: None,
+                        compaction_requested: None,
+                        agent: None,
+                        status: TurnStatus::Active,
+                        started_at: Some(SessionTimestamp(10_000)),
+                        settled_at: None,
+                        last_output_at: None,
+                        usage: None,
+                        cost: None,
+                        cost_basis: None,
+                        cost_details: None,
+                        model_shares: Vec::new(),
+                    },
+                },
+                SessionChange::ActivityAdded {
+                    activity: Activity::Approval {
+                        id: pending_approval_act_id,
+                        turn_id: t3,
+                        approval: Approval {
+                            id: ApprovalId::new(),
+                            subject: ApprovalSubject::Command {
+                                command: "cargo check".to_owned(),
+                                cwd: None,
+                                actions: Vec::new(),
+                            },
+                            reason: None,
+                        },
+                        tool_activity_id: None,
+                        detail_truncated: false,
+                        outcome: ApprovalOutcome::Pending,
+                        decision: None,
+                        follow_up_error: None,
+                        asked_at: Some(SessionTimestamp(10_500)),
+                    },
+                },
+            ],
+        })),
+    );
+    settle_frames(&mut rt);
+    assert!(find(&rt, APPROVAL_PANEL_KEY).is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some(APPROVAL_PANEL_KEY));
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(activity_key(pending_approval_act_id).as_str()),
+        "Shift+Tab from Approval panel lands on Transcript's latest stop, not a Markdown link"
+    );
+
+    // 6. Shift+Tab from a Subagent Session's bar with Markdown links lands on latest row stop.
+    let sub_session = fixtures::subagent_session(session.id, "claude", None);
+    let mut sub_snapshot = fixtures::snapshot(&sub_session, "Subagent with links");
+    let st = fixtures::turn(TurnStatus::Completed);
+    let st_id = st.id;
+    sub_snapshot.turns.push(st);
+    let sub_last = fixtures::say(
+        &mut sub_snapshot,
+        st_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Subagent found [docs](https://example.com/sub).",
+    );
+    let (mut rt_sub, _) = reading(&sub_snapshot);
+    rt_sub.set_full_keyboard_access(true);
+    settle_frames(&mut rt_sub);
+    assert_eq!(focused_key(&rt_sub).as_deref(), Some(SUBAGENT_BAR_KEY));
+    send_key(&mut rt_sub, Key::Tab, SHIFT);
+    assert_eq!(
+        focused_key(&rt_sub).as_deref(),
+        Some(message_focus_key(&message_key(sub_last)).as_str()),
+        "Shift+Tab from Subagent bar lands on Transcript's latest stop, not a Markdown link"
+    );
+}
+
+#[test]
+fn boundary_arrows_and_refocus_do_not_stick_navigating_flag() {
+    let (snapshot, _) = conversation("Boundary nav", 3);
+    let session_id = snapshot.session.id;
+    let last_msg = snapshot.messages.last().unwrap().id;
+    let first_msg = snapshot.messages.first().unwrap().id;
+    let (mut rt, _) = reading(&snapshot);
+    rt.set_full_keyboard_access(true);
+    rt.update(|w, _| {
+        w.notices.raise(StripNotice {
+            kind: StripNoticeKind::Custom("boundary"),
+            id: StripNoticeId::Custom("boundary", 1),
+            severity: NoticeSeverity::Warning,
+            text: "Notice above transcript".to_owned(),
+            action: None,
+        });
+    });
+    settle_frames(&mut rt);
+
+    // Enter Transcript on last row; press ↓ and End at boundary, plus "Focus transcript" again.
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(message_focus_key(&message_key(last_msg)).as_str())
+    );
+    send_key(&mut rt, Key::Down, BARE);
+    assert!(!rt.state.transcript_focus.is_navigating());
+    send_key(&mut rt, Key::End, BARE);
+    assert!(!rt.state.transcript_focus.is_navigating());
+    rt.update(|w, tx| {
+        assert!(w.focus_transcript(tx));
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.transcript_focus.is_navigating());
+
+    // Jump to row 0 and press ↑ and Home at the top boundary.
+    send_key(&mut rt, Key::Home, BARE);
+    settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(message_key(first_msg).as_str())
+    );
+    send_key(&mut rt, Key::Up, BARE);
+    assert!(!rt.state.transcript_focus.is_navigating());
+    send_key(&mut rt, Key::Home, BARE);
+    assert!(!rt.state.transcript_focus.is_navigating());
+
+    // Leaving Transcript via Shift+Tab updates focused_surface cleanly (not stuck on Transcript).
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(focused_key(&rt).as_deref(), Some("notice-strip-close"));
+    assert_ne!(rt.state.model.focused_surface(), FocusedSurface::Transcript);
+
+    // Return to composer and stream an Approval: it presents immediately because surface is Main.
+    rt.update(|w, tx| w.focus_main_foot(tx));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.model.focused_surface(), FocusedSurface::Main);
+    let t = TurnId::new();
+    let cur_rev = rt.state.model.open().snapshot().unwrap().revision;
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id,
+            revision: SessionRevision(cur_rev.0 + 1),
+            changes: vec![
+                SessionChange::TurnAdded {
+                    turn: Turn {
+                        id: t,
+                        prompt_id: None,
+                        compaction_requested: None,
+                        agent: None,
+                        status: TurnStatus::Active,
+                        started_at: Some(SessionTimestamp(20_000)),
+                        settled_at: None,
+                        last_output_at: None,
+                        usage: None,
+                        cost: None,
+                        cost_basis: None,
+                        cost_details: None,
+                        model_shares: Vec::new(),
+                    },
+                },
+                SessionChange::ActivityAdded {
+                    activity: Activity::Approval {
+                        id: ActivityId::new(),
+                        turn_id: t,
+                        approval: Approval {
+                            id: ApprovalId::new(),
+                            subject: ApprovalSubject::Command {
+                                command: "cargo test".to_owned(),
+                                cwd: None,
+                                actions: Vec::new(),
+                            },
+                            reason: None,
+                        },
+                        tool_activity_id: None,
+                        detail_truncated: false,
+                        outcome: ApprovalOutcome::Pending,
+                        decision: None,
+                        follow_up_error: None,
+                        asked_at: Some(SessionTimestamp(20_500)),
+                    },
+                },
+            ],
+        })),
+    );
+    settle_frames(&mut rt);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_some(),
+        "Approval presents once focus returned to composer after boundary Transcript navigation"
+    );
+}
+
+#[test]
+fn intervention_blocked_on_non_search_sidebar_control() {
+    let session = fixtures::session();
+    let snapshot = fixtures::snapshot(&session, "Blocked interventions");
+    let (mut rt, _) = reading(&snapshot);
+    rt.set_full_keyboard_access(true);
+    settle_frames(&mut rt);
+
+    // Move focus to Sidebar search and Tab to a non-search Sidebar control so
+    // `sidebar.search.focused` is false while `focused_surface()` is `FocusedSurface::Sidebar`.
+    rt.update(|w, tx| {
+        w.switch_session(tx);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.sidebar.search.focused);
+    send_key(&mut rt, Key::Tab, BARE);
+    settle_frames(&mut rt);
+    let non_search_sidebar_key = focused_key(&rt).expect("non-search Sidebar button focused");
+    assert_ne!(non_search_sidebar_key, "sidebar-search");
+    assert!(!rt.state.sidebar.search.focused);
+    assert_eq!(rt.state.model.focused_surface(), FocusedSurface::Sidebar);
+
+    // An Approval arriving while a non-search Sidebar control holds focus does NOT present,
+    // and speaks "Approval needed" assertively.
+    let t1 = TurnId::new();
+    let cur_rev = rt.state.model.open().snapshot().unwrap().revision;
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id: session.id,
+            revision: SessionRevision(cur_rev.0 + 1),
+            changes: vec![
+                SessionChange::TurnAdded {
+                    turn: Turn {
+                        id: t1,
+                        prompt_id: None,
+                        compaction_requested: None,
+                        agent: None,
+                        status: TurnStatus::Active,
+                        started_at: Some(SessionTimestamp(1_000)),
+                        settled_at: None,
+                        last_output_at: None,
+                        usage: None,
+                        cost: None,
+                        cost_basis: None,
+                        cost_details: None,
+                        model_shares: Vec::new(),
+                    },
+                },
+                SessionChange::ActivityAdded {
+                    activity: Activity::Approval {
+                        id: ActivityId::new(),
+                        turn_id: t1,
+                        approval: Approval {
+                            id: ApprovalId::new(),
+                            subject: ApprovalSubject::Command {
+                                command: "rm -rf /tmp/demo".to_owned(),
+                                cwd: None,
+                                actions: Vec::new(),
+                            },
+                            reason: None,
+                        },
+                        tool_activity_id: None,
+                        detail_truncated: false,
+                        outcome: ApprovalOutcome::Pending,
+                        decision: None,
+                        follow_up_error: None,
+                        asked_at: Some(SessionTimestamp(1_500)),
+                    },
+                },
+            ],
+        })),
+    );
+    settle_frames(&mut rt);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Approval must not steal focus from a non-search Sidebar button"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(non_search_sidebar_key.as_str())
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(announced_words(&tree).as_deref(), Some("Approval needed"));
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+
+    // Once focus leaves the Sidebar back to Main, the waiting Approval presents itself.
+    rt.update(|w, tx| w.focus_main_foot(tx));
+    settle_frames(&mut rt);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_some(),
+        "waiting Approval presents once focus returns from Sidebar to Main"
+    );
+}
+
+#[test]
+fn focus_transcript_from_palette_on_landing_and_empty_session_restores_composer_focus() {
+    // 1. On Landing (no open Session): invoking "Focus transcript" restores focus to the composer.
+    let session = fixtures::session();
+    let (mut rt_landing, _) = super::listing(&[(session.clone(), "Existing session")]);
+    settle_frames(&mut rt_landing);
+    assert!(find(&rt_landing, "landing").is_some());
+    rt_landing.update(|w, _| {
+        assert!(w.open_palette());
+        w.model.command_palette_mut().set_query("focus transcript");
+    });
+    rt_landing.frame(0.0);
+    // Landing dims "Focus transcript" OR if invoked via activate_palette_command directly, focus
+    // must still end up on the composer, never stranded.
+    rt_landing.update(|w, tx| {
+        w.activate_palette_command(SemanticCommandId::TranscriptFocus, tx);
+    });
+    settle_frames(&mut rt_landing);
+    if rt_landing.state.model.command_palette().is_open() {
+        send_key(&mut rt_landing, Key::Escape, BARE);
+        settle_frames(&mut rt_landing);
+    }
+    assert_eq!(rt_landing.state.model.key_surface(), KeySurface::Composer);
+    assert_eq!(focused_key(&rt_landing).as_deref(), Some("composer"));
+
+    // 2. On an open empty Session (0 rows): invoking "Focus transcript" from Command Palette
+    //    closes the palette and restores focus to the composer.
+    let empty_snapshot = fixtures::snapshot(&session, "Empty session");
+    let (mut rt_empty, _) = reading(&empty_snapshot);
+    settle_frames(&mut rt_empty);
+    assert_eq!(focused_key(&rt_empty).as_deref(), Some("composer"));
+    rt_empty.update(|w, _| {
+        assert!(w.open_palette());
+        w.model.command_palette_mut().set_query("focus transcript");
+    });
+    rt_empty.frame(0.0);
+    send_key(&mut rt_empty, Key::Enter, BARE);
+    settle_frames(&mut rt_empty);
+    assert!(!rt_empty.state.model.command_palette().is_open());
+    assert_eq!(rt_empty.state.model.key_surface(), KeySurface::Composer);
+    assert_eq!(
+        focused_key(&rt_empty).as_deref(),
+        Some("composer"),
+        "Focus transcript on an empty Session must restore focus to the composer"
     );
 }

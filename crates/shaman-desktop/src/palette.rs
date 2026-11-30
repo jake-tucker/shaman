@@ -636,6 +636,8 @@ impl Window {
         // leave focus where the command placed it.
         if self.overlay_open()
             || self.has_open_menu()
+            || (id == SemanticCommandId::TranscriptFocus
+                && self.model.key_surface() == KeySurface::Transcript)
             || matches!(
                 id,
                 SemanticCommandId::ApplicationExit
@@ -646,7 +648,6 @@ impl Window {
                     | SemanticCommandId::ApprovalOpen
                     | SemanticCommandId::SubagentBrowse
                     | SemanticCommandId::SidebarScopeChoose
-                    | SemanticCommandId::TranscriptFocus
             )
         {
             self.synced_surface = Some(self.model.key_surface());
@@ -724,7 +725,9 @@ impl Window {
                 self.synced_surface = Some(self.model.key_surface());
             }
             KeySurface::Transcript => {
-                self.focus_transcript(tx);
+                if !self.focus_transcript(tx) {
+                    self.focus_main_foot(tx);
+                }
             }
             _ => {
                 self.focus_main_foot(tx);

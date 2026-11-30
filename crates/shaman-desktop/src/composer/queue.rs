@@ -261,18 +261,6 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && bare(ev.mods) {
         return window.handle_escape(tx);
     }
-    // Workaround over Rune at rev `07bf8c5`: `Shift+Tab` from queued Prompts lands directly on
-    // the Transcript's latest row rather than a focusable Markdown link inside an Agent Message
-    // (see `transcript::nav::handle_key`).
-    let shift_only = ev.mods.shift && !(ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo);
-    if shift_only && ev.key == Key::Tab && crate::transcript::nav::latest_stop_key(window).is_some()
-    {
-        window.queue.focused = false;
-        window.apply_and_reply(ClientEvent::Reader(ReaderAct::CloseComposerMode));
-        window.transcript_focus.clear();
-        window.focus_transcript(tx);
-        return true;
-    }
     if let Some(step) = list_step(window.platform, ev) {
         let step = match step {
             ListStep::Previous => QueuedPromptStep::Previous,

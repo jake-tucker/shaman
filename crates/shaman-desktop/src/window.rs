@@ -396,6 +396,12 @@ impl Window {
         }
         if self.model.focused_surface() == surface {
             self.set_model_focus(FocusedSurface::Main);
+            if !self.approval_presentation_blocked()
+                && !self.model.has_open_intervention()
+                && self.model.pending_intervention_count() > 0
+            {
+                let _ = self.present_intervention_if_unblocked();
+            }
         }
         self.synced_surface = Some(self.model.key_surface());
     }

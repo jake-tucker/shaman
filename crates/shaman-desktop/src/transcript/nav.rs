@@ -30,7 +30,7 @@ use shaman_protocol::{
 use crate::chords::{ListStep, list_step};
 use crate::composer::bare;
 use crate::pictures::markdown::drawn_matched_images;
-use crate::transcript::{WORKING_INDICATOR, marker_key, viewport_key};
+use crate::transcript::{WORKING_INDICATOR, marker_key, message_focus_key, viewport_key};
 use crate::window::Window;
 
 /// Desktop-only roving selection memory for the open Session's Transcript.
@@ -115,6 +115,16 @@ enum TranscriptRowAction {
     OpenSubagentPicker,
 }
 
+fn unit_focus_key(unit: &TranscriptUnit<'_>, unit_key: &str) -> String {
+    match unwrap_turn_member(unit) {
+        TranscriptUnit::Message(message, _) if message.role != MessageRole::User => {
+            message_focus_key(unit_key)
+        }
+        TranscriptUnit::TurnFold(_) => marker_key(unit_key),
+        _ => unit_key.to_owned(),
+    }
+}
+
 /// Returns the default focusable stop key for the latest row of the open Session's Transcript
 /// (`WORKING_INDICATOR` while the Session works, else the last non-empty row's final stop).
 ///
@@ -130,16 +140,20 @@ pub(crate) fn latest_stop_key(window: &Window) -> Option<String> {
         let fold_run = matches!(row.key, RowKey::FoldRun(_));
         let found = window.model.read_transcript_row(at, |units| {
             if fold_run {
-                units
-                    .last()
-                    .map(|unit| unwrap_turn_member(unit).key().to_string())
+                units.last().map(|unit| {
+                    let inner = unwrap_turn_member(unit);
+                    unit_focus_key(inner, &inner.key().to_string())
+                })
             } else {
                 match units {
                     [TranscriptUnit::TurnFold(_), work @ ..] => match work.last() {
-                        Some(unit) => Some(unwrap_turn_member(unit).key().to_string()),
+                        Some(unit) => {
+                            let inner = unwrap_turn_member(unit);
+                            Some(unit_focus_key(inner, &inner.key().to_string()))
+                        }
                         None => Some(marker_key(&row_key)),
                     },
-                    [_, ..] => Some(row_key.clone()),
+                    [unit, ..] => Some(unit_focus_key(unit, &row_key)),
                     [] => None,
                 }
             }
@@ -159,22 +173,24 @@ pub(crate) fn row_contains_stop(
     fold_run: bool,
     target_key: &str,
 ) -> bool {
-    if !fold_run && target_key == row_key {
+    if !fold_run && (target_key == row_key || target_key == message_focus_key(row_key)) {
         return true;
     }
     window
         .model
         .read_transcript_row(at, |units| {
             if fold_run {
-                units
-                    .iter()
-                    .any(|unit| unwrap_turn_member(unit).key().to_string() == target_key)
+                units.iter().any(|unit| {
+                    let inner = unwrap_turn_member(unit);
+                    unit_focus_key(inner, &inner.key().to_string()) == target_key
+                })
             } else {
                 match units {
                     [TranscriptUnit::TurnFold(_), work @ ..] => {
                         target_key == marker_key(row_key)
                             || work.iter().any(|unit| {
-                                unwrap_turn_member(unit).key().to_string() == target_key
+                                let inner = unwrap_turn_member(unit);
+                                unit_focus_key(inner, &inner.key().to_string()) == target_key
                             })
                     }
                     _ => false,
@@ -212,7 +228,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                     let inner = unwrap_turn_member(unit);
                     let unit_key = inner.key().to_string();
                     stops.push(TranscriptStop {
-                        focus_key: unit_key.clone(),
+                        focus_key: unit_focus_key(inner, &unit_key),
                         scroll_selector: format!("{row_key}/{unit_key}"),
                         action: action_for_unit(window, inner, &unit_key),
                     });
@@ -233,7 +249,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                             let inner = unwrap_turn_member(unit);
                             let unit_key = inner.key().to_string();
                             stops.push(TranscriptStop {
-                                focus_key: unit_key.clone(),
+                                focus_key: unit_focus_key(inner, &unit_key),
                                 scroll_selector: format!("{row_key}/{unit_key}"),
                                 action: action_for_unit(window, inner, &unit_key),
                             });
@@ -241,7 +257,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                     }
                     [unit, ..] => {
                         stops.push(TranscriptStop {
-                            focus_key: row_key.clone(),
+                            focus_key: unit_focus_key(unit, &row_key),
                             scroll_selector: row_key.clone(),
                             action: action_for_unit(window, unit, &row_key),
                         });
@@ -419,25 +435,6 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
 
-    // Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` enables keyboard focus on
-    // inline link spans inside Agent Messages, which `focus_group()` treats as independent Tab
-    // stops outside the group because the enclosing row is focusable. Leaving the Transcript
-    // forward with bare `Tab` jumps straight to queued Prompts (when present) or the session foot
-    // so the Transcript stays strictly one Tab stop; removed once upstream Rune lets `Markdown`
-    // opt links out of Tab order or keeps descendant links inside a `focus_group`'s single stop.
-    if bare(ev.mods) && ev.key == Key::Tab {
-        window.transcript_focus.clear();
-        let has_queue = !window.model.is_subagent_session()
-            && !window.model.queued_prompts(session.session_id).is_empty();
-        if has_queue {
-            window.open_queued_prompts();
-            tx.focus_when_shown(crate::composer::queue::QUEUED_PROMPTS_KEY, true);
-        } else {
-            window.focus_main_foot(tx);
-        }
-        return true;
-    }
-
     let step = list_step(window.platform, ev);
     let jump = if bare(ev.mods) {
         match ev.key {
@@ -467,12 +464,18 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
             (None, None) => cur,
         };
         let target = &stops[next];
-        window
-            .transcript_focus
-            .begin_navigation(session.clone(), target.focus_key.clone());
         let viewport = viewport_key(&session);
         tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
-        tx.focus_when_shown(target.focus_key.clone(), true);
+        if tx.focused() == Some(target.focus_key.as_str()) {
+            window
+                .transcript_focus
+                .note_focused(session.clone(), target.focus_key.clone());
+        } else {
+            window
+                .transcript_focus
+                .begin_navigation(session.clone(), target.focus_key.clone());
+            tx.focus_when_shown(target.focus_key.clone(), true);
+        }
         return true;
     }
 
@@ -546,7 +549,7 @@ impl Window {
     /// to the Transcript when the Command Palette closes over it (spec E16).
     pub(crate) fn focus_transcript(&mut self, tx: &mut Tx) -> bool {
         let Some(session) = self.model.open().reference().cloned() else {
-            return true;
+            return false;
         };
         let stops = transcript_stops(self);
         let Some(target) = self
@@ -556,7 +559,7 @@ impl Window {
             .or_else(|| stops.last())
             .cloned()
         else {
-            return true;
+            return false;
         };
         self.leave_aside();
         self.queue.focused = false;
@@ -565,11 +568,16 @@ impl Window {
         self.model.close_subagent_picker();
         self.set_model_focus(FocusedSurface::Transcript);
         self.synced_surface = Some(self.model.key_surface());
-        self.transcript_focus
-            .begin_navigation(session.clone(), target.focus_key.clone());
         let viewport = viewport_key(&session);
         tx.scroll_into_view_in(viewport, target.scroll_selector);
-        tx.focus_when_shown(target.focus_key, true);
+        if tx.focused() == Some(target.focus_key.as_str()) {
+            self.transcript_focus
+                .note_focused(session, target.focus_key);
+        } else {
+            self.transcript_focus
+                .begin_navigation(session, target.focus_key.clone());
+            tx.focus_when_shown(target.focus_key, true);
+        }
         true
     }
 }

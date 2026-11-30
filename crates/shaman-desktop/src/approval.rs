@@ -550,10 +550,7 @@ impl Window {
         !matches!(self.server, ServerStanding::Attached)
             || self.overlay_open()
             || self.model.subagent_picker().is_open()
-            || matches!(
-                self.model.focused_surface(),
-                FocusedSurface::Transcript | FocusedSurface::NoticeStrip
-            )
+            || self.model.focused_surface() != FocusedSurface::Main
             || self.aside_focused
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope

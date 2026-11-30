@@ -131,6 +131,11 @@ pub(crate) fn text_key(row: &str) -> String {
     format!("{row}-text")
 }
 
+/// The key of the roving keyboard stop inside an Agent Message `listitem` keyed `unit`.
+pub(crate) fn message_focus_key(unit: &str) -> String {
+    format!("{unit}-focus")
+}
+
 /// The key of the marker a unit keyed `unit` opens and shuts by: a Turn Fold's, or a Group's.
 pub(crate) fn marker_key(unit: &str) -> String {
     format!("{unit}-marker")
@@ -325,6 +330,8 @@ fn transcript(
             .map(str::to_owned)
             .or_else(|| nav::latest_stop_key(window)),
     );
+    let working_indicator = window.model.working_indicator();
+    let has_working = working_indicator.is_some();
     let selected_for_rows = selected_stop.clone();
     let rows = col()
         .key("rows")
@@ -367,6 +374,10 @@ fn transcript(
                     .as_deref()
                     .filter(|target| nav::row_contains_stop(window, at, &key, fold_run, target))
                     .map(str::to_owned);
+                // When the Working Indicator stands below the virtual rows as one more `listitem`
+                // of `"Transcript"`, every top-level virtual row declares its explicit place in
+                // the full `count + 1` set so no virtual row disagrees with the list's `setSize`.
+                let row_set = (has_working && !fold_run).then_some((at + 1, count + 1));
                 let build = || {
                     window
                         .model
@@ -374,7 +385,14 @@ fn transcript(
                             if fold_run {
                                 fold_run_row(&key, units, &drawing, window, row_selected.as_deref())
                             } else {
-                                drawn_row(&key, units, &drawing, window, row_selected.as_deref())
+                                drawn_row(
+                                    &key,
+                                    units,
+                                    &drawing,
+                                    window,
+                                    row_selected.as_deref(),
+                                    row_set,
+                                )
                             }
                         })
                         .unwrap_or_else(el)
@@ -399,6 +417,7 @@ fn transcript(
                             pictures_rev,
                             catalog_revision,
                             row_selected.clone(),
+                            row_set,
                         ),
                         build,
                     )
@@ -423,10 +442,10 @@ fn transcript(
         // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
         .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
-        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+        .on_focus_within_change(|window: &mut Window, within: bool, tx| {
             if within {
                 window.surface_entered_from_view(FocusedSurface::Transcript);
-            } else if !window.transcript_focus.is_navigating() {
+            } else if !(window.transcript_focus.is_navigating() && tx.focused().is_none()) {
                 if !window.model.command_palette().is_open() {
                     window.transcript_focus.clear();
                 }
@@ -441,7 +460,7 @@ fn transcript(
             }
         })
         .child(rows);
-    if let Some(indicator) = window.model.working_indicator() {
+    if let Some(indicator) = working_indicator {
         let show_subagents = window.model.has_working_subagents_for_picker();
         let model_name = indicator.model.as_ref().map(|(provider, model)| {
             window
@@ -669,8 +688,9 @@ fn drawn_row(
     drawing: &Drawing,
     window: &Window,
     selected: Option<&str>,
+    row_set: Option<(usize, usize)>,
 ) -> El {
-    let row = match units {
+    let mut row = match units {
         [TranscriptUnit::TurnFold(marker), work @ ..] => {
             turn_fold(key, *marker, work, drawing, window, selected)
         }
@@ -683,6 +703,9 @@ fn drawn_row(
         }
         [] => el(),
     };
+    if let Some((position, total)) = row_set {
+        row = row.position_in_set(position, total);
+    }
     row.py(6.0)
         .on_secondary_press(|window: &mut Window, press, tx| window.offer_copy(press, None, tx))
 }
@@ -879,11 +902,35 @@ fn drawn_unit(
                     (selected != actual).then(|| format!("{selected} · {actual}"))
                 });
             let spoken = agent_message_spoken(message, window);
+            let focus_key = message_focus_key(key);
+            let stop_selected = selected == Some(focus_key.as_str());
+            // Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` calls `El::link`, which
+            // sets `focus.enabled = true`, and Rune's `focus_group()` stops ascending at the first
+            // focusable ancestor (`takes_focus`). Keeping the outer `listitem` non-focusable and
+            // placing the roving keyboard stop as a sibling before the Markdown body keeps both
+            // this stop and every Markdown link inside the Transcript's single `focus_group()`, so
+            // `tab_order()` crosses the Transcript in strictly one Tab stop in every direction;
+            // removed once upstream Rune lets `Markdown` opt links out of Tab order or lets a
+            // `focus_group` absorb focusable descendants.
+            let focus_stop = focusable_row(
+                el().key(focus_key.clone())
+                    .role("group")
+                    .label(spoken.clone())
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(1.0, 1.0),
+                &focus_key,
+                &drawing.session,
+                stop_selected,
+                k,
+            )
+            .no_focus_ring();
             let mut body = unit_el
                 .role("listitem")
                 .label(spoken)
                 .radius(k.radius.md)
-                .gap(4.0);
+                .focus_ring_for(focus_key, 3.0, 0.0, k.c.border_focus)
+                .gap(4.0)
+                .child(focus_stop);
             if let Some(heading) = heading {
                 body = body.child(
                     text(heading)
@@ -892,20 +939,14 @@ fn drawn_unit(
                         .color(k.c.text_muted),
                 );
             }
-            focusable_row(
-                body.child(crate::pictures::markdown::agent_message_view(
-                    key,
-                    message,
-                    drawing.origin.clone(),
-                    &drawing.markdown,
-                    k,
-                    window,
-                )),
+            body.child(crate::pictures::markdown::agent_message_view(
                 key,
-                &drawing.session,
-                is_selected,
+                message,
+                drawing.origin.clone(),
+                &drawing.markdown,
                 k,
-            )
+                window,
+            ))
         }
         TranscriptUnit::Provisional(pending) => {
             let spoken =
