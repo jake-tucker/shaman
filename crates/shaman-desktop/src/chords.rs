@@ -236,6 +236,18 @@ impl Window {
             }
             return true;
         }
+        if matches!(self.server, ServerStanding::Attached)
+            && !self.reconnect_overlay_open()
+            && !self.restart_dialog_open()
+            && !self.viewer_open()
+            && self.settings.is_open()
+            && pressed(self.platform, ev) == Some(SemanticCommandId::SettingsOpen)
+        {
+            if !tx.key_repeat() {
+                self.close_settings(tx);
+            }
+            return true;
+        }
         if self.window_covered() || !self.model.key_surface().takes_window_chords() {
             return false;
         }
@@ -421,6 +433,12 @@ impl Window {
             }
             SemanticCommandId::RemoteRetry => {
                 self.retry_unreachable_outlook();
+                true
+            }
+            SemanticCommandId::SettingsOpen => {
+                if !tx.key_repeat() {
+                    self.open_settings(tx);
+                }
                 true
             }
             SemanticCommandId::ServerRestart => {

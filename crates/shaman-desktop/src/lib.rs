@@ -59,6 +59,7 @@ mod scenes;
 #[cfg(test)]
 mod served;
 mod sessions;
+mod settings;
 #[doc(hidden)]
 pub mod shell_env;
 #[doc(hidden)]

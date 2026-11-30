@@ -3073,3 +3073,65 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
     served.close();
     drop(server);
 }
+
+#[test]
+fn changing_and_resetting_a_setting_round_trips_through_the_server_and_updates_the_sidebar() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-settings"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let ws = workspace(&holder);
+
+    let session = tokio.block_on(server.begin(&ws, "Settings round trip"));
+    let mut served = Served::on(&server);
+
+    let row = crate::sessions::key_of(&SessionReference::new(Default::default(), session));
+    served.until("the Session is listed", |rt| find(rt, &row));
+    let height_detailed = crate::testing::rect(&served.rt, &row).h;
+
+    // Open the settings view via the Sidebar foot gear and switch `sidebar.rowDensity` to Compact.
+    press(&mut served.rt, crate::settings::GEAR_BUTTON_KEY);
+    assert!(served.rt.state.settings.is_open());
+
+    let compact_segment = crate::settings::row_segment_key("sidebar.rowDensity", 2);
+    press(&mut served.rt, &compact_segment);
+
+    served.until("the Server commits sidebar.rowDensity = compact", |rt| {
+        (rt.state.model.settings().sidebar.row_density
+            == shaman_protocol::SidebarRowDensity::Compact)
+            .then_some(())
+    });
+    assert!(
+        find(
+            &served.rt,
+            &crate::settings::row_dot_key("sidebar.rowDensity")
+        )
+        .is_some()
+    );
+    let reset_key = crate::settings::row_reset_key("sidebar.rowDensity");
+    assert!(find(&served.rt, &reset_key).is_some());
+    let height_compact = crate::testing::rect(&served.rt, &row).h;
+    assert!(
+        height_compact < height_detailed,
+        "changing sidebar.rowDensity to compact should shrink the Sidebar row behind the sheet ({height_compact} vs {height_detailed})"
+    );
+
+    // Press Reset and verify the pin is removed on the Server and the Sidebar row returns to detailed.
+    press(&mut served.rt, &reset_key);
+    served.until("the Server removes the sidebar.rowDensity pin", |rt| {
+        (rt.state.model.settings().sidebar.row_density
+            == shaman_protocol::SidebarRowDensity::Detailed)
+            .then_some(())
+    });
+    assert!(
+        find(
+            &served.rt,
+            &crate::settings::row_dot_key("sidebar.rowDensity")
+        )
+        .is_none()
+    );
+    assert!(find(&served.rt, &reset_key).is_none());
+    assert_eq!(crate::testing::rect(&served.rt, &row).h, height_detailed);
+
+    served.close();
+    drop(server);
+}

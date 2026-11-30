@@ -334,15 +334,33 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
         let _ = open_and_attach(&mut rt, fixtures::snapshot(&s1, "First"));
         let _ = asked(&mut replies);
 
-        // Chords for unbuilt surfaces whose commands are available do nothing and write nothing to the composer line.
+        // Settings chord toggles the settings view open and shut without writing to the composer line.
         send_chord(&mut rt, platform, ',', false);
         assert!(
-            find(&rt, "composer-line").is_none(),
-            "{platform:?}: unbuilt Settings chord says nothing"
+            rt.state.settings.is_open(),
+            "{platform:?}: Settings chord opens the settings view"
         );
         assert!(
-            !rt.state.has_picker_open(),
-            "{platform:?}: unbuilt Settings chord opens no dialog"
+            find(&rt, "composer-line").is_none(),
+            "{platform:?}: Settings chord writes nothing to the composer line"
+        );
+        send_chord(&mut rt, platform, ',', false);
+        assert!(
+            !rt.state.settings.is_open(),
+            "{platform:?}: Settings chord again closes the settings view"
+        );
+
+        // An unbuilt command whose surface does not exist yet does nothing and writes nothing to the composer line.
+        let mut handled = true;
+        rt.update(|w, tx| handled = w.run_command(SemanticCommandId::SessionContext, tx));
+        rt.frame(0.0);
+        assert!(
+            !handled,
+            "{platform:?}: unbuilt command returns false without acting"
+        );
+        assert!(
+            find(&rt, "composer-line").is_none(),
+            "{platform:?}: unbuilt command says nothing"
         );
 
         // Command palette chord toggles the palette open and shut.

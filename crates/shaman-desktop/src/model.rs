@@ -195,6 +195,7 @@ impl Window {
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
         self.restart.clear();
+        self.settings.close_and_clear();
         self.pictures.clear_in_flight();
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
@@ -427,6 +428,23 @@ impl Window {
                 self.model.say(error);
                 return Vec::new();
             }
+            RuntimeEvent::SettingMutated {
+                request_id,
+                snapshot,
+            } => {
+                let was = self.pinned();
+                let had_settings = self.model.settings_received();
+                self.settings.complete_request(request_id);
+                let applied = self.apply(ClientEvent::SettingsReported(snapshot));
+                self.adopt_settings_effects(tx, had_settings, was);
+                let mut asks = owed::owed(applied);
+                asks.extend(self.listing_asks());
+                return asks;
+            }
+            RuntimeEvent::SettingMutationFailed { request_id, .. } => {
+                self.handle_setting_mutation_failed(tx, request_id);
+                return Vec::new();
+            }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -555,6 +573,7 @@ impl Window {
         let before_origins = self.catalog_origins();
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
+            self.settings.clear_transient();
         }
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         self.model
@@ -567,20 +586,7 @@ impl Window {
             };
         let remotes_changed = applied.remotes.take();
         let outlook_left_remote = applied.outlook_left_remote.take();
-        // The window opens under its Server's Settings as they first arrive.
-        if !had_settings && self.model.settings_received() {
-            self.take_opening();
-        } else if self.model.settings_received() {
-            let hide_subsessions = self.model.settings().sidekick.hide_subsessions;
-            let shown = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
-            self.model
-                .sidebar_mut()
-                .adopt_hide_subsessions(hide_subsessions, shown);
-        }
-        let pinned = self.pinned();
-        if pinned != was {
-            self.services.appearance.force(tx, pinned);
-        }
+        self.adopt_settings_effects(tx, had_settings, was);
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {
             self.finish_remotes_changed(
@@ -594,6 +600,33 @@ impl Window {
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
         asks
+    }
+
+    /// Reconciles desktop-side presentation effects after any Settings snapshot lands: first-arrival pane layout,
+    /// Sidebar subsession hiding, pending settings-view edits, and forcing the native frame appearance.
+    fn adopt_settings_effects(
+        &mut self,
+        tx: &mut Tx,
+        had_settings: bool,
+        was_pinned: Option<Form>,
+    ) {
+        // The window opens under its Server's Settings as they first arrive.
+        if !had_settings && self.model.settings_received() {
+            self.take_opening();
+        } else if self.model.settings_received() {
+            let hide_subsessions = self.model.settings().sidekick.hide_subsessions;
+            let shown = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
+            self.model
+                .sidebar_mut()
+                .adopt_hide_subsessions(hide_subsessions, shown);
+        }
+        if self.model.settings_received() {
+            self.settings.reconcile_settings(self.model.settings());
+        }
+        let pinned = self.pinned();
+        if pinned != was_pinned {
+            self.services.appearance.force(tx, pinned);
+        }
     }
 
     /// Clears desktop-only UI state referencing `origin` once that Remote has
@@ -688,7 +721,8 @@ impl Window {
         asks.push(self.resolve_outlook_landing(Outlook::Local));
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
         self.synced_surface = None;
-        if !self.reconnect_overlay_open() && !self.restart_dialog_open() {
+        if !self.reconnect_overlay_open() && !self.restart_dialog_open() && !self.settings.is_open()
+        {
             self.composer.focused = true;
             tx.focus_when_shown("composer", false);
         }
@@ -1119,6 +1153,7 @@ impl Window {
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
                 && !self.restart_dialog_open()
+                && !self.settings.is_open()
                 && !self.viewer_open()
             {
                 self.composer.focused |= replaced;
@@ -1200,7 +1235,7 @@ impl Window {
                 }
             }
             // Never fall through to `self.submit(delivery)` for a matched known slash command: an unbuilt command
-            // (such as `/settings`, `/rename ...`, or `/move ...`) must never be sent on as a literal user Prompt.
+            // (such as `/context`, `/rename ...`, or `/move ...`) must never be sent on as a literal user Prompt.
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {
@@ -1241,6 +1276,7 @@ impl Window {
     /// keyboard focus with the main view's foot surface.
     fn close_sheets_and_pickers(&mut self) {
         self.cancel_restart_dialog();
+        self.settings.close();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();
         }

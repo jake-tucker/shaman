@@ -1,6 +1,5 @@
-//! The strip at the Sidebar's foot, which names the Channel the window serves where that is not the release one, as
-//! the window's title does ("Shaman · debug"). The gear that opens the settings view joins it at its left with that
-//! view.
+//! The strip at the Sidebar's foot: the settings gear button at its left, and the Channel tag at its right where the
+//! Channel is not the release one, as the window's title does ("Shaman · debug").
 
 use rune::{El, row, text};
 use rune_kit::Kit;
@@ -21,15 +20,17 @@ pub(crate) fn window_title(channel: &Channel) -> String {
     }
 }
 
-/// The foot: a strip across the Sidebar's bottom, holding the Channel's tag where there is one to name.
+/// The foot: a strip across the Sidebar's bottom, holding the settings gear at its left and the Channel's tag at its
+/// right where there is one to name.
 pub(super) fn view(window: &Window, kit: &Kit) -> El {
     let strip = row()
         .key("sidebar-foot")
         .w_full()
         .h(32.0)
-        .px(12.0)
+        .px(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base);
+        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
+        .child(crate::settings::gear_button(window, kit));
     if window.channel.is_release() {
         return strip;
     }

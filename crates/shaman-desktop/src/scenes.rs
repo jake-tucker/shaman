@@ -1031,6 +1031,25 @@ pub(crate) const SCENES: &[Scene] = &[
     ("model-picker-unknown-posture", |w| {
         pose_model_picker_session(w, false, true);
     }),
+    // The settings view over the window with two rows differing from built-in defaults (dot and "Reset" shown).
+    ("settings", |w| {
+        working(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.sidebar.row_density = SidebarRowDensity::Balanced;
+            settings.sidekick.hide_subsessions = false;
+        }));
+        w.settings.pose_open();
+    }),
+    // The settings view below 560 points wide: controls stacked beneath each row's label and description.
+    ("settings-narrow", |w| {
+        working(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.sidebar.row_density = SidebarRowDensity::Balanced;
+            settings.sidekick.hide_subsessions = false;
+        }));
+        w.settings.narrow_preview = true;
+        w.settings.pose_open();
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
