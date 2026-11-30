@@ -25,7 +25,7 @@ Run once before the first release, on a Mac and on Windows.
    - [ ] Return to go on and Shift+Return to go back in a questionnaire.
 4. **Trackpad**
    - [ ] The picture viewer's pinch on a trackpad.
-5. **The mark**
+5. **The app icon**
    - [ ] In a Dock, a Windows taskbar, and a title bar.
    - [ ] The tinted forms under a tint a person sets.
    - [ ] The plate's size and corner beside Windows 11's own icons.

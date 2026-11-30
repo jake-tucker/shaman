@@ -83,6 +83,7 @@ USAGE
 read_workspace_version() {
     local cargo_toml=$1 version
     version=$(awk -F'"' '
+        { sub(/\r$/, "") }
         /^\[/ { in_section = ($0 == "[workspace.package]") }
         in_section && /^version *=/ { print $2; exit }
     ' "$cargo_toml")
@@ -409,10 +410,13 @@ main() {
             fi
 
             # Plain .dmg holding the stapled bundle and a link to Applications, with no artwork.
+            # Built, signed, notarized, and stapled inside `$work` before moving into `$out_abs`, so a failure
+            # never leaves an unsigned or unnotarized `.dmg` in `--out`.
             ln -s /Applications "$dmg_stage/Applications"
+            local staged_dmg="$work/$file"
             local attempt made=false
             for attempt in 1 2 3 4 5; do
-                if hdiutil create -volname "$APP_NAME" -srcfolder "$dmg_stage" -ov -format UDZO "$out_abs/$file" > /dev/null; then
+                if hdiutil create -volname "$APP_NAME" -srcfolder "$dmg_stage" -ov -format UDZO "$staged_dmg" > /dev/null; then
                     made=true
                     break
                 fi
@@ -420,7 +424,7 @@ main() {
                 sleep 5
             done
             if [ "$made" != true ]; then
-                fail "hdiutil could not create $out_abs/$file"
+                fail "hdiutil could not create $staged_dmg"
             fi
 
             if [ -n "$sign_identity" ]; then
@@ -428,17 +432,18 @@ main() {
                 if [ -n "$keychain" ]; then
                     dmg_codesign_args+=(--keychain "$keychain")
                 fi
-                codesign "${dmg_codesign_args[@]}" "$out_abs/$file"
-                codesign --display --verbose=2 "$out_abs/$file"
+                codesign "${dmg_codesign_args[@]}" "$staged_dmg"
+                codesign --display --verbose=2 "$staged_dmg"
 
                 if [ "$skip_notarize" != true ]; then
-                    notarize_macos "$out_abs/$file" image "$notary_key" "$notary_key_id" "$notary_issuer"
-                    xcrun stapler staple "$out_abs/$file"
-                    xcrun stapler validate "$out_abs/$file"
-                    spctl --assess --type open --context context:primary-signature -vvv "$out_abs/$file"
+                    notarize_macos "$staged_dmg" image "$notary_key" "$notary_key_id" "$notary_issuer"
+                    xcrun stapler staple "$staged_dmg"
+                    xcrun stapler validate "$staged_dmg"
+                    spctl --assess --type open --context context:primary-signature -vvv "$staged_dmg"
                 fi
             fi
 
+            mv -f "$staged_dmg" "$out_abs/$file"
             (cd "$out_abs" && write_sha256 "$file")
             printf 'Packaged %s\n' "$out_abs/$file"
             ;;
@@ -461,7 +466,9 @@ main() {
             (
                 cd "$work"
                 if command -v pwsh > /dev/null 2>&1; then
-                    pwsh -NoProfile -Command "Compress-Archive -Path '$stem' -DestinationPath '$file' -Force"
+                    STEM="$stem" FILE="$file" pwsh -NoProfile -Command 'Compress-Archive -Path $env:STEM -DestinationPath $env:FILE -Force'
+                elif command -v powershell > /dev/null 2>&1; then
+                    STEM="$stem" FILE="$file" powershell -NoProfile -Command 'Compress-Archive -Path $env:STEM -DestinationPath $env:FILE -Force'
                 elif command -v zip > /dev/null 2>&1; then
                     zip -q -r "$file" "$stem"
                 elif command -v python3 > /dev/null 2>&1; then
@@ -473,7 +480,7 @@ with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             full = os.path.join(dirpath, name)
             zf.write(full, full)' "$stem" "$file"
                 else
-                    fail "pwsh, zip, or python3 is required to build $file"
+                    fail "pwsh, powershell, zip, or python3 is required to build $file"
                 fi
             )
             mv -f "$work/$file" "$out_abs/$file"

@@ -177,6 +177,7 @@ fn the_app_its_icon_the_lock_and_the_toolchain_start_its_workflow() {
 }
 
 /// Reads the workspace's version from `[workspace.package]` in the root `Cargo.toml`.
+#[cfg(unix)]
 fn workspace_version() -> String {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     let mut in_section = false;
@@ -336,11 +337,28 @@ fn release_packaging_workflow_contract() {
 fn one_id_with_guarding_comments_and_workspace_version_everywhere() {
     let root = root();
 
-    // 1. `launch.rs` sets `ai.shaman.desktop` with a guarding comment.
+    // 1. `launch.rs` sets `ai.shaman.desktop` with a guarding comment, `lib.rs` hands it to Rune before
+    //    `app.run()`, and `os.rs` passes it to `rune::set_app_id` so Linux desktops match `ai.shaman.desktop.desktop`.
     let launch_rs =
         std::fs::read_to_string(root.join("crates/shaman-desktop/src/launch.rs")).unwrap();
     assert!(launch_rs.contains("const APP_ID: &str = \"ai.shaman.desktop\";"));
     assert!(launch_rs.contains("Do not change this lightly"));
+    let lib_rs = std::fs::read_to_string(root.join("crates/shaman-desktop/src/lib.rs")).unwrap();
+    let hand_pos = lib_rs
+        .find("launch::hand_app_id(&channel, &mut os::RuneAppId);")
+        .expect("lib.rs must hand the app id to Rune before running the window");
+    let run_pos = lib_rs
+        .find("app.run();")
+        .expect("lib.rs must run the Rune app");
+    assert!(
+        hand_pos < run_pos,
+        "launch::hand_app_id must run before app.run()"
+    );
+    let os_rs = std::fs::read_to_string(root.join("crates/shaman-desktop/src/os.rs")).unwrap();
+    assert!(
+        os_rs.contains("rune::set_app_id("),
+        "os.rs must pass the app id to rune::set_app_id"
+    );
 
     // 2. Linux desktop entry sets `ai.shaman.desktop` with a guarding comment and user-visible "Shaman".
     let desktop_entry =
@@ -594,6 +612,66 @@ fn packaging_script_produces_valid_linux_and_windows_archives() {
         std::fs::read(win_root.join("app-icon-256.png")).unwrap(),
         std::fs::read(root.join("assets/icon/app-icon-256.png")).unwrap()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn packaging_script_reads_workspace_version_from_crlf_cargo_toml() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = root();
+    let version = workspace_version();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Mirror a checkout whose root Cargo.toml has CRLF line endings (as on Windows).
+    let checkout = tmp.path().join("checkout");
+    std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+    let crlf_manifest = std::fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    std::fs::write(checkout.join("Cargo.toml"), crlf_manifest).unwrap();
+    std::fs::copy(
+        root.join("scripts/package-desktop.sh"),
+        checkout.join("scripts/package-desktop.sh"),
+    )
+    .unwrap();
+    symlink(root.join("assets"), checkout.join("assets")).unwrap();
+    symlink(root.join("crates"), checkout.join("crates")).unwrap();
+
+    let app_in = tmp.path().join("shaman-desktop.exe");
+    let shaman_in = tmp.path().join("shaman.exe");
+    std::fs::write(&app_in, b"crlf-app").unwrap();
+    std::fs::write(&shaman_in, b"crlf-shaman").unwrap();
+    std::fs::set_permissions(&app_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&shaman_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = tmp.path().join("out");
+    let target = "x86_64-pc-windows-msvc";
+    // Omit `--tag` so the script derives `v<version>` directly from the CRLF Cargo.toml.
+    let output = Command::new("bash")
+        .arg(checkout.join("scripts/package-desktop.sh"))
+        .args(["--target", target])
+        .arg("--app")
+        .arg(&app_in)
+        .arg("--shaman")
+        .arg(&shaman_in)
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .expect("package-desktop.sh runs against CRLF Cargo.toml");
+    assert!(
+        output.status.success(),
+        "packaging failed on CRLF Cargo.toml: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let archive = format!("shaman-desktop-v{version}-{target}.zip");
+    assert!(
+        out_dir.join(&archive).is_file(),
+        "expected {archive} derived from CRLF Cargo.toml"
+    );
+    verify_sha256_file(&out_dir, &format!("{archive}.sha256"));
 }
 
 #[cfg(target_os = "macos")]

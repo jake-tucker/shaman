@@ -350,7 +350,7 @@ jobs:
             exit 1
           fi
           if [ "$BARE_ARCHIVE" = zip ]; then
-            pwsh -NoProfile -Command "Expand-Archive -Path '$BARE_FILE' -DestinationPath '.' -Force"
+            pwsh -NoProfile -Command 'Expand-Archive -Path $env:BARE_FILE -DestinationPath . -Force'
           else
             tar -xzf "$BARE_FILE"
           fi
