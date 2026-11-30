@@ -1,0 +1,900 @@
+//! Headless tests for composer Slash Command and Skill completions, atomic
+//! Skill Invocation pills, TUI-only command answers, `/exit`, availability
+//! refusals, short-window clamping, and accessibility (spec E4, E10, E11, E16).
+
+use rune::{Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::commands::{SemanticCommandId, tui_command_unavailable_message};
+use shaman_client_model::completion::AUTOCOMPLETE_LIMIT;
+use shaman_client_model::entrance::ClientTransition;
+use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{
+    AdmitPromptRequest, ExecutionDirectory, MessageStatus, Outlook, PromptDelivery, ProviderId,
+    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
+    SkillCatalogStatus, SkillDescriptor, SkillId, TurnStatus,
+};
+
+use super::completion::{
+    COMPLETION_LIST_KEY, COMPLETION_MESSAGE_KEY, COMPLETION_PANEL_KEY, command_row_key,
+    skill_row_key,
+};
+use crate::fixtures;
+use crate::platform::Platform;
+use crate::testing::{asked, element, find, hand, opened, press, rect, running, text_of};
+use crate::window::{BAND, Window};
+
+type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
+
+const BARE: Mods = Mods {
+    shift: false,
+    cmd: false,
+    alt: false,
+    ctrl: false,
+    logo: false,
+};
+const SHIFT: Mods = Mods {
+    shift: true,
+    ..BARE
+};
+const CTRL: Mods = Mods { ctrl: true, ..BARE };
+const CMD: Mods = Mods { cmd: true, ..BARE };
+
+fn session(title: &str, turns: usize, working: bool) -> SessionSnapshot {
+    let mut snapshot = fixtures::snapshot(&fixtures::session(), title);
+    snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: shaman_protocol::ModelId::new("gpt-5.4"),
+        options: Default::default(),
+    });
+    fixtures::conversation(&mut snapshot, turns);
+    if !working {
+        snapshot.turns.last_mut().unwrap().status = TurnStatus::Completed;
+        snapshot.messages.last_mut().unwrap().status = MessageStatus::Completed;
+        snapshot.session.status = shaman_protocol::SessionStatus::Idle;
+    }
+    snapshot
+}
+
+fn reference(snapshot: &SessionSnapshot) -> SessionReference {
+    SessionReference::new(Outlook::Local, snapshot.session.id)
+}
+
+fn open_session(
+    snapshot: &SessionSnapshot,
+    platform: Platform,
+) -> (Runtime<Window>, Replies, crate::os::Recorded) {
+    let crate::testing::Opened {
+        mut rt, recorded, ..
+    } = opened();
+    rt.update(move |window, _| window.platform = platform);
+    let mut replies = running(&mut rt);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListSessions(request)) => Some(request),
+            _ => None,
+        })
+        .expect("window asks for sessions");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionsListed {
+            request,
+            sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
+        },
+    );
+    press(&mut rt, &crate::sessions::key_of(&reference(snapshot)));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference(snapshot),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+    (rt, replies, recorded)
+}
+
+fn on_landing(platform: Platform) -> (Runtime<Window>, Replies, crate::os::Recorded) {
+    let crate::testing::Opened {
+        mut rt, recorded, ..
+    } = opened();
+    rt.update(move |window, _| {
+        window.platform = platform;
+        window.composer.focused = true;
+    });
+    let mut replies = running(&mut rt);
+    settle(&mut rt);
+    asked(&mut replies);
+    (rt, replies, recorded)
+}
+
+fn settle(rt: &mut Runtime<Window>) {
+    rt.settle_all();
+    rt.frame(0.0);
+    for _ in 0..4 {
+        rt.frame(0.5);
+    }
+}
+
+fn send_key(rt: &mut Runtime<Window>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(0.0);
+}
+
+fn tap(rt: &mut Runtime<Window>, key: Key) {
+    send_key(rt, key, BARE);
+}
+
+fn typed(rt: &mut Runtime<Window>, words: &str) {
+    tap(rt, Key::Text(words.to_owned()));
+}
+
+fn draft(rt: &Runtime<Window>) -> String {
+    let key = rt.state.model.draft_in_view();
+    rt.state.model.drafts().text(&key).to_owned()
+}
+
+fn admitted(replies: &mut Replies) -> Vec<AdmitPromptRequest> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+fn interrupted(replies: &mut Replies) -> bool {
+    asked(replies)
+        .iter()
+        .any(|ask| matches!(ask, Ask::Model(ClientTransition::InterruptSession { .. })))
+}
+
+fn skill(name: &str, description: &str, scope: Option<&str>) -> SkillDescriptor {
+    SkillDescriptor {
+        id: SkillId::new(format!("skill:{name}")),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        scope: scope.map(str::to_owned),
+    }
+}
+
+fn deliver_skills(
+    rt: &mut Runtime<Window>,
+    skills: Vec<SkillDescriptor>,
+    max_distinct_invocations: Option<u32>,
+) {
+    let request = rt
+        .state
+        .skill_catalog_request()
+        .expect("open session has a skill catalog request");
+    let catalog = SkillCatalog {
+        provider: request.provider.clone(),
+        execution_directory: request.execution_directory.clone(),
+        skills,
+        capabilities: SkillCatalogCapabilities {
+            max_distinct_invocations,
+            supported_deliveries: Vec::new(),
+        },
+        status: SkillCatalogStatus::Fresh { warning: None },
+    };
+    hand(rt, RuntimeEvent::SkillsListed { request, catalog });
+    rt.frame(0.0);
+}
+
+fn completion_option_keys(rt: &Runtime<Window>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|el| !el.exiting && el.role == "option")
+        .filter_map(|el| el.key)
+        .filter(|key| key.starts_with("composer-completion-"))
+        .collect()
+}
+
+fn active_descendant(rt: &Runtime<Window>) -> Option<String> {
+    let tree = rt.accessibility_tree();
+    let composer = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("composer"))
+        .map(|(_, node)| node)?;
+    let target = composer.active_descendant()?;
+    tree.nodes
+        .iter()
+        .find(|(id, _)| *id == target)
+        .and_then(|(_, node)| node.author_id().map(str::to_owned))
+}
+
+#[test]
+fn slash_completions_open_at_most_ten_and_keep_transcript_field_reading_and_button_still() {
+    let idle = session("Completions", 3, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    let viewport = crate::transcript::viewport_key(&reference(&idle));
+
+    let transcript_before = rect(&rt, &viewport);
+    let box_before = rect(&rt, "composer-box");
+    let field_before = rect(&rt, "composer");
+    let reading_before = rect(&rt, "composer-agent-reading");
+    let button_before = rect(&rt, "composer-button");
+    assert_eq!(
+        element(&rt, "composer-box").radius,
+        10.0,
+        "composer-box keeps rounded top corners while completion is shut"
+    );
+
+    typed(&mut rt, "/");
+    // Advance slightly so entrance fade is active; nothing on screen may move in any frame.
+    rt.frame(1.0 / 60.0);
+
+    let panel_el = element(&rt, COMPLETION_PANEL_KEY);
+    assert!(
+        panel_el.opacity < 1.0,
+        "completion list fades in where it stands (opacity={} on first frame)",
+        panel_el.opacity
+    );
+    settle(&mut rt);
+    assert!(
+        (element(&rt, COMPLETION_PANEL_KEY).opacity - 1.0).abs() < 0.01,
+        "completion list reaches full opacity once settled"
+    );
+    assert!(
+        element(&rt, "composer-box").radius < 0.01,
+        "composer-box squares its top corners while completion is open"
+    );
+
+    let panel = rect(&rt, COMPLETION_PANEL_KEY);
+    let box_open = rect(&rt, "composer-box");
+    assert!(
+        (panel.x - box_open.x).abs() < 0.5 && (panel.w - box_open.w).abs() < 0.5,
+        "completion list must match composer-box width: panel={panel:?} box={box_open:?}"
+    );
+    assert!(
+        ((panel.y + panel.h) - box_open.y).abs() < 0.5,
+        "completion list must stand flush on top of composer-box: panel={panel:?} box={box_open:?}"
+    );
+    assert_eq!(rect(&rt, &viewport), transcript_before, "Transcript moved");
+    assert_eq!(box_open, box_before, "composer-box moved");
+    assert_eq!(rect(&rt, "composer"), field_before, "composer field moved");
+    assert_eq!(
+        rect(&rt, "composer-agent-reading"),
+        reading_before,
+        "agent reading moved"
+    );
+    assert_eq!(
+        rect(&rt, "composer-button"),
+        button_before,
+        "composer button moved"
+    );
+
+    let options = completion_option_keys(&rt);
+    assert_eq!(options.len(), AUTOCOMPLETE_LIMIT);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(options[0].as_str()),
+        "composer exposes active_descendant pointing to the selected option"
+    );
+
+    // Narrowing with letters keeps the list live; whitespace closes it.
+    typed(&mut rt, "mod");
+    let narrowed = completion_option_keys(&rt);
+    assert_eq!(
+        narrowed.first().map(String::as_str),
+        Some(command_row_key(SemanticCommandId::ModelList).as_str())
+    );
+    typed(&mut rt, " ");
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "whitespace ends the single-word slash trigger"
+    );
+    settle(&mut rt);
+    assert_eq!(
+        element(&rt, "composer-box").radius,
+        10.0,
+        "composer-box restores rounded top corners once completion shuts"
+    );
+    assert_eq!(rect(&rt, &viewport), transcript_before);
+}
+
+#[test]
+fn completion_list_clamps_below_band_and_scrolls_in_a_short_window() {
+    let idle = session("Short", 3, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    rt.set_viewport((1280.0, 300.0), 2.0);
+    settle(&mut rt);
+
+    typed(&mut rt, "/");
+    settle(&mut rt);
+
+    let panel = rect(&rt, COMPLETION_PANEL_KEY);
+    let box_rect = rect(&rt, "composer-box");
+    assert!(
+        panel.y >= BAND,
+        "short window must clamp completion list below the band ({BAND}): panel={panel:?}"
+    );
+    assert!(
+        ((panel.y + panel.h) - box_rect.y).abs() < 0.5,
+        "panel stays flush above composer-box in short window: panel={panel:?} box={box_rect:?}"
+    );
+    assert!(
+        (panel.w - box_rect.w).abs() < 0.5,
+        "panel keeps composer-box width in short window"
+    );
+
+    // Stepping down moves selection through the clamped list.
+    let first = active_descendant(&rt);
+    for _ in 0..7 {
+        tap(&mut rt, Key::Down);
+    }
+    let eighth = active_descendant(&rt);
+    assert_ne!(
+        first, eighth,
+        "arrow keys step through items in short window"
+    );
+    assert!(rect(&rt, COMPLETION_PANEL_KEY).y >= BAND);
+}
+
+#[test]
+fn navigation_uses_arrows_everywhere_ctrl_n_p_on_mac_alone_and_esc_stays_shut_in_token() {
+    for platform in Platform::ALL {
+        let name = platform.name();
+        let working = session("Keys", 2, true);
+        let (mut rt, mut replies, _) = open_session(&working, platform);
+
+        typed(&mut rt, "/");
+        let options = completion_option_keys(&rt);
+        assert_eq!(options.len(), AUTOCOMPLETE_LIMIT, "{name}");
+        assert_eq!(active_descendant(&rt).as_deref(), Some(options[0].as_str()));
+
+        tap(&mut rt, Key::Down);
+        assert_eq!(
+            active_descendant(&rt).as_deref(),
+            Some(options[1].as_str()),
+            "{name}: Down moves next"
+        );
+        tap(&mut rt, Key::Up);
+        assert_eq!(
+            active_descendant(&rt).as_deref(),
+            Some(options[0].as_str()),
+            "{name}: Up moves previous"
+        );
+        tap(&mut rt, Key::Up);
+        assert_eq!(
+            active_descendant(&rt).as_deref(),
+            Some(options[AUTOCOMPLETE_LIMIT - 1].as_str()),
+            "{name}: Up wraps to last"
+        );
+
+        // Esc shuts the list without clearing the draft or arming an interrupt on a working Turn.
+        tap(&mut rt, Key::Escape);
+        assert!(
+            find(&rt, COMPLETION_PANEL_KEY).is_none(),
+            "{name}: Esc shuts completion list"
+        );
+        assert_eq!(draft(&rt), "/", "{name}: Esc keeps draft");
+        assert!(
+            !rt.state.model.interrupt_armed(),
+            "{name}: Esc closing completion does not arm interrupt"
+        );
+        assert!(!interrupted(&mut replies), "{name}: nothing interrupted");
+
+        // Staying inside the dismissed token keeps the list shut.
+        typed(&mut rt, "mo");
+        assert!(
+            find(&rt, COMPLETION_PANEL_KEY).is_none(),
+            "{name}: typing further in the same token keeps list shut"
+        );
+        tap(&mut rt, Key::Left);
+        tap(&mut rt, Key::Right);
+        assert!(
+            find(&rt, COMPLETION_PANEL_KEY).is_none(),
+            "{name}: moving caret within the same token keeps list shut"
+        );
+
+        // Deleting back past `/` leaves the token; typing `/` reopens completions.
+        for _ in 0..3 {
+            tap(&mut rt, Key::Backspace);
+        }
+        assert_eq!(draft(&rt), "");
+        typed(&mut rt, "/");
+        assert!(
+            find(&rt, COMPLETION_PANEL_KEY).is_some(),
+            "{name}: re-entering a new slash token opens completions again"
+        );
+
+        // Ctrl+N / Ctrl+P step the list on macOS alone; off macOS Ctrl+N begins a new Session.
+        if platform == Platform::Mac {
+            send_key(&mut rt, Key::Text("n".to_owned()), CTRL);
+            assert_eq!(
+                active_descendant(&rt).as_deref(),
+                Some(options[1].as_str()),
+                "Mac: Ctrl+N steps next"
+            );
+            send_key(&mut rt, Key::Text("p".to_owned()), CTRL);
+            assert_eq!(
+                active_descendant(&rt).as_deref(),
+                Some(options[0].as_str()),
+                "Mac: Ctrl+P steps previous"
+            );
+        } else {
+            send_key(&mut rt, Key::Command('n'), CTRL);
+            assert!(
+                rt.state.model.open().route().is_none(),
+                "{name}: Ctrl+N begins a new Session off macOS"
+            );
+        }
+    }
+}
+
+#[test]
+fn tab_takes_completion_when_open_and_leaves_field_otherwise() {
+    let idle = session("TabComp", 1, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+
+    typed(&mut rt, "/asid");
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(command_row_key(SemanticCommandId::AsideToggle).as_str())
+    );
+    let aside_before = rt.state.panes.aside.is_open();
+    tap(&mut rt, Key::Tab);
+    assert_ne!(
+        rt.state.panes.aside.is_open(),
+        aside_before,
+        "Tab takes the selected slash command and runs it"
+    );
+    assert_eq!(draft(&rt), "", "draft cleared after running command");
+    assert!(element(&rt, "composer").focused, "focus stays in composer");
+
+    // With no completion list open, Tab leaves the field for the button.
+    tap(&mut rt, Key::Tab);
+    assert!(!element(&rt, "composer").focused);
+    assert!(element(&rt, "composer-button").focused);
+}
+
+#[test]
+fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit_and_recall() {
+    let mut idle = session("Skills", 1, false);
+    let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+    deliver_skills(
+        &mut rt,
+        vec![
+            skill("review", "Inspect the diff for bugs", Some("repo")),
+            skill("release", "Prepare release notes", None),
+            skill("lint", "Run linters", None),
+        ],
+        None,
+    );
+
+    // `$` mid-word or `$5` must not open Skill completions.
+    typed(&mut rt, "cost a$5 ");
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+    for _ in 0.."cost a$5 ".len() {
+        tap(&mut rt, Key::Backspace);
+    }
+
+    // `$re` opens Skill completions ranked by TUI rules: `review`, `release`, `lint`.
+    typed(&mut rt, "Check $re");
+    let options = completion_option_keys(&rt);
+    assert_eq!(
+        options,
+        vec![
+            skill_row_key(&SkillId::new("skill:review")),
+            skill_row_key(&SkillId::new("skill:release")),
+            skill_row_key(&SkillId::new("skill:lint")),
+        ]
+    );
+
+    // Taking `$review` with Return replaces `$re` with one pill + trailing space.
+    tap(&mut rt, Key::Enter);
+    assert_eq!(draft(&rt), "Check $review ");
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+    let pills: Vec<_> = rt
+        .state
+        .composer
+        .pills()
+        .map(|(r, id)| (r, id.to_owned()))
+        .collect();
+    assert_eq!(pills.len(), 1, "one Skill Invocation pill inserted");
+    assert_eq!(pills[0].0, 6..13);
+    assert_eq!(rt.state.composer.focus, 14);
+
+    // Delete the trailing space: caret now stands right after `$review` pill (byte 13),
+    // and completion must NOT spuriously reopen over the already-bound pill.
+    tap(&mut rt, Key::Backspace);
+    assert_eq!(draft(&rt), "Check $review");
+    assert_eq!(rt.state.composer.focus, 13);
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "caret at end of bound Skill pill does not reopen completion"
+    );
+
+    // Caret steps over the entire `$review` unit in one Left / Right press.
+    tap(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.composer.focus, 6,
+        "Left steps cleanly over $review from 13 to 6"
+    );
+    tap(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.composer.focus, 13,
+        "Right steps cleanly over $review from 6 to 13"
+    );
+
+    // A selection that touches the pill covers the entire pill.
+    send_key(&mut rt, Key::Left, SHIFT);
+    assert_eq!(
+        rt.state.composer.range(),
+        (6, 13),
+        "Shift+Left from pill end selects the whole pill"
+    );
+    // Collapse back to end and check programmatic partial selection snaps to cover it.
+    rt.update(|w, _| w.composer.set_selection(9, 13));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.composer.range(),
+        (6, 13),
+        "selection touching inside pill grows to cover the whole pill"
+    );
+
+    // Backspace from the pill's right edge takes the whole pill in one press.
+    rt.update(|w, _| w.composer.set_caret(13));
+    rt.frame(0.0);
+    tap(&mut rt, Key::Backspace);
+    assert_eq!(draft(&rt), "Check ", "Backspace removed $review whole");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+    assert!(
+        rt.state
+            .model
+            .drafts()
+            .get(&rt.state.model.draft_in_view())
+            .unwrap()
+            .bindings()
+            .iter()
+            .next()
+            .is_none(),
+        "Draft binding dropped with the pill"
+    );
+
+    // Undo brings `$review` back both as a Rune pill AND as an explicit Draft SkillInvocation.
+    send_key(&mut rt, Key::Command('z'), CMD);
+    assert_eq!(draft(&rt), "Check $review", "Undo restored $review text");
+    let restored_pills: Vec<_> = rt.state.composer.pills().map(|(r, _)| r).collect();
+    assert_eq!(restored_pills, vec![6..13], "Undo restored Rune pill");
+
+    // Submitting sends the Prompt with SkillInvocation carried on the wire.
+    typed(&mut rt, " now");
+    tap(&mut rt, Key::Enter);
+    let sent = admitted(&mut replies);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].prompt.text, "Check $review now");
+    assert_eq!(sent[0].prompt.skill_invocations.len(), 1);
+    assert_eq!(sent[0].prompt.skill_invocations[0].name, "review");
+    assert_eq!(
+        sent[0].prompt.skill_invocations[0].skill_id,
+        SkillId::new("skill:review")
+    );
+    assert_eq!(
+        sent[0].prompt.skill_invocations[0].scope.as_deref(),
+        Some("repo")
+    );
+    assert_eq!(sent[0].prompt.skill_invocations[0].span.range(), 6..13);
+
+    // After delivery, recalling the Prompt from history restores `$review` as a pill unit.
+    let prompt = sent[0].prompt.clone();
+    hand(
+        &mut rt,
+        RuntimeEvent::PromptAdmitted {
+            session: reference(&idle),
+            prompt_id: prompt.id,
+        },
+    );
+    idle.revision = shaman_protocol::SessionRevision(idle.revision.0 + 1);
+    idle.prompts.push(shaman_protocol::Prompt {
+        id: prompt.id,
+        text: prompt.text,
+        skill_invocations: prompt.skill_invocations,
+        attachments: Vec::new(),
+        delivery: PromptDelivery::Steer,
+        admission_order: shaman_protocol::PromptOrder(1),
+        status: shaman_protocol::PromptStatus::Delivered,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(shaman_client_model::events::SessionEvent::snapshot(
+            idle.clone(),
+        )),
+    );
+    tap(&mut rt, Key::Up);
+    assert_eq!(draft(&rt), "Check $review now");
+    let recalled_pills: Vec<_> = rt.state.composer.pills().map(|(r, _)| r).collect();
+    assert_eq!(
+        recalled_pills,
+        vec![6..13],
+        "recalling Prompt from history restores Skill Invocation as an atomic pill"
+    );
+}
+
+#[test]
+fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
+    let cases = [
+        (
+            "/connect",
+            SemanticCommandId::ConnectOpen,
+            "/connect isn't in the desktop app yet. Run `shaman` in a terminal and use /connect there.",
+        ),
+        (
+            "/pair",
+            SemanticCommandId::PairOpen,
+            "/pair isn't in the desktop app yet. Run `shaman` in a terminal and use /pair there.",
+        ),
+        (
+            "/serve",
+            SemanticCommandId::ServeOpen,
+            "/serve isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /serve there.",
+        ),
+        (
+            "/relay",
+            SemanticCommandId::RelayOpen,
+            "/relay isn't in the desktop app yet. Run `shaman relay`, or run `shaman` in a terminal and use /relay there.",
+        ),
+        (
+            "/metrics",
+            SemanticCommandId::MetricsShow,
+            "/metrics isn't in the desktop app yet. Run `shaman` in a terminal and use /metrics there.",
+        ),
+        (
+            "/themes",
+            SemanticCommandId::ThemeList,
+            "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",
+        ),
+        (
+            "/onboarding",
+            SemanticCommandId::OnboardingOpen,
+            "/onboarding isn't in the desktop app yet. Run `shaman` in a terminal and use /onboarding there.",
+        ),
+    ];
+
+    let idle = session("TuiCommands", 1, false);
+    let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+
+    // None of the seven appears in `/` completions.
+    typed(&mut rt, "/");
+    let initial = completion_option_keys(&rt);
+    for (_, id, _) in &cases {
+        assert!(
+            !initial.contains(&command_row_key(*id)),
+            "{id:?} must be omitted from `/` completions"
+        );
+    }
+    tap(&mut rt, Key::Backspace);
+
+    // Typed in full, none appears in completions and each is answered on the composer line with the draft kept.
+    for (written, id, expected) in cases {
+        assert_eq!(
+            tui_command_unavailable_message(id).as_deref(),
+            Some(expected)
+        );
+        typed(&mut rt, written);
+        let offered = completion_option_keys(&rt);
+        assert!(
+            !offered.contains(&command_row_key(id)),
+            "{written} must not appear in completions"
+        );
+        tap(&mut rt, Key::Enter);
+        assert_eq!(
+            text_of(&rt, "composer-line"),
+            expected,
+            "{written} composer line wording"
+        );
+        assert_eq!(draft(&rt), written, "{written}: draft must be kept");
+        assert!(
+            admitted(&mut replies).is_empty(),
+            "{written} must never send as a Prompt"
+        );
+        for _ in 0..written.len() {
+            tap(&mut rt, Key::Backspace);
+        }
+    }
+}
+
+#[test]
+fn slash_exit_quits_the_app_and_leaves_the_server_running() {
+    let idle = session("Exit", 1, false);
+    let (mut rt, mut replies, recorded) = open_session(&idle, Platform::Mac);
+
+    typed(&mut rt, "/ex");
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(command_row_key(SemanticCommandId::ApplicationExit).as_str())
+    );
+    tap(&mut rt, Key::Enter);
+    assert_eq!(*recorded.quits.borrow(), 1, "/exit quits the app");
+    assert!(admitted(&mut replies).is_empty(), "sends no Prompt");
+
+    // Also when typed in full after dismissing completions.
+    typed(&mut rt, "/exit");
+    tap(&mut rt, Key::Escape);
+    tap(&mut rt, Key::Enter);
+    assert_eq!(
+        *recorded.quits.borrow(),
+        2,
+        "typed-in-full /exit quits the app"
+    );
+}
+
+#[test]
+fn unavailable_listed_slash_commands_are_refused_with_the_availability_sentence() {
+    // On the Landing: `/compact` and `/settle` cannot act.
+    let (mut rt, mut replies, _) = on_landing(Platform::Mac);
+    typed(&mut rt, "/compact");
+    tap(&mut rt, Key::Enter);
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "Open a session to compact its context"
+    );
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "completion shuts on refusal so the composer line is visible"
+    );
+    assert!(admitted(&mut replies).is_empty());
+
+    // In an open Session: `/worktree` and `/questions` cannot act.
+    let idle = session("Open", 1, false);
+    let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+    typed(&mut rt, "/worktree");
+    tap(&mut rt, Key::Enter);
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "Start a new session before choosing a worktree"
+    );
+    assert!(admitted(&mut replies).is_empty());
+
+    for _ in 0.."/worktree".len() {
+        tap(&mut rt, Key::Backspace);
+    }
+    typed(&mut rt, "/questions");
+    tap(&mut rt, Key::Enter);
+    assert_eq!(text_of(&rt, "composer-line"), "No questionnaire is pending");
+    assert!(admitted(&mut replies).is_empty());
+}
+
+#[test]
+fn skill_completions_respect_ten_limit_provider_cap_loading_and_a11y_roles() {
+    let idle = session("Caps", 1, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+
+    // Before the Skill Catalog arrives: shows loading message.
+    typed(&mut rt, "$");
+    assert_eq!(text_of(&rt, COMPLETION_MESSAGE_KEY), "Loading skills…");
+
+    // Load 12 skills with max_distinct_invocations = 1.
+    let many: Vec<_> = (0..12)
+        .map(|i| skill(&format!("skill-{i:02}"), "A skill", None))
+        .collect();
+    deliver_skills(&mut rt, many, Some(1));
+    assert!(find(&rt, COMPLETION_MESSAGE_KEY).is_none());
+    let options = completion_option_keys(&rt);
+    assert_eq!(
+        options.len(),
+        AUTOCOMPLETE_LIMIT,
+        "at most ten Skills offered"
+    );
+
+    // Accessibility: listbox role on list, option role on rows.
+    let tree = rt.accessibility_tree();
+    let listbox = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some(COMPLETION_LIST_KEY))
+        .map(|(_, node)| node.role());
+    assert_eq!(listbox, Some(rune::accesskit::Role::ListBox));
+
+    // Take `skill-00`, then type `$skill`: `skill-00` stays offered, others are disabled (at limit).
+    tap(&mut rt, Key::Enter);
+    typed(&mut rt, "$skill");
+    let disabled_node = rt
+        .accessibility_tree()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.author_id() == Some("composer-completion-skill-skill:skill-01"))
+        .map(|(_, node)| node.is_disabled());
+    assert_eq!(
+        disabled_node,
+        Some(true),
+        "skills past provider distinct limit are marked aria_disabled"
+    );
+
+    // Failed catalog listing shows unavailable status.
+    let request = rt
+        .state
+        .skill_catalog_request()
+        .unwrap_or_else(|| SkillCatalogRequest {
+            provider: ProviderId::new("codex"),
+            execution_directory: ExecutionDirectory {
+                path: fixtures::workspace(),
+            },
+        });
+    hand(
+        &mut rt,
+        RuntimeEvent::SkillListingFailed {
+            request,
+            error: "provider offline".to_owned(),
+        },
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        text_of(&rt, COMPLETION_MESSAGE_KEY),
+        "Skills unavailable · provider offline"
+    );
+}
+
+#[test]
+fn skill_dismissal_stays_shut_in_token_and_pointer_click_takes_completion() {
+    let idle = session("SkillDismiss", 1, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    deliver_skills(
+        &mut rt,
+        vec![
+            skill("review", "Inspect diff", Some("repo")),
+            skill("lint", "Run linters", None),
+        ],
+        None,
+    );
+
+    typed(&mut rt, "Use $re");
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_some());
+
+    // Esc shuts; staying inside `$re` / `$rev` keeps it shut.
+    tap(&mut rt, Key::Escape);
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+    typed(&mut rt, "v");
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "typing inside dismissed skill token keeps list shut"
+    );
+    tap(&mut rt, Key::Left);
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "moving caret inside dismissed skill token keeps list shut"
+    );
+
+    // Stepping past `$` leaves the token; stepping back in reopens the list.
+    for _ in 0..3 {
+        tap(&mut rt, Key::Left);
+    }
+    assert_eq!(rt.state.composer.focus, 4, "caret stands before `$`");
+    tap(&mut rt, Key::Right);
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_some(),
+        "re-entering the skill token after leaving it opens the list again"
+    );
+
+    // Pressing a Skill row with the pointer inserts the Skill Invocation pill and keeps composer focus.
+    settle(&mut rt);
+    press(&mut rt, &skill_row_key(&SkillId::new("skill:lint")));
+    assert!(
+        draft(&rt).contains("$lint "),
+        "pointer press inserts chosen Skill: {:?}",
+        draft(&rt)
+    );
+    assert!(element(&rt, "composer").focused);
+}
+
+#[test]
+fn completion_and_skill_pill_scenes_draw_their_surfaces() {
+    let mut rt = crate::testing::Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "composer-completions-commands");
+    assert_eq!(completion_option_keys(&rt).len(), AUTOCOMPLETE_LIMIT);
+
+    crate::testing::pose(&mut rt, "composer-completions-skills");
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_some());
+    assert!(find(&rt, &skill_row_key(&SkillId::new("skill:review"))).is_some());
+
+    crate::testing::pose(&mut rt, "composer-skill-pill");
+    assert_eq!(rt.state.composer.pills().count(), 1);
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+}

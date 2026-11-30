@@ -1,0 +1,1095 @@
+//! Composer completions for Slash Commands (`/word`) and Skills (`$word`), plus
+//! atomic Skill Invocation pill bookkeeping and Skill Catalog state (spec E4,
+//! E10, E11, E16).
+//!
+//! Matching and ranking live in `shaman_client_model::completion` (ADR-0084):
+//! - `/word` as the whole draft (single line, no whitespace, caret at end)
+//!   offers at most [`AUTOCOMPLETE_LIMIT`] Slash Commands via
+//!   [`command_matches_for`] for [`ClientKind::Desktop`], omitting the seven
+//!   TUI-only commands.
+//! - `$word` at the start of a token offers at most [`AUTOCOMPLETE_LIMIT`]
+//!   Skills via [`skill_completion`], alongside disabled (at provider limit),
+//!   stale, and catalog status rows.
+//!
+//! The list renders inside a zero-height holder directly above `composer-box`,
+//! pinned flush to its top edge and exact width, squaring the corners the two
+//! share and fading in where it stands (`Transition::opacity().enter_in_instant()`),
+//! so the Transcript, the field, the agent reading, and the button never move.
+//! In a short window it clamps its height below the band and scrolls.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use rune::{Cursor, El, GrowthSpec, Mark, MarkRange, Transition, Tx, col, el, row, text};
+use rune_kit::popover::fit_scroll;
+use rune_kit::{Kit, PopupRowMetrics};
+use shaman_client_model::commands::{
+    SemanticCommandId, descriptor, slash_command_invocation, tui_command_unavailable_message,
+};
+use shaman_client_model::completion::{
+    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for, skill_completion, skill_trigger,
+    slash_trigger,
+};
+use shaman_client_model::text_binding::BindingKind;
+use shaman_protocol::{
+    ClientKind, Outlook, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
+    SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
+};
+
+use crate::chords::command_label;
+use crate::window::{BAND, Window};
+
+/// Element keys for the completion list overlay and its parts.
+pub(crate) const COMPLETION_HOLDER_KEY: &str = "composer-completion-holder";
+pub(crate) const COMPLETION_PANEL_KEY: &str = "composer-completion-panel";
+pub(crate) const COMPLETION_LIST_KEY: &str = "composer-completion-list";
+pub(crate) const COMPLETION_MESSAGE_KEY: &str = "composer-completion-message";
+
+/// Top clearance below the window band when clamping the completion list in a
+/// short window, in points.
+const TOP_CLEARANCE: f32 = BAND + 8.0;
+
+/// Vertical padding inside the completion list container, in points (top + bottom).
+const LIST_PAD: f32 = 4.0;
+
+/// Prefix for Skill Invocation pill IDs carried by Rune's `Mark::Pill`.
+const SKILL_PILL_PREFIX: &str = "skill:";
+
+/// Element key for a Slash Command completion row.
+pub(crate) fn command_row_key(id: SemanticCommandId) -> String {
+    format!("composer-completion-cmd-{}", id.as_str())
+}
+
+/// Element key for a Skill completion row (offered, disabled, or stale).
+pub(crate) fn skill_row_key(id: &SkillId) -> String {
+    format!("composer-completion-skill-{}", id.as_str())
+}
+
+/// Which kind of completion list is active or dismissed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionKind {
+    Commands,
+    Skills,
+}
+
+/// The matched token being completed and the byte span a chosen item replaces.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CompletionTrigger {
+    pub(crate) query: String,
+    pub(crate) replacement: Range<usize>,
+}
+
+/// One selectable candidate in the completion list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionCandidate {
+    Command(SemanticCommandId),
+    Skill(SkillDescriptor),
+}
+
+/// What confirming the selected completion asks the window to do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionConfirmation {
+    InvokeCommand(SemanticCommandId),
+    InsertSkill {
+        replacement: Range<usize>,
+        skill: SkillDescriptor,
+    },
+}
+
+/// Active completion list state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CompletionMode {
+    pub(crate) kind: CompletionKind,
+    pub(crate) trigger: CompletionTrigger,
+    pub(crate) candidates: Vec<CompletionCandidate>,
+    pub(crate) selected: usize,
+    pub(crate) disabled: Vec<SkillDescriptor>,
+    pub(crate) stale: Vec<SkillDescriptor>,
+    pub(crate) message: Option<String>,
+}
+
+impl CompletionMode {
+    fn has_rows(&self) -> bool {
+        !self.candidates.is_empty()
+            || !self.disabled.is_empty()
+            || !self.stale.is_empty()
+            || self.message.is_some()
+    }
+
+    fn confirmation(&self) -> Option<CompletionConfirmation> {
+        match self.candidates.get(self.selected)? {
+            CompletionCandidate::Command(id) => Some(CompletionConfirmation::InvokeCommand(*id)),
+            CompletionCandidate::Skill(skill) => Some(CompletionConfirmation::InsertSkill {
+                replacement: self.trigger.replacement.clone(),
+                skill: skill.clone(),
+            }),
+        }
+    }
+
+    fn active_row_key(&self) -> Option<String> {
+        match self.candidates.get(self.selected)? {
+            CompletionCandidate::Command(id) => Some(command_row_key(*id)),
+            CompletionCandidate::Skill(skill) => Some(skill_row_key(&skill.id)),
+        }
+    }
+
+    fn select_previous(&mut self) {
+        if !self.candidates.is_empty() {
+            self.selected = self
+                .selected
+                .checked_sub(1)
+                .unwrap_or(self.candidates.len() - 1);
+        }
+    }
+
+    fn select_next(&mut self) {
+        if !self.candidates.is_empty() {
+            self.selected = (self.selected + 1) % self.candidates.len();
+        }
+    }
+}
+
+/// A dismissed completion token: stays shut while the caret stays inside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DismissedToken {
+    kind: CompletionKind,
+    start: usize,
+}
+
+/// Desktop-side state for the composer's Slash Command and Skill completion list.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ComposerCompletion {
+    mode: Option<CompletionMode>,
+    dismissed: Option<DismissedToken>,
+    /// Last `(text_len, anchor, focus)` synced, so `composer::poll` detects
+    /// caret-only navigation (`←`/`→`/click) without re-running on idle frames.
+    last_observed: (usize, usize, usize),
+}
+
+impl ComposerCompletion {
+    /// Whether the completion list is currently visible over the composer.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.mode.as_ref().is_some_and(CompletionMode::has_rows)
+    }
+
+    /// Whether a Skill completion list is currently open.
+    pub(crate) fn is_skill_completion(&self) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|mode| mode.kind == CompletionKind::Skills)
+    }
+
+    /// The currently active completion mode, if visible.
+    pub(crate) fn mode(&self) -> Option<&CompletionMode> {
+        self.mode.as_ref().filter(|mode| mode.has_rows())
+    }
+
+    /// The active candidate row's element key for `aria-activedescendant`.
+    pub(crate) fn active_row_key(&self) -> Option<String> {
+        self.mode()?.active_row_key()
+    }
+
+    /// The confirmation for the currently highlighted candidate, if any.
+    pub(crate) fn selected_confirmation(&self) -> Option<CompletionConfirmation> {
+        self.mode()?.confirmation()
+    }
+
+    /// Moves the highlight to the previous selectable candidate, wrapping.
+    pub(crate) fn select_previous(&mut self) {
+        if let Some(mode) = self.mode.as_mut() {
+            mode.select_previous();
+        }
+    }
+
+    /// Moves the highlight to the next selectable candidate, wrapping.
+    pub(crate) fn select_next(&mut self) {
+        if let Some(mode) = self.mode.as_mut() {
+            mode.select_next();
+        }
+    }
+
+    /// Highlights candidate `index` directly (e.g. on pointer hover).
+    pub(crate) fn select_index(&mut self, index: usize) {
+        if let Some(mode) = self.mode.as_mut()
+            && index < mode.candidates.len()
+        {
+            mode.selected = index;
+        }
+    }
+
+    /// Shuts the active list and remembers its token so it stays shut while
+    /// the caret remains inside that token.
+    pub(crate) fn dismiss_active(&mut self) {
+        if let Some(mode) = self.mode.take() {
+            self.dismissed = Some(DismissedToken {
+                kind: mode.kind,
+                start: mode.trigger.replacement.start,
+            });
+        }
+    }
+
+    /// Clears both the open list and any dismissal memory (used when switching
+    /// drafts, recalling history, or clearing after a command runs).
+    pub(crate) fn reset(&mut self) {
+        self.mode = None;
+        self.dismissed = None;
+    }
+
+    /// Records the latest observed `(text_len, anchor, focus)` and returns
+    /// whether it changed since the previous observation.
+    pub(crate) fn observe_caret(&mut self, text_len: usize, anchor: usize, focus: usize) -> bool {
+        let now = (text_len, anchor, focus);
+        if self.last_observed == now {
+            false
+        } else {
+            self.last_observed = now;
+            true
+        }
+    }
+
+    /// Recomputes the completion state for the composer's current text,
+    /// caret/selection, existing pill spans, Skill Catalog, and bound Skills.
+    pub(crate) fn sync(
+        &mut self,
+        text: &str,
+        anchor: usize,
+        focus: usize,
+        pill_ranges: &[Range<usize>],
+        catalog: Option<&SkillCatalog>,
+        bound_skills: &HashSet<SkillId>,
+    ) {
+        self.last_observed = (text.len(), anchor, focus);
+
+        // With a non-empty text selection, never show completions.
+        if anchor != focus {
+            self.mode = None;
+            return;
+        }
+        let cursor = focus;
+
+        // 1. Skill trigger (`$word` at the start of a token), ignoring `$`
+        //    hard against or overlapping an existing inline pill.
+        if let Some((query, replacement)) = skill_trigger(text, cursor).filter(|(_, range)| {
+            !pill_ranges.iter().any(|pill| {
+                pill.end == range.start || (pill.start < range.end && range.start < pill.end)
+            })
+        }) {
+            if self.dismissed
+                == Some(DismissedToken {
+                    kind: CompletionKind::Skills,
+                    start: replacement.start,
+                })
+            {
+                self.mode = None;
+                return;
+            }
+            self.dismissed = None;
+            let trigger = CompletionTrigger {
+                query: query.to_owned(),
+                replacement,
+            };
+            let selected = self
+                .mode
+                .as_ref()
+                .filter(|mode| mode.kind == CompletionKind::Skills && mode.trigger == trigger)
+                .map_or(0, |mode| mode.selected);
+            let SkillCompletion {
+                offered,
+                stale,
+                disabled,
+                message,
+            } = skill_completion(&trigger.query, catalog, bound_skills);
+            let selected = selected.min(offered.len().saturating_sub(1));
+            self.mode = Some(CompletionMode {
+                kind: CompletionKind::Skills,
+                trigger,
+                candidates: offered
+                    .into_iter()
+                    .map(CompletionCandidate::Skill)
+                    .collect(),
+                selected,
+                disabled,
+                stale,
+                message,
+            });
+            return;
+        }
+
+        // 2. If a Slash Command list was dismissed, keep it shut while the
+        //    caret stays anywhere inside the same `/word` token (even if the
+        //    user arrows left into the middle of `/word` and back to the end).
+        if self.dismissed
+            == Some(DismissedToken {
+                kind: CompletionKind::Commands,
+                start: 0,
+            })
+        {
+            let still_in_slash_token = !text.contains('\n')
+                && text
+                    .strip_prefix('/')
+                    .is_some_and(|rest| !rest.chars().any(char::is_whitespace))
+                && cursor >= 1
+                && cursor <= text.len();
+            if still_in_slash_token {
+                self.mode = None;
+                return;
+            }
+            self.dismissed = None;
+        }
+
+        // 3. Slash Command trigger (`/word` as the whole draft, caret at end).
+        let Some((query, replacement)) = slash_trigger(text, cursor) else {
+            self.dismissed = None;
+            self.mode = None;
+            return;
+        };
+
+        // Never pop up unrelated fuzzy matches when the reader has spelled a
+        // TUI-only command in full (e.g. `/pair` or `/serve`), so Return
+        // answers it cleanly on the composer line with the draft kept.
+        if slash_command_invocation(text)
+            .and_then(tui_command_unavailable_message)
+            .is_some()
+        {
+            self.mode = None;
+            return;
+        }
+
+        let matches = command_matches_for(ClientKind::Desktop, query);
+        if matches.is_empty() {
+            self.mode = None;
+            return;
+        }
+        let trigger = CompletionTrigger {
+            query: query.to_owned(),
+            replacement,
+        };
+        let selected = self
+            .mode
+            .as_ref()
+            .filter(|mode| mode.kind == CompletionKind::Commands && mode.trigger == trigger)
+            .map_or(0, |mode| mode.selected)
+            .min(matches.len().saturating_sub(1));
+        self.mode = Some(CompletionMode {
+            kind: CompletionKind::Commands,
+            trigger,
+            candidates: matches
+                .into_iter()
+                .map(CompletionCandidate::Command)
+                .collect(),
+            selected,
+            disabled: Vec::new(),
+            stale: Vec::new(),
+            message: None,
+        });
+    }
+}
+
+/// The loaded Skill Catalog for the current Outlook and request, if any.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkillCatalogState {
+    loaded: Option<(Outlook, SkillCatalogRequest, SkillCatalog)>,
+}
+
+impl SkillCatalogState {
+    /// Returns the loaded catalog if it matches `outlook` and `request`.
+    pub(crate) fn get(
+        &self,
+        outlook: &Outlook,
+        request: &SkillCatalogRequest,
+    ) -> Option<&SkillCatalog> {
+        self.loaded
+            .as_ref()
+            .filter(|(loaded_outlook, loaded_request, _)| {
+                loaded_outlook == outlook && loaded_request == request
+            })
+            .map(|(_, _, catalog)| catalog)
+    }
+
+    /// Whether a catalog is already loaded for `(outlook, request)`.
+    pub(crate) fn has(&self, outlook: &Outlook, request: &SkillCatalogRequest) -> bool {
+        self.get(outlook, request).is_some()
+    }
+
+    /// Stores `catalog` for `(outlook, request)`.
+    pub(crate) fn store(
+        &mut self,
+        outlook: Outlook,
+        request: SkillCatalogRequest,
+        catalog: SkillCatalog,
+    ) {
+        self.loaded = Some((outlook, request, catalog));
+    }
+
+    /// Records a listing failure as an `Unavailable` catalog so `Wants::skills`
+    /// stops re-requesting automatically while explicit retry still sees it.
+    pub(crate) fn store_failed(
+        &mut self,
+        outlook: Outlook,
+        request: SkillCatalogRequest,
+        error: String,
+    ) {
+        let catalog = SkillCatalog {
+            provider: request.provider.clone(),
+            execution_directory: request.execution_directory.clone(),
+            skills: Vec::new(),
+            capabilities: SkillCatalogCapabilities {
+                max_distinct_invocations: None,
+                supported_deliveries: Vec::new(),
+            },
+            status: SkillCatalogStatus::Unavailable { message: error },
+        };
+        self.store(outlook, request, catalog);
+    }
+
+    /// Clears the stored catalog (e.g. on run end or Outlook turn).
+    pub(crate) fn clear(&mut self) {
+        self.loaded = None;
+    }
+
+    /// Clears the stored catalog if it belongs to `origin` (e.g. when a Remote
+    /// is removed or recovers from unreachable).
+    pub(crate) fn clear_origin(&mut self, origin: &Outlook) {
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|(loaded_origin, _, _)| loaded_origin == origin)
+        {
+            self.loaded = None;
+        }
+    }
+
+    /// Re-keys the stored catalog across a pushed Remote rename.
+    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if let Some((origin, _, _)) = &mut self.loaded {
+            renames.apply_origin(origin);
+        }
+    }
+}
+
+/// Maps Rune `Mark::Pill` IDs in the composer back to their `SkillInvocation`
+/// metadata so Undo and editor sync preserve exact Skill identity and scope.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ComposerPills {
+    next_id: u64,
+    skills: HashMap<String, SkillInvocation>,
+}
+
+impl ComposerPills {
+    /// Allocates a unique pill ID for `skill` and remembers its metadata.
+    pub(crate) fn register_skill(&mut self, skill: &SkillDescriptor) -> String {
+        self.next_id += 1;
+        let id = format!("{SKILL_PILL_PREFIX}{}", self.next_id);
+        self.skills.insert(
+            id.clone(),
+            SkillInvocation {
+                skill_id: skill.id.clone(),
+                name: skill.name.clone(),
+                scope: skill.scope.clone(),
+                span: TextSpan::from(0..0),
+            },
+        );
+        id
+    }
+
+    /// Allocates a unique pill ID for an existing `SkillInvocation` (used when
+    /// handing a draft over from the model into Rune's editor).
+    pub(crate) fn register_invocation(&mut self, invocation: &SkillInvocation) -> String {
+        self.next_id += 1;
+        let id = format!("{SKILL_PILL_PREFIX}{}", self.next_id);
+        self.skills.insert(id.clone(), invocation.clone());
+        id
+    }
+
+    /// Returns the `SkillInvocation` for pill `id` placed at `span`, if `id`
+    /// belongs to a Skill Invocation pill.
+    pub(crate) fn skill_invocation_at(
+        &self,
+        id: &str,
+        span: Range<usize>,
+    ) -> Option<SkillInvocation> {
+        let base = self.skills.get(id)?;
+        Some(SkillInvocation {
+            skill_id: base.skill_id.clone(),
+            name: base.name.clone(),
+            scope: base.scope.clone(),
+            span: TextSpan::from(span),
+        })
+    }
+
+    /// Builds Rune `MarkRange`s for every explicit Skill Invocation binding in
+    /// `draft`, registering each in this table.
+    pub(crate) fn marks_for_draft(
+        &mut self,
+        draft: &shaman_client_model::draft::Draft,
+    ) -> Vec<MarkRange> {
+        let mut marks = Vec::new();
+        for binding in draft.bindings().recognized_in(draft.text()) {
+            if let BindingKind::Skill(skill) = &binding.kind
+                && !skill.is_inferred()
+            {
+                let invocation = skill.invocation(&binding.span);
+                let pill_id = self.register_invocation(&invocation);
+                marks.push(MarkRange {
+                    start: binding.span.start,
+                    end: binding.span.end,
+                    mark: Mark::Pill(pill_id),
+                });
+            }
+        }
+        marks
+    }
+}
+
+/// Draws the zero-height holder directly above `composer-box`, carrying the
+/// completion list panel when open so nothing on screen moves as it opens.
+pub(crate) fn holder(window: &Window, kit: &Kit) -> El {
+    let mut slot = el().key(COMPLETION_HOLDER_KEY).w_full().min_w(0.0).h(0.0);
+    if let Some(mode) = window.composer_completion.mode() {
+        slot = slot.child(panel(window, mode, kit));
+    }
+    slot
+}
+
+/// The completion list panel: flush above `composer-box`, exact same width,
+/// bottom corners squared, fading in in place, clamped below the band in a
+/// short window.
+fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
+    let c = &kit.c;
+    let row_m = kit
+        .metrics
+        .popup_row
+        .unwrap_or_else(|| PopupRowMetrics::kit(kit));
+    let row_h = row_m.height;
+    let row_r = row_m.radius;
+
+    let list_label = match mode.kind {
+        CompletionKind::Commands => "Slash commands",
+        CompletionKind::Skills => "Skills",
+    };
+
+    let row_count = mode.candidates.len() + mode.disabled.len() + mode.stale.len();
+    let has_message = mode.message.is_some();
+    let message_h = if has_message { row_h } else { 0.0 };
+
+    // Clamp total height to the space available between the band and the top
+    // of `composer-box` so short windows scroll rather than clipping off-screen.
+    let available_panel_h = if window.composer_box_top > TOP_CLEARANCE {
+        (window.composer_box_top - TOP_CLEARANCE).max(row_h + LIST_PAD * 2.0 + message_h)
+    } else {
+        (window.viewport[1] - BAND - 120.0).max(row_h + LIST_PAD * 2.0 + message_h)
+    };
+    let max_natural_list_h = AUTOCOMPLETE_LIMIT as f32 * row_h;
+    let available_list_h = (available_panel_h - LIST_PAD * 2.0 - message_h)
+        .min(max_natural_list_h)
+        .max(row_h);
+
+    let mut content = col()
+        .key(COMPLETION_PANEL_KEY)
+        .w_full()
+        .min_w(0.0)
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .corners([10.0, 10.0, 0.0, 0.0])
+        .fill(c.layer_01)
+        .border_sides([1.0, 1.0, 0.0, 1.0], c.border_base)
+        .transition(Transition::opacity())
+        .enter_in_instant()
+        .preserve_focus_on_press(true);
+
+    if row_count > 0 {
+        let mut virtual_rows = col()
+            .key("composer-completion-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtualize(row_h)
+            .reveal_selected(true);
+
+        for (index, candidate) in mode.candidates.iter().enumerate() {
+            let is_active = index == mode.selected;
+            let pos = index + 1;
+            let row_el = match candidate {
+                CompletionCandidate::Command(id) => command_row(
+                    window, *id, index, pos, row_count, is_active, row_h, row_r, kit,
+                ),
+                CompletionCandidate::Skill(skill) => skill_row(
+                    skill,
+                    SkillRowKind::Offered { index, is_active },
+                    pos,
+                    row_count,
+                    row_h,
+                    row_r,
+                    kit,
+                ),
+            };
+            virtual_rows = virtual_rows.child(row_el);
+        }
+
+        let mut offset = mode.candidates.len();
+        for skill in &mode.disabled {
+            offset += 1;
+            virtual_rows = virtual_rows.child(skill_row(
+                skill,
+                SkillRowKind::Disabled,
+                offset,
+                row_count,
+                row_h,
+                row_r,
+                kit,
+            ));
+        }
+        for skill in &mode.stale {
+            offset += 1;
+            virtual_rows = virtual_rows.child(skill_row(
+                skill,
+                SkillRowKind::Stale,
+                offset,
+                row_count,
+                row_h,
+                row_r,
+                kit,
+            ));
+        }
+
+        let natural_list_h = row_count as f32 * row_h;
+        let viewport_h = natural_list_h.min(available_list_h);
+        let viewport = fit_scroll(virtual_rows)
+            .key(COMPLETION_LIST_KEY)
+            .role("listbox")
+            .label(list_label)
+            .h(viewport_h)
+            .min_h(row_h.min(natural_list_h))
+            .clip_soft(0.0);
+        let scrolled = rune_kit::scroll_bar(
+            kit,
+            "composer-completion-scroll",
+            COMPLETION_LIST_KEY,
+            viewport,
+        )
+        .w_full()
+        .shrink()
+        .min_h(0.0);
+
+        content = content.child(
+            col()
+                .w_full()
+                .padding(LIST_PAD)
+                .shrink()
+                .min_h(0.0)
+                .instant_changes()
+                .child(scrolled),
+        );
+    }
+
+    if let Some(message) = &mode.message {
+        let mut footer = row()
+            .key(COMPLETION_MESSAGE_KEY)
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .h(row_h)
+            .px(12.0)
+            .center_y()
+            .child(
+                text(message.clone())
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            );
+        if row_count > 0 {
+            footer = footer.border_sides([1.0, 0.0, 0.0, 0.0], c.border_base);
+        }
+        content = content.child(footer);
+    }
+
+    content
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_row(
+    window: &Window,
+    id: SemanticCommandId,
+    index: usize,
+    position: usize,
+    total: usize,
+    is_active: bool,
+    row_h: f32,
+    row_r: f32,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let desc = descriptor(id);
+    let slash_name = desc.slash.map_or("", |slash| slash.name);
+    let written = format!("/{slash_name}");
+    let title = window
+        .model
+        .command_title(id, ClientKind::Desktop, window.pane_visibility());
+
+    let mut item = row()
+        .key(command_row_key(id))
+        .role("option")
+        .label(format!("{written} {title}"))
+        .description(desc.description)
+        .position_in_set(position, total)
+        .focus_selected(is_active)
+        .w_full()
+        .h(row_h)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(row_r)
+        .cursor(Cursor::Pointer)
+        .preserve_focus_on_press(true);
+    if is_active {
+        item = item.fill(c.hover);
+    }
+    item = item
+        .child(
+            text(written)
+                .font(kit.ty.ui_compact)
+                .color(c.text_base)
+                .nowrap()
+                .a11y_hidden(),
+        )
+        .child(
+            text(title)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .grow(1.0)
+                .shrink()
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
+    if let Some(chord) = command_label(window.platform, id) {
+        item = item.child(
+            text(chord)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .nowrap()
+                .a11y_hidden(),
+        );
+    }
+    item.on_hover(move |window: &mut Window| {
+        window.composer_completion.select_index(index);
+    })
+    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        window.composer_completion.select_index(index);
+        window.accept_completion(tx);
+    })
+}
+
+enum SkillRowKind {
+    Offered { index: usize, is_active: bool },
+    Disabled,
+    Stale,
+}
+
+fn skill_row(
+    skill: &SkillDescriptor,
+    kind: SkillRowKind,
+    position: usize,
+    total: usize,
+    row_h: f32,
+    row_r: f32,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let written = format!("${}", skill.name);
+    let (is_active, dimmed, tag) = match kind {
+        SkillRowKind::Offered { is_active, .. } => (is_active, false, None),
+        SkillRowKind::Disabled => (false, true, Some("limit reached")),
+        SkillRowKind::Stale => (false, true, Some("stale")),
+    };
+    let name_color = if dimmed { c.text_muted } else { c.text_base };
+    let desc_color = if dimmed { c.text_faint } else { c.text_muted };
+
+    let mut spoken = written.clone();
+    if let Some(scope) = &skill.scope {
+        spoken.push_str(", ");
+        spoken.push_str(scope);
+    }
+    let a11y_desc = match (skill.description.is_empty(), tag) {
+        (false, Some(tag)) => format!("{} ({tag})", skill.description),
+        (false, None) => skill.description.clone(),
+        (true, Some(tag)) => tag.to_owned(),
+        (true, None) => String::new(),
+    };
+
+    let mut item = row()
+        .key(skill_row_key(&skill.id))
+        .role("option")
+        .label(spoken)
+        .position_in_set(position, total)
+        .focus_selected(is_active)
+        .w_full()
+        .h(row_h)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(row_r)
+        .preserve_focus_on_press(true);
+    if !a11y_desc.is_empty() {
+        item = item.description(a11y_desc);
+    }
+    if is_active {
+        item = item.fill(c.hover);
+    }
+    if dimmed {
+        item = item.aria_disabled(true);
+    }
+
+    item = item.child(
+        text(written)
+            .font(kit.ty.ui_compact)
+            .color(name_color)
+            .nowrap()
+            .a11y_hidden(),
+    );
+    if let Some(scope) = &skill.scope {
+        item = item.child(
+            text(scope.clone())
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .nowrap()
+                .a11y_hidden(),
+        );
+    }
+    item = item.child(
+        text(skill.description.clone())
+            .font(kit.ty.small)
+            .color(desc_color)
+            .grow(1.0)
+            .shrink()
+            .truncate()
+            .min_w(0.0)
+            .a11y_hidden(),
+    );
+    if let Some(tag) = tag {
+        item = item.child(
+            text(tag)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .nowrap()
+                .a11y_hidden(),
+        );
+    }
+
+    match kind {
+        SkillRowKind::Offered { index, .. } => item
+            .cursor(Cursor::Pointer)
+            .on_hover(move |window: &mut Window| {
+                window.composer_completion.select_index(index);
+            })
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.composer_completion.select_index(index);
+                window.accept_completion(tx);
+            }),
+        SkillRowKind::Disabled | SkillRowKind::Stale => item.on_press(|_: &mut Window| {}),
+    }
+}
+
+impl Window {
+    /// The Skill Catalog request for the Session or Landing currently in view,
+    /// or `None` while an open Session is still loading or a chosen Workspace
+    /// is still resolving.
+    pub(crate) fn skill_catalog_request(&self) -> Option<SkillCatalogRequest> {
+        if self.model.open().is_loading() {
+            return None;
+        }
+        if self.resolution.resolving_workspace().is_some() {
+            return None;
+        }
+        let selection = self.model.agent_selection()?;
+        let execution_directory = self
+            .model
+            .open()
+            .snapshot()
+            .map(|snapshot| snapshot.session.execution_directory.path.clone())
+            .or_else(|| {
+                self.model
+                    .landing()
+                    .execution_directory()
+                    .map(std::path::Path::to_path_buf)
+            })?;
+        Some(SkillCatalogRequest {
+            provider: selection.provider.clone(),
+            execution_directory: shaman_protocol::ExecutionDirectory {
+                path: execution_directory,
+            },
+        })
+    }
+
+    /// Whether the Skill Catalog for `request` on the current Outlook is
+    /// already loaded.
+    pub(crate) fn has_skill_catalog_for(&self, request: &SkillCatalogRequest) -> bool {
+        self.skill_catalog.has(self.model.outlook(), request)
+    }
+
+    /// The loaded Skill Catalog for the Session or Landing in view, if any.
+    pub(crate) fn current_skill_catalog(&self) -> Option<&SkillCatalog> {
+        let request = self.skill_catalog_request()?;
+        self.skill_catalog.get(self.model.outlook(), &request)
+    }
+
+    /// Returns a refresh request if the current Skill Catalog is stale or
+    /// unavailable and Skill completion is currently open.
+    pub(crate) fn skill_catalog_retry_request(&self) -> Option<SkillCatalogRequest> {
+        if !self.composer_completion.is_skill_completion() {
+            return None;
+        }
+        self.failed_skill_catalog_request()
+    }
+
+    /// Returns a refresh request if the draft carries Skills across a Move and
+    /// the destination Skill Catalog failed to load.
+    pub(crate) fn carried_skills_retry_request(&self) -> Option<SkillCatalogRequest> {
+        let key = self.model.draft_in_view();
+        if !self
+            .model
+            .drafts()
+            .get(&key)
+            .is_some_and(|draft| draft.has_carried_skills())
+        {
+            return None;
+        }
+        self.failed_skill_catalog_request()
+    }
+
+    fn failed_skill_catalog_request(&self) -> Option<SkillCatalogRequest> {
+        matches!(
+            self.current_skill_catalog()?.status,
+            SkillCatalogStatus::Stale { .. } | SkillCatalogStatus::Unavailable { .. }
+        )
+        .then(|| self.skill_catalog_request())
+        .flatten()
+    }
+
+    /// Stores a freshly arrived Skill Catalog if it matches the current view,
+    /// resolves the draft's Skills against it, and updates the completion list.
+    pub(crate) fn load_skill_catalog(
+        &mut self,
+        origin: Outlook,
+        request: SkillCatalogRequest,
+        catalog: SkillCatalog,
+    ) {
+        if origin == *self.model.outlook()
+            && self.skill_catalog_request().as_ref() == Some(&request)
+        {
+            self.skill_catalog.store(origin, request, catalog);
+            self.sync_composer_skills_and_completion();
+        }
+    }
+
+    /// Records a failed Skill Catalog listing for the current view and updates
+    /// completion status.
+    pub(crate) fn fail_skill_catalog(
+        &mut self,
+        origin: Outlook,
+        request: SkillCatalogRequest,
+        error: String,
+    ) {
+        if origin == *self.model.outlook()
+            && self.skill_catalog_request().as_ref() == Some(&request)
+        {
+            self.skill_catalog.store_failed(origin, request, error);
+            self.sync_composer_skills_and_completion();
+        }
+    }
+
+    /// Resolves the active draft's Skill Invocations against the current Skill
+    /// Catalog and synchronizes the completion list with the composer's caret.
+    pub(crate) fn sync_composer_skills_and_completion(&mut self) {
+        let key = self.model.draft_in_view();
+        if let Some(directory) = self
+            .model
+            .open()
+            .snapshot()
+            .map(|snapshot| snapshot.session.execution_directory.path.clone())
+        {
+            self.model
+                .drafts_mut()
+                .draft_mut(key.clone())
+                .note_session_directory(&directory);
+        }
+        let catalog = self.current_skill_catalog().cloned();
+        let issue_said = self
+            .model
+            .drafts()
+            .get(&key)
+            .and_then(|draft| draft.skill_issue())
+            .map(str::to_owned);
+        self.model
+            .drafts_mut()
+            .draft_mut(key.clone())
+            .resolve_skills(catalog.as_ref());
+        if issue_said.is_some() && self.model.composer_line() == issue_said.as_deref() {
+            let next_issue = self
+                .model
+                .drafts()
+                .get(&key)
+                .and_then(|draft| draft.skill_issue())
+                .map(str::to_owned);
+            match next_issue {
+                Some(message) => self.model.say(message),
+                None => self.model.clear_composer_line(),
+            }
+        }
+        self.sync_composer_completion_only();
+    }
+
+    /// Synchronizes the completion list from the composer's current text,
+    /// caret, pill spans, catalog, and bound Skills without re-running full
+    /// draft resolution.
+    pub(crate) fn sync_composer_completion_only(&mut self) {
+        let key = self.model.draft_in_view();
+        let catalog = self.current_skill_catalog().cloned();
+        let bound_skills = self
+            .model
+            .drafts()
+            .get(&key)
+            .map_or_else(HashSet::new, |draft| draft.valid_skill_ids());
+        let pill_ranges: Vec<Range<usize>> =
+            self.composer.pills().map(|(range, _)| range).collect();
+        self.composer_completion.sync(
+            &self.composer.text,
+            self.composer.anchor,
+            self.composer.focus,
+            &pill_ranges,
+            catalog.as_ref(),
+            &bound_skills,
+        );
+    }
+
+    /// Dismisses the open completion list, keeping it shut while the caret
+    /// stays in its token.
+    pub(crate) fn dismiss_completion(&mut self) {
+        self.composer_completion.dismiss_active();
+    }
+
+    /// Takes the currently selected completion: either runs the Slash Command
+    /// or inserts the Skill Invocation as one atomic Rune pill plus a space.
+    pub(crate) fn accept_completion(&mut self, tx: &mut Tx) -> bool {
+        let Some(confirmation) = self.composer_completion.selected_confirmation() else {
+            return false;
+        };
+        match confirmation {
+            CompletionConfirmation::InvokeCommand(command) => {
+                self.composer_completion.dismiss_active();
+                self.execute_slash_command(command, None, tx);
+                true
+            }
+            CompletionConfirmation::InsertSkill { replacement, skill } => {
+                let written = format!("${}", skill.name);
+                let pill_id = self.composer_pills.register_skill(&skill);
+                self.composer.undo_group(|edit| {
+                    edit.replace_with_pill(replacement, pill_id, &written);
+                    edit.insert(" ");
+                });
+                self.composer_completion.reset();
+                self.composed();
+                true
+            }
+        }
+    }
+}

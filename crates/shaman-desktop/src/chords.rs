@@ -296,7 +296,12 @@ impl Window {
         if tx.key_repeat() {
             return true;
         }
-        match self.model.key_surface() {
+        let surface = self.model.key_surface();
+        if !surface.is_modal() && self.composer_completion.is_visible() {
+            self.dismiss_completion();
+            return true;
+        }
+        match surface {
             KeySurface::CommandPalette
             | KeySurface::ModelPicker
             | KeySurface::DirectoryBrowser
@@ -404,6 +409,14 @@ impl Window {
                     false
                 }
             }
+            SemanticCommandId::SessionUnsettle => {
+                if let Some(session) = self.model.open().reference().cloned() {
+                    self.settle_session(session, false);
+                    true
+                } else {
+                    false
+                }
+            }
             SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(None),
             SemanticCommandId::SessionDelete => self.open_delete_dialog_for_open_session(),
             SemanticCommandId::SessionCompact
@@ -415,6 +428,24 @@ impl Window {
                 true
             }
             SemanticCommandId::ApprovalOpen => self.open_or_cycle_intervention(),
+            SemanticCommandId::QuestionnaireOpen => {
+                let id = self
+                    .model
+                    .pending_questionnaires()
+                    .into_iter()
+                    .find_map(|activity| match activity {
+                        shaman_protocol::Activity::Questionnaire { questionnaire, .. } => {
+                            Some(questionnaire.id)
+                        }
+                        _ => None,
+                    });
+                if let Some(id) = id {
+                    self.open_specific_questionnaire(id);
+                    true
+                } else {
+                    false
+                }
+            }
             SemanticCommandId::SubagentBrowse => {
                 if self.open_subagent_picker() {
                     tx.focus_when_shown(crate::subagent::SUBAGENT_PICKER_KEY, false);

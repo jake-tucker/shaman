@@ -128,10 +128,12 @@ impl Window {
                 })
                 .flatten(),
             subagent_tree: self.model.subagent_tree_request(),
+            skills: self
+                .skill_catalog_request()
+                .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
-            ..Wants::default()
         }
     }
 
@@ -198,6 +200,8 @@ impl Window {
         self.settings.close_and_clear();
         let _ = self.dialogs.close_all();
         self.pictures.clear_in_flight();
+        self.skill_catalog.clear();
+        self.composer_completion.reset();
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
         self.model.forget_new_instance_asked();
@@ -247,6 +251,7 @@ impl Window {
         self.sync_diffs();
         self.sync_questionnaire_input();
         self.sync_notices();
+        self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -421,6 +426,14 @@ impl Window {
                 self.model.model_picker_mut().fail(&request, &error);
                 return Vec::new();
             }
+            RuntimeEvent::SkillsListed { request, catalog } => {
+                self.load_skill_catalog(self.model.outlook().clone(), request, catalog);
+                return Vec::new();
+            }
+            RuntimeEvent::SkillListingFailed { request, error } => {
+                self.fail_skill_catalog(self.model.outlook().clone(), request, error);
+                return Vec::new();
+            }
             RuntimeEvent::ApprovalPostureUpdated { session } => {
                 self.model.note_posture_update_succeeded(&session);
                 return Vec::new();
@@ -561,6 +574,7 @@ impl Window {
         if let Some(origin) = catalog_was_unreachable
             && !self.model.connection().is_unreachable(&origin)
         {
+            self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
             if self.resolution.take_deferred_remote_outlook(&origin)
                 && *self.model.outlook() == origin
@@ -603,6 +617,13 @@ impl Window {
                     origin.clone(),
                     deleted.session_id,
                 ));
+            }
+            ManagedEvent::SkillCatalogUpdated(catalog) => {
+                let request = shaman_protocol::SkillCatalogRequest {
+                    provider: catalog.provider.clone(),
+                    execution_directory: catalog.execution_directory.clone(),
+                };
+                self.load_skill_catalog(origin.clone(), request, catalog.clone());
             }
             _ => {}
         }
@@ -647,6 +668,13 @@ impl Window {
                     Outlook::Local,
                     deleted.session_id,
                 ));
+            }
+            ManagedEvent::SkillCatalogUpdated(catalog) => {
+                let request = shaman_protocol::SkillCatalogRequest {
+                    provider: catalog.provider.clone(),
+                    execution_directory: catalog.execution_directory.clone(),
+                };
+                self.load_skill_catalog(Outlook::Local, request, catalog.clone());
             }
             _ => {}
         }
@@ -742,6 +770,7 @@ impl Window {
             self.reply(vec![ask]);
         }
         self.resolution.remove_deferred_remote(origin);
+        self.skill_catalog.clear_origin(origin);
         if self
             .composing
             .as_ref()
@@ -850,6 +879,7 @@ impl Window {
             }
             self.diffs.rename_origins(&renames);
             self.dialogs.rename_origins(&renames);
+            self.skill_catalog.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
             && let Some(session) = &outlook_renamed.open_session
@@ -903,6 +933,8 @@ impl Window {
         self.model.landing_mut().take_new_worktree();
         self.close_pickers_for_outlook_turn();
         self.resolution.reset_for_outlook_turn();
+        self.skill_catalog.clear();
+        self.composer_completion.reset();
         self.model.landing_mut().turn_to(&outlook, fallback);
         if let Some(checkout) = remember_checkout {
             self.model.landing_mut().remember_as(&outlook, checkout);
@@ -1213,14 +1245,36 @@ impl Window {
 
     /// Hands the model the composer's text as the reader has just edited it, as the draft of the Session in view: as
     /// the span the edit changed, the text the two hold alike before and after it standing, so that what the draft
-    /// binds outside the edit (a picture's label, a paste) stands too, as the model's own edits keep it.
+    /// binds outside the edit (a picture's label, a paste) stands too, as the model's own edits keep it, and
+    /// reconciling any inline Skill Invocation pills carried by Rune's editor (including after Undo).
     pub(crate) fn composed(&mut self) {
         self.leave_aside();
+        let was_skill_completion = self.composer_completion.is_skill_completion();
         let key = self.model.draft_in_view();
+        let pill_invocations: Vec<_> = self
+            .composer
+            .pills()
+            .filter_map(|(span, id)| self.composer_pills.skill_invocation_at(id, span))
+            .collect();
+        let active_skill_spans: Vec<_> = pill_invocations
+            .iter()
+            .map(|invocation| invocation.span.range())
+            .collect();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
         let (changed, written) = edited(draft.text(), &self.composer.text);
         draft.replace(changed, written);
+        draft.retain_explicit_skills(|span| active_skill_spans.contains(span));
+        for invocation in &pill_invocations {
+            draft.bind_skill_invocation(invocation);
+        }
         self.composing = Some(key);
+        self.sync_composer_skills_and_completion();
+        if !was_skill_completion && let Some(request) = self.skill_catalog_retry_request() {
+            self.reply(vec![Ask::Runtime(RuntimeRequest::RefreshSkills {
+                outlook: self.model.outlook().clone(),
+                request,
+            })]);
+        }
     }
 
     /// Shows the draft of the Session in view in the composer, where the Session in view is another than the one it
@@ -1257,78 +1311,99 @@ impl Window {
         self.reply(asks);
     }
 
+    /// Executes a known Slash Command (`command`) with optional trailing text (`text_arg`) as typed in the composer
+    /// or chosen from completion: answers TUI-only commands on the composer line keeping the draft, refuses commands
+    /// blocked by an unreachable Remote or by `command_availability` with that sentence on the composer line, and
+    /// clears the draft when the command carries out.
+    pub(crate) fn execute_slash_command(
+        &mut self,
+        command: SemanticCommandId,
+        text_arg: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let key = self.model.draft_in_view();
+        if let Some(tui_message) = tui_command_unavailable_message(command) {
+            self.model.say(tui_message);
+            return;
+        }
+        // `/models`, `/options` and `/posture` all open the one Model Picker on desktop.
+        let target = match command {
+            SemanticCommandId::ModelOptions | SemanticCommandId::ApprovalPostureOpen => {
+                SemanticCommandId::ModelList
+            }
+            other => other,
+        };
+        // Check unreachable Remote before availability so a command submitted inside the 1-second grace ends
+        // grace and reveals the standing unreachable line immediately.
+        if self.refuse_command_if_unreachable(target) {
+            self.show_draft();
+            return;
+        }
+        let ctx = self.availability_context();
+        if let CommandAvailability::Unavailable(reason) =
+            self.model.command_availability(target, &ctx)
+        {
+            self.model.say(reason);
+            return;
+        }
+        if target == SemanticCommandId::ModelList
+            && self.model.open().route().is_none()
+            && self.model.provisional().is_some()
+        {
+            self.model
+                .say("Wait for the session to open before choosing a model".to_owned());
+            return;
+        }
+        let ran = match target {
+            SemanticCommandId::SessionCompact => {
+                let context = CommandContext {
+                    compaction_refusal: ctx.compaction_refusal,
+                    provider_name: ctx.provider_name.map(str::to_owned),
+                    in_sidekick_workspace: ctx.in_sidekick_workspace,
+                };
+                self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
+                    SemanticSessionCommand {
+                        id: SemanticCommandId::SessionCompact,
+                        subject: text_arg.map_or(CommandSubject::View, CommandSubject::Text),
+                        context,
+                    },
+                )));
+                true
+            }
+            SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(text_arg),
+            _ => self.run_command(target, tx),
+        };
+        if ran {
+            self.model.drafts_mut().draft_mut(key.clone()).clear();
+            if self.model.draft_in_view() == key {
+                self.hand_draft_over(crate::composer::Caret::End);
+            }
+        }
+    }
+
     /// Sends the draft in view as a Prompt, or executes a Slash Command (such as `/models`, `/options`, `/posture`,
     /// `/compact`, or a TUI-only command answered on the composer line), as Return or Alt+Return asks.
     pub(crate) fn submit_tx(&mut self, delivery: PromptDelivery, tx: &mut Tx) {
         let key = self.model.draft_in_view();
         let written = self.model.drafts().text(&key).to_owned();
         if let Some(command) = slash_command_invocation(&written) {
-            if let Some(tui_message) = tui_command_unavailable_message(command) {
-                self.model.say(tui_message);
-                return;
-            }
-            // `/models`, `/options` and `/posture` all open the one Model Picker on desktop.
-            let target = match command {
-                SemanticCommandId::ModelOptions | SemanticCommandId::ApprovalPostureOpen => {
-                    SemanticCommandId::ModelList
-                }
-                other => other,
-            };
-            // Check unreachable Remote before availability so a command submitted inside the 1-second grace ends
-            // grace and reveals the standing unreachable line immediately.
-            if self.refuse_command_if_unreachable(target) {
-                self.show_draft();
-                return;
-            }
-            let ctx = self.availability_context();
-            if let CommandAvailability::Unavailable(reason) =
-                self.model.command_availability(target, &ctx)
-            {
-                self.model.say(reason);
-                return;
-            }
-            if target == SemanticCommandId::ModelList
-                && self.model.open().route().is_none()
-                && self.model.provisional().is_some()
-            {
-                self.model
-                    .say("Wait for the session to open before choosing a model".to_owned());
-                return;
-            }
-            let ran = match slash_text_invocation(&written) {
-                Some((SemanticCommandId::SessionCompact, instructions)) => {
-                    let context = CommandContext {
-                        compaction_refusal: ctx.compaction_refusal,
-                        provider_name: ctx.provider_name.map(str::to_owned),
-                        in_sidekick_workspace: ctx.in_sidekick_workspace,
-                    };
-                    self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
-                        SemanticSessionCommand {
-                            id: SemanticCommandId::SessionCompact,
-                            subject: instructions
-                                .map_or(CommandSubject::View, CommandSubject::Text),
-                            context,
-                        },
-                    )));
-                    true
-                }
-                Some((SemanticCommandId::SessionRename, written_title)) => {
-                    self.open_rename_dialog_for_open_session(written_title)
-                }
-                _ => self.run_command(target, tx),
-            };
-            if ran {
-                self.model.drafts_mut().draft_mut(key.clone()).clear();
-                if self.model.draft_in_view() == key {
-                    self.hand_draft_over(crate::composer::Caret::End);
-                }
-            }
+            let text_arg = slash_text_invocation(&written).and_then(|(_, text)| text);
+            self.composer_completion.dismiss_active();
+            self.execute_slash_command(command, text_arg, tx);
             // Never fall through to `self.submit(delivery)` for a matched known slash command: an unbuilt command
             // (such as `/context` or `/move ...`) must never be sent on as a literal user Prompt.
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {
             self.model.say(format!("Unknown command /{name}"));
+            return;
+        }
+        self.sync_composer_skills_and_completion();
+        if let Some(request) = self.carried_skills_retry_request() {
+            self.reply(vec![Ask::Runtime(RuntimeRequest::RefreshSkills {
+                outlook: self.model.outlook().clone(),
+                request,
+            })]);
             return;
         }
         self.submit(delivery);

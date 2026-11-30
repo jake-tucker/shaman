@@ -32,9 +32,10 @@
 //! queued Prompts' cards over the composer (#872); an Approval in the composer's place (#873); and the reading under
 //! the field beside the button (E7).
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use rune::{Chord, KeyPlatform};
+use rune::{Chord, KeyPlatform, PillStyle};
 use rune::{
     Cursor, El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, row, text, text_input,
 };
@@ -54,12 +55,16 @@ use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
 use crate::window::Window;
 
+pub(crate) mod completion;
+#[cfg(test)]
+mod completion_tests;
 pub(crate) mod queue;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use completion::{ComposerCompletion, ComposerPills, SkillCatalogState};
 pub(crate) use queue::QueueView;
 
 /// What the composer says while it is empty.
@@ -145,16 +150,51 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
 /// composer line, then the box holding the field and, under it at its right, the button. It is one element under one
 /// key wherever it stands, its field's own model holding the keys as it moves.
 pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
-    let field = text_input(&window.composer, kit.ty.body)
+    let completion_open = window.composer_completion.is_visible();
+    let draft_key = window.model.draft_in_view();
+    let issue_pills: HashSet<String> = window
+        .model
+        .drafts()
+        .get(&draft_key)
+        .map(|draft| {
+            let issues = draft.skill_issues();
+            window
+                .composer
+                .pills()
+                .filter(|(span, _)| issues.iter().any(|issue| issue.span == *span))
+                .map(|(_, id)| id.to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let info_bg = kit.c.info.bg;
+    let info_fg = kit.c.info.fg;
+    let danger_bg = kit.c.danger.bg;
+    let danger_fg = kit.c.danger.fg;
+
+    let mut field = text_input(&window.composer, kit.ty.body)
         .key("composer")
         .label("Prompt")
         .placeholder(PLACEHOLDER, kit.c.text_faint)
         .color(kit.c.text_base)
         .w_full()
         .min_w(0.0)
+        .expanded(completion_open)
+        .pill_style(move |id| {
+            if issue_pills.contains(id) {
+                PillStyle::new().bg(danger_bg).fg(danger_fg).radius(5.0)
+            } else {
+                PillStyle::new().bg(info_bg).fg(info_fg).radius(5.0)
+            }
+        })
         .on_edit(|window: &mut Window| &mut window.composer)
         .on_input_change(|window: &mut Window, _| window.composed())
         .on_input_key(key);
+    if completion_open {
+        field = field.controls(completion::COMPLETION_LIST_KEY);
+        if let Some(active_key) = window.composer_completion.active_row_key() {
+            field = field.active_descendant(active_key);
+        }
+    }
     let foot = row()
         .key("composer-row")
         .w_full()
@@ -169,9 +209,16 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .min_w(0.0)
         .padding(10.0)
         .gap(8.0)
-        .radius(10.0)
+        .corners(if completion_open {
+            [0.0, 0.0, 10.0, 10.0]
+        } else {
+            [10.0, 10.0, 10.0, 10.0]
+        })
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_base)
+        .on_layout(|window: &mut Window, rect| {
+            window.composer_box_top = rect[1];
+        })
         // A press anywhere in the box puts the keys in the field: on its padding, beside the button, or on the button
         // disabled, which takes no press of its own.
         .preserve_focus_on_press(true)
@@ -181,6 +228,13 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         })
         .child(auto_grow(field, LINES.0, LINES.1))
         .child(foot);
+    let box_with_completion = col()
+        .key("composer-frame")
+        .w_full()
+        .min_w(0.0)
+        .gap(0.0)
+        .child(completion::holder(window, kit))
+        .child(boxed);
     let mut foot_col = col()
         .key("composer-foot")
         .w_full()
@@ -194,7 +248,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     if let Some(unreachable) = crate::unreachable::composer_banner(window, kit) {
         foot_col = foot_col.child(unreachable);
     }
-    foot_col.child(line(window, kit)).child(boxed)
+    foot_col.child(line(window, kit)).child(box_with_completion)
 }
 
 /// The composer line, which says a refusal, a dismissed Intervention's way back, and what else the model has to say
@@ -572,6 +626,23 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Any other key disarms the interrupt, and then does what it does.
     window.disarm();
+    if window.composer_completion.is_visible() {
+        if let Some(step) = list_step(window.platform, ev) {
+            match step {
+                ListStep::Previous => window.composer_completion.select_previous(),
+                ListStep::Next => window.composer_completion.select_next(),
+            }
+            return true;
+        }
+        if bare(ev.mods) && matches!(ev.key, Key::Enter | Key::Tab) {
+            if window.accept_completion(tx) {
+                return true;
+            }
+            if ev.key == Key::Tab {
+                return false;
+            }
+        }
+    }
     if ev.key == Key::Enter {
         let mods = ev.mods;
         if mods.shift || mods.ctrl || mods.cmd || mods.logo {
@@ -653,13 +724,31 @@ pub(crate) struct Armed {
 /// settles the composer's mode at a moment dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
 /// the wall. Answers whether anything changed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    let queue_changed = queue::poll(window, tx);
+    let mut changed = queue::poll(window, tx);
+    if window.composer_completion.observe_caret(
+        window.composer.text.len(),
+        window.composer.anchor,
+        window.composer.focus,
+    ) {
+        let before = window.composer_completion.mode().cloned();
+        let was_skill = window.composer_completion.is_skill_completion();
+        window.sync_composer_completion_only();
+        if !was_skill && let Some(request) = window.skill_catalog_retry_request() {
+            window.reply(vec![crate::run::Ask::Runtime(
+                shaman_client_runtime::RuntimeRequest::RefreshSkills {
+                    outlook: window.model.outlook().clone(),
+                    request,
+                },
+            )]);
+        }
+        changed |= before.as_ref() != window.composer_completion.mode();
+    }
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
         window.armed = None;
-        return queue_changed;
+        return changed;
     };
     let Some(lapses_at) = window.model.interrupt_lapses_at() else {
-        return queue_changed;
+        return changed;
     };
     let seen_at = match window.armed {
         Some(armed) if armed.lapses_at == lapses_at => armed.seen_at,
@@ -675,7 +764,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let left = seen_at + stands - clock;
     if left > 0.0 {
         tx.wake_after(Duration::from_secs_f64(left));
-        return queue_changed;
+        return changed;
     }
     window.armed = None;
     // The composer's mode alone, settled at the lapse the model named; nothing else a tick moves.
@@ -751,16 +840,25 @@ impl Window {
         true
     }
 
-    /// Puts the draft of the Session in view in the composer as the model holds it, the caret at `caret`, the keys
-    /// staying where they were.
+    /// Puts the draft of the Session in view in the composer as the model holds it, restoring any bound Skill
+    /// Invocations as atomic Rune pills, the caret at `caret`, the keys staying where they were.
     pub(crate) fn hand_draft_over(&mut self, caret: Caret) {
         let key = self.model.draft_in_view();
         let focused = self.composer.focused;
-        self.composer = rune::TextEdit::new(self.model.drafts().text(&key));
-        self.composer.focused = focused;
-        if caret == Caret::Start {
-            self.composer.set_caret(0);
+        let mut edit = rune::TextEdit::new(self.model.drafts().text(&key));
+        if let Some(draft) = self.model.drafts().get(&key) {
+            let marks = self.composer_pills.marks_for_draft(draft);
+            if !marks.is_empty() {
+                edit.set_marks(marks);
+            }
         }
+        edit.focused = focused;
+        if caret == Caret::Start {
+            edit.set_caret(0);
+        }
+        self.composer = edit;
         self.composing = Some(key);
+        self.composer_completion.reset();
+        self.sync_composer_skills_and_completion();
     }
 }

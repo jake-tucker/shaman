@@ -93,6 +93,15 @@ pub(crate) struct Window {
     pub(crate) composer: TextEdit,
     /// Whose draft the composer shows: the Session in view as the composer last showed or handed over its draft.
     pub(crate) composing: Option<DraftKey>,
+    /// Slash Command and Skill completion list state for the composer.
+    pub(crate) composer_completion: crate::composer::ComposerCompletion,
+    /// Maps inline Rune `Mark::Pill` IDs in the composer to their Skill Invocation metadata for undo/resync.
+    pub(crate) composer_pills: crate::composer::ComposerPills,
+    /// Loaded Skill Catalog for the active Outlook and `(provider, execution_directory)` request.
+    pub(crate) skill_catalog: crate::composer::SkillCatalogState,
+    /// Top Y coordinate of `composer-box` in window points from its latest layout pass, used to clamp the completion
+    /// list's height in short windows.
+    pub(crate) composer_box_top: f32,
     /// An interrupt armed, as the window times its lapse on the frame clock.
     pub(crate) armed: Option<crate::composer::Armed>,
     /// Hover and focus state for the open Session's queued Prompt cards.
@@ -234,6 +243,10 @@ impl Window {
             replier: None,
             composer: TextEdit::new(""),
             composing: None,
+            composer_completion: crate::composer::ComposerCompletion::default(),
+            composer_pills: crate::composer::ComposerPills::default(),
+            skill_catalog: crate::composer::SkillCatalogState::default(),
+            composer_box_top: 0.0,
             armed: None,
             queue: crate::composer::QueueView::default(),
             intervention_arming: None,

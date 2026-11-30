@@ -653,6 +653,71 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         w.queue.hovered = Some(refused);
     }),
+    // Slash Command completion list standing as the head of the composer's box over the Transcript (picture with
+    // `--size 1280x320 --settle` for a window too short for all ten rows).
+    ("composer-completions-commands", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("gpt-5.4"),
+            options: Default::default(),
+        });
+        fixtures::conversation(&mut snapshot, 3);
+        fixtures::open(w, snapshot);
+        w.composer = rune::TextEdit::new("/");
+        w.composer.focused = true;
+        w.composed();
+    }),
+    // Skill completion list over the Transcript while typing `$re` in a Prompt.
+    ("composer-completions-skills", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("gpt-5.4"),
+            options: Default::default(),
+        });
+        fixtures::conversation(&mut snapshot, 3);
+        fixtures::open(w, snapshot);
+        if let Some(request) = w.skill_catalog_request() {
+            w.load_skill_catalog(
+                shaman_protocol::Outlook::Local,
+                request.clone(),
+                sample_skill_catalog(&request),
+            );
+        }
+        w.composer = rune::TextEdit::new("Check this diff with $re");
+        w.composer.focused = true;
+        w.composed();
+    }),
+    // A Skill Invocation standing in the composer draft as one atomic pill unit.
+    ("composer-skill-pill", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("gpt-5.4"),
+            options: Default::default(),
+        });
+        fixtures::conversation(&mut snapshot, 3);
+        fixtures::open(w, snapshot);
+        if let Some(request) = w.skill_catalog_request() {
+            let catalog = sample_skill_catalog(&request);
+            let review = catalog.skills[0].clone();
+            w.load_skill_catalog(shaman_protocol::Outlook::Local, request, catalog);
+            let pill_id = w.composer_pills.register_skill(&review);
+            let mut edit = rune::TextEdit::new("Check this diff with ");
+            edit.insert_pill(pill_id, "$review");
+            edit.insert(" before merging");
+            edit.focused = true;
+            w.composer = edit;
+            w.composed();
+        }
+    }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
     ("command-colours", |w| {
@@ -2561,6 +2626,38 @@ fn pose_model_picker_session(window: &mut Window, narrow: bool, unknown_posture:
     fixtures::open(window, snapshot);
     window.narrow_picker_preview = narrow;
     window.open_model_picker();
+}
+
+/// Sample fresh Skill Catalog for composer completion and pill scenes.
+fn sample_skill_catalog(
+    request: &shaman_protocol::SkillCatalogRequest,
+) -> shaman_protocol::SkillCatalog {
+    let skill =
+        |name: &str, description: &str, scope: Option<&str>| shaman_protocol::SkillDescriptor {
+            id: shaman_protocol::SkillId::new(format!("skill:{name}")),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            scope: scope.map(str::to_owned),
+        };
+    shaman_protocol::SkillCatalog {
+        provider: request.provider.clone(),
+        execution_directory: request.execution_directory.clone(),
+        skills: vec![
+            skill(
+                "review",
+                "Inspect the diff for bugs and regressions",
+                Some("repo"),
+            ),
+            skill("release", "Prepare changelog and release tags", None),
+            skill("lint", "Run formatting and clippy checks", None),
+            skill("security", "Audit auth and input boundaries", Some("user")),
+        ],
+        capabilities: shaman_protocol::SkillCatalogCapabilities {
+            max_distinct_invocations: None,
+            supported_deliveries: Vec::new(),
+        },
+        status: shaman_protocol::SkillCatalogStatus::Fresh { warning: None },
+    }
 }
 
 /// The scene named `name`.
