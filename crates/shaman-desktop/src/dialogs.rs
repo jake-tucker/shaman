@@ -10,6 +10,7 @@
 
 use rune::{El, TextEdit};
 use rune_kit::Kit;
+use shaman_client_model::context::ContextBreakdownDialog;
 use shaman_client_model::icon_picker::IconPicker;
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::remotes::RemoteRenames;
@@ -20,15 +21,18 @@ use shaman_protocol::{Outlook, SessionReference};
 use crate::run::Ask;
 use crate::window::Window;
 
+pub(crate) mod context;
 pub(crate) mod delete;
 pub(crate) mod icon;
+#[cfg(test)]
+mod move_context_tests;
 pub(crate) mod rename;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use delete::DeleteDialog;
 
-/// What the desktop window holds for the Rename, Delete, and Icon Picker dialogs.
+/// What the desktop window holds for the Rename, Delete, Icon Picker, and Context Breakdown dialogs.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionDialogs {
     pub(crate) rename: RenameDialog,
@@ -39,6 +43,7 @@ pub(crate) struct SessionDialogs {
     /// True while the Icon Picker was opened from a Workspace row inside the Workspace Picker so closing or choosing
     /// steps back to the Workspace Picker.
     pub(crate) icon_return_to_workspace_picker: bool,
+    pub(crate) context: ContextBreakdownDialog<uuid::Uuid>,
 }
 
 impl Default for SessionDialogs {
@@ -50,14 +55,18 @@ impl Default for SessionDialogs {
             icon: IconPicker::default(),
             icon_search: TextEdit::new(""),
             icon_return_to_workspace_picker: false,
+            context: ContextBreakdownDialog::default(),
         }
     }
 }
 
 impl SessionDialogs {
-    /// Whether any of the Rename, Delete, or Icon Picker dialogs is currently open.
+    /// Whether any of the Rename, Delete, Icon Picker, or Context Breakdown dialogs is currently open.
     pub(crate) fn is_open(&self) -> bool {
-        self.rename.is_open() || self.delete.is_some() || self.icon.is_open()
+        self.rename.is_open()
+            || self.delete.is_some()
+            || self.icon.is_open()
+            || self.context.is_open()
     }
 
     /// Closes all Session/Icon dialogs unconditionally, returning a `CancelTitleProposal` ask if a derivation was in
@@ -69,6 +78,7 @@ impl SessionDialogs {
         self.icon.close();
         self.icon_search = TextEdit::new("");
         self.icon_return_to_workspace_picker = false;
+        self.context.close();
         cancelled.then_some(Ask::Runtime(RuntimeRequest::CancelTitleProposal))
     }
 
@@ -79,6 +89,7 @@ impl SessionDialogs {
             renames.apply_reference(&mut delete.session);
         }
         self.icon.rename_origins(renames);
+        self.context.rename_origins(renames);
     }
 
     /// Closes any open dialog targeting `origin` once that Remote is removed, revoked, or incompatible.
@@ -110,6 +121,13 @@ impl SessionDialogs {
             self.icon_search = TextEdit::new("");
             self.icon_return_to_workspace_picker = false;
         }
+        if self
+            .context
+            .session()
+            .is_some_and(|session| &session.origin == origin)
+        {
+            self.context.close();
+        }
         ask
     }
 }
@@ -122,6 +140,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         delete::view(window, kit, layer);
     } else if window.dialogs.icon.is_open() {
         icon::view(window, kit, layer);
+    } else if window.dialogs.context.is_open() {
+        context::view(window, kit, layer);
     }
 }
 
@@ -212,6 +232,10 @@ impl Window {
         {
             self.dialogs.icon.close();
             self.dialogs.icon_search = TextEdit::new("");
+            closed = true;
+        }
+        if self.dialogs.context.session() == Some(session) {
+            self.dialogs.context.close();
             closed = true;
         }
         if closed {

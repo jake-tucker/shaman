@@ -16,13 +16,17 @@ use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::{ChosenDirectory, DirectoryBrowserProvenance};
-use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
+use shaman_client_model::entrance::{
+    ClientEvent, ClientTransition, CommandContext, CommandSubject, ReaderAct,
+    SemanticSessionCommand,
+};
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ExecutionDirectory, PrepareCheckoutRequest, ResolveWorkspaceRequest, Workspace, WorkspaceId,
+    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PrepareCheckoutRequest,
+    ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference, Workspace, WorkspaceId,
 };
 
 use crate::chords::{ListStep, bare_chord, format_chord, tooltip_with_chord};
@@ -88,6 +92,8 @@ pub(crate) struct WorkspaceRowMenu {
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if window.model.model_picker().is_open() {
         model::view(window, kit, layer);
+    } else if window.model.worktree_picker().open && window.model.worktree_picker().asks_which() {
+        worktree::view(window, kit, layer);
     } else if window.model.directory_browser().is_open() {
         directory::view(window, kit, layer);
     } else if window.model.worktree_picker().open {
@@ -307,38 +313,49 @@ impl Window {
             && (self.model.workspace_picker().error().is_some()
                 || self.model.workspace_picker().is_loading())
         {
-            let request = self
+            let purpose = self
                 .model
-                .workspace_picker_mut()
-                .open(DestinationPurpose::Landing);
+                .workspace_picker()
+                .purpose()
+                .cloned()
+                .unwrap_or(DestinationPurpose::Landing);
+            let request = self.model.workspace_picker_mut().open(purpose);
             asks.push(Ask::Runtime(RuntimeRequest::ListWorkspaces(request)));
         }
         if self.model.worktree_picker().open
             && (self.model.worktree_picker().error.is_some()
                 || self.model.worktree_picker().loading)
         {
-            let landing = self.model.landing();
-            let request = ResolveWorkspaceRequest {
-                checkout_id: None,
-                remembered_execution_directory: None,
-                workspace_id: Some(landing.workspace().id.clone()),
-                base: None,
-                path: landing
-                    .execution_directory()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| landing.workspace().path.clone()),
-            };
-            let request_id = self
-                .resolution
-                .begin(WorkspaceResolutionSurface::WorktreeList);
-            self.model.worktree_picker_mut().error = None;
-            self.model.worktree_picker_mut().loading = true;
-            asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                outlook: origin.clone(),
-                surface: WorkspaceResolutionSurface::WorktreeList,
-                request_id,
-                request,
-            }));
+            if self.model.worktree_picker().is_moving() {
+                self.model.worktree_picker_mut().error = None;
+                self.model.worktree_picker_mut().await_move_reading();
+                if let Some(ask) = self.read_move_picker_ask(origin.clone()) {
+                    asks.push(ask);
+                }
+            } else {
+                let landing = self.model.landing();
+                let request = ResolveWorkspaceRequest {
+                    checkout_id: None,
+                    remembered_execution_directory: None,
+                    workspace_id: Some(landing.workspace().id.clone()),
+                    base: None,
+                    path: landing
+                        .execution_directory()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| landing.workspace().path.clone()),
+                };
+                let request_id = self
+                    .resolution
+                    .begin(WorkspaceResolutionSurface::WorktreeList);
+                self.model.worktree_picker_mut().error = None;
+                self.model.worktree_picker_mut().loading = true;
+                asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                    outlook: origin.clone(),
+                    surface: WorkspaceResolutionSurface::WorktreeList,
+                    request_id,
+                    request,
+                }));
+            }
         }
         if self.model.directory_browser().is_open()
             && self.model.directory_browser().server() == origin
@@ -379,6 +396,8 @@ impl Window {
         for surface in [
             WorkspaceResolutionSurface::WorktreeList,
             WorkspaceResolutionSurface::WorktreeSelection,
+            WorkspaceResolutionSurface::MovePicker,
+            WorkspaceResolutionSurface::MoveWorkspace,
         ] {
             if self.resolution.cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
@@ -408,6 +427,8 @@ impl Window {
         for surface in [
             WorkspaceResolutionSurface::WorktreeList,
             WorkspaceResolutionSurface::WorktreeSelection,
+            WorkspaceResolutionSurface::MovePicker,
+            WorkspaceResolutionSurface::MoveWorkspace,
         ] {
             if self.resolution.cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
@@ -426,7 +447,8 @@ impl Window {
         self.reply(asks);
     }
 
-    /// Opens the Directory Browser rooted at the Landing's current directory on the Outlook's Server.
+    /// Opens the Directory Browser rooted at the Landing's (or, during a Move, the open Session's) directory on the
+    /// Outlook's Server.
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
         if self.refuse_if_unreachable() {
             return;
@@ -435,17 +457,41 @@ impl Window {
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
         self.model.model_picker_mut().close();
-        self.model.worktree_picker_mut().close();
-        match provenance {
+        let moving = provenance
+            .purpose()
+            .is_some_and(DestinationPurpose::is_move);
+        let mut asks = Vec::new();
+        match &provenance {
+            DirectoryBrowserProvenance::FromMovePicker(_) => {
+                self.model.worktree_picker_mut().step_aside();
+                self.model.workspace_picker_mut().close();
+            }
             DirectoryBrowserProvenance::FromWorkspacePicker(_) => {
                 self.model.workspace_picker_mut().step_aside();
+                if !moving {
+                    self.model.worktree_picker_mut().close();
+                }
+                if self
+                    .resolution
+                    .cancel(WorkspaceResolutionSurface::MoveWorkspace)
+                {
+                    asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                        WorkspaceResolutionSurface::MoveWorkspace,
+                    )));
+                }
             }
             _ => {
+                self.model.worktree_picker_mut().close();
                 self.model.workspace_picker_mut().close();
             }
         }
         let outlook = self.model.outlook().clone();
-        let start = self.directory_browser_start();
+        let start = if moving {
+            self.open_session_directory()
+                .unwrap_or_else(|| self.directory_browser_start())
+        } else {
+            self.directory_browser_start()
+        };
         let ask = self
             .model
             .directory_browser_mut()
@@ -453,11 +499,12 @@ impl Window {
         self.composer.focused = false;
         self.pickers.browser_path = TextEdit::new(self.model.directory_browser().field());
         self.pickers.browser_path.focused = true;
-        self.reply(vec![Ask::Runtime(RuntimeRequest::ListDirectory {
+        asks.push(Ask::Runtime(RuntimeRequest::ListDirectory {
             outlook,
             listing_id: ask.listing_id,
             request: ask.request,
-        })]);
+        }));
+        self.reply(asks);
     }
 
     /// Where the Directory Browser starts when opened: the Landing's current Execution Directory, or its Workspace
@@ -660,5 +707,305 @@ impl Window {
     ) -> Vec<Ask> {
         let _ = self.model.take_checkout_removal_result(request_id, result);
         Vec::new()
+    }
+
+    // ---- Move session picker & flow (spec E17 / E2) ----
+
+    /// Runs `SemanticCommandId::SessionMove`, either opening the Move Picker (no path) or moving the open Session
+    /// directly to `path` (`/move <path>`). Refuses a Sidekick's Session or when no Session is open.
+    pub(crate) fn invoke_session_move(&mut self, path: Option<String>) -> bool {
+        let context = CommandContext {
+            in_sidekick_workspace: self.open_session_in_sidekick_workspace(),
+            ..CommandContext::default()
+        };
+        let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
+            SemanticSessionCommand {
+                id: SemanticCommandId::SessionMove,
+                subject: path.map_or(CommandSubject::View, CommandSubject::Text),
+                context,
+            },
+        )));
+        if let Some(session) = applied.opens_move_picker {
+            return self.open_move_picker(session);
+        }
+        if matches!(applied.transition, ClientTransition::MoveSession { .. }) {
+            let mut asks = self.close_move_pickers();
+            asks.extend(owed::owed(applied));
+            self.reply(asks);
+            return true;
+        }
+        false
+    }
+
+    /// Opens the Move Picker on `session` and reads the open Session's Repository from its own Server.
+    pub(crate) fn open_move_picker(&mut self, session: SessionReference) -> bool {
+        let Some(_) = self.model.open().snapshot() else {
+            let asks = self.close_move_pickers();
+            if !asks.is_empty() {
+                self.reply(asks);
+            }
+            self.model.say("Open a session to move it".to_owned());
+            return false;
+        };
+        self.model.clear_composer_line();
+        self.leave_aside();
+        self.sidebar.search.focused = false;
+        self.composer.focused = false;
+        self.pickers.workspace_menu = None;
+        self.model.model_picker_mut().close();
+        self.model.workspace_picker_mut().close();
+        self.model.directory_browser_mut().close();
+        let mut asks = Vec::new();
+        if let Some(ask) = self.dialogs.close_all() {
+            asks.push(ask);
+        }
+        for surface in [
+            WorkspaceResolutionSurface::WorktreeList,
+            WorkspaceResolutionSurface::WorktreeSelection,
+            WorkspaceResolutionSurface::MovePicker,
+            WorkspaceResolutionSurface::MoveWorkspace,
+        ] {
+            if self.resolution.cancel(surface) {
+                asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                    surface,
+                )));
+            }
+        }
+        let origin = session.origin.clone();
+        self.model
+            .worktree_picker_mut()
+            .open(DestinationPurpose::Move { session });
+        if let Some(ask) = self.read_move_picker_ask(origin) {
+            asks.push(ask);
+        }
+        self.reply(asks);
+        true
+    }
+
+    /// Builds a `WorkspaceResolutionSurface::MovePicker` ask for the open Session's Repository on `origin`.
+    pub(crate) fn read_move_picker_ask(&mut self, origin: Outlook) -> Option<Ask> {
+        let snapshot = self.model.open().snapshot()?;
+        let request = ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: Some(snapshot.session.execution_directory.clone()),
+            workspace_id: Some(snapshot.session.workspace.id.clone()),
+            base: None,
+            path: snapshot.session.workspace.path.clone(),
+        };
+        let surface = WorkspaceResolutionSurface::MovePicker;
+        let request_id = self.resolution.begin(surface);
+        Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook: origin,
+            surface,
+            request_id,
+            request,
+        }))
+    }
+
+    /// Swaps the Move Picker's contents for the Workspace Picker, keeping the Move Picker stepped aside for Esc.
+    pub(super) fn open_move_workspace_picker(&mut self, purpose: DestinationPurpose) {
+        self.model.worktree_picker_mut().step_aside();
+        self.pickers.workspace_menu = None;
+        let request = self.model.workspace_picker_mut().open(purpose);
+        self.pickers.workspace_search = TextEdit::new("");
+        self.pickers.workspace_search.focused = true;
+        self.reply(vec![Ask::Runtime(RuntimeRequest::ListWorkspaces(request))]);
+    }
+
+    /// Closes every picker belonging to a Move chain and cancels any pending Move resolutions, leaving Landing pickers
+    /// untouched.
+    pub(crate) fn close_move_pickers(&mut self) -> Vec<Ask> {
+        let mut asks = Vec::new();
+        for surface in [
+            WorkspaceResolutionSurface::MovePicker,
+            WorkspaceResolutionSurface::MoveWorkspace,
+        ] {
+            if self.resolution.cancel(surface) {
+                asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                    surface,
+                )));
+            }
+        }
+        let moving =
+            |purpose: Option<&DestinationPurpose>| purpose.is_some_and(DestinationPurpose::is_move);
+        if moving(self.model.worktree_picker().purpose()) {
+            self.model.worktree_picker_mut().close();
+        }
+        if moving(self.model.workspace_picker().purpose()) {
+            self.pickers.workspace_menu = None;
+            self.model.workspace_picker_mut().close();
+        }
+        if moving(self.model.directory_browser().purpose()) {
+            self.model.directory_browser_mut().close();
+        }
+        asks
+    }
+
+    /// Says why a Move choice was refused in whichever picker asked (Directory Browser stands over Workspace Picker).
+    pub(crate) fn refuse_move_choice(&mut self, refusal: String) {
+        if self.model.directory_browser().is_open() {
+            self.model.directory_browser_mut().refuse(refusal);
+        } else {
+            self.model.workspace_picker_mut().refuse(refusal);
+        }
+    }
+
+    /// Where the open Session currently works, if hydrated.
+    pub(super) fn open_session_directory(&self) -> Option<PathBuf> {
+        self.model
+            .open()
+            .snapshot()
+            .map(|snapshot| snapshot.session.execution_directory.path.clone())
+    }
+
+    /// Moves `session` to a Worktree chosen in the Move Picker. Choosing the Worktree the Session already stands in
+    /// asks for its current Execution Directory (so a Session beneath the root stays put, and a waiting Move cancels).
+    pub(super) fn move_to_worktree(&mut self, session: SessionReference, choice: WorktreeChoice) {
+        if let WorktreeChoice::Checkout(checkout) = &choice
+            && self.model.worktree_picker().current_checkout() == Some(&checkout.association.id)
+            && let Some(directory) = self.open_session_directory()
+        {
+            self.issue_move_to(session, directory);
+            return;
+        }
+        if let Some(reason) = self.model.worktree_picker().refusal(&choice) {
+            self.model.worktree_picker_mut().refuse(reason);
+            return;
+        }
+        match choice {
+            WorktreeChoice::New => {
+                let Some(directory) = self.model.worktree_picker().repository_directory() else {
+                    return;
+                };
+                self.issue_move(session, MoveDestination::NewWorktree { directory });
+            }
+            WorktreeChoice::Checkout(checkout) => {
+                self.issue_move_to(session, checkout.association.root);
+            }
+        }
+    }
+
+    /// Resolves a Workspace (or bare Repository in the Directory Browser) chosen as a Move destination.
+    pub(super) fn resolve_move_workspace(
+        &mut self,
+        outlook: Outlook,
+        request: ResolveWorkspaceRequest,
+    ) {
+        let surface = WorkspaceResolutionSurface::MoveWorkspace;
+        let request_id = self.resolution.begin(surface);
+        self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook,
+            surface,
+            request_id,
+            request,
+        })]);
+    }
+
+    /// Acts on a Workspace resolved for a Move: asks which Worktree for a bare Repository, refuses an unavailable or
+    /// unknown Workspace inside the picker that asked, or sends the Move to the Server.
+    pub(crate) fn move_to_resolved_workspace(&mut self, context: ResolvedWorkspace) -> Vec<Ask> {
+        let Some(DestinationPurpose::Move { session }) = self
+            .model
+            .directory_browser()
+            .purpose()
+            .or(self.model.workspace_picker().purpose())
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        match (&context.execution_status, &context.execution_directory) {
+            (ExecutionDirectoryStatus::RequiresWorkingCopy, _) => {
+                self.pickers.workspace_menu = None;
+                self.model.workspace_picker_mut().step_aside();
+                self.model
+                    .worktree_picker_mut()
+                    .ask_which(DestinationPurpose::Move { session }, context);
+                Vec::new()
+            }
+            (ExecutionDirectoryStatus::Unavailable { reason }, _) => {
+                self.refuse_move_choice(reason.clone());
+                Vec::new()
+            }
+            (ExecutionDirectoryStatus::Available, None) => {
+                self.refuse_move_choice("That workspace names no directory to work in".to_owned());
+                Vec::new()
+            }
+            (ExecutionDirectoryStatus::Available, Some(directory)) => {
+                let path = directory.path.clone();
+                self.issue_move_asks(session, MoveDestination::Directory { path })
+            }
+            (ExecutionDirectoryStatus::Unknown, _) => {
+                self.refuse_move_choice(
+                    "That workspace stands in a way this Shaman does not know".to_owned(),
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Closes the Move Picker chain, restores keys to the composer, and asks `session`'s Server to Move it.
+    pub(super) fn issue_move_asks(
+        &mut self,
+        session: SessionReference,
+        destination: MoveDestination,
+    ) -> Vec<Ask> {
+        let mut asks = self.close_move_pickers();
+        self.set_model_focus(FocusedSurface::Main);
+        self.composer.focused = true;
+        let applied = self.apply(ClientEvent::Reader(ReaderAct::MoveTo {
+            session,
+            destination,
+        }));
+        asks.extend(owed::owed(applied));
+        asks
+    }
+
+    /// Asks `session`'s Server to Move it to `destination` and replies immediately.
+    pub(super) fn issue_move(&mut self, session: SessionReference, destination: MoveDestination) {
+        let asks = self.issue_move_asks(session, destination);
+        self.reply(asks);
+    }
+
+    /// Asks `session`'s Server to Move it to `path` and replies immediately.
+    pub(super) fn issue_move_to(&mut self, session: SessionReference, path: PathBuf) {
+        self.issue_move(session, MoveDestination::Directory { path });
+    }
+
+    /// Follows a Move that applied to the open Session: keeps a Sidebar narrowed to `left` following the Session to
+    /// its new Workspace, resolves the Landing to the new Workspace, and refreshes any open Move Picker.
+    pub(crate) fn follow_open_session_move(&mut self, left: &WorkspaceId, asks: &mut Vec<Ask>) {
+        if let Some(DestinationPurpose::Move { session }) =
+            self.model.worktree_picker().purpose().cloned()
+        {
+            self.model.worktree_picker_mut().await_move_reading();
+            if let Some(ask) = self.read_move_picker_ask(session.origin) {
+                asks.push(ask);
+            }
+        }
+        if self.model.open_session_is_subagent() {
+            return;
+        }
+        let Some(snapshot) = self.model.open().snapshot() else {
+            return;
+        };
+        let workspace = snapshot.session.workspace.clone();
+        let execution_directory = snapshot.session.execution_directory.clone();
+        self.model
+            .sidebar_mut()
+            .follow_move(left, workspace.clone());
+        let request = ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: Some(execution_directory),
+            workspace_id: Some(workspace.id),
+            base: None,
+            path: workspace.path,
+        };
+        let request_id = self.resolution.begin(WorkspaceResolutionSurface::Move);
+        asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook: self.model.outlook().clone(),
+            surface: WorkspaceResolutionSurface::Move,
+            request_id,
+            request,
+        }));
     }
 }

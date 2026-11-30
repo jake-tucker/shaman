@@ -1276,6 +1276,32 @@ pub(crate) const SCENES: &[Scene] = &[
             });
         }
     }),
+    // Move Picker open over an open Session: Worktree Selector rows, then "Another workspace…" and "Browse…".
+    ("move-picker", |w| {
+        working(w, Platform::current());
+        pose_move_picker(w);
+    }),
+    // A Move waiting on work under way: Working Indicator says "Waiting to move", composer line says where it moves,
+    // composer button is Stop, and the Transcript holds the active Move row.
+    ("move-waiting", |w| {
+        pose_move_waiting(w);
+    }),
+    // A Move that applied: Transcript holds the completed Move row and the band shows the new Workspace and Checkout
+    // State.
+    ("move-applied", |w| {
+        pose_move_applied(w);
+    }),
+    // Context Breakdown dialog showing total fill, sources with tokens and share of window, top 5 items + "N more",
+    // then Reserved and Free.
+    ("context-breakdown", |w| {
+        working(w, Platform::current());
+        pose_context_breakdown(w);
+    }),
+    // Context Breakdown dialog where the Provider cannot say what fills its context, beside the Session's Context Fill.
+    ("context-unsupported", |w| {
+        working(w, Platform::current());
+        pose_context_unsupported(w);
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
@@ -2658,6 +2684,243 @@ fn sample_skill_catalog(
         },
         status: shaman_protocol::SkillCatalogStatus::Fresh { warning: None },
     }
+}
+
+/// Opens the Move Picker over the open Session with main + linked Worktrees, `"Another workspace…"`, and `"Browse…"`.
+fn pose_move_picker(window: &mut Window) {
+    let session = window
+        .model
+        .open()
+        .reference()
+        .expect("open session")
+        .clone();
+    let root = fixtures::workspace();
+    let linked_root = root.parent().unwrap_or(&root).join("work-feature");
+    let mut resolved = fixtures::in_a_repository(&root, &root, "main");
+    if let Some(repo) = resolved.workspace.repository.as_deref_mut() {
+        repo.capabilities.create_checkout = shaman_protocol::SourceControlCapability::Available;
+    }
+    let linked_assoc = fixtures::worktree(linked_root, CheckoutKind::Linked);
+    resolved.checkouts.push(shaman_protocol::CheckoutSummary {
+        association: linked_assoc,
+        revision: Some(shaman_protocol::CheckoutRevision::Branch {
+            name: "feature/move".to_owned(),
+            commit: Some("abcdef0123456789".to_owned()),
+        }),
+        availability: shaman_protocol::SourceControlAvailability::Available,
+    });
+    window.open_move_picker(session);
+    window
+        .model
+        .worktree_picker_mut()
+        .take_move_reading(Ok(resolved));
+}
+
+/// Opens an idle Session with a waiting Move: Working Indicator says `"Waiting to move"`, composer line names the
+/// destination, composer button is Stop, and the Transcript holds the active Move row.
+fn pose_move_waiting(window: &mut Window) {
+    attached(window, Platform::current());
+    let open = listed(window);
+    let root = fixtures::workspace();
+    let dest = root.parent().unwrap_or(&root).join("work-feature");
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    fixtures::settled_conversation(&mut snapshot, 1);
+    let move_id = shaman_protocol::ActivityId::new();
+    snapshot.activities.push(shaman_protocol::Activity::Move {
+        id: move_id,
+        status: shaman_protocol::ActivityStatus::Active,
+        from: shaman_protocol::MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory { path: root },
+            branch: Some("main".to_owned()),
+        },
+        to: shaman_protocol::MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory { path: dest.clone() },
+            branch: Some("feature/move".to_owned()),
+        },
+        to_checkout: None,
+        error: None,
+        new_worktree: false,
+        settled_at: None,
+    });
+    snapshot
+        .transcript
+        .push(shaman_protocol::TranscriptItem::Activity {
+            activity_id: move_id,
+        });
+    snapshot.session.pending_move = Some(shaman_protocol::PendingMove {
+        activity_id: move_id,
+        destination: shaman_protocol::ExecutionDirectory { path: dest },
+        checkout: None,
+    });
+    let summary = match fixtures::listed_at(
+        &snapshot.session,
+        &snapshot.title,
+        shaman_protocol::SessionTimestamp(10_000),
+    ) {
+        shaman_protocol::SessionListItem::Readable(summary) => *summary,
+        shaman_protocol::SessionListItem::Unreadable(_) => unreachable!(),
+    };
+    let reference = shaman_protocol::SessionReference::new(Outlook::Local, open.id);
+    fixtures::open(window, snapshot);
+    let _ = window.apply(ClientEvent::SessionMoved {
+        session: reference,
+        outcome: Box::new(shaman_protocol::MoveOutcome::Pending { session: summary }),
+    });
+}
+
+/// Opens a Session after a Move applied: Transcript holds the completed Move row and the band shows the new Workspace
+/// and Checkout State.
+fn pose_move_applied(window: &mut Window) {
+    attached(window, Platform::current());
+    let open = listed(window);
+    let root = fixtures::workspace();
+    let dest = root.parent().unwrap_or(&root).join("work-feature");
+    let checkout = fixtures::worktree(dest.clone(), CheckoutKind::Linked);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    fixtures::settled_conversation(&mut snapshot, 1);
+    let move_id = shaman_protocol::ActivityId::new();
+    snapshot.activities.push(shaman_protocol::Activity::Move {
+        id: move_id,
+        status: shaman_protocol::ActivityStatus::Completed,
+        from: shaman_protocol::MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory { path: root },
+            branch: Some("main".to_owned()),
+        },
+        to: shaman_protocol::MoveLocation {
+            execution_directory: shaman_protocol::ExecutionDirectory { path: dest.clone() },
+            branch: Some("feature/move".to_owned()),
+        },
+        to_checkout: Some(checkout.id.clone()),
+        error: None,
+        new_worktree: false,
+        settled_at: Some(1),
+    });
+    snapshot
+        .transcript
+        .push(shaman_protocol::TranscriptItem::Activity {
+            activity_id: move_id,
+        });
+    snapshot.session.workspace = shaman_protocol::Workspace::directory(dest.clone());
+    snapshot.session.execution_directory = shaman_protocol::ExecutionDirectory { path: dest };
+    snapshot.session.checkout = Some(checkout.clone());
+    fixtures::reads_branch(window, &Outlook::Local, &checkout, "feature/move");
+    fixtures::open(window, snapshot);
+}
+
+/// Opens the Context Breakdown dialog showing total fill, sources with tokens & window share, top 5 items + `"2 more"`,
+/// then Reserved and Free.
+fn pose_context_breakdown(window: &mut Window) {
+    let session = window
+        .model
+        .open()
+        .reference()
+        .expect("open session")
+        .clone();
+    let request_id = uuid::Uuid::from_u128(1);
+    window.dialogs.context.open(
+        Some(session),
+        request_id,
+        Some(shaman_protocol::ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        }),
+        Some("Claude".to_owned()),
+    );
+    window.land_context_breakdown(
+        request_id,
+        Ok(shaman_protocol::ContextBreakdown {
+            fill: shaman_protocol::ContextFill {
+                occupied_tokens: 54_200,
+                capacity_tokens: Some(200_000),
+            },
+            parts: vec![
+                shaman_protocol::ContextPart {
+                    source: shaman_protocol::ContextSource::SystemPrompt,
+                    tokens: 3_400,
+                    items: Vec::new(),
+                },
+                shaman_protocol::ContextPart {
+                    source: shaman_protocol::ContextSource::Instructions,
+                    tokens: 14_800,
+                    items: vec![
+                        shaman_protocol::ContextItem {
+                            label: "AGENTS.md".to_owned(),
+                            tokens: 4_800,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "CONTEXT.md".to_owned(),
+                            tokens: 3_600,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "crates/shaman-desktop/AGENTS.md".to_owned(),
+                            tokens: 2_400,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "docs/adr/0084-shared-model.md".to_owned(),
+                            tokens: 1_500,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "docs/adr/0083-desktop-app.md".to_owned(),
+                            tokens: 1_100,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "docs/agents/domain.md".to_owned(),
+                            tokens: 800,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "docs/agents/issue-tracker.md".to_owned(),
+                            tokens: 600,
+                        },
+                    ],
+                },
+                shaman_protocol::ContextPart {
+                    source: shaman_protocol::ContextSource::McpTools,
+                    tokens: 6_000,
+                    items: vec![
+                        shaman_protocol::ContextItem {
+                            label: "shaman/sessions".to_owned(),
+                            tokens: 3_600,
+                        },
+                        shaman_protocol::ContextItem {
+                            label: "github/issues".to_owned(),
+                            tokens: 2_400,
+                        },
+                    ],
+                },
+                shaman_protocol::ContextPart {
+                    source: shaman_protocol::ContextSource::Messages,
+                    tokens: 30_000,
+                    items: Vec::new(),
+                },
+            ],
+            reserved_tokens: Some(33_000),
+        }),
+    );
+}
+
+/// Opens the Context Breakdown dialog where the Provider cannot say what fills its context, beside the Session's
+/// Context Fill.
+fn pose_context_unsupported(window: &mut Window) {
+    let session = window
+        .model
+        .open()
+        .reference()
+        .expect("open session")
+        .clone();
+    let request_id = uuid::Uuid::from_u128(2);
+    window.dialogs.context.open(
+        Some(session),
+        request_id,
+        Some(shaman_protocol::ContextFill {
+            occupied_tokens: 42_500,
+            capacity_tokens: Some(128_000),
+        }),
+        Some("Codex".to_owned()),
+    );
+    window.land_context_breakdown(
+        request_id,
+        Err(shaman_client_model::context::ContextBreakdownRefusal::Unsupported),
+    );
 }
 
 /// The scene named `name`.

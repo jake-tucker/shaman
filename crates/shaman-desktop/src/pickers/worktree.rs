@@ -3,17 +3,28 @@
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
+use shaman_client_model::destination::DestinationPurpose;
+use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::worktree_picker::{
     CheckoutRemovalReading, WorktreePickerRow, WorktreeRowReading,
 };
 
-use super::{DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, badge, bare, chord, dialog, list_step};
+use super::{
+    DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, badge, bare, chord, dialog, list_step, sync_edit,
+};
 use crate::chords::{bare_chord, button_label_with_key, format_chord};
 use crate::icons;
 use crate::window::Window;
 
-/// What the Worktree Selector dialog is titled.
+/// What the Worktree Selector dialog is titled on the Landing.
 pub(crate) const TITLE: &str = "Choose worktree";
+
+/// What the Move Picker dialog is titled when moving an open Session.
+pub(crate) const MOVE_TITLE: &str = "Move session";
+
+/// What the Move Picker's two destination-switching rows read.
+pub(crate) const ANOTHER_WORKSPACE: &str = "Another workspace…";
+pub(crate) const BROWSE: &str = "Browse…";
 
 /// Confirmation button labels for removing a linked Worktree.
 pub(crate) const REMOVE: &str = "Remove";
@@ -401,7 +412,80 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     }
                     list = list.child(line);
                 }
-                WorktreeRowReading::AnotherWorkspace | WorktreeRowReading::Browse => {}
+                WorktreeRowReading::AnotherWorkspace => {
+                    let mut line = row()
+                        .key("worktree-picker-another-workspace")
+                        .role("option")
+                        .label(ANOTHER_WORKSPACE)
+                        .disabled(unreachable)
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .preserve_focus_on_press(true)
+                        .child(icons::glyph(shaman_icons::FOLDER, 14.0, c.icon_muted))
+                        .child(
+                            text(ANOTHER_WORKSPACE)
+                                .key("worktree-picker-another-workspace-label")
+                                .font(kit.ty.ui_medium)
+                                .color(if unreachable {
+                                    c.text_muted
+                                } else {
+                                    c.text_base
+                                }),
+                        );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window.model.worktree_picker_mut().select_index(index);
+                                window.activate_worktree_picker_selection();
+                            },
+                        );
+                    }
+                    if selected {
+                        line = line.fill(c.layer_02);
+                    }
+                    list = list.child(line);
+                }
+                WorktreeRowReading::Browse => {
+                    let mut line = row()
+                        .key("worktree-picker-browse")
+                        .role("option")
+                        .label(BROWSE)
+                        .disabled(unreachable)
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .preserve_focus_on_press(true)
+                        .child(icons::glyph(shaman_icons::FOLDER, 14.0, c.icon_muted))
+                        .child(
+                            text(BROWSE)
+                                .key("worktree-picker-browse-label")
+                                .font(kit.ty.ui_medium)
+                                .color(if unreachable {
+                                    c.text_muted
+                                } else {
+                                    c.text_base
+                                }),
+                        );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window.model.worktree_picker_mut().select_index(index);
+                                window.activate_worktree_picker_selection();
+                            },
+                        );
+                    }
+                    if selected {
+                        line = line.fill(c.layer_02);
+                    }
+                    list = list.child(line);
+                }
             }
         }
         list
@@ -424,18 +508,24 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .child(content),
     );
 
+    let title = if picker.is_moving() {
+        MOVE_TITLE
+    } else {
+        TITLE
+    };
+
     dialog(
         DialogFrame {
             prefix: "worktree-picker",
             platform: window.platform,
-            title: TITLE,
+            title,
             outlook,
             banner,
             max_width: DIALOG_WIDTH,
             max_height: DIALOG_MAX_HEIGHT,
             height: Some(400.0),
             dismiss_disabled: false,
-            dismiss: Window::close_pickers_and_focus_composer,
+            dismiss: Window::escape_worktree_picker,
             key_preview: Some(list_key),
             body,
             footer: None,
@@ -445,10 +535,10 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     );
 }
 
-/// Keys while the Worktree Selector list holds focus.
+/// Keys while the Worktree Selector (or Move Picker) list holds focus.
 fn list_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        window.close_pickers_and_focus_composer();
+        window.escape_worktree_picker();
         return true;
     }
     if let Some(delta) = list_step(window.platform, ev) {
@@ -459,7 +549,9 @@ fn list_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         window.activate_worktree_picker_selection();
         return true;
     }
-    if chord(window, ev, "mod+shift+d") || chord(window, ev, "mod+d") {
+    if window.model.worktree_picker().offers_removal()
+        && (chord(window, ev, "mod+shift+d") || chord(window, ev, "mod+d"))
+    {
         window.request_worktree_removal_preview();
         return true;
     }
@@ -490,15 +582,48 @@ fn removal_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 impl Window {
-    /// Activates the currently highlighted row in the Worktree Selector.
+    /// Activates the currently highlighted row in the Worktree Selector or Move Picker.
     pub(super) fn activate_worktree_picker_selection(&mut self) {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
+        let Some(purpose) = self.model.worktree_picker().purpose().cloned() else {
+            return;
+        };
         match self.model.worktree_picker().selected_row() {
-            Some(WorktreePickerRow::Worktree(choice)) => self.land_in_worktree(choice),
-            Some(WorktreePickerRow::AnotherWorkspace) | Some(WorktreePickerRow::Browse) | None => {}
+            Some(WorktreePickerRow::Worktree(choice)) => match purpose {
+                DestinationPurpose::Landing => self.land_in_worktree(choice),
+                DestinationPurpose::Move { session } => self.move_to_worktree(session, choice),
+            },
+            Some(WorktreePickerRow::AnotherWorkspace) => self.open_move_workspace_picker(purpose),
+            Some(WorktreePickerRow::Browse) => {
+                self.open_directory_browser(DirectoryBrowserProvenance::FromMovePicker(purpose));
+            }
+            None => {}
         }
+    }
+
+    /// Dismisses the Worktree Selector or Move Picker one step at a time: cancels a removal preview, or withdraws a
+    /// bare-repository Worktree question back to the Workspace Picker or Directory Browser, or closes the dialog back
+    /// to the composer.
+    pub(crate) fn escape_worktree_picker(&mut self) {
+        if self.model.worktree_picker_mut().cancel_removal() {
+            return;
+        }
+        if self.model.worktree_picker_mut().withdraw_question() {
+            if self.model.directory_browser().is_open() {
+                let field = self.model.directory_browser().field().to_owned();
+                sync_edit(&mut self.pickers.browser_path, &field);
+                self.pickers.browser_path.focused = true;
+            } else {
+                self.model.workspace_picker_mut().step_back();
+                let query = self.model.workspace_picker().query().to_owned();
+                sync_edit(&mut self.pickers.workspace_search, &query);
+                self.pickers.workspace_search.focused = true;
+            }
+            return;
+        }
+        self.close_pickers_and_focus_composer();
     }
 
     /// Requests a removal preview for the highlighted linked Worktree.

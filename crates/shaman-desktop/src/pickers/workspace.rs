@@ -11,6 +11,7 @@ use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::workspace_picker::{
     DescriptionEdit, WorkspacePickerChoice, WorkspacePickerRowKind,
 };
+use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
 
@@ -224,6 +225,26 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 ),
         );
     }
+    if window
+        .resolution
+        .is_pending(WorkspaceResolutionSurface::MoveWorkspace)
+    {
+        body.push(
+            row()
+                .key("workspace-picker-reading")
+                .w_full()
+                .px(14.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(kit))
+                .child(
+                    text("Reading that workspace…")
+                        .font(kit.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    }
 
     let list_content = if picker.is_loading() {
         row()
@@ -283,10 +304,14 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                             .hover_fill(c.hover)
                             .cursor(Cursor::Pointer)
                             .on_press(|window: &mut Window| {
+                                let purpose = window
+                                    .model
+                                    .workspace_picker()
+                                    .purpose()
+                                    .cloned()
+                                    .unwrap_or(DestinationPurpose::Landing);
                                 window.open_directory_browser(
-                                    DirectoryBrowserProvenance::FromWorkspacePicker(
-                                        DestinationPurpose::Landing,
-                                    ),
+                                    DirectoryBrowserProvenance::FromWorkspacePicker(purpose),
                                 );
                             });
                     }
@@ -443,18 +468,24 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         None
     };
 
+    let title = if picker.purpose().is_some_and(DestinationPurpose::is_move) {
+        super::worktree::MOVE_TITLE
+    } else {
+        TITLE
+    };
+
     dialog(
         DialogFrame {
             prefix: "workspace-picker",
             platform: window.platform,
-            title: TITLE,
+            title,
             outlook,
             banner,
             max_width: DIALOG_WIDTH,
             max_height: DIALOG_MAX_HEIGHT,
             height: Some(420.0),
             dismiss_disabled: false,
-            dismiss: Window::close_pickers_and_focus_composer,
+            dismiss: Window::escape_workspace_picker,
             key_preview: Some(picker_key),
             body,
             footer,
@@ -523,11 +554,7 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
 /// Keys while the Workspace Picker stands (search field holding focus).
 fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if window.pickers.workspace_menu.is_some() {
-            window.pickers.workspace_menu = None;
-        } else {
-            window.close_pickers_and_focus_composer();
-        }
+        window.escape_workspace_picker();
         return true;
     }
     if let Some(delta) = list_step(window.platform, ev) {
@@ -561,9 +588,13 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if chord(window, ev, "mod+o") {
         if !window.refuse_dialog_act_if_unreachable() {
-            window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
-                DestinationPurpose::Landing,
-            ));
+            let purpose = window
+                .model
+                .workspace_picker()
+                .purpose()
+                .cloned()
+                .unwrap_or(DestinationPurpose::Landing);
+            window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(purpose));
         }
         return true;
     }
@@ -593,27 +624,73 @@ fn description_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 impl Window {
+    /// Dismisses the Workspace Picker: closes any row context menu, or when opened for a Move steps back to the Move
+    /// Picker (cancelling any in-flight `MoveWorkspace` resolution), or closes back to the composer otherwise.
+    pub(crate) fn escape_workspace_picker(&mut self) {
+        if self.pickers.workspace_menu.is_some() {
+            self.pickers.workspace_menu = None;
+            return;
+        }
+        let moving = self
+            .model
+            .workspace_picker()
+            .purpose()
+            .is_some_and(DestinationPurpose::is_move);
+        if moving {
+            self.model.workspace_picker_mut().close();
+            self.pickers.workspace_search.focused = false;
+            if self
+                .resolution
+                .cancel(WorkspaceResolutionSurface::MoveWorkspace)
+            {
+                self.reply(vec![Ask::Runtime(
+                    RuntimeRequest::CancelWorkspaceResolution(
+                        WorkspaceResolutionSurface::MoveWorkspace,
+                    ),
+                )]);
+            }
+            self.model.worktree_picker_mut().step_back();
+        } else {
+            self.close_pickers_and_focus_composer();
+        }
+    }
+
     /// Activates the currently highlighted row in the Workspace Picker.
     pub(super) fn activate_workspace_picker_selection(&mut self) {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
+        let purpose = self
+            .model
+            .workspace_picker()
+            .purpose()
+            .cloned()
+            .unwrap_or(DestinationPurpose::Landing);
         let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
             return;
         };
         match choice {
             WorkspacePickerChoice::Browse => {
                 self.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
-                    DestinationPurpose::Landing,
+                    purpose,
                 ));
             }
-            WorkspacePickerChoice::Workspace(workspace) => {
-                let request = self
-                    .model
-                    .landing()
-                    .workspace_request(self.model.outlook(), &workspace);
-                self.land_in_chosen_workspace(workspace, request);
-            }
+            WorkspacePickerChoice::Workspace(workspace) => match purpose {
+                DestinationPurpose::Landing => {
+                    let request = self
+                        .model
+                        .landing()
+                        .workspace_request(self.model.outlook(), &workspace);
+                    self.land_in_chosen_workspace(workspace, request);
+                }
+                DestinationPurpose::Move { session } => {
+                    let request = self
+                        .model
+                        .landing()
+                        .workspace_request(&session.origin, &workspace);
+                    self.resolve_move_workspace(session.origin, request);
+                }
+            },
             WorkspacePickerChoice::Refused(reason) => {
                 self.model.workspace_picker_mut().refuse(reason);
             }

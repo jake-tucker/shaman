@@ -319,10 +319,13 @@ impl Window {
                 request_id,
                 result,
             } => {
-                if outlook == *self.model.outlook() {
-                    self.take_resolution(surface, request_id, result);
-                }
-                return self.listing_asks();
+                let mut asks = if outlook == *self.model.outlook() {
+                    self.take_resolution(surface, request_id, result)
+                } else {
+                    Vec::new()
+                };
+                asks.extend(self.listing_asks());
+                return asks;
             }
             RuntimeEvent::WorkspacesListed { request, listing } => {
                 if request.outlook() == self.model.outlook() {
@@ -502,6 +505,10 @@ impl Window {
                 self.land_workspace_icon_failed(&origin, error);
                 return Vec::new();
             }
+            RuntimeEvent::ContextBreakdownRead { request_id, result } => {
+                self.land_context_breakdown(request_id, result);
+                return Vec::new();
+            }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -549,6 +556,10 @@ impl Window {
         };
         let mut applied = self.apply(event);
         let outlook_left_remote = applied.outlook_left_remote.take();
+        let left_workspace = applied
+            .taken
+            .as_ref()
+            .and_then(|taken| taken.left_workspace.clone());
         if applied.edited_prompt {
             self.hand_draft_over(crate::composer::Caret::End);
             if !self.overlay_open()
@@ -566,6 +577,9 @@ impl Window {
             }
         }
         let mut asks = owed::owed(applied);
+        if let Some(left) = left_workspace {
+            self.follow_open_session_move(&left, &mut asks);
+        }
         if let Some(left_remote) = outlook_left_remote {
             self.finish_leaving_remote_to_local(tx, &left_remote, &mut asks);
         } else if let Some(origin) = remote_failed_origin {
@@ -1134,7 +1148,8 @@ impl Window {
         if self.model.open().settled_route() == Some(&session) {
             return;
         }
-        let mut asks = Vec::new();
+        self.dialogs.context.close();
+        let mut asks = self.close_move_pickers();
         if session.origin != *self.model.outlook() {
             let origin = session.origin.clone();
             let context = self
@@ -1225,7 +1240,9 @@ impl Window {
         self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
-        let mut asks = self.cancel_route_resolutions();
+        self.dialogs.context.close();
+        let mut asks = self.close_move_pickers();
+        asks.extend(self.cancel_route_resolutions());
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::Command(SemanticSessionCommand::on_view(
                 SemanticCommandId::SessionNew,
@@ -1358,6 +1375,7 @@ impl Window {
                 true
             }
             SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(text_arg),
+            SemanticCommandId::SessionMove => self.invoke_session_move(text_arg),
             _ => self.run_command(target, tx),
         };
         if ran {
@@ -1377,8 +1395,8 @@ impl Window {
             let text_arg = slash_text_invocation(&written).and_then(|(_, text)| text);
             self.composer_completion.dismiss_active();
             self.execute_slash_command(command, text_arg, tx);
-            // Never fall through to `self.submit(delivery)` for a matched known slash command: an unbuilt command
-            // (such as `/context` or `/move ...`) must never be sent on as a literal user Prompt.
+            // Never fall through to `self.submit(delivery)` for a matched known slash command: a known slash command
+            // whose surface is not built must never be sent on as a literal user Prompt.
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {

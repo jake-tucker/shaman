@@ -106,9 +106,20 @@ impl Resolution {
     }
 
     /// Numbers a new ask for `surface`, superseding any older ask on the same surface (and any superseded startup or
-    /// Workspace-choice ask).
+    /// Workspace-choice ask). Reading where the open Session might Move, or following a Move, displaces nothing the
+    /// reader asked for on the Landing.
     pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
         self.asked += 1;
+        if matches!(
+            surface,
+            WorkspaceResolutionSurface::Move
+                | WorkspaceResolutionSurface::MovePicker
+                | WorkspaceResolutionSurface::MoveWorkspace
+        ) {
+            self.pending.insert(surface, self.asked);
+            return self.asked;
+        }
+        self.pending.remove(&WorkspaceResolutionSurface::Move);
         if surface == WorkspaceResolutionSurface::Outlook {
             self.outlook_asked = true;
         }
@@ -125,6 +136,11 @@ impl Resolution {
         }
         self.pending.insert(surface, self.asked);
         self.asked
+    }
+
+    /// Whether a resolution ask is currently in flight for `surface`.
+    pub(crate) fn is_pending(&self, surface: WorkspaceResolutionSurface) -> bool {
+        self.pending.contains_key(&surface)
     }
 
     /// Numbers a Workspace-choice resolution, remembering `workspace` so the Landing names it beside a Spinner until
@@ -183,6 +199,8 @@ impl Resolution {
             WorkspaceResolutionSurface::Sidekick,
             WorkspaceResolutionSurface::WorktreeSelection,
             WorkspaceResolutionSurface::WorktreeList,
+            WorkspaceResolutionSurface::MovePicker,
+            WorkspaceResolutionSurface::MoveWorkspace,
         ]
         .into_iter()
         .filter(|surface| self.cancel(*surface))
@@ -663,9 +681,9 @@ impl Window {
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
-    ) {
+    ) -> Vec<Ask> {
         if !self.resolution.accept(surface, request_id) {
-            return;
+            return Vec::new();
         }
         match surface {
             WorkspaceResolutionSurface::Outlook => match result {
@@ -733,10 +751,21 @@ impl Window {
                 }
                 Err(error) => self.model.say(error),
             },
-            WorkspaceResolutionSurface::Move
-            | WorkspaceResolutionSurface::MovePicker
-            | WorkspaceResolutionSurface::MoveWorkspace => {}
+            WorkspaceResolutionSurface::Move => {
+                if let Ok(resolved) = result {
+                    self.adopt_resolved_landing(resolved);
+                    let _ = self.resolution.cancel(WorkspaceResolutionSurface::Outlook);
+                }
+            }
+            WorkspaceResolutionSurface::MovePicker => {
+                self.model.worktree_picker_mut().take_move_reading(result);
+            }
+            WorkspaceResolutionSurface::MoveWorkspace => match result {
+                Ok(resolved) => return self.move_to_resolved_workspace(resolved),
+                Err(error) => self.refuse_move_choice(error),
+            },
         }
+        Vec::new()
     }
 
     /// A Worktree prepared for the Prompt on its way, as its Server answered, which the model takes as the Landing's

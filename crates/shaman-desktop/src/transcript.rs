@@ -64,8 +64,9 @@ use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::transcript::{
     ChangedPath, CutShort, FoldStep, GroupableKind, KeysVersion, MemberSummary, OUTPUT_TRUNCATED,
     Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle, SettledTally, ShownRead,
-    TranscriptUnit, TurnMarker, WorkTally, activity_kind, earlier_lines, reasoning_header,
-    reasoning_label, running_member, show_all_lines, unknown_activity,
+    TranscriptUnit, TurnMarker, WorkTally, activity_kind, compaction_activity_line, earlier_lines,
+    move_activity_line, reasoning_header, reasoning_label, running_member, show_all_lines,
+    unknown_activity,
 };
 use shaman_client_model::view::{FoldDisclosure, PressedUnit, UnitPress};
 use shaman_client_model::working::{
@@ -1742,6 +1743,27 @@ fn activity_line_named(
             }
             out
         }
+        Activity::Move {
+            status,
+            from,
+            to,
+            error,
+            ..
+        } => move_activity_line(*status, from, to, error.as_deref()),
+        Activity::Compaction {
+            status,
+            trigger,
+            before_tokens,
+            after_tokens,
+            error,
+            ..
+        } => compaction_activity_line(
+            *status,
+            *trigger,
+            *before_tokens,
+            *after_tokens,
+            error.as_deref(),
+        ),
         Activity::Unknown { kind, .. } => unknown_activity(kind),
         _ => String::new(),
     }

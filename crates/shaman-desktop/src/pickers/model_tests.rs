@@ -1582,23 +1582,54 @@ fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_clean
     );
     let _ = asked(&mut replies);
 
-    for unbuilt in ["/context", "/move /tmp"] {
-        rt.state.composer.text.clear();
-        rt.update(|w, _| {
-            let key = w.model.draft_in_view();
-            w.model.drafts_mut().draft_mut(key).clear();
-            w.hand_draft_over(crate::composer::Caret::End);
-        });
-        settled(&mut rt);
-        send_text(&mut rt, unbuilt);
-        send_key(&mut rt, Key::Enter, BARE);
-        settled(&mut rt);
-        let sent = asked(&mut replies);
-        assert!(
-            sent.is_empty(),
-            "unbuilt slash command {unbuilt:?} must never be submitted as a user Prompt: {sent:?}"
-        );
-    }
+    // `/context` opens the Context Breakdown dialog and asks `ReadContextBreakdown` (never AdmitPrompt).
+    send_text(&mut rt, "/context");
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    assert!(rt.state.dialogs.context.is_open());
+    assert!(rt.state.composer.text.is_empty());
+    let sent = asked(&mut replies);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ReadContextBreakdown { .. })
+        )),
+        "/context dispatches ReadContextBreakdown: {sent:?}"
+    );
+    assert!(
+        sent.iter().all(|ask| !matches!(
+            ask,
+            Ask::Model(shaman_client_model::entrance::ClientTransition::AdmitPrompt { .. })
+        )),
+        "/context must never be sent as AdmitPrompt: {sent:?}"
+    );
+    rt.update(|w, _| w.close_context_dialog());
+    settled(&mut rt);
+
+    // `/move <path>` dispatches MoveSession directly (never AdmitPrompt) and clears the draft.
+    let move_target = fixtures::workspace()
+        .parent()
+        .unwrap_or(&fixtures::workspace())
+        .join("dest");
+    send_text(&mut rt, &format!("/move {}", move_target.display()));
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    assert!(rt.state.composer.text.is_empty());
+    let sent = asked(&mut replies);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            Ask::Model(shaman_client_model::entrance::ClientTransition::MoveSession { .. })
+        )),
+        "/move <path> dispatches MoveSession: {sent:?}"
+    );
+    assert!(
+        sent.iter().all(|ask| !matches!(
+            ask,
+            Ask::Model(shaman_client_model::entrance::ClientTransition::AdmitPrompt { .. })
+        )),
+        "/move <path> must never be sent as AdmitPrompt: {sent:?}"
+    );
 
     // In an open Session: /compact and /compact <instructions> dispatch CompactSession (not AdmitPrompt)
     // and clear the draft.

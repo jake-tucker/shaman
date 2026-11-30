@@ -420,7 +420,9 @@ impl Window {
                 }
             }
             SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(None),
+            SemanticCommandId::SessionMove => self.invoke_session_move(None),
             SemanticCommandId::SessionDelete => self.open_delete_dialog_for_open_session(),
+            SemanticCommandId::SessionContext => self.open_context_dialog(),
             SemanticCommandId::SessionCompact
             | SemanticCommandId::TranscriptFoldsToggle
             | SemanticCommandId::TranscriptGroupsToggle => {

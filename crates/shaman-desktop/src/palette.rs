@@ -513,7 +513,7 @@ fn palette_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 impl Window {
     /// Whether the open Session lives in its Server's Sidekick Workspace.
-    fn open_session_in_sidekick_workspace(&self) -> bool {
+    pub(crate) fn open_session_in_sidekick_workspace(&self) -> bool {
         let Some(reference) = self.model.open().reference() else {
             return false;
         };

@@ -352,7 +352,7 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
 
         // An unbuilt command whose surface does not exist yet does nothing and writes nothing to the composer line.
         let mut handled = true;
-        rt.update(|w, tx| handled = w.run_command(SemanticCommandId::SessionContext, tx));
+        rt.update(|w, tx| handled = w.run_command(SemanticCommandId::TranscriptFocus, tx));
         rt.frame(0.0);
         assert!(
             !handled,

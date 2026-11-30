@@ -7,9 +7,13 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading, workspace_icon,
 };
 use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
+use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::{
-    DirectoryBrowserProvenance, DirectoryBrowserRowKind, DirectoryListingAsk, RowKey,
+    ChosenDirectory, DirectoryBrowserProvenance, DirectoryBrowserRowKind, DirectoryListingAsk,
+    RowKey,
 };
+use shaman_client_model::keys::FocusedSurface;
+use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{CheckoutKind, DirectorySourceControl, Workspace};
 
@@ -121,6 +125,26 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .font(kit.ty.small)
                         .color(c.danger.fg)
                         .wrap(),
+                ),
+        );
+    }
+    if window
+        .resolution
+        .is_pending(WorkspaceResolutionSurface::MoveWorkspace)
+    {
+        body.push(
+            row()
+                .key("directory-browser-reading")
+                .w_full()
+                .px(14.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(kit))
+                .child(
+                    text("Reading that workspace…")
+                        .font(kit.ty.small)
+                        .color(c.text_muted),
                 ),
         );
     }
@@ -289,6 +313,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .child(tree_rows),
     );
 
+    let moving = browser.purpose().is_some_and(DestinationPurpose::is_move);
     let focused_name = browser.focused_directory().map(|dir| {
         window
             .model
@@ -296,6 +321,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .workspace_name(browser.server(), dir)
     });
     let (choose_label, choose_enabled) = match focused_name {
+        Some(name) if moving => (format!("Move to {name}"), true),
         Some(name) => (format!("Start in {name}"), true),
         None => ("Choose a directory".to_owned(), false),
     };
@@ -351,11 +377,17 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .key("directory-browser-choose"),
         );
 
+    let title = if moving {
+        super::worktree::MOVE_TITLE
+    } else {
+        TITLE
+    };
+
     dialog(
         DialogFrame {
             prefix: "directory-browser",
             platform: window.platform,
-            title: TITLE,
+            title,
             outlook,
             banner,
             max_width: DIALOG_WIDTH,
@@ -531,8 +563,9 @@ impl Window {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
-        if let Some((_, chosen)) = self.model.directory_browser_mut().choose_row(key) {
-            self.land_in_chosen_directory(chosen);
+        let _ = self.model.directory_browser_mut().focus_row(key.clone());
+        if self.model.directory_browser().focused() == &key {
+            self.directory_browser_choose_focused();
         }
     }
 
@@ -571,25 +604,72 @@ impl Window {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
-        if let Some((_, chosen)) = self.model.directory_browser_mut().choose_focused() {
-            self.land_in_chosen_directory(chosen);
+        if self
+            .model
+            .directory_browser()
+            .purpose()
+            .is_some_and(DestinationPurpose::is_move)
+            && self.model.directory_browser().focused_is_bare()
+        {
+            let outlook = self.model.directory_browser().server().clone();
+            let request = self.model.directory_browser().focused_resolution();
+            self.resolve_move_workspace(outlook, request);
+            return;
+        }
+        let Some((provenance, chosen)) = self.model.directory_browser_mut().choose_focused() else {
+            return;
+        };
+        let purpose = match provenance {
+            DirectoryBrowserProvenance::Standalone(purpose) => purpose,
+            DirectoryBrowserProvenance::FromWorkspacePicker(purpose) => {
+                self.pickers.workspace_menu = None;
+                self.model.workspace_picker_mut().close();
+                purpose
+            }
+            DirectoryBrowserProvenance::FromMovePicker(purpose) => {
+                self.model.worktree_picker_mut().close();
+                purpose
+            }
+            DirectoryBrowserProvenance::FromListEditor
+            | DirectoryBrowserProvenance::FromOnboarding => return,
+        };
+        self.conclude_directory(purpose, chosen);
+    }
+
+    fn conclude_directory(&mut self, purpose: DestinationPurpose, chosen: ChosenDirectory) {
+        match purpose {
+            DestinationPurpose::Landing => self.land_in_chosen_directory(chosen),
+            DestinationPurpose::Move { session } => self.issue_move_to(session, chosen.path),
         }
     }
 
-    /// Dismisses the Directory Browser: returns to the Workspace Picker when opened from it, or closes back to the
-    /// composer otherwise.
+    /// Dismisses the Directory Browser: returns to the Workspace Picker or Move Picker when opened from one, or closes
+    /// back to the composer otherwise.
     pub(crate) fn escape_directory_browser(&mut self) {
-        let provenance = self.model.directory_browser_mut().close();
-        if matches!(
-            provenance,
-            Some(DirectoryBrowserProvenance::FromWorkspacePicker(_))
-        ) {
-            self.model.workspace_picker_mut().step_back();
-            let query = self.model.workspace_picker().query().to_owned();
-            sync_edit(&mut self.pickers.workspace_search, &query);
-            self.pickers.workspace_search.focused = true;
-        } else {
-            self.composer.focused = true;
+        if self
+            .resolution
+            .cancel(WorkspaceResolutionSurface::MoveWorkspace)
+        {
+            self.reply(vec![Ask::Runtime(
+                RuntimeRequest::CancelWorkspaceResolution(
+                    WorkspaceResolutionSurface::MoveWorkspace,
+                ),
+            )]);
+        }
+        match self.model.directory_browser_mut().close() {
+            Some(DirectoryBrowserProvenance::FromWorkspacePicker(_)) => {
+                self.model.workspace_picker_mut().step_back();
+                let query = self.model.workspace_picker().query().to_owned();
+                sync_edit(&mut self.pickers.workspace_search, &query);
+                self.pickers.workspace_search.focused = true;
+            }
+            Some(DirectoryBrowserProvenance::FromMovePicker(_)) => {
+                self.model.worktree_picker_mut().step_back();
+            }
+            _ => {
+                self.set_model_focus(FocusedSurface::Main);
+                self.composer.focused = true;
+            }
         }
     }
 }
