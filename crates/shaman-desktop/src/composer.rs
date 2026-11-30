@@ -55,6 +55,9 @@ use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
 use crate::window::Window;
 
+pub(crate) mod attachments;
+#[cfg(test)]
+mod attachments_tests;
 pub(crate) mod completion;
 #[cfg(test)]
 mod completion_tests;
@@ -64,7 +67,8 @@ mod queue_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use completion::{ComposerCompletion, ComposerPills, SkillCatalogState};
+pub(crate) use attachments::ComposerAttachments;
+pub(crate) use completion::{ComposerCompletion, ComposerPills, PillKind, SkillCatalogState};
 pub(crate) use queue::QueueView;
 
 /// What the composer says while it is empty.
@@ -170,6 +174,21 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let info_fg = kit.c.info.fg;
     let danger_bg = kit.c.danger.bg;
     let danger_fg = kit.c.danger.fg;
+    let neutral_bg = kit.c.layer_02;
+    let neutral_fg = kit.c.text_base;
+    let muted_fg = kit.c.text_muted;
+    let border_base = kit.c.border_base;
+    let pill_kinds: std::collections::HashMap<String, PillKind> = window
+        .composer
+        .pills()
+        .filter_map(|(_, id)| {
+            window
+                .composer_pills
+                .kind_of(id)
+                .map(|kind| (id.to_owned(), kind))
+        })
+        .collect();
+    let paste_copy_map = window.composer_pills.paste_copy_map();
 
     let mut field = text_input(&window.composer, kit.ty.body)
         .key("composer")
@@ -181,14 +200,32 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .expanded(completion_open)
         .pill_style(move |id| {
             if issue_pills.contains(id) {
-                PillStyle::new().bg(danger_bg).fg(danger_fg).radius(5.0)
-            } else {
-                PillStyle::new().bg(info_bg).fg(info_fg).radius(5.0)
+                return PillStyle::new().bg(danger_bg).fg(danger_fg).radius(5.0);
+            }
+            match pill_kinds.get(id).copied() {
+                Some(PillKind::AttachmentUploading) => PillStyle::new()
+                    .bg(neutral_bg)
+                    .fg(muted_fg)
+                    .ring(border_base, 1.0)
+                    .radius(5.0),
+                Some(PillKind::Paste) => PillStyle::new()
+                    .bg(neutral_bg)
+                    .fg(neutral_fg)
+                    .ring(border_base, 1.0)
+                    .radius(5.0),
+                Some(PillKind::Skill | PillKind::AttachmentUploaded) | None => {
+                    PillStyle::new().bg(info_bg).fg(info_fg).radius(5.0)
+                }
             }
         })
+        .pill_copy_text(move |id| paste_copy_map.get(id).cloned())
         .on_edit(|window: &mut Window| &mut window.composer)
         .on_input_change(|window: &mut Window, _| window.composed())
         .on_input_selection(|window: &mut Window, _| window.composer_selection_changed())
+        .on_input_paste(|window: &mut Window, content, _| window.handle_paste_content(content))
+        .on_pill_secondary(|window: &mut Window, id, press, tx| {
+            window.handle_pill_secondary(id, press, tx)
+        })
         .on_input_key(key);
     if completion_open {
         if window.composer_completion.has_list() {
@@ -206,7 +243,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .center_y()
         .child(agent_reading(window, kit))
         .child(button(window, kit));
-    let boxed = col()
+    let mut boxed = col()
         .key("composer-box")
         .w_full()
         .min_w(0.0)
@@ -232,9 +269,11 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .on_press(|window: &mut Window| {
             window.leave_aside();
             window.composer.focused = true;
-        })
-        .child(auto_grow(field, LINES.0, LINES.1))
-        .child(foot);
+        });
+    if let Some(tray) = attachments::tray(window, kit) {
+        boxed = boxed.child(tray);
+    }
+    let boxed = boxed.child(auto_grow(field, LINES.0, LINES.1)).child(foot);
     let box_with_completion = col()
         .key("composer-frame")
         .w_full()
@@ -597,9 +636,11 @@ fn button(window: &Window, kit: &Kit) -> El {
             .variant(ButtonVariant::Contrast)
             .on_press(Window::try_again),
     };
+    let uploading = window.has_uploading_attachments_in_view()
+        && matches!(reading.act, ComposerAct::Send | ComposerAct::Steer);
     button
         .control_size(ControlSize::Small)
-        .disabled(!reading.enabled)
+        .disabled(!reading.enabled || uploading)
         .build(kit)
         .key("composer-button")
         .preserve_focus_on_press(true)
@@ -731,7 +772,8 @@ pub(crate) struct Armed {
 /// settles the composer's mode at a moment dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
 /// the wall. Answers whether anything changed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    let changed = queue::poll(window, tx);
+    let mut changed = queue::poll(window, tx);
+    changed |= window.composer_attachments.poll_previews();
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
         window.armed = None;
         return changed;
@@ -814,33 +856,36 @@ impl Window {
     /// one: going back, the caret stands at the recalled Prompt's start, so ↑ again goes on back; going on, at its end.
     fn recall(&mut self, back: bool) -> bool {
         let key = self.model.draft_in_view();
-        let draft = self.model.drafts_mut().draft_mut(key);
+        let draft = self.model.drafts_mut().draft_mut(key.clone());
         let recalled = if back {
             draft.recall_previous()
         } else {
             draft.recall_next()
         };
-        // The Attachments a recalled Prompt binds again are checked with their Server where pictures are (#871); the
-        // window attaches none yet.
-        if recalled.is_none() {
+        let Some(recalled_attachments) = recalled else {
             return false;
-        }
+        };
         self.hand_draft_over(if back { Caret::Start } else { Caret::End });
         // Recalling a Prompt that ends in a `$word` or `/word` token must not pop completion open
         // and hijack subsequent `↑`/`↓` history recall presses (matching TUI recall rules).
         self.composer_completion.dismiss_active();
+        if !recalled_attachments.is_empty() {
+            self.check_recalled_attachments(key, recalled_attachments);
+        }
         true
     }
 
     /// Puts the draft of the Session in view in the composer as the model holds it, restoring any bound Skill
-    /// Invocations as atomic Rune pills, the caret at `caret`, the keys staying where they were.
+    /// Invocations, Attachments, Collapsed Pastes, and still-uploading Attachment labels as atomic Rune pills,
+    /// the caret at `caret`, the keys staying where they were.
     pub(crate) fn hand_draft_over(&mut self, caret: Caret) {
         let key = self.model.draft_in_view();
         let focused = self.composer.focused;
         let mut edit = rune::TextEdit::new(self.model.drafts().text(&key));
         self.composer_pills.clear();
+        let pending = self.composer_attachments.pending_for_draft(&key);
         if let Some(draft) = self.model.drafts().get(&key) {
-            let marks = self.composer_pills.marks_for_draft(draft);
+            let marks = self.composer_pills.marks_for_draft(draft, &pending);
             if !marks.is_empty() {
                 edit.set_marks(marks);
             }
@@ -853,5 +898,6 @@ impl Window {
         self.composing = Some(key);
         self.composer_completion.reset();
         self.sync_composer_skills_and_completion();
+        self.fetch_draft_attachment_thumbnails();
     }
 }

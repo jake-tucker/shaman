@@ -1,0 +1,994 @@
+//! Headless tests for composer Attachments (paste & drop), the picture tray,
+//! the main-view drop veil (on open Sessions and Landing), file path insertion,
+//! Remote & Unreachable Remote refusals, Collapsed Pastes (create, copy/cut,
+//! `⌘E`/`Ctrl+E`, secondary press), recalled Attachment checks, and sent Prompt
+//! bubble thumbnails (spec E2, E4, E6, E9, E10, E14, E16).
+
+use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::attachments::PasteId;
+use shaman_client_model::entrance::ClientTransition;
+use shaman_client_model::transcript::UnitKey;
+use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{
+    AdmitPromptRequest, AttachmentDescriptor, AttachmentId, AttachmentKind, MAX_ATTACHMENT_BYTES,
+    Message, MessageId, MessageRole, MessageStatus, Outlook, ProviderId, SessionReference,
+    SessionSnapshot, TurnId, TurnStatus,
+};
+
+use super::attachments::{
+    DROP_VEIL_KEY, DROP_VEIL_TEXT_KEY, EXPAND_PASTE_ITEM, MOVE_BESIDE_PASTE_MESSAGE,
+    REMOVE_PILL_ITEM, TRAY_KEY, UPLOADING_BLOCK_MESSAGE, tray_item_key, tray_remove_key,
+    uploading_image_label,
+};
+use crate::fixtures;
+use crate::os::DroppedFileRead;
+use crate::pictures::{
+    TILE_ALONE_WIDTH, VIEWER_IMAGE_KEY, VIEWER_SCRIM_KEY, assets, attachment_tile_key,
+};
+use crate::platform::Platform;
+use crate::testing::{
+    asked, element, find, hand, land, opened, pose, press, rect, running, said_by, settings_as,
+    text_of,
+};
+use crate::unreachable::UNREACHABLE_LINE_KEY;
+use crate::window::Window;
+
+type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
+
+const BARE: Mods = Mods {
+    shift: false,
+    cmd: false,
+    alt: false,
+    ctrl: false,
+    logo: false,
+};
+const CTRL: Mods = Mods { ctrl: true, ..BARE };
+const CMD: Mods = Mods { cmd: true, ..BARE };
+
+fn settle(rt: &mut Runtime<Window>) {
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn key_event(key: Key, mods: Mods) -> KeyEvent {
+    KeyEvent { key, mods }
+}
+
+fn primary_chord(platform: Platform, ch: char) -> KeyEvent {
+    let mods = match platform {
+        Platform::Mac => CMD,
+        Platform::Windows | Platform::Linux => CTRL,
+    };
+    key_event(Key::Command(ch), mods)
+}
+
+fn idle_session(title: &str) -> SessionSnapshot {
+    let mut snapshot = fixtures::snapshot(&fixtures::session(), title);
+    snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: shaman_protocol::ModelId::new("gpt-5.4"),
+        options: Default::default(),
+    });
+    fixtures::conversation(&mut snapshot, 1);
+    snapshot.turns.last_mut().unwrap().status = TurnStatus::Completed;
+    snapshot.messages.last_mut().unwrap().status = MessageStatus::Completed;
+    snapshot.session.status = shaman_protocol::SessionStatus::Idle;
+    snapshot
+}
+
+fn reference(snapshot: &SessionSnapshot) -> SessionReference {
+    SessionReference::new(Outlook::Local, snapshot.session.id)
+}
+
+fn open_session(
+    snapshot: &SessionSnapshot,
+    platform: Platform,
+) -> (Runtime<Window>, Replies, crate::os::Recorded) {
+    let crate::testing::Opened {
+        mut rt, recorded, ..
+    } = opened();
+    rt.update(move |window, _| window.platform = platform);
+    let mut replies = running(&mut rt);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListSessions(request)) => Some(request),
+            _ => None,
+        })
+        .expect("window asks for sessions");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionsListed {
+            request,
+            sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
+        },
+    );
+    press(&mut rt, &crate::sessions::key_of(&reference(snapshot)));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference(snapshot),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+    (rt, replies, recorded)
+}
+
+fn on_landing(platform: Platform) -> (Runtime<Window>, Replies, crate::os::Recorded) {
+    let crate::testing::Opened {
+        mut rt, recorded, ..
+    } = opened();
+    rt.update(move |window, _| window.platform = platform);
+    let mut replies = running(&mut rt);
+    rt.update(|window, _| {
+        fixtures::landing_in_repository(window);
+        window.composer.focused = true;
+    });
+    settle(&mut rt);
+    asked(&mut replies);
+    (rt, replies, recorded)
+}
+
+fn descriptor_for(bytes: &[u8], mime_type: &str, width: u32, height: u32) -> AttachmentDescriptor {
+    AttachmentDescriptor {
+        id: AttachmentId::of_bytes(bytes),
+        kind: AttachmentKind::Image { width, height },
+        mime_type: mime_type.to_owned(),
+        byte_length: bytes.len() as u64,
+    }
+}
+
+/// Minimal valid baseline JPEG header (SOI + SOF0 16x12 + EOI).
+fn minimal_jpeg() -> Vec<u8> {
+    vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, // SOF0 (baseline)
+        0x00, 0x0B, // length = 11
+        0x08, // precision = 8
+        0x00, 0x0C, // height = 12
+        0x00, 0x10, // width = 16
+        0x01, // 1 component
+        0x01, 0x11, 0x00, // component spec
+        0xFF, 0xD9, // EOI
+    ]
+}
+
+fn upload_asks(replies: &mut Replies) -> Vec<(PasteId, Outlook, Vec<u8>)> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::UploadAttachment { paste, origin, png }) => {
+                Some((paste, origin, png))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn popup_titles(rt: &Runtime<Window>) -> Vec<String> {
+    rt.popup_menu()
+        .map(|menu| {
+            menu.entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    rune::PopupEntry::Item(item) => Some(item.title().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn button_disabled(rt: &Runtime<Window>) -> bool {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("composer-button"))
+        .is_some_and(|(_, node)| node.is_disabled())
+}
+
+fn pill_center_in_composer(rt: &Runtime<Window>) -> (f32, f32) {
+    let r = rect(rt, "composer");
+    // Single-line pill near the start of the composer text.
+    (r.x + 28.0, r.y + 10.0)
+}
+
+#[test]
+fn pasting_a_picture_attaches_uploading_pill_and_tray_blocks_submit_until_held_then_submits() {
+    let snapshot = idle_session("Paste picture");
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+
+    let png = assets::solid_png(32, 24, [40, 120, 210]);
+    let clip_img = ClipboardImage::from_png(png.clone()).expect("valid PNG");
+    rt.paste_content(ClipboardContent::new("").with_image(clip_img));
+    settle(&mut rt);
+
+    // Label appears at once reading as uploading, and picture tile appears in tray at head of box.
+    assert!(
+        rt.state.composer.text.contains(&uploading_image_label(1)),
+        "expected uploading label, got {:?}",
+        rt.state.composer.text
+    );
+    let tray = element(&rt, TRAY_KEY);
+    let field = element(&rt, "composer");
+    assert!(
+        tray.rect[1] < field.rect[1],
+        "tray must sit at the head of composer-box above the text field"
+    );
+    let pill_id = rt
+        .state
+        .composer
+        .pills()
+        .next()
+        .expect("uploading pill present")
+        .1
+        .to_owned();
+    let tile = element(&rt, &tray_item_key(&pill_id));
+    assert_eq!(tile.label.as_deref(), Some("Image 1, uploading"));
+    let remove_btn = element(&rt, &tray_remove_key(&pill_id));
+    assert_eq!(remove_btn.role, "button");
+    assert_eq!(remove_btn.label.as_deref(), Some("Remove Image 1"));
+
+    // Send button is disabled while uploading, and pressing Return does not submit.
+    assert!(button_disabled(&rt));
+    let uploads = upload_asks(&mut replies);
+    assert_eq!(uploads.len(), 1);
+    let (paste, origin, uploaded_bytes) = uploads[0].clone();
+    assert_eq!(origin, Outlook::Local);
+    assert_eq!(uploaded_bytes, png);
+
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    assert_eq!(
+        said_by(&rt, "composer-line").as_deref(),
+        Some(UPLOADING_BLOCK_MESSAGE)
+    );
+    assert!(
+        asked(&mut replies).is_empty(),
+        "must not submit while upload is still in flight"
+    );
+
+    // Server answers with AttachmentDescriptor -> label promotes to `[Image 1]`, submit unblocks.
+    let descriptor = descriptor_for(&png, "image/png", 32, 24);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor.clone(),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert_eq!(said_by(&rt, "composer-line"), None);
+    assert!(!button_disabled(&rt));
+    assert_eq!(
+        element(&rt, &tray_item_key(&pill_id)).label.as_deref(),
+        Some("Image 1")
+    );
+
+    // Submitting sends the Prompt with its bound Attachment.
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let submitted = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                request: AdmitPromptRequest { prompt, .. },
+                ..
+            }) => Some(prompt),
+            _ => None,
+        })
+        .expect("Prompt submitted once upload was held");
+    assert_eq!(submitted.text, "[Image 1] ");
+    assert_eq!(submitted.attachments.len(), 1);
+    assert_eq!(submitted.attachments[0].attachment_id, descriptor.id);
+    assert_eq!(submitted.attachments[0].label, "[Image 1]");
+}
+
+#[test]
+fn dropping_png_jpeg_gif_webp_and_fake_png_uses_file_drop_service_with_veil_on_session_and_landing()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png_path = dir.path().join("photo.png");
+    let jpg_path = dir.path().join("photo.jpg");
+    let gif_path = dir.path().join("anim.gif");
+    let webp_path = dir.path().join("anim.webp");
+    let fake_png_path = dir.path().join("fake.png");
+
+    let png = assets::solid_png(16, 16, [10, 200, 90]);
+    let jpg = minimal_jpeg();
+    let gif = assets::animated_gif(8, 8, [255, 0, 0], [0, 0, 255]);
+    let webp = assets::animated_webp(8, 8, [255, 0, 0, 255], [0, 255, 0, 255]);
+    std::fs::write(&png_path, &png).unwrap();
+    std::fs::write(&jpg_path, &jpg).unwrap();
+    std::fs::write(&gif_path, &gif).unwrap();
+    std::fs::write(&webp_path, &webp).unwrap();
+    std::fs::write(&fake_png_path, b"not actually a png").unwrap();
+
+    // 1. On Landing: drag hover shows drop veil over main view, drop attaches PNG.
+    let (mut rt, mut replies, recorded) = on_landing(Platform::Mac);
+    let main_center = rt.find("main").expect("main view exists");
+    rt.drag_files(vec![png_path.clone()], Some(main_center));
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, DROP_VEIL_TEXT_KEY), "Drop to attach picture");
+    assert_eq!(recorded.drop_hovers.borrow().len(), 1);
+
+    rt.drop_files(vec![png_path.clone()], Some(main_center));
+    settle(&mut rt);
+    assert!(find(&rt, DROP_VEIL_KEY).is_none(), "veil clears on drop");
+    assert_eq!(
+        recorded.dropped_files.borrow().as_slice(),
+        std::slice::from_ref(&png_path)
+    );
+    let uploads = upload_asks(&mut replies);
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].2, png);
+
+    // 2. On an open Session: drop JPEG, GIF, WebP, and fake.png (plain text).
+    let snapshot = idle_session("Drop formats");
+    let (mut rt, mut replies, recorded) = open_session(&snapshot, Platform::Windows);
+    let main_center = rt.find("main").expect("main view exists");
+    rt.drag_files(
+        vec![jpg_path.clone(), gif_path.clone(), webp_path.clone()],
+        Some(main_center),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        text_of(&rt, DROP_VEIL_TEXT_KEY),
+        "Drop to attach 3 pictures"
+    );
+
+    rt.drop_files(
+        vec![
+            jpg_path.clone(),
+            gif_path.clone(),
+            webp_path.clone(),
+            fake_png_path.clone(),
+        ],
+        Some(main_center),
+    );
+    settle(&mut rt);
+
+    assert_eq!(
+        recorded.dropped_files.borrow().as_slice(),
+        [
+            jpg_path.clone(),
+            gif_path.clone(),
+            webp_path.clone(),
+            fake_png_path.clone()
+        ]
+    );
+    let uploads = upload_asks(&mut replies);
+    assert_eq!(uploads.len(), 3, "only the 3 real images upload");
+    assert_eq!(uploads[0].2, jpg);
+    assert_eq!(uploads[1].2, gif);
+    assert_eq!(uploads[2].2, webp);
+    assert!(
+        rt.state
+            .composer
+            .text
+            .contains(dunce::simplified(&fake_png_path).to_string_lossy().as_ref()),
+        "fake.png containing plain text must have its path written into draft: {:?}",
+        rt.state.composer.text
+    );
+}
+
+#[test]
+fn attachment_limits_enforced_ten_per_prompt_and_five_mib_each() {
+    let snapshot = idle_session("Limits");
+    let (mut rt, mut replies, recorded) = open_session(&snapshot, Platform::Mac);
+
+    let png = assets::solid_png(8, 8, [100, 100, 100]);
+    for _ in 0..10 {
+        let clip_img = ClipboardImage::from_png(png.clone()).unwrap();
+        rt.paste_content(ClipboardContent::new("").with_image(clip_img));
+        rt.frame(0.0);
+    }
+    assert_eq!(upload_asks(&mut replies).len(), 10);
+
+    // 11th image is refused on the composer line.
+    let clip_img = ClipboardImage::from_png(png).unwrap();
+    rt.paste_content(ClipboardContent::new("").with_image(clip_img));
+    rt.frame(0.0);
+    assert_eq!(
+        said_by(&rt, "composer-line").as_deref(),
+        Some("A prompt may carry at most 10 attachments")
+    );
+    assert!(upload_asks(&mut replies).is_empty());
+
+    // Picture over 5 MiB is refused via FileDrop stand-in without uploading.
+    let snapshot = idle_session("Size limit");
+    let (mut rt, mut replies, recorded_big) = open_session(&snapshot, Platform::Linux);
+    let _ = recorded;
+    let huge = fixtures::workspace().join("huge.png");
+    recorded_big.posed_files.borrow_mut().insert(
+        huge.clone(),
+        DroppedFileRead::PictureTooLarge {
+            byte_length: MAX_ATTACHMENT_BYTES + 1,
+        },
+    );
+    let main_center = rt.find("main").unwrap();
+    rt.drop_files(vec![huge], Some(main_center));
+    rt.frame(0.0);
+    assert_eq!(
+        said_by(&rt, "composer-line").as_deref(),
+        Some("An image may be at most 5 MiB, and this one is 5.1 MiB")
+    );
+    assert!(find(&rt, TRAY_KEY).is_none());
+    assert!(upload_asks(&mut replies).is_empty());
+}
+
+#[test]
+fn tray_cross_removes_both_tile_and_pill_keeps_focus_and_undo_restores() {
+    let snapshot = idle_session("Tray remove");
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+
+    let png = assets::solid_png(16, 16, [20, 180, 140]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor_for(&png, "image/png", 16, 16),
+        },
+    );
+    settle(&mut rt);
+
+    let pill_id = rt.state.composer.pills().next().unwrap().1.to_owned();
+    assert!(find(&rt, &tray_item_key(&pill_id)).is_some());
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+
+    // Press the cross on the tray tile.
+    press(&mut rt, &tray_remove_key(&pill_id));
+    settle(&mut rt);
+
+    assert!(find(&rt, TRAY_KEY).is_none(), "tray disappears");
+    assert_eq!(rt.state.composer.text, "", "pill label removed from draft");
+    assert!(rt.state.composer.focused, "tray cross keeps composer focus");
+    let key = rt.state.model.draft_in_view();
+    assert!(rt.state.model.drafts().bound_attachments(&key).is_empty());
+
+    // Undo restores both the pill in the text and its picture tile in the tray.
+    rt.key(primary_chord(Platform::Mac, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+    assert_eq!(rt.state.model.drafts().bound_attachments(&key).len(), 1);
+}
+
+#[test]
+fn non_image_file_writes_path_locally_and_file_manager_paste_matches_drop_and_remote_refuses() {
+    let snapshot = idle_session("Files");
+    let (mut rt, mut replies, recorded) = open_session(&snapshot, Platform::Mac);
+
+    let plain_path = fixtures::workspace().join("src").join("main.rs");
+    let spaced_path = fixtures::workspace().join("My Docs").join("spec notes.md");
+    let img_path = fixtures::workspace().join("chart.png");
+    let png = assets::solid_png(12, 12, [90, 90, 220]);
+    {
+        let mut posed = recorded.posed_files.borrow_mut();
+        posed.insert(plain_path.clone(), DroppedFileRead::OtherFile);
+        posed.insert(spaced_path.clone(), DroppedFileRead::OtherFile);
+        posed.insert(img_path.clone(), DroppedFileRead::Picture(png.clone()));
+    }
+
+    // Drop two non-image files: one plain, one with spaces.
+    let main_center = rt.find("main").unwrap();
+    rt.drop_files(
+        vec![plain_path.clone(), spaced_path.clone()],
+        Some(main_center),
+    );
+    settle(&mut rt);
+    let expected_plain = plain_path.to_string_lossy();
+    let expected_spaced = format!("\"{}\"", spaced_path.to_string_lossy());
+    assert!(
+        rt.state.composer.text.contains(expected_plain.as_ref())
+            && rt.state.composer.text.contains(&expected_spaced),
+        "expected both paths in draft: {:?}",
+        rt.state.composer.text
+    );
+
+    // Paste files from a file manager: image attaches, non-image writes path.
+    rt.paste_content(ClipboardContent::new("").with_files([img_path.clone(), plain_path.clone()]));
+    settle(&mut rt);
+    assert_eq!(upload_asks(&mut replies).len(), 1);
+    assert!(rt.state.composer.text.contains(&uploading_image_label(1)));
+
+    // Toward a reachable Remote: non-image file is refused with a notice; picture attaches.
+    let (mut rt, mut replies, recorded_remote) = on_landing(Platform::Mac);
+    rt.update(|window, _| {
+        fixtures::turned(window, Outlook::Remote("studio".to_owned()));
+        fixtures::landing_in_repository(window);
+        window.composer.focused = true;
+    });
+    settle(&mut rt);
+    {
+        let mut posed = recorded_remote.posed_files.borrow_mut();
+        posed.insert(plain_path.clone(), DroppedFileRead::OtherFile);
+        posed.insert(img_path.clone(), DroppedFileRead::Picture(png.clone()));
+    }
+    let main_center = rt.find("main").unwrap();
+    rt.drag_files(vec![plain_path.clone()], Some(main_center));
+    rt.frame(0.0);
+    assert_eq!(
+        text_of(&rt, DROP_VEIL_TEXT_KEY),
+        "Local file paths can't be added to a prompt on studio"
+    );
+
+    rt.drop_files(vec![plain_path.clone()], Some(main_center));
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "");
+    assert_eq!(
+        said_by(&rt, "composer-line").as_deref(),
+        Some("Local file paths can't be added to a prompt on studio")
+    );
+
+    // Dropping a picture toward reachable Remote uploads to that Remote.
+    rt.drop_files(vec![img_path], Some(main_center));
+    settle(&mut rt);
+    let uploads = upload_asks(&mut replies);
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].1, Outlook::Remote("studio".to_owned()));
+}
+
+#[test]
+fn unreachable_remote_refuses_pictures_by_veil_words_and_ends_grace() {
+    let (mut rt, mut replies, recorded) = on_landing(Platform::Mac);
+    rt.update(|window, _| {
+        let studio = Outlook::Remote("studio".to_owned());
+        fixtures::turned(window, studio.clone());
+        fixtures::landing_in_repository(window);
+        // Inside 1-second grace: unreachable banner not yet shown.
+        fixtures::mark_unreachable(window, studio);
+        window.composer.focused = true;
+    });
+    settle(&mut rt);
+    assert!(
+        find(&rt, UNREACHABLE_LINE_KEY).is_none(),
+        "banner waits out 1s grace before any refused act"
+    );
+
+    let img_path = fixtures::workspace().join("pic.png");
+    let png = assets::solid_png(8, 8, [10, 10, 10]);
+    recorded
+        .posed_files
+        .borrow_mut()
+        .insert(img_path.clone(), DroppedFileRead::Picture(png.clone()));
+
+    let main_center = rt.find("main").unwrap();
+    rt.drag_files(vec![img_path.clone()], Some(main_center));
+    rt.frame(0.0);
+    let expected = "studio is unreachable; pictures can't be attached until it answers";
+    assert_eq!(text_of(&rt, DROP_VEIL_TEXT_KEY), expected);
+
+    // Pasting a picture refuses with the veil's words and immediately reveals the unreachable banner.
+    rt.drag_files_leave();
+    rt.paste_content(ClipboardContent::new("").with_image(ClipboardImage::from_png(png).unwrap()));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+    assert_eq!(said_by(&rt, "composer-line").as_deref(), Some(expected));
+    assert!(
+        find(&rt, UNREACHABLE_LINE_KEY).is_some(),
+        "refused picture paste ends 1s grace immediately"
+    );
+    assert!(upload_asks(&mut replies).is_empty());
+
+    // Dropping a picture also refuses with nothing attached.
+    rt.drop_files(vec![img_path], Some(main_center));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+    assert!(upload_asks(&mut replies).is_empty());
+}
+
+#[test]
+fn collapsed_paste_thresholds_setting_toggle_copy_cut_and_lowering() {
+    let snapshot = idle_session("Collapsed pastes");
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+    let mem = rune::clipboard::memory();
+    rt.use_clipboard(&mem);
+
+    // 2 written lines -> stays plain text.
+    rt.paste("line 1\nline 2\n");
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "line 1\nline 2\n");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+
+    // Clear and paste 3 written lines -> collapses to `[Paste 1: 3 lines]`.
+    rt.update(|w, _| {
+        w.composer = rune::TextEdit::new("");
+        w.composer.focused = true;
+        w.composed();
+    });
+    let three_lines = "alpha\nbeta\ngamma";
+    rt.paste(three_lines);
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Paste 1: 3 lines] ");
+    assert_eq!(rt.state.composer.pills().count(), 1);
+
+    // Copying the Collapsed Paste writes its expanded words to the clipboard.
+    rt.update(|w, _| w.composer.set_selection(0, "[Paste 1: 3 lines]".len()));
+    rt.frame(0.0);
+    rt.key(primary_chord(Platform::Mac, 'c'));
+    rt.frame(0.0);
+    assert_eq!(
+        mem.content().expect("clipboard written").text(),
+        three_lines
+    );
+
+    // Cutting the Collapsed Paste writes its expanded words and removes the pill.
+    rt.key(primary_chord(Platform::Mac, 'x'));
+    settle(&mut rt);
+    assert_eq!(
+        mem.content().expect("clipboard written on cut").text(),
+        three_lines
+    );
+    assert_eq!(rt.state.composer.text, " ");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+
+    // Undo restores the Collapsed Paste pill and its Draft binding.
+    rt.key(primary_chord(Platform::Mac, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Paste 1: 3 lines] ");
+    assert_eq!(rt.state.composer.pills().count(), 1);
+
+    // Submitting lowers the Collapsed Paste back into its full words.
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let submitted = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                request: AdmitPromptRequest { prompt, .. },
+                ..
+            }) => Some(prompt),
+            _ => None,
+        })
+        .expect("Prompt submitted");
+    assert_eq!(submitted.text, format!("{three_lines} "));
+
+    // Single line over 400 characters also collapses.
+    let long_line = "x".repeat(401);
+    rt.paste(long_line.clone());
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Paste 1: 401 chars] ");
+
+    // With `composer.collapsePastes` turned off, a 4-line paste inserts raw text.
+    land(&mut rt, settings_as(|s| s.composer.collapse_pastes = false));
+    rt.update(|w, _| {
+        w.composer = rune::TextEdit::new("");
+        w.composer.focused = true;
+        w.composed();
+    });
+    let four_lines = "one\ntwo\nthree\nfour";
+    rt.paste(four_lines);
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, four_lines);
+    assert_eq!(rt.state.composer.pills().count(), 0);
+}
+
+#[test]
+fn secondary_press_on_labels_and_expand_chord_work_across_platforms() {
+    for platform in Platform::ALL {
+        let snapshot = idle_session("Expand and menus");
+        let (mut rt, mut replies, _) = open_session(&snapshot, platform);
+
+        let pasted = "first line\nsecond line\nthird line";
+        rt.paste(pasted);
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "[Paste 1: 3 lines] ");
+
+        // Move caret away from the paste -> chord asks to move cursor beside one.
+        rt.update(|w, _| {
+            w.composer.insert("tail text");
+            w.composed();
+        });
+        rt.frame(0.0);
+        rt.key(primary_chord(platform, 'e'));
+        rt.frame(0.0);
+        assert_eq!(
+            said_by(&rt, "composer-line").as_deref(),
+            Some(MOVE_BESIDE_PASTE_MESSAGE),
+            "{}: caret away from paste",
+            platform.name()
+        );
+
+        // Place caret one space after paste -> ⌘E / Ctrl+E expands it.
+        rt.update(|w, _| w.composer.set_caret("[Paste 1: 3 lines] ".len()));
+        rt.frame(0.0);
+        rt.key(primary_chord(platform, 'e'));
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.composer.text,
+            format!("{pasted} tail text"),
+            "{}: chord expands paste",
+            platform.name()
+        );
+        assert_eq!(rt.state.composer.pills().count(), 0);
+
+        // Secondary press on a Collapsed Paste pill offers "Expand paste" and "Remove".
+        rt.update(|w, _| {
+            w.composer = rune::TextEdit::new("");
+            w.composer.focused = true;
+            w.composed();
+        });
+        rt.paste(pasted);
+        settle(&mut rt);
+        let (px, py) = pill_center_in_composer(&rt);
+        rt.secondary_down(px, py);
+        rt.secondary_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(
+            popup_titles(&rt),
+            vec!["Expand paste", "Remove"],
+            "{}: paste pill secondary menu",
+            platform.name()
+        );
+        rt.resolve_popup(Some(EXPAND_PASTE_ITEM.0)).unwrap();
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, format!("{pasted} "));
+
+        // Secondary press on an Attachment pill offers "Remove" and removes both pill and tray.
+        rt.update(|w, _| {
+            w.composer = rune::TextEdit::new("");
+            w.composer.focused = true;
+            w.composed();
+        });
+        let png = assets::solid_png(10, 10, [200, 60, 60]);
+        rt.paste_content(
+            ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+        );
+        settle(&mut rt);
+        let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+        hand(
+            &mut rt,
+            RuntimeEvent::AttachmentUploaded {
+                paste,
+                descriptor: descriptor_for(&png, "image/png", 10, 10),
+            },
+        );
+        settle(&mut rt);
+        let (ax, ay) = pill_center_in_composer(&rt);
+        rt.secondary_down(ax, ay);
+        rt.secondary_up(ax, ay);
+        rt.frame(0.0);
+        assert_eq!(
+            popup_titles(&rt),
+            vec!["Remove"],
+            "{}: attachment pill secondary menu",
+            platform.name()
+        );
+        rt.resolve_popup(Some(REMOVE_PILL_ITEM.0)).unwrap();
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "");
+        assert!(find(&rt, TRAY_KEY).is_none());
+    }
+}
+
+#[test]
+fn sent_prompt_attachment_renders_thumbnail_in_bubble_and_opens_viewer() {
+    let mut snapshot = idle_session("Bubble thumbnail");
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+
+    let png = assets::solid_png(48, 36, [30, 160, 220]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let descriptor = descriptor_for(&png, "image/png", 48, 36);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor.clone(),
+        },
+    );
+    rt.state.pictures.wait_all_decoded();
+    settle(&mut rt);
+
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let submitted = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                request: AdmitPromptRequest { prompt, .. },
+                ..
+            }) => Some(prompt),
+            _ => None,
+        })
+        .expect("Prompt submitted");
+
+    // Server delivers the Prompt as a user Message carrying the Attachment in a new Turn.
+    let message_id = MessageId::new();
+    let turn_id = TurnId::new();
+    let mut new_turn = snapshot.turns[0].clone();
+    new_turn.id = turn_id;
+    new_turn.status = TurnStatus::Completed;
+    new_turn.prompt_id = Some(submitted.id);
+    snapshot.turns.push(new_turn);
+    snapshot.attachments.push(descriptor);
+    snapshot.messages.push(Message {
+        id: message_id,
+        turn_id,
+        role: MessageRole::User,
+        content: submitted.text.clone(),
+        status: MessageStatus::Completed,
+        model: None,
+        truncated: false,
+        skill_invocations: Vec::new(),
+        attachments: submitted.attachments.clone(),
+        pictures: Vec::new(),
+        author: None,
+    });
+    snapshot
+        .transcript
+        .push(shaman_protocol::TranscriptItem::Message { message_id });
+    snapshot.revision = shaman_protocol::SessionRevision(snapshot.revision.0 + 1);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(shaman_client_model::events::SessionEvent::snapshot(
+            snapshot.clone(),
+        )),
+    );
+    settle(&mut rt);
+
+    let row_key = UnitKey::Message(message_id).to_string();
+    let tile_key = attachment_tile_key(&row_key, 0);
+    let tile = element(&rt, &tile_key);
+    assert_eq!(tile.role, "image");
+    assert_eq!(tile.label.as_deref(), Some("Image 1"));
+    assert_eq!(tile.rect[2], TILE_ALONE_WIDTH);
+
+    // Clicking the sent Prompt's thumbnail opens the full-window Picture Viewer.
+    press(&mut rt, &tile_key);
+    settle(&mut rt);
+    assert!(find(&rt, VIEWER_SCRIM_KEY).is_some());
+    assert!(find(&rt, VIEWER_IMAGE_KEY).is_some());
+}
+
+#[test]
+fn recalled_prompt_attachments_checked_with_server_and_demoted_when_missing() {
+    let mut snapshot = idle_session("Recall check");
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+
+    let png = assets::solid_png(12, 12, [120, 40, 200]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let descriptor = descriptor_for(&png, "image/png", 12, 12);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor.clone(),
+        },
+    );
+    settle(&mut rt);
+
+    // Submit the Prompt with its Attachment and reconcile admission via snapshot so it enters history.
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request),
+            _ => None,
+        })
+        .expect("Prompt submitted");
+    let prompt = request.prompt.clone();
+
+    hand(
+        &mut rt,
+        RuntimeEvent::PromptAdmitted {
+            session: reference(&snapshot),
+            prompt_id: prompt.id,
+        },
+    );
+    snapshot.revision = shaman_protocol::SessionRevision(snapshot.revision.0 + 1);
+    let order = snapshot.prompts.len() as u64 + 1;
+    snapshot.prompts.push(shaman_protocol::Prompt {
+        id: prompt.id,
+        text: prompt.text,
+        skill_invocations: prompt.skill_invocations,
+        attachments: prompt.attachments,
+        delivery: request.delivery,
+        admission_order: shaman_protocol::PromptOrder(order),
+        status: shaman_protocol::PromptStatus::Delivered,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(shaman_client_model::events::SessionEvent::snapshot(
+            snapshot.clone(),
+        )),
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+
+    // Recall with Up arrow at caret 0 -> restores `[Image 1]` and asks Server to check it.
+    rt.update(|w, _| w.composer.set_caret(0));
+    rt.frame(0.0);
+    rt.key(key_event(Key::Up, BARE));
+    settle(&mut rt);
+
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+    let (check_id, attachments) = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::CheckAttachments {
+                check, attachments, ..
+            }) => Some((check, attachments)),
+            _ => None,
+        })
+        .expect("recall dispatches CheckAttachments");
+    assert_eq!(attachments, vec![descriptor.id.clone()]);
+
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentsChecked {
+            check: check_id,
+            result: Ok(vec![descriptor.id]),
+        },
+    );
+    settle(&mut rt);
+    assert!(
+        find(&rt, TRAY_KEY).is_none(),
+        "demoted attachment leaves tray"
+    );
+    assert_eq!(
+        rt.state.composer.pills().count(),
+        0,
+        "demoted attachment label stands as plain text"
+    );
+    assert!(
+        said_by(&rt, "composer-line").is_some_and(|line| line.contains("no longer stored")),
+        "composer line reports demoted attachment: {:?}",
+        said_by(&rt, "composer-line")
+    );
+}
+
+#[test]
+fn attachment_and_drop_veil_scenes_render_with_accessible_roles() {
+    let mut rt = opened().rt;
+    pose(&mut rt, "composer-attachments");
+    assert!(find(&rt, TRAY_KEY).is_some());
+    assert_eq!(element(&rt, TRAY_KEY).role, "group");
+    assert_eq!(
+        element(&rt, TRAY_KEY).label.as_deref(),
+        Some("Attached pictures")
+    );
+    assert!(button_disabled(&rt));
+
+    for (scene_name, expected_fragment) in [
+        ("drop-veil", "Drop to attach 2 pictures"),
+        ("drop-veil-landing", "Drop to attach picture"),
+        (
+            "drop-veil-unreachable",
+            "studio is unreachable; pictures can't be attached until it answers",
+        ),
+    ] {
+        pose(&mut rt, scene_name);
+        let veil = element(&rt, DROP_VEIL_KEY);
+        assert_eq!(veil.role, "status", "{scene_name}");
+        assert_eq!(
+            text_of(&rt, DROP_VEIL_TEXT_KEY),
+            expected_fragment,
+            "{scene_name}"
+        );
+    }
+}

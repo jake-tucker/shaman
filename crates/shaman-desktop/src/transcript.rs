@@ -721,16 +721,10 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
     }
 }
 
-/// A Prompt: a bubble at the right of the column. It says to a screen reader whose it is, then its text, then how many
-/// Attachments it binds; one not yet delivered is drawn muted, and says so.
-pub(crate) fn prompt(key: &str, said: &str, attachments: usize, k: &Kit, pending: bool) -> El {
-    prompt_bubble(key, said, attachments, None, k, pending)
-}
-
 /// A Prompt carrying Attachment thumbnails (220 pt wide alone, 116 pt among
 /// others, cropped to fill) inside its bubble.
 #[allow(clippy::too_many_arguments)]
-fn prompt_with_attachments(
+pub(crate) fn prompt_with_attachments(
     key: &str,
     said: &str,
     attachments: &[AttachmentBinding],

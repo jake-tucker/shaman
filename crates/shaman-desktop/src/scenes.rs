@@ -718,6 +718,101 @@ pub(crate) const SCENES: &[Scene] = &[
             w.composed();
         }
     }),
+    // Composer holding an uploaded Attachment (`[Image 1]`), an uploading Attachment (`[Image 2 · uploading…]`),
+    // a Collapsed Paste (`[Paste 1: 4 lines]`), and the picture tray at the head of `composer-box`.
+    ("composer-attachments", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::conversation(&mut snapshot, 2);
+        fixtures::open(w, snapshot);
+
+        let png1 = crate::pictures::assets::solid_png(64, 48, [46, 125, 210]);
+        let id1 = shaman_protocol::AttachmentId::of_bytes(&png1);
+        w.model
+            .drafts_mut()
+            .record_upload(shaman_protocol::AttachmentDescriptor {
+                id: id1.clone(),
+                kind: shaman_protocol::AttachmentKind::Image {
+                    width: 64,
+                    height: 48,
+                },
+                mime_type: "image/png".to_owned(),
+                byte_length: png1.len() as u64,
+            });
+        w.pictures.seed_ready(id1.clone(), png1);
+
+        let png2: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(crate::pictures::assets::solid_png(64, 48, [220, 120, 42]));
+        let paste_id = w.composer_attachments.allocate_paste();
+        let preview = w.pictures.decode_preview_ready(png2.clone());
+        let uploading_label = crate::composer::attachments::uploading_image_label(2);
+        w.composer_attachments.insert_upload(
+            paste_id,
+            crate::composer::attachments::PendingUpload {
+                draft: w.model.draft_in_view(),
+                origin: Outlook::Local,
+                uploading_label: uploading_label.clone(),
+                final_label: "[Image 2]".to_owned(),
+                bytes: png2,
+                preview: Some(preview),
+                preview_ready_reported: true,
+            },
+        );
+
+        let pasted_text = "line one\nline two\nline three\nline four".to_owned();
+        let paste_label = shaman_client_model::text_binding::paste_label(1, &pasted_text);
+
+        let pill1 = w
+            .composer_pills
+            .register_uploaded_attachment(id1, "[Image 1]".to_owned());
+        let pill2 = w
+            .composer_pills
+            .register_uploading_attachment(paste_id, "[Image 2]".to_owned());
+        let pill3 = w
+            .composer_pills
+            .register_paste(paste_label.clone(), pasted_text);
+
+        let mut edit = rune::TextEdit::new("Compare ");
+        edit.insert_pill(pill1, "[Image 1]");
+        edit.insert(" with ");
+        edit.insert_pill(pill2, &uploading_label);
+        edit.insert(" and ");
+        edit.insert_pill(pill3, &paste_label);
+        edit.insert(" ");
+        edit.focused = true;
+        w.composer = edit;
+        w.composed();
+    }),
+    // Main view covered by the drop veil while dragging pictures over an open Session.
+    ("drop-veil", |w| {
+        working(w, Platform::current());
+        w.drop_hover(
+            true,
+            Some(&[
+                fixtures::workspace().join("screenshot.png"),
+                fixtures::workspace().join("diagram.webp"),
+            ]),
+        );
+    }),
+    // Landing covered by the drop veil while dragging a picture over the main view.
+    ("drop-veil-landing", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        w.drop_hover(true, Some(&[fixtures::workspace().join("screenshot.png")]));
+    }),
+    // Main view covered by the refusal drop veil when dragging a picture toward an Unreachable Remote.
+    ("drop-veil-unreachable", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        let studio = Outlook::Remote("studio".to_owned());
+        fixtures::turned(w, studio.clone());
+        fixtures::landing_in_repository(w);
+        fixtures::mark_unreachable(w, studio.clone());
+        w.model.present_recovery_now(&studio);
+        w.drop_hover(true, Some(&[fixtures::workspace().join("screenshot.png")]));
+    }),
     // A Turn at work with Groups off: a command opened onto all of its coloured output, under the Working Indicator.
     // `--theme light` and `--theme dark` picture it in both forms.
     ("command-colours", |w| {

@@ -200,6 +200,8 @@ impl Window {
         self.settings.close_and_clear();
         let _ = self.dialogs.close_all();
         self.pictures.clear_in_flight();
+        self.abandon_all_uploads();
+        self.composer_attachments.drop_veil = None;
         self.skill_catalog.clear();
         self.composer_completion.reset();
         self.model.note_run_ended();
@@ -509,6 +511,18 @@ impl Window {
                 self.land_context_breakdown(request_id, result);
                 return Vec::new();
             }
+            RuntimeEvent::AttachmentUploaded { paste, descriptor } => {
+                self.receive_uploaded_attachment(paste, descriptor);
+                return Vec::new();
+            }
+            RuntimeEvent::AttachmentUploadFailed { paste, reason } => {
+                self.receive_upload_failed(paste, reason);
+                return Vec::new();
+            }
+            RuntimeEvent::AttachmentsChecked { check, result } => {
+                self.receive_attachments_checked(check, result);
+                return Vec::new();
+            }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -777,6 +791,7 @@ impl Window {
         }
         self.resolution.remove_deferred_remote(origin);
         self.skill_catalog.clear_origin(origin);
+        self.abandon_uploads_for_origin(origin);
         if self
             .composing
             .as_ref()
@@ -886,6 +901,7 @@ impl Window {
             self.diffs.rename_origins(&renames);
             self.dialogs.rename_origins(&renames);
             self.skill_catalog.rename_origins(&renames);
+            self.composer_attachments.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
             && let Some(session) = &outlook_renamed.open_session
@@ -1095,6 +1111,8 @@ impl Window {
         if *self.model.outlook() == outlook {
             return;
         }
+        let previous_outlook = self.model.outlook().clone();
+        self.abandon_uploads_for_origin(&previous_outlook);
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
         self.finish_turning_outlook_surfaces(
             outlook.clone(),
@@ -1115,6 +1133,7 @@ impl Window {
         }
         self.sync_diffs();
         self.reply(asks);
+        self.hand_draft_over(crate::composer::Caret::End);
         self.show_draft();
     }
 
@@ -1255,7 +1274,8 @@ impl Window {
     /// Hands the model the composer's text as the reader has just edited it, as the draft of the Session in view: as
     /// the span the edit changed, the text the two hold alike before and after it standing, so that what the draft
     /// binds outside the edit (a picture's label, a paste) stands too, as the model's own edits keep it, and
-    /// reconciling any inline Skill Invocation pills carried by Rune's editor (including after Undo).
+    /// reconciling any inline Skill Invocation, Attachment, and Collapsed Paste pills carried by Rune's editor
+    /// (including after Undo).
     pub(crate) fn composed(&mut self) {
         self.leave_aside();
         let was_skill_completion = self.composer_completion.is_skill_completion();
@@ -1269,6 +1289,27 @@ impl Window {
             .iter()
             .map(|invocation| invocation.span.range())
             .collect();
+        let pill_attachments: Vec<_> = self
+            .composer
+            .pills()
+            .filter_map(|(span, id)| {
+                let attachment = self.composer_pills.attachment(id)?;
+                match &attachment.state {
+                    crate::composer::completion::AttachmentPillState::Uploaded {
+                        attachment_id,
+                    } => Some((span, attachment_id.clone(), attachment.label.clone())),
+                    crate::composer::completion::AttachmentPillState::Uploading { .. } => None,
+                }
+            })
+            .collect();
+        let pill_pastes: Vec<_> = self
+            .composer
+            .pills()
+            .filter_map(|(span, id)| {
+                let paste = self.composer_pills.paste(id)?;
+                Some((span, paste.label.clone(), paste.text.clone()))
+            })
+            .collect();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
         let (changed, written) = edited(draft.text(), &self.composer.text);
         draft.replace(changed, written);
@@ -1276,7 +1317,20 @@ impl Window {
         for invocation in &pill_invocations {
             draft.bind_skill_invocation(invocation);
         }
+        draft.retain_attachments(|span, bound| {
+            pill_attachments.iter().any(|(s, id, label)| {
+                s == span && id == bound.attachment_id() && label == bound.label()
+            })
+        });
+        for (span, attachment_id, label) in pill_attachments {
+            draft.bind_attachment(span, attachment_id, label);
+        }
+        draft.retain_pastes(|span| pill_pastes.iter().any(|(s, _, _)| s == span));
+        for (span, label, text) in pill_pastes {
+            draft.bind_paste(span, label, text);
+        }
         self.composing = Some(key);
+        self.reconcile_uploading_pills();
         self.sync_composer_skills_and_completion();
         self.retry_failed_skills_if_entering(was_skill_completion);
     }
@@ -1413,6 +1467,9 @@ impl Window {
     /// draft it refuses stays, and the composer line says why. A refused Provisional Session is asked for again, with
     /// the same Prompt where nothing is typed.
     pub(crate) fn submit(&mut self, delivery: PromptDelivery) {
+        if self.block_submit_if_uploading() {
+            return;
+        }
         let draft = self
             .model
             .drafts()

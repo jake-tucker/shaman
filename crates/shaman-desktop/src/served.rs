@@ -3251,3 +3251,128 @@ fn renaming_choosing_icon_and_deleting_a_session_round_trip_through_the_server()
     served.close();
     drop(server);
 }
+
+#[test]
+fn dropped_picture_uploads_to_server_submits_with_thumbnail_and_opens_viewer() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-e4-attach-upload"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let ws = workspace(&holder);
+
+    let session_id = tokio.block_on(server.begin(&ws, "Start session"));
+    let mut served = Served::on(&server);
+
+    let session_ref = SessionReference::new(Default::default(), session_id);
+    let row = crate::sessions::key_of(&session_ref);
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+
+    // Complete initial Turn so the Session is idle and ready for our Prompt.
+    let script = served.until("the Session's Provider starts", |_| server.script());
+    say(&script, [ProviderEvent::TurnCompleted {}]);
+    served.until("the initial Turn completes", |rt| {
+        (!rt.state.model.open_session_is_working()).then_some(())
+    });
+
+    // Drop a real PNG file from disk onto the main view.
+    let png_path = holder.path().join("diagram.png");
+    let png = crate::pictures::assets::solid_png(40, 30, [50, 140, 220]);
+    std::fs::write(&png_path, &png).expect("write PNG file");
+    let main_center = served.rt.find("main").expect("main view exists");
+    served.rt.drop_files(vec![png_path], Some(main_center));
+    served.pump();
+
+    assert!(
+        find(&served.rt, crate::composer::attachments::TRAY_KEY).is_some(),
+        "attachment tray appears at once"
+    );
+
+    // Wait for the real Server to store the Attachment and promote the pill to `[Image 1]`.
+    served.until("upload settles on the real Server", |rt| {
+        (rt.state.composer.text == "[Image 1] " && !rt.state.has_uploading_attachments_in_view())
+            .then_some(())
+    });
+
+    // Submit the Prompt with the Attachment.
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.pump();
+
+    // Wait for the User Message carrying the Attachment to render its thumbnail tile in its bubble.
+    let tile_key = served.until("sent Prompt bubble renders Attachment thumbnail", |rt| {
+        let snapshot = rt.state.model.open().snapshot()?;
+        let msg = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.attachments.is_empty())?;
+        let row_key = shaman_client_model::transcript::UnitKey::Message(msg.id).to_string();
+        let key = crate::pictures::attachment_tile_key(&row_key, 0);
+        find(rt, &key).map(|_| key)
+    });
+
+    assert_eq!(
+        crate::testing::element(&served.rt, &tile_key).rect[2],
+        crate::pictures::TILE_ALONE_WIDTH
+    );
+
+    // Pressing the thumbnail opens the full-window Picture Viewer.
+    press(&mut served.rt, &tile_key);
+    served.until("Picture Viewer opens for the sent Attachment", |rt| {
+        find(rt, crate::pictures::VIEWER_SCRIM_KEY)
+            .and_then(|_| find(rt, crate::pictures::VIEWER_IMAGE_KEY))
+            .map(|_| ())
+    });
+
+    served.close();
+    drop(server);
+}
+
+#[test]
+fn failed_attachment_upload_against_server_removes_pill_and_tray_and_reports_refusal() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-e4-attach-fail"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let ws = workspace(&holder);
+
+    let session_id = tokio.block_on(server.begin(&ws, "Start session"));
+    let mut served = Served::on(&server);
+
+    let session_ref = SessionReference::new(Default::default(), session_id);
+    let row = crate::sessions::key_of(&session_ref);
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+
+    // Drop a file carrying PNG magic bytes but a truncated/malformed header so the real Server refuses it.
+    let bad_png_path = holder.path().join("corrupt.png");
+    std::fs::write(&bad_png_path, b"\x89PNG\r\n\x1a\nCORRUPT").expect("write malformed PNG");
+    let main_center = served.rt.find("main").expect("main view exists");
+    served.rt.drop_files(vec![bad_png_path], Some(main_center));
+    served.pump();
+
+    assert!(
+        find(&served.rt, crate::composer::attachments::TRAY_KEY).is_some(),
+        "uploading tile appears at once before Server refuses"
+    );
+
+    // Real Server refuses the malformed PNG -> pill & tray are removed and refusal wording shows on composer line.
+    served.until("failed upload removes pill/tray and says why", |rt| {
+        let line = crate::testing::said_by(rt, "composer-line")?;
+        (rt.state.composer.text.is_empty()
+            && find(rt, crate::composer::attachments::TRAY_KEY).is_none()
+            && line.contains("PNG")
+            && line.contains("header"))
+        .then_some(())
+    });
+
+    served.close();
+    drop(server);
+}

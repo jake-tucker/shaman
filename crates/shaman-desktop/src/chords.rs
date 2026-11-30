@@ -494,6 +494,7 @@ impl Window {
                 self.open_queued_prompts();
                 true
             }
+            SemanticCommandId::ComposerPasteExpand => self.expand_paste_command(),
             SemanticCommandId::RemoteRetry => {
                 self.retry_unreachable_outlook();
                 true

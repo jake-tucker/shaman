@@ -353,6 +353,56 @@ impl PictureStore {
         self.by_request.clear();
     }
 
+    /// Starts decoding local pasted/dropped image `bytes` on the window's
+    /// waker-backed [`ImageCache`] for immediate display in the composer tray
+    /// while the upload is in flight.
+    pub(crate) fn decode_preview(&self, bytes: Arc<[u8]>) -> Image {
+        self.cache.load(bytes)
+    }
+
+    /// Decodes local image `bytes` synchronously for debug scenes (`--snap`)
+    /// so uploading composer tray tiles render ready pixels on frame zero.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn decode_preview_ready(&self, bytes: Arc<[u8]>) -> Image {
+        let image = self.cache.load(bytes);
+        let _ = image.wait();
+        image
+    }
+
+    /// Caches freshly uploaded Attachment `bytes` under `id` so the composer
+    /// tray, Provisional Session Prompt bubble, and sent Transcript Prompt
+    /// bubble display the thumbnail immediately without a round-trip fetch.
+    pub(crate) fn cache_uploaded(
+        &mut self,
+        id: AttachmentId,
+        bytes: Arc<[u8]>,
+        existing_preview: Option<Image>,
+    ) {
+        let evicted = self.bytes.insert(id.clone(), bytes.clone());
+        for old in evicted {
+            self.decoded.remove(&old);
+        }
+        self.failed.remove(&id);
+        if self.bytes.contains(&id) {
+            let image = existing_preview.unwrap_or_else(|| self.cache.load(bytes));
+            let ready = image.is_ready();
+            if ready && image.error().is_some() {
+                self.bytes.remove(&id);
+                self.decoded.remove(&id);
+                self.failed.insert(id);
+            } else {
+                self.decoded.insert(
+                    id,
+                    DecodedPicture {
+                        image,
+                        ready_reported: ready,
+                    },
+                );
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Seeds `bytes` into the cache and waits for Rune to finish decoding so
     /// debug scenes (`--snap`) and fixture tests draw ready pictures on frame
     /// zero without racing decoder threads.

@@ -354,13 +354,6 @@ impl Window {
 
     /// Refuses dropping or pasting a picture when the target Origin is an Unreachable Remote, ending any remaining
     /// 1-second grace and returning the veil's refusal words.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "picture drop/paste veil arrives in #871; this seam supplies the unreachable refusal words"
-        )
-    )]
     pub(crate) fn refuse_picture_if_unreachable(&mut self) -> Option<String> {
         self.model.refuse_picture_if_unreachable()
     }

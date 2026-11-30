@@ -4,8 +4,8 @@
 //! the one implementation that calls Rune or the OS, and a recording stand-in a test hands the app in its place and
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, opening a link, the OS's light or dark
-//! appearance, quitting, updating the macOS menu bar, posting and withdrawing Notifications, and what the OS says of
-//! the path the app runs from are here; a file dropped in follows them as the app reaches it. What the OS says of a
+//! appearance, quitting, updating the macOS menu bar, posting and withdrawing Notifications, inspecting and reading
+//! dropped files, and what the OS says of the path the app runs from are here. What the OS says of a
 //! path is only read, never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and
 //! records nothing.
 //!
@@ -15,13 +15,18 @@
 #[cfg(any(debug_assertions, test))]
 use std::cell::RefCell;
 #[cfg(any(debug_assertions, test))]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{ColorScheme, Env, Tx};
+use shaman_client_model::attachments::{
+    IMAGE_SNIFF_BYTES, is_supported_image_extension, is_supported_image_magic,
+};
+use shaman_protocol::MAX_ATTACHMENT_BYTES;
 
 use crate::menu_bar::MenuEntry;
 use crate::notifications::NotificationPoster;
@@ -30,6 +35,7 @@ use crate::theme::Form;
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
+    pub(crate) drops: Box<dyn FileDrop>,
     pub(crate) clipboard: Box<dyn Clipboard>,
     pub(crate) links: Box<dyn OpenLink>,
     pub(crate) appearance: Box<dyn Appearance>,
@@ -89,6 +95,7 @@ impl Services {
         let menu_bar: Box<dyn MenuBar> = Box::new(NoopMenuBar);
         let services = Services {
             files: Box::new(RuneFiles),
+            drops: Box::new(OsFileDrop),
             clipboard: Box::new(RuneClipboard),
             links: Box::new(RuneLinks),
             appearance: Box::new(RuneAppearance),
@@ -132,6 +139,7 @@ impl Services {
         recorded_notifications: RecordedNotifications,
     ) -> (Services, Recorded) {
         let files = RecordingFiles::default();
+        let drops = RecordingFileDrop::default();
         let clipboard = RecordingClipboard::default();
         let links = RecordingLinks::default();
         let appearance = RecordingAppearance::default();
@@ -140,6 +148,9 @@ impl Services {
         let menu_bar = RecordingMenuBar::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
+            dropped_files: drops.dropped.clone(),
+            drop_hovers: drops.hovers.clone(),
+            posed_files: drops.posed.clone(),
             copied: clipboard.copied.clone(),
             opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
@@ -151,6 +162,7 @@ impl Services {
         };
         let services = Services {
             files: Box::new(files),
+            drops: Box::new(drops),
             clipboard: Box::new(clipboard),
             links: Box::new(links),
             appearance: Box::new(appearance),
@@ -168,6 +180,140 @@ pub(crate) trait RevealFile {
     /// Asks for `path` to be shown, selected, in Finder, Explorer or the Linux file manager, once the handler's frame
     /// is done. It is not opened.
     fn reveal(&mut self, tx: &mut Tx, path: &Path);
+}
+
+/// What inspecting and reading a dropped or pasted file yields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DroppedFileRead {
+    /// A PNG, JPEG, GIF, or WebP picture read within the Server's size cap.
+    Picture(Vec<u8>),
+    /// A PNG, JPEG, GIF, or WebP picture exceeding the Server's size cap.
+    PictureTooLarge { byte_length: usize },
+    /// Any other file (or directory), whose path is written into the draft.
+    OtherFile,
+    /// Reading a picture file failed (e.g. permissions or I/O error).
+    Unreadable(String),
+}
+
+/// Inspecting and reading files dropped into the window (or pasted from a file manager), behind an interface of the
+/// app's own so headless tests can drive and record every hover and drop without touching real OS drag-and-drop.
+pub(crate) trait FileDrop {
+    /// Records a file drag hover state over the main view (`Some(paths)` when hovering, `None` when leaving/dropping).
+    fn hover(&mut self, paths: Option<&[PathBuf]>);
+
+    /// Cheaply checks during drag hover whether `path` is a supported picture (sniffs the leading magic bytes where
+    /// readable, falling back to its extension).
+    fn peek_is_image(&self, path: &Path) -> bool;
+
+    /// Classifies and reads `path` when dropped or pasted from a file manager, sniffing magic bytes and enforcing the
+    /// per-Attachment size cap before reading into memory.
+    fn take_file(&mut self, path: &Path) -> DroppedFileRead;
+}
+
+/// The real OS filesystem implementation for dropped and file-manager-pasted files.
+struct OsFileDrop;
+
+impl OsFileDrop {
+    fn read_head(path: &Path) -> std::io::Result<([u8; IMAGE_SNIFF_BYTES], usize)> {
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = [0u8; IMAGE_SNIFF_BYTES];
+        let mut total = 0;
+        while total < buf.len() {
+            let n = file.read(&mut buf[total..])?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok((buf, total))
+    }
+
+    fn peek_disk(path: &Path) -> bool {
+        let path = dunce::simplified(path);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => false,
+            Ok(_) => match Self::read_head(path) {
+                Ok((head, n)) => is_supported_image_magic(&head[..n]),
+                Err(_) => is_supported_image_extension(path),
+            },
+            Err(_) => is_supported_image_extension(path),
+        }
+    }
+
+    fn take_disk(path: &Path) -> DroppedFileRead {
+        let path = dunce::simplified(path);
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return if is_supported_image_extension(path) {
+                    DroppedFileRead::Unreadable(err.to_string())
+                } else {
+                    DroppedFileRead::OtherFile
+                };
+            }
+        };
+        if meta.is_dir() {
+            return DroppedFileRead::OtherFile;
+        }
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) => {
+                return if is_supported_image_extension(path) {
+                    DroppedFileRead::Unreadable(err.to_string())
+                } else {
+                    DroppedFileRead::OtherFile
+                };
+            }
+        };
+        let mut head = [0u8; IMAGE_SNIFF_BYTES];
+        let mut head_len = 0;
+        while head_len < head.len() {
+            match file.read(&mut head[head_len..]) {
+                Ok(0) => break,
+                Ok(n) => head_len += n,
+                Err(err) => {
+                    return if is_supported_image_extension(path) {
+                        DroppedFileRead::Unreadable(err.to_string())
+                    } else {
+                        DroppedFileRead::OtherFile
+                    };
+                }
+            }
+        }
+        if !is_supported_image_magic(&head[..head_len]) {
+            return DroppedFileRead::OtherFile;
+        }
+        let declared_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if declared_len > MAX_ATTACHMENT_BYTES {
+            return DroppedFileRead::PictureTooLarge {
+                byte_length: declared_len,
+            };
+        }
+        let mut bytes = Vec::with_capacity(declared_len.max(head_len));
+        bytes.extend_from_slice(&head[..head_len]);
+        let limit = u64::try_from(MAX_ATTACHMENT_BYTES + 1 - head_len).unwrap_or(0);
+        if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
+            return DroppedFileRead::Unreadable(err.to_string());
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return DroppedFileRead::PictureTooLarge {
+                byte_length: bytes.len(),
+            };
+        }
+        DroppedFileRead::Picture(bytes)
+    }
+}
+
+impl FileDrop for OsFileDrop {
+    fn hover(&mut self, _paths: Option<&[PathBuf]>) {}
+
+    fn peek_is_image(&self, path: &Path) -> bool {
+        Self::peek_disk(path)
+    }
+
+    fn take_file(&mut self, path: &Path) -> DroppedFileRead {
+        Self::take_disk(path)
+    }
 }
 
 /// Writing text to the system's clipboard, as "Copy details" does.
@@ -323,6 +469,12 @@ impl Clipboard for RuneClipboard {
 )]
 pub(crate) struct Recorded {
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
+    /// Every file path dropped into the window or pasted from a file manager, in order.
+    pub(crate) dropped_files: Rc<RefCell<Vec<PathBuf>>>,
+    /// Every file-drag hover transition over the main view, in order.
+    pub(crate) drop_hovers: Rc<RefCell<Vec<Option<Vec<PathBuf>>>>>,
+    /// Virtual files posed by a test for [`RecordingFileDrop`] without touching disk.
+    pub(crate) posed_files: Rc<RefCell<HashMap<PathBuf, DroppedFileRead>>>,
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
     /// Every link asked to be opened, in order.
     pub(crate) opened: Rc<RefCell<Vec<String>>>,
@@ -383,6 +535,41 @@ struct RecordingFiles {
 impl RevealFile for RecordingFiles {
     fn reveal(&mut self, _: &mut Tx, path: &Path) {
         self.revealed.borrow_mut().push(path.to_owned());
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingFileDrop {
+    dropped: Rc<RefCell<Vec<PathBuf>>>,
+    hovers: Rc<RefCell<Vec<Option<Vec<PathBuf>>>>>,
+    posed: Rc<RefCell<HashMap<PathBuf, DroppedFileRead>>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl FileDrop for RecordingFileDrop {
+    fn hover(&mut self, paths: Option<&[PathBuf]>) {
+        self.hovers
+            .borrow_mut()
+            .push(paths.map(|slice| slice.to_vec()));
+    }
+
+    fn peek_is_image(&self, path: &Path) -> bool {
+        if let Some(posed) = self.posed.borrow().get(path) {
+            return matches!(
+                posed,
+                DroppedFileRead::Picture(_) | DroppedFileRead::PictureTooLarge { .. }
+            );
+        }
+        OsFileDrop::peek_disk(path)
+    }
+
+    fn take_file(&mut self, path: &Path) -> DroppedFileRead {
+        self.dropped.borrow_mut().push(path.to_owned());
+        if let Some(posed) = self.posed.borrow().get(path) {
+            return posed.clone();
+        }
+        OsFileDrop::take_disk(path)
     }
 }
 

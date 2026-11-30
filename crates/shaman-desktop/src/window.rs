@@ -95,8 +95,11 @@ pub(crate) struct Window {
     pub(crate) composing: Option<DraftKey>,
     /// Slash Command and Skill completion list state for the composer.
     pub(crate) composer_completion: crate::composer::ComposerCompletion,
-    /// Maps inline Rune `Mark::Pill` IDs in the composer to their Skill Invocation metadata for undo/resync.
+    /// Maps inline Rune `Mark::Pill` IDs in the composer to their Skill Invocation, Attachment, and Collapsed Paste
+    /// metadata for undo, copy/cut, tray rendering, and editor sync.
     pub(crate) composer_pills: crate::composer::ComposerPills,
+    /// Pending Attachment uploads, recalled Attachment storage checks, and main-view drop veil state.
+    pub(crate) composer_attachments: crate::composer::ComposerAttachments,
     /// Loaded Skill Catalog for the active Outlook and `(provider, execution_directory)` request.
     pub(crate) skill_catalog: crate::composer::SkillCatalogState,
     /// Top Y coordinate of `composer-box` in window points from its latest layout pass, used to clamp the completion
@@ -245,6 +248,7 @@ impl Window {
             composing: None,
             composer_completion: crate::composer::ComposerCompletion::default(),
             composer_pills: crate::composer::ComposerPills::default(),
+            composer_attachments: crate::composer::ComposerAttachments::default(),
             skill_catalog: crate::composer::SkillCatalogState::default(),
             composer_box_top: 0.0,
             armed: None,
@@ -427,6 +431,9 @@ pub(crate) fn app(window: Window) -> App<Window> {
             window
                 .pictures
                 .attach_image_cache(rune::ImageCache::new(waker));
+            window
+                .composer_attachments
+                .redecode_previews(&window.pictures);
         }),
         poll: Some(poll),
         on_key: Some(Window::handle_app_key),
@@ -702,11 +709,18 @@ fn panes(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
-    let main = col()
+    let mut main = col()
         .key("main")
         .w_full()
         .h_full()
         .min_h(0.0)
+        .accepts_drag(|window: &Window, _| window.composer_accepts_drops())
+        .on_drop_hover(|window: &mut Window, over, tx| {
+            window.drop_hover(over, tx.drag_paths());
+        })
+        .on_drop_files(|window: &mut Window, files, _| {
+            window.handle_dropped_files(files);
+        })
         .child(notice_strip::view(window, kit))
         .child(
             row()
@@ -716,6 +730,9 @@ fn panes(
                 .min_w(0.0)
                 .child(transcript::view(window, styles, version)),
         );
+    if let Some(veil) = crate::composer::attachments::drop_veil(window, kit) {
+        main = main.child(veil);
+    }
     let side = crate::palette::band_button_side(kit);
     let split = SplitView::new(main)
         .sidebar(

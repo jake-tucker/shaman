@@ -442,18 +442,18 @@ pub(crate) fn prompt_key(claim: &ProvisionalSession) -> String {
 pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit) -> El {
     let key = prompt_key(claim);
     let prompt = claim.prompt();
-    let bubble = col()
-        .key(key.clone())
-        .w_full()
-        .min_w(0.0)
-        .py(6.0)
-        .child(transcript::prompt(
+    let bubble = col().key(key.clone()).w_full().min_w(0.0).py(6.0).child(
+        transcript::prompt_with_attachments(
             &key,
             &prompt.text,
-            prompt.attachments.len(),
+            &prompt.attachments,
+            None,
+            window.model.outlook(),
             kit,
             false,
-        ));
+            window,
+        ),
+    );
     // Only the Server knows when Working began, and it has not said: the indicator counts no time, and says only
     // that the reader's interrupt is held, where it is.
     let interrupting = window.model.interrupt_requested_said();

@@ -23,6 +23,7 @@ use std::ops::Range;
 use rune::{Cursor, El, GrowthSpec, Mark, MarkRange, Transition, Tx, col, el, row, text};
 use rune_kit::popover::fit_scroll;
 use rune_kit::{Kit, PopupRowMetrics};
+use shaman_client_model::attachments::PasteId;
 use shaman_client_model::commands::{
     SemanticCommandId, descriptor, slash_command_invocation, tui_command_unavailable_message,
 };
@@ -32,7 +33,7 @@ use shaman_client_model::completion::{
 };
 use shaman_client_model::text_binding::BindingKind;
 use shaman_protocol::{
-    ClientKind, Outlook, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
+    AttachmentId, ClientKind, Outlook, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
     SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
 };
 
@@ -54,6 +55,10 @@ const LIST_PAD: f32 = 4.0;
 
 /// Prefix for Skill Invocation pill IDs carried by Rune's `Mark::Pill`.
 const SKILL_PILL_PREFIX: &str = "skill:";
+/// Prefix for Attachment pill IDs carried by Rune's `Mark::Pill`.
+const ATTACHMENT_PILL_PREFIX: &str = "attach:";
+/// Prefix for Collapsed Paste pill IDs carried by Rune's `Mark::Pill`.
+const PASTE_PILL_PREFIX: &str = "paste:";
 
 /// Element key for a Slash Command completion row.
 pub(crate) fn command_row_key(id: SemanticCommandId) -> String {
@@ -457,12 +462,48 @@ impl SkillCatalogState {
     }
 }
 
-/// Maps Rune `Mark::Pill` IDs in the composer back to their `SkillInvocation`
-/// metadata so Undo and editor sync preserve exact Skill identity and scope.
+/// Whether an Attachment pill in the composer is still uploading or already
+/// held by its Server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AttachmentPillState {
+    Uploading { paste: PasteId },
+    Uploaded { attachment_id: AttachmentId },
+}
+
+/// Metadata remembered for one inline Attachment pill in the composer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PillAttachment {
+    /// Final label (`[Image 1]`) once the Server holds it.
+    pub(crate) label: String,
+    pub(crate) state: AttachmentPillState,
+}
+
+/// Metadata remembered for one inline Collapsed Paste pill in the composer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PillPaste {
+    pub(crate) label: String,
+    pub(crate) text: String,
+}
+
+/// Coarse classification of a Rune `Mark::Pill` in the composer, used for
+/// styling and secondary-press menus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PillKind {
+    Skill,
+    AttachmentUploading,
+    AttachmentUploaded,
+    Paste,
+}
+
+/// Maps Rune `Mark::Pill` IDs in the composer back to their Skill Invocation,
+/// Attachment, or Collapsed Paste metadata so Undo, Copy/Cut, tray rendering,
+/// and editor sync preserve exact identity across edits.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ComposerPills {
     next_id: u64,
     skills: HashMap<String, SkillInvocation>,
+    attachments: HashMap<String, PillAttachment>,
+    pastes: HashMap<String, PillPaste>,
 }
 
 impl ComposerPills {
@@ -471,6 +512,8 @@ impl ComposerPills {
     /// `next_id` monotonic so IDs are never reused.
     pub(crate) fn clear(&mut self) {
         self.skills.clear();
+        self.attachments.clear();
+        self.pastes.clear();
     }
 
     /// Allocates a unique pill ID for `skill` and remembers its metadata.
@@ -498,6 +541,74 @@ impl ComposerPills {
         id
     }
 
+    /// Allocates a unique pill ID for an Attachment whose upload is in flight.
+    pub(crate) fn register_uploading_attachment(
+        &mut self,
+        paste: PasteId,
+        label: String,
+    ) -> String {
+        self.next_id += 1;
+        let id = format!("{ATTACHMENT_PILL_PREFIX}{}", self.next_id);
+        self.attachments.insert(
+            id.clone(),
+            PillAttachment {
+                label,
+                state: AttachmentPillState::Uploading { paste },
+            },
+        );
+        id
+    }
+
+    /// Allocates a unique pill ID for an uploaded Attachment already held by
+    /// its Server.
+    pub(crate) fn register_uploaded_attachment(
+        &mut self,
+        attachment_id: AttachmentId,
+        label: String,
+    ) -> String {
+        self.next_id += 1;
+        let id = format!("{ATTACHMENT_PILL_PREFIX}{}", self.next_id);
+        self.attachments.insert(
+            id.clone(),
+            PillAttachment {
+                label,
+                state: AttachmentPillState::Uploaded { attachment_id },
+            },
+        );
+        id
+    }
+
+    /// Promotes the pill tracking `paste` from uploading to held under
+    /// `attachment_id`, returning `(pill_id, final_label)` if present.
+    pub(crate) fn mark_attachment_uploaded(
+        &mut self,
+        paste: PasteId,
+        attachment_id: AttachmentId,
+    ) -> Option<(String, String)> {
+        let (id, entry) = self.attachments.iter_mut().find(|(_, entry)| {
+            matches!(entry.state, AttachmentPillState::Uploading { paste: p } if p == paste)
+        })?;
+        entry.state = AttachmentPillState::Uploaded { attachment_id };
+        Some((id.clone(), entry.label.clone()))
+    }
+
+    /// Returns the pill ID currently tracking in-flight upload `paste`, if any.
+    pub(crate) fn pill_id_for_paste(&self, paste: PasteId) -> Option<String> {
+        self.attachments.iter().find_map(|(id, entry)| {
+            matches!(entry.state, AttachmentPillState::Uploading { paste: p } if p == paste)
+                .then(|| id.clone())
+        })
+    }
+
+    /// Allocates a unique pill ID for a Collapsed Paste and remembers its label
+    /// and expanded text.
+    pub(crate) fn register_paste(&mut self, label: String, text: String) -> String {
+        self.next_id += 1;
+        let id = format!("{PASTE_PILL_PREFIX}{}", self.next_id);
+        self.pastes.insert(id.clone(), PillPaste { label, text });
+        id
+    }
+
     /// Returns the `SkillInvocation` for pill `id` placed at `span`, if `id`
     /// belongs to a Skill Invocation pill.
     pub(crate) fn skill_invocation_at(
@@ -514,26 +625,107 @@ impl ComposerPills {
         })
     }
 
-    /// Builds Rune `MarkRange`s for every explicit Skill Invocation binding in
-    /// `draft`, registering each in this table.
+    /// Returns the Attachment metadata for pill `id`, if it is an Attachment.
+    pub(crate) fn attachment(&self, id: &str) -> Option<&PillAttachment> {
+        self.attachments.get(id)
+    }
+
+    /// Returns the Collapsed Paste metadata for pill `id`, if it is one.
+    pub(crate) fn paste(&self, id: &str) -> Option<&PillPaste> {
+        self.pastes.get(id)
+    }
+
+    /// Snapshot of Collapsed Paste pill IDs -> expanded text, handed to Rune's
+    /// `El::pill_copy_text` so Copy/Cut takes a Collapsed Paste's words.
+    pub(crate) fn paste_copy_map(&self) -> HashMap<String, String> {
+        self.pastes
+            .iter()
+            .map(|(id, paste)| (id.clone(), paste.text.clone()))
+            .collect()
+    }
+
+    /// Returns the pill kind for `id`, if known.
+    pub(crate) fn kind_of(&self, id: &str) -> Option<PillKind> {
+        if self.skills.contains_key(id) {
+            Some(PillKind::Skill)
+        } else if let Some(attachment) = self.attachments.get(id) {
+            Some(match attachment.state {
+                AttachmentPillState::Uploading { .. } => PillKind::AttachmentUploading,
+                AttachmentPillState::Uploaded { .. } => PillKind::AttachmentUploaded,
+            })
+        } else if self.pastes.contains_key(id) {
+            Some(PillKind::Paste)
+        } else {
+            None
+        }
+    }
+
+    /// Builds Rune `MarkRange`s for every explicit Skill Invocation, uploaded
+    /// Attachment, Collapsed Paste, and still-uploading Attachment placeholder
+    /// in `draft`, registering each in this table.
     pub(crate) fn marks_for_draft(
         &mut self,
         draft: &shaman_client_model::draft::Draft,
+        pending_uploads: &[(PasteId, String, String)],
     ) -> Vec<MarkRange> {
         let mut marks = Vec::new();
         for binding in draft.bindings().recognized_in(draft.text()) {
-            if let BindingKind::Skill(skill) = &binding.kind
-                && !skill.is_inferred()
-            {
-                let invocation = skill.invocation(&binding.span);
-                let pill_id = self.register_invocation(&invocation);
-                marks.push(MarkRange {
-                    start: binding.span.start,
-                    end: binding.span.end,
-                    mark: Mark::Pill(pill_id),
-                });
+            match &binding.kind {
+                BindingKind::Skill(skill) if !skill.is_inferred() => {
+                    let invocation = skill.invocation(&binding.span);
+                    let pill_id = self.register_invocation(&invocation);
+                    marks.push(MarkRange {
+                        start: binding.span.start,
+                        end: binding.span.end,
+                        mark: Mark::Pill(pill_id),
+                    });
+                }
+                BindingKind::Attachment(attachment) => {
+                    let pill_id = self.register_uploaded_attachment(
+                        attachment.attachment_id().clone(),
+                        attachment.label().to_owned(),
+                    );
+                    marks.push(MarkRange {
+                        start: binding.span.start,
+                        end: binding.span.end,
+                        mark: Mark::Pill(pill_id),
+                    });
+                }
+                BindingKind::Paste(paste) => {
+                    let pill_id =
+                        self.register_paste(paste.label().to_owned(), paste.text().to_owned());
+                    marks.push(MarkRange {
+                        start: binding.span.start,
+                        end: binding.span.end,
+                        mark: Mark::Pill(pill_id),
+                    });
+                }
+                BindingKind::Skill(_) => {}
             }
         }
+        let text = draft.text();
+        for (paste, uploading_label, final_label) in pending_uploads {
+            let mut search_from = 0;
+            while let Some(rel) = text
+                .get(search_from..)
+                .and_then(|s| s.find(uploading_label))
+            {
+                let start = search_from + rel;
+                let end = start + uploading_label.len();
+                let overlaps = marks.iter().any(|m| m.start < end && start < m.end);
+                if !overlaps {
+                    let pill_id = self.register_uploading_attachment(*paste, final_label.clone());
+                    marks.push(MarkRange {
+                        start,
+                        end,
+                        mark: Mark::Pill(pill_id),
+                    });
+                    break;
+                }
+                search_from = end;
+            }
+        }
+        marks.sort_by_key(|m| m.start);
         marks
     }
 }
