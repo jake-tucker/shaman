@@ -337,16 +337,18 @@ impl PermissionHandler for CopilotApprovals {
                 user_feedback: None,
             });
         }
-        let event = {
-            let mut pending = self
-                .shared
-                .pending
-                .lock()
-                .expect("Copilot Approval lock is not poisoned");
-            pending.requests.insert(request_id.clone(), data);
+        // Deliver the paired Approval while still holding `pending` so a concurrent
+        // `complete(&request_id)` cannot enqueue `ApprovalWithdrawn` ahead of this
+        // `ApprovalRequested`.
+        let mut pending = self
+            .shared
+            .pending
+            .lock()
+            .expect("Copilot Approval lock is not poisoned");
+        pending.requests.insert(request_id.clone(), data);
+        if let Some(event) =
             pair_request(&mut pending, &request_id, &self.shared.execution_directory)
-        };
-        if let Some(event) = event {
+        {
             let _ = self.shared.events.send(Ok(event));
         }
         PermissionResult::no_result()

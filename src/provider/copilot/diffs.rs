@@ -322,19 +322,27 @@ fn find_change_index(
 fn same_path(recorded: &Path, reported: &Path, execution_directory: &Path) -> bool {
     let recorded = normalize_lexical(&execution_directory.join(recorded));
     let reported = normalize_lexical(&execution_directory.join(reported));
-    if recorded == reported {
-        return true;
-    }
-    #[cfg(windows)]
-    if recorded
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&reported.to_string_lossy())
-    {
+    if paths_equal(&recorded, &reported) {
         return true;
     }
     resolved_parent(&recorded)
         .zip(resolved_parent(&reported))
-        .is_some_and(|(one, other)| one == other)
+        .is_some_and(|(one, other)| paths_equal(&one, &other))
+}
+
+fn paths_equal(one: &Path, other: &Path) -> bool {
+    if one == other {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        one.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Folds `.` and `..` components without touching the filesystem.
@@ -359,14 +367,24 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     normalized
 }
 
-/// `path` with its parent directory canonicalized so symlinked directories (such as `/var` and
-/// `/private/var` on macOS) match even when the file itself does not exist. Never opens `path`.
+/// `path` with its deepest existing ancestor directory canonicalized and any not-yet-created
+/// trailing components re-appended, so symlinked workspaces (such as `/var` and `/private/var`
+/// on macOS) match even when a write creates a file inside nested directories that do not exist
+/// yet. Never opens `path` itself.
 fn resolved_parent(path: &Path) -> Option<PathBuf> {
-    Some(
-        dunce::canonicalize(path.parent()?)
-            .ok()?
-            .join(path.file_name()?),
-    )
+    let mut suffix = vec![path.file_name()?.to_os_string()];
+    let mut ancestor = path.parent()?;
+    loop {
+        if let Ok(canonical) = dunce::canonicalize(ancestor) {
+            let mut resolved = canonical;
+            for component in suffix.into_iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        suffix.push(ancestor.file_name()?.to_os_string());
+        ancestor = ancestor.parent()?;
+    }
 }
 
 #[cfg(test)]
@@ -717,5 +735,46 @@ mod tests {
         );
         let failed = completion("t1", false, Some(&detailed), None, None);
         assert!(pending.diffs_on_completion(&failed, &root).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_workspace_matches_uncreated_nested_subdirectory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_ws = temp.path().join("real");
+        let link_ws = temp.path().join("link");
+        std::fs::create_dir(&real_ws).expect("create real workspace");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).expect("symlink workspace");
+        let canonical_ws = dunce::canonicalize(&real_ws).expect("canonical workspace");
+
+        // `sub/dir` does NOT exist yet when `permission.requested` arrives with Copilot's realpath.
+        let mut pending = PendingFileChange::new(vec![FileChange::Add {
+            path: "sub/dir/wide.txt".into(),
+        }]);
+        let reported_abs = canonical_ws
+            .join("sub/dir/wide.txt")
+            .to_string_lossy()
+            .into_owned();
+        let diff = format!(
+            "\ndiff --git a{reported_abs} b{reported_abs}\ncreate file mode 100644\n--- a/dev/null\n+++ b{reported_abs}\n@@ -1,0 +1,2 @@\n+line 1\n+line 2\n"
+        );
+
+        let proposed = pending
+            .propose_from_permission(&permission_event("t1", &reported_abs, &diff), &link_ws)
+            .expect("proposed diff matches across symlinked workspace and uncreated subdirs");
+        assert_eq!(
+            keep(&proposed).summaries,
+            [FileDiffSummary::kept("sub/dir/wide.txt", 2, 0)]
+        );
+
+        // Uncut completion also matches the same path even before `sub/dir` exists.
+        let done = completion("t1", true, Some(&diff), None, None);
+        let completed = pending
+            .diffs_on_completion(&done, &link_ws)
+            .expect("completion diff matches across symlinked workspace and uncreated subdirs");
+        assert_eq!(
+            keep(&completed).summaries,
+            [FileDiffSummary::kept("sub/dir/wide.txt", 2, 0)]
+        );
     }
 }

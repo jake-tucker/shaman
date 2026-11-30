@@ -1573,6 +1573,32 @@ struct CopilotEvents {
     ended: bool,
 }
 
+enum NextProviderInput {
+    Crashed(ProviderError),
+    Approval(Result<AttributedProviderEvent, ProviderError>),
+    Timeline(Option<Result<TimelineEvent, ProviderError>>),
+}
+
+/// Polls the next input to the Copilot event stream in strict priority order:
+/// 1. Process crash (so a dead pipe never stalls waiting on events that will never arrive).
+/// 2. Already-paired Approvals from `PermissionHandler::handle` (ahead of timeline events so a
+///    buffered `permission.completed` or `assistant.idle` cannot overtake an `ApprovalRequested`
+///    sent for an earlier `permission.requested`; any `FileChangeProposed` for that request was
+///    already drained from `pending` before this poll).
+/// 3. The next native timeline event.
+async fn next_provider_input<C: std::future::Future<Output = ProviderError>>(
+    crashed: C,
+    approval_requests: &mut mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
+    events: &mut mpsc::UnboundedReceiver<Result<TimelineEvent, ProviderError>>,
+) -> NextProviderInput {
+    tokio::select! {
+        biased;
+        error = crashed => NextProviderInput::Crashed(error),
+        Some(approval) = approval_requests.recv() => NextProviderInput::Approval(approval),
+        received = events.recv() => NextProviderInput::Timeline(received),
+    }
+}
+
 async fn next_provider_event(
     mut events: CopilotEvents,
 ) -> Option<(
@@ -1587,20 +1613,21 @@ async fn next_provider_event(
             return None;
         }
         let harness = events.harness.clone();
-        // A process that dies takes every Session it hosted with it, so its exit races the
-        // timeline rather than leaving the Session waiting on a pipe nobody is left to write to.
         // `events.pending` is always drained first, so a File Change's proposed diff queued on
         // `permission.requested` reaches the Server before its paired Approval from the handler.
-        let received = tokio::select! {
-            biased;
-            crashed = harness.crashed() => {
+        let received = match next_provider_input(
+            harness.crashed(),
+            &mut events.approval_requests,
+            &mut events.events,
+        )
+        .await
+        {
+            NextProviderInput::Crashed(crashed) => {
                 end_with_crash(&mut events, crashed).await;
                 continue;
             }
-            received = events.events.recv() => received,
-            Some(approval) = events.approval_requests.recv() => {
-                return Some((approval, events));
-            }
+            NextProviderInput::Approval(approval) => return Some((approval, events)),
+            NextProviderInput::Timeline(received) => received,
         };
         match received {
             // The SDK closes a Session's timeline with the connection, which can beat the
@@ -1807,6 +1834,31 @@ fn queue_projected(events: &mut CopilotEvents, event: TimelineEvent) {
         }
         TimelineEvent::Native(event) => event,
     };
+    if matches!(
+        event.parsed_type(),
+        SessionEventType::CommandsChanged | SessionEventType::SessionSkillsLoaded
+    ) {
+        events.skills.native_catalog_changed();
+    }
+    queue_native_event(
+        &events.correlation,
+        &events.approvals,
+        &mut events.approval_requests,
+        &mut events.pending,
+        event,
+    );
+}
+
+/// Projects one native Copilot `SessionEvent` onto `pending`, keeping `approvals` and
+/// `approval_requests` ordered so `FileChangeProposed` always precedes `ApprovalRequested` and
+/// `ApprovalRequested` always precedes `ApprovalWithdrawn`.
+fn queue_native_event(
+    correlation: &StdMutex<CopilotCorrelation>,
+    approvals: &super::approval::CopilotApprovals,
+    approval_requests: &mut mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
+    pending: &mut VecDeque<Result<AttributedProviderEvent, ProviderError>>,
+    event: SessionEvent,
+) {
     let observed_permission = if event.parsed_type() == SessionEventType::PermissionRequested {
         event.data["requestId"]
             .as_str()
@@ -1827,33 +1879,31 @@ fn queue_projected(events: &mut CopilotEvents, event: TimelineEvent) {
         && let Some(request_id) = event.data["requestId"]
             .as_str()
             .map(copilot_sdk::RequestId::new)
-        && let Some(withdrawn) = events.approvals.complete(&request_id)
+        && let Some(withdrawn) = approvals.complete(&request_id)
     {
-        events.pending.push_back(Ok(withdrawn));
-    }
-    if matches!(
-        event.parsed_type(),
-        SessionEventType::CommandsChanged | SessionEventType::SessionSkillsLoaded
-    ) {
-        events.skills.native_catalog_changed();
+        // Drain any ApprovalRequested sent under the pending lock before `complete()` ran so
+        // `ApprovalWithdrawn` can never overtake its own `ApprovalRequested`.
+        while let Ok(approval) = approval_requests.try_recv() {
+            pending.push_back(approval);
+        }
+        pending.push_back(Ok(withdrawn));
     }
     let projected = {
-        let mut correlation = events
-            .correlation
+        let mut correlation = correlation
             .lock()
             .expect("Copilot correlation lock is not poisoned");
         project_session_event(&mut correlation, event)
     };
     match projected {
-        Ok(projected) => events.pending.extend(projected.into_iter().map(Ok)),
-        Err(error) => events.pending.push_back(Err(error)),
+        Ok(projected) => pending.extend(projected.into_iter().map(Ok)),
+        Err(error) => pending.push_back(Err(error)),
     }
     // Observe after projecting so any FileChangeProposed carried by a write permission request
     // lands ahead of the Approval that gates it.
     if let Some((request_id, attribution)) = observed_permission
-        && let Some(approval) = events.approvals.observe(request_id, attribution)
+        && let Some(approval) = approvals.observe(request_id, attribution)
     {
-        events.pending.push_back(Ok(approval));
+        pending.push_back(Ok(approval));
     }
 }
 
@@ -12477,5 +12527,205 @@ mod tests {
         correlation.begin_turn().expect("open the next Turn");
 
         assert!(!correlation.is_route_running());
+    }
+
+    /// Regression test for ApprovalFeed ordering: when `permission.requested` arrives on the
+    /// timeline before `PermissionHandler::handle` runs, and `permission.completed` is already
+    /// buffered on the timeline channel, both `next_provider_input` and `queue_native_event` must
+    /// still yield `FileChangeProposed` -> `ApprovalRequested(id)` -> `ApprovalWithdrawn(id)`.
+    #[tokio::test]
+    async fn approval_requested_from_handler_always_precedes_buffered_permission_completed() {
+        use copilot_sdk::{
+            PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
+            handler::PermissionHandler as _,
+        };
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let note_path = workspace.path().join("notes.txt");
+        let note_str = note_path.to_str().expect("Unicode path");
+        let diff = format!(
+            "\ndiff --git a{note_str} b{note_str}\n--- a{note_str}\n+++ b{note_str}\n@@ -1,2 +1,2 @@\n-old\n+new\n \n"
+        );
+        let perm_payload = json!({
+            "kind": "write",
+            "toolCallId": "tw-order",
+            "intention": "Edit file",
+            "fileName": note_str,
+            "diff": diff,
+        });
+
+        // Case 1: `next_provider_input` picks `approval_requests` ahead of a buffered timeline
+        // `permission.completed`.
+        let correlation = StdMutex::new({
+            let mut c = CopilotCorrelation::working_in(
+                workspace.path().to_owned(),
+                CopilotPricing::default(),
+                AgentSelection {
+                    provider: ProviderId::new(COPILOT_PROVIDER_ID),
+                    model: ModelId::new("gpt-5"),
+                    options: Vec::new(),
+                },
+            );
+            c.begin_turn().expect("open Turn");
+            c
+        });
+        let (approval_tx, mut approval_rx) = mpsc::unbounded_channel();
+        let approvals = super::super::approval::CopilotApprovals::new(
+            approval_tx,
+            crate::protocol::CopilotPermissions::Ask,
+            workspace.path().to_owned(),
+        );
+        let (timeline_tx, mut timeline_rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+
+        queue_native_event(
+            &correlation,
+            &approvals,
+            &mut approval_rx,
+            &mut pending,
+            event(
+                "tool.execution_start",
+                json!({
+                    "toolCallId": "tw-order",
+                    "toolName": "edit",
+                    "arguments": { "path": note_str, "old_str": "old", "new_str": "new" },
+                }),
+            ),
+        );
+        queue_native_event(
+            &correlation,
+            &approvals,
+            &mut approval_rx,
+            &mut pending,
+            event(
+                "permission.requested",
+                json!({
+                    "requestId": "req-order-1",
+                    "permissionRequest": perm_payload,
+                }),
+            ),
+        );
+        // `FileChangeProposed` is already in `pending` before the handler even runs.
+        let initial: Vec<_> = pending.drain(..).map(|r| r.unwrap().event).collect();
+        assert!(matches!(
+            initial.as_slice(),
+            [
+                ProviderEvent::FileChangeStarted { .. },
+                ProviderEvent::FileChangeProposed { .. },
+            ]
+        ));
+
+        // Handler runs and pairs with the earlier observation; meanwhile `permission.completed` is
+        // already buffered on the timeline channel.
+        let data = PermissionRequestData {
+            kind: Some(PermissionRequestKind::Write),
+            tool_call_id: Some("tw-order".to_owned()),
+            managed_approval_required: None,
+            managed_settings_enabled: false,
+            extra: json!({ "permissionRequest": perm_payload }),
+        };
+        approvals
+            .handle(
+                SessionId::new("s1"),
+                RequestId::new("req-order-1"),
+                data.clone(),
+            )
+            .await;
+        timeline_tx
+            .send(Ok(TimelineEvent::Native(event(
+                "permission.completed",
+                json!({
+                    "requestId": "req-order-1",
+                    "toolCallId": "tw-order",
+                    "result": { "kind": "cancelled" },
+                }),
+            ))))
+            .expect("buffer permission.completed");
+
+        // `next_provider_input` MUST yield `ApprovalRequested` before `permission.completed`.
+        let first_id =
+            match next_provider_input(std::future::pending(), &mut approval_rx, &mut timeline_rx)
+                .await
+            {
+                NextProviderInput::Approval(Ok(AttributedProviderEvent {
+                    event: ProviderEvent::ApprovalRequested { approval, .. },
+                    ..
+                })) => approval.id,
+                other => panic!(
+                    "expected ApprovalRequested first, got {}",
+                    match other {
+                        NextProviderInput::Crashed(_) => "Crashed",
+                        NextProviderInput::Approval(_) => "other Approval",
+                        NextProviderInput::Timeline(_) => "Timeline",
+                    }
+                ),
+            };
+        let NextProviderInput::Timeline(Some(Ok(TimelineEvent::Native(completed)))) =
+            next_provider_input(std::future::pending(), &mut approval_rx, &mut timeline_rx).await
+        else {
+            panic!("expected buffered permission.completed second");
+        };
+        queue_native_event(
+            &correlation,
+            &approvals,
+            &mut approval_rx,
+            &mut pending,
+            completed,
+        );
+        let withdrawn = pending
+            .pop_front()
+            .expect("ApprovalWithdrawn emitted")
+            .unwrap()
+            .event;
+        assert!(
+            matches!(withdrawn, ProviderEvent::ApprovalWithdrawn { id } if id == first_id),
+            "expected ApprovalWithdrawn({first_id:?}), got {withdrawn:?}"
+        );
+
+        // Case 2: even if `queue_native_event` processes `permission.completed` directly while
+        // `ApprovalRequested` is still unread in `approval_rx`, `try_recv()` drains
+        // `ApprovalRequested` into `pending` ahead of `ApprovalWithdrawn`.
+        queue_native_event(
+            &correlation,
+            &approvals,
+            &mut approval_rx,
+            &mut pending,
+            event(
+                "permission.requested",
+                json!({
+                    "requestId": "req-order-2",
+                    "permissionRequest": perm_payload,
+                }),
+            ),
+        );
+        pending.clear();
+        approvals
+            .handle(SessionId::new("s1"), RequestId::new("req-order-2"), data)
+            .await;
+        queue_native_event(
+            &correlation,
+            &approvals,
+            &mut approval_rx,
+            &mut pending,
+            event(
+                "permission.completed",
+                json!({
+                    "requestId": "req-order-2",
+                    "toolCallId": "tw-order",
+                    "result": { "kind": "cancelled" },
+                }),
+            ),
+        );
+        let drained: Vec<_> = pending.drain(..).map(|r| r.unwrap().event).collect();
+        assert!(
+            matches!(
+                drained.as_slice(),
+                [
+                    ProviderEvent::ApprovalRequested { approval, .. },
+                    ProviderEvent::ApprovalWithdrawn { id },
+                ] if approval.id == *id
+            ),
+            "expected ApprovalRequested followed by matching ApprovalWithdrawn, got {drained:?}"
+        );
     }
 }
