@@ -275,8 +275,11 @@ script's header says.
 
 How the app takes them is in the head docs of [`build.rs`](build.rs) (Windows: the `.ico` and
 [`windows/app.manifest`](windows/app.manifest) linked in) and [`src/app_icon.rs`](src/app_icon.rs) (what the running
-app hands Rune on each platform), and in `scripts/desktop-dev.sh` (a bundle's `Contents/Resources`). The app's lowest
-macOS is named once, by [`macos/minimum-version.sh`](macos/minimum-version.sh).
+app hands Rune on each platform), in [`linux/ai.shaman.desktop.desktop`](linux/ai.shaman.desktop.desktop) (the Linux
+desktop entry), and in `scripts/package-desktop.sh` (which builds the release packages on all three platforms and, on a
+Mac, the ad-hoc signed development bundle `scripts/desktop-dev.sh` asks for). The app's lowest macOS is named once, by
+[`macos/minimum-version.sh`](macos/minimum-version.sh). Hands-on release and accessibility checks live in
+`docs/desktop-walks.md`.
 
 ## Rune's pin
 
