@@ -5,7 +5,7 @@
 [submodule "references/opencode"]
 	path = references/opencode
 	url = https://github.com/anomalyco/opencode.git
-	branch = v2
+	branch = dev
 [submodule "references/copilot-sdk"]
 	path = references/copilot-sdk
 	url = https://github.com/github/copilot-sdk.git
