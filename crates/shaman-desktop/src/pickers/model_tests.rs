@@ -2453,3 +2453,109 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
         Some(accept_edits)
     );
 }
+
+#[test]
+fn model_picker_matches_prototype_surfaces_inline_id_use_button_and_posture_table() {
+    use crate::theme::{Form, Theme, styles};
+
+    for form in [Form::Dark, Form::Light] {
+        let Opened { mut rt, .. } = Opening::new().os(form).open();
+        pose(&mut rt, "model-picker");
+        settled(&mut rt);
+
+        let kit = styles(Theme::NEUTRAL, form).kit;
+        // Outer sheet sits on bg_base; only the left sidebar sits on layer_01.
+        assert_eq!(
+            element(&rt, "model-picker-dialog").fill,
+            kit.c.bg_base,
+            "{form:?}: outer modal sheet fills with bg_base"
+        );
+        assert_eq!(
+            element(&rt, "model-picker-list-pane").fill,
+            kit.c.layer_01,
+            "{form:?}: left sidebar fills with layer_01"
+        );
+
+        // Provider heading uses the theme's accent ink.
+        let provider_text = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Claude"))
+            .expect("Claude provider heading text");
+        assert_eq!(
+            provider_text.text_color,
+            Some(kit.c.text_accent),
+            "{form:?}: provider heading uses text_accent"
+        );
+
+        // Model name and model id sit on ONE horizontal line.
+        let name_rect = element(&rt, "model-picker-detail-name").rect;
+        let id_rect = element(&rt, "model-picker-detail-id").rect;
+        assert!(
+            id_rect[0] >= name_rect[0] + name_rect[2] - 1.0,
+            "{form:?}: model id sits to the right of model name: name={name_rect:?} id={id_rect:?}"
+        );
+        assert!(
+            ((name_rect[1] + name_rect[3] * 0.5) - (id_rect[1] + id_rect[3] * 0.5)).abs() <= 4.0,
+            "{form:?}: model id sits on the same horizontal line as model name: name={name_rect:?} id={id_rect:?}"
+        );
+
+        // Primary confirm button reads "Use <model name>".
+        assert_eq!(text_of(&rt, "model-picker-use"), "Use Sonnet 4.6");
+
+        // Posture rows are single-line 3-column rows: words, meaning, native on the same row.
+        let words_rect = element(&rt, "model-picker-posture-row-0-0-words").rect;
+        let meaning_rect = element(&rt, "model-picker-posture-row-0-0-meaning").rect;
+        let native_rect = element(&rt, "model-picker-posture-row-0-0-native").rect;
+        let words_cy = words_rect[1] + words_rect[3] * 0.5;
+        let meaning_cy = meaning_rect[1] + meaning_rect[3] * 0.5;
+        let native_cy = native_rect[1] + native_rect[3] * 0.5;
+        assert!(
+            (words_cy - meaning_cy).abs() <= 4.0 && (words_cy - native_cy).abs() <= 4.0,
+            "{form:?}: posture row sits on one line: words={words_rect:?} meaning={meaning_rect:?} native={native_rect:?}"
+        );
+        assert!(
+            meaning_rect[0] > words_rect[0] && native_rect[0] > meaning_rect[0],
+            "{form:?}: posture columns order left-to-right: words={words_rect:?} meaning={meaning_rect:?} native={native_rect:?}"
+        );
+
+        // Second posture row's meaning column aligns horizontally with the first row's meaning column.
+        let row1_meaning = element(&rt, "model-picker-posture-row-0-1-meaning").rect;
+        assert!(
+            (row1_meaning[0] - meaning_rect[0]).abs() <= 1.0,
+            "{form:?}: posture descriptions align vertically: row0={meaning_rect:?} row1={row1_meaning:?}"
+        );
+    }
+
+    // Primary+Enter (⌘⏎ / Ctrl+Enter) applies the staged choice cleanly.
+    for platform in Platform::ALL {
+        let (mut rt, mut replies) = attached_window(platform);
+        let catalog = fresh_catalog_all_providers();
+        deliver_catalog(&mut rt, catalog.clone());
+        press(&mut rt, "composer-agent-reading");
+        settled(&mut rt);
+        if let Some(req) = take_list_models_request(&mut replies) {
+            hand(
+                &mut rt,
+                RuntimeEvent::ModelsRefreshed {
+                    request: req,
+                    catalog,
+                },
+            );
+            settled(&mut rt);
+        }
+        press(&mut rt, "model-picker-model-claude-claude-opus-4-6");
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "model-picker-use"), "Use Opus 4.6");
+        send_key(&mut rt, Key::Enter, primary(platform));
+        settled(&mut rt);
+        assert!(
+            !rt.state.model.model_picker().is_open(),
+            "{platform:?}: primary+Enter applies and closes Model Picker"
+        );
+        assert_eq!(
+            rt.state.model.agent_selection().map(|s| s.model.as_str()),
+            Some("claude-opus-4-6")
+        );
+    }
+}
