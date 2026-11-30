@@ -15,7 +15,8 @@ use std::time::Duration;
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::approval::{
-    self, APPROVAL_DETAIL_TRUNCATED, DECISIONS, desktop_detail_lines, subject_description,
+    self, APPROVAL_DETAIL_TRUNCATED, DECISIONS, InterventionId, desktop_detail_lines,
+    subject_description,
 };
 use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey, Modifiers};
 use shaman_client_model::commands::SemanticCommandId;
@@ -25,7 +26,9 @@ use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::transcript::transcript_path;
 use shaman_client_runtime::owed;
-use shaman_protocol::{Activity, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision};
+use shaman_protocol::{
+    Activity, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision, QuestionnaireId,
+};
 
 use crate::chords::{self, ListStep, button_label_with_key, format_chord, list_step};
 use crate::composer::bare;
@@ -74,18 +77,18 @@ pub(crate) fn open_diff_chord_label(platform: Platform) -> String {
     )
 }
 
-/// A self-presented Approval's arming guard tracked on Rune's frame clock.
+/// A self-presented Intervention's arming guard tracked on Rune's frame clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ApprovalArming {
-    approval_id: ApprovalId,
+pub(crate) struct InterventionArming {
+    intervention: InterventionId,
     seen_at: f64,
 }
 
-fn approval_id_of(activity: &Activity) -> Option<ApprovalId> {
-    match activity {
-        Activity::Approval { approval, .. } => Some(approval.id),
-        _ => None,
-    }
+/// Which Intervention surface (and Question index for a Questionnaire) last held focus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FocusedIntervention {
+    Approval(ApprovalId),
+    Questionnaire(QuestionnaireId, usize),
 }
 
 /// Draws the Approval panel standing in the composer's place for the open Session.
@@ -182,7 +185,7 @@ pub(crate) fn view(window: &Window, styles: &Styles) -> El {
         .control_size(ControlSize::Small)
         .disabled(panel_state.awaits_confirmation())
         .label_with(button_label_with_key("Dismiss", esc_label))
-        .on_press(Window::dismiss_approval)
+        .on_press(Window::dismiss_intervention)
         .build(k)
         .key(APPROVAL_DISMISS_KEY)
         .preserve_focus_on_press(true);
@@ -448,29 +451,32 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Polled at the start of every frame: presents any undismissed pending Approval when unblocked, times a
-/// self-presented Approval's arming guard on Rune's frame clock, and keeps Rune's focus in step with whether an
-/// Approval stands over the composer.
+/// Polled at the start of every frame: presents any undismissed pending Intervention (Approval or Questionnaire) when
+/// unblocked, times a self-presented Intervention's arming guard on Rune's frame clock, keeps the Questionnaire input
+/// synchronized with its model draft, and keeps Rune's focus in step with whether an Intervention stands over the
+/// composer.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
     if !window.approval_presentation_blocked()
-        && window.model.open_approval().is_none()
-        && window.model.pending_approval_count() > 0
-        && window.present_approval_if_unblocked()
+        && !window.model.has_open_intervention()
+        && window.model.pending_intervention_count() > 0
+        && window.present_intervention_if_unblocked()
     {
         changed = true;
     }
 
+    window.sync_questionnaire_input();
+
     // Time the arming guard on Rune's frame clock so tests advance time deterministically via `rt.frame(dt)`.
     if window.model.intervention_armed_until().is_some()
-        && let Some(approval_id) = window.model.approval_panel().id()
+        && let Some(intervention) = window.model.open_intervention()
     {
-        let seen_at = match window.approval_arming {
-            Some(arming) if arming.approval_id == approval_id => arming.seen_at,
+        let seen_at = match window.intervention_arming {
+            Some(arming) if arming.intervention == intervention => arming.seen_at,
             _ => {
-                window.approval_arming = Some(ApprovalArming {
-                    approval_id,
+                window.intervention_arming = Some(InterventionArming {
+                    intervention,
                     seen_at: clock,
                 });
                 clock
@@ -481,27 +487,37 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         if left > 0.0 {
             tx.wake_after(Duration::from_secs_f64(left));
         } else {
-            window.approval_arming = None;
+            window.intervention_arming = None;
             window.model.finish_intervention_arming();
             changed = true;
         }
-    } else if window.approval_arming.take().is_some() {
+    } else if window.intervention_arming.take().is_some() {
         changed = true;
     }
 
-    // Keep focus on the Approval panel while it stands (unless the reconnect overlay, Diff Sheet, or a picker dialog
-    // is open on top of it), and return focus to the composer when the Approval leaves unless the reader is already
-    // navigating queued Prompt cards.
+    // Keep focus on the standing Intervention panel while it stands (unless the reconnect overlay, Diff Sheet, or a
+    // picker dialog is open on top of it), and return focus to the composer when it leaves unless the reader is
+    // already navigating queued Prompt cards.
     let overlay_open = window.overlay_open();
     let shown = (!overlay_open)
-        .then(|| window.model.open_approval().and_then(approval_id_of))
+        .then(|| match window.model.open_intervention()? {
+            InterventionId::Approval(id) => Some(FocusedIntervention::Approval(id)),
+            InterventionId::Questionnaire(id) => {
+                let current = window
+                    .model
+                    .questionnaire_panel()
+                    .active_draft()
+                    .map_or(0, |draft| draft.current());
+                Some(FocusedIntervention::Questionnaire(id, current))
+            }
+        })
         .flatten();
-    if shown != window.approval_focused {
-        let was = window.approval_focused;
-        window.approval_focused = shown;
+    if shown != window.intervention_focused {
+        let was = window.intervention_focused;
+        window.intervention_focused = shown;
         if shown.is_some() {
             window.composer.focused = false;
-            tx.focus_when_shown(APPROVAL_PANEL_KEY, false);
+            window.focus_open_intervention(tx);
             changed = true;
         } else if was.is_some()
             && !overlay_open
@@ -528,7 +544,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 }
 
 impl Window {
-    /// Whether another surface holds the reader's input, preventing an arriving Approval from presenting itself
+    /// Whether another surface holds the reader's input, preventing an arriving Intervention from presenting itself
     /// and stealing focus.
     pub(crate) fn approval_presentation_blocked(&self) -> bool {
         !matches!(self.server, ServerStanding::Attached)
@@ -545,19 +561,45 @@ impl Window {
             )
     }
 
-    /// Whether the standing Approval is still inside its self-presentation guard.
-    pub(crate) fn approval_is_arming(&self) -> bool {
-        self.approval_arming.is_some() || self.model.intervention_armed_until().is_some()
+    /// Whether the standing Intervention (Approval or Questionnaire) is still inside its self-presentation guard.
+    pub(crate) fn intervention_is_arming(&self) -> bool {
+        self.intervention_arming.is_some() || self.model.intervention_armed_until().is_some()
     }
 
-    /// Presents the open Session's oldest undismissed pending Approval when nothing else holds input, requesting
-    /// its gated File Change's proposed diff if needed. Returns `true` if an Approval opened.
-    pub(crate) fn present_approval_if_unblocked(&mut self) -> bool {
-        let was_open = self.model.open_approval().is_some();
+    /// Alias used by the Approval panel.
+    pub(crate) fn approval_is_arming(&self) -> bool {
+        self.intervention_is_arming()
+    }
+
+    /// Moves Rune's focus onto whichever Intervention panel is currently open: the Approval group, a freeform-only
+    /// Question's text input, or the Questionnaire group.
+    pub(crate) fn focus_open_intervention(&mut self, tx: &mut Tx) {
+        if self.model.open_approval().is_some() {
+            self.questionnaire_input.focused = false;
+            tx.focus_when_shown(APPROVAL_PANEL_KEY, false);
+        } else if self.model.open_questionnaire().is_some() {
+            self.sync_questionnaire_input();
+            let freeform_only = self
+                .current_questionnaire_question()
+                .is_some_and(|q| q.choices.is_empty() && q.freeform);
+            if freeform_only {
+                self.questionnaire_input.focused = true;
+                tx.focus_when_shown(crate::questionnaire::QUESTIONNAIRE_FREEFORM_KEY, false);
+            } else {
+                self.questionnaire_input.focused = false;
+                tx.focus_when_shown(crate::questionnaire::QUESTIONNAIRE_PANEL_KEY, false);
+            }
+        }
+    }
+
+    /// Presents the open Session's oldest undismissed pending Intervention when nothing else holds input, requesting
+    /// a gated File Change's proposed diff if an Approval opened. Returns `true` if an Intervention opened.
+    pub(crate) fn present_intervention_if_unblocked(&mut self) -> bool {
+        let was_open = self.model.has_open_intervention();
         let blocked = self.approval_presentation_blocked();
         let diff_req = self
             .model
-            .present_approval(blocked, std::time::Instant::now());
+            .present_intervention(blocked, std::time::Instant::now());
         if let Some(request) = diff_req {
             self.reply(vec![crate::run::Ask::Runtime(
                 shaman_client_runtime::RuntimeRequest::ReadFileChangeDiffs {
@@ -567,9 +609,10 @@ impl Window {
                 },
             )]);
         }
-        let now_open = self.model.open_approval().is_some();
+        let now_open = self.model.has_open_intervention();
         if now_open {
             self.sync_diffs();
+            self.sync_questionnaire_input();
         }
         !was_open && now_open
     }
@@ -580,17 +623,18 @@ impl Window {
         if self.overlay_open() {
             return false;
         }
-        if self.model.pending_approval_count() == 0 {
+        if self.model.pending_intervention_count() == 0 {
             return false;
         }
-        self.approval_arming = None;
+        self.intervention_arming = None;
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenIntervention));
         self.sync_diffs();
+        self.sync_questionnaire_input();
         self.reply(owed::owed(applied));
-        if self.model.open_approval().is_some() {
-            // Force focus onto the Approval panel on the next poll even when the same Approval was already
+        if self.model.has_open_intervention() {
+            // Force focus onto the Intervention panel on the next poll even when the same Intervention was already
             // standing while focus had moved elsewhere (e.g. Sidebar search or Aside).
-            self.approval_focused = None;
+            self.intervention_focused = None;
             self.sidebar.search.focused = false;
             self.leave_aside();
             self.model.close_subagent_picker();
@@ -605,23 +649,25 @@ impl Window {
         if self.refuse_open_session_if_unreachable() {
             return;
         }
-        self.approval_arming = None;
+        self.intervention_arming = None;
         let applied = self.apply(ClientEvent::Reader(ReaderAct::OpenApproval(id)));
         self.sync_diffs();
+        self.sync_questionnaire_input();
         self.reply(owed::owed(applied));
         if self.model.open_approval().is_some() {
-            self.approval_focused = None;
+            self.intervention_focused = None;
             self.sidebar.search.focused = false;
             self.leave_aside();
             self.model.close_subagent_picker();
         }
     }
 
-    /// Dismisses the standing Approval (Esc), leaving its way back on the composer line.
-    pub(crate) fn dismiss_approval(&mut self) {
-        self.approval_arming = None;
-        let applied = self.apply(ClientEvent::Reader(ReaderAct::DismissApproval));
+    /// Dismisses the standing Intervention (Esc), leaving its way back on the composer line.
+    pub(crate) fn dismiss_intervention(&mut self) {
+        self.intervention_arming = None;
+        let applied = self.apply(ClientEvent::Reader(ReaderAct::DismissIntervention));
         self.sync_diffs();
+        self.sync_questionnaire_input();
         self.reply(owed::owed(applied));
     }
 

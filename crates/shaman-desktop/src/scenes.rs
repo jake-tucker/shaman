@@ -406,7 +406,7 @@ pub(crate) const SCENES: &[Scene] = &[
             Some("Widen the session content column to 760 points"),
         );
         fixtures::open(w, snapshot);
-        w.present_approval_if_unblocked();
+        w.present_intervention_if_unblocked();
         fixtures::deliver_edit_diff(w, edit_id, "src/transcript.rs");
     }),
     // A File Change Approval naming no gated row: shows its paths alone.
@@ -429,7 +429,7 @@ pub(crate) const SCENES: &[Scene] = &[
             Some("Update approval and composer layout"),
         );
         fixtures::open(w, snapshot);
-        w.present_approval_if_unblocked();
+        w.present_intervention_if_unblocked();
     }),
     // A Command Approval standing in the composer's place, showing command, directory, actions, and reason.
     ("approval-command", |w| {
@@ -453,7 +453,7 @@ pub(crate) const SCENES: &[Scene] = &[
             Some("Run desktop tests after editing approval panel"),
         );
         fixtures::open(w, snapshot);
-        w.present_approval_if_unblocked();
+        w.present_intervention_if_unblocked();
     }),
     // A dismissed Approval: the composer is back in place, with the way back on the composer line.
     ("approval-dismissed", |w| {
@@ -471,8 +471,88 @@ pub(crate) const SCENES: &[Scene] = &[
             Some("Fetch release metadata"),
         );
         fixtures::open(w, snapshot);
-        w.present_approval_if_unblocked();
-        w.dismiss_approval();
+        w.present_intervention_if_unblocked();
+        w.dismiss_intervention();
+    }),
+    // A multi-Question Questionnaire standing in the composer's place, one Question at a time.
+    ("questionnaire", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        fixtures::pending_questionnaire(
+            &mut snapshot,
+            working,
+            vec![
+                shaman_protocol::Question {
+                    id: "env".to_owned(),
+                    title: Some("Deployment target".to_owned()),
+                    text: "Which environment should I deploy this build to?".to_owned(),
+                    choices: vec![
+                        shaman_protocol::QuestionChoice {
+                            id: "staging".to_owned(),
+                            label: "Staging".to_owned(),
+                            description: Some("Shared preview environment".to_owned()),
+                            recommended: true,
+                        },
+                        shaman_protocol::QuestionChoice {
+                            id: "prod".to_owned(),
+                            label: "Production".to_owned(),
+                            description: Some("Live customer-facing cluster".to_owned()),
+                            recommended: false,
+                        },
+                    ],
+                    multiple: false,
+                    freeform: true,
+                    combine_freeform: false,
+                    secret: false,
+                    required: false,
+                },
+                shaman_protocol::Question {
+                    id: "token".to_owned(),
+                    title: Some("Credentials".to_owned()),
+                    text: "Enter the deploy token".to_owned(),
+                    choices: Vec::new(),
+                    multiple: false,
+                    freeform: true,
+                    combine_freeform: false,
+                    secret: true,
+                    required: true,
+                },
+            ],
+        );
+        fixtures::open(w, snapshot);
+        w.present_intervention_if_unblocked();
+    }),
+    // A dismissed Questionnaire: the composer is back in place, with the way back on the composer line.
+    ("questionnaire-dismissed", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let (working, _) = fixtures::still_working(&mut snapshot);
+        fixtures::pending_questionnaire(
+            &mut snapshot,
+            working,
+            vec![shaman_protocol::Question {
+                id: "env".to_owned(),
+                title: Some("Deployment target".to_owned()),
+                text: "Which environment should I deploy this build to?".to_owned(),
+                choices: vec![shaman_protocol::QuestionChoice {
+                    id: "staging".to_owned(),
+                    label: "Staging".to_owned(),
+                    description: None,
+                    recommended: true,
+                }],
+                multiple: false,
+                freeform: false,
+                combine_freeform: false,
+                secret: false,
+                required: true,
+            }],
+        );
+        fixtures::open(w, snapshot);
+        w.present_intervention_if_unblocked();
+        w.dismiss_intervention();
     }),
     // A Subagent's Session open: trail in the band, top-level filled in the Sidebar, Subagents Section highlighting
     // the open Subagent with a nested grandchild needing intervention, and the Subagent bar in place of the composer.
@@ -1842,7 +1922,7 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
                 SessionReference::new(Outlook::Local, tracer.id),
                 tree,
             );
-            window.present_approval_if_unblocked();
+            window.present_intervention_if_unblocked();
         }
         SubagentScenePose::TopLevelPicker => {
             let mut snapshot = fixtures::snapshot(&top, TITLES[0]);

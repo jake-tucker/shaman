@@ -232,11 +232,11 @@ impl Window {
         };
         let mut asks = self.take(tx, event);
         if !self.approval_presentation_blocked()
-            && self.model.open_approval().is_none()
-            && self.model.pending_approval_count() > 0
+            && !self.model.has_open_intervention()
+            && self.model.pending_intervention_count() > 0
             && let Some(request) = self
                 .model
-                .present_approval(false, std::time::Instant::now())
+                .present_intervention(false, std::time::Instant::now())
         {
             asks.push(Ask::Runtime(RuntimeRequest::ReadFileChangeDiffs {
                 session: request.session,
@@ -245,6 +245,7 @@ impl Window {
             }));
         }
         self.sync_diffs();
+        self.sync_questionnaire_input();
         self.sync_notices();
         self.collect_visible_picture_asks(&mut asks);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
@@ -538,7 +539,7 @@ impl Window {
         if applied.edited_prompt {
             self.hand_draft_over(crate::composer::Caret::End);
             if !self.overlay_open()
-                && self.model.open_approval().is_none()
+                && !self.model.has_open_intervention()
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
                 && !self.sidebar.search.focused
@@ -765,8 +766,9 @@ impl Window {
         self.cleanup_desktop_remote_origin(&left.origin);
         self.withdrawn_on_focus = None;
         self.leave_aside();
-        self.approval_focused = None;
-        self.approval_arming = None;
+        self.intervention_focused = None;
+        self.intervention_arming = None;
+        self.sync_questionnaire_input();
         self.armed = None;
         self.queue.focused = false;
         self.subagent_focus = crate::subagent::SubagentFocus::default();
@@ -1230,7 +1232,7 @@ impl Window {
         if replaced || self.model.drafts().text(&key) != self.composer.text {
             self.hand_draft_over(crate::composer::Caret::End);
             if self.model.diff_sheet().is_none()
-                && self.model.open_approval().is_none()
+                && !self.model.has_open_intervention()
                 && !self.reconnect_overlay_open()
                 && !self.model.is_subagent_session()
                 && !self.model.subagent_picker().is_open()

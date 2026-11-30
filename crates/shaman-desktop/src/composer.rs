@@ -119,6 +119,10 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
         stack = stack
             .child(line(window, kit))
             .child(crate::approval::view(window, styles));
+    } else if window.model.open_questionnaire().is_some() {
+        stack = stack
+            .child(line(window, kit))
+            .child(crate::questionnaire::view(window, styles));
     } else if window.model.subagent_bar().is_some() {
         if let Some(unreachable) = crate::unreachable::composer_banner(window, kit) {
             stack = stack.child(unreachable);
@@ -220,44 +224,78 @@ fn line(window: &Window, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    let pending_approvals = if window.model.open_approval().is_none() {
-        window.model.pending_approval_count()
-    } else {
-        0
-    };
-    if pending_approvals > 0 {
-        let prompt = way_back_text(pending_approvals, window.platform);
-        let label = way_back_label(pending_approvals, window.platform);
-        let way_back = kit
-            .interactive(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .px(6.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(kit.radius.sm)
-                    .child(crate::icons::glyph(
-                        shaman_icons::activity::APPROVAL,
-                        12.0,
-                        theme::role(kit, shaman_client_model::status::StatusRole::Warning),
-                    ))
-                    .child(
-                        text(prompt)
-                            .font(kit.ty.small_medium)
-                            .color(kit.c.text_base)
-                            .wrap()
-                            .min_w(0.0),
-                    ),
-            )
-            .key(APPROVAL_WAY_BACK_KEY)
-            .role("button")
-            .label(label)
-            .on_press(|window: &mut Window| {
-                window.open_or_cycle_intervention();
-            });
-        region = region.child(way_back);
+    if !window.model.has_open_intervention() {
+        let pending_approvals = window.model.pending_approval_count();
+        let pending_questionnaires = window.model.pending_questionnaire_count();
+        if pending_approvals > 0 {
+            let prompt = way_back_text(pending_approvals, window.platform);
+            let label = way_back_label(pending_approvals, window.platform);
+            let way_back = kit
+                .interactive(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(kit.radius.sm)
+                        .child(crate::icons::glyph(
+                            shaman_icons::activity::APPROVAL,
+                            12.0,
+                            theme::role(kit, shaman_client_model::status::StatusRole::Warning),
+                        ))
+                        .child(
+                            text(prompt)
+                                .font(kit.ty.small_medium)
+                                .color(kit.c.text_base)
+                                .wrap()
+                                .min_w(0.0),
+                        ),
+                )
+                .key(APPROVAL_WAY_BACK_KEY)
+                .role("button")
+                .label(label)
+                .on_press(|window: &mut Window| {
+                    window.open_or_cycle_intervention();
+                });
+            region = region.child(way_back);
+        } else if pending_questionnaires > 0 {
+            let prompt =
+                crate::questionnaire::way_back_text(pending_questionnaires, window.platform);
+            let label =
+                crate::questionnaire::way_back_label(pending_questionnaires, window.platform);
+            let way_back = kit
+                .interactive(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(kit.radius.sm)
+                        .child(crate::icons::glyph(
+                            shaman_icons::activity::QUESTIONNAIRE,
+                            12.0,
+                            theme::role(kit, shaman_client_model::status::StatusRole::Warning),
+                        ))
+                        .child(
+                            text(prompt)
+                                .font(kit.ty.small_medium)
+                                .color(kit.c.text_base)
+                                .wrap()
+                                .min_w(0.0),
+                        ),
+                )
+                .key(crate::questionnaire::QUESTIONNAIRE_WAY_BACK_KEY)
+                .role("button")
+                .label(label)
+                .on_press(|window: &mut Window| {
+                    window.open_or_cycle_intervention();
+                });
+            region = region.child(way_back);
+        }
     }
     region
 }

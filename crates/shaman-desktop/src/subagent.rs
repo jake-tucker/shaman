@@ -626,7 +626,7 @@ fn handle_picker_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     let mut changed = false;
     let attached = matches!(window.server, ServerStanding::Attached);
-    let overlay_open = window.overlay_open() || window.model.open_approval().is_some();
+    let overlay_open = window.overlay_open() || window.model.has_open_intervention();
 
     let picker_open = attached && !overlay_open && window.model.subagent_picker().is_open();
     if picker_open != window.subagent_focus.picker_was_open {
@@ -730,9 +730,9 @@ impl Window {
         if self.reconnect_overlay_open() {
             return;
         }
-        if self.model.open_approval().is_some() {
+        if self.model.has_open_intervention() {
             self.composer.focused = false;
-            tx.focus_when_shown(crate::approval::APPROVAL_PANEL_KEY, false);
+            self.focus_open_intervention(tx);
         } else if self.model.subagent_bar().is_some() {
             self.composer.focused = false;
             tx.focus_when_shown(SUBAGENT_BAR_KEY, false);

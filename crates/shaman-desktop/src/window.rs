@@ -97,10 +97,18 @@ pub(crate) struct Window {
     pub(crate) armed: Option<crate::composer::Armed>,
     /// Hover and focus state for the open Session's queued Prompt cards.
     pub(crate) queue: crate::composer::QueueView,
-    /// A self-presented Approval's arming guard, timed on the frame clock.
-    pub(crate) approval_arming: Option<crate::approval::ApprovalArming>,
-    /// The Approval that last held focus, so focus moves cleanly into the Approval panel and back to the composer.
-    pub(crate) approval_focused: Option<shaman_protocol::ApprovalId>,
+    /// A self-presented Intervention's arming guard, timed on the frame clock.
+    pub(crate) intervention_arming: Option<crate::approval::InterventionArming>,
+    /// The Intervention (and Question index) that last held focus, so focus moves cleanly into the panel and back.
+    pub(crate) intervention_focused: Option<crate::approval::FocusedIntervention>,
+    /// The freeform text editor for the currently shown Question, mirrored from the model's staged draft.
+    pub(crate) questionnaire_input: TextEdit,
+    /// Which Session, Questionnaire, and Question index `questionnaire_input` currently represents.
+    pub(crate) questionnaire_input_for: Option<(
+        shaman_protocol::SessionReference,
+        shaman_protocol::QuestionnaireId,
+        usize,
+    )>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
@@ -228,8 +236,10 @@ impl Window {
             composing: None,
             armed: None,
             queue: crate::composer::QueueView::default(),
-            approval_arming: None,
-            approval_focused: None,
+            intervention_arming: None,
+            intervention_focused: None,
+            questionnaire_input: TextEdit::default(),
+            questionnaire_input_for: None,
             sidebar: sessions::Sidebar::default(),
             pickers: crate::pickers::Pickers::default(),
             dialogs: crate::dialogs::SessionDialogs::default(),
@@ -534,7 +544,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
             window.queue.focused = false;
             window.composer.focused = false;
             window.sidebar.search.focused = false;
-            tx.focus_when_shown(crate::approval::APPROVAL_PANEL_KEY, false);
+            window.focus_open_intervention(tx);
             changed = true;
         }
         KeySurface::SubagentBar => {

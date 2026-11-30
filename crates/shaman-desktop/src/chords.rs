@@ -262,6 +262,24 @@ impl Window {
             }
             return true;
         }
+        // A Questionnaire holding the keys takes ⌘O / Ctrl+O (omit Question) before "Switch workspace",
+        // and ⌘D / Ctrl+D (decline Questionnaire), even when its input field holds focus (spec E10).
+        if self.model.key_surface() == KeySurface::Intervention
+            && self.model.open_questionnaire().is_some()
+        {
+            if matches(self.platform, ev, Chord::primary('o')) {
+                if !self.intervention_is_arming() {
+                    self.omit_questionnaire_question();
+                }
+                return true;
+            }
+            if matches(self.platform, ev, Chord::primary('d')) {
+                if !self.intervention_is_arming() {
+                    self.decline_questionnaire();
+                }
+                return true;
+            }
+        }
         pressed(self.platform, ev).is_some_and(|id| self.run_command(id, tx))
     }
 
@@ -319,7 +337,7 @@ impl Window {
             }
             KeySurface::NoticeStrip => true,
             KeySurface::Intervention => {
-                self.dismiss_approval();
+                self.dismiss_intervention();
                 self.focus_main_foot(tx);
                 true
             }

@@ -705,14 +705,14 @@ impl Window {
                 self.synced_surface = Some(self.model.key_surface());
                 tx.focus_when_shown(crate::composer::queue::QUEUED_PROMPTS_KEY, true);
             }
-            KeySurface::Intervention if self.model.open_approval().is_some() => {
+            KeySurface::Intervention if self.model.has_open_intervention() => {
                 self.aside_focused = false;
                 self.queue.focused = false;
                 self.composer.focused = false;
                 self.sidebar.search.focused = false;
-                self.approval_focused = None;
+                self.intervention_focused = None;
                 self.synced_surface = Some(self.model.key_surface());
-                tx.focus_when_shown(crate::approval::APPROVAL_PANEL_KEY, false);
+                self.focus_open_intervention(tx);
             }
             KeySurface::NoticeStrip if self.notices.current().is_some() => {
                 self.set_model_focus(FocusedSurface::NoticeStrip);

@@ -367,7 +367,7 @@ fn pending_intervention_leaves_composer_place_and_retakes_it_when_remote_answers
                 Some("Fetch metadata"),
             );
             fixtures::open(w, snapshot);
-            w.present_approval_if_unblocked();
+            w.present_intervention_if_unblocked();
         }
     });
     settle(&mut rt);

@@ -180,7 +180,7 @@ impl Window {
         self.restart.dialog = None;
         self.synced_surface = None;
         if self.model.diff_sheet().is_none()
-            && self.model.open_approval().is_none()
+            && !self.model.has_open_intervention()
             && !self.has_picker_open()
             && !self.model.is_subagent_session()
             && !self.model.subagent_picker().is_open()

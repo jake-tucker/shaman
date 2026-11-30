@@ -841,6 +841,27 @@ pub(crate) fn pending_approval(
     (id, activity_id)
 }
 
+/// Appends a pending Questionnaire to `snapshot` under `turn_id` and returns its Questionnaire and Activity IDs.
+pub(crate) fn pending_questionnaire(
+    snapshot: &mut SessionSnapshot,
+    turn_id: TurnId,
+    questions: Vec<shaman_protocol::Question>,
+) -> (shaman_protocol::QuestionnaireId, ActivityId) {
+    let id = shaman_protocol::QuestionnaireId::new();
+    let activity = Activity::Questionnaire {
+        id: ActivityId::new(),
+        turn_id,
+        questionnaire: shaman_protocol::Questionnaire { id, questions },
+        outcome: shaman_protocol::QuestionnaireOutcome::Pending,
+        answer: None,
+        author: None,
+        asked_at: Some(SessionTimestamp(2_000)),
+        settled_at: None,
+    };
+    let activity_id = act(snapshot, activity);
+    (id, activity_id)
+}
+
 /// A Subagent's Session spawned by `parent`, configured with `provider` and
 /// optional confirmed `model`.
 pub(crate) fn subagent_session(parent: SessionId, provider: &str, model: Option<&str>) -> Session {

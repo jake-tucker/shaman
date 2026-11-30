@@ -16,6 +16,7 @@ use crate::{
     events::ManagedEvent,
     keys::{KeySurface, Moment},
     questionnaire,
+    transcript::{FoldStep, Opening},
 };
 
 fn workspace() -> PathBuf {
@@ -823,6 +824,11 @@ fn transcript_row_text_and_opening_respect_secrets_and_outcomes() {
         questionnaire::transcript_row_text(&answered_single),
         "Which environment? · Staging"
     );
+    assert_eq!(
+        Opening::of(&answered_single, FoldStep::Expanded),
+        Opening::QuestionnaireDetail
+    );
+    assert!(Opening::disclosure(&answered_single, FoldStep::Folded).is_some());
 
     // Secret Question never exposes plaintext in transcript row or detail entries.
     let q_secret = freeform_question("api_key", "Enter API token", true, true);

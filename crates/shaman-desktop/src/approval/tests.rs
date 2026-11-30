@@ -895,7 +895,7 @@ fn approval_does_not_steal_focus_while_a_picker_dialog_is_open() {
     rt.frame(0.0);
     assert!(find(&rt, APPROVAL_PANEL_KEY).is_some());
     assert!(!rt.state.composer.focused);
-    assert!(rt.state.approval_focused.is_some());
+    assert!(rt.state.intervention_focused.is_some());
 
     // Opening a picker over a standing Approval suspends Approval focus without returning focus to the composer.
     rt.update(|window, _| window.open_workspace_picker());
@@ -903,12 +903,12 @@ fn approval_does_not_steal_focus_while_a_picker_dialog_is_open() {
     assert!(rt.state.model.workspace_picker().is_open());
     assert!(rt.state.pickers.workspace_search.focused);
     assert!(!rt.state.composer.focused);
-    assert!(rt.state.approval_focused.is_none());
+    assert!(rt.state.intervention_focused.is_none());
 
     // Closing the picker returns focus to the standing Approval, not the composer.
     rt.update(|window, _| window.close_pickers_and_focus_composer());
     rt.frame(0.0);
-    assert!(rt.state.approval_focused.is_some());
+    assert!(rt.state.intervention_focused.is_some());
     assert!(!rt.state.composer.focused);
 }
 

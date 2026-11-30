@@ -51,6 +51,7 @@ mod palette;
 mod pickers;
 mod pictures;
 mod platform;
+mod questionnaire;
 mod reconnect;
 mod restart;
 #[doc(hidden)]

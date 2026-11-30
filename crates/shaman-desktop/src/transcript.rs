@@ -992,6 +992,15 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
                 c.icon_muted
             }
         }
+        Activity::Questionnaire { outcome, .. } => {
+            if outcome.is_live() {
+                theme::role(k, StatusRole::Warning)
+            } else if *outcome == shaman_protocol::QuestionnaireOutcome::DeliveryUncertain {
+                theme::role(k, StatusRole::Error)
+            } else {
+                c.icon_muted
+            }
+        }
         _ => match WorkStanding::of_activity(activity) {
             None | Some(WorkStanding::Done) => c.icon_muted,
             Some(standing) => mark(standing, k).1,
@@ -1181,12 +1190,29 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
         }
         _ => None,
     };
+    let pending_questionnaire_id = match activity {
+        Activity::Questionnaire { questionnaire, .. }
+            if model.open().snapshot().is_some_and(|s| {
+                shaman_client_model::questionnaire::is_answerable_in(s, questionnaire.id)
+            }) =>
+        {
+            Some(questionnaire.id)
+        }
+        _ => None,
+    };
     let line_button = if let Some(approval_id) = pending_approval_id {
         k.interactive(line)
             .role("button")
             .label(spoken.join(", "))
             .on_press(move |window: &mut Window| {
                 window.open_specific_approval(approval_id);
+            })
+    } else if let Some(questionnaire_id) = pending_questionnaire_id {
+        k.interactive(line)
+            .role("button")
+            .label(spoken.join(", "))
+            .on_press(move |window: &mut Window| {
+                window.open_specific_questionnaire(questionnaire_id);
             })
     } else {
         k.interactive(line)
@@ -1370,6 +1396,63 @@ fn opened(
                     text(shaman_client_model::approval::APPROVAL_DETAIL_TRUNCATED)
                         .font(k.ty.small)
                         .color(c.text_faint),
+                );
+            }
+            opened.child(detail_block)
+        }
+        Opening::QuestionnaireDetail => {
+            let Activity::Questionnaire {
+                questionnaire,
+                outcome,
+                answer,
+                author,
+                ..
+            } = activity
+            else {
+                return None;
+            };
+            let mut detail_block = block().gap(6.0);
+            if let Some(author) = author {
+                detail_block = detail_block.child(
+                    text(shaman_client_model::questionnaire::author_text(
+                        *outcome, author,
+                    ))
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap()
+                    .min_w(0.0),
+                );
+            }
+            let entries =
+                shaman_client_model::questionnaire::detail_entries(questionnaire, answer.as_ref());
+            let numbered = entries.len() > 1;
+            for (index, (asked, answered)) in entries.into_iter().enumerate() {
+                let heading = if numbered {
+                    format!("{}. {asked}", index + 1)
+                } else {
+                    asked
+                };
+                detail_block = detail_block.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(heading)
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .selectable(true)
+                                .wrap()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(answered)
+                                .font(k.ty.mono)
+                                .color(c.text_muted)
+                                .selectable(true)
+                                .wrap()
+                                .min_w(0.0),
+                        ),
                 );
             }
             opened.child(detail_block)
@@ -1588,6 +1671,9 @@ fn activity_line_named(
         }
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
         Activity::Approval { .. } => crate::approval::transcript_row_text(activity, workspace),
+        Activity::Questionnaire { .. } => {
+            crate::questionnaire::transcript_row_text(activity, workspace)
+        }
         Activity::Reroute { reroute, .. } => reroute.sentence(provider_name, |model| {
             picker
                 .map(|picker| picker.actual_model_display_name(&reroute.provider, model))

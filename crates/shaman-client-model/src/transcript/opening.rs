@@ -55,6 +55,8 @@ pub enum Opening<'a> {
     FileChangeDiff,
     /// An Approval row opened in place onto the details of what was asked.
     ApprovalDetail,
+    /// A Questionnaire row opened in place onto its Questions and Answers.
+    QuestionnaireDetail,
 }
 
 impl<'a> Opening<'a> {
@@ -107,6 +109,9 @@ impl<'a> Opening<'a> {
                 Self::FileChangeDiff
             }
             Activity::Approval { .. } if step == FoldStep::Expanded => Self::ApprovalDetail,
+            Activity::Questionnaire { .. } if step == FoldStep::Expanded => {
+                Self::QuestionnaireDetail
+            }
             _ => Self::Shut,
         }
     }
@@ -151,7 +156,7 @@ impl<'a> Opening<'a> {
                 })
             }
             Activity::FileChange { .. } if activity_can_open_diff(activity) => Some(at_once),
-            Activity::Approval { .. } => Some(at_once),
+            Activity::Approval { .. } | Activity::Questionnaire { .. } => Some(at_once),
             _ => None,
         }
     }

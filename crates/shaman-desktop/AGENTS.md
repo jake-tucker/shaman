@@ -88,7 +88,8 @@ Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`,
 (`sidebar-card`), a row's menu (`sidebar-menu`, `sidebar-menu-working`, `sidebar-menu-unreadable`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
 `queued-prompts-refused-steer`), Approval states (`approval-file-change`,
-`approval-paths-only`, `approval-command`, `approval-dismissed`), reconnect and notice strip states
+`approval-paths-only`, `approval-command`, `approval-dismissed`), Questionnaire states (`questionnaire`,
+`questionnaire-dismissed`), reconnect and notice strip states
 (`reconnecting`, `reconnecting-failed`, `reconnecting-over-sheet`, `notice-strip`,
 `notice-strip-not-onboarded`, `notice-strip-action`, `notice-strip-shell-fallback`,
 `notice-strip-shell-failed`, `notice-strip-pairing-ended`, `notice-strip-remote-incompatible`, `starting-reading-environment`, `restart-confirm`,
