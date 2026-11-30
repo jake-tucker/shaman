@@ -842,16 +842,23 @@ fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Pa
         items = items.child(item);
     }
 
+    side_list_shell("Turn activities", items, k)
+}
+
+/// The shared listbox container for the Diff Sheet's side list (either a Turn's
+/// activities or a file's history): autofocuses on open and steps selection on
+/// ArrowUp/ArrowDown (and Ctrl+N/Ctrl+P on macOS).
+fn side_list_shell(label: &'static str, items: El, k: &Kit) -> El {
     col()
         .key(DIFF_SHEET_LIST_KEY)
         .role("listbox")
-        .label("Turn activities")
+        .label(label)
         .focusable(true)
         .autofocus()
         .w(SIDE_LIST_WIDTH)
         .h_full()
         .min_h(0.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
         .scroll(ScrollSpec::default())
         .on_key(|window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
             let Some(step) = list_step(window.platform, event) else {
@@ -941,28 +948,7 @@ fn file_history_side_list_view(
         items = items.child(option);
     }
 
-    col()
-        .key(DIFF_SHEET_LIST_KEY)
-        .role("listbox")
-        .label("File history")
-        .focusable(true)
-        .autofocus()
-        .w(SIDE_LIST_WIDTH)
-        .h_full()
-        .min_h(0.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
-        .scroll(ScrollSpec::default())
-        .on_key(|window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
-            let Some(step) = list_step(window.platform, event) else {
-                return false;
-            };
-            window.step_diff_sheet(step.delta() as i32);
-            if let Some(sheet) = window.model.diff_sheet() {
-                tx.scroll_into_view_in(DIFF_SHEET_LIST_KEY, side_item_key(sheet.selected));
-            }
-            true
-        })
-        .child(items)
+    side_list_shell("File history", items, k)
 }
 
 /// The content pane on the right of the Diff Sheet, returning the element and whether it holds a live

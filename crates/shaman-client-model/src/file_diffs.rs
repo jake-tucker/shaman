@@ -603,36 +603,17 @@ impl FileDiffStore {
         if !summary_has_kept(summary) {
             return FileChangeDiffReading::Ready(slots_for(changes, summary, &[]));
         }
-        match self.entries.get(id).map(|entry| &entry.state) {
-            Some(DiffState::Loaded(diffs)) => {
-                if diffs.revision == 0 && diffs.files.is_empty() {
-                    if summary_has_too_large(summary) {
-                        FileChangeDiffReading::Ready(slots_for(changes, summary, &[]))
-                    } else {
-                        FileChangeDiffReading::NoDiff
-                    }
-                } else if diffs.revision == summary.revision {
-                    FileChangeDiffReading::Ready(slots_for(changes, summary, &diffs.files))
+        self.reading_from_state(*id, summary.revision, unreachable_remote, |diffs| {
+            if diffs.revision == 0 && diffs.files.is_empty() {
+                if summary_has_too_large(summary) {
+                    FileChangeDiffReading::Ready(slots_for(changes, summary, &[]))
                 } else {
-                    waiting_or_loading(unreachable_remote)
+                    FileChangeDiffReading::NoDiff
                 }
+            } else {
+                FileChangeDiffReading::Ready(slots_for(changes, summary, &diffs.files))
             }
-            Some(DiffState::Failed { revision }) if *revision == summary.revision => {
-                if let Some(remote) = unreachable_remote {
-                    FileChangeDiffReading::Unreachable { remote }
-                } else {
-                    FileChangeDiffReading::Failed
-                }
-            }
-            Some(DiffState::WaitingForRemote { remote, .. }) => {
-                FileChangeDiffReading::Unreachable {
-                    remote: remote.as_str(),
-                }
-            }
-            Some(DiffState::Loading { .. } | DiffState::Failed { .. }) | None => {
-                waiting_or_loading(unreachable_remote)
-            }
-        }
+        })
     }
 
     /// What a view draws in the Diff Sheet for one specific file (`target_path`)
@@ -671,7 +652,14 @@ impl FileDiffStore {
         };
         let file_summary = summary
             .file(target_path)
-            .or_else(|| change_path(change).and_then(|path| summary.file(path)));
+            .or_else(|| change_path(change).and_then(|path| summary.file(path)))
+            .or_else(|| match change {
+                FileChange::Update {
+                    moved_to: Some(dest),
+                    ..
+                } => summary.file(dest),
+                _ => None,
+            });
         let Some(file_summary) = file_summary else {
             return FileChangeDiffReading::NoDiff;
         };
@@ -684,25 +672,37 @@ impl FileDiffStore {
         if !file_summary.is_kept() {
             return FileChangeDiffReading::NoDiff;
         }
-        match self.entries.get(id).map(|entry| &entry.state) {
+        self.reading_from_state(*id, summary.revision, unreachable_remote, |diffs| {
+            if diffs.revision == 0 && diffs.files.is_empty() {
+                FileChangeDiffReading::NoDiff
+            } else if let Some(diff) = diffs.files.iter().find(|d| d.path == file_summary.path()) {
+                FileChangeDiffReading::Ready(vec![FileDiffSlot::Kept {
+                    change,
+                    summary: file_summary,
+                    patch: &diff.patch,
+                }])
+            } else {
+                FileChangeDiffReading::NoDiff
+            }
+        })
+    }
+
+    fn reading_from_state<'a>(
+        &'a self,
+        id: ActivityId,
+        revision: u32,
+        unreachable_remote: Option<&'a str>,
+        on_loaded: impl FnOnce(&'a FileChangeDiffs) -> FileChangeDiffReading<'a>,
+    ) -> FileChangeDiffReading<'a> {
+        match self.entries.get(&id).map(|entry| &entry.state) {
             Some(DiffState::Loaded(diffs)) => {
-                if diffs.revision == 0 && diffs.files.is_empty() {
-                    FileChangeDiffReading::NoDiff
-                } else if diffs.revision == summary.revision {
-                    if let Some(diff) = diffs.files.iter().find(|d| d.path == file_summary.path()) {
-                        FileChangeDiffReading::Ready(vec![FileDiffSlot::Kept {
-                            change,
-                            summary: file_summary,
-                            patch: &diff.patch,
-                        }])
-                    } else {
-                        FileChangeDiffReading::NoDiff
-                    }
+                if (diffs.revision == 0 && diffs.files.is_empty()) || diffs.revision == revision {
+                    on_loaded(diffs)
                 } else {
                     waiting_or_loading(unreachable_remote)
                 }
             }
-            Some(DiffState::Failed { revision }) if *revision == summary.revision => {
+            Some(DiffState::Failed { revision: failed }) if *failed == revision => {
                 if let Some(remote) = unreachable_remote {
                     FileChangeDiffReading::Unreachable { remote }
                 } else {

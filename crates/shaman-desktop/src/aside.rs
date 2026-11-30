@@ -151,6 +151,22 @@ pub(crate) fn aside_section_caps(
     }
 }
 
+/// Which of the Aside's two Sections a measurement or shell belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SectionKind {
+    Subagents,
+    Changes,
+}
+
+impl SectionKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Subagents => SECTIONS[0].0,
+            Self::Changes => SECTIONS[1].0,
+        }
+    }
+}
+
 /// What the window holds for the Aside's live duration ticks and measured
 /// Section heights.
 #[derive(Clone, Debug, Default)]
@@ -171,19 +187,17 @@ impl AsideState {
         Self::note(&mut self.layout.aside_h, height);
     }
 
-    fn note_header_height(&mut self, is_changes: bool, height: f32) {
-        if is_changes {
-            Self::note(&mut self.layout.changes_header_h, height);
-        } else {
-            Self::note(&mut self.layout.subagents_header_h, height);
+    fn note_header_height(&mut self, kind: SectionKind, height: f32) {
+        match kind {
+            SectionKind::Subagents => Self::note(&mut self.layout.subagents_header_h, height),
+            SectionKind::Changes => Self::note(&mut self.layout.changes_header_h, height),
         }
     }
 
-    fn note_body_height(&mut self, is_changes: bool, height: f32) {
-        if is_changes {
-            Self::note(&mut self.layout.changes_body_h, height);
-        } else {
-            Self::note(&mut self.layout.subagents_body_h, height);
+    fn note_body_height(&mut self, kind: SectionKind, height: f32) {
+        match kind {
+            SectionKind::Subagents => Self::note(&mut self.layout.subagents_body_h, height),
+            SectionKind::Changes => Self::note(&mut self.layout.changes_body_h, height),
         }
     }
 }
@@ -287,7 +301,7 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
 /// height by need, wrapped in a single focusable container whose keys walk
 /// every entry across both Sections as one list.
 pub(crate) fn view(window: &Window, kit: &Kit) -> El {
-    let [(subagents_key, default_name), (changes_key, changes_name)] = SECTIONS;
+    let [(_, default_name), (_, changes_name)] = SECTIONS;
     let layout = window.aside_state.layout;
     let outer_h = if layout.aside_h > 0.0 {
         layout.aside_h
@@ -307,12 +321,21 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     };
     let (cap_sub, cap_chg) = aside_section_caps(avail, need_sub, need_chg);
 
-    let (subagents_el, live) = subagents_section(window, subagents_key, default_name, cap_sub, kit);
+    let (subagents_el, live) = subagents_section(window, default_name, cap_sub, kit);
     let shown = window.panes.aside.is_open();
     window.aside_state.shows_live_work.set(live && shown);
-    let changes_el = changes_section(window, changes_key, changes_name, cap_chg, kit);
+    let changes_el = changes_section(window, changes_name, cap_chg, kit);
 
-    col()
+    let active_descendant = window
+        .aside_focused
+        .then(|| window.model.aside_focus().focused())
+        .flatten()
+        .map(|item| match item {
+            AsideItemKey::Session(reference) => entry_key(reference),
+            AsideItemKey::ChangedFile(path) => change_entry_key(path),
+        });
+
+    let mut container = col()
         .key("aside")
         // `SplitView` already gives `inspector-pane` the region landmark for F6; using `group` here avoids a
         // duplicate nested landmark that would trap Shift+F6 on the Aside.
@@ -341,25 +364,23 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         // Registers this list container as owning its keyboard so Tab visits it even with macOS Full Keyboard Access off.
         .on_key(|_: &mut Window, _, _| false)
         .child(subagents_el)
-        .child(changes_el)
+        .child(changes_el);
+    if let Some(active) = active_descendant {
+        container = container.active_descendant(active);
+    }
+    container
 }
 
 /// Draws the Changes Section for the open Session: the files its own made File
 /// Changes touched, most recently changed first.
-fn changes_section(
-    window: &Window,
-    key: &str,
-    name: &'static str,
-    cap: Option<f32>,
-    kit: &Kit,
-) -> El {
+fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
     let reading = window.model.changed_files();
     match reading {
         ChangesReading::AwaitingTranscript => {
-            section_shell(key, name, None, 0, el(), cap, true, kit)
+            section_shell(SectionKind::Changes, name, None, 0, el(), cap, kit)
         }
         ChangesReading::Ready(entries) if entries.is_empty() => {
-            empty_section(key, name, cap, true, kit)
+            empty_section(SectionKind::Changes, name, cap, kit)
         }
         ChangesReading::Ready(entries) => {
             let focused_key = window
@@ -372,7 +393,15 @@ fn changes_section(
                     focused_key == Some(&AsideItemKey::ChangedFile(entry.path.clone()));
                 list = list.child(changed_file_row(entry, is_focused, kit));
             }
-            section_shell(key, name, Some(entries.len()), 0, list, cap, true, kit)
+            section_shell(
+                SectionKind::Changes,
+                name,
+                Some(entries.len()),
+                0,
+                list,
+                cap,
+                kit,
+            )
         }
     }
 }
@@ -476,6 +505,7 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
             .key(key)
             .role("listitem")
             .label(entry.spoken())
+            .focus_selected(is_focused)
             .on_secondary_press(on_secondary)
     }
 }
@@ -484,7 +514,6 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
 /// Answers the built element and whether any entry ticks a live duration.
 fn subagents_section(
     window: &Window,
-    key: &str,
     default_name: &'static str,
     cap: Option<f32>,
     kit: &Kit,
@@ -499,19 +528,21 @@ fn subagents_section(
                 .title;
             return (
                 section_shell(
-                    key,
+                    SectionKind::Subagents,
                     default_name,
                     Some(0),
                     0,
                     stand_in_entry(title, kit),
                     cap,
-                    false,
                     kit,
                 ),
                 false,
             );
         }
-        return (empty_section(key, default_name, cap, false, kit), false);
+        return (
+            empty_section(SectionKind::Subagents, default_name, cap, kit),
+            false,
+        );
     }
 
     let open = window.model.open().route().expect("route checked above");
@@ -572,7 +603,15 @@ fn subagents_section(
             }
 
             (
-                section_shell(key, name, Some(count), working, list, cap, false, kit),
+                section_shell(
+                    SectionKind::Subagents,
+                    name,
+                    Some(count),
+                    working,
+                    list,
+                    cap,
+                    kit,
+                ),
                 any_live,
             )
         }
@@ -582,13 +621,12 @@ fn subagents_section(
             if let Some(title) = own_entry_title(window) {
                 return (
                     section_shell(
-                        key,
+                        SectionKind::Subagents,
                         default_name,
                         Some(0),
                         0,
                         stand_in_entry(title, kit),
                         cap,
-                        false,
                         kit,
                     ),
                     false,
@@ -603,7 +641,15 @@ fn subagents_section(
                 el()
             };
             (
-                section_shell(key, default_name, None, 0, body, cap, false, kit),
+                section_shell(
+                    SectionKind::Subagents,
+                    default_name,
+                    None,
+                    0,
+                    body,
+                    cap,
+                    kit,
+                ),
                 false,
             )
         }
@@ -614,12 +660,28 @@ fn subagents_section(
                 .color(c.danger.fg)
                 .wrap();
             (
-                section_shell(key, default_name, None, 0, body, cap, false, kit),
+                section_shell(
+                    SectionKind::Subagents,
+                    default_name,
+                    None,
+                    0,
+                    body,
+                    cap,
+                    kit,
+                ),
                 false,
             )
         }
         SubagentTreeStatus::Gone => (
-            section_shell(key, default_name, None, 0, el(), cap, false, kit),
+            section_shell(
+                SectionKind::Subagents,
+                default_name,
+                None,
+                0,
+                el(),
+                cap,
+                kit,
+            ),
             false,
         ),
     }
@@ -639,33 +701,27 @@ fn own_entry_title(window: &Window) -> Option<String> {
 }
 
 /// An empty Section saying `"None yet"`.
-fn empty_section(
-    key: &str,
-    name: &'static str,
-    cap: Option<f32>,
-    is_changes: bool,
-    kit: &Kit,
-) -> El {
+fn empty_section(kind: SectionKind, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
+    let key = kind.key();
     let body = text(NONE_YET)
         .key(format!("{key}-none"))
         .font(kit.ty.small)
         .color(kit.c.text_faint);
-    section_shell(key, name, Some(0), 0, body, cap, is_changes, kit)
+    section_shell(kind, name, Some(0), 0, body, cap, kit)
 }
 
 /// One Section frame: header (name, optional count, optional active count) over
 /// an independently scrolling `body`.
-#[allow(clippy::too_many_arguments)]
 fn section_shell(
-    key: &str,
+    kind: SectionKind,
     name: &'static str,
     count: Option<usize>,
     working: usize,
     body: El,
     cap: Option<f32>,
-    is_changes: bool,
     kit: &Kit,
 ) -> El {
+    let key = kind.key();
     let c = &kit.c;
     let label = match (count, working) {
         (Some(count), w) if w > 0 => format!("{name} {count} ({w} active)"),
@@ -680,7 +736,7 @@ fn section_shell(
         .role("heading")
         .label(label)
         .on_layout(move |window: &mut Window, rect| {
-            window.aside_state.note_header_height(is_changes, rect[3]);
+            window.aside_state.note_header_height(kind, rect[3]);
         })
         .child(
             text(name)
@@ -709,7 +765,7 @@ fn section_shell(
         .w_full()
         .min_w(0.0)
         .on_layout(move |window: &mut Window, rect| {
-            window.aside_state.note_body_height(is_changes, rect[3]);
+            window.aside_state.note_body_height(kind, rect[3]);
         })
         .child(body);
     let mut viewport = col()

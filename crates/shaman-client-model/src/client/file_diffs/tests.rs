@@ -1395,3 +1395,76 @@ fn reveal_activity_closes_diff_sheet_and_opens_hiding_turn_fold_and_group() {
         "Turn Fold and Work Group both opened to disclose edit_id"
     );
 }
+
+#[test]
+fn reading_for_file_resolves_rename_summary_keyed_under_moved_to() {
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let turn_id = TurnId::new();
+    let old_path = workspace().join("src").join("old.rs");
+    let new_path = workspace().join("src").join("new.rs");
+
+    let rename_id = ActivityId::new();
+    let rename = Activity::FileChange {
+        id: rename_id,
+        turn_id,
+        status: ActivityStatus::Completed,
+        changes: vec![FileChange::Update {
+            path: old_path.clone(),
+            moved_to: Some(new_path.clone()),
+        }],
+        diff_summary: Some(FileChangeDiffSummary {
+            revision: 1,
+            // Provider keyed the diff summary and patch under the destination path.
+            files: vec![FileDiffSummary::kept(new_path.clone(), 2, 1)],
+        }),
+    };
+    let mut snapshot = make_snapshot(vec![rename], turn_id);
+    snapshot.session.id = session_ref.session_id;
+    snapshot.turns[0].status = TurnStatus::Completed;
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session_ref.clone(),
+            now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: now(),
+        })
+        .unwrap();
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenFileDiffSheet(
+            new_path.clone(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::FileChangeDiffsRead {
+            session: session_ref,
+            activity_id: rename_id,
+            revision: 1,
+            result: Ok(FileChangeDiffs {
+                revision: 1,
+                files: vec![FileDiff {
+                    path: new_path.clone(),
+                    patch: "--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1 +1 @@\n-a\n+b\n".to_owned(),
+                }],
+            }),
+        })
+        .unwrap();
+
+    let activity = model.diff_sheet_selected().expect("selected rename");
+    // Querying by `path_in_activity` (old_path) must still find the summary & patch keyed under moved_to.
+    let reading = model.file_change_diff_reading_for_file(activity, &old_path);
+    assert!(
+        matches!(
+            reading,
+            FileChangeDiffReading::Ready(ref slots)
+                if matches!(slots.as_slice(), [FileDiffSlot::Kept { summary, .. }] if summary.path() == new_path.as_path())
+        ),
+        "expected Kept slot via moved_to fallback, got {reading:?}"
+    );
+}

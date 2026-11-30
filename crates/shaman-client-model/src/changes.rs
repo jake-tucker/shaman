@@ -464,6 +464,12 @@ mod tests {
         PathBuf::from("/work/shaman")
     }
 
+    /// Builds a POSIX path under `/work/shaman` without `Path::join`, so POSIX
+    /// fixture inputs never pick up Windows `\` separators on Windows hosts.
+    fn posix(rel: &str) -> PathBuf {
+        PathBuf::from(format!("/work/shaman/{rel}"))
+    }
+
     fn snap() -> SessionSnapshot {
         let mut s = fixtures::snapshot();
         s.session.execution_directory.path = ws();
@@ -524,7 +530,7 @@ mod tests {
         let kept = |p: &str| {
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join(p), 3, 1)],
+                files: vec![FileDiffSummary::kept(posix(p), 3, 1)],
             })
         };
         push_fc(
@@ -532,7 +538,7 @@ mod tests {
             turn,
             ActivityStatus::Active,
             vec![FileChange::Update {
-                path: ws().join("src/active.rs"),
+                path: posix("src/active.rs"),
                 moved_to: None,
             }],
             kept("src/active.rs"),
@@ -542,7 +548,7 @@ mod tests {
             turn,
             ActivityStatus::Failed,
             vec![FileChange::Update {
-                path: ws().join("src/failed.rs"),
+                path: posix("src/failed.rs"),
                 moved_to: None,
             }],
             kept("src/failed.rs"),
@@ -552,7 +558,7 @@ mod tests {
             turn,
             ActivityStatus::Interrupted,
             vec![FileChange::Update {
-                path: ws().join("src/stopped.rs"),
+                path: posix("src/stopped.rs"),
                 moved_to: None,
             }],
             kept("src/stopped.rs"),
@@ -562,7 +568,7 @@ mod tests {
             turn,
             ActivityStatus::Unknown,
             vec![FileChange::Update {
-                path: ws().join("src/unknown_status.rs"),
+                path: posix("src/unknown_status.rs"),
                 moved_to: None,
             }],
             kept("src/unknown_status.rs"),
@@ -579,7 +585,7 @@ mod tests {
             turn,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/kept.rs"),
+                path: posix("src/kept.rs"),
                 moved_to: None,
             }],
             kept("src/kept.rs"),
@@ -603,12 +609,12 @@ mod tests {
             t1,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/a.rs"),
+                path: posix("src/a.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/a.rs"), 1, 1)],
+                files: vec![FileDiffSummary::kept(posix("src/a.rs"), 1, 1)],
             }),
         );
         let b1 = push_fc(
@@ -616,7 +622,7 @@ mod tests {
             t1,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/b.rs"),
+                path: posix("src/b.rs"),
                 moved_to: None,
             }],
             None,
@@ -642,12 +648,12 @@ mod tests {
             t2,
             ActivityStatus::Active,
             vec![FileChange::Update {
-                path: ws().join("src/a.rs"),
+                path: posix("src/a.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/a.rs"), 1, 1)],
+                files: vec![FileDiffSummary::kept(posix("src/a.rs"), 1, 1)],
             }),
         );
         let while_active = derive_changed_files(&s, |_| false);
@@ -716,11 +722,11 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Add {
-                path: ws().join("src/created.rs"),
+                path: posix("src/created.rs"),
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/created.rs"), 10, 0)],
+                files: vec![FileDiffSummary::kept(posix("src/created.rs"), 10, 0)],
             }),
         );
         push_fc(
@@ -728,12 +734,12 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/created.rs"),
+                path: posix("src/created.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/created.rs"), 2, 1)],
+                files: vec![FileDiffSummary::kept(posix("src/created.rs"), 2, 1)],
             }),
         );
 
@@ -743,11 +749,11 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Add {
-                path: ws().join("src/ephemeral.rs"),
+                path: posix("src/ephemeral.rs"),
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/ephemeral.rs"), 5, 0)],
+                files: vec![FileDiffSummary::kept(posix("src/ephemeral.rs"), 5, 0)],
             }),
         );
         push_fc(
@@ -755,11 +761,11 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Delete {
-                path: ws().join("src/ephemeral.rs"),
+                path: posix("src/ephemeral.rs"),
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/ephemeral.rs"), 0, 5)],
+                files: vec![FileDiffSummary::kept(posix("src/ephemeral.rs"), 0, 5)],
             }),
         );
 
@@ -769,12 +775,12 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/old.rs"),
+                path: posix("src/old.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/old.rs"), 4, 2)],
+                files: vec![FileDiffSummary::kept(posix("src/old.rs"), 4, 2)],
             }),
         );
         let rename = push_fc(
@@ -782,12 +788,12 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/old.rs"),
-                moved_to: Some(ws().join("src/moved/new.rs")),
+                path: posix("src/old.rs"),
+                moved_to: Some(posix("src/moved/new.rs")),
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/old.rs"), 1, 0)],
+                files: vec![FileDiffSummary::kept(posix("src/old.rs"), 1, 0)],
             }),
         );
 
@@ -797,7 +803,7 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Delete {
-                path: ws().join("Cargo.toml"),
+                path: posix("Cargo.toml"),
             }],
             None,
         );
@@ -806,7 +812,7 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Add {
-                path: ws().join("Cargo.toml"),
+                path: posix("Cargo.toml"),
             }],
             None,
         );
@@ -836,10 +842,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(rename, "Renamed"), (edit_old, "Edited")]
         );
-        assert_eq!(renamed.history[0].path_in_activity, ws().join("src/old.rs"));
+        assert_eq!(renamed.history[0].path_in_activity, posix("src/old.rs"));
         assert_eq!(
             renamed.history[0].moved_to.as_deref(),
-            Some(ws().join("src/moved/new.rs").as_path())
+            Some(posix("src/moved/new.rs").as_path())
         );
 
         let ephemeral = files
@@ -917,13 +923,13 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/big.rs"),
+                path: posix("src/big.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
                 files: vec![FileDiffSummary::not_kept_because(
-                    ws().join("src/big.rs"),
+                    posix("src/big.rs"),
                     500,
                     10,
                     DiffNotKept::TooLarge,
@@ -935,12 +941,12 @@ mod tests {
             t,
             ActivityStatus::Completed,
             vec![FileChange::Update {
-                path: ws().join("src/old.rs"),
+                path: posix("src/old.rs"),
                 moved_to: None,
             }],
             Some(FileChangeDiffSummary {
                 revision: 1,
-                files: vec![FileDiffSummary::kept(ws().join("src/old.rs"), 2, 1)],
+                files: vec![FileDiffSummary::kept(posix("src/old.rs"), 2, 1)],
             }),
         );
 
@@ -950,5 +956,70 @@ mod tests {
         assert_eq!(big.latest_activity_id(), large_id);
         assert!(big.can_open, "TooLarge opens on 'Too large to show'");
         assert!(!old.can_open, "pre-route empty answer does not open");
+    }
+
+    #[test]
+    fn windows_workspace_derives_relative_directories_and_renames() {
+        let mut s = snap();
+        s.session.execution_directory.path = PathBuf::from(r"C:\work\shaman");
+        let t = add_turn(&mut s, TurnStatus::Completed, Some(1_000), Some(10_000));
+        push_fc(
+            &mut s,
+            t,
+            ActivityStatus::Completed,
+            vec![FileChange::Update {
+                path: PathBuf::from(r"C:\work\shaman\src\old.rs"),
+                moved_to: None,
+            }],
+            Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![FileDiffSummary::kept(
+                    PathBuf::from(r"C:\work\shaman\src\old.rs"),
+                    3,
+                    1,
+                )],
+            }),
+        );
+        push_fc(
+            &mut s,
+            t,
+            ActivityStatus::Completed,
+            vec![FileChange::Update {
+                path: PathBuf::from(r"C:\work\shaman\src\old.rs"),
+                moved_to: Some(PathBuf::from(r"C:\work\shaman\src\nested\new.rs")),
+            }],
+            Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![FileDiffSummary::kept(
+                    PathBuf::from(r"C:\work\shaman\src\nested\new.rs"),
+                    2,
+                    0,
+                )],
+            }),
+        );
+        push_fc(
+            &mut s,
+            t,
+            ActivityStatus::Completed,
+            vec![FileChange::Add {
+                path: PathBuf::from(r"C:\work\shaman\Cargo.toml"),
+            }],
+            None,
+        );
+
+        let files = derive_changed_files(&s, |_| false);
+        assert_eq!(files.len(), 2);
+        let cargo = files.iter().find(|f| f.file_name == "Cargo.toml").unwrap();
+        assert_eq!(cargo.directory, "");
+        assert_eq!(cargo.mark, Some(FileChangeMark::Added));
+        let renamed = files.iter().find(|f| f.file_name == "new.rs").unwrap();
+        assert_eq!(renamed.directory, r"src\nested");
+        assert_eq!(
+            renamed.counts,
+            Some(LineCounts {
+                added: 5,
+                removed: 1,
+            })
+        );
     }
 }

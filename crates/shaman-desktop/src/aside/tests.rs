@@ -960,6 +960,97 @@ fn show_in_transcript_and_secondary_press_menu_open_folds_scroll_to_row_and_copy
     );
 }
 
+#[test]
+fn aside_context_menu_key_and_shift_f10_open_changes_entry_menu() {
+    let ws = fixtures::workspace();
+    let openable = ws.join("src").join("openable.rs");
+    let plain = ws.join("src").join("plain.rs");
+
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Keyboard menu test");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    fixtures::act(
+        &mut snapshot,
+        fc(
+            turn_id,
+            ActivityStatus::Completed,
+            vec![FileChange::Update {
+                path: openable.clone(),
+                moved_to: None,
+            }],
+            Some(FileChangeDiffSummary {
+                revision: 1,
+                files: vec![kept_file(&openable, 3, 1)],
+            }),
+        ),
+    );
+    fixtures::act(
+        &mut snapshot,
+        fc(
+            turn_id,
+            ActivityStatus::Completed,
+            vec![FileChange::Update {
+                path: plain.clone(),
+                moved_to: None,
+            }],
+            None,
+        ),
+    );
+
+    let (mut rt, _, recorded, _) =
+        open_with_snapshot(Form::Light, snapshot, GroupPosture::Expanded);
+
+    // Focus the Aside; the most recently changed entry (`plain.rs`, non-openable) is highlighted.
+    rt.update(|window, tx| window.focus_aside(tx));
+    rt.frame(0.0);
+    assert!(
+        element(&rt, &change_entry_key(&plain)).item_selected,
+        "non-openable Changes entry reports focus_selected while highlighted"
+    );
+
+    // Menu key opens the highlighted non-openable entry's menu via active_descendant.
+    send_key(&mut rt, Key::ContextMenu);
+    assert_eq!(
+        popup_titles(&rt),
+        [COPY_PATH.1, SHOW_IN_TRANSCRIPT.1],
+        "Menu key opens Changes entry menu"
+    );
+    rt.resolve_popup(Some(COPY_PATH.0)).unwrap();
+    rt.frame(0.0);
+    assert_eq!(
+        recorded.copied.borrow().last().map(String::as_str),
+        Some(plain.to_string_lossy().as_ref())
+    );
+
+    // Step down to the openable entry and open its menu via Shift+F10.
+    send_key(&mut rt, Key::Down);
+    assert!(
+        element(&rt, &change_entry_key(&openable)).item_selected,
+        "Down moves highlight to next Changes entry"
+    );
+    rt.key(KeyEvent {
+        key: Key::Function(10),
+        mods: Mods {
+            shift: true,
+            ..BARE
+        },
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        popup_titles(&rt),
+        [COPY_PATH.1, SHOW_IN_TRANSCRIPT.1],
+        "Shift+F10 opens Changes entry menu"
+    );
+    rt.resolve_popup(Some(COPY_PATH.0)).unwrap();
+    rt.frame(0.0);
+    assert_eq!(
+        recorded.copied.borrow().last().map(String::as_str),
+        Some(openable.to_string_lossy().as_ref())
+    );
+}
+
 // ---- Acceptance criterion 9 ----
 
 #[test]
