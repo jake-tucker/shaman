@@ -709,3 +709,129 @@ fn remote_icon_is_never_chosen_in_the_desktop_app() {
     assert!(find(&rt, "icon-picker-dialog").is_none());
     assert!(find(&rt, "workspace-picker-dialog").is_some());
 }
+
+#[test]
+fn icon_picker_updates_active_descendant_and_focus_selected_for_screen_readers() {
+    let (mut rt, _) = running_posed("mac", Platform::Mac);
+    press(&mut rt, "band-icon");
+    settle(&mut rt);
+    assert!(find(&rt, "icon-picker-dialog").is_some());
+
+    let catalog = shaman_icons::entries();
+    let first_key = crate::dialogs::icon::cell_key(catalog[0].name);
+    let second_key = crate::dialogs::icon::cell_key(catalog[1].name);
+
+    let assert_active = |rt: &Runtime<Window>, active_key: &str, inactive_key: Option<&str>| {
+        let tree = rt.accessibility_tree();
+        let (_, search) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("icon-picker-search"))
+            .expect("icon-picker-search node");
+        let (active_id, active_node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(active_key))
+            .unwrap_or_else(|| panic!("expected cell node {active_key:?}"));
+        assert_eq!(
+            search.active_descendant(),
+            Some(*active_id),
+            "icon-picker-search active_descendant should point to {active_key:?}"
+        );
+        assert_eq!(
+            active_node.is_selected(),
+            Some(true),
+            "focused icon cell {active_key:?} should report selected"
+        );
+        if let Some(other_key) = inactive_key {
+            let (_, other_node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(other_key))
+                .unwrap_or_else(|| panic!("expected cell node {other_key:?}"));
+            assert_ne!(
+                other_node.is_selected(),
+                Some(true),
+                "unfocused icon cell {other_key:?} must not report selected"
+            );
+        }
+    };
+
+    assert_active(&rt, &first_key, Some(&second_key));
+
+    send_key(&mut rt, Key::Right, BARE);
+    assert_active(&rt, &second_key, Some(&first_key));
+
+    send_key(&mut rt, Key::Text("rust".to_owned()), BARE);
+    assert_active(&rt, &crate::dialogs::icon::cell_key("dev-rust"), None);
+}
+
+#[test]
+fn rename_untitled_session_prefills_empty_field_while_delete_falls_back_to_session_id() {
+    let (mut rt, _) = running_posed("sidebar-detailed", Platform::Mac);
+    let listed_ref = active_rows(&rt)[1].clone();
+
+    // Open an untitled idle Session (empty title on snapshot).
+    let open_sess = crate::fixtures::session();
+    let open_ref = SessionReference::new(Outlook::Local, open_sess.id);
+    rt.update(move |w, _| {
+        let mut snap = crate::fixtures::snapshot(&open_sess, "");
+        snap.session.status = shaman_protocol::SessionStatus::Idle;
+        crate::fixtures::open(w, snap);
+    });
+    // Clear a listed non-open Session's title to untitled ("").
+    crate::testing::land(
+        &mut rt,
+        crate::testing::server(ManagedEvent::SessionTitleChanged(
+            shaman_protocol::SessionTitleChanged {
+                session_id: listed_ref.session_id,
+                title: String::new(),
+                icon: None,
+            },
+        )),
+    );
+    settle(&mut rt);
+
+    // Rename on the untitled open Session opens empty ("0/80"), not prefilled with its UUID.
+    rt.update({
+        let open_ref = open_ref.clone();
+        move |w, _| {
+            w.open_rename_dialog(open_ref, None);
+        }
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.dialogs.rename_edit.text, "");
+    assert_eq!(
+        text_of(&rt, "rename-dialog-count"),
+        format!("0/{MAX_TITLE_CHARS}")
+    );
+    send_key(&mut rt, Key::Escape, BARE);
+
+    // Rename on the untitled non-open listed Session also opens empty ("0/80").
+    rt.update({
+        let listed_ref = listed_ref.clone();
+        move |w, _| {
+            w.open_rename_dialog(listed_ref, None);
+        }
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.dialogs.rename_edit.text, "");
+    assert_eq!(
+        text_of(&rt, "rename-dialog-count"),
+        format!("0/{MAX_TITLE_CHARS}")
+    );
+    send_key(&mut rt, Key::Escape, BARE);
+
+    // Delete on the untitled open Session still falls back to its Session ID in the confirmation prompt.
+    rt.update({
+        let open_ref = open_ref.clone();
+        move |w, _| {
+            w.open_delete_dialog(open_ref);
+        }
+    });
+    settle(&mut rt);
+    assert!(
+        text_of(&rt, "delete-dialog-prompt").contains(&open_ref.session_id.to_string()),
+        "Delete prompt should fall back to Session ID when untitled"
+    );
+}

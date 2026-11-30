@@ -98,22 +98,12 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .label("Session title")
         .placeholder("Session title", c.text_faint)
         .color(if locked { c.text_muted } else { c.text_base })
+        .read_only(locked)
         .w_full()
         .min_w(0.0)
         .autofocus()
         .on_edit(|window: &mut Window| &mut window.dialogs.rename_edit)
         .on_input_change(|window: &mut Window, _| {
-            let locked = window
-                .dialogs
-                .rename
-                .view()
-                .is_some_and(|v| v.saving || v.deriving);
-            if locked {
-                if let Some(held) = window.dialogs.rename.view().map(|v| v.text.to_owned()) {
-                    crate::pickers::sync_edit(&mut window.dialogs.rename_edit, &held);
-                }
-                return;
-            }
             let text = window.dialogs.rename_edit.text.clone();
             window.dialogs.rename.set_text(&text);
             if let Some(sanitized) = window.dialogs.rename.view().map(|v| v.text.to_owned())
@@ -350,7 +340,7 @@ impl Window {
                 return;
             }
         }
-        let (title, icon) = self.session_title_and_icon(&session);
+        let (title, icon) = self.session_raw_title_and_icon(&session);
         self.prepare_for_session_dialog();
         let opening_id = self
             .dialogs

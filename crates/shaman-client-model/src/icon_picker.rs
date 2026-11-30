@@ -97,14 +97,27 @@ impl IconPicker {
         self.selected_index(&offered).map(|index| offered[index])
     }
 
+    /// The focused Catalog entry alongside the matching entries grouped into
+    /// `Subject` then `Technology`, each chunked into rows of `columns.max(1)`
+    /// cells, computed in a single search pass. Empty groups are omitted.
+    pub fn view_grid(&self, columns: usize) -> (Option<&'static IconEntry>, Vec<IconGroupSection>) {
+        let offered = self.offered();
+        let focused = self.selected_index(&offered).map(|index| offered[index]);
+        (focused, Self::group_entries(&offered, columns))
+    }
+
     /// The matching Catalog entries grouped into `Subject` then `Technology`,
     /// each chunked into rows of `columns.max(1)` cells. Empty groups are
     /// omitted.
     pub fn grouped_sections(&self, columns: usize) -> Vec<IconGroupSection> {
-        let columns = columns.max(1);
         let offered = self.offered();
+        Self::group_entries(&offered, columns)
+    }
+
+    fn group_entries(offered: &[&'static IconEntry], columns: usize) -> Vec<IconGroupSection> {
+        let columns = columns.max(1);
         let mut sections: Vec<IconGroupSection> = Vec::new();
-        for entry in offered {
+        for &entry in offered {
             let needs_section = sections
                 .last()
                 .is_none_or(|section| section.group != entry.group);

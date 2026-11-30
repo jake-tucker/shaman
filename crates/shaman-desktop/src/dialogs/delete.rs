@@ -293,7 +293,7 @@ impl Window {
             self.model.say(reason);
             return;
         }
-        let (title, _) = self.session_title_and_icon(&session);
+        let title = self.session_display_title(&session);
         self.prepare_for_session_dialog();
         self.dialogs.delete = Some(DeleteDialog {
             session,

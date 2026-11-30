@@ -1097,6 +1097,9 @@ impl SessionListing {
 
     /// Whether `session` is currently working on its Origin, combining any
     /// lifecycle working-state override with the cached readable listing row.
+    /// Matches [`Self::working_session_ids`] by reading `working_since` rather
+    /// than `session.status`, which may stay `Active` after a Turn settles
+    /// via `SessionWorkingChanged { working_since: None }` or Server restart.
     pub fn is_working(&self, session: &SessionReference) -> bool {
         let Some(origin) = self.origins.get(&session.origin) else {
             return false;
@@ -1109,10 +1112,7 @@ impl SessionListing {
             .iter()
             .find(|listed| listed.id() == session.session_id)
             .and_then(|listed| listed.readable())
-            .is_some_and(|summary| {
-                summary.session.working_since.is_some()
-                    || summary.session.status == shaman_protocol::SessionStatus::Active
-            })
+            .is_some_and(|summary| summary.session.working_since.is_some())
     }
 
     /// Clears all working state tracked for `origin` — both lifecycle working

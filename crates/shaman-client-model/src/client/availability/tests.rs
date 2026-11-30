@@ -428,6 +428,74 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
 }
 
 #[test]
+fn delete_session_refusal_clears_when_working_session_with_active_status_finishes_or_restarts() {
+    use shaman_protocol::{Session, SessionListItem, SessionReference, SessionSummary, Workspace};
+
+    let mut m = model();
+    m.sidebar_mut().ask_for_sessions();
+    let request = m.sidebar_mut().take_listing_requests().remove(0);
+
+    let ws = Workspace::directory(crate::fixtures::root().to_path_buf());
+    let mut finishing = Session::for_tests(ws.clone());
+    finishing.status = SessionStatus::Active;
+    finishing.working_since = Some(SessionTimestamp(42));
+    let finishing_ref = SessionReference::new(Outlook::Local, finishing.id);
+
+    let mut restarted = Session::for_tests(ws);
+    restarted.status = SessionStatus::Active;
+    restarted.working_since = Some(SessionTimestamp(43));
+    let restarted_ref = SessionReference::new(Outlook::Local, restarted.id);
+
+    let make_summary = |session: Session, title: &str| {
+        SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session,
+            title: title.to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(1),
+            updated_at: SessionTimestamp(1),
+        }))
+    };
+
+    m.sidebar_mut().load(
+        &request,
+        vec![
+            make_summary(finishing, "Finishing"),
+            make_summary(restarted, "Restarted"),
+        ],
+    );
+
+    assert_eq!(
+        m.delete_session_refusal(&finishing_ref).as_deref(),
+        Some("Stop this session before deleting it")
+    );
+    assert_eq!(
+        m.delete_session_refusal(&restarted_ref).as_deref(),
+        Some("Stop this session before deleting it")
+    );
+
+    // Settling via SessionWorkingChanged clears refusal even though cached session.status is still Active.
+    m.sidebar_mut().take_catalog_event(
+        &Outlook::Local,
+        &ManagedEvent::SessionWorkingChanged(shaman_protocol::SessionWorkingChanged {
+            session_id: finishing_ref.session_id,
+            working_since: None,
+        }),
+        true,
+    );
+    assert_eq!(m.delete_session_refusal(&finishing_ref), None);
+
+    // Clearing working state on Server replacement clears refusal too.
+    m.sidebar_mut().clear_working(&Outlook::Local);
+    assert_eq!(m.delete_session_refusal(&restarted_ref), None);
+}
+
+#[test]
 fn queued_prompts_intervention_and_subagent_browse_dim_when_empty() {
     let desktop = AvailabilityContext::for_desktop();
     let tui = AvailabilityContext::for_tui();

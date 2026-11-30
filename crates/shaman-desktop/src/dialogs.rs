@@ -126,28 +126,38 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
 }
 
 impl Window {
-    /// Looks up the current Title and Icon catalog name for `session` across the open snapshot and Sidebar listing.
-    pub(crate) fn session_title_and_icon(
+    /// Looks up the raw editable Title (empty when untitled, matching the TUI) and Icon catalog name for `session`
+    /// across the open snapshot and Sidebar listing.
+    pub(crate) fn session_raw_title_and_icon(
         &self,
         session: &SessionReference,
     ) -> (String, Option<String>) {
         if self.model.open().reference() == Some(session)
             && let Some(snapshot) = self.model.open().snapshot()
         {
-            let title = if snapshot.title.trim().is_empty() {
-                session.session_id.to_string()
-            } else {
-                snapshot.title.clone()
-            };
-            return (title, snapshot.icon.clone());
+            return (snapshot.title.clone(), snapshot.icon.clone());
+        }
+        self.model
+            .sidebar()
+            .listing()
+            .readable(session)
+            .map(|summary| (summary.title.clone(), summary.icon.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Looks up the display Title for `session` (falling back to its Session ID when untitled, for confirmation
+    /// prompts such as Delete).
+    pub(crate) fn session_display_title(&self, session: &SessionReference) -> String {
+        if self.model.open().reference() == Some(session)
+            && let Some(snapshot) = self.model.open().snapshot()
+            && !snapshot.title.trim().is_empty()
+        {
+            return snapshot.title.clone();
         }
         if let Some(listed) = self.model.sidebar().listed_session(session) {
-            return (
-                crate::sessions::title(listed),
-                listed.icon().map(str::to_owned),
-            );
+            return crate::sessions::title(listed);
         }
-        (session.session_id.to_string(), None)
+        session.session_id.to_string()
     }
 
     /// Prepares the window before opening one of the Session/Icon dialogs: clears pane focus and open menus.

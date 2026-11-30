@@ -110,7 +110,10 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .child(head_left)
         .child(close_button);
 
-    let search_field = text_input(&window.dialogs.icon_search, kit.ty.body)
+    let (focused_entry, sections) = window.dialogs.icon.view_grid(ICON_GRID_COLUMNS);
+    let focused_name = focused_entry.map(|entry| entry.name);
+
+    let mut search_field = text_input(&window.dialogs.icon_search, kit.ty.body)
         .key("icon-picker-search")
         .label("Search icons")
         .placeholder("Search icons", c.text_faint)
@@ -123,6 +126,9 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             let query = window.dialogs.icon_search.text.clone();
             window.dialogs.icon.set_query(&query);
         });
+    if let Some(name) = focused_name {
+        search_field = search_field.active_descendant(cell_key(name));
+    }
 
     let search_box = row()
         .w_full()
@@ -133,10 +139,6 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(icon(kit.glyph.search, 14.0).color(c.icon_muted))
         .child(search_field);
-
-    let focused_entry = window.dialogs.icon.focused_entry();
-    let focused_name = focused_entry.map(|entry| entry.name);
-    let sections = window.dialogs.icon.grouped_sections(ICON_GRID_COLUMNS);
 
     let grid_content = if sections.is_empty() {
         row().key("icon-picker-empty").w_full().padding(16.0).child(
@@ -169,6 +171,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .key(cell_key(name))
                         .role("option")
                         .label(name)
+                        .focus_selected(is_focused)
                         .disabled(unreachable)
                         .size(CELL_SIDE, CELL_SIDE)
                         .center()
