@@ -6254,3 +6254,285 @@ fn the_pointer_focuses_a_row_and_passing_over_a_tab_shows_nothing_else() {
         "the tab shown stays shown"
     );
 }
+
+/// Builds a Session snapshot with one active Turn holding two completed
+/// commands whose output exceeds the fold budget, so both Group and Fold
+/// refolding are immediately observable in the open Transcript.
+fn two_command_session(workspace: &Path) -> shaman::protocol::SessionSnapshot {
+    use shaman::protocol::{
+        Activity, ActivityId, ActivityStatus, SessionStatus, SessionTimestamp, TranscriptItem,
+        Turn, TurnId, TurnStatus,
+    };
+
+    let mut snapshot = selected_session_snapshot(
+        SessionId::new(),
+        workspace,
+        AgentSelection {
+            provider: ProviderId::new("codex"),
+            model: ModelId::new("gpt-5"),
+            options: Vec::new(),
+        },
+    );
+    let turn_id = TurnId::new();
+    let first = ActivityId::new();
+    let second = ActivityId::new();
+    let output_1 = (1..=10)
+        .map(|i| format!("first output line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output_2 = (1..=10)
+        .map(|i| format!("second output line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    snapshot.session.status = SessionStatus::Active;
+    snapshot.turns.push(Turn {
+        id: turn_id,
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: TurnStatus::Active,
+        started_at: Some(SessionTimestamp(1_000)),
+        settled_at: None,
+        last_output_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    });
+    snapshot.activities = vec![
+        Activity::Command {
+            id: first,
+            turn_id,
+            status: ActivityStatus::Completed,
+            command: "cargo check".to_owned(),
+            cwd: None,
+            output: output_1,
+            output_truncated: false,
+            exit_status: Some(0),
+            read: None,
+        },
+        Activity::Command {
+            id: second,
+            turn_id,
+            status: ActivityStatus::Completed,
+            command: "cargo test".to_owned(),
+            cwd: None,
+            output: output_2,
+            output_truncated: false,
+            exit_status: Some(0),
+            read: None,
+        },
+    ];
+    snapshot.transcript = vec![
+        TranscriptItem::Activity { activity_id: first },
+        TranscriptItem::Activity {
+            activity_id: second,
+        },
+    ];
+    snapshot
+}
+
+#[test]
+fn changing_default_fold_posture_from_the_panel_refolds_the_open_transcript_at_once() {
+    use shaman::protocol::GroupPosture;
+
+    let workspace = workspace_dir();
+    let mut settings = EffectiveSettings::default();
+    settings.transcript.groups = GroupPosture::Off;
+    settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
+    settings.aside.initial_visibility = AsideVisibility::Hidden;
+    let mut application =
+        client_showing(workspace.path(), settings.clone(), &["transcript.groups"]);
+    application
+        .handle_event(ApplicationEvent::SessionAttached(two_command_session(
+            workspace.path(),
+        )))
+        .expect("attach open Session");
+
+    // Start folded, then manually open the first command to its Peek.
+    let initial = rendered_application_rows_at(&application, 80, 36);
+    assert!(
+        !initial.join("\n").contains("first output line")
+            && !initial.join("\n").contains("second output line"),
+        "both commands start folded: {}",
+        initial.join("\n")
+    );
+    let check_row = rendered_row(&initial, "✓ cargo check") as u16;
+    left_click_at(&mut application, (4, check_row));
+    let peeked = rendered_application_rows_at(&application, 80, 36).join("\n");
+    assert!(
+        peeked.contains("first output line 10") && !peeked.contains("second output line"),
+        "manual click opens the first command alone: {peeked}"
+    );
+
+    // Changing an unrelated Setting from the panel leaves the manual fold intact.
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.imagePreviews");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::TranscriptImagePreviews { value: Some(false) })
+    );
+    settings.transcript.image_previews = false;
+    deliver_snapshot(
+        &mut application,
+        settings.clone(),
+        &["transcript.groups", "transcript.imagePreviews"],
+    );
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let after_unrelated = rendered_application_rows_at(&application, 80, 36).join("\n");
+    assert!(
+        after_unrelated.contains("first output line 10")
+            && !after_unrelated.contains("second output line"),
+        "an unrelated Setting change leaves the manual fold intact: {after_unrelated}"
+    );
+
+    // Change `transcript.defaultFoldPosture` to Expanded from the settings panel.
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.defaultFoldPosture");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::TranscriptDefaultFoldPosture {
+            value: Some(FoldPosture::Expanded),
+        })
+    );
+    settings.transcript.default_fold_posture = FoldPosture::Expanded;
+    deliver_snapshot(
+        &mut application,
+        settings.clone(),
+        &[
+            "transcript.groups",
+            "transcript.imagePreviews",
+            "transcript.defaultFoldPosture",
+        ],
+    );
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let expanded = rendered_application_rows_at(&application, 80, 36).join("\n");
+    assert!(
+        expanded.contains("first output line 1")
+            && expanded.contains("second output line 1")
+            && !expanded.contains("… +"),
+        "the open Transcript refolds to expanded at once, dropping the manual Peek: {expanded}"
+    );
+
+    // Manually fold the second command, then change `transcript.defaultFoldPosture`
+    // back to Folded from the settings panel.
+    let expanded_rows = rendered_application_rows_at(&application, 80, 36);
+    let test_row = rendered_row(&expanded_rows, "✓ cargo test") as u16;
+    left_click_at(&mut application, (4, test_row));
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.defaultFoldPosture");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::TranscriptDefaultFoldPosture {
+            value: Some(FoldPosture::Folded),
+        })
+    );
+    settings.transcript.default_fold_posture = FoldPosture::Folded;
+    deliver_snapshot(
+        &mut application,
+        settings,
+        &[
+            "transcript.groups",
+            "transcript.imagePreviews",
+            "transcript.defaultFoldPosture",
+        ],
+    );
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let refolded = rendered_application_rows_at(&application, 80, 36).join("\n");
+    assert!(
+        refolded.contains("✓ cargo check")
+            && refolded.contains("✓ cargo test")
+            && !refolded.contains("first output line")
+            && !refolded.contains("second output line"),
+        "switching back to Folded refolds every command in the open Transcript: {refolded}"
+    );
+}
+
+#[test]
+fn changing_transcript_groups_from_the_panel_refolds_the_open_transcript_at_once() {
+    use shaman::protocol::GroupPosture;
+
+    let workspace = workspace_dir();
+    let mut settings = EffectiveSettings::default();
+    settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
+    settings.aside.initial_visibility = AsideVisibility::Hidden;
+    let mut application = client_showing(workspace.path(), settings.clone(), &[]);
+    application
+        .handle_event(ApplicationEvent::SessionAttached(two_command_session(
+            workspace.path(),
+        )))
+        .expect("attach open Session");
+
+    // Starts collapsed as a single Group header.
+    let collapsed = rendered_application_rows_at(&application, 80, 24).join("\n");
+    assert!(
+        collapsed.contains("✓ 2 commands") && !collapsed.contains("cargo check"),
+        "Group starts collapsed: {collapsed}"
+    );
+
+    // Step `transcript.groups` from collapsed -> expanded in the settings panel.
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.groups");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::TranscriptGroups {
+            value: Some(GroupPosture::Expanded),
+        })
+    );
+    settings.transcript.groups = GroupPosture::Expanded;
+    deliver_snapshot(&mut application, settings.clone(), &["transcript.groups"]);
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let expanded_rows = rendered_application_rows_at(&application, 80, 24);
+    let expanded = expanded_rows.join("\n");
+    assert!(
+        expanded.contains("✓ 2 commands")
+            && expanded.contains("✓ cargo check")
+            && expanded.contains("✓ cargo test"),
+        "changing transcript.groups to expanded opens the Group in the open Transcript: {expanded}"
+    );
+
+    // Manually collapse the Group, then step `transcript.groups` to off and
+    // reset back to collapsed: the manual override is dropped.
+    let group_row = rendered_row(&expanded_rows, "✓ 2 commands") as u16;
+    left_click_at(&mut application, (4, group_row));
+    let manually_collapsed = rendered_application_rows_at(&application, 80, 24).join("\n");
+    assert!(
+        manually_collapsed.contains("✓ 2 commands") && !manually_collapsed.contains("cargo check"),
+        "manual click collapsed the Group: {manually_collapsed}"
+    );
+
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.groups");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::TranscriptGroups {
+            value: Some(GroupPosture::Off),
+        })
+    );
+    settings.transcript.groups = GroupPosture::Off;
+    deliver_snapshot(&mut application, settings.clone(), &["transcript.groups"]);
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let ungrouped = rendered_application_rows_at(&application, 80, 24).join("\n");
+    assert!(
+        !ungrouped.contains("2 commands")
+            && ungrouped.contains("✓ cargo check")
+            && ungrouped.contains("✓ cargo test"),
+        "off lays out standalone rows: {ungrouped}"
+    );
+
+    open_transcript_tab(&mut application);
+    focus_setting(&mut application, "transcript.groups");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d'), KeyModifiers::CONTROL),
+        MutatesSetting(SettingMutation::TranscriptGroups { value: None })
+    );
+    settings.transcript.groups = GroupPosture::Collapsed;
+    deliver_snapshot(&mut application, settings, &[]);
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    let regrouped = rendered_application_rows_at(&application, 80, 24).join("\n");
+    assert!(
+        regrouped.contains("✓ 2 commands") && !regrouped.contains("cargo check"),
+        "resetting transcript.groups folds the open Transcript back to collapsed: {regrouped}"
+    );
+}

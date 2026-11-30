@@ -1171,3 +1171,182 @@ fn mac_menu_opens_settings_dims_while_open_and_appearance_mode_applies_at_once()
     rt.frame(0.0);
     assert!(!rt.state.settings.is_open());
 }
+
+#[test]
+fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_parked_views() {
+    use shaman_client_model::transcript::{FoldStep, UnitKey};
+    use shaman_protocol::{FoldPosture, GroupPosture, Outlook, SessionId, SessionReference};
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Refold");
+    let (_working, [built, _]) = fixtures::still_working(&mut snapshot);
+    let open_ref = SessionReference::new(Outlook::Local, session.id);
+    let parked_ref = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
+    let parked_activity = shaman_protocol::ActivityId::new();
+    let parked_group = shaman_protocol::ActivityId::new();
+
+    // Open the Transcript on `open_ref`, and park a second view on a Remote.
+    rt.update({
+        let open_ref = open_ref.clone();
+        move |window, _| window.open_session(open_ref)
+    });
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SessionAttached {
+            reference: open_ref.clone(),
+            snapshot: Box::new(snapshot.clone()),
+        }),
+    );
+    rt.update({
+        let parked_ref = parked_ref.clone();
+        move |window, _| {
+            let parked = window.model.hold_view(parked_ref);
+            parked.expand_group(parked_group);
+            parked.fold_activity(parked_activity);
+        }
+    });
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    let group_marker = format!("{}-marker", UnitKey::Group(built));
+    let activity_el = UnitKey::Activity(built).to_string();
+    let activity_line = format!("{activity_el}-line");
+    assert_eq!(element(&rt, &group_marker).expanded, Some(false));
+    assert!(find(&rt, &activity_el).is_none());
+
+    // Open the settings sheet, arrow down to `transcript.groups`, and step it to Expanded.
+    let select_row = |rt: &mut Runtime<Window>, target_key: &str| {
+        let rows = listed_rows(SCHEMA);
+        let target = rows
+            .iter()
+            .position(|descriptor| descriptor.key == target_key)
+            .expect("setting listed in desktop settings view");
+        while rt.state.settings.selected < target {
+            send_key(rt, Key::Down, BARE);
+        }
+        while rt.state.settings.selected > target {
+            send_key(rt, Key::Up, BARE);
+        }
+        settled(rt);
+    };
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    select_row(&mut rt, "transcript.groups");
+    send_key(&mut rt, Key::Right, BARE);
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    let (request_id, mutation) = &mutations[0];
+    assert_eq!(
+        *mutation,
+        SettingMutation::TranscriptGroups {
+            value: Some(GroupPosture::Expanded),
+        }
+    );
+    let mut updated = SettingsSnapshot::default();
+    updated.settings.transcript.groups = GroupPosture::Expanded;
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: *request_id,
+            snapshot: Box::new(updated.clone()),
+        }),
+    );
+    settled(&mut rt);
+
+    // Behind the open settings sheet, the Group opens onto its members at once
+    // (still folded), and the parked Remote view refolds too.
+    assert!(rt.state.settings.is_open());
+    assert_eq!(element(&rt, &group_marker).expanded, Some(true));
+    assert!(find(&rt, &activity_el).is_some());
+    assert_eq!(element(&rt, &activity_line).expanded, Some(false));
+    assert!(
+        rt.state
+            .model
+            .view(&parked_ref)
+            .expect("parked view held")
+            .group_posture_is_open()
+    );
+
+    // Now move to `transcript.defaultFoldPosture` and step it to Expanded.
+    select_row(&mut rt, "transcript.defaultFoldPosture");
+    send_key(&mut rt, Key::Right, BARE);
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    let (request_id, mutation) = &mutations[0];
+    assert_eq!(
+        *mutation,
+        SettingMutation::TranscriptDefaultFoldPosture {
+            value: Some(FoldPosture::Expanded),
+        }
+    );
+    updated.settings.transcript.default_fold_posture = FoldPosture::Expanded;
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: *request_id,
+            snapshot: Box::new(updated.clone()),
+        }),
+    );
+    settled(&mut rt);
+
+    assert_eq!(
+        element(&rt, &activity_line).expanded,
+        Some(true),
+        "open Transcript command behind the sheet expands immediately"
+    );
+    assert_eq!(
+        rt.state
+            .model
+            .view(&open_ref)
+            .expect("open view held")
+            .fold_step(built, FoldStep::Folded),
+        FoldStep::Expanded
+    );
+    assert_eq!(
+        rt.state
+            .model
+            .view(&parked_ref)
+            .expect("parked view held")
+            .fold_step(parked_activity, FoldStep::Folded),
+        FoldStep::Expanded,
+        "parked view's manual fold was dropped when defaultFoldPosture changed"
+    );
+
+    // Manually fold `built` in the open view, then change an unrelated Setting
+    // (`appearance.mode` -> Dark): the manual fold stays intact.
+    rt.update({
+        let open_ref = open_ref.clone();
+        move |window, _| {
+            window
+                .model
+                .view(&open_ref)
+                .expect("open view held")
+                .fold_activity(built);
+        }
+    });
+    select_row(&mut rt, "appearance.mode");
+    send_key(&mut rt, Key::Right, BARE);
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    let (request_id, _) = &mutations[0];
+    updated.settings.appearance.mode = AppearanceMode::Dark;
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: *request_id,
+            snapshot: Box::new(updated),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        rt.state
+            .model
+            .view(&open_ref)
+            .expect("open view held")
+            .fold_step(built, FoldStep::Folded),
+        FoldStep::Folded,
+        "changing appearance.mode leaves manual folds intact"
+    );
+}
