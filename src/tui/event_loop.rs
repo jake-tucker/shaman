@@ -1379,7 +1379,9 @@ impl RunLoop {
             | RuntimeEvent::ModelsRefreshed { .. }
             | RuntimeEvent::ModelListingFailed { .. }
             | RuntimeEvent::ApprovalPostureUpdated { .. }
-            | RuntimeEvent::ApprovalPostureUpdateFailed { .. } => {}
+            | RuntimeEvent::ApprovalPostureUpdateFailed { .. }
+            | RuntimeEvent::SettingMutated { .. }
+            | RuntimeEvent::SettingMutationFailed { .. } => {}
             RuntimeEvent::Tick => {
                 self.needs_redraw = true;
                 let transition = self

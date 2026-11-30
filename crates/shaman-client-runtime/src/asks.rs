@@ -18,8 +18,8 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     ActivityId, AttachmentId, CheckoutRemovalTarget, InsightsQuery, ListDirectoryRequest, Outlook,
-    RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference, SkillCatalogRequest,
-    UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
+    RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference, SettingMutation,
+    SkillCatalogRequest, UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
 };
 
 use crate::Client;
@@ -409,6 +409,13 @@ pub enum RuntimeRequest {
     UpdateApprovalPosture {
         session: SessionReference,
         request: UpdateApprovalPostureRequest,
+    },
+    /// Ask this Client's own Server to pin or unpin a Setting in its Config
+    /// Document, answering with [`crate::RuntimeEvent::SettingMutated`] or
+    /// [`crate::RuntimeEvent::SettingMutationFailed`].
+    MutateSetting {
+        request_id: u64,
+        mutation: Box<SettingMutation>,
     },
 }
 

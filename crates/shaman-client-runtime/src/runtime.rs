@@ -1473,6 +1473,17 @@ impl<C: Client> Runtime<C> {
                     self.arrivals.clone(),
                 );
             }
+            RuntimeRequest::MutateSetting {
+                request_id,
+                mutation,
+            } => {
+                crate::spawn::spawn_setting_mutation(
+                    self.managed.administration(),
+                    request_id,
+                    *mutation,
+                    self.arrivals.clone(),
+                );
+            }
         }
     }
 

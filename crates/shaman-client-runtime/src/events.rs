@@ -20,7 +20,8 @@ use shaman_protocol::{
     AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport,
     ModelCatalog, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutResult,
     ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot,
-    SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceId, WorkspaceListing,
+    SettingsSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceId,
+    WorkspaceListing,
 };
 
 use crate::Client;
@@ -327,6 +328,17 @@ pub enum RuntimeEvent {
     /// The Server refused or failed an Approval Posture update for `session`.
     ApprovalPostureUpdateFailed {
         session: SessionReference,
+        error: String,
+    },
+    /// This Client's own Server saved a Setting change and returned the
+    /// effective Settings now in force.
+    SettingMutated {
+        request_id: u64,
+        snapshot: Box<SettingsSnapshot>,
+    },
+    /// This Client's own Server refused or could not answer a Setting change.
+    SettingMutationFailed {
+        request_id: u64,
         error: String,
     },
 }

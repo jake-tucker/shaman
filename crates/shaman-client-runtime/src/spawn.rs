@@ -20,8 +20,8 @@ use shaman_client_model::{
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_managed_client::{
-    NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands, SessionStreamError,
-    SessionSubscription,
+    Administration, NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
+    SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
@@ -29,9 +29,9 @@ use shaman_protocol::{
     CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ModelCatalog, MoveOutcome,
     MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutRequest,
     RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogRequest,
-    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
-    ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
+    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
+    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -1267,6 +1267,30 @@ pub(crate) fn spawn_approval_posture_update(
             Ok(_) => RuntimeEvent::ApprovalPostureUpdated { session },
             Err(error) => RuntimeEvent::ApprovalPostureUpdateFailed {
                 session,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
+    });
+}
+
+/// Sends one Setting's typed edit to this Client's own Server, which owns the
+/// Config Document, and brings back the effective Settings the edit left in
+/// force.
+pub(crate) fn spawn_setting_mutation(
+    commands: Administration,
+    request_id: u64,
+    mutation: SettingMutation,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands.mutate_setting(mutation).await {
+            Ok(snapshot) => RuntimeEvent::SettingMutated {
+                request_id,
+                snapshot: Box::new(snapshot),
+            },
+            Err(error) => RuntimeEvent::SettingMutationFailed {
+                request_id,
                 error: error.to_string(),
             },
         };
