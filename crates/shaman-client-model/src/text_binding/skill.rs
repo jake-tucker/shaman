@@ -61,8 +61,29 @@ impl BoundSkill {
         }
     }
 
+    /// The Skill's protocol identifier.
+    pub fn skill_id(&self) -> &SkillId {
+        &self.skill_id
+    }
+
+    /// The Skill's name as written after `$`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The Skill's scope, where one distinguishes it from another of the same name.
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    /// Whether this binding was inferred from plain typed text rather than chosen
+    /// explicitly from completion or carried by a Prompt.
+    pub const fn is_inferred(&self) -> bool {
+        self.inferred
+    }
+
     /// The Skill Invocation this binding lowers to at `span`.
-    pub(super) fn invocation(&self, span: &Range<usize>) -> SkillInvocation {
+    pub fn invocation(&self, span: &Range<usize>) -> SkillInvocation {
         SkillInvocation {
             skill_id: self.skill_id.clone(),
             name: self.name.clone(),

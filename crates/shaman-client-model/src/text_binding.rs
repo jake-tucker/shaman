@@ -22,7 +22,7 @@ use shaman_protocol::{AttachmentBinding, InitialPrompt, Message, PromptId, Skill
 
 pub use attachment::{BoundAttachment, attachment_name, image_label};
 pub use paste::{collapses, paste_label};
-pub use skill::{SkillIssue, skill_invocation_can_start};
+pub use skill::{BoundSkill, SkillIssue, skill_invocation_can_start};
 
 /// One typed thing bound to the span of text that stands for it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -262,6 +262,52 @@ impl TextBindings {
         self.0.iter_mut().filter_map(TextBinding::skill_mut)
     }
 
+    /// Binds an explicit Skill Invocation at its span, replacing any inferred
+    /// Skill binding at that exact span. Answers whether a new binding was
+    /// added; returns `false` if the same explicit binding already stands
+    /// there or another binding overlaps the span.
+    pub fn bind_skill_invocation(&mut self, invocation: &SkillInvocation) -> bool {
+        let span = invocation.span.range();
+        if self.0.iter().any(|binding| {
+            binding.span == span
+                && matches!(
+                    &binding.kind,
+                    BindingKind::Skill(skill)
+                        if !skill.is_inferred()
+                            && skill.skill_id() == &invocation.skill_id
+                            && skill.name() == invocation.name
+                            && skill.scope() == invocation.scope.as_deref()
+                )
+        }) {
+            return false;
+        }
+        self.0.retain(|binding| {
+            !(binding.span == span
+                && matches!(&binding.kind, BindingKind::Skill(skill) if skill.is_inferred()))
+        });
+        if self.overlaps(&span) {
+            return false;
+        }
+        let binding = skill::BoundSkill::binding(invocation);
+        self.bind(binding.span, binding.kind);
+        true
+    }
+
+    /// Drops any explicit (non-inferred) Skill binding whose span `keep`
+    /// rejects, leaving inferred Skills and other binding kinds intact.
+    /// Answers whether any binding was removed.
+    pub(crate) fn retain_explicit_skills(
+        &mut self,
+        mut keep: impl FnMut(&Range<usize>) -> bool,
+    ) -> bool {
+        let before = self.0.len();
+        self.0.retain(|binding| match &binding.kind {
+            BindingKind::Skill(skill) if !skill.is_inferred() => keep(&binding.span),
+            _ => true,
+        });
+        self.0.len() != before
+    }
+
     /// Keeps every binding of another kind, and each Skill Invocation `keep`
     /// accepts.
     fn retain_skills(&mut self, mut keep: impl FnMut(&skill::BoundSkill) -> bool) {
@@ -482,5 +528,27 @@ mod tests {
         assert_eq!(bindings.covering_units(5..10), 5..17);
         assert_eq!(bindings.covering_units(12..19), 8..19);
         assert_eq!(bindings.covering_units(17..19), 17..19);
+    }
+
+    #[test]
+    fn explicit_skill_invocation_binding_replaces_inferred_and_retains_by_span() {
+        let mut draft = crate::draft::Draft::default();
+        draft.replace(0..0, "use $review and $lint");
+        let review = invocation("review", 4..11);
+        assert!(draft.bind_skill_invocation(&review));
+        assert!(
+            !draft.bind_skill_invocation(&review),
+            "re-binding the identical explicit invocation is a no-op"
+        );
+        let mismatched = invocation("other", 16..21);
+        assert!(
+            !draft.bind_skill_invocation(&mismatched),
+            "mismatched text at span is refused"
+        );
+        let lint = invocation("lint", 16..21);
+        assert!(draft.bind_skill_invocation(&lint));
+        assert_eq!(spans(draft.bindings()), vec![4..11, 16..21]);
+        draft.retain_explicit_skills(|span| *span == (4..11));
+        assert_eq!(spans(draft.bindings()), vec![4..11]);
     }
 }

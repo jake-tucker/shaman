@@ -20,8 +20,8 @@ use std::{
 
 use shaman_protocol::{
     AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, PromptId,
-    SessionReference, SkillCatalog, SkillDescriptor, SkillId,
-    session_projection::describe_attachments,
+    SessionReference, SkillCatalog, SkillDescriptor, SkillId, SkillInvocation,
+    session_projection::describe_attachments, skill_marker_matches,
 };
 
 use crate::text_binding::{BoundAttachment, SkillIssue, TextBindings, image_label, paste_label};
@@ -228,6 +228,34 @@ impl Draft {
         self.bindings
             .bind_skill(start..start + written.len(), skill);
         Some(end)
+    }
+
+    /// Binds an explicit Skill Invocation at its span in the draft's text (as a
+    /// toolkit editor's inline pill syncs back into the draft, e.g. on
+    /// insertion or undo), where the text at that span reads as `$name`.
+    /// Answers whether a new binding was added.
+    pub fn bind_skill_invocation(&mut self, invocation: &SkillInvocation) -> bool {
+        let span = invocation.span.range();
+        let Some(written) = self.text.get(span) else {
+            return false;
+        };
+        if !skill_marker_matches(written, &invocation.name) {
+            return false;
+        }
+        if self.bindings.bind_skill_invocation(invocation) {
+            self.invalidate_retry_after_edit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops any explicit Skill Invocation binding whose span `keep` rejects,
+    /// leaving inferred Skills and other binding kinds intact.
+    pub fn retain_explicit_skills(&mut self, keep: impl FnMut(&Range<usize>) -> bool) {
+        if self.bindings.retain_explicit_skills(keep) {
+            self.invalidate_retry_after_edit();
+        }
     }
 
     /// Writes the next `[Image N]` label and a space in place of `range`,
