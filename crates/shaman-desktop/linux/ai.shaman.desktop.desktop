@@ -1,0 +1,14 @@
+# The Linux application id (`ai.shaman.desktop`) must match this filename, the icon names under
+# `~/.local/share/icons/hicolor`, the single-instance id, and the notification identity. Never change it
+# lightly: desktop launchers, window matching, and notification settings bind to it across upgrades
+# (mirroring `APP_ID` in `crates/shaman-desktop/src/launch.rs` and `ai.shaman.cli` in `build.yml`).
+[Desktop Entry]
+Type=Application
+Name=Shaman
+Comment=Desktop client for Shaman
+Exec=shaman-desktop
+Icon=ai.shaman.desktop
+Terminal=false
+Categories=Development;
+StartupNotify=true
+StartupWMClass=ai.shaman.desktop

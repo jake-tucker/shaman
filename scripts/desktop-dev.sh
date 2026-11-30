@@ -58,49 +58,6 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 0
 fi
 
-# The app's lowest macOS, named once in its crate.
-minimum=$("$root/crates/shaman-desktop/macos/minimum-version.sh")
-
-bundle="$built/Shaman Dev.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
-cp -f "$app" "$bundle/Contents/MacOS/shaman-desktop"
-cp -f "$shaman" "$bundle/Contents/Helpers/shaman"
-# The compiled App icon and its fallback: `CFBundleIconName` names the first, `CFBundleIconFile` the second.
-cp -f "$root/assets/icon/Assets.car" "$root/assets/icon/AppIcon.icns" "$bundle/Contents/Resources/"
-cat > "$bundle/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIdentifier</key>
-    <string>ai.shaman.desktop.dev</string>
-    <key>CFBundleName</key>
-    <string>Shaman Dev</string>
-    <key>CFBundleDisplayName</key>
-    <string>Shaman Dev</string>
-    <key>CFBundleExecutable</key>
-    <string>shaman-desktop</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleIconName</key>
-    <string>AppIcon</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>$minimum</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-
-# The carried `shaman` is signed by itself, under the identifier the release signs it with, before the bundle around
-# it is signed; both ad hoc (`-`), which needs no identity.
-codesign --force --sign - --identifier ai.shaman.cli "$bundle/Contents/Helpers/shaman"
-codesign --force --sign - "$bundle"
-codesign --verify --strict "$bundle"
-
-echo "Built $bundle"
-echo "Open it with: open \"$bundle\""
+# Bundle assembly lives in one script, `scripts/package-desktop.sh`, used for both release packages and the
+# ad-hoc signed development bundle.
+"$root/scripts/package-desktop.sh" --dev-bundle --app "$app" --shaman "$shaman" --out "$built"
