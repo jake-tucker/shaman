@@ -1381,7 +1381,17 @@ impl RunLoop {
             | RuntimeEvent::ApprovalPostureUpdated { .. }
             | RuntimeEvent::ApprovalPostureUpdateFailed { .. }
             | RuntimeEvent::SettingMutated { .. }
-            | RuntimeEvent::SettingMutationFailed { .. } => {}
+            | RuntimeEvent::SettingMutationFailed { .. }
+            | RuntimeEvent::TitleProposalOffered { .. }
+            | RuntimeEvent::TitleProposed { .. }
+            | RuntimeEvent::SessionTitleSaved { .. }
+            | RuntimeEvent::SessionTitleSetFailed { .. }
+            | RuntimeEvent::SessionDeleted { .. }
+            | RuntimeEvent::SessionDeletionFailed { .. }
+            | RuntimeEvent::SessionIconSet { .. }
+            | RuntimeEvent::SessionIconSetFailed { .. }
+            | RuntimeEvent::WorkspaceIconSet { .. }
+            | RuntimeEvent::WorkspaceIconSetFailed { .. } => {}
             RuntimeEvent::Tick => {
                 self.needs_redraw = true;
                 let transition = self

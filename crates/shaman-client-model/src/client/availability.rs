@@ -160,6 +160,38 @@ impl ClientModel {
         })
     }
 
+    /// Whether `session` (the open Session or any listed row) is currently
+    /// Working.
+    pub fn session_is_working(&self, session: &shaman_protocol::SessionReference) -> bool {
+        if self.open.reference() == Some(session) && self.open_session_is_working() {
+            return true;
+        }
+        self.sidebar.listing().is_working(session)
+    }
+
+    /// Why `session` cannot be deleted right now, or `None` when it may be
+    /// asked to delete. Unreadable rows are never considered Working or
+    /// Subagents, so they may always be deleted.
+    pub fn delete_session_refusal(
+        &self,
+        session: &shaman_protocol::SessionReference,
+    ) -> Option<String> {
+        let is_subagent = (self.open.reference() == Some(session)
+            && self.open_session_is_subagent())
+            || self
+                .sidebar
+                .listed_session(session)
+                .and_then(|listed| listed.readable())
+                .is_some_and(|summary| summary.session.is_subagent());
+        if is_subagent {
+            return Some("A subagent's session is deleted with its parent".to_owned());
+        }
+        if self.session_is_working(session) {
+            return Some("Stop this session before deleting it".to_owned());
+        }
+        None
+    }
+
     /// Whether the open Session is a Subagent's Session.
     pub fn open_session_is_subagent(&self) -> bool {
         self.open

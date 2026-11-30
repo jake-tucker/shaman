@@ -417,6 +417,47 @@ pub enum RuntimeRequest {
         request_id: u64,
         mutation: Box<SettingMutation>,
     },
+    /// Ask `session`'s Origin whether it would derive a Title proposal for it,
+    /// answering with [`crate::RuntimeEvent::TitleProposalOffered`].
+    AskTitleProposalOffer {
+        session: SessionReference,
+        opening_id: u64,
+    },
+    /// Ask `session`'s Origin for a derived Title proposal, superseding any
+    /// previous derivation in flight and answering with
+    /// [`crate::RuntimeEvent::TitleProposed`].
+    ProposeSessionTitle {
+        session: SessionReference,
+        request_id: u64,
+    },
+    /// Abandon any in-flight Title derivation request.
+    CancelTitleProposal,
+    /// Save `title` as `session`'s Title on its Origin, answering with
+    /// [`crate::RuntimeEvent::SessionTitleSaved`] or
+    /// [`crate::RuntimeEvent::SessionTitleSetFailed`].
+    SetSessionTitle {
+        session: SessionReference,
+        title: String,
+    },
+    /// Delete `session` on its Origin, answering with
+    /// [`crate::RuntimeEvent::SessionDeleted`] or
+    /// [`crate::RuntimeEvent::SessionDeletionFailed`].
+    DeleteSession { session: SessionReference },
+    /// Set `session`'s Icon to `icon` on its Origin, answering with
+    /// [`crate::RuntimeEvent::SessionIconSet`] or
+    /// [`crate::RuntimeEvent::SessionIconSetFailed`].
+    SetSessionIcon {
+        session: SessionReference,
+        icon: String,
+    },
+    /// Set `workspace_id`'s Icon to `icon` on `origin`, answering with
+    /// [`crate::RuntimeEvent::WorkspaceIconSet`] or
+    /// [`crate::RuntimeEvent::WorkspaceIconSetFailed`].
+    SetWorkspaceIcon {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+        icon: String,
+    },
 }
 
 /// What a Client wants the runtime to keep as things stand, handed on a

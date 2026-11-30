@@ -71,6 +71,8 @@ pub(crate) struct SessionTasks {
     /// The Session creation request currently in flight, if any; replaced and
     /// aborted whenever a retry supersedes it.
     creating_session: Option<(CreationAttempt, JoinHandle<()>)>,
+    /// An in-flight Title derivation task, aborted on cancel or when superseded.
+    title_proposal: Option<JoinHandle<()>>,
 }
 
 impl SessionTasks {
@@ -78,6 +80,20 @@ impl SessionTasks {
     /// earlier creation attempt so a delayed failure cannot race with a retry.
     pub(crate) fn replace_creation(&mut self, attempt: CreationAttempt, task: JoinHandle<()>) {
         if let Some((_, previous)) = self.creating_session.replace((attempt, task)) {
+            previous.abort();
+        }
+    }
+
+    /// Replaces any in-flight Title derivation task, aborting the previous one.
+    pub(crate) fn replace_title_proposal(&mut self, task: JoinHandle<()>) {
+        if let Some(previous) = self.title_proposal.replace(task) {
+            previous.abort();
+        }
+    }
+
+    /// Aborts any in-flight Title derivation task.
+    pub(crate) fn cancel_title_proposal(&mut self) {
+        if let Some(previous) = self.title_proposal.take() {
             previous.abort();
         }
     }
@@ -616,6 +632,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         if let Some((_, task)) = self.creating_session.take() {
+            task.abort();
+        }
+        if let Some(task) = self.title_proposal.take() {
             task.abort();
         }
     }

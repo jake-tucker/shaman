@@ -353,6 +353,81 @@ fn delete_session_is_unavailable_on_landing_provisional_subagent_and_working_ses
 }
 
 #[test]
+fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
+    use shaman_protocol::{
+        Session, SessionListItem, SessionReference, SessionSummary, UnreadableSessionSummary,
+        Workspace,
+    };
+
+    let mut m = model();
+    m.sidebar_mut().ask_for_sessions();
+    let request = m.sidebar_mut().take_listing_requests().remove(0);
+
+    let ws = Workspace::directory(crate::fixtures::root().to_path_buf());
+    let idle_session = Session::for_tests(ws.clone());
+    let idle_ref = SessionReference::new(Outlook::Local, idle_session.id);
+
+    let mut working_session = Session::for_tests(ws.clone());
+    working_session.working_since = Some(SessionTimestamp(42));
+    let working_ref = SessionReference::new(Outlook::Local, working_session.id);
+
+    let unreadable_id = SessionId::new();
+    let unreadable_ref = SessionReference::new(Outlook::Local, unreadable_id);
+
+    let make_summary = |session: Session, title: &str| {
+        SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session,
+            title: title.to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(1),
+            updated_at: SessionTimestamp(1),
+        }))
+    };
+
+    m.sidebar_mut().load(
+        &request,
+        vec![
+            make_summary(idle_session, "Idle"),
+            make_summary(working_session, "Working"),
+            SessionListItem::Unreadable(UnreadableSessionSummary {
+                id: unreadable_id,
+                title: "Corrupt".to_owned(),
+                workspace: Some(ws),
+                created_at: SessionTimestamp(1),
+                updated_at: SessionTimestamp(1),
+            }),
+        ],
+    );
+
+    assert_eq!(m.delete_session_refusal(&idle_ref), None);
+    assert_eq!(
+        m.delete_session_refusal(&working_ref).as_deref(),
+        Some("Stop this session before deleting it")
+    );
+    assert_eq!(m.delete_session_refusal(&unreadable_ref), None);
+
+    // A Session that begins working via a catalog event becomes refused live.
+    m.sidebar_mut().take_catalog_event(
+        &Outlook::Local,
+        &ManagedEvent::SessionWorkingChanged(shaman_protocol::SessionWorkingChanged {
+            session_id: idle_ref.session_id,
+            working_since: Some(SessionTimestamp(100)),
+        }),
+        true,
+    );
+    assert_eq!(
+        m.delete_session_refusal(&idle_ref).as_deref(),
+        Some("Stop this session before deleting it")
+    );
+}
+
+#[test]
 fn queued_prompts_intervention_and_subagent_browse_dim_when_empty() {
     let desktop = AvailabilityContext::for_desktop();
     let tui = AvailabilityContext::for_tui();

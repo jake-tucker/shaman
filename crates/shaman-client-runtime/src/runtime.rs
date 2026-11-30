@@ -814,11 +814,19 @@ impl<C: Client> Runtime<C> {
             }
             Arrival::Answer(mut event) => {
                 match &mut event {
-                    RuntimeEvent::WorkspaceDescriptionSaved { origin, .. } => {
+                    RuntimeEvent::WorkspaceDescriptionSaved { origin, .. }
+                    | RuntimeEvent::WorkspaceIconSet { origin, .. }
+                    | RuntimeEvent::WorkspaceIconSetFailed { origin, .. } => {
                         *origin = self.known_remotes.resolve_origin(origin);
                     }
                     RuntimeEvent::ApprovalPostureUpdated { session }
-                    | RuntimeEvent::ApprovalPostureUpdateFailed { session, .. } => {
+                    | RuntimeEvent::ApprovalPostureUpdateFailed { session, .. }
+                    | RuntimeEvent::SessionTitleSaved { session }
+                    | RuntimeEvent::SessionTitleSetFailed { session, .. }
+                    | RuntimeEvent::SessionDeleted { session }
+                    | RuntimeEvent::SessionDeletionFailed { session, .. }
+                    | RuntimeEvent::SessionIconSet { session }
+                    | RuntimeEvent::SessionIconSetFailed { session, .. } => {
                         session.origin = self.known_remotes.resolve_origin(&session.origin);
                     }
                     _ => {}
@@ -1481,6 +1489,68 @@ impl<C: Client> Runtime<C> {
                     self.managed.administration(),
                     request_id,
                     *mutation,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::AskTitleProposalOffer {
+                session,
+                opening_id,
+            } => {
+                crate::spawn::spawn_title_proposal_offer(
+                    self.commands_for(session.origin),
+                    session.session_id,
+                    opening_id,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::ProposeSessionTitle {
+                session,
+                request_id,
+            } => {
+                let task = crate::spawn::spawn_title_proposal(
+                    self.commands_for(session.origin),
+                    session.session_id,
+                    request_id,
+                    self.arrivals.clone(),
+                );
+                self.tasks.replace_title_proposal(task);
+            }
+            RuntimeRequest::CancelTitleProposal => {
+                self.tasks.cancel_title_proposal();
+            }
+            RuntimeRequest::SetSessionTitle { session, title } => {
+                crate::spawn::spawn_session_title_set(
+                    self.commands_for(session.origin.clone()),
+                    session,
+                    title,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::DeleteSession { session } => {
+                crate::spawn::spawn_session_delete(
+                    self.commands_for(session.origin.clone()),
+                    session,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::SetSessionIcon { session, icon } => {
+                crate::spawn::spawn_session_icon_set(
+                    self.commands_for(session.origin.clone()),
+                    session,
+                    icon,
+                    self.arrivals.clone(),
+                );
+            }
+            RuntimeRequest::SetWorkspaceIcon {
+                origin,
+                workspace_id,
+                icon,
+            } => {
+                crate::spawn::spawn_workspace_icon_set(
+                    self.commands_for(origin.clone()),
+                    origin,
+                    workspace_id,
+                    icon,
                     self.arrivals.clone(),
                 );
             }

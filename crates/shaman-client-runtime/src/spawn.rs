@@ -1298,6 +1298,134 @@ pub(crate) fn spawn_setting_mutation(
     });
 }
 
+/// Asks `session`'s Origin whether it would derive a Title proposal for it.
+/// An Origin that cannot answer offers none so manual renaming still works.
+pub(crate) fn spawn_title_proposal_offer(
+    commands: SessionCommands,
+    session_id: SessionId,
+    opening_id: u64,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let offered = commands
+            .session_title_proposal_offered(session_id)
+            .await
+            .unwrap_or(false);
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::TitleProposalOffered {
+            opening_id,
+            offered,
+        }));
+    });
+}
+
+/// Asks `session`'s Origin for a derived Title proposal. Aborting the returned
+/// [`JoinHandle`] abandons the request.
+pub(crate) fn spawn_title_proposal(
+    commands: SessionCommands,
+    session_id: SessionId,
+    request_id: u64,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = commands
+            .propose_session_title(session_id)
+            .await
+            .map_err(|error| match error.downcast_ref::<SessionError>() {
+                Some(refusal) => refusal.message.clone(),
+                None => format!("{error:#}"),
+            });
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::TitleProposed {
+            request_id,
+            result,
+        }));
+    })
+}
+
+/// Sends a user-written Title to `session`'s Origin.
+pub(crate) fn spawn_session_title_set(
+    commands: SessionCommands,
+    session: SessionReference,
+    title: String,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands.set_session_title(session.session_id, &title).await {
+            Ok(_) => RuntimeEvent::SessionTitleSaved { session },
+            Err(error) => RuntimeEvent::SessionTitleSetFailed {
+                session,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
+    });
+}
+
+/// Deletes `session` on its Origin, preserving any typed [`SessionErrorCode`]
+/// on refusal.
+pub(crate) fn spawn_session_delete(
+    commands: SessionCommands,
+    session: SessionReference,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands.delete_session(session.session_id).await {
+            Ok(()) => RuntimeEvent::SessionDeleted { session },
+            Err(error) => {
+                let code = error.downcast_ref::<SessionError>().map(|e| e.code);
+                RuntimeEvent::SessionDeletionFailed {
+                    session,
+                    code,
+                    error: error.to_string(),
+                }
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
+    });
+}
+
+/// Sets `session`'s Icon on its Origin.
+pub(crate) fn spawn_session_icon_set(
+    commands: SessionCommands,
+    session: SessionReference,
+    icon: String,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands.set_session_icon(session.session_id, &icon).await {
+            Ok(_) => RuntimeEvent::SessionIconSet { session },
+            Err(error) => RuntimeEvent::SessionIconSetFailed {
+                session,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
+    });
+}
+
+/// Sets `workspace_id`'s Icon on `origin`.
+pub(crate) fn spawn_workspace_icon_set(
+    commands: SessionCommands,
+    origin: Outlook,
+    workspace_id: WorkspaceId,
+    icon: String,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let event = match commands.set_workspace_icon(&workspace_id, &icon).await {
+            Ok(()) => RuntimeEvent::WorkspaceIconSet {
+                origin,
+                workspace_id,
+            },
+            Err(error) => RuntimeEvent::WorkspaceIconSetFailed {
+                origin,
+                workspace_id,
+                error: error.to_string(),
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(event));
+    });
+}
+
 /// What a Session stream's failure says of its Remote's Pairing, where it
 /// says the Remote failed for good.
 pub(crate) fn remote_failure_from_session_error(

@@ -31,11 +31,14 @@ pub const UNREADABLE_MARKER: &str = concat!("[", unreadable!(), "]");
 /// it says it of itself.
 pub const SETTLED: &str = "Settled";
 
-/// What the context menu's items say: to open a row's Session, and to move it
-/// to the shelf it is not on.
+/// What the context menu's items say: to open a row's Session, move it to the
+/// shelf it is not on, rename it, choose its Icon, or delete it.
 pub const OPEN: &str = "Open";
 pub const SETTLE: &str = "Settle";
 pub const UNSETTLE: &str = "Unsettle";
+pub const RENAME: &str = "Rename";
+pub const CHOOSE_ICON: &str = "Choose icon";
+pub const DELETE: &str = "Delete";
 
 /// What the affordance closing a capped settled shelf says, `count` being how
 /// many rows asking brings up.

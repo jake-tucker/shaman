@@ -341,4 +341,53 @@ pub enum RuntimeEvent {
         request_id: u64,
         error: String,
     },
+    /// Whether `opening_id`'s Session Origin offers derived Title proposals.
+    TitleProposalOffered {
+        opening_id: u64,
+        offered: bool,
+    },
+    /// The result of a Title derivation request.
+    TitleProposed {
+        request_id: u64,
+        result: Result<String, String>,
+    },
+    /// The Server saved the Title for `session`.
+    SessionTitleSaved {
+        session: SessionReference,
+    },
+    /// The Server refused or failed saving the Title for `session`.
+    SessionTitleSetFailed {
+        session: SessionReference,
+        error: String,
+    },
+    /// The Server deleted `session`.
+    SessionDeleted {
+        session: SessionReference,
+    },
+    /// The Server refused or failed deleting `session`.
+    SessionDeletionFailed {
+        session: SessionReference,
+        code: Option<SessionErrorCode>,
+        error: String,
+    },
+    /// The Server updated `session`'s Icon.
+    SessionIconSet {
+        session: SessionReference,
+    },
+    /// The Server refused or failed updating `session`'s Icon.
+    SessionIconSetFailed {
+        session: SessionReference,
+        error: String,
+    },
+    /// The Server updated `workspace_id`'s Icon on `origin`.
+    WorkspaceIconSet {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+    },
+    /// The Server refused or failed updating `workspace_id`'s Icon on `origin`.
+    WorkspaceIconSetFailed {
+        origin: Outlook,
+        workspace_id: WorkspaceId,
+        error: String,
+    },
 }

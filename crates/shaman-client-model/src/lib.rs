@@ -69,6 +69,7 @@ pub mod file_diffs;
 #[cfg(test)]
 mod fixtures;
 pub mod header;
+pub mod icon_picker;
 pub mod keys;
 pub mod landing;
 pub mod listing;
@@ -82,6 +83,7 @@ pub mod palette;
 pub mod pictures;
 pub mod promotion;
 pub mod remotes;
+pub mod rename_dialog;
 pub mod session;
 pub mod sidebar;
 pub mod status;

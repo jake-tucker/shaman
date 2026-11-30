@@ -1095,6 +1095,26 @@ impl SessionListing {
         working
     }
 
+    /// Whether `session` is currently working on its Origin, combining any
+    /// lifecycle working-state override with the cached readable listing row.
+    pub fn is_working(&self, session: &SessionReference) -> bool {
+        let Some(origin) = self.origins.get(&session.origin) else {
+            return false;
+        };
+        if let Some(&working) = origin.working_overrides.get(&session.session_id) {
+            return working;
+        }
+        origin
+            .sessions
+            .iter()
+            .find(|listed| listed.id() == session.session_id)
+            .and_then(|listed| listed.readable())
+            .is_some_and(|summary| {
+                summary.session.working_since.is_some()
+                    || summary.session.status == shaman_protocol::SessionStatus::Active
+            })
+    }
+
     /// Clears all working state tracked for `origin` — both lifecycle working
     /// overrides and `working_since` on cached readable rows — once a
     /// replacement Server connects and nothing from the old Server is still
