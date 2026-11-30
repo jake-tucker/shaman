@@ -5,8 +5,10 @@
 #
 # Environment:
 #   SHAMAN_VERSION      Release to install, e.g. v0.1.1. Defaults to the latest release.
-#   SHAMAN_INSTALL_DIR  Directory the binary goes in. Defaults to ~/.local/bin.
-#   SHAMAN_YES          Set to 1 to answer yes to every question, for unattended installs.
+#   SHAMAN_INSTALL_DIR  Directory the CLI (and on Linux, desktop) binary goes in. Defaults to ~/.local/bin.
+#   SHAMAN_DESKTOP      Set to 1 to install the desktop app as well, or 0 to skip it, silencing the question.
+#   SHAMAN_YES          Set to 1 to answer yes to stopping Shaman and updating PATH, for unattended installs.
+#                       Does not answer whether to install the desktop app.
 #
 # Talks only to GitHub's release pages and downloads, never its API, whose anonymous rate limit is shared by
 # everyone behind one IP address. Kept to what macOS's bash 3.2 runs.
@@ -14,7 +16,26 @@
 set -euo pipefail
 
 REPO=jake-tucker/shaman
-RELEASES=https://github.com/$REPO/releases
+RELEASES=${SHAMAN_RELEASES_URL:-https://github.com/$REPO/releases}
+# The app's identity on every platform: macOS bundle id, Linux app id, desktop entry, and icons.
+# Never change it lightly: notifications, launchers, and upgrades bind to it.
+APP_ID=ai.shaman.desktop
+
+_INSTALL_TMP=
+_INSTALL_MOUNT=
+
+cleanup() {
+  if [ -n "$_INSTALL_MOUNT" ]; then
+    hdiutil detach "$_INSTALL_MOUNT" -quiet 2> /dev/null \
+      || hdiutil detach -force "$_INSTALL_MOUNT" -quiet 2> /dev/null \
+      || true
+    _INSTALL_MOUNT=
+  fi
+  if [ -n "$_INSTALL_TMP" ] && [ -d "$_INSTALL_TMP" ]; then
+    rm -rf "$_INSTALL_TMP"
+    _INSTALL_TMP=
+  fi
+}
 
 say() {
   printf '%s\n' "$*"
@@ -34,11 +55,8 @@ has_terminal() {
   (: < /dev/tty) 2> /dev/null
 }
 
-confirm() {
+ask_yes_no() {
   local reply
-  if [ "${SHAMAN_YES:-}" = 1 ]; then
-    return 0
-  fi
   has_terminal || return 1
   printf '%s [y/N] ' "$1" > /dev/tty
   read -r reply < /dev/tty || return 1
@@ -46,6 +64,13 @@ confirm() {
     [yY] | [yY][eE][sS]) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+confirm() {
+  if [ "${SHAMAN_YES:-}" = 1 ]; then
+    return 0
+  fi
+  ask_yes_no "$1"
 }
 
 detect_target() {
@@ -91,6 +116,148 @@ sha256() {
   fi
 }
 
+find_macos_app() {
+  local dest=$1 system_apps=$2 user_apps=$3 target_link bundle
+  if [ -L "$dest" ]; then
+    target_link=$(readlink "$dest" || true)
+    case "$target_link" in
+      */Shaman.app/Contents/Helpers/shaman)
+        bundle=${target_link%/Contents/Helpers/shaman}
+        if [ -d "$bundle" ]; then
+          say "$bundle"
+          return 0
+        fi
+        ;;
+    esac
+  fi
+  if [ -d "$system_apps/Shaman.app" ]; then
+    say "$system_apps/Shaman.app"
+    return 0
+  fi
+  if [ -d "$user_apps/Shaman.app" ]; then
+    say "$user_apps/Shaman.app"
+    return 0
+  fi
+  return 1
+}
+
+macos_app_pids() {
+  local exe=$1 resolved_dir resolved_exe
+  resolved_dir=$(cd "$(dirname "$exe")" 2> /dev/null && pwd -P) || return 0
+  resolved_exe="$resolved_dir/$(basename "$exe")"
+  ps -axo pid=,stat=,comm= | TARGET="$resolved_exe" RAW="$exe" awk '
+    {
+      pid = $1
+      stat = $2
+      if (substr(stat, 1, 1) == "Z") next
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "")
+      if ($0 == ENVIRON["TARGET"] || $0 == ENVIRON["RAW"]) print pid
+    }
+  '
+}
+
+quit_macos_app() {
+  local app_bundle=$1 exe=$2 pids pid attempt
+  pids=$(macos_app_pids "$exe")
+  [ -n "$pids" ] || return 0
+
+  osascript -e 'on run argv' \
+    -e 'if application (item 1 of argv) is running then' \
+    -e 'tell application (item 1 of argv) to quit' \
+    -e 'end if' \
+    -e 'end run' "$app_bundle" > /dev/null 2>&1 || true
+
+  attempt=0
+  while [ "$attempt" -lt 50 ]; do
+    pids=$(macos_app_pids "$exe")
+    [ -n "$pids" ] || return 0
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    kill -TERM "$pid" 2> /dev/null || true
+  done <<< "$pids"
+
+  attempt=0
+  while [ "$attempt" -lt 30 ]; do
+    pids=$(macos_app_pids "$exe")
+    [ -n "$pids" ] || return 0
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+
+  return 1
+}
+
+linux_app_pids() {
+  local exe=$1 resolved_dir resolved_exe proc_exe link pid
+  resolved_dir=$(cd "$(dirname "$exe")" 2> /dev/null && pwd -P) || return 0
+  resolved_exe="$resolved_dir/$(basename "$exe")"
+  for proc_exe in /proc/[0-9]*/exe; do
+    [ -L "$proc_exe" ] || continue
+    link=$(readlink "$proc_exe" 2> /dev/null || true)
+    link=${link% (deleted)}
+    if [ "$link" = "$resolved_exe" ] || [ "$link" = "$exe" ]; then
+      pid=${proc_exe#/proc/}
+      pid=${pid%/exe}
+      say "$pid"
+    fi
+  done
+}
+
+quit_linux_app() {
+  local exe=$1 pids pid attempt
+  pids=$(linux_app_pids "$exe")
+  [ -n "$pids" ] || return 0
+
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    kill -TERM "$pid" 2> /dev/null || true
+  done <<< "$pids"
+
+  attempt=0
+  while [ "$attempt" -lt 50 ]; do
+    pids=$(linux_app_pids "$exe")
+    [ -n "$pids" ] || return 0
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+
+  return 1
+}
+
+# Quotes and escapes an executable path for a Desktop Entry Exec= key when needed.
+format_desktop_exec() {
+  awk '
+    BEGIN {
+      p = ARGV[1]
+      ARGV[1] = ""
+      gsub(/%/, "%%", p)
+      if (p ~ /[[:space:]\042\047\134><~|&;$*?#()\140]/) {
+        gsub(/\\/, "\\\\\\\\", p)
+        gsub(/\042/, "\\\\\042", p)
+        gsub(/\140/, "\\\\\140", p)
+        gsub(/\$/, "\\\\$", p)
+        printf "\"%s\"\n", p
+      } else {
+        printf "%s\n", p
+      }
+      exit
+    }
+  ' "$1"
+}
+
+write_desktop_entry() {
+  local src=$1 dest=$2 exec_value=$3
+  awk '
+    BEGIN { exec_line = "Exec=" ARGV[1]; ARGV[1] = "" }
+    /^Exec=/ { print exec_line; next }
+    { print }
+  ' "$exec_value" "$src" > "$dest"
+}
+
 # Asks before adding the install directory to PATH, and only when it is not already there.
 ensure_on_path() {
   local dir=$1 rc line
@@ -127,16 +294,20 @@ ensure_on_path() {
 }
 
 main() {
-  local target install_dir dest tag file digest installed running tmp actual
+  local target os install_dir dest desktop_dest tag file digest installed tmp actual
+  local system_apps user_apps existing_app app_dir app_bundle xdg_data_home desktop_entry_dest
+  local desktop_installed want_desktop shaman_cmd app_running server_running
+  local mount_point staged_app old_app pkg_dir abs_install_dir exec_value rel
 
   need curl
-  need tar
   need awk
   command -v sha256sum > /dev/null 2>&1 || need shasum
 
   target=$(detect_target)
+  os=$(uname -s)
   install_dir=${SHAMAN_INSTALL_DIR:-$HOME/.local/bin}
   dest=$install_dir/shaman
+  desktop_dest=$install_dir/shaman-desktop
 
   if [ -n "${SHAMAN_VERSION:-}" ]; then
     tag=$SHAMAN_VERSION
@@ -151,29 +322,138 @@ main() {
     fail "The release $tag is not a Shaman release, which are tagged like v0.1.2. Set SHAMAN_VERSION to the Shaman release to install."
   fi
 
-  if [ -x "$dest" ]; then
-    installed=$("$dest" --version 2> /dev/null | awk '{ print $2 }' || true)
-    if [ "v$installed" = "$tag" ]; then
+  if [ -n "${SHAMAN_DESKTOP:-}" ] && [ "$SHAMAN_DESKTOP" != 0 ] && [ "$SHAMAN_DESKTOP" != 1 ]; then
+    fail "SHAMAN_DESKTOP must be 0 or 1, got '$SHAMAN_DESKTOP'."
+  fi
+
+  desktop_installed=false
+  system_apps=${SHAMAN_APPLICATIONS_DIR:-/Applications}
+  user_apps=$HOME/Applications
+  app_dir=
+  app_bundle=
+  xdg_data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+  desktop_entry_dest=$xdg_data_home/applications/$APP_ID.desktop
+
+  if [ "$os" = Darwin ]; then
+    existing_app=$(find_macos_app "$dest" "$system_apps" "$user_apps" || true)
+    if [ -n "$existing_app" ]; then
+      desktop_installed=true
+      app_bundle=$existing_app
+      app_dir=$(dirname "$app_bundle")
+    fi
+  elif [ -x "$desktop_dest" ]; then
+    desktop_installed=true
+  fi
+
+  shaman_cmd=
+  if [ "$os" = Darwin ] && [ -n "$app_bundle" ] && [ -x "$app_bundle/Contents/Helpers/shaman" ]; then
+    shaman_cmd="$app_bundle/Contents/Helpers/shaman"
+  elif [ -x "$dest" ]; then
+    shaman_cmd=$dest
+  fi
+
+  installed=
+  if [ -n "$shaman_cmd" ]; then
+    installed=$("$shaman_cmd" --version 2> /dev/null | awk '{ print $2 }' || true)
+  fi
+
+  # Asked before the "already installed" return so re-running can add the desktop app to an existing install.
+  # SHAMAN_YES does not answer this question.
+  if [ "$desktop_installed" = true ]; then
+    want_desktop=true
+  elif [ "${SHAMAN_DESKTOP:-}" = 1 ]; then
+    want_desktop=true
+  elif [ "${SHAMAN_DESKTOP:-}" = 0 ]; then
+    want_desktop=false
+  elif ask_yes_no "Install the desktop app as well?"; then
+    want_desktop=true
+  else
+    want_desktop=false
+  fi
+
+  if [ "$want_desktop" = false ]; then
+    if [ -x "$dest" ] && [ "v$installed" = "$tag" ]; then
       say "Shaman $tag is already installed at $dest."
+      ensure_on_path "$install_dir"
+      return 0
+    fi
+  elif [ "$desktop_installed" = true ]; then
+    if [ "$os" = Darwin ]; then
+      if [ "v$installed" = "$tag" ] && [ -L "$dest" ] \
+        && [ "$(readlink "$dest" || true)" = "$app_bundle/Contents/Helpers/shaman" ]; then
+        say "Shaman $tag is already installed at $app_bundle."
+        ensure_on_path "$install_dir"
+        return 0
+      fi
+    elif [ -x "$dest" ] && [ "v$installed" = "$tag" ] && [ -f "$desktop_entry_dest" ]; then
+      say "Shaman $tag is already installed at $install_dir."
       ensure_on_path "$install_dir"
       return 0
     fi
   fi
 
+  if [ "$want_desktop" = true ] && [ "$os" = Darwin ]; then
+    need hdiutil
+    need ditto
+    if [ "$desktop_installed" = false ]; then
+      if [ -d "$system_apps" ] && [ -w "$system_apps" ]; then
+        app_dir=$system_apps
+      else
+        app_dir=$user_apps
+      fi
+      app_bundle=$app_dir/Shaman.app
+    elif [ ! -w "$app_dir" ]; then
+      fail "Cannot write to $app_dir to upgrade $app_bundle."
+    fi
+  else
+    need tar
+  fi
+
   # Each release attaches its checksum beside each archive, so the archive is verified without GitHub's API.
-  file=shaman-$tag-$target.tar.gz
-  digest=$(curl -fsL "$RELEASES/download/$tag/$file.sha256" | awk '{ print $1; exit }') \
-    || fail "Shaman $tag has no build for $target, or publishes no checksum for it, so it cannot be verified."
+  if [ "$want_desktop" = true ]; then
+    if [ "$os" = Darwin ]; then
+      file=shaman-desktop-$tag-$target.dmg
+    else
+      file=shaman-desktop-$tag-$target.tar.gz
+    fi
+    if ! digest=$(curl -fsL "$RELEASES/download/$tag/$file.sha256" | awk '{ print $1; exit }'); then
+      if [ "$desktop_installed" = true ]; then
+        fail "Shaman $tag has no desktop app build for $target, or publishes no checksum for it. Because the desktop app is installed, nothing was upgraded so ${installed:+v}${installed:-the installed version} stays installed."
+      fi
+      fail "Shaman $tag has no desktop app build for $target, or publishes no checksum for it, so it cannot be verified."
+    fi
+  else
+    file=shaman-$tag-$target.tar.gz
+    digest=$(curl -fsL "$RELEASES/download/$tag/$file.sha256" | awk '{ print $1; exit }') \
+      || fail "Shaman $tag has no build for $target, or publishes no checksum for it, so it cannot be verified."
+  fi
   if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
     fail "The published checksum for $file is not a SHA-256 digest, so it cannot be verified."
   fi
 
   # Asked before anything is downloaded, and acted on only once the new binary is verified.
-  running=false
-  if [ -x "$dest" ] && "$dest" server status > /dev/null 2>&1; then
-    running=true
+  app_running=false
+  if [ "$desktop_installed" = true ]; then
+    if [ "$os" = Darwin ]; then
+      if [ -n "$(macos_app_pids "$app_bundle/Contents/MacOS/shaman-desktop")" ]; then
+        app_running=true
+      fi
+    elif [ -n "$(linux_app_pids "$desktop_dest")" ]; then
+      app_running=true
+    fi
+  fi
+
+  server_running=false
+  if [ -n "$shaman_cmd" ] && "$shaman_cmd" server status > /dev/null 2>&1; then
+    server_running=true
+  fi
+
+  if [ "$app_running" = true ] || [ "$server_running" = true ]; then
     if ! confirm "Shaman is running. Stopping it will interrupt any work in progress. Stop it and continue?"; then
       if [ "${SHAMAN_YES:-}" != 1 ] && ! has_terminal; then
+        if [ "$app_running" = true ]; then
+          fail "Shaman is running and there is no terminal to ask on. Close it and run 'shaman server stop', or set SHAMAN_YES=1, and try again."
+        fi
         fail "Shaman is running and there is no terminal to ask on. Stop it with 'shaman server stop', or set SHAMAN_YES=1, and try again."
       fi
       fail "Shaman is still running, so ${installed:+v}${installed:-the installed version} stays installed."
@@ -181,8 +461,8 @@ main() {
   fi
 
   tmp=$(mktemp -d)
-  # shellcheck disable=SC2064 # Expanded now: tmp is local, and gone by the time the trap runs.
-  trap "rm -rf '$tmp'" EXIT
+  _INSTALL_TMP=$tmp
+  trap cleanup EXIT
 
   say "Downloading Shaman $tag for $target"
   curl -fsSL -o "$tmp/$file" "$RELEASES/download/$tag/$file" || fail "Could not download $file."
@@ -191,20 +471,126 @@ main() {
   if [ "$actual" != "$digest" ]; then
     fail "$file does not match its published checksum (expected $digest, got $actual)."
   fi
-  tar -xzf "$tmp/$file" -C "$tmp"
 
-  if [ "$running" = true ]; then
-    say "Stopping Shaman"
-    "$dest" server stop > /dev/null || fail "Could not stop Shaman; ${installed:+v}${installed:-the installed version} stays installed."
+  if [ "$want_desktop" = true ] && [ "$os" = Darwin ]; then
+    mount_point="$tmp/mnt"
+    mkdir -p "$mount_point"
+    hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$tmp/$file" > /dev/null \
+      || fail "Could not mount $file."
+    _INSTALL_MOUNT=$mount_point
+    [ -d "$mount_point/Shaman.app" ] || fail "$file does not contain Shaman.app."
+    [ -f "$mount_point/Shaman.app/Contents/Helpers/shaman" ] \
+      || fail "$file does not contain Shaman.app/Contents/Helpers/shaman."
+  else
+    tar -xzf "$tmp/$file" -C "$tmp"
   fi
 
-  # Staged beside the destination so the rename that replaces the old binary is atomic.
-  mkdir -p "$install_dir"
-  cp "$tmp/shaman-$tag-$target/shaman" "$install_dir/.shaman.$$"
-  chmod 755 "$install_dir/.shaman.$$"
-  mv -f "$install_dir/.shaman.$$" "$dest"
+  # Quit the desktop app before stopping the Server so the window closes cleanly first.
+  if [ "$app_running" = true ]; then
+    say "Closing Shaman"
+    if [ "$os" = Darwin ]; then
+      quit_macos_app "$app_bundle" "$app_bundle/Contents/MacOS/shaman-desktop" \
+        || fail "Could not close Shaman; ${installed:+v}${installed:-the installed version} stays installed."
+    else
+      quit_linux_app "$desktop_dest" \
+        || fail "Could not close Shaman; ${installed:+v}${installed:-the installed version} stays installed."
+    fi
+  fi
 
-  say "Installed Shaman $tag to $dest"
+  if [ "$server_running" = true ] \
+    || { [ "$app_running" = true ] && [ -n "$shaman_cmd" ] && "$shaman_cmd" server status > /dev/null 2>&1; }; then
+    say "Stopping Shaman"
+    "$shaman_cmd" server stop > /dev/null \
+      || fail "Could not stop Shaman; ${installed:+v}${installed:-the installed version} stays installed."
+  fi
+
+  if [ "$want_desktop" = false ]; then
+    # Staged beside the destination so the rename that replaces the old binary is atomic.
+    mkdir -p "$install_dir"
+    cp "$tmp/shaman-$tag-$target/shaman" "$install_dir/.shaman.$$"
+    chmod 755 "$install_dir/.shaman.$$"
+    mv -f "$install_dir/.shaman.$$" "$dest"
+    say "Installed Shaman $tag to $dest"
+  elif [ "$os" = Darwin ]; then
+    mkdir -p "$app_dir"
+    app_dir=$(cd "$app_dir" && pwd)
+    app_bundle="$app_dir/Shaman.app"
+    staged_app="$app_dir/.Shaman.app.$$"
+    old_app="$app_dir/.Shaman.app.old.$$"
+    rm -rf "$staged_app" "$old_app"
+    if ! ditto "$mount_point/Shaman.app" "$staged_app"; then
+      rm -rf "$staged_app"
+      fail "Could not copy Shaman.app to $app_dir."
+    fi
+    if [ -d "$app_bundle" ]; then
+      mv "$app_bundle" "$old_app"
+      if ! mv "$staged_app" "$app_bundle"; then
+        mv "$old_app" "$app_bundle" 2> /dev/null || true
+        rm -rf "$staged_app"
+        fail "Could not replace $app_bundle."
+      fi
+      rm -rf "$old_app"
+    else
+      mv "$staged_app" "$app_bundle"
+    fi
+
+    hdiutil detach "$mount_point" -quiet 2> /dev/null \
+      || hdiutil detach -force "$mount_point" -quiet 2> /dev/null \
+      || true
+    _INSTALL_MOUNT=
+
+    mkdir -p "$install_dir"
+    ln -s "$app_bundle/Contents/Helpers/shaman" "$install_dir/.shaman.$$"
+    mv -f "$install_dir/.shaman.$$" "$dest"
+    say "Installed Shaman $tag to $app_bundle"
+  else
+    pkg_dir="$tmp/shaman-desktop-$tag-$target"
+    mkdir -p "$install_dir"
+    abs_install_dir=$(cd "$install_dir" && pwd)
+
+    cp "$pkg_dir/shaman" "$install_dir/.shaman.$$"
+    chmod 755 "$install_dir/.shaman.$$"
+    mv -f "$install_dir/.shaman.$$" "$dest"
+
+    cp "$pkg_dir/shaman-desktop" "$install_dir/.shaman-desktop.$$"
+    chmod 755 "$install_dir/.shaman-desktop.$$"
+    mv -f "$install_dir/.shaman-desktop.$$" "$desktop_dest"
+
+    exec_value=$(format_desktop_exec "$abs_install_dir/shaman-desktop")
+    mkdir -p "$xdg_data_home/applications"
+    write_desktop_entry \
+      "$pkg_dir/share/applications/$APP_ID.desktop" \
+      "$xdg_data_home/applications/.$APP_ID.desktop.$$" \
+      "$exec_value"
+    chmod 644 "$xdg_data_home/applications/.$APP_ID.desktop.$$"
+    mv -f "$xdg_data_home/applications/.$APP_ID.desktop.$$" "$desktop_entry_dest"
+
+    for rel in \
+      "scalable/apps/$APP_ID.svg" \
+      "48x48/apps/$APP_ID.png" \
+      "256x256/apps/$APP_ID.png"
+    do
+      mkdir -p "$xdg_data_home/icons/hicolor/$(dirname "$rel")"
+      cp "$pkg_dir/share/icons/hicolor/$rel" "$xdg_data_home/icons/hicolor/$rel.$$"
+      chmod 644 "$xdg_data_home/icons/hicolor/$rel.$$"
+      mv -f "$xdg_data_home/icons/hicolor/$rel.$$" "$xdg_data_home/icons/hicolor/$rel"
+    done
+
+    if command -v update-desktop-database > /dev/null 2>&1; then
+      update-desktop-database "$xdg_data_home/applications" 2> /dev/null || true
+    fi
+    if command -v gtk-update-icon-cache > /dev/null 2>&1 \
+      && [ -f "$xdg_data_home/icons/hicolor/index.theme" ]; then
+      gtk-update-icon-cache -q -t "$xdg_data_home/icons/hicolor" 2> /dev/null || true
+    fi
+
+    say "Installed Shaman $tag to $install_dir"
+  fi
+
+  if [ "$app_running" = true ]; then
+    say "Shaman was closed for the upgrade. Open Shaman again when you are ready."
+  fi
+
   ensure_on_path "$install_dir"
 }
 
