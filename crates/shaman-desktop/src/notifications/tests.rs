@@ -1407,3 +1407,73 @@ fn revoking_the_last_paired_remote_emits_empty_reconcile_catalog_origins() {
         "revoking the last paired Remote must reconcile catalog origins to empty: {asks:?}"
     );
 }
+
+#[test]
+fn pressing_notification_closes_command_palette_and_opens_target_session() {
+    let current = session_in("shaman");
+    let target = session_in("api");
+    let current_ref = SessionReference::new(Outlook::Local, current.id);
+    let target_ref = SessionReference::new(Outlook::Local, target.id);
+    let (mut rt, mut replies, recorded) = attached_window(vec![
+        fixtures::listed_at(&current, "Current work", SessionTimestamp(NOW)),
+        fixtures::listed_at(&target, "API work", SessionTimestamp(NOW)),
+    ]);
+
+    rt.update(|window, _| window.open_session(current_ref.clone()));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: current_ref,
+            snapshot: Box::new(fixtures::snapshot(&current, "Current work")),
+        },
+    );
+    let _ = asked(&mut replies);
+
+    // Raise a standing OS Notification for `target`.
+    land(
+        &mut rt,
+        server(standing_event(
+            target.id,
+            SessionStandingInputs {
+                pending_approvals: vec![ApprovalId::new()],
+                ..SessionStandingInputs::default()
+            },
+        )),
+    );
+    let notif_id = notification_id(&target_ref);
+    assert!(recorded.notifications.standing_by_id(&notif_id).is_some());
+
+    // Open the Command Palette and type a query into it.
+    rt.update(|window, _| {
+        assert!(window.open_palette());
+        window.palette.search = rune::TextEdit::new("settings");
+        window.palette.search.focused = true;
+        window.model.command_palette_mut().set_query("settings");
+    });
+    rt.frame(0.0);
+    assert!(rt.state.model.command_palette().is_open());
+    assert!(rt.state.palette.return_to.is_some());
+    assert!(crate::testing::find(&rt, crate::palette::PALETTE_PANEL_KEY).is_some());
+
+    // Pressing the OS Notification closes the Command Palette, resets its search & return target, and opens `target`.
+    rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id: notif_id,
+            activation_token: None,
+        });
+    });
+    rt.frame(0.0);
+    assert!(
+        !rt.state.model.command_palette().is_open(),
+        "OS Notification press must close the Command Palette"
+    );
+    assert!(rt.state.palette.return_to.is_none());
+    assert!(rt.state.palette.search.text.is_empty());
+    assert!(!rt.state.palette.search.focused);
+    assert!(crate::testing::find(&rt, crate::palette::PALETTE_PANEL_KEY).is_none());
+    assert_eq!(rt.state.model.open().route(), Some(&target_ref));
+    assert!(
+        rt.state.composer.focused,
+        "composer must hold focus on the opened target Session after closing the palette"
+    );
+}

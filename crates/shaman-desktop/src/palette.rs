@@ -597,6 +597,16 @@ impl Window {
         }
     }
 
+    /// Shuts the Command Palette and clears its search box and focus return target without restoring focus to the
+    /// previous surface (used when another transition takes over the window, such as leaving a Remote, pressing an OS
+    /// Notification, or ending a Server run).
+    pub(crate) fn close_palette_quietly(&mut self) {
+        self.palette.return_to = None;
+        self.palette.search.focused = false;
+        self.palette.search = TextEdit::new("");
+        self.model.command_palette_mut().close();
+    }
+
     /// Shuts the Command Palette without running anything and gives the keys back to where they were.
     pub(crate) fn dismiss_palette(&mut self, tx: &mut Tx) {
         if !self.model.command_palette().is_open() {

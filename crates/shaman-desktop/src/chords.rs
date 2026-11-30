@@ -5,8 +5,8 @@
 //! (`SemanticCommandDescriptor::window`), so the catalog is the one table of them: the window turns each into Rune's
 //! chord and lets Rune match the keys pressed against it, as Rune matches any chord on each platform's keyboard.
 //!
-//! A key is resolved to a command from the surface the model names (`ClientModel::key_surface`). Commands whose
-//! surfaces are not built yet do nothing.
+//! A key is resolved to a command from the surface the model names (`ClientModel::key_surface`). Commands not handled
+//! on desktop (such as terminal-only commands) do nothing.
 
 use rune::{ChordKey, ChordMod, Color, El, Key as RuneKey, KeyEvent, TextStyle, Tx, row, text};
 use shaman_client_model::chord::{self, Chord, Key, Modifiers};
@@ -363,7 +363,8 @@ impl Window {
 
     /// Carries out the command `id`, which a chord, button, or palette row invoked: answers whether the window carries
     /// it out. Any listed command that cannot act as things stand is refused with the availability function's sentence
-    /// on the composer line (spec E11). A command whose surface is not built yet does nothing and returns `false`.
+    /// on the composer line (spec E11). Commands with no desktop action (or whose precondition did not hold) do nothing
+    /// and return `false`.
     pub(crate) fn run_command(&mut self, id: SemanticCommandId, tx: &mut Tx) -> bool {
         if self.refuse_command_if_unreachable(id) {
             return true;

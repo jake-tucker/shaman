@@ -608,6 +608,7 @@ impl Window {
         self.leave_aside();
         self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();
+        self.abandon_uploads_for_session_new();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));

@@ -200,11 +200,20 @@ impl Window {
         self.restart.clear();
         self.settings.close_and_clear();
         let _ = self.dialogs.close_all();
+        self.close_palette_quietly();
+        let _ = self.close_all_pickers();
+        if self.model.diff_sheet().is_some() {
+            self.close_diff_sheet();
+        }
+        if self.pictures.viewer.take().is_some() {
+            self.pictures.viewer_zoom.reset();
+        }
         self.pictures.clear_in_flight();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
         self.skill_catalog.clear();
         self.composer_completion.reset();
+        self.synced_surface = None;
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
         self.model.forget_new_instance_asked();
@@ -824,12 +833,7 @@ impl Window {
         self.armed = None;
         self.queue.focused = false;
         self.subagent_focus = crate::subagent::SubagentFocus::default();
-        if self.model.command_palette().is_open() {
-            self.palette.return_to = None;
-            self.palette.search.focused = false;
-            self.palette.search = rune::TextEdit::new("");
-            self.model.command_palette_mut().close();
-        }
+        self.close_palette_quietly();
         if let Some(ask) = self.dialogs.close_all() {
             asks.push(ask);
         }
@@ -906,6 +910,7 @@ impl Window {
             self.dialogs.rename_origins(&renames);
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
+            self.pictures.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
             && let Some(session) = &outlook_renamed.open_session
@@ -1279,6 +1284,7 @@ impl Window {
         self.dialogs.context.close();
         let mut asks = self.close_move_pickers();
         asks.extend(self.cancel_route_resolutions());
+        self.abandon_uploads_for_session_new();
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::Command(SemanticSessionCommand::on_view(
                 SemanticCommandId::SessionNew,
@@ -1362,16 +1368,11 @@ impl Window {
         let replaced = self.composing.as_ref() != Some(&key);
         if replaced || self.model.drafts().text(&key) != self.composer.text {
             self.hand_draft_over(crate::composer::Caret::End);
-            if self.model.diff_sheet().is_none()
+            if !self.overlay_open()
                 && !self.model.has_open_intervention()
-                && !self.reconnect_overlay_open()
                 && !self.model.is_subagent_session()
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
-                && !self.restart_dialog_open()
-                && !self.dialogs.is_open()
-                && !self.settings.is_open()
-                && !self.viewer_open()
             {
                 self.composer.focused |= replaced;
             }
@@ -1469,7 +1470,8 @@ impl Window {
             self.composer_completion.dismiss_active();
             self.execute_slash_command(command, text_arg, tx);
             // Never fall through to `self.submit(delivery)` for a matched known slash command: a known slash command
-            // whose surface is not built must never be sent on as a literal user Prompt.
+            // that cannot run (refused, TUI-only, or without a desktop action) must never be sent on as a literal user
+            // Prompt.
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {
@@ -1529,6 +1531,7 @@ impl Window {
             self.reply(vec![ask]);
         }
         self.settings.close();
+        self.close_palette_quietly();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();
         }

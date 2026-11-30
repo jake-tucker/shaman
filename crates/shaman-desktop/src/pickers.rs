@@ -383,9 +383,13 @@ impl Window {
         }
     }
 
-    /// Closes every picker dialog and returns the keys to the composer.
-    pub(crate) fn close_pickers_and_focus_composer(&mut self) {
+    /// Closes every picker dialog and cancels any picker-bound workspace resolutions without altering composer focus,
+    /// returning the runtime asks that owe cancellation.
+    pub(crate) fn close_all_pickers(&mut self) -> Vec<Ask> {
         self.pickers.workspace_menu = None;
+        self.pickers.workspace_search.focused = false;
+        self.pickers.description_edit.focused = false;
+        self.pickers.browser_path.focused = false;
         self.pickers.model_search.focused = false;
         self.pickers.model_focus = model::ModelPickerFocus::Search;
         self.model.model_picker_mut().close();
@@ -405,6 +409,12 @@ impl Window {
                 )));
             }
         }
+        asks
+    }
+
+    /// Closes every picker dialog and returns the keys to the composer.
+    pub(crate) fn close_pickers_and_focus_composer(&mut self) {
+        let asks = self.close_all_pickers();
         if !asks.is_empty() {
             self.reply(asks);
         }
@@ -583,6 +593,7 @@ impl Window {
         if self.model.open().route().is_none() && self.model.provisional().is_none() {
             return Vec::new();
         }
+        self.abandon_uploads_for_session_new();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));

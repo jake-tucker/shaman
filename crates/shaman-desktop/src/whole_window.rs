@@ -1677,4 +1677,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn end_run_clears_palette_pickers_diff_sheet_and_picture_viewer_before_reattach() {
+        let reattach = |rt: &mut rune::Runtime<crate::window::Window>| {
+            let (replier, _replies) = shaman_client_runtime::replies();
+            land(rt, StartEvent::Running(replier));
+            land(rt, answered());
+            land(
+                rt,
+                server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+            );
+            rt.frame(0.0);
+        };
+
+        // 1. Command Palette open -> Stopped (`end_run`) -> Start server & reattach: palette stays closed.
+        let Opened {
+            mut rt,
+            mut requests,
+            ..
+        } = attached();
+        rt.update(|window, _| {
+            assert!(window.open_palette());
+            window.palette.search = rune::TextEdit::new("move");
+            window.palette.search.focused = true;
+            window.model.command_palette_mut().set_query("move");
+        });
+        rt.frame(0.0);
+        assert!(rt.state.model.command_palette().is_open());
+        land(&mut rt, StartEvent::Stopped);
+        assert!(!rt.state.model.command_palette().is_open());
+        assert!(rt.state.palette.return_to.is_none());
+        assert!(rt.state.palette.search.text.is_empty());
+        press(&mut rt, "start-server");
+        assert_eq!(requests.try_next(), Some(StartRequest::Start));
+        reattach(&mut rt);
+        assert!(!rt.state.model.command_palette().is_open());
+        assert!(find(&rt, crate::palette::PALETTE_PANEL_KEY).is_none());
+
+        // 2. Picker (Workspace Picker) open -> Stopped (`end_run`) -> reattach: picker stays closed.
+        rt.update(|window, _| window.open_workspace_picker());
+        rt.frame(0.0);
+        assert!(rt.state.has_picker_open());
+        land(&mut rt, StartEvent::Stopped);
+        assert!(!rt.state.has_picker_open());
+        reattach(&mut rt);
+        assert!(!rt.state.has_picker_open());
+
+        // 3. Diff Sheet open -> Stopped (`end_run`) -> reattach: Diff Sheet stays closed.
+        let mut rt = Opening::new().open().rt;
+        pose(&mut rt, "diff-sheet");
+        assert!(rt.state.model.diff_sheet().is_some());
+        rt.update(|window, _| window.end_run());
+        assert!(rt.state.model.diff_sheet().is_none());
+        reattach(&mut rt);
+        assert!(rt.state.model.diff_sheet().is_none());
+        assert!(find(&rt, crate::diff_sheet::DIFF_SHEET_KEY).is_none());
+
+        // 4. Picture Viewer open -> Stopped (`end_run`) -> reattach: Picture Viewer stays closed.
+        let mut rt = Opening::new().open().rt;
+        pose(&mut rt, "pictures-viewer");
+        assert!(rt.state.viewer_open());
+        rt.update(|window, _| window.end_run());
+        assert!(!rt.state.viewer_open());
+        reattach(&mut rt);
+        assert!(!rt.state.viewer_open());
+        assert!(find(&rt, crate::pictures::VIEWER_SCRIM_KEY).is_none());
+    }
 }

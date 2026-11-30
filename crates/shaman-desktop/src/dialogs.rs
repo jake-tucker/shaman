@@ -200,7 +200,7 @@ impl Window {
         self.set_model_focus(FocusedSurface::Main);
         self.synced_surface = None;
         if !self.overlay_open()
-            && self.model.open_approval().is_none()
+            && !self.model.has_open_intervention()
             && !self.model.is_subagent_session()
             && !self.model.subagent_picker().is_open()
         {

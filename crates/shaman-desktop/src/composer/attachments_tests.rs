@@ -1442,3 +1442,143 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
         "abandoned Local Landing upload must not bind onto Remote's Landing"
     );
 }
+
+#[test]
+fn new_session_leave_session_and_leave_for_landing_abandon_in_flight_uploads() {
+    use shaman_client_model::draft::DraftKey;
+
+    // 1. In-flight upload on the Landing: `new_session` abandons it so the fresh Landing draft is immediately
+    // sendable (Send enabled and Enter submits) and a late upload answer is ignored.
+    let (mut rt, mut replies, _) = on_landing(Platform::Mac);
+    let png_landing = assets::solid_png(16, 16, [40, 120, 210]);
+    rt.paste_content(
+        ClipboardContent::new("")
+            .with_image(ClipboardImage::from_png(png_landing.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (landing_paste, _, _) = upload_asks(&mut replies).pop().expect("upload requested");
+    assert!(
+        rt.state
+            .composer_attachments
+            .has_uploads_for(&DraftKey::Landing)
+    );
+    assert!(button_disabled(&rt));
+
+    rt.update(|w, _| w.new_session());
+    settle(&mut rt);
+    assert!(
+        !rt.state
+            .composer_attachments
+            .has_uploads_for(&DraftKey::Landing),
+        "new_session must abandon in-flight Landing uploads"
+    );
+    assert!(rt.state.composer.text.is_empty());
+
+    // A late upload completion for the abandoned paste does not re-attach or block anything.
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: landing_paste,
+            descriptor: descriptor_for(&png_landing, "image/png", 16, 16),
+        },
+    );
+    settle(&mut rt);
+
+    type_text(&mut rt, "Fresh start");
+    settle(&mut rt);
+    assert!(
+        !button_disabled(&rt),
+        "Send must be enabled on fresh Landing draft after new_session"
+    );
+    rt.key(key_event(Key::Enter, BARE));
+    settle(&mut rt);
+    let submitted = asked(&mut replies)
+        .into_iter()
+        .any(|ask| matches!(ask, Ask::Model(ClientTransition::CreateSession { .. })));
+    assert!(
+        submitted,
+        "Enter must submit immediately on fresh Landing draft after new_session"
+    );
+
+    // 2. In-flight uploads on an open Session (and on Landing): `leave_session` abandons both so the fresh Landing
+    // draft is immediately sendable and revisiting the Session has no stuck uploads.
+    let snapshot = idle_session("Uploading on session");
+    let session_ref = reference(&snapshot);
+    let session_key = DraftKey::Session(session_ref.clone());
+    let (mut rt, mut replies, _) = open_session(&snapshot, Platform::Mac);
+    rt.update(|w, _| fixtures::landing_in_repository(w));
+    let png_session = assets::solid_png(16, 16, [210, 80, 50]);
+    rt.paste_content(
+        ClipboardContent::new("")
+            .with_image(ClipboardImage::from_png(png_session.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (session_paste, _, _) = upload_asks(&mut replies)
+        .pop()
+        .expect("session upload requested");
+    assert!(rt.state.composer_attachments.has_uploads_for(&session_key));
+    assert!(button_disabled(&rt));
+
+    rt.update(|w, _| w.leave_session());
+    settle(&mut rt);
+    assert!(
+        !rt.state.composer_attachments.has_uploads_for(&session_key),
+        "leave_session must abandon in-flight uploads on the left Session"
+    );
+    assert!(
+        !rt.state
+            .composer_attachments
+            .has_uploads_for(&DraftKey::Landing),
+        "leave_session must abandon in-flight uploads on the Landing"
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: session_paste,
+            descriptor: descriptor_for(&png_session, "image/png", 16, 16),
+        },
+    );
+    settle(&mut rt);
+
+    type_text(&mut rt, "After leaving");
+    settle(&mut rt);
+    assert!(
+        !button_disabled(&rt),
+        "Send must be enabled on fresh Landing draft after leave_session"
+    );
+    rt.key(key_event(Key::Enter, BARE));
+    settle(&mut rt);
+    let submitted = asked(&mut replies)
+        .into_iter()
+        .any(|ask| matches!(ask, Ask::Model(ClientTransition::CreateSession { .. })));
+    assert!(
+        submitted,
+        "Enter must submit immediately on fresh Landing draft after leave_session"
+    );
+
+    // 3. `open_sidekick` (which calls `leave_for_landing`) from an open Session also abandons in-flight uploads on
+    // both the open Session and the Landing.
+    let snapshot2 = idle_session("Leave for sidekick");
+    let session2_key = DraftKey::Session(reference(&snapshot2));
+    let (mut rt, mut replies, _) = open_session(&snapshot2, Platform::Mac);
+    let png_sidekick = assets::solid_png(16, 16, [70, 180, 120]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png_sidekick).unwrap()),
+    );
+    settle(&mut rt);
+    assert_eq!(upload_asks(&mut replies).len(), 1);
+    assert!(rt.state.composer_attachments.has_uploads_for(&session2_key));
+
+    rt.update(|w, _| w.open_sidekick());
+    settle(&mut rt);
+    assert!(
+        !rt.state.composer_attachments.has_uploads_for(&session2_key),
+        "leave_for_landing must abandon in-flight uploads on the open Session"
+    );
+    assert!(
+        !rt.state
+            .composer_attachments
+            .has_uploads_for(&DraftKey::Landing),
+        "leave_for_landing must abandon in-flight uploads on the Landing"
+    );
+}

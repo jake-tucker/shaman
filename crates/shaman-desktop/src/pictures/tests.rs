@@ -1879,3 +1879,156 @@ fn tool_call_inside_work_group_fetches_and_draws_only_when_group_and_member_open
         Some("Picture from mcp__browser__screenshot")
     );
 }
+
+#[test]
+fn remote_rename_rekeys_open_picture_viewer_and_visible_rows() {
+    let turn_id = TurnId::new();
+    let first_bytes = solid_png(160, 120, [200, 80, 60]);
+    let second_bytes = solid_png(160, 120, [60, 120, 210]);
+    let first = descriptor_for_bytes(&first_bytes, 160, 120, "image/png");
+    let second = descriptor_for_bytes(&second_bytes, 160, 120, "image/png");
+
+    let msg = agent_message(
+        turn_id,
+        "![First](docs/first.png)",
+        vec![MessagePicture::new(
+            "docs/first.png",
+            PictureNaming::Image,
+            PictureOutcome::kept(first.clone()),
+        )],
+        MessageStatus::Completed,
+    );
+    let tool = tool_call_activity(
+        turn_id,
+        ActivityStatus::Completed,
+        "mcp__browser__screenshot",
+        "Captured screenshot.",
+        1,
+        vec![PictureOutcome::kept(second.clone())],
+    );
+    let msg_id = msg.id;
+    let tool_id = tool.id();
+    let row_key = UnitKey::Message(msg_id).to_string();
+    let tool_unit = UnitKey::Activity(tool_id).to_string();
+    let snapshot = tool_call_snapshot(
+        TurnStatus::Active,
+        vec![msg],
+        vec![tool],
+        vec![
+            TranscriptItem::Message { message_id: msg_id },
+            TranscriptItem::Activity {
+                activity_id: tool_id,
+            },
+        ],
+    );
+    let studio = Outlook::Remote("studio".to_owned());
+    let workstation = Outlook::Remote("workstation".to_owned());
+    let studio_ref = shaman_protocol::SessionReference::new(studio.clone(), snapshot.session.id);
+
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    let _ = asked(&mut replies);
+
+    land(
+        &mut rt,
+        crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+        ])),
+    );
+    rt.update(|window, _| window.open_session(studio_ref.clone()));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: studio_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+
+    rt.update(|window, _| {
+        window.pictures.seed_ready(first.id.clone(), first_bytes);
+    });
+    rt.frame(0.0);
+
+    // Open the full-window viewer on the first picture of `studio`'s Session.
+    press(&mut rt, &inline_image_key(&row_key, 0));
+    settle(&mut rt);
+    assert!(rt.state.viewer_open());
+    assert_eq!(
+        rt.state
+            .pictures
+            .viewer
+            .as_ref()
+            .map(|viewer| &viewer.session.origin),
+        Some(&studio)
+    );
+    assert_eq!(
+        rt.state
+            .pictures
+            .visible_rows
+            .as_ref()
+            .map(|(session, _)| &session.origin),
+        Some(&studio)
+    );
+
+    // Rename paired Remote `studio` -> `workstation` (same fingerprint "aa").
+    land(
+        &mut rt,
+        crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
+            fixtures::remote(
+                "workstation",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            ),
+        ])),
+    );
+    settle(&mut rt);
+
+    // Both the open viewer and recorded visible_rows are re-keyed to `workstation`, so `poll_pictures` keeps the
+    // viewer open and expanding a collapsed Tool Call row fetches its picture from `workstation` without needing a
+    // scroll event to refresh `visible_rows`.
+    assert!(
+        rt.state.viewer_open(),
+        "renaming the Remote must not close the open picture viewer"
+    );
+    assert_eq!(
+        rt.state
+            .pictures
+            .viewer
+            .as_ref()
+            .map(|viewer| &viewer.session.origin),
+        Some(&workstation)
+    );
+    assert_eq!(
+        rt.state
+            .pictures
+            .visible_rows
+            .as_ref()
+            .map(|(session, _)| &session.origin),
+        Some(&workstation)
+    );
+
+    let _ = asked(&mut replies);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.viewer_open());
+
+    let group_marker = crate::transcript::marker_key(&UnitKey::Group(tool_id).to_string());
+    press(&mut rt, &group_marker);
+    settle(&mut rt);
+    press(&mut rt, &crate::transcript::line_key(&tool_unit));
+    settle(&mut rt);
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Thumbnail { origin, attachment_id, .. }
+                if *origin == workstation && *attachment_id == second.id
+        )),
+        "expanding a visible Tool Call after Remote rename must fetch from the renamed origin: {asks:?}"
+    );
+}

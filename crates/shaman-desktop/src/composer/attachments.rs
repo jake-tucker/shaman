@@ -858,6 +858,16 @@ impl Window {
         self.strip_abandoned_uploads(abandoned);
     }
 
+    /// Abandons every in-flight upload belonging to the draft in view and to
+    /// `DraftKey::Landing` before `SessionNew` clears both drafts.
+    pub(crate) fn abandon_uploads_for_session_new(&mut self) {
+        let source = self.model.draft_in_view();
+        self.abandon_uploads_for_draft(&source);
+        if source != DraftKey::Landing {
+            self.abandon_uploads_for_draft(&DraftKey::Landing);
+        }
+    }
+
     /// Abandons every in-flight upload belonging to `origin`, removing any
     /// unfinished uploading pills so the reader is not stuck with dead pills.
     pub(crate) fn abandon_uploads_for_origin(&mut self, origin: &Outlook) {

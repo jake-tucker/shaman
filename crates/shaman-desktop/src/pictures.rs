@@ -353,6 +353,20 @@ impl PictureStore {
         self.by_request.clear();
     }
 
+    /// Re-keys the open viewer's Session and recorded visible Transcript row
+    /// range when paired Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some((session, _)) = &mut self.visible_rows {
+            renames.apply_reference(session);
+        }
+        if let Some(viewer) = &mut self.viewer {
+            renames.apply_reference(&mut viewer.session);
+        }
+    }
+
     /// Starts decoding local pasted/dropped image `bytes` on the window's
     /// waker-backed [`ImageCache`] for immediate display in the composer tray
     /// while the upload is in flight.
