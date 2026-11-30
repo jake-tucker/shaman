@@ -114,6 +114,10 @@ pub fn main() -> ExitCode {
     ) {
         eprintln!("shaman-desktop could not set its icon: {error}");
     }
+    // Hand Rune the process's application id (`ai.shaman.desktop` on release, `ai.shaman.desktop.<channel>`
+    // elsewhere) before `run`: on Linux this sets Wayland `app_id`, X11 `WM_CLASS`, and XDG Desktop Portal
+    // registration so desktops match `ai.shaman.desktop.desktop` and its icons.
+    launch::hand_app_id(&channel, &mut os::RuneAppId);
     let poster = notifications::NotificationPoster::new(
         Box::new(os::RuneNotifications),
         cfg!(target_os = "linux"),

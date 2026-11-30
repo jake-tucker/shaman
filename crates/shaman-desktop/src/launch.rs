@@ -5,7 +5,7 @@
 use shaman_managed_client::channel::Channel;
 
 use crate::lasting::DoesNotLast;
-use crate::os::{Claim, InstanceClaim};
+use crate::os::{AppIdHandover, Claim, InstanceClaim};
 
 /// The app's id on the release Channel: the macOS bundle id, the Windows `AppUserModelId`, the Linux app id and
 /// desktop entry, and the single-instance id. Every other Channel's id is this with the Channel after it.
@@ -93,6 +93,15 @@ pub(crate) fn app_id(channel: &Channel) -> String {
     } else {
         format!("{APP_ID}.{}", channel.as_str())
     }
+}
+
+/// Hands `handover` the application id for `channel` (`ai.shaman.desktop` on the release Channel,
+/// `ai.shaman.desktop.<channel>` elsewhere) before Rune opens any window.
+///
+/// Do not change the release id (`ai.shaman.desktop`) lightly: Linux compositors (Wayland `app_id`, X11 `WM_CLASS`)
+/// and the XDG Desktop Portal match the window to `ai.shaman.desktop.desktop` and its icons by this id.
+pub(crate) fn hand_app_id(channel: &Channel, handover: &mut dyn AppIdHandover) {
+    handover.hand(&app_id(channel));
 }
 
 #[cfg(test)]
@@ -245,5 +254,23 @@ mod tests {
         assert!(poses(false, Some("start-failed")));
         assert!(poses(true, None));
         assert!(!poses(false, None));
+    }
+
+    #[test]
+    fn hand_app_id_passes_release_id_and_channel_ids() {
+        use crate::os::RecordingAppId;
+
+        let mut handover = RecordingAppId::default();
+        for name in ["release", "debug", "work"] {
+            hand_app_id(&Channel::new(name).unwrap(), &mut handover);
+        }
+        assert_eq!(
+            handover.handed,
+            [
+                "ai.shaman.desktop",
+                "ai.shaman.desktop.debug",
+                "ai.shaman.desktop.work",
+            ]
+        );
     }
 }

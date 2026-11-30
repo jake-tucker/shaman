@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{ColorScheme, Env, Tx};
 
@@ -837,6 +837,46 @@ impl AppIconHandover for RecordingAppIcon {
     fn hand(&mut self, icon: AppIcon) -> Result<(), String> {
         self.handed.push(icon);
         Ok(())
+    }
+}
+
+/// Handing Rune the process's application id before `run`, so Linux desktops (Wayland `app_id`, X11 `WM_CLASS`, and
+/// XDG Desktop Portal) match `ai.shaman.desktop.desktop` and its icons.
+pub(crate) trait AppIdHandover {
+    /// Hands Rune `id`.
+    fn hand(&mut self, id: &str);
+}
+
+/// The application id as Rune sets it (`rune::set_app_id`).
+pub(crate) struct RuneAppId;
+
+impl AppIdHandover for RuneAppId {
+    fn hand(&mut self, id: &str) {
+        // `rune::set_app_id` takes `&'static str` and keeps the first value set for the process's life.
+        static STORED: OnceLock<String> = OnceLock::new();
+        let static_id: &'static str = STORED.get_or_init(|| id.to_owned()).as_str();
+        rune::set_app_id(static_id);
+    }
+}
+
+/// A stand-in that records every application id it was handed.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no scene reaches the application id; only tests hand it in"
+    )
+)]
+#[derive(Default)]
+pub(crate) struct RecordingAppId {
+    pub(crate) handed: Vec<String>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl AppIdHandover for RecordingAppId {
+    fn hand(&mut self, id: &str) {
+        self.handed.push(id.to_owned());
     }
 }
 
