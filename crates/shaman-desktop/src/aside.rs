@@ -20,7 +20,7 @@ use rune::{
     El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
-use shaman_client_model::changes::{ChangedFile, ChangesReading};
+use shaman_client_model::changes::{ChangedFile, ChangesReading, FileChangeMark};
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
@@ -92,10 +92,10 @@ pub(crate) const SHOW_IN_TRANSCRIPT: (&str, &str) = ("show-in-transcript", "Show
 
 /// Aside vertical layout metrics, in points, used both to lay out the Aside and
 /// to share its available height between its two Sections.
-const ASIDE_PAD_TOP: f32 = 4.0;
-const ASIDE_PAD_BOTTOM: f32 = 8.0;
-const ASIDE_GAP: f32 = 16.0;
-const SECTION_GAP: f32 = 6.0;
+const ASIDE_PAD: f32 = 8.0;
+const ASIDE_GAP: f32 = 14.0;
+const ASIDE_RULE_H: f32 = 1.0;
+const SECTION_GAP: f32 = 0.0;
 
 /// The key of one entry in the Changes Section, keyed by the file's path.
 pub(crate) fn change_entry_key(path: &Path) -> String {
@@ -308,7 +308,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     } else {
         (window.viewport[1] - crate::window::BAND).max(0.0)
     };
-    let avail = (outer_h - ASIDE_PAD_TOP - ASIDE_PAD_BOTTOM - ASIDE_GAP).max(0.0);
+    let avail = (outer_h - 2.0 * ASIDE_PAD - 2.0 * ASIDE_GAP - ASIDE_RULE_H).max(0.0);
     let need_sub = if layout.subagents_header_h > 0.0 {
         layout.subagents_header_h + SECTION_GAP + layout.subagents_body_h
     } else {
@@ -345,9 +345,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .px(12.0)
-        .pt(ASIDE_PAD_TOP)
-        .pb(ASIDE_PAD_BOTTOM)
+        .padding(ASIDE_PAD)
         .gap(ASIDE_GAP)
         .on_layout(|window: &mut Window, rect| {
             window.aside_state.note_aside_height(rect[3]);
@@ -364,6 +362,12 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         // Registers this list container as owning its keyboard so Tab visits it even with macOS Full Keyboard Access off.
         .on_key(|_: &mut Window, _, _| false)
         .child(subagents_el)
+        .child(
+            el().w_full()
+                .h(ASIDE_RULE_H)
+                .fill(kit.c.border_muted)
+                .a11y_hidden(),
+        )
         .child(changes_el);
     if let Some(active) = active_descendant {
         container = container.active_descendant(active);
@@ -387,7 +391,7 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
                 .aside_focused
                 .then(|| window.model.aside_focus().focused())
                 .flatten();
-            let mut list = col().key("aside-changes-list").w_full().min_w(0.0).gap(2.0);
+            let mut list = col().key("aside-changes-list").w_full().min_w(0.0);
             for entry in &entries {
                 let is_focused =
                     focused_key == Some(&AsideItemKey::ChangedFile(entry.path.clone()));
@@ -407,14 +411,37 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
 }
 
 /// One two-line entry in the Changes Section:
-/// - Line 1: optional added/deleted mark, file name, summed `+added -removed`.
-/// - Line 2: dimmed directory (kept at one-line height when empty at the
-///   Workspace's root so every entry has the same height).
+/// - Line 1: file-change icon, file name, optional added/deleted badge, summed `+added -removed`.
+/// - Line 2: dimmed directory indented beneath the file name (kept at one-line height when empty
+///   at the Workspace's root so every entry has the same height).
 fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let key = change_entry_key(&entry.path);
+    let icon_color = match entry.mark {
+        Some(FileChangeMark::Added) => c.success.icon,
+        Some(FileChangeMark::Deleted) => c.danger.icon,
+        None => c.icon_muted,
+    };
 
-    let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut line1 = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(icons::glyph(
+            shaman_icons::activity::FILE_CHANGE,
+            12.0,
+            icon_color,
+        ))
+        .child(
+            row().grow(1.0).min_w(0.0).child(
+                text(entry.file_name.clone())
+                    .key(format!("{key}-name"))
+                    .font(kit.ty.ui)
+                    .color(c.text_base)
+                    .truncate(),
+            ),
+        );
     if let Some(mark) = entry.mark {
         line1 = line1.child(diff_sheet::file_mark_badge(
             mark,
@@ -422,15 +449,6 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
             kit,
         ));
     }
-    line1 = line1.child(
-        text(entry.file_name.clone())
-            .key(format!("{key}-name"))
-            .font(kit.ty.small_medium)
-            .color(c.text_base)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
     if let Some(counts) = entry.counts
         && counts.is_nonzero()
     {
@@ -447,21 +465,21 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
     })
     .key(format!("{key}-dir"))
     .font(kit.ty.small)
-    .color(c.text_muted)
-    .truncate()
+    .color(c.text_faint)
+    .truncate_head()
     .min_w(0.0);
     if dir_empty {
         dir_text = dir_text.a11y_hidden();
     }
-    let line2 = row().w_full().min_w(0.0).child(dir_text);
+    let line2 = row().w_full().min_w(0.0).pl(18.0).child(dir_text);
 
     let mut inner = col()
         .w_full()
         .min_w(0.0)
-        .px(6.0)
-        .py(4.0)
-        .gap(2.0)
-        .radius(kit.radius.md)
+        .px(8.0)
+        .py(5.0)
+        .gap(1.0)
+        .radius(kit.radius.sm)
         .child(line1)
         .child(line2);
     if is_focused {
@@ -562,11 +580,7 @@ fn subagents_section(
                 .then(|| window.model.aside_focus().focused())
                 .flatten();
 
-            let mut list = col()
-                .key("aside-subagents-list")
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0);
+            let mut list = col().key("aside-subagents-list").w_full().min_w(0.0);
             let mut any_live = false;
 
             let top_ref = tree.top_level_reference();
@@ -633,10 +647,12 @@ fn subagents_section(
                 );
             }
             let body = if loading {
-                text("Loading")
-                    .key("aside-subagents-loading")
-                    .font(kit.ty.small)
-                    .color(c.text_muted)
+                row().w_full().px(8.0).child(
+                    text("Loading")
+                        .key("aside-subagents-loading")
+                        .font(kit.ty.small)
+                        .color(c.text_muted),
+                )
             } else {
                 el()
             };
@@ -654,11 +670,14 @@ fn subagents_section(
             )
         }
         SubagentTreeStatus::Failed(message) => {
-            let body = text(format!("Error: Could not load subagents: {message}"))
-                .key("aside-subagents-error")
-                .font(kit.ty.small)
-                .color(c.danger.fg)
-                .wrap();
+            let body = row().w_full().px(8.0).child(
+                text(format!("Error: Could not load subagents: {message}"))
+                    .key("aside-subagents-error")
+                    .font(kit.ty.small)
+                    .color(c.danger.fg)
+                    .wrap()
+                    .min_w(0.0),
+            );
             (
                 section_shell(
                     SectionKind::Subagents,
@@ -703,10 +722,12 @@ fn own_entry_title(window: &Window) -> Option<String> {
 /// An empty Section saying `"None yet"`.
 fn empty_section(kind: SectionKind, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
     let key = kind.key();
-    let body = text(NONE_YET)
-        .key(format!("{key}-none"))
-        .font(kit.ty.small)
-        .color(kit.c.text_faint);
+    let body = row().w_full().px(8.0).child(
+        text(NONE_YET)
+            .key(format!("{key}-none"))
+            .font(kit.ty.small)
+            .color(kit.c.text_faint),
+    );
     section_shell(kind, name, Some(0), 0, body, cap, kit)
 }
 
@@ -728,9 +749,25 @@ fn section_shell(
         (Some(count), _) => format!("{name} {count}"),
         (None, _) => name.to_owned(),
     };
+    let mut name_and_count = row().gap(4.0).center_y().child(
+        text(name)
+            .key(format!("{key}-header"))
+            .font(kit.ty.small_medium)
+            .color(c.text_muted),
+    );
+    if let Some(count) = count {
+        name_and_count = name_and_count.child(
+            text(count.to_string())
+                .key(format!("{key}-count"))
+                .font(kit.ty.small_medium)
+                .color(c.text_muted),
+        );
+    }
     let mut header = row()
         .key(format!("{key}-head"))
         .w_full()
+        .px(8.0)
+        .pb(6.0)
         .gap(6.0)
         .center_y()
         .role("heading")
@@ -738,26 +775,13 @@ fn section_shell(
         .on_layout(move |window: &mut Window, rect| {
             window.aside_state.note_header_height(kind, rect[3]);
         })
-        .child(
-            text(name)
-                .key(format!("{key}-header"))
-                .font(kit.ty.small_medium)
-                .color(c.text_muted),
-        );
-    if let Some(count) = count {
-        header = header.child(
-            text(count.to_string())
-                .key(format!("{key}-count"))
-                .font(kit.ty.small)
-                .color(c.text_faint),
-        );
-    }
+        .child(name_and_count);
     if working > 0 {
         header = header.child(
             text(format!("({working} active)"))
                 .key(format!("{key}-active"))
-                .font(kit.ty.small)
-                .color(theme::role(kit, StatusRole::Info)),
+                .font(kit.ty.small_medium)
+                .color(c.info.icon),
         );
     }
 
@@ -795,16 +819,37 @@ fn section_shell(
     shell
 }
 
+/// Fixed-width marker slot (`14.0` pts) on line 1 of an Aside tree entry so
+/// titles line up at `14.0 + 6.0 = 20.0` whether or not a marker is drawn.
+fn marker_slot(standing: Option<WorkStanding>, kit: &Kit) -> El {
+    match standing {
+        Some(standing) => row().w(14.0).justify_center().child(mark(standing, kit).0),
+        None => el().w(14.0),
+    }
+}
+
 /// The Session's stand-in entry before the tree arrives.
 fn stand_in_entry(title: String, kit: &Kit) -> El {
-    row().key(OWN_ENTRY).w_full().min_w(0.0).py(2.0).child(
-        text(title)
-            .key(format!("{OWN_ENTRY}-title"))
-            .font(kit.ty.small)
-            .color(kit.c.text_base)
-            .truncate()
-            .min_w(0.0),
-    )
+    row()
+        .key(OWN_ENTRY)
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(5.0)
+        .gap(6.0)
+        .center_y()
+        .radius(kit.radius.sm)
+        .fill(kit.c.layer_03)
+        .child(marker_slot(None, kit))
+        .child(
+            text(title)
+                .key(format!("{OWN_ENTRY}-title"))
+                .font(kit.ty.ui)
+                .color(kit.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 /// The top-level Session's entry in the Subagents Section.
@@ -831,25 +876,26 @@ fn top_level_row(
     let key = entry_key(reference);
     let c = &kit.c;
 
-    let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y();
-    if let Some(standing) = top.status.and_then(WorkStanding::of_status) {
-        line1 = line1.child(mark(standing, kit).0);
-    }
-    line1 = line1.child(
-        text(top.title.clone())
-            .key(format!("{key}-title"))
-            .font(if is_open {
-                kit.ty.small_medium
-            } else {
-                kit.ty.small
-            })
-            .color(c.text_base)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let line1 = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(marker_slot(
+            top.status.and_then(WorkStanding::of_status),
+            kit,
+        ))
+        .child(
+            text(top.title.clone())
+                .key(format!("{key}-title"))
+                .font(kit.ty.ui)
+                .color(c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
-    let mut content = col().grow(1.0).min_w(0.0).gap(2.0).child(line1);
+    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
     if tree.is_sidekicks() && !top.workspace_path.as_os_str().is_empty() {
         let ws_name = window
             .model
@@ -864,14 +910,14 @@ fn top_level_row(
             row()
                 .w_full()
                 .min_w(0.0)
-                .pl(18.0)
+                .pl(20.0)
                 .gap(5.0)
                 .center_y()
-                .child(icons::glyph(ws_icon, 11.0, c.icon_muted))
+                .child(icons::glyph(ws_icon, 11.0, c.text_faint))
                 .child(
                     text(ws_name)
                         .font(kit.ty.small)
-                        .color(c.text_muted)
+                        .color(c.text_faint)
                         .truncate()
                         .min_w(0.0),
                 ),
@@ -895,6 +941,7 @@ fn top_level_row(
     let row_el = selectable_row(
         key,
         label,
+        0,
         is_open,
         is_focused,
         true,
@@ -906,9 +953,9 @@ fn top_level_row(
     (row_el, working && top.own_working_since.is_some())
 }
 
-/// A Subagent's two-line entry in the Subagents Section, with tree guides,
-/// Marker, name, confirmed Model, outcome/time/`"Needs intervention"`, and a
-/// sibling Stop button while working and stoppable.
+/// A Subagent's two-line entry in the Subagents Section, indented by depth,
+/// with Marker, name, confirmed Model, outcome/time/`"Needs intervention"`,
+/// and a sibling Stop button while working and stoppable.
 #[allow(clippy::too_many_arguments)]
 fn subagent_row(
     window: &Window,
@@ -923,6 +970,7 @@ fn subagent_row(
 ) -> (El, bool) {
     let c = &kit.c;
     let key = entry_key(reference);
+    let depth = entry.depth() + 1;
     let reachable = tree
         .reference_to(subagent.origin.as_deref(), subagent.session_id)
         .is_some();
@@ -951,43 +999,30 @@ fn subagent_row(
         subagent.title.clone()
     };
 
-    let mut line1 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
-        text(entry.guides())
-            .font(kit.ty.mono)
-            .color(c.text_faint)
-            .nowrap()
-            .a11y_hidden(),
-    );
-    if !subagent.unanswered
-        && let Some(standing) = WorkStanding::of_status(subagent.status)
-    {
-        line1 = line1.child(mark(standing, kit).0);
-    }
-    line1 = line1.child(
-        text(title_str.clone())
-            .key(format!("{key}-title"))
-            .font(if is_open {
-                kit.ty.small_medium
-            } else {
-                kit.ty.small
-            })
-            .color(if subagent.unanswered {
-                c.text_muted
-            } else {
-                c.text_base
-            })
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let standing = (!subagent.unanswered)
+        .then(|| WorkStanding::of_status(subagent.status))
+        .flatten();
+    let line1 = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(marker_slot(standing, kit))
+        .child(
+            text(title_str.clone())
+                .key(format!("{key}-title"))
+                .font(kit.ty.ui)
+                .color(if subagent.unanswered {
+                    c.text_muted
+                } else {
+                    c.text_base
+                })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
-    let mut line2 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
-        text(entry.continuation_guides())
-            .font(kit.ty.mono)
-            .color(c.text_faint)
-            .nowrap()
-            .a11y_hidden(),
-    );
+    let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
     let mut left_meta = Vec::new();
     if !subagent.name.is_empty() {
         left_meta.push(subagent.name.clone());
@@ -1000,7 +1035,7 @@ fn subagent_row(
     line2 = line2.child(
         text(left_meta.join(" · "))
             .font(kit.ty.small)
-            .color(c.text_muted)
+            .color(c.text_faint)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
@@ -1017,7 +1052,7 @@ fn subagent_row(
     let content = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(1.0)
         .child(line1)
         .child(line2);
 
@@ -1031,6 +1066,7 @@ fn subagent_row(
     let row_el = selectable_row(
         key,
         label,
+        depth,
         is_open,
         is_focused,
         can_open,
@@ -1060,6 +1096,7 @@ fn session_row(
 ) -> (El, bool) {
     let c = &kit.c;
     let key = entry_key(reference);
+    let depth = entry.depth() + 1;
     let reachable = tree
         .reference_to(session.origin.as_deref(), session.session_id)
         .is_some();
@@ -1098,51 +1135,38 @@ fn session_row(
         session.title.clone()
     };
 
-    // Line 1: guides + Marker + Title
-    let mut line1 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
-        text(entry.guides())
-            .font(kit.ty.mono)
-            .color(c.text_faint)
-            .nowrap()
-            .a11y_hidden(),
-    );
-    if silent.is_none()
-        && let Some(standing) = session.status.and_then(WorkStanding::of_status)
-    {
-        line1 = line1.child(mark(standing, kit).0);
-    }
-    line1 = line1.child(
-        text(title_str.clone())
-            .key(format!("{key}-title"))
-            .font(if is_open {
-                kit.ty.small_medium
-            } else {
-                kit.ty.small
-            })
-            .color(if silent.is_some() {
-                c.text_muted
-            } else {
-                c.text_base
-            })
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    // Line 1: fixed marker slot + Title
+    let standing = silent
+        .is_none()
+        .then(|| session.status.and_then(WorkStanding::of_status))
+        .flatten();
+    let line1 = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(marker_slot(standing, kit))
+        .child(
+            text(title_str.clone())
+                .key(format!("{key}-title"))
+                .font(kit.ty.ui)
+                .color(if silent.is_some() {
+                    c.text_muted
+                } else {
+                    c.text_base
+                })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
-    // Line 2: guides + Remote (if any) + Workspace icon + Workspace name
-    let cont = entry.continuation_guides();
-    let mut line2 = row().w_full().min_w(0.0).gap(5.0).center_y().child(
-        text(cont.clone())
-            .font(kit.ty.mono)
-            .color(c.text_faint)
-            .nowrap()
-            .a11y_hidden(),
-    );
+    // Line 2: Remote (if any) + Workspace icon + Workspace name, aligned under the title
+    let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
     if let Some(remote) = &session.origin {
         let remote_glyph = crate::sessions::remote_icon(window, remote);
         line2 = line2
-            .child(icons::glyph(remote_glyph, 11.0, c.icon_muted))
-            .child(text(remote.clone()).font(kit.ty.small).color(c.text_muted))
+            .child(icons::glyph(remote_glyph, 11.0, c.text_faint))
+            .child(text(remote.clone()).font(kit.ty.small).color(c.text_faint))
             .child(
                 text("·")
                     .font(kit.ty.small)
@@ -1161,65 +1185,47 @@ fn session_row(
             .and_then(shaman_icons::glyph)
             .unwrap_or(shaman_icons::FOLDER);
         line2 = line2
-            .child(icons::glyph(ws_icon, 11.0, c.icon_muted))
+            .child(icons::glyph(ws_icon, 11.0, c.text_faint))
             .child(
                 text(ws_name)
                     .font(kit.ty.small)
-                    .color(c.text_muted)
+                    .color(c.text_faint)
                     .truncate()
                     .min_w(0.0),
             );
     }
 
-    // Line 3: guides + silent note OR Provider/Model + outcome + right slot
+    // Line 3: silent note OR Provider/Model + outcome + right slot, aligned under the title
     let line3 = if let Some(silent_note) = silent {
         row()
             .w_full()
             .min_w(0.0)
+            .pl(20.0)
             .gap(5.0)
             .center_y()
-            .child(
-                text(cont)
-                    .font(kit.ty.mono)
-                    .color(c.text_faint)
-                    .nowrap()
-                    .a11y_hidden(),
-            )
             .child(
                 text(silent_note)
                     .key(format!("{key}-silent"))
                     .font(kit.ty.small)
-                    .color(c.text_faint),
+                    .color(c.warning.icon),
             )
     } else {
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(5.0)
-            .center_y()
-            .child(
-                text(cont)
-                    .font(kit.ty.mono)
-                    .color(c.text_faint)
-                    .nowrap()
-                    .a11y_hidden(),
-            )
-            .child(session_detail_line(
-                session.provider.as_ref(),
-                session.model.as_ref(),
-                session.status,
-                session.subagents_unshown,
-                needs_intervention,
-                time,
-                reference,
-                kit,
-            ))
+        session_detail_line(
+            session.provider.as_ref(),
+            session.model.as_ref(),
+            session.status,
+            session.subagents_unshown,
+            needs_intervention,
+            time,
+            reference,
+            kit,
+        )
     };
 
     let content = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(1.0)
         .child(line1)
         .child(line2)
         .child(line3);
@@ -1229,6 +1235,7 @@ fn session_row(
     let row_el = selectable_row(
         key,
         label,
+        depth,
         is_open,
         is_focused,
         can_open,
@@ -1254,11 +1261,11 @@ fn session_detail_line(
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
-    let mut line = row().grow(1.0).min_w(0.0).gap(5.0).center_y();
+    let mut line = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
     if let Some(provider) = provider
         && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
     {
-        line = line.child(icons::glyph(glyph, 11.0, c.icon_muted));
+        line = line.child(icons::glyph(glyph, 11.0, c.text_faint));
     }
     let mut parts = Vec::new();
     if let Some(provider) = provider {
@@ -1273,7 +1280,7 @@ fn session_detail_line(
     line = line.child(
         text(parts.join(" · "))
             .font(kit.ty.small)
-            .color(c.text_muted)
+            .color(c.text_faint)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
@@ -1287,13 +1294,15 @@ fn session_detail_line(
     line
 }
 
-/// Wraps one entry's content with open-Session fill, keyboard focus border,
-/// optional click-to-open, and optional sibling Stop button (placed beside the
-/// clickable main area so clicking Stop never opens the entry).
+/// Wraps one entry's content with depth indentation, open-Session fill,
+/// keyboard focus border, optional click-to-open, and optional sibling Stop
+/// button (placed beside the clickable main area so clicking Stop never opens
+/// the entry).
 #[allow(clippy::too_many_arguments)]
 fn selectable_row(
     key: String,
     label: String,
+    depth: usize,
     is_open: bool,
     is_focused: bool,
     can_open: bool,
@@ -1306,9 +1315,10 @@ fn selectable_row(
     let mut inner = row()
         .grow(1.0)
         .min_w(0.0)
-        .px(6.0)
-        .py(4.0)
-        .radius(kit.radius.md)
+        .pl(8.0 + depth as f32 * 16.0)
+        .pr(8.0)
+        .py(5.0)
+        .radius(kit.radius.sm)
         .child(content);
     if is_open {
         inner = inner.fill(c.layer_03);
@@ -1331,7 +1341,7 @@ fn selectable_row(
                 window.focus_main_foot(tx);
             })
     } else {
-        inner.key(key).role("listitem").label(label).opacity(0.6)
+        inner.key(key).role("listitem").label(label).opacity(0.7)
     };
 
     let mut container = row().w_full().min_w(0.0).gap(4.0).center_y().child(main_el);
@@ -1340,7 +1350,7 @@ fn selectable_row(
         let stop_btn_key = stop_key(&target);
         let btn = Button::new(format!("{STOP_LABEL} {name}"))
             .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Mini)
             .disabled(disabled)
             .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
             .on_press(move |window: &mut Window| {
@@ -1366,7 +1376,7 @@ fn right_slot(
         return Some(
             text(NEEDS_INTERVENTION)
                 .key(intervention_key(reference))
-                .font(kit.ty.small_medium)
+                .font(kit.ty.small)
                 .color(theme::role(kit, StatusRole::Warning)),
         );
     }

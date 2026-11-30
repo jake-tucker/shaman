@@ -101,7 +101,7 @@ pub(crate) const FOLD_GLIDE: Spring = Spring::new(0.16, 0.0);
 const ROW_ESTIMATE: f32 = 64.0;
 
 /// How far the column stands from the pane's sides, in points.
-const INSET: f32 = 20.0;
+const INSET: f32 = 24.0;
 
 /// How far a Group's member stands in from its Group's marker, in points.
 const MEMBER_INDENT: f32 = 18.0;
@@ -797,11 +797,11 @@ fn turn_fold(
     let k = &drawing.kit;
     let c = &k.c;
     let open = !marker.folded;
-    let (outcome, _) = mark(WorkStanding::of_turn(marker.outcome), k);
     let marker_key = marker_key(key);
     let turn_id = marker.turn_id;
     let pressed = marker_key.clone();
     let spoken = marker.spoken();
+    let counts = marker.work.counts();
     let head = focusable_row(
         k.interactive(
             row()
@@ -813,13 +813,18 @@ fn turn_fold(
                 .center_y()
                 .radius(k.radius.sm)
                 .child(chevron(open, k))
-                .child(outcome)
                 .child(
-                    text(marker.counted())
+                    text(marker.label())
                         .key(text_key(&marker_key))
                         .font(k.ty.small_medium)
                         .color(c.text_muted),
                 )
+                .children((!counts.is_empty()).then(|| {
+                    text(counts.join(" · "))
+                        .key(format!("{marker_key}-counts"))
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                }))
                 .child(el().grow(1.0).h(1.0).fill(c.border_muted)),
         )
         .role("button")

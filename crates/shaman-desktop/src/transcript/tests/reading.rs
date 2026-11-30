@@ -87,7 +87,11 @@ fn a_settled_turns_work_stands_behind_its_fold_and_the_prompt_and_answer_outside
     assert_eq!(marker.expanded, Some(false), "and that it stands shut");
     assert_eq!(
         text_of(&rt, &text_key(&marker_key(&fold))),
-        "Worked for 48s · 1 tool · 1 command · 1 edit"
+        "Worked for 48s"
+    );
+    assert_eq!(
+        text_of(&rt, &format!("{}-counts", marker_key(&fold))),
+        "1 tool · 1 command · 1 edit"
     );
     assert!(!drawn(&rt, &group_key(tool)), "its work is behind it");
 

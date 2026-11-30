@@ -77,7 +77,7 @@ pub(crate) const RETRY_HINT: &str =
     "Try again sends the same prompt, or write a new one to send in its place";
 
 /// How far the Provisional Session's column stands from the pane's sides, in points: as far as a Transcript's.
-const INSET: f32 = 20.0;
+const INSET: f32 = 24.0;
 
 /// How far the Landing's column stands at least from the pane's sides, in points: little enough that the composer
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.

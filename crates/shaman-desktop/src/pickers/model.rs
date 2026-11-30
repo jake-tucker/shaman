@@ -40,7 +40,7 @@ pub(crate) const TITLE: &str = "Choose model and posture";
 pub(crate) const TWO_COLUMN_FLOOR: f32 = 640.0;
 
 /// Width of the left Models list column in two-column mode, in points.
-const LIST_PANE_WIDTH: f32 = 340.0;
+const LIST_PANE_WIDTH: f32 = 300.0;
 
 /// Maximum height of the Models list in single-column stacked mode, in points.
 const STACKED_LIST_MAX_HEIGHT: f32 = 200.0;
@@ -241,7 +241,7 @@ fn build_list_pane(window: &Window, kit: &Kit, narrow: bool) -> El {
     if let Some(scope) = picker.provider_scope() {
         let name = picker.provider_display_name(scope);
         pane = pane.child(
-            row()
+            col()
                 .key("model-picker-scope-note")
                 .w_full()
                 .px(12.0)
@@ -255,6 +255,7 @@ fn build_list_pane(window: &Window, kit: &Kit, narrow: bool) -> El {
                     .font(kit.ty.small)
                     .color(c.text_muted)
                     .wrap()
+                    .w_full()
                     .min_w(0.0),
                 ),
         );
@@ -276,7 +277,7 @@ fn build_list_pane(window: &Window, kit: &Kit, narrow: bool) -> El {
             .padding(16.0)
             .child(text(NO_MODELS_FOUND).font(kit.ty.small).color(c.text_muted))
     } else {
-        let mut list = col().w_full().py(4.0).gap(2.0);
+        let mut list = col().w_full().px(6.0).py(4.0).gap(1.0);
         for item in rows {
             list = list.child(model_list_row(item, kit));
         }
@@ -348,7 +349,7 @@ fn model_list_row(item: ModelPickerRow<'_>, kit: &Kit) -> El {
                 .center_y()
                 .child(
                     text(model.display_name.clone())
-                        .font(kit.ty.body)
+                        .font(kit.ty.ui_medium)
                         .color(if unavailable {
                             c.text_faint
                         } else {
@@ -372,8 +373,8 @@ fn model_list_row(item: ModelPickerRow<'_>, kit: &Kit) -> El {
                 trailing = trailing.child(
                     text("!")
                         .key(format!("{row_key}-warning"))
-                        .font(kit.ty.small_medium)
-                        .color(c.warning.fg),
+                        .font(kit.ty.ui_medium)
+                        .color(c.warning.icon),
                 );
             }
             if let Some(category) = model.details.price_category {
@@ -395,14 +396,15 @@ fn model_list_row(item: ModelPickerRow<'_>, kit: &Kit) -> El {
                 .label(model.display_name.clone())
                 .reveal_selected(selected)
                 .w_full()
-                .px(12.0)
-                .py(7.0)
+                .px(8.0)
+                .py(6.0)
                 .gap(8.0)
                 .center_y()
+                .radius(kit.radius.sm)
                 .child(left)
                 .child(trailing);
             if selected {
-                item_el = item_el.fill(c.layer_02);
+                item_el = item_el.fill(c.layer_03);
             }
             if unavailable {
                 item_el.aria_disabled(true)
@@ -533,10 +535,14 @@ fn model_details_section(model: &ModelDescriptor, kit: &Kit) -> El {
         .min_w(0.0);
 
     // Display name + relative price words.
-    let mut head = row().w_full().gap(8.0).center_y().min_w(0.0).child(
+    let mut head = row().w_full().gap(8.0).center_y().min_w(0.0);
+    if let Some(glyph) = shaman_icons::provider_glyph(model.provider.as_str()) {
+        head = head.child(icons::glyph(glyph, 14.0, c.icon_base));
+    }
+    head = head.child(
         text(model.display_name.clone())
             .key("model-picker-detail-name")
-            .font(kit.ty.ui_medium)
+            .font(kit.ty.body_medium)
             .color(c.text_base)
             .truncate()
             .grow(1.0)
@@ -560,8 +566,8 @@ fn model_details_section(model: &ModelDescriptor, kit: &Kit) -> El {
     section = section.child(
         text(model.id.to_string())
             .key("model-picker-detail-id")
-            .font(kit.ty.small)
-            .color(c.text_muted)
+            .font(kit.ty.mono)
+            .color(c.text_faint)
             .wrap()
             .min_w(0.0),
     );
@@ -571,8 +577,8 @@ fn model_details_section(model: &ModelDescriptor, kit: &Kit) -> El {
         section = section.child(
             text(model.description.clone())
                 .key("model-picker-detail-description")
-                .font(kit.ty.body)
-                .color(c.text_base)
+                .font(kit.ty.ui)
+                .color(c.text_muted)
                 .wrap()
                 .min_w(0.0),
         );
@@ -934,16 +940,16 @@ fn posture_group_view(
                 text(choice.words)
                     .key(format!("{row_key}-words"))
                     .font(if choice.overridden || choice.from_setting {
-                        kit.ty.small_medium
+                        kit.ty.ui_medium
                     } else {
-                        kit.ty.small
+                        kit.ty.ui
                     })
                     .color(if editable { c.text_base } else { c.text_faint }),
             )
             .child(
                 text(choice.native)
                     .key(format!("{row_key}-native"))
-                    .font(kit.ty.small)
+                    .font(kit.ty.mono)
                     .color(c.text_faint),
             );
         let body = col()
@@ -970,13 +976,13 @@ fn posture_group_view(
             .px(8.0)
             .py(6.0)
             .gap(8.0)
-            .radius(6.0)
+            .radius(kit.radius.sm)
             .min_w(0.0)
             .child(mark)
             .child(body);
         if choice.overridden {
             // A fill marks an override, while a value the Setting gives is only ticked.
-            choice_el = choice_el.fill(c.layer_02).border(1.0, c.border_strong);
+            choice_el = choice_el.fill(c.layer_03);
         }
         if editable {
             let value = choice.value;
@@ -1013,18 +1019,18 @@ fn posture_group_view(
                 text(follow.label.clone())
                     .key("model-picker-posture-follow-label")
                     .font(if follow.active {
-                        kit.ty.small_medium
+                        kit.ty.ui_medium
                     } else {
-                        kit.ty.small
+                        kit.ty.ui
                     })
                     .color(if editable { c.text_base } else { c.text_faint }),
             );
         if let Some(words) = &follow.setting_words {
-            label_row = label_row.child(
+            label_row = label_row.child(el().grow(1.0)).child(
                 text(words.clone())
                     .key("model-picker-posture-follow-words")
                     .font(kit.ty.small)
-                    .color(if editable { c.text_muted } else { c.text_faint })
+                    .color(c.text_faint)
                     .truncate()
                     .min_w(0.0),
             );
@@ -1039,10 +1045,13 @@ fn posture_group_view(
             .py(6.0)
             .gap(8.0)
             .center_y()
-            .radius(6.0)
+            .radius(kit.radius.sm)
             .min_w(0.0)
             .child(mark)
             .child(label_row);
+        if follow.active {
+            follow_el = follow_el.fill(c.layer_03);
+        }
         if editable {
             follow_el = follow_el
                 .cursor(Cursor::Pointer)
@@ -1056,7 +1065,14 @@ fn posture_group_view(
         } else {
             follow_el = follow_el.aria_disabled(true);
         }
-        group_col = group_col.child(follow_el);
+        group_col = group_col
+            .child(
+                row()
+                    .w_full()
+                    .py(3.0)
+                    .child(el().w_full().h(1.0).fill(c.border_muted).a11y_hidden()),
+            )
+            .child(follow_el);
     }
 
     if editable {

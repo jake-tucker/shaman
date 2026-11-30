@@ -1247,7 +1247,7 @@ fn two_sections_share_a_short_aside_by_need_and_neither_collapses() {
     //    Subagents keeps what it needs, Changes gets the rest (> half) and scrolls.
     let rt_changes_tall = build_case(0, 14);
     let aside_r = rect(&rt_changes_tall, "aside");
-    let avail = aside_r.h - ASIDE_PAD_TOP - ASIDE_PAD_BOTTOM - ASIDE_GAP;
+    let avail = aside_r.h - 2.0 * ASIDE_PAD - 2.0 * ASIDE_GAP - ASIDE_RULE_H;
     let half = avail * 0.5;
     let sub_r = rect(&rt_changes_tall, "aside-subagents");
     let chg_r = rect(&rt_changes_tall, "aside-changes");

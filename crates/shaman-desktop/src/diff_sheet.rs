@@ -831,7 +831,7 @@ fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Pa
             }
         }
         if active {
-            entry = entry.fill(c.layer_02);
+            entry = entry.fill(c.layer_03);
         }
         let item = k
             .interactive(entry)
@@ -937,7 +937,7 @@ fn file_history_side_list_view(
             entry = entry.child(text(age).font(k.ty.small).color(c.text_faint));
         }
         if active {
-            entry = entry.fill(c.layer_02);
+            entry = entry.fill(c.layer_03);
         }
         let option = k
             .interactive(entry)

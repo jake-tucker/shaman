@@ -37,9 +37,12 @@ use std::time::{Duration, Instant};
 
 use rune::{Chord, KeyPlatform, PillStyle};
 use rune::{
-    Cursor, El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, row, text, text_input,
+    Cursor, El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, el, icon, row, text,
+    text_input,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, TextAreaMetrics,
+};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface, Moment};
@@ -84,8 +87,9 @@ pub(crate) const STOP: &str = "Stop";
 pub(crate) const STOP_KEY: &str = "esc";
 pub(crate) const STOP_ARMED: &str = "esc again";
 
-/// How far the composer stands from the pane's sides and foot, in points: as far as the Transcript's rows do.
-const INSET: f32 = 20.0;
+/// How far the composer stands from the pane's sides and foot, in points.
+const INSET_X: f32 = 24.0;
+const INSET_BOTTOM: f32 = 16.0;
 
 /// How many lines the field shows at least, and at most before it scrolls inside.
 const LINES: (usize, usize) = (1, 8);
@@ -103,8 +107,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     // It stands in the Session Content Column, no wider than its cap.
     col()
         .w_full()
-        .px(INSET)
-        .pb(INSET)
+        .px(INSET_X)
+        .pb(INSET_BOTTOM)
         .items_center()
         .child(composer(window, kit).max_w(COLUMN))
 }
@@ -115,7 +119,12 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
 /// Subagent bar (for a Subagent's Session), or the composer itself.
 pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
     let kit = &styles.kit;
-    let mut stack = col().key("session-foot").w_full().max_w(COLUMN).gap(6.0);
+    let mut stack = col()
+        .key("session-foot")
+        .w_full()
+        .max_w(COLUMN)
+        .gap(8.0)
+        .instant_changes();
     if !window.model.is_subagent_session()
         && let Some(queue) = queue::queued_prompts(window, kit)
     {
@@ -144,8 +153,8 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
     }
     col()
         .w_full()
-        .px(INSET)
-        .pb(INSET)
+        .px(INSET_X)
+        .pb(INSET_BOTTOM)
         .items_center()
         .child(stack)
 }
@@ -190,11 +199,17 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .collect();
     let paste_copy_map = window.composer_pills.paste_copy_map();
 
-    let mut field = text_input(&window.composer, kit.ty.body)
+    let area_metrics = kit
+        .metrics
+        .text_area
+        .unwrap_or_else(|| TextAreaMetrics::kit(kit));
+
+    let mut field = text_input(&window.composer, area_metrics.style)
         .key("composer")
         .label("Prompt")
         .placeholder(PLACEHOLDER, kit.c.text_faint)
         .color(kit.c.text_base)
+        .caret(kit.c.text_base, kit.selection())
         .w_full()
         .min_w(0.0)
         .expanded(completion_open)
@@ -235,11 +250,21 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
             field = field.active_descendant(active_key);
         }
     }
+    let field_viewport = ScrollBar::scroll_bar_styled(
+        auto_grow(field, LINES.0, LINES.1),
+        ScrollBarStyle::from_kit(kit),
+    );
+    let field_wrap = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(area_metrics.padding)
+        .child(field_viewport);
     let foot = row()
         .key("composer-row")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
+        .justify_between()
         .center_y()
         .child(agent_reading(window, kit))
         .child(button(window, kit));
@@ -273,12 +298,13 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     if let Some(tray) = attachments::tray(window, kit) {
         boxed = boxed.child(tray);
     }
-    let boxed = boxed.child(auto_grow(field, LINES.0, LINES.1)).child(foot);
+    let boxed = boxed.child(field_wrap).child(foot);
     let box_with_completion = col()
         .key("composer-frame")
         .w_full()
         .min_w(0.0)
         .gap(0.0)
+        .animated_changes()
         .child(completion::holder(window, kit))
         .child(boxed);
     let mut foot_col = col()
@@ -414,6 +440,7 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
     let c = &kit.c;
     let reading = window.model.composer_agent_reading();
     let selection_text = reading.selection_parts.join(" · ");
+    let picker_open = window.model.model_picker().is_open();
 
     let mut spoken = vec![selection_text.clone()];
     if reading.from_next_turn {
@@ -432,22 +459,27 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
         .label(spoken.join(", "))
         .shrink()
         .min_w(0.0)
+        .h(24.0)
+        .px(7.0)
         .gap(6.0)
-        .px(6.0)
-        .py(3.0)
-        .radius(6.0)
-        .center_y();
+        .center_y()
+        .radius(kit.radius.md)
+        .border(1.0, c.border_muted);
+
+    if picker_open {
+        inner = inner.fill(c.layer_03);
+    }
 
     if let Some(provider) = &reading.provider
         && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
     {
         inner = inner.child(icons::glyph(
             glyph,
-            13.0,
+            12.0,
             if reading.interactive {
-                c.text_muted
+                c.icon_muted
             } else {
-                c.text_faint
+                c.icon_faint
             },
         ));
     }
@@ -465,31 +497,20 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
             .min_w(0.0),
     );
 
-    if reading.from_next_turn {
-        inner = inner
-            .child(
-                text("·")
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(FROM_NEXT_TURN)
-                    .key("composer-agent-next-turn")
-                    .font(kit.ty.small)
-                    .color(c.warning.fg)
-                    .nowrap(),
-            );
-    }
-
     if let Some(posture) = reading.posture_words {
         inner = inner
-            .child(
-                text("·")
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            )
+            .child(el().w(1.0).h(12.0).fill(c.border_base).a11y_hidden())
+            .child(icons::glyph(
+                shaman_icons::activity::APPROVAL,
+                12.0,
+                if reading.posture_unknown {
+                    c.warning.fg
+                } else if reading.interactive {
+                    c.icon_muted
+                } else {
+                    c.icon_faint
+                },
+            ))
             .child(
                 text(posture)
                     .key("composer-agent-posture")
@@ -505,30 +526,14 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
             );
     }
 
-    if let Some(status) = reading.posture_status {
-        let status_color = match status {
-            PostureStatus::Failed { .. } => c.danger.fg,
-            PostureStatus::Applying | PostureStatus::NextTurn => c.text_muted,
-        };
-        inner = inner
-            .child(
-                text("·")
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(status.text())
-                    .key("composer-posture-status")
-                    .font(kit.ty.small)
-                    .color(status_color)
-                    .nowrap(),
-            );
+    if reading.interactive {
+        inner = inner.child(icon(kit.glyph.chevron_down, 11.0).color(c.icon_faint));
     }
 
     let reading_el = if reading.interactive {
         let button = kit
             .interactive(inner)
+            .expanded(picker_open)
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .on_press(Window::open_model_picker);
@@ -542,12 +547,35 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
     };
 
     let mut container = row()
-        .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .child(reading_el);
+
+    if reading.from_next_turn {
+        container = container.child(
+            text(FROM_NEXT_TURN)
+                .key("composer-agent-next-turn")
+                .font(kit.ty.small)
+                .color(c.info.icon)
+                .nowrap(),
+        );
+    }
+
+    if let Some(status) = reading.posture_status {
+        let status_color = match status {
+            PostureStatus::Failed { .. } => c.danger.fg,
+            PostureStatus::Applying | PostureStatus::NextTurn => c.text_muted,
+        };
+        container = container.child(
+            text(status.text())
+                .key("composer-posture-status")
+                .font(kit.ty.small)
+                .color(status_color)
+                .nowrap(),
+        );
+    }
 
     if matches!(
         reading.posture_status,
