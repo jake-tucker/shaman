@@ -29,6 +29,7 @@ mod approval;
 mod broker;
 mod catalog;
 mod context;
+mod diffs;
 mod errand;
 mod event_drain;
 mod fusion_tiers;

@@ -116,13 +116,14 @@ pub(super) async fn start_copilot_session(
     };
     let handle = Arc::new(handle);
     let (request_events, request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (approval_events, approval_rx) = tokio::sync::mpsc::unbounded_channel();
     let local_events = request_events.clone();
     let questionnaires = Arc::new(super::questionnaire::CopilotQuestionnaires::new(
-        request_events.clone(),
+        request_events,
     ));
     let execution_directory = request.execution_directory.clone();
     let approvals = Arc::new(super::approval::CopilotApprovals::new(
-        request_events,
+        approval_events,
         permissions,
         execution_directory.clone(),
     ));
@@ -228,6 +229,7 @@ pub(super) async fn start_copilot_session(
         correlation.clone(),
         skills.clone(),
         approvals.clone(),
+        approval_rx,
         TaskRosterSource {
             native: native.clone(),
             request_timeout: interrupt_request_timeout,

@@ -52,6 +52,11 @@ pub enum ReportedDiffBody {
     /// An updated file's whole text says nothing of what changed in it, and
     /// gives no diff.
     WholeText(String),
+    /// Counts of lines added and removed alone, with no patch text: as a
+    /// Copilot completion cut short reports for a single-file change from
+    /// telemetry. Keeps the counts in the Activity's summary with `kept:
+    /// false` and no reason.
+    Counts { added: u32, removed: u32 },
 }
 
 /// What the Server keeps of one report of a File Change's diffs: what its
@@ -137,13 +142,23 @@ impl Built {
             }
             FileChange::Unknown => return None,
         };
+        if let ReportedDiffBody::Counts { added, removed } = diff.body {
+            return Some(Self {
+                path: path.clone(),
+                text: None,
+                added,
+                removed,
+            });
+        }
         let hunks = match (&diff.body, &diff.change) {
             (ReportedDiffBody::Hunks(text), _) => Hunks::read(text)?,
             (ReportedDiffBody::WholeText(text), FileChange::Add { .. }) => Hunks::whole(text, '+')?,
             (ReportedDiffBody::WholeText(text), FileChange::Delete { .. }) => {
                 Hunks::whole(text, '-')?
             }
-            (ReportedDiffBody::WholeText(_), _) => return None,
+            (ReportedDiffBody::WholeText(_), _) | (ReportedDiffBody::Counts { .. }, _) => {
+                return None;
+            }
         };
         let side = |prefix: &str, path: Option<&PathBuf>| match path {
             Some(path) => header_path(path).map(|path| format!("{prefix}{path}")),
@@ -626,5 +641,22 @@ mod tests {
             kept.diffs[0].patch,
             "--- a/short.rs\n+++ b/short.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n"
         );
+    }
+
+    #[test]
+    fn counts_alone_keep_no_patch_and_no_reason() {
+        let kept = keep(&[ReportedFileDiff {
+            change: FileChange::Delete {
+                path: "over.txt".into(),
+            },
+            body: ReportedDiffBody::Counts {
+                added: 0,
+                removed: 420,
+            },
+        }]);
+
+        assert_eq!(kept.summaries, [summary("over.txt", false, 0, 420)]);
+        assert_eq!(kept.summaries[0].reason_not_kept(), None);
+        assert!(kept.diffs.is_empty());
     }
 }

@@ -159,6 +159,7 @@ use super::{
     COPILOT_FAILURE_FALLBACK, COPILOT_HARNESS_NAME,
     catalog::{AUTO_MODEL_ID, token_count},
     copilot_error,
+    diffs::{PendingFileChange, write_permission_tool_call_id},
     event_drain::EventDrainCheckpoint,
     model_evidence::WorkingModels,
     pricing::CopilotPricing,
@@ -688,8 +689,9 @@ struct ActiveMessage {
 enum RunningTool {
     /// A shell execution, recorded as a Command.
     Command { streamed_output: String },
-    /// A file tool's execution, recorded as a File Change, which keeps none of its output.
-    FileChange,
+    /// A file tool's execution, recorded as a File Change, gathering proposed diffs from write
+    /// permission requests and reconciling them on completion.
+    FileChange(PendingFileChange),
     /// Every other execution no more specific Activity records, recorded as a Tool Call, and the
     /// copy of the pictures its result returns that is kept.
     ToolCall {
@@ -1330,6 +1332,7 @@ pub(super) fn provider_events(
     correlation: Arc<StdMutex<CopilotCorrelation>>,
     skills: CopilotSkills,
     approvals: Arc<super::approval::CopilotApprovals>,
+    approval_requests: mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
     roster: TaskRosterSource,
 ) -> (ProviderEventStream, TimelineAnswers) {
     // The SDK drops the oldest events on a subscriber that falls behind, and a dropped delta is
@@ -1353,6 +1356,7 @@ pub(super) fn provider_events(
             correlation,
             skills,
             approvals,
+            approval_requests,
             roster,
             pending: VecDeque::new(),
             ended: false,
@@ -1556,6 +1560,7 @@ struct CopilotEvents {
     correlation: Arc<StdMutex<CopilotCorrelation>>,
     skills: CopilotSkills,
     approvals: Arc<super::approval::CopilotApprovals>,
+    approval_requests: mpsc::UnboundedReceiver<Result<AttributedProviderEvent, ProviderError>>,
     roster: TaskRosterSource,
     pending: VecDeque<Result<AttributedProviderEvent, ProviderError>>,
     ended: bool,
@@ -1577,6 +1582,8 @@ async fn next_provider_event(
         let harness = events.harness.clone();
         // A process that dies takes every Session it hosted with it, so its exit races the
         // timeline rather than leaving the Session waiting on a pipe nobody is left to write to.
+        // `events.pending` is always drained first, so a File Change's proposed diff queued on
+        // `permission.requested` reaches the Server before its paired Approval from the handler.
         let received = tokio::select! {
             biased;
             crashed = harness.crashed() => {
@@ -1584,6 +1591,9 @@ async fn next_provider_event(
                 continue;
             }
             received = events.events.recv() => received,
+            Some(approval) = events.approval_requests.recv() => {
+                return Some((approval, events));
+            }
         };
         match received {
             // The SDK closes a Session's timeline with the connection, which can beat the
@@ -1790,31 +1800,29 @@ fn queue_projected(events: &mut CopilotEvents, event: TimelineEvent) {
         }
         TimelineEvent::Native(event) => event,
     };
-    match event.parsed_type() {
-        SessionEventType::PermissionRequested => {
-            if let Some(request_id) = event.data["requestId"]
-                .as_str()
-                .map(copilot_sdk::RequestId::new)
-            {
+    let observed_permission = if event.parsed_type() == SessionEventType::PermissionRequested {
+        event.data["requestId"]
+            .as_str()
+            .map(copilot_sdk::RequestId::new)
+            .map(|request_id| {
                 let attribution = event
                     .agent_id
                     .as_deref()
                     .map_or(ProviderEventAttribution::OwningSession, |agent| {
                         ProviderEventAttribution::Subagent(ProviderSubagentId::new(agent))
                     });
-                events.approvals.observe(request_id, attribution);
-            }
-        }
-        SessionEventType::PermissionCompleted => {
-            if let Some(request_id) = event.data["requestId"]
-                .as_str()
-                .map(copilot_sdk::RequestId::new)
-                && let Some(withdrawn) = events.approvals.complete(&request_id)
-            {
-                events.pending.push_back(Ok(withdrawn));
-            }
-        }
-        _ => {}
+                (request_id, attribution)
+            })
+    } else {
+        None
+    };
+    if event.parsed_type() == SessionEventType::PermissionCompleted
+        && let Some(request_id) = event.data["requestId"]
+            .as_str()
+            .map(copilot_sdk::RequestId::new)
+        && let Some(withdrawn) = events.approvals.complete(&request_id)
+    {
+        events.pending.push_back(Ok(withdrawn));
     }
     if matches!(
         event.parsed_type(),
@@ -1832,6 +1840,13 @@ fn queue_projected(events: &mut CopilotEvents, event: TimelineEvent) {
     match projected {
         Ok(projected) => events.pending.extend(projected.into_iter().map(Ok)),
         Err(error) => events.pending.push_back(Err(error)),
+    }
+    // Observe after projecting so any FileChangeProposed carried by a write permission request
+    // lands ahead of the Approval that gates it.
+    if let Some((request_id, attribution)) = observed_permission
+        && let Some(approval) = events.approvals.observe(request_id, attribution)
+    {
+        events.pending.push_back(Ok(approval));
     }
 }
 
@@ -2386,7 +2401,9 @@ fn project_session_event(
         // settled stretch started — a background shell streams its output as it exits, after
         // the Turn that ran it — so it opens no stretch: a woken loop's own executions start
         // in the stretch they open.
-        SessionEventType::ToolShellOutput | SessionEventType::ToolExecutionComplete
+        SessionEventType::ToolShellOutput
+        | SessionEventType::ToolExecutionComplete
+        | SessionEventType::PermissionRequested
             if correlation.turn.is_none() =>
         {
             Ok(Vec::new())
@@ -2819,6 +2836,7 @@ fn is_conversation_content(event_type: &SessionEventType) -> bool {
             | SessionEventType::ToolExecutionStart
             | SessionEventType::ToolShellOutput
             | SessionEventType::ToolExecutionComplete
+            | SessionEventType::PermissionRequested
             | SessionEventType::AssistantReasoningDelta
             | SessionEventType::AssistantReasoning
     )
@@ -3072,8 +3090,13 @@ fn project_conversation_event(
         SessionEventType::ToolExecutionComplete => Ok(reported(event).map_or_else(
             Vec::new,
             |completed: ToolExecutionCompleteData| {
-                project_tool_completed(streams, delegations, &completed)
+                project_tool_completed(streams, delegations, &completed, execution_directory)
             },
+        )),
+        SessionEventType::PermissionRequested => Ok(project_permission_requested(
+            streams,
+            execution_directory,
+            event,
         )),
         SessionEventType::AssistantReasoningDelta => Ok(reported(event).map_or_else(
             Vec::new,
@@ -4390,7 +4413,7 @@ fn project_tool_started(
             }],
         ),
         ToolDisposition::FileChange(changes) => (
-            RunningTool::FileChange,
+            RunningTool::FileChange(PendingFileChange::new(changes.clone())),
             vec![ProviderEvent::FileChangeStarted {
                 activity_id,
                 changes,
@@ -4473,8 +4496,30 @@ fn project_tool_output(
             streamed_output.push_str(&output);
             Vec::new()
         }
-        Some(RunningTool::FileChange | RunningTool::Unrecorded) | None => Vec::new(),
+        Some(RunningTool::FileChange(_) | RunningTool::Unrecorded) | None => Vec::new(),
     }
+}
+
+/// Records the diff proposed by a write `permission.requested` event for an active File Change,
+/// emitting the call's whole gathered proposal list so far.
+fn project_permission_requested(
+    streams: &mut ConversationStreams,
+    execution_directory: &Path,
+    event: &SessionEvent,
+) -> Vec<ProviderEvent> {
+    let Some(tool_call_id) = write_permission_tool_call_id(event) else {
+        return Vec::new();
+    };
+    let Some(RunningTool::FileChange(pending)) = streams.tools.get_mut(tool_call_id) else {
+        return Vec::new();
+    };
+    let Some(diffs) = pending.propose_from_permission(event, execution_directory) else {
+        return Vec::new();
+    };
+    vec![ProviderEvent::FileChangeProposed {
+        activity_id: tool_activity_id(tool_call_id),
+        diffs,
+    }]
 }
 
 /// Settles the row a tool execution is recorded as on what it came to, carrying whatever of its
@@ -4483,19 +4528,20 @@ fn project_tool_completed(
     streams: &mut ConversationStreams,
     delegations: &mut HashSet<String>,
     completed: &ToolExecutionCompleteData,
+    execution_directory: &Path,
 ) -> Vec<ProviderEvent> {
     match streams.tools.remove(&completed.tool_call_id) {
         Some(RunningTool::Command { streamed_output }) => {
             settle_command_events(completed, &streamed_output)
         }
-        Some(RunningTool::FileChange) => vec![ProviderEvent::FileChangeCompleted {
+        Some(RunningTool::FileChange(pending)) => vec![ProviderEvent::FileChangeCompleted {
             activity_id: tool_activity_id(&completed.tool_call_id),
             status: if completed.success {
                 ProviderFileChangeStatus::Completed
             } else {
                 ProviderFileChangeStatus::Failed
             },
-            diffs: None,
+            diffs: pending.diffs_on_completion(completed, execution_directory),
         }],
         Some(RunningTool::ToolCall {
             streamed_output,

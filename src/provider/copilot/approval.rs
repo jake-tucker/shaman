@@ -89,19 +89,18 @@ impl CopilotApprovals {
         }
     }
 
-    pub(super) fn observe(&self, request_id: RequestId, attribution: ProviderEventAttribution) {
-        let event = {
-            let mut pending = self
-                .shared
-                .pending
-                .lock()
-                .expect("Copilot Approval lock is not poisoned");
-            pending.observations.insert(request_id.clone(), attribution);
-            pair_request(&mut pending, &request_id, &self.shared.execution_directory)
-        };
-        if let Some(event) = event {
-            let _ = self.shared.events.send(Ok(event));
-        }
+    pub(super) fn observe(
+        &self,
+        request_id: RequestId,
+        attribution: ProviderEventAttribution,
+    ) -> Option<AttributedProviderEvent> {
+        let mut pending = self
+            .shared
+            .pending
+            .lock()
+            .expect("Copilot Approval lock is not poisoned");
+        pending.observations.insert(request_id.clone(), attribution);
+        pair_request(&mut pending, &request_id, &self.shared.execution_directory)
     }
 
     pub(super) fn complete(&self, request_id: &RequestId) -> Option<AttributedProviderEvent> {
