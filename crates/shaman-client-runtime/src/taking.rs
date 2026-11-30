@@ -130,6 +130,18 @@ pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, R
             error,
             moment,
         },
+        RuntimeEvent::QuestionnaireSubmissionReconciled {
+            session,
+            id,
+            snapshot,
+            error,
+        } => ClientEvent::QuestionnaireSubmissionReconciled {
+            session,
+            id,
+            snapshot,
+            error,
+            moment,
+        },
         RuntimeEvent::GraceElapsed(origin) => ClientEvent::GraceElapsed(origin),
         RuntimeEvent::Tick => ClientEvent::Tick(moment),
         RuntimeEvent::OpeningLoadingDelayElapsed => ClientEvent::OpeningLoadingDelayElapsed(moment),

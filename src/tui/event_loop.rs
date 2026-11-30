@@ -1345,6 +1345,23 @@ impl RunLoop {
                         error,
                     })?;
             }
+            RuntimeEvent::QuestionnaireSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            } => {
+                self.needs_redraw = true;
+                let session = self.application.resolve_reference(&session);
+                self.application.handle_event(
+                    ApplicationEvent::QuestionnaireSubmissionReconciled {
+                        session,
+                        id,
+                        snapshot: snapshot.map(|snapshot| *snapshot),
+                        error,
+                    },
+                )?;
+            }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
                 let result = result.map(|report| *report);

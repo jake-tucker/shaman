@@ -18,10 +18,10 @@ use shaman_client_model::{
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
     AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport,
-    ModelCatalog, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutResult,
-    ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot,
-    SettingsSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport, WorkspaceId,
-    WorkspaceListing,
+    ModelCatalog, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId, QuestionnaireId,
+    RemoveCheckoutResult, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
+    SessionSnapshot, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport,
+    WorkspaceId, WorkspaceListing,
 };
 
 use crate::Client;
@@ -264,6 +264,15 @@ pub enum RuntimeEvent {
     ApprovalSubmissionReconciled {
         session: SessionReference,
         id: ApprovalId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
+    },
+    /// What submitting an Answer or Decline for Questionnaire `id` in `session`
+    /// came to, with the authoritative Session snapshot read afterward where
+    /// available.
+    QuestionnaireSubmissionReconciled {
+        session: SessionReference,
+        id: QuestionnaireId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
     },

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, CommandAction,
-    Decision, Outlook, QuestionnaireId, SessionReference, SessionSnapshot,
+    Decision, Outlook, QuestionnaireId, SessionReference, SessionSnapshot, TurnStatus,
 };
 
 use crate::commands::SemanticCommandId;
@@ -246,8 +246,8 @@ pub fn pending(snapshot: &SessionSnapshot) -> impl Iterator<Item = &Activity> {
     })
 }
 
-/// Every pending Intervention (Approval or live Questionnaire) in `snapshot`,
-/// in Transcript order.
+/// Every pending Intervention (Approval or answerable Questionnaire on an
+/// active Turn) in `snapshot`, in Transcript order.
 pub fn pending_interventions(snapshot: &SessionSnapshot) -> Vec<InterventionId> {
     snapshot
         .activities
@@ -261,8 +261,16 @@ pub fn pending_interventions(snapshot: &SessionSnapshot) -> Vec<InterventionId> 
             Activity::Questionnaire {
                 questionnaire,
                 outcome,
+                turn_id,
                 ..
-            } if outcome.is_live() => Some(InterventionId::Questionnaire(questionnaire.id)),
+            } if outcome.is_answerable()
+                && snapshot
+                    .turns
+                    .iter()
+                    .any(|turn| turn.id == *turn_id && turn.status == TurnStatus::Active) =>
+            {
+                Some(InterventionId::Questionnaire(questionnaire.id))
+            }
             _ => None,
         })
         .collect()

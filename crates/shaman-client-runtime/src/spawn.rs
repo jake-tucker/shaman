@@ -27,11 +27,12 @@ use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
     CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ModelCatalog, MoveOutcome,
-    MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
-    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
+    MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, QuestionnaireId,
+    QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult,
+    ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem,
+    SessionReference, SessionSnapshot, SettingMutation, SkillCatalog, SkillCatalogRequest,
+    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -154,6 +155,12 @@ pub(crate) enum SubmissionResult {
     ApprovalReconciled {
         session: SessionReference,
         id: ApprovalId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
+    },
+    QuestionnaireReconciled {
+        session: SessionReference,
+        id: QuestionnaireId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
     },
@@ -853,6 +860,11 @@ pub(crate) enum SessionOperation {
         id: ApprovalId,
         decision: Decision,
     },
+    SubmitQuestionnaire {
+        session_id: SessionId,
+        id: QuestionnaireId,
+        submission: QuestionnaireSubmission,
+    },
 }
 
 impl SessionOperation {
@@ -956,6 +968,53 @@ impl SessionOperation {
                     _ => delivery.err().map(|error| error.to_string()),
                 };
                 SubmissionResult::ApprovalReconciled {
+                    session,
+                    id,
+                    snapshot,
+                    error,
+                }
+            }
+            Self::SubmitQuestionnaire {
+                session_id,
+                id,
+                submission,
+            } => {
+                let delivery = commands
+                    .submit_questionnaire(session_id, id, submission)
+                    .await;
+                // A failed acknowledgement says nothing about Provider delivery.
+                // Read server arbitration before permitting an explicit retry;
+                // never resend.
+                let snapshot = commands.read_session(session_id).await.ok().map(Box::new);
+                let outcome = snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .activities
+                        .iter()
+                        .rev()
+                        .find_map(|activity| match activity {
+                            Activity::Questionnaire {
+                                questionnaire,
+                                outcome,
+                                ..
+                            } if questionnaire.id == id => Some(*outcome),
+                            _ => None,
+                        })
+                });
+                let error = match outcome {
+                    Some(QuestionnaireOutcome::Answered | QuestionnaireOutcome::Declined) => None,
+                    Some(QuestionnaireOutcome::DeliveryUncertain) => Some(
+                        "Provider delivery is uncertain. This answer will not be resent.".into(),
+                    ),
+                    Some(QuestionnaireOutcome::SubmissionRejected) => {
+                        Some("Answer was not delivered. Review your draft and retry.".into())
+                    }
+                    _ if snapshot.is_none() => Some(
+                        "Submission status is unconfirmed. Reconnect to check before retrying."
+                            .into(),
+                    ),
+                    _ => delivery.err().map(|error| error.to_string()),
+                };
+                SubmissionResult::QuestionnaireReconciled {
                     session,
                     id,
                     snapshot,

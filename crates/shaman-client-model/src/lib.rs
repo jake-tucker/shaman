@@ -82,6 +82,7 @@ pub mod notifications;
 pub mod palette;
 pub mod pictures;
 pub mod promotion;
+pub mod questionnaire;
 pub mod remotes;
 pub mod rename_dialog;
 pub mod session;

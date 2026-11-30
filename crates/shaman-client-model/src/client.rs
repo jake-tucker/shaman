@@ -35,6 +35,7 @@ use crate::{
     notice::ModelNotices,
     notifications::{NotificationChange, Notifications},
     palette::CommandPalette,
+    questionnaire::QuestionnairePanel,
     remotes::{
         KnownRemotes, OutlookLeftRemote, OutlookRemoved, OutlookRenamed, RemoteLeftReason,
         RemoteRenames, removed_from_this_machine,
@@ -57,6 +58,7 @@ mod disclosing;
 mod file_diffs;
 mod landing;
 mod losing;
+mod questionnaires;
 mod selecting;
 mod sequences;
 mod server;
@@ -160,6 +162,9 @@ pub struct ClientModel {
     diff_sheet_layout: DiffLayout,
     /// Client-local Approval panel state for the open Session.
     approvals: ApprovalPanel,
+    /// Client-local Questionnaire panel state and staged per-Questionnaire
+    /// drafts.
+    questionnaires: QuestionnairePanel,
     /// Interventions dismissed by Esc per Session, kept while the Client runs
     /// and pruned as each Intervention settles.
     dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
@@ -249,6 +254,7 @@ impl ClientModel {
             diff_sheet: None,
             diff_sheet_layout: DiffLayout::default(),
             approvals: ApprovalPanel::default(),
+            questionnaires: QuestionnairePanel::default(),
             dismissed_interventions: HashMap::new(),
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
@@ -296,7 +302,7 @@ impl ClientModel {
             FocusedSurface::Main => {
                 if matches!(self.keys.mode(), ComposerMode::QueuedPrompts { .. }) {
                     KeySurface::QueuedPrompts
-                } else if self.open_approval().is_some() {
+                } else if self.has_open_intervention() {
                     KeySurface::Intervention
                 } else if self.subagent_bar().is_some() {
                     KeySurface::SubagentBar
@@ -902,7 +908,7 @@ impl ClientModel {
         self.moves.forget_origin(origin);
         self.remotes_followed.remove(origin);
         self.file_diffs.forget_origin(origin);
-        if self.approvals.forget_origin(origin) {
+        if self.approvals.forget_origin(origin) | self.questionnaires.forget_origin(origin) {
             self.intervention_armed_until = None;
         }
         self.dismissed_interventions
@@ -951,7 +957,7 @@ impl ClientModel {
         self.moves.forget_origin(origin);
         self.remotes_followed.remove(origin);
         self.file_diffs.forget_origin(origin);
-        if self.approvals.forget_origin(origin) {
+        if self.approvals.forget_origin(origin) | self.questionnaires.forget_origin(origin) {
             self.intervention_armed_until = None;
         }
         self.dismissed_interventions
@@ -986,6 +992,7 @@ impl ClientModel {
         self.landing.rename_origins(renames);
         self.file_diffs.rename_origins(renames);
         self.approvals.rename_origins(renames);
+        self.questionnaires.rename_origins(renames);
         renames.rekey_reference_map(&mut self.dismissed_interventions);
         self.workspace_picker.rename_origins(renames);
         self.worktree_picker.rename_origins(renames);
@@ -1224,6 +1231,7 @@ impl ClientModel {
     pub(crate) fn drop_view(&mut self, session: &SessionReference) {
         self.views.remove(session);
         self.dismissed_interventions.remove(session);
+        self.questionnaires.discard_session(session);
         if self.open.reference() == Some(session) {
             self.clear_file_change_diffs();
             self.approvals.close();
@@ -1411,6 +1419,7 @@ impl ClientModel {
         if self.open.route() != Some(&target) {
             self.clear_file_change_diffs();
             self.approvals.close();
+            self.questionnaires.hide();
             self.intervention_armed_until = None;
         }
         let remote_unreachable = self.connection.is_unreachable(&target.origin);
@@ -1436,6 +1445,7 @@ impl ClientModel {
         }
         self.clear_file_change_diffs();
         self.approvals.close();
+        self.questionnaires.hide();
         self.intervention_armed_until = None;
         self.open.leave_route()
     }
@@ -1499,6 +1509,7 @@ impl ClientModel {
             if hydrated.replaced_another {
                 self.clear_file_change_diffs();
                 self.approvals.close();
+                self.questionnaires.hide();
                 self.intervention_armed_until = None;
             } else {
                 self.reconcile_diff_sheet_selection();

@@ -51,8 +51,8 @@ use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
     CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, MoveDestination,
     MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
-    SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot, SettingsDiagnostic,
-    TurnId, UpdateAgentSelectionRequest,
+    QuestionnaireId, QuestionnaireSubmission, SessionErrorCode, SessionListItem, SessionReference,
+    SessionSnapshot, SettingsDiagnostic, TurnId, UpdateAgentSelectionRequest,
 };
 
 use crate::{
@@ -253,6 +253,16 @@ pub enum ClientEvent {
         error: Option<String>,
         moment: Moment,
     },
+    /// What submitting an Answer or Decline for Questionnaire `id` in `session`
+    /// came to, with the authoritative Session snapshot read afterward where
+    /// available.
+    QuestionnaireSubmissionReconciled {
+        session: SessionReference,
+        id: QuestionnaireId,
+        snapshot: Option<Box<SessionSnapshot>>,
+        error: Option<String>,
+        moment: Moment,
+    },
 }
 
 /// What a reader does to the composer, the open Session or where the main
@@ -349,9 +359,14 @@ pub enum ReaderAct {
     OpenIntervention,
     /// Open a specific pending Approval (e.g. from its Transcript row).
     OpenApproval(ApprovalId),
-    /// Dismiss the standing Approval (Esc), leaving a way back on the composer
-    /// line.
+    /// Open a specific pending Questionnaire (e.g. from its Transcript row).
+    OpenQuestionnaire(QuestionnaireId),
+    /// Dismiss the standing Intervention (Approval or Questionnaire), leaving a
+    /// way back on the composer line.
     DismissApproval,
+    /// Dismiss the standing Intervention (Approval or Questionnaire), leaving a
+    /// way back on the composer line.
+    DismissIntervention,
     /// Apply an Approval navigation or decision command (`↑`, `↓`, `Return`,
     /// `1`–`4`).
     ApprovalCommand(SemanticCommandId),
@@ -361,6 +376,24 @@ pub enum ReaderAct {
     /// Open the Diff Sheet on the standing Approval's gated File Change
     /// (`⌘Return` / `Ctrl+Return`).
     OpenApprovalDiffSheet,
+    /// Move the highlighted choice on the current Question (`-1` up, `+1` down).
+    QuestionnaireStepChoice(isize),
+    /// Focus choice `0` on the current Question (e.g. via Tab).
+    QuestionnaireFocusChoice(usize),
+    /// Toggle/select choice `0` (or the current cursor if `None`) on the
+    /// current Question.
+    QuestionnaireToggleChoice(Option<usize>),
+    /// Set the freeform written answer text for the current Question.
+    QuestionnaireSetText(String),
+    /// Omit the current Question when permitted (`⌘O` / `Ctrl+O`).
+    QuestionnaireOmit,
+    /// Step back to the previous Question (`Shift+Return`).
+    QuestionnaireBack,
+    /// Advance to the next Question, or validate and submit the Answers on the
+    /// last Question (`Return`).
+    QuestionnaireAdvanceOrSubmit,
+    /// Decline the standing Questionnaire (`⌘D` / `Ctrl+D`).
+    QuestionnaireDecline,
     /// Stop a working Subagent (or a working Session a Sidekick has a hand in)
     /// immediately without asking first.
     StopSubagent(SessionReference),
@@ -535,6 +568,13 @@ pub enum ClientTransition {
         session: SessionReference,
         id: ApprovalId,
         decision: Decision,
+    },
+    /// Submit `submission` (Answer or Decline) for Questionnaire `id` in
+    /// `session`.
+    SubmitQuestionnaire {
+        session: SessionReference,
+        id: QuestionnaireId,
+        submission: QuestionnaireSubmission,
     },
 }
 
@@ -720,7 +760,7 @@ impl ClientModel {
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
                 let edited_prompt = self.take_edited_prompt();
-                self.reconcile_approvals();
+                self.reconcile_interventions();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -752,7 +792,7 @@ impl ClientModel {
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
                 let edited_prompt = self.take_edited_prompt();
-                self.reconcile_approvals();
+                self.reconcile_interventions();
                 let file_change_diffs = if taken.landed {
                     self.reconcile_file_change_diffs()
                 } else {
@@ -848,7 +888,7 @@ impl ClientModel {
                 self.take_workspace_news(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event, moment.now);
                 self.settle_composer_mode(moment);
-                self.reconcile_approvals();
+                self.reconcile_interventions();
                 news
             }
             ClientEvent::Catalog {
@@ -860,7 +900,7 @@ impl ClientModel {
                 self.take_workspace_news(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event, moment.now);
                 self.settle_composer_mode(moment);
-                self.reconcile_approvals();
+                self.reconcile_interventions();
                 news
             }
             ClientEvent::SettingsReported(snapshot) => {
@@ -952,7 +992,7 @@ impl ClientModel {
                 let taken = self.take_landing(SessionEvent::Snapshot(snapshot))?;
                 self.settle_landing(&taken, moment);
                 self.note_open_snapshot_for_subagents();
-                self.reconcile_approvals();
+                self.reconcile_interventions();
                 let transition = self.send_held_interrupt(claim.as_ref());
                 let notifications = self
                     .open()
@@ -1051,6 +1091,23 @@ impl ClientModel {
                 let session = self.remotes().resolve_reference(&session);
                 let file_change_diffs =
                     self.reconcile_approval_submission(session, id, snapshot, error, moment)?;
+                let edited_prompt = self.take_edited_prompt();
+                Applied {
+                    file_change_diffs,
+                    edited_prompt,
+                    ..Applied::default()
+                }
+            }
+            ClientEvent::QuestionnaireSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+                moment,
+            } => {
+                let session = self.remotes().resolve_reference(&session);
+                let file_change_diffs =
+                    self.reconcile_questionnaire_submission(session, id, snapshot, error, moment)?;
                 let edited_prompt = self.take_edited_prompt();
                 Applied {
                     file_change_diffs,
@@ -1242,7 +1299,7 @@ impl ClientModel {
             },
             ReaderAct::OpenIntervention => {
                 let file_change_diffs = self.open_or_cycle_intervention().into_iter().collect();
-                if self.open_approval().is_some() {
+                if self.has_open_intervention() {
                     self.keys.focus_surface(FocusedSurface::Main);
                     self.aside_focus.clear();
                 }
@@ -1262,8 +1319,15 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
-            ReaderAct::DismissApproval => {
-                self.dismiss_approval();
+            ReaderAct::OpenQuestionnaire(id) => {
+                if self.open_specific_questionnaire(id) {
+                    self.keys.focus_surface(FocusedSurface::Main);
+                    self.aside_focus.clear();
+                }
+                Applied::default()
+            }
+            ReaderAct::DismissApproval | ReaderAct::DismissIntervention => {
+                self.dismiss_intervention();
                 self.keys.focus_surface(FocusedSurface::Main);
                 Applied::default()
             }
@@ -1291,6 +1355,50 @@ impl ClientModel {
                 file_change_diffs: self.open_approval_diff_sheet().into_iter().collect(),
                 ..Applied::default()
             },
+            ReaderAct::QuestionnaireStepChoice(delta) => {
+                self.questionnaire_step_choice(delta);
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireFocusChoice(index) => {
+                self.questionnaire_focus_choice(index);
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireToggleChoice(index) => {
+                self.questionnaire_toggle_choice(index);
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireSetText(text) => {
+                self.questionnaire_set_text(text);
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireOmit => {
+                self.questionnaire_omit();
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireBack => {
+                self.questionnaire_back();
+                Applied::default()
+            }
+            ReaderAct::QuestionnaireAdvanceOrSubmit => {
+                Applied::asking(self.questionnaire_advance_or_submit().map_or(
+                    ClientTransition::Continue,
+                    |(session, id, submission)| ClientTransition::SubmitQuestionnaire {
+                        session,
+                        id,
+                        submission,
+                    },
+                ))
+            }
+            ReaderAct::QuestionnaireDecline => {
+                Applied::asking(self.questionnaire_decline().map_or(
+                    ClientTransition::Continue,
+                    |(session, id, submission)| ClientTransition::SubmitQuestionnaire {
+                        session,
+                        id,
+                        submission,
+                    },
+                ))
+            }
             ReaderAct::StopSubagent(session) => {
                 if self.refuse_origin_if_unreachable(&session.origin).is_some() {
                     Applied::default()

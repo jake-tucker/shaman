@@ -13051,6 +13051,15 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
             id,
             decision,
         },
+        ClientTransition::SubmitQuestionnaire {
+            session,
+            id,
+            submission,
+        } => ApplicationTransition::SubmitQuestionnaire {
+            session,
+            id,
+            submission,
+        },
     }
 }
 

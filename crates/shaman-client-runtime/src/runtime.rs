@@ -1013,6 +1013,17 @@ impl<C: Client> Runtime<C> {
                 snapshot,
                 error,
             },
+            SubmissionResult::QuestionnaireReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            } => RuntimeEvent::QuestionnaireSubmissionReconciled {
+                session,
+                id,
+                snapshot,
+                error,
+            },
             SubmissionResult::WorkspaceDescriptionSetFailed {
                 origin,
                 workspace_id,
@@ -1241,6 +1252,21 @@ impl<C: Client> Runtime<C> {
                         session_id,
                         id,
                         decision,
+                    },
+                );
+            }
+            ClientTransition::SubmitQuestionnaire {
+                session,
+                id,
+                submission,
+            } => {
+                let session_id = session.session_id;
+                self.operation(
+                    session,
+                    SessionOperation::SubmitQuestionnaire {
+                        session_id,
+                        id,
+                        submission,
                     },
                 );
             }

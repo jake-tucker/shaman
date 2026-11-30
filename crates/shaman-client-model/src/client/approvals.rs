@@ -103,17 +103,17 @@ impl ClientModel {
     }
 
     /// The 1-based position of the open Approval among the open Session's
-    /// pending Approvals, and the total count (for cycling indicators).
+    /// pending Interventions, and the total count (for cycling indicators).
     pub fn open_approval_position(&self) -> Option<(usize, usize)> {
         let open_id = self.approvals.id()?;
-        let pending = self.pending_approvals();
+        let pending = self.pending_interventions();
         let total = pending.len();
         if total == 0 {
             return None;
         }
-        let index = pending.iter().position(|activity| {
-            matches!(activity, Activity::Approval { approval, .. } if approval.id == open_id)
-        })?;
+        let index = pending
+            .iter()
+            .position(|intervention| *intervention == InterventionId::Approval(open_id))?;
         Some((index + 1, total))
     }
 
@@ -170,26 +170,24 @@ impl ClientModel {
         };
         let snapshot = snapshot.clone();
         self.approvals.reconcile(&owner, &snapshot);
-        if !self.approvals.is_open(Some(&owner)) {
+        if !self.has_open_intervention() {
             self.intervention_armed_until = None;
         }
     }
 
     /// Presents the open Session's oldest undismissed pending Approval when
-    /// nothing else holds the reader's input (`!blocked`) and no Approval is
-    /// already standing, setting the arming guard. Returns a File Change diff
-    /// request when the presented Approval gates a File Change with kept diffs.
+    /// nothing else holds the reader's input (`!blocked`) and no Intervention
+    /// is already standing, setting the arming guard. Returns a File Change
+    /// diff request when the presented Approval gates a File Change with kept
+    /// diffs.
     pub fn present_approval(
         &mut self,
         blocked: bool,
         now: Instant,
     ) -> Option<FileChangeDiffRequest> {
-        self.reconcile_approvals();
+        self.reconcile_interventions();
         let owner = self.open.reference()?.clone();
-        if self.interventions_are_held() || blocked {
-            return None;
-        }
-        if self.approvals.is_open(Some(&owner)) {
+        if self.interventions_are_held() || blocked || self.has_open_intervention() {
             return None;
         }
         let snapshot = self.open.snapshot()?;
@@ -203,6 +201,7 @@ impl ClientModel {
         let InterventionId::Approval(id) = next else {
             return None;
         };
+        self.questionnaires.hide();
         self.approvals.present(owner, id);
         self.intervention_armed_until = now.checked_add(self.intervention_arming_delay);
         self.request_open_approval_diff()
@@ -212,36 +211,46 @@ impl ClientModel {
     /// the next pending Intervention when one is already standing. Recalls any
     /// dismissed Interventions and clears the arming guard.
     pub(crate) fn open_or_cycle_intervention(&mut self) -> Option<FileChangeDiffRequest> {
-        if self.interventions_are_held() || self.approvals.awaits_confirmation() {
+        if self.interventions_are_held()
+            || self.approvals.awaits_confirmation()
+            || self.questionnaires.awaits_confirmation()
+        {
             return None;
         }
         let owner = self.open.reference()?.clone();
-        let pending_ids: Vec<ApprovalId> = self
-            .pending_approvals()
-            .into_iter()
-            .filter_map(|activity| match activity {
-                Activity::Approval { approval, .. } => Some(approval.id),
-                _ => None,
-            })
-            .collect();
-        if pending_ids.is_empty() {
+        let pending = self.pending_interventions();
+        if pending.is_empty() {
             return None;
         }
         self.recall_dismissed_interventions();
-        let target = if self.approvals.is_open(Some(&owner))
-            && let Some(current) = self.approvals.id()
-            && let Some(index) = pending_ids.iter().position(|&id| id == current)
+        let target = if let Some(current) = self.open_intervention()
+            && let Some(index) = pending.iter().position(|&item| item == current)
         {
-            if pending_ids.len() > 1 {
-                pending_ids[(index + 1) % pending_ids.len()]
+            if pending.len() > 1 {
+                pending[(index + 1) % pending.len()]
             } else {
                 current
             }
         } else {
-            pending_ids[0]
+            pending[0]
         };
-        self.approvals.open(owner, target);
-        self.request_open_approval_diff()
+        match target {
+            InterventionId::Approval(id) => {
+                self.questionnaires.hide();
+                self.approvals.open(owner, id);
+                self.request_open_approval_diff()
+            }
+            InterventionId::Questionnaire(id) => {
+                let questionnaire = self
+                    .open
+                    .snapshot()
+                    .and_then(|snapshot| super::questionnaires::find_questionnaire(snapshot, id))?
+                    .clone();
+                self.approvals.close();
+                self.questionnaires.open(owner, &questionnaire);
+                None
+            }
+        }
     }
 
     /// Opens a specific pending Approval (e.g. from clicking its Transcript
@@ -250,7 +259,10 @@ impl ClientModel {
         &mut self,
         id: ApprovalId,
     ) -> Option<FileChangeDiffRequest> {
-        if self.interventions_are_held() || self.approvals.awaits_confirmation() {
+        if self.interventions_are_held()
+            || self.approvals.awaits_confirmation()
+            || self.questionnaires.awaits_confirmation()
+        {
             return None;
         }
         let owner = self.open.reference()?.clone();
@@ -261,35 +273,9 @@ impl ClientModel {
             return None;
         }
         self.recall_dismissed_interventions();
+        self.questionnaires.hide();
         self.approvals.open(owner, id);
         self.request_open_approval_diff()
-    }
-
-    /// Dismisses the standing Approval and marks every Intervention currently
-    /// pending in the open Session as dismissed (leaving a way back on the
-    /// composer line). Does nothing while a submitted Decision awaits
-    /// confirmation.
-    pub(crate) fn dismiss_approval(&mut self) {
-        if self.approvals.awaits_confirmation() {
-            return;
-        }
-        self.approvals.close();
-        let Some(owner) = self.open.reference().cloned() else {
-            self.intervention_armed_until = None;
-            return;
-        };
-        let Some(snapshot) = self.open.snapshot() else {
-            self.intervention_armed_until = None;
-            return;
-        };
-        let pending = approval::pending_interventions(snapshot);
-        if !pending.is_empty() {
-            self.dismissed_interventions
-                .entry(owner)
-                .or_default()
-                .extend(pending);
-        }
-        self.intervention_armed_until = None;
     }
 
     /// Applies an Approval navigation or decision command (`↑`, `↓`, `Return`,
@@ -404,7 +390,7 @@ impl ClientModel {
         }
     }
 
-    fn recall_dismissed_interventions(&mut self) {
+    pub(super) fn recall_dismissed_interventions(&mut self) {
         if let Some(owner) = self.open.reference() {
             self.dismissed_interventions.remove(owner);
         }
