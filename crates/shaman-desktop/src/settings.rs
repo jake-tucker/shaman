@@ -223,15 +223,10 @@ pub(crate) fn grouped_rows(
 
 /// Every listed row of `schema` in flat top-to-bottom display order (matching [`grouped_rows`]).
 pub(crate) fn listed_rows(schema: &'static [SettingDescriptor]) -> Vec<&'static SettingDescriptor> {
-    let mut rows = Vec::new();
-    for group in SettingGroup::ALL {
-        for descriptor in schema {
-            if descriptor.group == group && lists_setting(descriptor) {
-                rows.push(descriptor);
-            }
-        }
-    }
-    rows
+    grouped_rows(schema)
+        .into_iter()
+        .flat_map(|(_, entries)| entries.into_iter().map(|(_, descriptor)| descriptor))
+        .collect()
 }
 
 /// An optimistic in-flight Setting mutation awaiting the Server's answer.
@@ -324,16 +319,15 @@ impl SettingsView {
         });
     }
 
+    fn pending_key_for(&self, request_id: u64) -> Option<&'static str> {
+        self.pending
+            .iter()
+            .find_map(|(&key, pending)| (pending.request_id == request_id).then_some(key))
+    }
+
     /// Clears any pending edit and error associated with `request_id` after the Server confirms it.
     pub(crate) fn complete_request(&mut self, request_id: u64) {
-        let mut completed_key = None;
-        for (&key, pending) in &self.pending {
-            if pending.request_id == request_id {
-                completed_key = Some(key);
-                break;
-            }
-        }
-        if let Some(key) = completed_key {
+        if let Some(key) = self.pending_key_for(request_id) {
             self.pending.remove(key);
             self.errors.remove(key);
         }
@@ -342,14 +336,7 @@ impl SettingsView {
     /// Rolls back the optimistic pending edit matching `request_id` and records [`SAVE_FAILED_MESSAGE`] on its row.
     /// Returns `true` if `request_id` matched the row's active in-flight edit.
     pub(crate) fn fail_request(&mut self, request_id: u64) -> bool {
-        let mut failed_key = None;
-        for (&key, pending) in &self.pending {
-            if pending.request_id == request_id {
-                failed_key = Some(key);
-                break;
-            }
-        }
-        let Some(key) = failed_key else {
+        let Some(key) = self.pending_key_for(request_id) else {
             return false;
         };
         self.pending.remove(key);
@@ -754,7 +741,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let sheet_width = available_width.min(SHEET_MAX_WIDTH);
 
     let stacked = sheet_width < STACK_THRESHOLD;
-    let max_height = (window.viewport[1] - 2.0 * SHEET_MARGIN).clamp(160.0, SHEET_MAX_HEIGHT);
+    let max_height = (window.viewport[1] - 2.0 * SHEET_MARGIN).clamp(0.0, SHEET_MAX_HEIGHT);
     let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
 
@@ -963,6 +950,13 @@ fn setting_row(
                 .child(Switch::new(is_on).build(kit).inert())
         }
         ControlKind::Segments => {
+            // Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
+            // `.focusable(true)` segments with `.on_press_tx(...)` and fixed `"segment{i}"` keys. Nesting it inside a
+            // settings row would add inner Tab stops (and making it `.inert()` disables per-segment pointer presses),
+            // whereas E12 requires the row list to be a single Tab stop and inner controls to stay hidden from the
+            // accessibility tree. Building the same track and spring indicator directly over `SegmentedMetrics` and
+            // `.on_background_press_tx(...)` goes away once `SegmentedControl` supports non-focusable pointer-only
+            // segments with caller-scoped keys.
             let m = kit
                 .metrics
                 .segmented
