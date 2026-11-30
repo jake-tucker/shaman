@@ -82,11 +82,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/install.sh
-      - name: Analyze install.ps1
+      - run: shellcheck scripts/install.sh scripts/test-install.sh
+      - name: Install desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
+      - name: Test install.sh
+        run: bash scripts/test-install.sh
+      - name: Analyze PowerShell scripts
         shell: pwsh
-        # The script talks to the person running it, which is what Write-Host is for.
-        run: Invoke-ScriptAnalyzer -Path scripts/install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
+        # The scripts talk to the person running them, which is what Write-Host is for.
+        run: Invoke-ScriptAnalyzer -Path scripts/install.ps1, scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
 
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR
@@ -267,6 +271,16 @@ jobs:
         if: env.RELEASE_TAG == ''
         # Every failure in one run, rather than only the first.
         run: cargo nextest run --locked --no-fail-fast --target "$TARGET"
+
+      - name: Test install.sh on macOS
+        if: env.RELEASE_TAG == '' && runner.os == 'macOS'
+        run: bash scripts/test-install.sh
+
+      - name: Test install.ps1 on Windows
+        if: env.RELEASE_TAG == '' && runner.os == 'Windows'
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
+          pwsh -NoProfile -File scripts/test-install.ps1
 
       # Built, packaged and uploaded even when a lint or test above fails, so every run leaves a binary
       # to try; the job still fails.
