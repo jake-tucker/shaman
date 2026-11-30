@@ -27,8 +27,9 @@ use crate::{
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
     listing::SessionListRequest,
     model_picker::{
-        AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureStatus, posture_plain_words,
-        provider_has_approval_posture, remote_setting_decides,
+        AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureCycle, PostureStatus,
+        UNKNOWN_POSTURE_UPDATE_NOTICE, posture_plain_words, provider_has_approval_posture,
+        remote_new_session_posture_update_notice, remote_setting_decides,
     },
     moves::MovesInFlight,
     notice::ModelNotices,
@@ -424,6 +425,91 @@ impl ClientModel {
         }
     }
 
+    /// Decides what cycling the Approval Posture (`⌘G` / `Ctrl+G`) does as
+    /// things stand on the Landing or in an open Session, or why it cannot act
+    /// in one sentence. Shared by `command_availability` (Command Palette,
+    /// macOS menu bar, chord refusal) and `cycle_approval_posture`.
+    pub fn plan_approval_posture_cycle(&self) -> PostureCycle {
+        if self.open_session_is_subagent() {
+            return PostureCycle::Unavailable(
+                "A subagent's approval posture cannot be changed".to_owned(),
+            );
+        }
+        if let Some(session) = self.open.reference().cloned() {
+            let Some(posture) = self
+                .open
+                .snapshot()
+                .and_then(|snap| snap.session.approval_posture)
+            else {
+                return PostureCycle::Unavailable(
+                    "This session's provider does not report an approval posture".to_owned(),
+                );
+            };
+            let next = posture.value.cycle_primary();
+            if next == ApprovalPosture::Unknown || !next.is_known() {
+                return PostureCycle::Unavailable(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+            }
+            return PostureCycle::Session {
+                session,
+                request: UpdateApprovalPostureRequest {
+                    posture: Some(next),
+                },
+            };
+        }
+        if self.provisional().is_some() {
+            return PostureCycle::Unavailable(
+                "This session has not started yet, so its approval posture cannot be changed"
+                    .to_owned(),
+            );
+        }
+        let Some(provider) = self.landing_posture_provider() else {
+            return PostureCycle::Unavailable(
+                "No provider is selected to change its approval posture".to_owned(),
+            );
+        };
+        if self
+            .model_picker
+            .remote_lacks_new_session_posture(&provider)
+        {
+            let remote = self.outlook.remote_name().unwrap_or("the remote");
+            return PostureCycle::Unavailable(remote_new_session_posture_update_notice(remote));
+        }
+        let Some(current) = self
+            .landing_approval_posture()
+            .filter(|posture| posture.provider() == provider)
+            .or_else(|| self.landing_setting_posture(&provider))
+        else {
+            return PostureCycle::Unavailable(
+                "This provider does not report an approval posture".to_owned(),
+            );
+        };
+        let next = current.cycle_primary();
+        if next == ApprovalPosture::Unknown || !next.is_known() {
+            return PostureCycle::Unavailable(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+        }
+        PostureCycle::Landing(next)
+    }
+
+    /// Applies `plan_approval_posture_cycle`: pins the next Landing posture
+    /// directly, reports an unavailability sentence on the composer line, or
+    /// returns the Server request for an open Session.
+    pub fn cycle_approval_posture(
+        &mut self,
+    ) -> Option<(SessionReference, UpdateApprovalPostureRequest)> {
+        match self.plan_approval_posture_cycle() {
+            PostureCycle::Landing(next) => {
+                self.set_landing_approval_posture(Some(next));
+                self.clear_composer_line();
+                None
+            }
+            PostureCycle::Session { session, request } => Some((session, request)),
+            PostureCycle::Unavailable(reason) => {
+                self.say(reason);
+                None
+            }
+        }
+    }
+
     /// Notes that an Approval Posture update request for `session` is on its way.
     pub fn note_posture_update_started(
         &mut self,
@@ -537,28 +623,16 @@ impl ClientModel {
                 .or_else(|| self.landing_posture_provider())
                 .filter(provider_has_approval_posture)
             {
-                match &self.outlook {
-                    Outlook::Local => {
-                        let posture = ApprovalPosture::for_provider(&provider_id, &self.settings);
-                        (
-                            posture.map(posture_plain_words),
-                            posture.is_some_and(|p| !p.is_known()),
-                        )
-                    }
-                    Outlook::Remote(remote_name) => {
-                        if let Some(posture) =
-                            self.model_picker.catalog_setting_posture(&provider_id)
-                        {
-                            (Some(posture_plain_words(posture)), !posture.is_known())
-                        } else if self
-                            .model_picker
-                            .remote_too_old_for_setting_posture(&provider_id)
-                        {
-                            (Some(remote_setting_decides(remote_name)), false)
-                        } else {
-                            (None, false)
-                        }
-                    }
+                if let Some(posture) = self.landing_setting_posture(&provider_id) {
+                    (Some(posture_plain_words(posture)), !posture.is_known())
+                } else if let Some(remote_name) = self.outlook.remote_name()
+                    && self
+                        .model_picker
+                        .remote_too_old_for_setting_posture(&provider_id)
+                {
+                    (Some(remote_setting_decides(remote_name)), false)
+                } else {
+                    (None, false)
                 }
             } else {
                 (None, false)

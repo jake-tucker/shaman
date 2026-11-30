@@ -545,10 +545,69 @@ fn worktree_model_reasoning_and_posture_availability_cases() {
         )
     );
 
-    // Cycle approval posture: dimmed in a Subagent's Session; on TUI also requires an open session with a posture.
+    // Cycle approval posture: Desktop shares one model decision (`plan_approval_posture_cycle`)
+    // across palette, menu bar, and chord; TUI requires an open session with a posture.
     assert_eq!(
         landing.command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
+        CommandAvailability::Unavailable(
+            "No provider is selected to change its approval posture".to_owned()
+        )
+    );
+    let mut landing_claude = model();
+    act(
+        &mut landing_claude,
+        ReaderAct::ChooseAgentSelection(AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("claude-sonnet-4-6"),
+            options: Vec::new(),
+        }),
+    );
+    assert_eq!(
+        landing_claude.command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
         CommandAvailability::Available
+    );
+    assert_eq!(
+        provisional_model().command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
+        CommandAvailability::Unavailable(
+            "This session has not started yet, so its approval posture cannot be changed"
+                .to_owned()
+        )
+    );
+    let mut older_remote = model();
+    let legacy = turn_to_remote(&mut older_remote, "legacy");
+    act(
+        &mut older_remote,
+        ReaderAct::ChooseAgentSelection(AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("claude-sonnet-4-6"),
+            options: Vec::new(),
+        }),
+    );
+    let mut legacy_health = crate::fixtures::health(SessionId::new());
+    legacy_health.identity.protocol_version =
+        shaman_protocol::NEW_SESSION_APPROVAL_POSTURE_SINCE - 1;
+    older_remote
+        .model_picker_mut()
+        .note_server_health(&legacy, &legacy_health);
+    let legacy_reason = older_remote
+        .command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop)
+        .reason()
+        .expect("older Remote Landing posture cycle must be unavailable")
+        .to_owned();
+    assert!(
+        legacy_reason.contains("legacy"),
+        "older Remote refusal names the Remote: {legacy_reason}"
+    );
+    assert!(
+        !legacy_reason.to_lowercase().contains("version")
+            && !legacy_reason.to_lowercase().contains("floor"),
+        "older Remote refusal never says version or floor: {legacy_reason}"
+    );
+    assert_eq!(
+        open.command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
+        CommandAvailability::Unavailable(
+            "This session's provider does not report an approval posture".to_owned()
+        )
     );
     assert_eq!(
         open_subagent.command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
@@ -576,6 +635,11 @@ fn worktree_model_reasoning_and_posture_availability_cases() {
         pinned: false,
         application: shaman_protocol::ApprovalPostureApplication::Applied,
     });
+    assert_eq!(
+        open_on(&with_posture)
+            .command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
+        CommandAvailability::Available
+    );
     assert_eq!(
         open_on(&with_posture).command_availability(SemanticCommandId::ApprovalPostureCycle, &tui),
         CommandAvailability::Available

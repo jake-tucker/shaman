@@ -56,7 +56,7 @@ pub const AGENT_UNAVAILABLE: &str = "Agent unavailable";
 
 /// Whether `provider` defines an Approval Posture in the Settings schema.
 pub fn provider_has_approval_posture(provider: &ProviderId) -> bool {
-    matches!(provider.as_str(), "claude" | "codex" | "copilot")
+    ApprovalPosture::for_provider(provider, &EffectiveSettings::default()).is_some()
 }
 
 /// Reading shown when a Remote is too old to report its Provider's Setting
@@ -304,16 +304,52 @@ pub struct OptionRowView {
     pub choices: Vec<OptionChoiceView>,
 }
 
+/// How pressing `"Use"` on the Landing changes that Outlook's one-Session
+/// Approval Posture override.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LandingPostureChange {
+    /// Pin this posture as the current Outlook's one-Session override.
+    Override(ApprovalPosture),
+    /// Clear any Landing override and follow the Provider's Setting again.
+    FollowSetting,
+}
+
+impl LandingPostureChange {
+    /// Converts this change into the Landing override value (`Some` to pin,
+    /// `None` to follow the Setting).
+    pub const fn into_override(self) -> Option<ApprovalPosture> {
+        match self {
+            Self::Override(posture) => Some(posture),
+            Self::FollowSetting => None,
+        }
+    }
+}
+
 /// What pressing `"Use"` in the Model Picker produces.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelPickerApplied {
     pub selection: Option<AgentSelection>,
     /// Open Session Approval Posture update, when opened in an open Session.
     pub posture: Option<UpdateApprovalPostureRequest>,
-    /// Landing Approval Posture override update, when opened on the Landing:
-    /// `None` means unchanged, `Some(Some(posture))` pins `posture` as a
-    /// one-Session override, and `Some(None)` follows the Provider's Setting.
-    pub landing_posture: Option<Option<ApprovalPosture>>,
+    /// Landing Approval Posture override update, when opened on the Landing
+    /// (`None` means unchanged).
+    pub landing_posture: Option<LandingPostureChange>,
+}
+
+/// Result of cycling the Approval Posture (`⌘G` / `Ctrl+G`) on the Landing or
+/// in an open Session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PostureCycle {
+    /// Pin this posture as the current Outlook's one-Session Landing override.
+    Landing(ApprovalPosture),
+    /// Ask `session`'s Server to apply `request` as its Approval Posture.
+    Session {
+        session: shaman_protocol::SessionReference,
+        request: UpdateApprovalPostureRequest,
+    },
+    /// Posture cycling cannot act right now, with the one-sentence reason shown
+    /// on the composer line, dimmed Command Palette row, and macOS menu bar.
+    Unavailable(String),
 }
 
 /// Result of advancing a Model's unique Reasoning Effort option (`⌘T` / `Ctrl+T`).
@@ -449,7 +485,8 @@ impl ModelPicker {
     /// Takes in a catalog pushed unasked by `outlook`'s Server.
     pub fn adopt_catalog(&mut self, outlook: Outlook, catalog: ModelCatalog) {
         let providers = normalize_catalog(catalog.providers);
-        if self.open && outlook == self.outlook {
+        let sync_open = self.open && outlook == self.outlook;
+        if sync_open {
             if self.providers.is_empty() {
                 self.providers = providers.clone();
             } else {
@@ -458,6 +495,11 @@ impl ModelPicker {
         }
         self.cached_providers.insert(outlook, providers);
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        if sync_open {
+            let target = self.opened_selection.clone();
+            self.focus(target.as_ref(), self.cursor_moved);
+            self.ensure_staged_for_focused();
+        }
     }
 
     /// Opens the Model Picker over the current Outlook's cached catalog, staging
@@ -1126,13 +1168,28 @@ impl ModelPicker {
         }
     }
 
-    fn pending_landing_posture(&self) -> Option<Option<ApprovalPosture>> {
+    fn pending_landing_posture(&self) -> Option<LandingPostureChange> {
         if self.in_open_session {
             return None;
         }
         let provider = self.active_posture_provider()?;
+        // Never apply a posture belonging to a different Provider (or clear the
+        // current Provider's override) when the focused Model cannot itself be
+        // applied to switch the Landing to that Provider.
+        if self.focused_model().is_some()
+            && !self.can_apply_focused_model()
+            && self
+                .opened_selection
+                .as_ref()
+                .is_none_or(|sel| sel.provider != provider)
+        {
+            return None;
+        }
         if self.remote_lacks_new_session_posture(&provider) {
-            return self.opened_landing_posture.is_some().then_some(None);
+            return self
+                .opened_landing_posture
+                .is_some()
+                .then_some(LandingPostureChange::FollowSetting);
         }
         let staged = self
             .staged_postures
@@ -1142,11 +1199,11 @@ impl ModelPicker {
         match staged {
             PendingPosture::Override(next) => {
                 let unchanged = self.opened_landing_posture == Some(next);
-                (!unchanged).then_some(Some(next))
+                (!unchanged).then_some(LandingPostureChange::Override(next))
             }
             PendingPosture::FollowSetting => {
                 let unchanged = self.opened_landing_posture.is_none();
-                (!unchanged).then_some(None)
+                (!unchanged).then_some(LandingPostureChange::FollowSetting)
             }
             PendingPosture::KeepUnknown => None,
         }

@@ -2248,10 +2248,22 @@ fn landing_posture_toward_modern_and_older_remotes_refreshes_and_disables_rows()
         "legacy's setting decides"
     );
 
-    // ⌘G on legacy's Landing refuses naming legacy (never saying version/floor).
+    // ⌘G on legacy's Landing refuses naming legacy (never saying version/floor)
+    // and matches `command_availability` (palette, menu bar, and chord agree).
+    let expected_legacy_reason = rt
+        .state
+        .model
+        .command_availability(
+            shaman_client_model::commands::SemanticCommandId::ApprovalPostureCycle,
+            &rt.state.availability_context(),
+        )
+        .reason()
+        .expect("ApprovalPostureCycle must be unavailable on legacy Remote Landing")
+        .to_owned();
     send_chord(&mut rt, Platform::Mac, 'g', false);
     settled(&mut rt);
     let cycle_refusal = text_of(&rt, "composer-line");
+    assert_eq!(cycle_refusal, expected_legacy_reason);
     assert!(cycle_refusal.contains("legacy"), "{cycle_refusal}");
     assert!(
         !cycle_refusal.to_lowercase().contains("version")

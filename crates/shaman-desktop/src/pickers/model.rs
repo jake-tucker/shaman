@@ -15,14 +15,13 @@ use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::model_picker::{
     LOADING_MODELS, ModelPickerRow, NO_MODELS_FOUND, OptionRowView, PostureDimensionGroup,
-    PostureSection, ReasoningCycle, UNKNOWN_POSTURE_UPDATE_NOTICE, compact_count,
-    cycle_reasoning_effort, plain_links, price_category_words, price_glyph, price_table,
-    remote_new_session_posture_update_notice,
+    PostureSection, ReasoningCycle, compact_count, cycle_reasoning_effort, plain_links,
+    price_category_words, price_glyph, price_table,
 };
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ApprovalPosture, ModelAdvisorySeverity, ModelAvailability, ModelDescriptor, ModelId,
-    ModelOptionId, ModelOptionValue, ProviderId, UpdateApprovalPostureRequest,
+    ModelAdvisorySeverity, ModelAvailability, ModelDescriptor, ModelId, ModelOptionId,
+    ModelOptionValue, ProviderId, UpdateApprovalPostureRequest,
 };
 
 use super::{
@@ -1259,7 +1258,8 @@ impl Window {
         } else if let Some(landing_posture) = applied.landing_posture
             && self.model.open().reference().is_none()
         {
-            self.model.set_landing_approval_posture(landing_posture);
+            self.model
+                .set_landing_approval_posture(landing_posture.into_override());
         }
         if !asks.is_empty() {
             self.reply(asks);
@@ -1295,72 +1295,11 @@ impl Window {
         if self.refuse_if_unreachable() {
             return;
         }
-        let Some(session) = self.model.open().reference().cloned() else {
-            if self.model.provisional().is_some() {
-                self.model.say(
-                    "This session has not started yet, so its approval posture cannot be changed"
-                        .to_owned(),
-                );
-                return;
-            }
-            let Some(provider) = self.model.landing_posture_provider() else {
-                self.model
-                    .say("No provider is selected to change its approval posture".to_owned());
-                return;
-            };
-            if self
-                .model
-                .model_picker()
-                .remote_lacks_new_session_posture(&provider)
-            {
-                if let Some(remote) = self.model.outlook().remote_name() {
-                    self.model
-                        .say(remote_new_session_posture_update_notice(remote));
-                }
-                return;
-            }
-            let Some(current) = self
-                .model
-                .landing_approval_posture()
-                .filter(|posture| posture.provider() == provider)
-                .or_else(|| self.model.landing_setting_posture(&provider))
-            else {
-                self.model
-                    .say("This provider does not report an approval posture".to_owned());
-                return;
-            };
-            let next = current.cycle_primary();
-            if next == ApprovalPosture::Unknown || !next.is_known() {
-                self.model.say(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
-                return;
-            }
-            self.model.set_landing_approval_posture(Some(next));
-            self.model.clear_composer_line();
+        let Some((session, request)) = self.model.cycle_approval_posture() else {
             return;
         };
-        let Some(posture) = self
-            .model
-            .open()
-            .snapshot()
-            .and_then(|snap| snap.session.approval_posture)
-        else {
-            self.model
-                .say("This session's provider does not report an approval posture".to_owned());
-            return;
-        };
-        let next = posture.value.cycle_primary();
-        if next == ApprovalPosture::Unknown || !next.is_known() {
-            self.model.say(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
-            return;
-        }
         let mut asks = Vec::new();
-        self.send_posture_update(
-            session,
-            UpdateApprovalPostureRequest {
-                posture: Some(next),
-            },
-            &mut asks,
-        );
+        self.send_posture_update(session, request, &mut asks);
         self.reply(asks);
     }
 

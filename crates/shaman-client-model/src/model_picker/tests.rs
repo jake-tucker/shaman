@@ -973,8 +973,15 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     let applied = model.model_picker_mut().apply().expect("Use succeeds");
     assert_eq!(applied.selection, None);
     assert_eq!(applied.posture, None);
-    assert_eq!(applied.landing_posture, Some(Some(default_posture)));
-    model.set_landing_approval_posture(applied.landing_posture.flatten());
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::Override(default_posture))
+    );
+    model.set_landing_approval_posture(
+        applied
+            .landing_posture
+            .and_then(LandingPostureChange::into_override),
+    );
     assert_eq!(model.landing_approval_posture(), Some(default_posture));
 
     // Submitting sends approval_posture: Some(default_posture).
@@ -1006,8 +1013,15 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
         .open_landing(Some(&claude_sel), current_posture);
     assert!(model.model_picker_mut().choose_posture_follow_setting());
     let applied = model.model_picker_mut().apply().expect("Use succeeds");
-    assert_eq!(applied.landing_posture, Some(None));
-    model.set_landing_approval_posture(applied.landing_posture.flatten());
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::FollowSetting)
+    );
+    model.set_landing_approval_posture(
+        applied
+            .landing_posture
+            .and_then(LandingPostureChange::into_override),
+    );
     assert_eq!(model.landing_approval_posture(), None);
 
     fixtures::write(&mut model, "Follow setting");
@@ -1029,7 +1043,10 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     };
     assert!(picker.choose_posture_override(codex_default));
     let applied = picker.apply().expect("Codex Use");
-    assert_eq!(applied.landing_posture, Some(Some(codex_default)));
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::Override(codex_default))
+    );
 
     // 3. Copilot: picking Ask (Setting's own value) pins Ask; follow clears it.
     let copilot_sel = copilot_auto().default_agent_selection();
@@ -1039,12 +1056,18 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     };
     assert!(picker.choose_posture_override(copilot_default));
     let applied = picker.apply().expect("Copilot Use");
-    assert_eq!(applied.landing_posture, Some(Some(copilot_default)));
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::Override(copilot_default))
+    );
 
     let _ = picker.open_landing(Some(&copilot_sel), Some(copilot_default));
     assert!(picker.choose_posture_follow_setting());
     let applied = picker.apply().expect("Copilot follow");
-    assert_eq!(applied.landing_posture, Some(None));
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::FollowSetting)
+    );
 }
 
 #[test]
@@ -1141,7 +1164,10 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     // Press "Use" on Codex -> only Codex's override applies!
     let applied = picker.apply().expect("Use on Codex");
     assert_eq!(applied.selection, Some(codex_sel.clone()));
-    assert_eq!(applied.landing_posture, Some(Some(codex_never)));
+    assert_eq!(
+        applied.landing_posture,
+        Some(LandingPostureChange::Override(codex_never))
+    );
 
     // Switch Provider from Claude (with override) to Codex (untouched, following Setting) -> clears override!
     let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits));
@@ -1150,7 +1176,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     assert_eq!(applied.selection, Some(codex_sel.clone()));
     assert_eq!(
         applied.landing_posture,
-        Some(None),
+        Some(LandingPostureChange::FollowSetting),
         "switching Provider without picking a posture clears the previous Provider's override"
     );
 
@@ -1590,5 +1616,165 @@ fn landing_posture_toward_older_remote_is_inert_and_names_remote() {
             .choose_posture_override(ApprovalPosture::Claude {
                 permission_mode: ClaudePermissionMode::AcceptEdits,
             })
+    );
+}
+
+#[test]
+fn landing_unmaterializable_other_provider_model_cannot_commit_or_wipe_posture() {
+    let mut catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        }),
+        None,
+    );
+    // Give Codex's Model an enum option with no available choices so it can be
+    // focused in the list, yet `materialize_agent_selection` fails (`!can_apply_focused_model()`).
+    for provider in &mut catalog.providers {
+        if provider.provider == ProviderId::new("codex") {
+            for model in &mut provider.models {
+                model.options = vec![ModelOptionDescriptor {
+                    id: ModelOptionId::new("reasoning"),
+                    label: "Reasoning".to_owned(),
+                    description: None,
+                    role: ModelOptionRole::ReasoningEffort,
+                    kind: ModelOptionKind::Select {
+                        choices: vec![ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("high"),
+                            label: "High".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Unavailable,
+                        }],
+                        default: ModelOptionChoiceId::new("high"),
+                    },
+                }];
+            }
+        }
+    }
+
+    let claude_sel = claude_sonnet().default_agent_selection();
+    let claude_override = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(Outlook::Local, catalog);
+    let _ = picker.open_landing(Some(&claude_sel), Some(claude_override));
+
+    // Focus the unmaterializable Codex model and even stage a Codex posture override.
+    assert!(picker.select_model(&ProviderId::new("codex"), &ModelId::new("gpt-5.4")));
+    assert_eq!(
+        picker.focused_model().map(|m| &m.provider),
+        Some(&ProviderId::new("codex"))
+    );
+    assert!(
+        !picker.can_apply(),
+        "unmaterializable Codex model cannot wipe Claude's override"
+    );
+    let _ = picker.choose_posture_override(ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+    });
+    assert!(
+        !picker.can_apply(),
+        "staging a posture on an unmaterializable other-Provider Model must not enable Use"
+    );
+    assert_eq!(picker.apply(), None);
+}
+
+#[test]
+fn adopt_catalog_while_picker_is_open_focuses_and_stages_model() {
+    let mut picker = ModelPicker::default();
+    let claude_sel = claude_sonnet().default_agent_selection();
+    // Open while no catalog is cached yet: nothing is focused yet.
+    let _ = picker.open_landing(Some(&claude_sel), None);
+    assert!(picker.focused_model().is_none());
+
+    // A pushed catalog arrives for the open Outlook: focus & staged selection populate immediately.
+    let catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        None,
+        None,
+    );
+    picker.adopt_catalog(Outlook::Local, catalog);
+    assert_eq!(
+        picker.focused_model().map(|m| &m.id),
+        Some(&ModelId::new("claude-sonnet-4-6"))
+    );
+    assert_eq!(picker.staged_selection(), Some(&claude_sel));
+}
+
+#[test]
+fn cycle_approval_posture_lives_in_model_for_landing_and_open_session() {
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    // No provider selected yet on Landing.
+    assert_eq!(
+        model.plan_approval_posture_cycle(),
+        PostureCycle::Unavailable(
+            "No provider is selected to change its approval posture".to_owned()
+        )
+    );
+    assert_eq!(model.cycle_approval_posture(), None);
+    assert_eq!(
+        model.composer_line(),
+        Some("No provider is selected to change its approval posture")
+    );
+
+    // Choose Claude on Landing: EffectiveSettings::default() gives Auto -> cycles to Default.
+    let claude_sel = claude_sonnet().default_agent_selection();
+    let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
+    let expected_first = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::Default,
+    };
+    assert_eq!(
+        model.plan_approval_posture_cycle(),
+        PostureCycle::Landing(expected_first)
+    );
+    assert_eq!(model.cycle_approval_posture(), None);
+    assert_eq!(model.landing_approval_posture(), Some(expected_first));
+    assert_eq!(model.composer_line(), None);
+
+    // Cycling again advances to AcceptEdits.
+    let expected_second = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    assert_eq!(model.cycle_approval_posture(), None);
+    assert_eq!(model.landing_approval_posture(), Some(expected_second));
+
+    // Provisional Session refuses posture cycling.
+    fixtures::write(&mut model, "Wait for start");
+    let _ = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
+    assert_eq!(
+        model.plan_approval_posture_cycle(),
+        PostureCycle::Unavailable(
+            "This session has not started yet, so its approval posture cannot be changed"
+                .to_owned()
+        )
+    );
+
+    // Open Session returns the Server update request.
+    let mut snap = fixtures::snapshot();
+    snap.session.approval_posture = Some(SessionApprovalPosture {
+        value: ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        },
+        pinned: false,
+        application: ApprovalPostureApplication::Applied,
+    });
+    let mut open = fixtures::open_on(&snap);
+    let request = open
+        .cycle_approval_posture()
+        .expect("open Session returns Server update request");
+    assert_eq!(
+        request.1,
+        UpdateApprovalPostureRequest {
+            posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            }),
+        }
     );
 }

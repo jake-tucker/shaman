@@ -16,6 +16,7 @@ use super::ClientModel;
 use crate::{
     commands::{SemanticCommandId, SemanticReach, descriptor, tui_command_unavailable_message},
     compaction::{CompactionRefusal, compaction_refusal_text},
+    model_picker::PostureCycle,
     transcript::Grouping,
 };
 
@@ -437,7 +438,34 @@ impl ClientModel {
                     None => CommandAvailability::Available,
                 }
             }
-            SemanticCommandId::ApprovalPostureCycle | SemanticCommandId::ApprovalPostureOpen => {
+            SemanticCommandId::ApprovalPostureCycle => match ctx.client {
+                ClientKind::Desktop => match self.plan_approval_posture_cycle() {
+                    PostureCycle::Unavailable(reason) => CommandAvailability::Unavailable(reason),
+                    PostureCycle::Landing(_) | PostureCycle::Session { .. } => {
+                        CommandAvailability::Available
+                    }
+                },
+                ClientKind::Tui => {
+                    if self.open_session_is_subagent() {
+                        return CommandAvailability::Unavailable(
+                            "A subagent's approval posture cannot be changed".to_owned(),
+                        );
+                    }
+                    let Some(session) = self.open.projection() else {
+                        return CommandAvailability::Unavailable(
+                            "Open a session to change its approval posture".to_owned(),
+                        );
+                    };
+                    if session.snapshot().session.approval_posture.is_none() {
+                        return CommandAvailability::Unavailable(
+                            "This session's provider does not report an approval posture"
+                                .to_owned(),
+                        );
+                    }
+                    CommandAvailability::Available
+                }
+            },
+            SemanticCommandId::ApprovalPostureOpen => {
                 if self.open_session_is_subagent() {
                     return CommandAvailability::Unavailable(
                         "A subagent's approval posture cannot be changed".to_owned(),
