@@ -132,9 +132,12 @@ impl ServingServer {
     async fn starting(channel: &str, offers_a_model: bool, invite_ttl: Option<Duration>) -> Self {
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
+        // It stands in the OS's temporary directory rather than this process's, which is the
+        // developer's checkout: a relative path sent without a base is read there.
         let config = ServerConfig::new(state.path(), channel)
             .expect("configure the Server")
-            .with_config_dir(config_root.path());
+            .with_config_dir(config_root.path())
+            .with_current_dir(std::env::temp_dir());
         let defaults = ServerTimings::default();
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),

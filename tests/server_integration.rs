@@ -1106,6 +1106,19 @@ async fn paired_servers_at_home(name: &str, home: &std::path::Path) -> PairedSer
     .await
 }
 
+/// A pair whose Serving Server is given `current_dir` as its current
+/// directory, in place of the test process's own.
+async fn paired_servers_standing_in(name: &str, current_dir: &std::path::Path) -> PairedServers {
+    paired_servers_with(
+        name,
+        PairOptions {
+            serving_current_dir: Some(current_dir),
+            ..PairOptions::default()
+        },
+    )
+    .await
+}
+
 /// Pairs two Servers whose redeeming side gives a Remote only `timeout` to
 /// acknowledge its own removal.
 async fn paired_servers_with_withdrawal_timeout(name: &str, timeout: Duration) -> PairedServers {
@@ -1151,6 +1164,8 @@ struct PairOptions<'a> {
     direct_proxies: Option<DirectProxies>,
     /// The Serving Server's home, in place of the platform's.
     serving_home: Option<&'a std::path::Path>,
+    /// The Serving Server's current directory, in place of the process's.
+    serving_current_dir: Option<&'a std::path::Path>,
 }
 
 async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServers {
@@ -1161,6 +1176,7 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         withdrawal_timeout,
         direct_proxies,
         serving_home,
+        serving_current_dir,
     } = options;
     let serving_state = tempfile::tempdir().expect("create Serving state directory");
     let serving_config_root = tempfile::tempdir().expect("create Serving config directory");
@@ -1170,6 +1186,10 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         .with_config_dir(serving_config_root.path());
     let config = match serving_home {
         Some(home) => config.with_home_dir(home),
+        None => config,
+    };
+    let config = match serving_current_dir {
+        Some(current_dir) => config.with_current_dir(current_dir),
         None => config,
     };
     let serving_data_dir = config.data_dir().to_path_buf();

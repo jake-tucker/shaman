@@ -176,9 +176,12 @@ async fn spawn(
     channel: &str,
     provider: Arc<Scripted>,
 ) -> RunningServer {
+    // It stands in the OS's temporary directory rather than this process's, which is the
+    // developer's checkout: a relative path sent without a base is read there.
     let config = ServerConfig::new(state.path(), channel)
         .expect("configure the Server")
-        .with_config_dir(config_root.path());
+        .with_config_dir(config_root.path())
+        .with_current_dir(std::env::temp_dir());
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         ..ServerTimings::default()

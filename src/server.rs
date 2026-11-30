@@ -1543,6 +1543,9 @@ struct AppState {
     orphan_checks: reclaim::OrphanChecks,
     source_control: crate::source_control::SourceControlService,
     workspace_paths: crate::protocol::WorkspacePaths,
+    /// The directory a relative path a Client sends without a base is read
+    /// against, as the Server's configuration names it.
+    current_dir: Option<PathBuf>,
     descriptor: Arc<RuntimeDescriptor>,
     sessions: SessionStore,
     providers: ProviderOrchestrator,
@@ -2158,6 +2161,7 @@ async fn start(
         // discovery, naming that Workspace by the directory it can act on.
         workspace_paths: crate::paths::workspace_paths_from_home(config.home_dir().as_deref())
             .with_sidekick_workspace(&sidekick_workspace.directory()),
+        current_dir: config.current_dir().ok(),
         descriptor: Arc::new(descriptor.clone()),
         sessions: sessions.clone(),
         providers: providers.clone(),
@@ -4541,9 +4545,9 @@ async fn resolve_workspace(State(state): State<AppState>, request: Request) -> R
         });
     let base = match request.base.clone() {
         Some(base) => base,
-        None => match std::env::current_dir() {
-            Ok(base) => base,
-            Err(_) => {
+        None => match state.current_dir.clone() {
+            Some(base) => base,
+            None => {
                 return session_error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     SessionErrorCode::InvalidWorkspace,
@@ -4605,9 +4609,9 @@ async fn list_directory(
     };
     let base = match request.base {
         Some(base) => base,
-        None => match std::env::current_dir() {
-            Ok(base) => base,
-            Err(_) => {
+        None => match state.current_dir.clone() {
+            Some(base) => base,
+            None => {
                 return session_error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     SessionErrorCode::InvalidWorkspace,

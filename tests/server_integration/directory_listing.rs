@@ -140,6 +140,22 @@ async fn a_root_lists_its_parent_and_child_directories_in_natural_order_without_
     pair.shutdown().await;
 }
 
+/// A Server given a current directory reads a relative path a Client sends
+/// without a base against that directory, not its process's own, which for a
+/// Server inside a test's process is the developer's checkout.
+#[tokio::test]
+async fn with_no_base_a_relative_path_is_read_from_the_current_directory_the_server_is_given() {
+    let current = tempfile::tempdir().expect("create the Serving Server's current directory");
+    std::fs::create_dir(current.path().join("inner")).expect("create a directory in it");
+    let pair = paired_servers_standing_in("directory-listing-current", current.path()).await;
+    for (way, client) in both_ways(&pair) {
+        let listing = listed(&client, ".", None).await;
+        assert_eq!(listing.root, canonical(current.path()), "{way}");
+        assert_eq!(names(&listing), ["inner"], "{way}");
+    }
+    pair.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_relative_path_is_read_from_the_base_and_a_tilde_from_the_servers_home() {
     let home = tempfile::tempdir().expect("create the Serving Server's home");

@@ -112,10 +112,13 @@ impl TestServer {
         channel: &'static str,
         provider: Arc<Scripted>,
     ) -> TestServer {
+        // It stands in the OS's temporary directory rather than this process's, which is the
+        // developer's checkout: the window's Landing, given no base, is resolved there.
         let config = ServerConfig::new(state.path(), channel)
             .expect("a Channel")
             .with_config_dir(config_root.path())
-            .with_data_dir(data_dir.path());
+            .with_data_dir(data_dir.path())
+            .with_current_dir(std::env::temp_dir());
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()

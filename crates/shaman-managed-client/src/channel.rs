@@ -142,6 +142,10 @@ pub struct RuntimeConfig {
     /// The home this Server reads `~` from and abbreviates paths to, where it
     /// is given rather than discovered. See [`RuntimeConfig::with_home_dir`].
     home_dir: Option<PathBuf>,
+    /// The directory this Server reads a relative path against where a
+    /// Client gives no base, where it is given rather than the process's
+    /// own. See [`RuntimeConfig::with_current_dir`].
+    current_dir: Option<PathBuf>,
 }
 
 impl RuntimeConfig {
@@ -160,6 +164,7 @@ impl RuntimeConfig {
             launched_after: None,
             identity_store: None,
             home_dir: None,
+            current_dir: None,
         })
     }
 
@@ -252,6 +257,26 @@ impl RuntimeConfig {
     /// knows none.
     pub fn home_dir(&self) -> Option<PathBuf> {
         self.home_dir.clone().or_else(dirs::home_dir)
+    }
+
+    /// Configures a Server to take `current_dir` as its current directory:
+    /// the one a relative path a Client sends without a base is read
+    /// against, in resolving a Workspace or listing a directory. Without
+    /// this, the Server takes its process's own. A Server running inside
+    /// another program's process, as a test's does, is given one, since that
+    /// process's directory is wherever the program happens to stand, which
+    /// for a test is the developer's own checkout.
+    pub fn with_current_dir(mut self, current_dir: impl AsRef<Path>) -> Self {
+        self.current_dir = Some(current_dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// This Server's current directory, given or its process's own.
+    pub fn current_dir(&self) -> io::Result<PathBuf> {
+        match &self.current_dir {
+            Some(current_dir) => Ok(current_dir.clone()),
+            None => std::env::current_dir(),
+        }
     }
 
     pub fn state_base_dir(&self) -> &Path {

@@ -273,9 +273,12 @@ fn serve(arguments: &[String]) -> ExitCode {
             .cloned()
             .unwrap_or_else(|| panic!("launched without {name}"))
     };
+    // It stands in the OS's temporary directory rather than the one it was launched in, which is
+    // the developer's checkout: the app's Landing, given no base, is resolved there.
     let mut config = ServerConfig::new(required("--state-dir"), required("--channel"))
         .expect("the launcher names a Channel")
         .with_data_dir(required("--data-dir"))
+        .with_current_dir(std::env::temp_dir())
         .launched_into_existing_dirs();
     if let Some(config_dir) = flags.get("--config-dir") {
         config = config.with_config_dir(config_dir);
@@ -456,10 +459,13 @@ impl Channel {
         }
     }
 
+    /// The configuration of a Server of this Channel in this process, standing in the OS's temporary directory
+    /// rather than this process's, which is the developer's checkout.
     fn server_config(&self) -> ServerConfig {
         ServerConfig::new(self.state.path(), self.name)
             .expect("a Channel")
             .with_config_dir(self.config_root.path())
+            .with_current_dir(std::env::temp_dir())
     }
 
     /// The configuration the app's start reaches this Channel with.
