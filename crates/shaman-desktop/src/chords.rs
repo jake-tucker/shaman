@@ -297,7 +297,9 @@ impl Window {
             return true;
         }
         let surface = self.model.key_surface();
-        if !surface.is_modal() && self.composer_completion.is_visible() {
+        let composer_mounted =
+            !self.model.has_open_intervention() && self.model.subagent_bar().is_none();
+        if !surface.is_modal() && composer_mounted && self.composer_completion.is_visible() {
             self.dismiss_completion();
             return true;
         }

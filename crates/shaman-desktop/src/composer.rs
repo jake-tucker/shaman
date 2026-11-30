@@ -188,9 +188,12 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         })
         .on_edit(|window: &mut Window| &mut window.composer)
         .on_input_change(|window: &mut Window, _| window.composed())
+        .on_input_selection(|window: &mut Window, _| window.composer_selection_changed())
         .on_input_key(key);
     if completion_open {
-        field = field.controls(completion::COMPLETION_LIST_KEY);
+        if window.composer_completion.has_list() {
+            field = field.controls(completion::COMPLETION_LIST_KEY);
+        }
         if let Some(active_key) = window.composer_completion.active_row_key() {
             field = field.active_descendant(active_key);
         }
@@ -216,6 +219,10 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         })
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_base)
+        // Workaround over Rune at rev `07bf8c5`: records `composer-box`'s top Y so
+        // `completion::panel` can clamp its height below `BAND` inside a zero-height
+        // `.pin(...)` holder; see `completion::panel` for the upstream `El::anchored_fit`
+        // capability that removes this measurement.
         .on_layout(|window: &mut Window, rect| {
             window.composer_box_top = rect[1];
         })
@@ -724,25 +731,7 @@ pub(crate) struct Armed {
 /// settles the composer's mode at a moment dated at the lapse it named. So a test passes the time as the `dt` of its frames, and nothing reads
 /// the wall. Answers whether anything changed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    let mut changed = queue::poll(window, tx);
-    if window.composer_completion.observe_caret(
-        window.composer.text.len(),
-        window.composer.anchor,
-        window.composer.focus,
-    ) {
-        let before = window.composer_completion.mode().cloned();
-        let was_skill = window.composer_completion.is_skill_completion();
-        window.sync_composer_completion_only();
-        if !was_skill && let Some(request) = window.skill_catalog_retry_request() {
-            window.reply(vec![crate::run::Ask::Runtime(
-                shaman_client_runtime::RuntimeRequest::RefreshSkills {
-                    outlook: window.model.outlook().clone(),
-                    request,
-                },
-            )]);
-        }
-        changed |= before.as_ref() != window.composer_completion.mode();
-    }
+    let changed = queue::poll(window, tx);
     let ComposerMode::InterruptConfirmation { armed_at, .. } = window.model.composer_mode() else {
         window.armed = None;
         return changed;
@@ -837,6 +826,9 @@ impl Window {
             return false;
         }
         self.hand_draft_over(if back { Caret::Start } else { Caret::End });
+        // Recalling a Prompt that ends in a `$word` or `/word` token must not pop completion open
+        // and hijack subsequent `↑`/`↓` history recall presses (matching TUI recall rules).
+        self.composer_completion.dismiss_active();
         true
     }
 
@@ -846,6 +838,7 @@ impl Window {
         let key = self.model.draft_in_view();
         let focused = self.composer.focused;
         let mut edit = rune::TextEdit::new(self.model.drafts().text(&key));
+        self.composer_pills.clear();
         if let Some(draft) = self.model.drafts().get(&key) {
             let marks = self.composer_pills.marks_for_draft(draft);
             if !marks.is_empty() {

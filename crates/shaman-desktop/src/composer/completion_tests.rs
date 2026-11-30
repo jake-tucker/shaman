@@ -455,10 +455,20 @@ fn tab_takes_completion_when_open_and_leaves_field_otherwise() {
 fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit_and_recall() {
     let mut idle = session("Skills", 1, false);
     let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+    // Include two same-named `review` skills with distinct scopes so plain `$review`
+    // would be ambiguous under `resolve_skills` inference, proving Undo restores
+    // the explicit pill binding rather than falling back to name inference.
+    let user_review = SkillDescriptor {
+        id: SkillId::new("skill:review-user"),
+        name: "review".to_owned(),
+        description: "Personal review checklist".to_owned(),
+        scope: Some("user".to_owned()),
+    };
     deliver_skills(
         &mut rt,
         vec![
             skill("review", "Inspect the diff for bugs", Some("repo")),
+            user_review,
             skill("release", "Prepare release notes", None),
             skill("lint", "Run linters", None),
         ],
@@ -472,13 +482,14 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
         tap(&mut rt, Key::Backspace);
     }
 
-    // `$re` opens Skill completions ranked by TUI rules: `review`, `release`, `lint`.
+    // `$re` opens Skill completions ranked by TUI rules: both `review` scopes, `release`, `lint`.
     typed(&mut rt, "Check $re");
     let options = completion_option_keys(&rt);
     assert_eq!(
         options,
         vec![
             skill_row_key(&SkillId::new("skill:review")),
+            skill_row_key(&SkillId::new("skill:review-user")),
             skill_row_key(&SkillId::new("skill:release")),
             skill_row_key(&SkillId::new("skill:lint")),
         ]
@@ -555,11 +566,36 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
         "Draft binding dropped with the pill"
     );
 
-    // Undo brings `$review` back both as a Rune pill AND as an explicit Draft SkillInvocation.
+    // Undo brings `$review` back both as a Rune pill AND as an explicit (non-inferred)
+    // Draft SkillInvocation for `skill:review` (repo), avoiding ambiguity with `skill:review-user`.
     send_key(&mut rt, Key::Command('z'), CMD);
     assert_eq!(draft(&rt), "Check $review", "Undo restored $review text");
     let restored_pills: Vec<_> = rt.state.composer.pills().map(|(r, _)| r).collect();
     assert_eq!(restored_pills, vec![6..13], "Undo restored Rune pill");
+    {
+        let key = rt.state.model.draft_in_view();
+        let current_draft = rt.state.model.drafts().get(&key).unwrap();
+        assert_eq!(
+            current_draft.skill_issue(),
+            None,
+            "restored explicit binding is unambiguous even with two `review` skills"
+        );
+        let restored_skills: Vec<_> = current_draft
+            .bindings()
+            .recognized_in(current_draft.text())
+            .filter_map(|binding| match &binding.kind {
+                shaman_client_model::text_binding::BindingKind::Skill(bound) => Some(bound),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored_skills.len(), 1);
+        assert!(
+            !restored_skills[0].is_inferred(),
+            "Undo restored an explicit binding, not name inference"
+        );
+        assert_eq!(restored_skills[0].skill_id(), &SkillId::new("skill:review"));
+        assert_eq!(restored_skills[0].scope(), Some("repo"));
+    }
 
     // Submitting sends the Prompt with SkillInvocation carried on the wire.
     typed(&mut rt, " now");
@@ -897,4 +933,219 @@ fn completion_and_skill_pill_scenes_draw_their_surfaces() {
     crate::testing::pose(&mut rt, "composer-skill-pill");
     assert_eq!(rt.state.composer.pills().count(), 1);
     assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+}
+
+#[test]
+fn escape_dismisses_intervention_that_arrived_while_completion_was_open() {
+    let mut working = session("InterventionEsc", 1, true);
+    let turn_id = working.turns.last().unwrap().id;
+    let (mut rt, _, _) = open_session(&working, Platform::Mac);
+
+    // Open Slash Command completion in the composer.
+    typed(&mut rt, "/as");
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_some(),
+        "completion list stands open before Intervention arrives"
+    );
+
+    // An Approval arrives and replaces the composer on screen.
+    let _ = fixtures::pending_approval(
+        &mut working,
+        turn_id,
+        shaman_protocol::ApprovalSubject::Command {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        None,
+        Some("Run tests"),
+    );
+    working.revision = shaman_protocol::SessionRevision(working.revision.0 + 1);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(shaman_client_model::events::SessionEvent::snapshot(
+            working.clone(),
+        )),
+    );
+    rt.frame(0.0);
+    assert!(
+        find(&rt, crate::approval::APPROVAL_PANEL_KEY).is_some(),
+        "Approval replaced the composer"
+    );
+    assert!(
+        find(&rt, "composer").is_none(),
+        "composer is unmounted while Approval stands"
+    );
+
+    // Pressing Esc once must dismiss the standing Approval (not be silently
+    // swallowed by the unmounted completion list).
+    tap(&mut rt, Key::Escape);
+    assert!(
+        find(&rt, crate::approval::APPROVAL_PANEL_KEY).is_none(),
+        "single Esc dismisses the standing Approval"
+    );
+    assert!(
+        find(&rt, "composer").is_some(),
+        "composer returns after dismissing the Approval"
+    );
+}
+
+#[test]
+fn recalling_prompt_forward_from_history_does_not_open_completion_or_hijack_down() {
+    let mut idle = session("RecallSkill", 1, false);
+    let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+    deliver_skills(
+        &mut rt,
+        vec![
+            skill("review", "Inspect diff", Some("repo")),
+            skill("release", "Prepare release notes", None),
+        ],
+        None,
+    );
+
+    // Submit two Prompts so both enter the session's Prompt history, with the
+    // second one ending in `$re`.
+    for (order, text) in [(1, "first prompt"), (2, "check $re")] {
+        typed(&mut rt, text);
+        if find(&rt, COMPLETION_PANEL_KEY).is_some() {
+            tap(&mut rt, Key::Escape);
+        }
+        tap(&mut rt, Key::Enter);
+        let sent = admitted(&mut replies);
+        assert_eq!(sent.len(), 1);
+        let prompt = sent[0].prompt.clone();
+        hand(
+            &mut rt,
+            RuntimeEvent::PromptAdmitted {
+                session: reference(&idle),
+                prompt_id: prompt.id,
+            },
+        );
+        idle.revision = shaman_protocol::SessionRevision(idle.revision.0 + 1);
+        idle.prompts.push(shaman_protocol::Prompt {
+            id: prompt.id,
+            text: prompt.text,
+            skill_invocations: prompt.skill_invocations,
+            attachments: Vec::new(),
+            delivery: PromptDelivery::Steer,
+            admission_order: shaman_protocol::PromptOrder(order),
+            status: shaman_protocol::PromptStatus::Delivered,
+            withdrawal: None,
+            author: None,
+            taken: None,
+            refused_in: None,
+        });
+        hand(
+            &mut rt,
+            RuntimeEvent::Session(shaman_client_model::events::SessionEvent::snapshot(
+                idle.clone(),
+            )),
+        );
+        rt.frame(0.0);
+    }
+
+    // Recall back twice to "first prompt" (caret at 0), move caret to end, then recall forward.
+    tap(&mut rt, Key::Up);
+    assert_eq!(draft(&rt), "check $re");
+    tap(&mut rt, Key::Up);
+    assert_eq!(draft(&rt), "first prompt");
+
+    // Move caret to end of "first prompt" so Down recalls forward to "check $re" with caret at end.
+    for _ in 0.."first prompt".len() {
+        tap(&mut rt, Key::Right);
+    }
+    tap(&mut rt, Key::Down);
+    assert_eq!(draft(&rt), "check $re");
+    assert_eq!(rt.state.composer.focus, "check $re".len());
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "recalling forward to a Prompt ending in `$re` must not pop completion open"
+    );
+
+    // Next Down continues forward to the empty scratch draft rather than cycling completions.
+    tap(&mut rt, Key::Down);
+    assert_eq!(
+        draft(&rt),
+        "",
+        "second Down advances history back to scratch draft instead of being hijacked by completion"
+    );
+}
+
+#[test]
+fn skill_refusal_dismisses_message_only_completion_and_omits_dangling_controls() {
+    let idle = session("SkillRefused", 1, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    // Deliver a catalog with a warning and two same-named `review` skills so
+    // `$missing` renders a message-only panel (no listbox) and `$review` is refused as ambiguous.
+    let request = rt
+        .state
+        .skill_catalog_request()
+        .expect("open session has a skill catalog request");
+    let catalog = SkillCatalog {
+        provider: request.provider.clone(),
+        execution_directory: request.execution_directory.clone(),
+        skills: vec![
+            skill("review", "Inspect diff", Some("repo")),
+            SkillDescriptor {
+                id: SkillId::new("skill:review-user"),
+                name: "review".to_owned(),
+                description: "Personal review".to_owned(),
+                scope: Some("user".to_owned()),
+            },
+        ],
+        capabilities: SkillCatalogCapabilities {
+            max_distinct_invocations: None,
+            supported_deliveries: Vec::new(),
+        },
+        status: SkillCatalogStatus::Fresh {
+            warning: Some("Partial skill catalog".to_owned()),
+        },
+    };
+    hand(&mut rt, RuntimeEvent::SkillsListed { request, catalog });
+    rt.frame(0.0);
+
+    // First verify a message-only panel (`$missing` -> warning only) does NOT attach
+    // a dangling `aria-controls` to the unmounted `COMPLETION_LIST_KEY`.
+    typed(&mut rt, "Use $missing");
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_some());
+    assert!(find(&rt, COMPLETION_LIST_KEY).is_none());
+    assert!(find(&rt, COMPLETION_MESSAGE_KEY).is_some());
+    {
+        let tree = rt.accessibility_tree();
+        let composer = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("composer"))
+            .map(|(_, node)| node)
+            .expect("composer node in accessibility tree");
+        assert!(
+            composer.controls().is_empty(),
+            "message-only panel must not point aria-controls at an unmounted listbox"
+        );
+    }
+
+    // Clear and set up an ambiguous `$review` followed by an unmatched `$missing` so
+    // the message-only panel is open when Return submits and gets SkillRefused.
+    for _ in 0.."Use $missing".len() {
+        tap(&mut rt, Key::Backspace);
+    }
+    typed(&mut rt, "Run $review $missing");
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_some(),
+        "message-only panel stands open for `$missing`"
+    );
+    assert!(find(&rt, COMPLETION_LIST_KEY).is_none());
+
+    // Pressing Enter submits (no candidate to accept), hits SkillRefused for ambiguous
+    // `$review`, writes the refusal on `composer-line`, and dismisses the message-only panel.
+    tap(&mut rt, Key::Enter);
+    assert!(
+        find(&rt, COMPLETION_PANEL_KEY).is_none(),
+        "SkillRefused dismisses the message-only completion panel so composer-line is visible"
+    );
+    let refusal = text_of(&rt, "composer-line");
+    assert!(
+        refusal.contains("review"),
+        "composer-line explains the Skill refusal: {refusal:?}"
+    );
 }

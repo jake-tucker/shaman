@@ -109,11 +109,12 @@ pub(crate) struct CompletionMode {
 }
 
 impl CompletionMode {
+    fn has_list(&self) -> bool {
+        !self.candidates.is_empty() || !self.disabled.is_empty() || !self.stale.is_empty()
+    }
+
     fn has_rows(&self) -> bool {
-        !self.candidates.is_empty()
-            || !self.disabled.is_empty()
-            || !self.stale.is_empty()
-            || self.message.is_some()
+        self.has_list() || self.message.is_some()
     }
 
     fn confirmation(&self) -> Option<CompletionConfirmation> {
@@ -161,15 +162,18 @@ struct DismissedToken {
 pub(crate) struct ComposerCompletion {
     mode: Option<CompletionMode>,
     dismissed: Option<DismissedToken>,
-    /// Last `(text_len, anchor, focus)` synced, so `composer::poll` detects
-    /// caret-only navigation (`←`/`→`/click) without re-running on idle frames.
-    last_observed: (usize, usize, usize),
 }
 
 impl ComposerCompletion {
     /// Whether the completion list is currently visible over the composer.
     pub(crate) fn is_visible(&self) -> bool {
         self.mode.as_ref().is_some_and(CompletionMode::has_rows)
+    }
+
+    /// Whether the open completion panel mounts the `listbox` element
+    /// (`COMPLETION_LIST_KEY`) rather than only a status message row.
+    pub(crate) fn has_list(&self) -> bool {
+        self.mode.as_ref().is_some_and(CompletionMode::has_list)
     }
 
     /// Whether a Skill completion list is currently open.
@@ -235,18 +239,6 @@ impl ComposerCompletion {
         self.dismissed = None;
     }
 
-    /// Records the latest observed `(text_len, anchor, focus)` and returns
-    /// whether it changed since the previous observation.
-    pub(crate) fn observe_caret(&mut self, text_len: usize, anchor: usize, focus: usize) -> bool {
-        let now = (text_len, anchor, focus);
-        if self.last_observed == now {
-            false
-        } else {
-            self.last_observed = now;
-            true
-        }
-    }
-
     /// Recomputes the completion state for the composer's current text,
     /// caret/selection, existing pill spans, Skill Catalog, and bound Skills.
     pub(crate) fn sync(
@@ -258,8 +250,6 @@ impl ComposerCompletion {
         catalog: Option<&SkillCatalog>,
         bound_skills: &HashSet<SkillId>,
     ) {
-        self.last_observed = (text.len(), anchor, focus);
-
         // With a non-empty text selection, never show completions.
         if anchor != focus {
             self.mode = None;
@@ -476,6 +466,13 @@ pub(crate) struct ComposerPills {
 }
 
 impl ComposerPills {
+    /// Drops all remembered pill metadata (used when `hand_draft_over` replaces
+    /// the composer with a fresh `TextEdit` whose undo stack is empty). Keeps
+    /// `next_id` monotonic so IDs are never reused.
+    pub(crate) fn clear(&mut self) {
+        self.skills.clear();
+    }
+
     /// Allocates a unique pill ID for `skill` and remembers its metadata.
     pub(crate) fn register_skill(&mut self, skill: &SkillDescriptor) -> String {
         self.next_id += 1;
@@ -551,11 +548,28 @@ pub(crate) fn holder(window: &Window, kit: &Kit) -> El {
     slot
 }
 
+/// Geometry and ARIA set position shared by completion rows.
+#[derive(Clone, Copy)]
+struct RowLayout {
+    position: usize,
+    total: usize,
+    height: f32,
+    radius: f32,
+}
+
 /// The completion list panel: flush above `composer-box`, exact same width,
 /// bottom corners squared, fading in in place, clamped below the band in a
 /// short window.
 fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     let c = &kit.c;
+    // Workaround over Rune at rev `07bf8c5`: `rune_kit::PopupList::build_list`
+    // marks disabled items `.disabled(true)` rather than `.aria_disabled(true)`
+    // and provides no slot for an attached status footer strip beneath the
+    // listbox, whereas E4/E16 require stale/limit-reached Skill rows announced
+    // via `aria_disabled` and a status footer row inside the same box head.
+    // Building the virtualized list directly over `PopupRowMetrics`,
+    // `fit_scroll`, and `scroll_bar` goes away once `PopupList` supports
+    // `aria_disabled` option rows and an optional footer strip.
     let row_m = kit
         .metrics
         .popup_row
@@ -572,8 +586,14 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     let has_message = mode.message.is_some();
     let message_h = if has_message { row_h } else { 0.0 };
 
-    // Clamp total height to the space available between the band and the top
-    // of `composer-box` so short windows scroll rather than clipping off-screen.
+    // Workaround over Rune at rev `07bf8c5`: `El::anchored_fit` positions a
+    // floating popup relative to an anchor key and may flip below it, without
+    // matching the anchor's width or letting the two join flush along a squared
+    // border seam in-tree. Measuring `composer-box`'s top Y via `.on_layout` to
+    // clamp this zero-height `.pin(...)` holder's height below `BAND` goes away
+    // once `El::anchored_fit` supports matching an anchor's width, constraining
+    // placement to one side without flipping below, and joining flush against
+    // the anchor's edge.
     let available_panel_h = if window.composer_box_top > TOP_CLEARANCE {
         (window.composer_box_top - TOP_CLEARANCE).max(row_h + LIST_PAD * 2.0 + message_h)
     } else {
@@ -606,18 +626,20 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
 
         for (index, candidate) in mode.candidates.iter().enumerate() {
             let is_active = index == mode.selected;
-            let pos = index + 1;
+            let layout = RowLayout {
+                position: index + 1,
+                total: row_count,
+                height: row_h,
+                radius: row_r,
+            };
             let row_el = match candidate {
-                CompletionCandidate::Command(id) => command_row(
-                    window, *id, index, pos, row_count, is_active, row_h, row_r, kit,
-                ),
+                CompletionCandidate::Command(id) => {
+                    command_row(window, *id, index, is_active, layout, kit)
+                }
                 CompletionCandidate::Skill(skill) => skill_row(
                     skill,
                     SkillRowKind::Offered { index, is_active },
-                    pos,
-                    row_count,
-                    row_h,
-                    row_r,
+                    layout,
                     kit,
                 ),
             };
@@ -627,27 +649,24 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
         let mut offset = mode.candidates.len();
         for skill in &mode.disabled {
             offset += 1;
-            virtual_rows = virtual_rows.child(skill_row(
-                skill,
-                SkillRowKind::Disabled,
-                offset,
-                row_count,
-                row_h,
-                row_r,
-                kit,
-            ));
+            let layout = RowLayout {
+                position: offset,
+                total: row_count,
+                height: row_h,
+                radius: row_r,
+            };
+            virtual_rows =
+                virtual_rows.child(skill_row(skill, SkillRowKind::Disabled, layout, kit));
         }
         for skill in &mode.stale {
             offset += 1;
-            virtual_rows = virtual_rows.child(skill_row(
-                skill,
-                SkillRowKind::Stale,
-                offset,
-                row_count,
-                row_h,
-                row_r,
-                kit,
-            ));
+            let layout = RowLayout {
+                position: offset,
+                total: row_count,
+                height: row_h,
+                radius: row_r,
+            };
+            virtual_rows = virtual_rows.child(skill_row(skill, SkillRowKind::Stale, layout, kit));
         }
 
         let natural_list_h = row_count as f32 * row_h;
@@ -705,16 +724,12 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     content
 }
 
-#[allow(clippy::too_many_arguments)]
 fn command_row(
     window: &Window,
     id: SemanticCommandId,
     index: usize,
-    position: usize,
-    total: usize,
     is_active: bool,
-    row_h: f32,
-    row_r: f32,
+    layout: RowLayout,
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
@@ -730,14 +745,14 @@ fn command_row(
         .role("option")
         .label(format!("{written} {title}"))
         .description(desc.description)
-        .position_in_set(position, total)
+        .position_in_set(layout.position, layout.total)
         .focus_selected(is_active)
         .w_full()
-        .h(row_h)
+        .h(layout.height)
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(row_r)
+        .radius(layout.radius)
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true);
     if is_active {
@@ -785,15 +800,7 @@ enum SkillRowKind {
     Stale,
 }
 
-fn skill_row(
-    skill: &SkillDescriptor,
-    kind: SkillRowKind,
-    position: usize,
-    total: usize,
-    row_h: f32,
-    row_r: f32,
-    kit: &Kit,
-) -> El {
+fn skill_row(skill: &SkillDescriptor, kind: SkillRowKind, layout: RowLayout, kit: &Kit) -> El {
     let c = &kit.c;
     let written = format!("${}", skill.name);
     let (is_active, dimmed, tag) = match kind {
@@ -820,14 +827,14 @@ fn skill_row(
         .key(skill_row_key(&skill.id))
         .role("option")
         .label(spoken)
-        .position_in_set(position, total)
+        .position_in_set(layout.position, layout.total)
         .focus_selected(is_active)
         .w_full()
-        .h(row_h)
+        .h(layout.height)
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(row_r)
+        .radius(layout.radius)
         .preserve_focus_on_press(true);
     if !a11y_desc.is_empty() {
         item = item.description(a11y_desc);
@@ -963,6 +970,41 @@ impl Window {
         )
         .then(|| self.skill_catalog_request())
         .flatten()
+    }
+
+    /// Stores a pushed `SkillCatalogUpdated` event from `origin` if it matches
+    /// the active view.
+    pub(crate) fn take_skill_catalog_updated(&mut self, origin: Outlook, catalog: &SkillCatalog) {
+        let request = SkillCatalogRequest {
+            provider: catalog.provider.clone(),
+            execution_directory: catalog.execution_directory.clone(),
+        };
+        self.load_skill_catalog(origin, request, catalog.clone());
+    }
+
+    /// Builds a runtime ask to refresh the Skill Catalog for `request` on the
+    /// current Outlook.
+    pub(crate) fn refresh_skills_ask(&self, request: SkillCatalogRequest) -> crate::run::Ask {
+        crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RefreshSkills {
+            outlook: self.model.outlook().clone(),
+            request,
+        })
+    }
+
+    /// Re-requests a failed or stale Skill Catalog when the caret newly enters
+    /// a Skill completion token.
+    pub(crate) fn retry_failed_skills_if_entering(&mut self, was_skill_completion: bool) {
+        if !was_skill_completion && let Some(request) = self.skill_catalog_retry_request() {
+            self.reply(vec![self.refresh_skills_ask(request)]);
+        }
+    }
+
+    /// Reacts to a runtime caret or selection move in the composer field
+    /// (`El::on_input_selection`) without per-frame polling.
+    pub(crate) fn composer_selection_changed(&mut self) {
+        let was_skill_completion = self.composer_completion.is_skill_completion();
+        self.sync_composer_completion_only();
+        self.retry_failed_skills_if_entering(was_skill_completion);
     }
 
     /// Stores a freshly arrived Skill Catalog if it matches the current view,

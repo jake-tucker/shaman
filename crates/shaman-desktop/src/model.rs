@@ -619,11 +619,7 @@ impl Window {
                 ));
             }
             ManagedEvent::SkillCatalogUpdated(catalog) => {
-                let request = shaman_protocol::SkillCatalogRequest {
-                    provider: catalog.provider.clone(),
-                    execution_directory: catalog.execution_directory.clone(),
-                };
-                self.load_skill_catalog(origin.clone(), request, catalog.clone());
+                self.take_skill_catalog_updated(origin.clone(), catalog);
             }
             _ => {}
         }
@@ -670,11 +666,7 @@ impl Window {
                 ));
             }
             ManagedEvent::SkillCatalogUpdated(catalog) => {
-                let request = shaman_protocol::SkillCatalogRequest {
-                    provider: catalog.provider.clone(),
-                    execution_directory: catalog.execution_directory.clone(),
-                };
-                self.load_skill_catalog(Outlook::Local, request, catalog.clone());
+                self.take_skill_catalog_updated(Outlook::Local, catalog);
             }
             _ => {}
         }
@@ -1269,12 +1261,7 @@ impl Window {
         }
         self.composing = Some(key);
         self.sync_composer_skills_and_completion();
-        if !was_skill_completion && let Some(request) = self.skill_catalog_retry_request() {
-            self.reply(vec![Ask::Runtime(RuntimeRequest::RefreshSkills {
-                outlook: self.model.outlook().clone(),
-                request,
-            })]);
-        }
+        self.retry_failed_skills_if_entering(was_skill_completion);
     }
 
     /// Shows the draft of the Session in view in the composer, where the Session in view is another than the one it
@@ -1395,15 +1382,8 @@ impl Window {
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {
+            self.composer_completion.dismiss_active();
             self.model.say(format!("Unknown command /{name}"));
-            return;
-        }
-        self.sync_composer_skills_and_completion();
-        if let Some(request) = self.carried_skills_retry_request() {
-            self.reply(vec![Ask::Runtime(RuntimeRequest::RefreshSkills {
-                outlook: self.model.outlook().clone(),
-                request,
-            })]);
             return;
         }
         self.submit(delivery);
@@ -1428,11 +1408,22 @@ impl Window {
             self.show_draft();
             return;
         }
+        self.sync_composer_skills_and_completion();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
             landing: self.model.landing_place(self.resolving_workspace_name()),
         }));
-        self.reply(owed::owed(applied));
+        let submitted = applied.submitted;
+        let mut asks = owed::owed(applied);
+        if let Some(shaman_client_model::entrance::SubmissionOutcome::SkillRefused { asks_again }) =
+            submitted
+        {
+            self.composer_completion.dismiss_active();
+            if asks_again && let Some(request) = self.carried_skills_retry_request() {
+                asks.push(self.refresh_skills_ask(request));
+            }
+        }
+        self.reply(asks);
         self.show_draft();
     }
 
