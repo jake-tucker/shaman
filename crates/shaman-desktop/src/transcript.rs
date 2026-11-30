@@ -374,10 +374,11 @@ fn transcript(
                     .as_deref()
                     .filter(|target| nav::row_contains_stop(window, at, &key, fold_run, target))
                     .map(str::to_owned);
+                let row_place = (at + 1, count + usize::from(has_working));
                 // When the Working Indicator stands below the virtual rows as one more `listitem`
                 // of `"Transcript"`, every top-level virtual row declares its explicit place in
                 // the full `count + 1` set so no virtual row disagrees with the list's `setSize`.
-                let row_set = (has_working && !fold_run).then_some((at + 1, count + 1));
+                let row_set = (has_working && !fold_run).then_some(row_place);
                 let build = || {
                     window
                         .model
@@ -391,6 +392,7 @@ fn transcript(
                                     &drawing,
                                     window,
                                     row_selected.as_deref(),
+                                    row_place,
                                     row_set,
                                 )
                             }
@@ -417,6 +419,7 @@ fn transcript(
                             pictures_rev,
                             catalog_revision,
                             row_selected.clone(),
+                            row_place,
                             row_set,
                         ),
                         build,
@@ -688,6 +691,7 @@ fn drawn_row(
     drawing: &Drawing,
     window: &Window,
     selected: Option<&str>,
+    row_place: (usize, usize),
     row_set: Option<(usize, usize)>,
 ) -> El {
     let mut row = match units {
@@ -699,7 +703,7 @@ fn drawn_row(
                 unit,
                 TranscriptUnit::Message(message, _) if message.status == MessageStatus::Streaming
             );
-            drawn_unit(key, unit, drawing, window, selected).streaming(streaming)
+            drawn_unit(key, unit, drawing, window, selected, row_place).streaming(streaming)
         }
         [] => el(),
     };
@@ -753,8 +757,16 @@ fn disclosed(
             TranscriptUnit::TurnMember(inner) => inner.as_ref(),
             other => other,
         };
-        let item = drawn_unit(&unit.key().to_string(), unit, drawing, window, selected)
-            .position_in_set(index + 1, total);
+        let place = (index + 1, total);
+        let item = drawn_unit(
+            &unit.key().to_string(),
+            unit,
+            drawing,
+            window,
+            selected,
+            place,
+        )
+        .position_in_set(place.0, place.1);
         opened = opened.child(item);
     }
     row()
@@ -861,6 +873,7 @@ fn drawn_unit(
     drawing: &Drawing,
     window: &Window,
     selected: Option<&str>,
+    place: (usize, usize),
 ) -> El {
     let k = &drawing.kit;
     let is_selected = selected == Some(key);
@@ -907,17 +920,20 @@ fn drawn_unit(
             // Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` calls `El::link`, which
             // sets `focus.enabled = true`, and Rune's `focus_group()` stops ascending at the first
             // focusable ancestor (`takes_focus`). Keeping the outer `listitem` non-focusable and
-            // placing the roving keyboard stop as a sibling before the Markdown body keeps both
-            // this stop and every Markdown link inside the Transcript's single `focus_group()`, so
-            // `tab_order()` crosses the Transcript in strictly one Tab stop in every direction;
-            // removed once upstream Rune lets `Markdown` opt links out of Tab order or lets a
-            // `focus_group` absorb focusable descendants.
+            // placing the full-bounds roving keyboard stop as a sibling before the Markdown body
+            // keeps both this stop and every Markdown link inside the Transcript's single
+            // `focus_group()`, so `tab_order()` crosses the Transcript in strictly one Tab stop in
+            // every direction while preserving full row bounds, `focus_fill`, and `position_in_set`
+            // on the focused node; direct `listitem` focus (and stepping into child links) waits on
+            // upstream Rune letting `Markdown` opt links out of Tab order or letting a `focus_group`
+            // absorb focusable descendants.
             let focus_stop = focusable_row(
                 el().key(focus_key.clone())
                     .role("group")
                     .label(spoken.clone())
-                    .pin(Some(0.0), Some(0.0), None, None)
-                    .size(1.0, 1.0),
+                    .position_in_set(place.0, place.1)
+                    .radius(k.radius.md)
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
                 &focus_key,
                 &drawing.session,
                 stop_selected,
@@ -1003,7 +1019,9 @@ fn drawn_unit(
             }
             focusable_row(item, key, &drawing.session, is_selected, k)
         }
-        TranscriptUnit::TurnMember(inner) => drawn_unit(key, inner, drawing, window, selected),
+        TranscriptUnit::TurnMember(inner) => {
+            drawn_unit(key, inner, drawing, window, selected, place)
+        }
         // A Turn Fold heads its own row, never one inside another's.
         TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window, selected),
     }

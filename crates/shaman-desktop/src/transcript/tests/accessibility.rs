@@ -654,6 +654,22 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
         agent_name.len()
     );
     assert_eq!(agent_node["position"], 3);
+    let agent_focus_key = message_focus_key(&message_key(agent_msg_id));
+    let agent_focus_node =
+        a11y_find(&tree, &agent_focus_key).expect("Agent Message roving focus stop");
+    assert_eq!(agent_focus_node["name"], agent_node["name"]);
+    assert_eq!(agent_focus_node["position"], 3);
+    let agent_rect = find(&rt, &message_key(agent_msg_id))
+        .expect("Agent Message rect")
+        .rect;
+    let focus_rect = find(&rt, &agent_focus_key)
+        .expect("Agent Message focus stop rect")
+        .rect;
+    assert!(
+        (focus_rect[2] - agent_rect[2]).abs() <= 1.0
+            && (focus_rect[3] - agent_rect[3]).abs() <= 1.0,
+        "Agent Message focus stop spans full row bounds: focus={focus_rect:?}, row={agent_rect:?}"
+    );
 
     // Pictures: alt text, file name, and "Picture from" the tool's name.
     let inline_pic =
@@ -1657,5 +1673,114 @@ fn focus_transcript_from_palette_on_landing_and_empty_session_restores_composer_
         focused_key(&rt_empty).as_deref(),
         Some("composer"),
         "Focus transcript on an empty Session must restore focus to the composer"
+    );
+}
+
+#[test]
+fn direct_non_main_to_non_main_focus_transition_does_not_steal_focus_for_pending_approval() {
+    let (snapshot, _) = conversation("Non-main transitions", 2);
+    let session_id = snapshot.session.id;
+    let (mut rt, _) = reading(&snapshot);
+    rt.set_full_keyboard_access(true);
+    rt.update(|w, _| {
+        w.notices.raise(StripNotice {
+            kind: StripNoticeKind::Custom("non-main"),
+            id: StripNoticeId::Custom("non-main", 1),
+            severity: NoticeSeverity::Warning,
+            text: "Notice above transcript".to_owned(),
+            action: None,
+        });
+    });
+    settle_frames(&mut rt);
+
+    // Enter Transcript, then stream a pending Approval (stays blocked while in Transcript).
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(rt.state.model.focused_surface(), FocusedSurface::Transcript);
+
+    let t = TurnId::new();
+    let cur_rev = rt.state.model.open().snapshot().unwrap().revision;
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id,
+            revision: SessionRevision(cur_rev.0 + 1),
+            changes: vec![
+                SessionChange::TurnAdded {
+                    turn: Turn {
+                        id: t,
+                        prompt_id: None,
+                        compaction_requested: None,
+                        agent: None,
+                        status: TurnStatus::Active,
+                        started_at: Some(SessionTimestamp(30_000)),
+                        settled_at: None,
+                        last_output_at: None,
+                        usage: None,
+                        cost: None,
+                        cost_basis: None,
+                        cost_details: None,
+                        model_shares: Vec::new(),
+                    },
+                },
+                SessionChange::ActivityAdded {
+                    activity: Activity::Approval {
+                        id: ActivityId::new(),
+                        turn_id: t,
+                        approval: Approval {
+                            id: ApprovalId::new(),
+                            subject: ApprovalSubject::Command {
+                                command: "cargo clippy".to_owned(),
+                                cwd: None,
+                                actions: Vec::new(),
+                            },
+                            reason: None,
+                        },
+                        tool_activity_id: None,
+                        detail_truncated: false,
+                        outcome: ApprovalOutcome::Pending,
+                        decision: None,
+                        follow_up_error: None,
+                        asked_at: Some(SessionTimestamp(30_500)),
+                    },
+                },
+            ],
+        })),
+    );
+    settle_frames(&mut rt);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Approval stays blocked while keys are in the Transcript"
+    );
+
+    // Move directly from Transcript -> Notice Strip via Shift+Tab: the momentary leave->enter
+    // callback sequence must NOT open the waiting Approval or steal focus.
+    send_key(&mut rt, Key::Tab, SHIFT);
+    settle_frames(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("notice-strip-close"));
+    assert_eq!(
+        rt.state.model.focused_surface(),
+        FocusedSurface::NoticeStrip
+    );
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Shift+Tab from Transcript to Notice Strip must not trigger the waiting Approval"
+    );
+
+    // Move directly back from Notice Strip -> Transcript via Tab: still must NOT steal focus.
+    send_key(&mut rt, Key::Tab, BARE);
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.model.focused_surface(), FocusedSurface::Transcript);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_none(),
+        "Tab from Notice Strip to Transcript must not trigger the waiting Approval"
+    );
+
+    // Returning from Transcript to the composer (Esc) returns to Main, where the waiting Approval
+    // presents cleanly.
+    send_key(&mut rt, Key::Escape, BARE);
+    settle_frames(&mut rt);
+    assert!(
+        find(&rt, APPROVAL_PANEL_KEY).is_some(),
+        "returning to composer presents the waiting Approval"
     );
 }

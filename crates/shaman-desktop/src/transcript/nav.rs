@@ -464,18 +464,7 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
             (None, None) => cur,
         };
         let target = &stops[next];
-        let viewport = viewport_key(&session);
-        tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
-        if tx.focused() == Some(target.focus_key.as_str()) {
-            window
-                .transcript_focus
-                .note_focused(session.clone(), target.focus_key.clone());
-        } else {
-            window
-                .transcript_focus
-                .begin_navigation(session.clone(), target.focus_key.clone());
-            tx.focus_when_shown(target.focus_key.clone(), true);
-        }
+        scroll_and_focus_stop(window, &session, target, tx);
         return true;
     }
 
@@ -544,6 +533,26 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
     }
 }
 
+fn scroll_and_focus_stop(
+    window: &mut Window,
+    session: &SessionReference,
+    target: &TranscriptStop,
+    tx: &mut Tx,
+) {
+    let viewport = viewport_key(session);
+    tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
+    if tx.focused() == Some(target.focus_key.as_str()) {
+        window
+            .transcript_focus
+            .note_focused(session.clone(), target.focus_key.clone());
+    } else {
+        window
+            .transcript_focus
+            .begin_navigation(session.clone(), target.focus_key.clone());
+        tx.focus_when_shown(target.focus_key.clone(), true);
+    }
+}
+
 impl Window {
     /// Carries out `"Focus transcript"` (`SemanticCommandId::TranscriptFocus`) and restores focus
     /// to the Transcript when the Command Palette closes over it (spec E16).
@@ -568,16 +577,7 @@ impl Window {
         self.model.close_subagent_picker();
         self.set_model_focus(FocusedSurface::Transcript);
         self.synced_surface = Some(self.model.key_surface());
-        let viewport = viewport_key(&session);
-        tx.scroll_into_view_in(viewport, target.scroll_selector);
-        if tx.focused() == Some(target.focus_key.as_str()) {
-            self.transcript_focus
-                .note_focused(session, target.focus_key);
-        } else {
-            self.transcript_focus
-                .begin_navigation(session, target.focus_key.clone());
-            tx.focus_when_shown(target.focus_key, true);
-        }
+        scroll_and_focus_stop(self, &session, &target, tx);
         true
     }
 }

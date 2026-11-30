@@ -396,12 +396,6 @@ impl Window {
         }
         if self.model.focused_surface() == surface {
             self.set_model_focus(FocusedSurface::Main);
-            if !self.approval_presentation_blocked()
-                && !self.model.has_open_intervention()
-                && self.model.pending_intervention_count() > 0
-            {
-                let _ = self.present_intervention_if_unblocked();
-            }
         }
         self.synced_surface = Some(self.model.key_surface());
     }
@@ -487,6 +481,19 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         window.titled = true;
     }
     window.panes.settle();
+    // If the controlled Sidebar search field was blurred programmatically (`sidebar.search.focused = false`)
+    // while Rune still holds focus on `"sidebar-search"` before this frame's commit, reconcile
+    // `FocusedSurface::Sidebar` back to `Main` before `approval::poll` runs so a waiting Intervention
+    // presents on the same frame without firing synchronously inside `surface_left_from_view`.
+    if window.model.focused_surface() == FocusedSurface::Sidebar
+        && !window.sidebar.search.focused
+        && !window.sidebar.choosing_scope
+        && window.sidebar.menu.is_none()
+        && window.sidebar.unreachable_menu.is_none()
+        && tx.focus_within("sidebar-search")
+    {
+        window.set_model_focus(FocusedSurface::Main);
+    }
     let lapsed = crate::composer::poll(window, clock, tx);
     let approval = crate::approval::poll(window, clock, tx);
     let ticked = sessions::poll(window, clock, tx);
