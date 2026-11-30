@@ -465,10 +465,12 @@ main() {
 
             (
                 cd "$work"
+                # shellcheck disable=SC2016 # PowerShell expands $env:STEM and $env:FILE, not bash.
+                ps_cmd='Compress-Archive -Path $env:STEM -DestinationPath $env:FILE -Force'
                 if command -v pwsh > /dev/null 2>&1; then
-                    STEM="$stem" FILE="$file" pwsh -NoProfile -Command 'Compress-Archive -Path $env:STEM -DestinationPath $env:FILE -Force'
+                    STEM="$stem" FILE="$file" pwsh -NoProfile -Command "$ps_cmd"
                 elif command -v powershell > /dev/null 2>&1; then
-                    STEM="$stem" FILE="$file" powershell -NoProfile -Command 'Compress-Archive -Path $env:STEM -DestinationPath $env:FILE -Force'
+                    STEM="$stem" FILE="$file" powershell -NoProfile -Command "$ps_cmd"
                 elif command -v zip > /dev/null 2>&1; then
                     zip -q -r "$file" "$stem"
                 elif command -v python3 > /dev/null 2>&1; then
