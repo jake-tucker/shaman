@@ -13,11 +13,14 @@
 //! asking first, and `Esc` returns focus to the composer (or Subagent bar).
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{
+    El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, row, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::changes::{ChangedFile, ChangesReading};
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
@@ -34,6 +37,7 @@ use shaman_protocol::{
 
 use crate::chords::{list_step, tooltip_with_chord};
 use crate::composer::bare;
+use crate::diff_sheet;
 use crate::icons;
 use crate::subagent::{
     NEEDS_INTERVENTION, SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_stop_key,
@@ -82,11 +86,106 @@ pub(crate) fn intervention_key(reference: &SessionReference) -> String {
     format!("aside-session-{}-needs-intervention", reference.session_id)
 }
 
-/// What the window holds for the Aside's live duration ticks.
+/// Secondary-press menu items on a Changes Section entry.
+pub(crate) const COPY_PATH: (&str, &str) = ("copy-path", "Copy path");
+pub(crate) const SHOW_IN_TRANSCRIPT: (&str, &str) = ("show-in-transcript", "Show in transcript");
+
+/// Aside vertical layout metrics, in points, used both to lay out the Aside and
+/// to share its available height between its two Sections.
+const ASIDE_PAD_TOP: f32 = 4.0;
+const ASIDE_PAD_BOTTOM: f32 = 8.0;
+const ASIDE_GAP: f32 = 16.0;
+const SECTION_GAP: f32 = 6.0;
+
+/// The key of one entry in the Changes Section, keyed by the file's path.
+pub(crate) fn change_entry_key(path: &Path) -> String {
+    format!("aside-change-{}", path.to_string_lossy())
+}
+
+/// The key of the added/deleted mark on one entry in the Changes Section.
+pub(crate) fn change_mark_key(path: &Path) -> String {
+    format!("{}-mark", change_entry_key(path))
+}
+
+/// The key of a Section's independent scroll viewport.
+pub(crate) fn section_scroll_key(section_key: &str) -> String {
+    format!("{section_key}-scroll")
+}
+
+/// Measured heights of the Aside and its two Sections' headers and bodies,
+/// used to share the Aside's height by need (spec E3).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AsideLayout {
+    pub(crate) aside_h: f32,
+    pub(crate) subagents_header_h: f32,
+    pub(crate) subagents_body_h: f32,
+    pub(crate) changes_header_h: f32,
+    pub(crate) changes_body_h: f32,
+}
+
+/// Computes optional height caps `(subagents_cap, changes_cap)` for two
+/// Sections sharing `avail` points of height (spec E3):
+/// - If both fit (`need_a + need_b <= avail`), neither is capped.
+/// - If together they overflow and one needs at most half, that one keeps its
+///   natural height (`None`) and the other scrolls in the rest (`avail - other`).
+/// - If both need more than half, each gets half (`avail / 2`) and scrolls on
+///   its own.
+pub(crate) fn aside_section_caps(
+    avail: f32,
+    need_a: f32,
+    need_b: f32,
+) -> (Option<f32>, Option<f32>) {
+    let avail = avail.max(0.0);
+    let need_a = need_a.max(0.0);
+    let need_b = need_b.max(0.0);
+    if avail <= 0.0 || need_a + need_b <= avail {
+        return (None, None);
+    }
+    let half = avail * 0.5;
+    if need_a <= half {
+        (None, Some((avail - need_a).max(0.0)))
+    } else if need_b <= half {
+        (Some((avail - need_b).max(0.0)), None)
+    } else {
+        (Some(half), Some(half))
+    }
+}
+
+/// What the window holds for the Aside's live duration ticks and measured
+/// Section heights.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsideState {
     pub(crate) ticked_at: Option<f64>,
     pub(crate) shows_live_work: Cell<bool>,
+    pub(crate) layout: AsideLayout,
+}
+
+impl AsideState {
+    fn note(slot: &mut f32, value: f32) {
+        if (*slot - value).abs() > 0.5 {
+            *slot = value;
+        }
+    }
+
+    fn note_aside_height(&mut self, height: f32) {
+        Self::note(&mut self.layout.aside_h, height);
+    }
+
+    fn note_header_height(&mut self, is_changes: bool, height: f32) {
+        if is_changes {
+            Self::note(&mut self.layout.changes_header_h, height);
+        } else {
+            Self::note(&mut self.layout.subagents_header_h, height);
+        }
+    }
+
+    fn note_body_height(&mut self, is_changes: bool, height: f32) {
+        if is_changes {
+            Self::note(&mut self.layout.changes_body_h, height);
+        } else {
+            Self::note(&mut self.layout.subagents_body_h, height);
+        }
+    }
 }
 
 /// One focusable entry across the Aside's Sections, in drawn order.
@@ -97,15 +196,28 @@ enum AsideEntry {
         can_open: bool,
         can_stop: bool,
     },
-    #[allow(dead_code)]
-    ChangedFile { path: PathBuf },
+    ChangedFile {
+        path: PathBuf,
+        can_open: bool,
+    },
 }
 
 impl AsideEntry {
     fn key(&self) -> AsideItemKey {
         match self {
             Self::Session { reference, .. } => AsideItemKey::Session(reference.clone()),
-            Self::ChangedFile { path } => AsideItemKey::ChangedFile(path.clone()),
+            Self::ChangedFile { path, .. } => AsideItemKey::ChangedFile(path.clone()),
+        }
+    }
+
+    fn scroll_target(&self) -> (String, String) {
+        match self {
+            Self::Session { reference, .. } => {
+                (section_scroll_key(SECTIONS[0].0), entry_key(reference))
+            }
+            Self::ChangedFile { path, .. } => {
+                (section_scroll_key(SECTIONS[1].0), change_entry_key(path))
+            }
         }
     }
 }
@@ -116,63 +228,89 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
     let Some(open) = window.model.open().route() else {
         return items;
     };
-    let Some(tree) = window.model.subagent_tree().tree_for(open) else {
-        return items;
-    };
-    let top_ref = tree.top_level_reference();
-    items.push(AsideEntry::Session {
-        reference: top_ref,
-        can_open: true,
-        can_stop: false,
-    });
-    for entry in tree.depth_first() {
-        let reference = tree
-            .reference_to(entry.node.origin(), entry.node.session_id())
-            .unwrap_or_else(|| {
-                SessionReference::new(tree.origin().clone(), entry.node.session_id())
-            });
-        match entry.node {
-            TreeNode::Subagent(subagent) => {
-                let reachable = tree
-                    .reference_to(subagent.origin.as_deref(), subagent.session_id)
-                    .is_some();
-                let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
-                let can_open = reachable && !subagent.unanswered;
-                let can_stop = working && reachable && window.model.entry_offers_stop(&reference);
-                items.push(AsideEntry::Session {
-                    reference,
-                    can_open,
-                    can_stop,
+    if let Some(tree) = window.model.subagent_tree().tree_for(open) {
+        let top_ref = tree.top_level_reference();
+        items.push(AsideEntry::Session {
+            reference: top_ref,
+            can_open: true,
+            can_stop: false,
+        });
+        for entry in tree.depth_first() {
+            let reference = tree
+                .reference_to(entry.node.origin(), entry.node.session_id())
+                .unwrap_or_else(|| {
+                    SessionReference::new(tree.origin().clone(), entry.node.session_id())
                 });
-            }
-            TreeNode::Session(session) => {
-                let reachable = tree
-                    .reference_to(session.origin.as_deref(), session.session_id)
-                    .is_some();
-                let silent = session.unanswered || session.unconfirmed;
-                let working = !silent && session.status == Some(ActivityStatus::Active);
-                let can_open = reachable && !silent;
-                let can_stop = working && reachable && window.model.entry_offers_stop(&reference);
-                items.push(AsideEntry::Session {
-                    reference,
-                    can_open,
-                    can_stop,
-                });
+            match entry.node {
+                TreeNode::Subagent(subagent) => {
+                    let reachable = tree
+                        .reference_to(subagent.origin.as_deref(), subagent.session_id)
+                        .is_some();
+                    let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+                    let can_open = reachable && !subagent.unanswered;
+                    let can_stop =
+                        working && reachable && window.model.entry_offers_stop(&reference);
+                    items.push(AsideEntry::Session {
+                        reference,
+                        can_open,
+                        can_stop,
+                    });
+                }
+                TreeNode::Session(session) => {
+                    let reachable = tree
+                        .reference_to(session.origin.as_deref(), session.session_id)
+                        .is_some();
+                    let silent = session.unanswered || session.unconfirmed;
+                    let working = !silent && session.status == Some(ActivityStatus::Active);
+                    let can_open = reachable && !silent;
+                    let can_stop =
+                        working && reachable && window.model.entry_offers_stop(&reference);
+                    items.push(AsideEntry::Session {
+                        reference,
+                        can_open,
+                        can_stop,
+                    });
+                }
             }
         }
+    }
+    for file in window.model.changed_files().entries() {
+        items.push(AsideEntry::ChangedFile {
+            path: file.path.clone(),
+            can_open: file.can_open,
+        });
     }
     items
 }
 
-/// The Aside's contents: its Sections, one under another, wrapped in a single
-/// focusable container whose keys walk every entry across both Sections as one
-/// list.
+/// The Aside's contents: its Sections, one under another, sharing the Aside's
+/// height by need, wrapped in a single focusable container whose keys walk
+/// every entry across both Sections as one list.
 pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     let [(subagents_key, default_name), (changes_key, changes_name)] = SECTIONS;
-    let (subagents_el, live) = subagents_section(window, subagents_key, default_name, kit);
+    let layout = window.aside_state.layout;
+    let outer_h = if layout.aside_h > 0.0 {
+        layout.aside_h
+    } else {
+        (window.viewport[1] - crate::window::BAND).max(0.0)
+    };
+    let avail = (outer_h - ASIDE_PAD_TOP - ASIDE_PAD_BOTTOM - ASIDE_GAP).max(0.0);
+    let need_sub = if layout.subagents_header_h > 0.0 {
+        layout.subagents_header_h + SECTION_GAP + layout.subagents_body_h
+    } else {
+        0.0
+    };
+    let need_chg = if layout.changes_header_h > 0.0 {
+        layout.changes_header_h + SECTION_GAP + layout.changes_body_h
+    } else {
+        0.0
+    };
+    let (cap_sub, cap_chg) = aside_section_caps(avail, need_sub, need_chg);
+
+    let (subagents_el, live) = subagents_section(window, subagents_key, default_name, cap_sub, kit);
     let shown = window.panes.aside.is_open();
     window.aside_state.shows_live_work.set(live && shown);
-    let changes_el = empty_section(changes_key, changes_name, kit);
+    let changes_el = changes_section(window, changes_key, changes_name, cap_chg, kit);
 
     col()
         .key("aside")
@@ -185,10 +323,12 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .px(12.0)
-        .pt(4.0)
-        .pb(8.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
+        .pt(ASIDE_PAD_TOP)
+        .pb(ASIDE_PAD_BOTTOM)
+        .gap(ASIDE_GAP)
+        .on_layout(|window: &mut Window, rect| {
+            window.aside_state.note_aside_height(rect[3]);
+        })
         .on_focus_within_change(|window: &mut Window, within: bool, _| {
             if within {
                 window.surface_entered_from_view(FocusedSurface::Aside);
@@ -204,12 +344,149 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .child(changes_el)
 }
 
+/// Draws the Changes Section for the open Session: the files its own made File
+/// Changes touched, most recently changed first.
+fn changes_section(
+    window: &Window,
+    key: &str,
+    name: &'static str,
+    cap: Option<f32>,
+    kit: &Kit,
+) -> El {
+    let reading = window.model.changed_files();
+    match reading {
+        ChangesReading::AwaitingTranscript => {
+            section_shell(key, name, None, 0, el(), cap, true, kit)
+        }
+        ChangesReading::Ready(entries) if entries.is_empty() => {
+            empty_section(key, name, cap, true, kit)
+        }
+        ChangesReading::Ready(entries) => {
+            let focused_key = window
+                .aside_focused
+                .then(|| window.model.aside_focus().focused())
+                .flatten();
+            let mut list = col().key("aside-changes-list").w_full().min_w(0.0).gap(2.0);
+            for entry in &entries {
+                let is_focused =
+                    focused_key == Some(&AsideItemKey::ChangedFile(entry.path.clone()));
+                list = list.child(changed_file_row(entry, is_focused, kit));
+            }
+            section_shell(key, name, Some(entries.len()), 0, list, cap, true, kit)
+        }
+    }
+}
+
+/// One two-line entry in the Changes Section:
+/// - Line 1: optional added/deleted mark, file name, summed `+added -removed`.
+/// - Line 2: dimmed directory (kept at one-line height when empty at the
+///   Workspace's root so every entry has the same height).
+fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let key = change_entry_key(&entry.path);
+
+    let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y();
+    if let Some(mark) = entry.mark {
+        line1 = line1.child(diff_sheet::file_mark_badge(
+            mark,
+            change_mark_key(&entry.path),
+            kit,
+        ));
+    }
+    line1 = line1.child(
+        text(entry.file_name.clone())
+            .key(format!("{key}-name"))
+            .font(kit.ty.small_medium)
+            .color(c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if let Some(counts) = entry.counts
+        && counts.is_nonzero()
+    {
+        line1 = line1.child(
+            diff_sheet::diff_counts(counts.added, counts.removed, kit).key(format!("{key}-counts")),
+        );
+    }
+
+    let dir_empty = entry.directory.is_empty();
+    let mut dir_text = text(if dir_empty {
+        " ".to_owned()
+    } else {
+        entry.directory.clone()
+    })
+    .key(format!("{key}-dir"))
+    .font(kit.ty.small)
+    .color(c.text_muted)
+    .truncate()
+    .min_w(0.0);
+    if dir_empty {
+        dir_text = dir_text.a11y_hidden();
+    }
+    let line2 = row().w_full().min_w(0.0).child(dir_text);
+
+    let mut inner = col()
+        .w_full()
+        .min_w(0.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(2.0)
+        .radius(kit.radius.md)
+        .child(line1)
+        .child(line2);
+    if is_focused {
+        inner = inner.border(1.0, c.border_focus);
+    }
+
+    let copy_path = entry.path.to_string_lossy().into_owned();
+    let latest_activity = entry.latest_activity_id();
+    let on_secondary = move |_window: &mut Window, press: PointerPress, tx: &mut Tx| {
+        let copy_path = copy_path.clone();
+        let menu = PopupMenu::new()
+            .item(PopupItem::new(COPY_PATH.0, COPY_PATH.1))
+            .item(PopupItem::new(SHOW_IN_TRANSCRIPT.0, SHOW_IN_TRANSCRIPT.1));
+        tx.popup_menu(
+            menu,
+            press,
+            move |window: &mut Window, picked, tx| match picked {
+                Some(id) if id == COPY_PATH.0 => {
+                    window.services.clipboard.copy(tx, copy_path.clone());
+                }
+                Some(id) if id == SHOW_IN_TRANSCRIPT.0 => {
+                    window.reveal_activity_in_transcript(latest_activity, tx);
+                }
+                _ => {}
+            },
+        );
+    };
+
+    if entry.can_open {
+        let open_path = entry.path.clone();
+        kit.interactive(inner)
+            .key(key)
+            .role("button")
+            .label(entry.spoken())
+            .focus_selected(is_focused)
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window| window.open_file_diff_sheet(open_path.clone()))
+            .on_secondary_press(on_secondary)
+    } else {
+        inner
+            .key(key)
+            .role("listitem")
+            .label(entry.spoken())
+            .on_secondary_press(on_secondary)
+    }
+}
+
 /// Draws the Subagents Section (or `"Sessions"` for a Sidekick's tree).
 /// Answers the built element and whether any entry ticks a live duration.
 fn subagents_section(
     window: &Window,
     key: &str,
     default_name: &'static str,
+    cap: Option<f32>,
     kit: &Kit,
 ) -> (El, bool) {
     let c = &kit.c;
@@ -227,12 +504,14 @@ fn subagents_section(
                     Some(0),
                     0,
                     stand_in_entry(title, kit),
+                    cap,
+                    false,
                     kit,
                 ),
                 false,
             );
         }
-        return (empty_section(key, default_name, kit), false);
+        return (empty_section(key, default_name, cap, false, kit), false);
     }
 
     let open = window.model.open().route().expect("route checked above");
@@ -293,7 +572,7 @@ fn subagents_section(
             }
 
             (
-                section_shell(key, name, Some(count), working, list, kit),
+                section_shell(key, name, Some(count), working, list, cap, false, kit),
                 any_live,
             )
         }
@@ -308,6 +587,8 @@ fn subagents_section(
                         Some(0),
                         0,
                         stand_in_entry(title, kit),
+                        cap,
+                        false,
                         kit,
                     ),
                     false,
@@ -321,7 +602,10 @@ fn subagents_section(
             } else {
                 el()
             };
-            (section_shell(key, default_name, None, 0, body, kit), false)
+            (
+                section_shell(key, default_name, None, 0, body, cap, false, kit),
+                false,
+            )
         }
         SubagentTreeStatus::Failed(message) => {
             let body = text(format!("Error: Could not load subagents: {message}"))
@@ -329,9 +613,15 @@ fn subagents_section(
                 .font(kit.ty.small)
                 .color(c.danger.fg)
                 .wrap();
-            (section_shell(key, default_name, None, 0, body, kit), false)
+            (
+                section_shell(key, default_name, None, 0, body, cap, false, kit),
+                false,
+            )
         }
-        SubagentTreeStatus::Gone => (section_shell(key, default_name, None, 0, el(), kit), false),
+        SubagentTreeStatus::Gone => (
+            section_shell(key, default_name, None, 0, el(), cap, false, kit),
+            false,
+        ),
     }
 }
 
@@ -349,22 +639,31 @@ fn own_entry_title(window: &Window) -> Option<String> {
 }
 
 /// An empty Section saying `"None yet"`.
-fn empty_section(key: &str, name: &'static str, kit: &Kit) -> El {
+fn empty_section(
+    key: &str,
+    name: &'static str,
+    cap: Option<f32>,
+    is_changes: bool,
+    kit: &Kit,
+) -> El {
     let body = text(NONE_YET)
         .key(format!("{key}-none"))
         .font(kit.ty.small)
         .color(kit.c.text_faint);
-    section_shell(key, name, Some(0), 0, body, kit)
+    section_shell(key, name, Some(0), 0, body, cap, is_changes, kit)
 }
 
 /// One Section frame: header (name, optional count, optional active count) over
-/// `body`.
+/// an independently scrolling `body`.
+#[allow(clippy::too_many_arguments)]
 fn section_shell(
     key: &str,
     name: &'static str,
     count: Option<usize>,
     working: usize,
     body: El,
+    cap: Option<f32>,
+    is_changes: bool,
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
@@ -380,6 +679,9 @@ fn section_shell(
         .center_y()
         .role("heading")
         .label(label)
+        .on_layout(move |window: &mut Window, rect| {
+            window.aside_state.note_header_height(is_changes, rect[3]);
+        })
         .child(
             text(name)
                 .key(format!("{key}-header"))
@@ -402,16 +704,39 @@ fn section_shell(
                 .color(theme::role(kit, StatusRole::Info)),
         );
     }
-    col()
+
+    let content = col()
+        .w_full()
+        .min_w(0.0)
+        .on_layout(move |window: &mut Window, rect| {
+            window.aside_state.note_body_height(is_changes, rect[3]);
+        })
+        .child(body);
+    let mut viewport = col()
+        .key(section_scroll_key(key))
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content);
+    if cap.is_some() {
+        viewport = viewport.grow(1.0);
+    }
+
+    let mut shell = col()
         .key(key)
         .w_full()
-        .shrink()
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(6.0)
+        .gap(SECTION_GAP)
         .role("group")
         .label(name)
         .child(header)
-        .child(body)
+        .child(viewport);
+    if let Some(limit) = cap {
+        shell = shell.h(limit);
+    }
+    shell
 }
 
 /// The Session's stand-in entry before the tree arrives.
@@ -1068,6 +1393,12 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .model
             .aside_focus_mut()
             .move_selection(&keys, step.delta(), current.as_ref());
+        if let Some(index) = window.model.aside_focus_mut().resolve(&keys)
+            && let Some(entry) = entries.get(index)
+        {
+            let (scroll_key, row_key) = entry.scroll_target();
+            tx.scroll_into_view_in(scroll_key, row_key);
+        }
         return true;
     }
     if bare(ev.mods) && ev.key == Key::Enter {
@@ -1086,10 +1417,18 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     window.open_tree_entry(reference.clone());
                     window.focus_main_foot(tx);
                 }
+                AsideEntry::ChangedFile {
+                    path,
+                    can_open: true,
+                } => {
+                    window.open_file_diff_sheet(path.clone());
+                }
                 AsideEntry::Session {
                     can_open: false, ..
                 }
-                | AsideEntry::ChangedFile { .. } => {
+                | AsideEntry::ChangedFile {
+                    can_open: false, ..
+                } => {
                     window.aside_focused = true;
                     window.composer.focused = false;
                 }
@@ -1202,3 +1541,6 @@ impl Window {
         tx.focus_when_shown("aside", false);
     }
 }
+
+#[cfg(test)]
+mod tests;

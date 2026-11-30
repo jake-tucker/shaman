@@ -20,6 +20,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
     Spinner,
 };
+use shaman_client_model::changes::{FileChangeHistoryEntry, FileChangeMark};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::file_diffs::{
@@ -63,10 +64,15 @@ const SIDE_LIST_WIDTH: f32 = 260.0;
 /// Accessible label for the button that opens the Diff Sheet from a File Change row.
 pub(crate) const OPEN_IN_DIFF_SHEET: &str = "Open in diff sheet";
 
+/// Button text in the Diff Sheet header that closes the sheet and reveals the
+/// selected Activity in the Transcript.
+pub(crate) const SHOW_IN_TRANSCRIPT: &str = "Show in transcript";
+
 /// Keys for the Diff Sheet modal and its interactive controls.
 pub(crate) const DIFF_SHEET_KEY: &str = "diff-sheet";
 pub(crate) const DIFF_SHEET_LIST_KEY: &str = "diff-sheet-list";
 pub(crate) const DIFF_SHEET_LAYOUT_KEY: &str = "diff-sheet-layout";
+pub(crate) const DIFF_SHEET_SHOW_IN_TRANSCRIPT_KEY: &str = "diff-sheet-show-in-transcript";
 pub(crate) const DIFF_SHEET_CLOSE_KEY: &str = "diff-sheet-close";
 pub(crate) const DIFF_SHEET_DIFF_KEY: &str = "diff-sheet-diff";
 pub(crate) const DIFF_SHEET_SCROLL_KEY: &str = "diff-sheet-content-scroll";
@@ -77,9 +83,14 @@ pub(crate) fn sheet_button_key(unit: &str) -> String {
     format!("{unit}-diff-sheet")
 }
 
-/// The key of a Turn activity's row in the Diff Sheet's side list.
+/// The key of a Turn activity's or file history entry's row in the Diff Sheet's side list.
 pub(crate) fn side_item_key(activity_id: ActivityId) -> String {
     format!("diff-sheet-item-{activity_id}")
+}
+
+/// The key of the added/deleted mark on a file-history entry in the Diff Sheet's side list.
+pub(crate) fn side_item_mark_key(activity_id: ActivityId) -> String {
+    format!("diff-sheet-item-{activity_id}-mark")
 }
 
 /// A file whose patch was not handed to Rune's diff view because it exceeded the size cap.
@@ -108,6 +119,7 @@ struct CachedInline {
 struct CachedSheet {
     session: SessionReference,
     activity_id: ActivityId,
+    file_filter: Option<PathBuf>,
     summary_revision: u32,
     version: u64,
     prepared: PreparedDiff,
@@ -364,6 +376,7 @@ pub(crate) fn sync(window: &mut Window) -> bool {
                         window.diffs.approval = Some(CachedSheet {
                             session: session.clone(),
                             activity_id,
+                            file_filter: None,
                             summary_revision: summary_rev,
                             version,
                             prepared,
@@ -392,12 +405,22 @@ pub(crate) fn sync(window: &mut Window) -> bool {
             let version = window.model.file_change_diff_version(activity_id);
             let selected = window.model.diff_sheet_selected();
             let summary_rev = selected.map_or(0, summary_revision);
-            let reading = selected.map(|activity| window.model.file_change_diff_reading(activity));
+            let file_filter = window
+                .model
+                .diff_sheet_selected_history_entry()
+                .map(|entry| entry.path_in_activity);
+            let reading = selected.map(|activity| match file_filter.as_deref() {
+                Some(path) => window
+                    .model
+                    .file_change_diff_reading_for_file(activity, path),
+                None => window.model.file_change_diff_reading(activity),
+            });
             match reading {
                 Some(FileChangeDiffReading::Ready(slots)) => {
                     let fresh = window.diffs.sheet.as_ref().is_some_and(|entry| {
                         entry.session == session
                             && entry.activity_id == activity_id
+                            && entry.file_filter == file_filter
                             && entry.summary_revision == summary_rev
                             && entry.version == version
                     });
@@ -406,6 +429,7 @@ pub(crate) fn sync(window: &mut Window) -> bool {
                         window.diffs.sheet = Some(CachedSheet {
                             session,
                             activity_id,
+                            file_filter,
                             summary_revision: summary_rev,
                             version,
                             prepared,
@@ -588,13 +612,17 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
     let k = &styles.kit;
     let c = &k.c;
     let workspace = &snapshot.session.execution_directory.path;
-    let side_list = window.model.diff_sheet_side_list();
+    let file_entry = window.model.diff_sheet_file_entry();
     let selected = window.model.diff_sheet_selected();
 
-    let title = selected
-        .map(|activity| transcript::activity_line(activity, workspace))
-        .filter(|line| !line.is_empty())
-        .unwrap_or_else(|| "Diff sheet".to_owned());
+    let title = if let Some(entry) = &file_entry {
+        entry.shown_path.clone()
+    } else {
+        selected
+            .map(|activity| transcript::activity_line(activity, workspace))
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| "Diff sheet".to_owned())
+    };
 
     let layout_index = match sheet.layout {
         DiffLayout::Unified => 0,
@@ -625,7 +653,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
         .help(tooltip_with_chord("Close diff sheet", &esc_hint))
         .shortcut_hint(esc_hint);
 
-    let header = row()
+    let mut header = row()
         .key("diff-sheet-header")
         .w_full()
         .min_w(0.0)
@@ -643,11 +671,41 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(layout_switch)
-        .child(dismiss_button);
+        .child(layout_switch);
+    if let Some(activity) = selected {
+        let activity_id = activity.id();
+        header = header.child(
+            Button::new(SHOW_IN_TRANSCRIPT)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    window.reveal_activity_in_transcript(activity_id, tx);
+                })
+                .build(k)
+                .key(DIFF_SHEET_SHOW_IN_TRANSCRIPT_KEY),
+        );
+    }
+    let header = header.child(dismiss_button);
 
-    let side = side_list_view(&side_list, sheet.selected, workspace, k);
-    let (content, has_diff_view) = content_pane(window, selected, workspace, styles);
+    let file_filter = file_entry.as_ref().and_then(|entry| {
+        entry
+            .history
+            .iter()
+            .find(|item| item.activity_id == sheet.selected)
+            .map(|item| item.path_in_activity.as_path())
+    });
+    let side = if let Some(entry) = &file_entry {
+        file_history_side_list_view(
+            &entry.history,
+            sheet.selected,
+            window.session_clock.now().0,
+            k,
+        )
+    } else {
+        let side_list = window.model.diff_sheet_side_list();
+        side_list_view(&side_list, sheet.selected, workspace, k)
+    };
+    let (content, has_diff_view) = content_pane(window, selected, file_filter, workspace, styles);
 
     let body = row()
         .key("diff-sheet-body")
@@ -808,11 +866,111 @@ fn side_list_view(activities: &[&Activity], selected: ActivityId, workspace: &Pa
         .child(items)
 }
 
+/// The added/deleted mark drawn in the theme's `success` and `danger` roles,
+/// shared by the Changes Section and the Diff Sheet's file history.
+pub(crate) fn file_mark_badge(mark: FileChangeMark, key: String, k: &Kit) -> El {
+    let (glyph, fg, bg) = match mark {
+        FileChangeMark::Added => ("A", k.c.success.fg, k.c.success.bg),
+        FileChangeMark::Deleted => ("D", k.c.danger.fg, k.c.danger.bg),
+    };
+    row()
+        .px(4.0)
+        .radius(k.radius.xs)
+        .fill(bg)
+        .center()
+        .a11y_hidden()
+        .child(text(glyph).key(key).font(k.ty.mono).color(fg))
+}
+
+/// The file's history on the left of the Diff Sheet when opened from the Changes
+/// Section: every made File Change that touched the file, newest first, reading
+/// what it did, its counts for this file, and the compact time since.
+fn file_history_side_list_view(
+    history: &[FileChangeHistoryEntry],
+    selected: ActivityId,
+    now: u64,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let mut items = col().w_full().min_w(0.0).gap(2.0).padding(8.0);
+    for item in history {
+        let id = item.activity_id;
+        let active = id == selected;
+        let mut entry = row()
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm);
+        if let Some(mark) = item.mark() {
+            entry = entry.child(file_mark_badge(mark, side_item_mark_key(id), k));
+        }
+        entry = entry.child(
+            text(item.action())
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active { c.text_base } else { c.text_muted })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+        if let Some(counts) = item.counts
+            && counts.is_nonzero()
+        {
+            entry = entry.child(diff_counts(counts.added, counts.removed, k));
+        }
+        if let Some(age) = item.compact_time(now) {
+            entry = entry.child(text(age).font(k.ty.small).color(c.text_faint));
+        }
+        if active {
+            entry = entry.fill(c.layer_02);
+        }
+        let option = k
+            .interactive(entry)
+            .key(side_item_key(id))
+            .role("option")
+            .label(item.spoken(now))
+            .focus_selected(active)
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window| window.select_diff_sheet_activity(id));
+        items = items.child(option);
+    }
+
+    col()
+        .key(DIFF_SHEET_LIST_KEY)
+        .role("listbox")
+        .label("File history")
+        .focusable(true)
+        .autofocus()
+        .w(SIDE_LIST_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec::default())
+        .on_key(|window: &mut Window, event: &KeyEvent, tx: &mut Tx| {
+            let Some(step) = list_step(window.platform, event) else {
+                return false;
+            };
+            window.step_diff_sheet(step.delta() as i32);
+            if let Some(sheet) = window.model.diff_sheet() {
+                tx.scroll_into_view_in(DIFF_SHEET_LIST_KEY, side_item_key(sheet.selected));
+            }
+            true
+        })
+        .child(items)
+}
+
 /// The content pane on the right of the Diff Sheet, returning the element and whether it holds a live
 /// [`DiffView`] (for `PageUp`/`PageDown` scroll targeting).
 fn content_pane(
     window: &Window,
     selected: Option<&Activity>,
+    file_filter: Option<&Path>,
     workspace: &Path,
     styles: &Styles,
 ) -> (El, bool) {
@@ -837,7 +995,16 @@ fn content_pane(
     match activity {
         Activity::FileChange {
             status, changes, ..
-        } => file_change_pane(window, pane, activity, *status, changes, workspace, k),
+        } => file_change_pane(
+            window,
+            pane,
+            activity,
+            file_filter,
+            *status,
+            changes,
+            workspace,
+            k,
+        ),
         Activity::Command {
             output,
             output_truncated,
@@ -948,17 +1115,24 @@ fn content_pane(
 }
 
 /// Renders a File Change in the Diff Sheet's content pane.
+#[allow(clippy::too_many_arguments)]
 fn file_change_pane(
     window: &Window,
     pane: El,
     activity: &Activity,
+    file_filter: Option<&Path>,
     status: ActivityStatus,
     changes: &[shaman_protocol::FileChange],
     workspace: &Path,
     k: &Kit,
 ) -> (El, bool) {
     let activity_id = activity.id();
-    let reading = window.model.file_change_diff_reading(activity);
+    let reading = match file_filter {
+        Some(path) => window
+            .model
+            .file_change_diff_reading_for_file(activity, path),
+        None => window.model.file_change_diff_reading(activity),
+    };
     match reading {
         FileChangeDiffReading::Loading => (
             pane.center()
@@ -1000,8 +1174,18 @@ fn file_change_pane(
                         .color(k.c.text_muted),
                 );
             for change in changes {
-                let path = ChangedPath::of(change, workspace);
-                body = body.child(transcript::changed_path(&path, status, k));
+                let matches_filter = file_filter.is_none_or(|target| match change {
+                    shaman_protocol::FileChange::Add { path }
+                    | shaman_protocol::FileChange::Delete { path } => path == target,
+                    shaman_protocol::FileChange::Update { path, moved_to } => {
+                        path == target || moved_to.as_deref() == Some(target)
+                    }
+                    shaman_protocol::FileChange::Unknown => false,
+                });
+                if matches_filter {
+                    let path = ChangedPath::of(change, workspace);
+                    body = body.child(transcript::changed_path(&path, status, k));
+                }
             }
             (pane.child(body), false)
         }
@@ -1378,6 +1562,35 @@ impl Window {
     /// when the sheet closes.
     pub(crate) fn open_diff_sheet(&mut self, activity_id: ActivityId) {
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(activity_id)));
+    }
+
+    /// Opens the Diff Sheet modal from an entry in the Changes Section on the
+    /// file's latest made File Change, with the file's history as its side list.
+    pub(crate) fn open_file_diff_sheet(&mut self, path: PathBuf) {
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::OpenFileDiffSheet(path)));
+    }
+
+    /// Closes any open Diff Sheet, opens whatever Turn Fold and Group hide
+    /// `activity_id`'s row in the Transcript, and scrolls the Transcript to it.
+    pub(crate) fn reveal_activity_in_transcript(&mut self, activity_id: ActivityId, tx: &mut Tx) {
+        let mut applied = self.apply(ClientEvent::Reader(ReaderAct::RevealActivity(activity_id)));
+        let revealed = applied.revealed_activity.take();
+        self.sync_diffs();
+        let mut asks = shaman_client_runtime::owed::owed(applied);
+        self.collect_visible_picture_asks(&mut asks);
+        self.reply(asks);
+        self.focus_main_foot(tx);
+        if let (Some(open), Some(revealed)) = (self.model.open().reference(), revealed) {
+            let viewport = transcript::viewport_key(open);
+            let row_key = revealed.row_key.to_string();
+            let unit_key = revealed.unit_key.to_string();
+            let selector = if row_key == unit_key {
+                row_key
+            } else {
+                format!("{row_key}/{unit_key}")
+            };
+            tx.scroll_center_in(viewport, selector);
+        }
     }
 
     /// Closes the Diff Sheet modal.
