@@ -383,7 +383,16 @@ fn down_moves_the_caret_before_it_opens_the_picker() {
         "Down within the draft keeps its caret meaning: {text}"
     );
 
-    // At rest on the last line, Down has no composer meaning left to keep.
+    // On the last line short of the end, Down moves the caret to the end first.
+    press_key(&mut application, KeyCode::Left);
+    press_key(&mut application, KeyCode::Down);
+    let text = rendered_application_rows_at(&application, 80, 22).join("\n");
+    assert!(
+        !text.contains("Subagents"),
+        "Down before the draft's very end moves to the end, not the picker: {text}"
+    );
+
+    // At rest at the draft's very end, Down has no composer meaning left to keep.
     press_key(&mut application, KeyCode::Down);
     let text = rendered_application_rows_at(&application, 80, 22).join("\n");
     assert!(
@@ -420,7 +429,8 @@ fn down_keeps_walking_history_even_while_subagents_work() {
         )))
         .expect("spawn a working subagent over the session stream");
 
-    // Up recalls the submitted Prompt, so a history walk is in progress.
+    // Up recalls the submitted Prompt with the caret at its start, so a
+    // history walk is in progress.
     press_key(&mut application, KeyCode::Up);
     let text = rendered_application_rows_at(&application, 80, 22).join("\n");
     assert!(
@@ -428,13 +438,26 @@ fn down_keeps_walking_history_even_while_subagents_work() {
         "Up recalls the submitted prompt into the composer: {text}"
     );
 
-    // Down keeps stepping the walk — here, back off its end to the scratch —
+    // First Down moves the caret to the recalled Prompt's end rather than
+    // stepping off the walk or opening the picker.
+    press_key(&mut application, KeyCode::Down);
+    let text = rendered_application_rows_at(&application, 80, 22).join("\n");
+    assert!(
+        text.contains("│ Initial prompt"),
+        "Down from the recalled prompt's start moves to its end first: {text}"
+    );
+    assert!(
+        !text.contains("Subagents"),
+        "composer caret movement keeps its meaning: {text}"
+    );
+
+    // Second Down steps the history walk back off its end to the empty scratch
     // rather than opening the picker over the reader's navigation.
     press_key(&mut application, KeyCode::Down);
     let text = rendered_application_rows_at(&application, 80, 22).join("\n");
     assert!(
         !text.contains("│ Initial prompt"),
-        "Down steps the history walk back to the empty scratch: {text}"
+        "Down at the recalled prompt's end restores the empty scratch: {text}"
     );
     assert!(
         !text.contains("Subagents"),

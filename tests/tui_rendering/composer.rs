@@ -1561,6 +1561,17 @@ fn text_entered_while_the_first_session_is_created_becomes_its_draft() {
     );
 }
 
+/// The composer box at the bottom of the frame, read apart from the Transcript
+/// above it.
+fn composer_box_rows(application: &Application, width: u16, height: u16) -> Vec<String> {
+    let rows = rendered_application_rows_at(application, width, height);
+    let top = rows
+        .iter()
+        .rposition(|row| row.contains('┌') || row.contains('╭'))
+        .unwrap_or(0);
+    rows[top..].to_vec()
+}
+
 #[test]
 fn multiline_history_is_boundary_aware_and_session_drafts_keep_their_cursor() {
     let workspace = workspace_dir();
@@ -1571,29 +1582,85 @@ fn multiline_history_is_boundary_aware_and_session_drafts_keep_their_cursor() {
             "top\nbottom".to_owned(),
         )))
         .expect("type multiline draft");
+    let buffer = rendered_application_buffer(&application, 80, 24);
+    let top = text_position(&buffer, "top");
+    let bottom = text_position(&buffer, "bottom");
+
+    // First Up moves from row 1 to row 0 without recalling history.
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("move within multiline draft before navigating history");
+    assert_eq!(
+        rendered_application_cursor_at(&application, 80, 24),
+        Position::new(top.0 + 3, top.1)
+    );
     assert!(
-        rendered_application_rows(&application)
+        composer_box_rows(&application, 80, 24)
             .join("\n")
             .contains("bottom")
     );
+
+    // Second Up on the first row moves the caret to the very start, still
+    // keeping the draft in place.
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
-        .expect("navigate history at first-line boundary");
+        .expect("move caret to the draft's very start before recalling history");
+    assert_eq!(
+        rendered_application_cursor_at(&application, 80, 24),
+        Position::new(top.0, top.1)
+    );
     assert!(
-        rendered_application_rows(&application)
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("bottom")
+    );
+
+    // Third Up at the very start recalls history, placing the caret at start.
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("navigate history at the draft's very start");
+    let recalled_rows = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(recalled_rows.contains("Initial prompt"), "{recalled_rows}");
+    assert!(!recalled_rows.contains("bottom"), "{recalled_rows}");
+    let recalled_buffer = rendered_application_buffer(&application, 80, 24);
+    let recalled_start = Position::new(
+        top.0,
+        rendered_application_cursor_at(&application, 80, 24).y,
+    );
+    let recalled_slice: String = (recalled_start.x..recalled_start.x + 14)
+        .map(|x| recalled_buffer[(x, recalled_start.y)].symbol())
+        .collect();
+    assert_eq!(recalled_slice, "Initial prompt");
+    assert_eq!(
+        rendered_application_cursor_at(&application, 80, 24),
+        recalled_start,
+        "recalling backwards lands the caret at the recalled prompt's start"
+    );
+
+    // First Down from the recalled prompt's start moves the caret to its end.
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
+        .expect("move caret to the recalled prompt's end");
+    assert_eq!(
+        rendered_application_cursor_at(&application, 80, 24),
+        Position::new(recalled_start.x + 14, recalled_start.y)
+    );
+    assert!(
+        composer_box_rows(&application, 80, 24)
             .join("\n")
             .contains("Initial prompt")
     );
+
+    // Second Down at the very end restores the multiline draft intact.
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
         .expect("restore multiline draft from history navigation");
-    assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("bottom")
+    let restored_rows = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(restored_rows.contains("top"), "{restored_rows}");
+    assert!(restored_rows.contains("bottom"), "{restored_rows}");
+    assert_eq!(
+        rendered_application_cursor_at(&application, 80, 24),
+        Position::new(bottom.0 + 6, bottom.1)
     );
 
     application
@@ -1775,13 +1842,14 @@ fn vertical_navigation_accounts_for_an_exact_width_trailing_caret_row() {
 }
 
 #[test]
-fn history_waits_until_the_caret_reaches_the_first_painted_row() {
+fn history_waits_until_the_caret_reaches_the_draft_ends() {
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
     enter_session(&mut application, workspace.path());
     type_terminal_text(&mut application, "abcdefghijklmnopqrstuvwxyz");
     let buffer = rendered_application_buffer(&application, 28, 30);
     let first = text_position(&buffer, "abcdefghijklmnopqrstuv");
+    let second = text_position(&buffer, "wxyz");
 
     composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
     assert_eq!(
@@ -1790,18 +1858,267 @@ fn history_waits_until_the_caret_reaches_the_first_painted_row() {
         "Up traverses the wrapped draft before browsing history"
     );
     composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(
+        rendered_application_cursor_at(&application, 28, 30),
+        Position::new(first.0, first.1),
+        "Up on the first painted row short of the start moves the caret to the start"
+    );
     assert!(
-        rendered_application_rows(&application)
+        composer_box_rows(&application, 28, 30)
+            .join("\n")
+            .contains("abcdefghijklmnopqrstuv"),
+        "the wrapped draft stays put until a second Up at the very start"
+    );
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 28, 30)
             .join("\n")
             .contains("Initial prompt"),
-        "Up on the first painted row browses history immediately"
+        "Up at the very start recalls history"
+    );
+    let recalled_cursor = rendered_application_cursor_at(&application, 28, 30);
+    assert_eq!(
+        recalled_cursor.x, first.0,
+        "recalling backwards places the caret at the recalled prompt's start"
+    );
+
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        rendered_application_cursor_at(&application, 28, 30),
+        Position::new(first.0 + 14, recalled_cursor.y),
+        "Down on the last painted row short of the end moves the caret to the end"
+    );
+    assert!(
+        composer_box_rows(&application, 28, 30)
+            .join("\n")
+            .contains("Initial prompt"),
+        "history stays on the recalled prompt until a second Down at the very end"
+    );
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    let restored = composer_box_rows(&application, 28, 30).join("\n");
+    assert!(
+        restored.contains("abcdefghijklmnopqrstuv") && restored.contains("wxyz"),
+        "Down at the very end restores the wrapped scratch draft: {restored}"
+    );
+    assert_eq!(
+        rendered_application_cursor_at(&application, 28, 30),
+        Position::new(second.0 + 4, second.1)
+    );
+}
+
+#[test]
+fn prompt_history_walks_multi_entry_and_multiline_history_without_losing_a_draft() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    let (session_id, mut snapshot) = enter_session(&mut application, workspace.path());
+
+    // Submit a second, multi-line prompt so history holds two entries:
+    // ["Initial prompt", "second top\nsecond bottom"].
+    application
+        .handle_event(write_draft("second top\nsecond bottom"))
+        .expect("write second prompt");
+    let ApplicationTransition::AdmitPrompt { request, .. } = application
+        .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))
+        .expect("submit second prompt")
+    else {
+        panic!("second prompt is admitted");
+    };
+    let mut revision = snapshot.revision;
+    revision = SessionRevision(revision.0 + 1);
+    snapshot.revision = revision;
+    snapshot.prompts.push(shaman::protocol::Prompt {
+        id: request.prompt.id,
+        text: request.prompt.text.clone(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: request.delivery,
+        admission_order: shaman::protocol::PromptOrder(2),
+        status: shaman::protocol::PromptStatus::Delivered,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    });
+    application
+        .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
+            session: shaman::protocol::SessionReference::new(
+                shaman::protocol::Outlook::Local,
+                session_id,
+            ),
+            prompt_id: request.prompt.id,
+        })
+        .expect("admit second prompt");
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
+        .expect("deliver second prompt");
+
+    // Empty draft: caret is already at the very start, so a single Up recalls.
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    let box_text = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(
+        box_text.contains("second top") && box_text.contains("second bottom"),
+        "Up on empty draft recalls latest history entry immediately: {box_text}"
+    );
+    // Caret sits at offset 0 of the multi-line recalled prompt, so another Up
+    // immediately recalls the earlier entry in a single press.
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    let box_text = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(
+        box_text.contains("Initial prompt") && !box_text.contains("second top"),
+        "repeated Up walks through multiline history one press per entry: {box_text}"
+    );
+
+    // Return to empty draft: first Down to end of "Initial prompt", second
+    // Down to "second top\nsecond bottom" (caret at end), third Down to empty.
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("Initial prompt")
+    );
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    let box_text = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(
+        box_text.contains("second top") && box_text.contains("second bottom"),
+        "Down at very end recalls next history entry: {box_text}"
+    );
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    let box_text = composer_box_rows(&application, 80, 24).join("\n");
+    assert!(
+        !box_text.contains("second top") && !box_text.contains("Initial prompt"),
+        "repeated Down walks forward one press per entry even across multiline entries: {box_text}"
+    );
+
+    // Now write an unsent draft, walk all the way past the oldest entry, and
+    // walk back down — the draft must survive untouched.
+    type_terminal_text(&mut application, "unsent draft");
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("unsent draft"),
+        "first Up moves caret to start without overwriting the draft"
+    );
+    // Recall "second top\nsecond bottom", then "Initial prompt", then press Up
+    // again at the oldest entry.
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("Initial prompt")
+    );
+
+    // Move to end of "Initial prompt", step forward to "second top\nsecond
+    // bottom" (caret at end), then step forward to restore "unsent draft".
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("unsent draft"),
+        "walking through history and back never loses the draft"
+    );
+
+    // Also verify navigating downward through a multi-line recalled prompt:
+    // Up twice recalls "second top\nsecond bottom" with caret at start (0).
+    // First Down moves to row 1 col 0; second Down moves to row 1 end; third
+    // Down restores "unsent draft".
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("second bottom")
     );
     composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
     assert!(
-        rendered_application_rows(&application)
+        composer_box_rows(&application, 80, 24)
             .join("\n")
-            .contains("abcdefghijklmnopqrstuvwxyz"),
-        "Down on history's last painted row restores the wrapped scratch draft"
+            .contains("second bottom"),
+        "first Down moves from first row to second row of recalled multiline prompt"
+    );
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("second bottom"),
+        "second Down moves from start of last row to its end"
+    );
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("unsent draft"),
+        "third Down at the very end restores the unsent draft"
+    );
+}
+
+#[test]
+fn up_and_down_with_active_selection_at_draft_ends_clear_selection_without_recalling() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    enter_session(&mut application, workspace.path());
+    type_terminal_text(&mut application, "current");
+
+    // Reverse-select the whole draft so focus sits at offset 0.
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::SHIFT);
+    assert_composer_mark(&application, 80, "current", true);
+
+    // Up with an active selection clears it without recalling history.
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert_composer_mark(&application, 80, "current", false);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("current"),
+        "Up with an active selection at offset 0 clears selection without recalling"
+    );
+
+    // Next Up (now collapsed at offset 0) recalls "Initial prompt".
+    composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("Initial prompt")
+    );
+
+    // Select all so focus sits at the very end of "Initial prompt".
+    composer_selection_key(&mut application, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let cursor = rendered_application_cursor_at(&application, 80, 24);
+    let buffer = rendered_application_buffer(&application, 80, 24);
+    assert!(
+        buffer[(cursor.x - 1, cursor.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "Ctrl+A selects the recalled prompt in the composer"
+    );
+
+    // Down with an active selection at the end clears it without stepping
+    // forward in history.
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    let buffer = rendered_application_buffer(&application, 80, 24);
+    assert!(
+        !buffer[(cursor.x - 1, cursor.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "Down clears the composer selection"
+    );
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("Initial prompt"),
+        "Down with an active selection at the end clears selection without recalling"
+    );
+
+    // Next Down (now collapsed at the end) restores "current".
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        composer_box_rows(&application, 80, 24)
+            .join("\n")
+            .contains("current")
     );
 }
 
@@ -2965,10 +3282,11 @@ fn keyboard_selection_extends_by_painted_rows_and_to_draft_edges_without_history
     composer_selection_key(&mut application, KeyCode::Up, KeyModifiers::NONE);
     let cursor = rendered_application_cursor_at(&application, 100, 32);
     let buffer = rendered_application_buffer(&application, 100, 32);
-    let row: String = (cursor.x - 11..cursor.x)
+    let row: String = (cursor.x..cursor.x + 11)
         .map(|x| buffer[(x, cursor.y)].symbol())
         .collect();
     assert_eq!(row, "old history");
+    composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
     composer_selection_key(&mut application, KeyCode::Down, KeyModifiers::NONE);
     application
         .handle_event(write_draft("alpha\nbravo\ncharlie"))

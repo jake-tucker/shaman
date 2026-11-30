@@ -206,6 +206,9 @@ fn queued_prompts_a_stopped_server_withdrew_come_back_to_the_composer_that_wrote
     );
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what the composer set aside");
     let recalled = composer_holds(&mut application).expect("history recalls a prompt");
     assert_eq!(recalled.text, "Then write it up");
@@ -341,6 +344,9 @@ fn a_replaced_server_keeps_the_session_open_and_its_reading_gives_back_the_promp
         0,
         "the later one waits in history: {after}"
     );
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what the composer set aside");

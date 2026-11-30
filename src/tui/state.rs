@@ -6946,8 +6946,8 @@ impl Application {
             // does nothing. With nothing to browse the open ask leaves the
             // view put, so the key stays as inert as it was.
             CommandId::HistoryNext => {
-                self.state.composers_mut().clear_selections();
                 if self.state.composer_down_is_inert() {
+                    self.state.composers_mut().clear_selections();
                     self.state.open_subagent_picker();
                 } else {
                     return self

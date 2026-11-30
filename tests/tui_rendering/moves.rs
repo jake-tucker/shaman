@@ -1344,6 +1344,9 @@ fn a_draft_set_aside_in_history_when_the_move_arrives_follows_it_back() {
     type_terminal_text(&mut application, "$explain now");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("walk into history");
     assert!(!drawn(&application).contains("$explain now"));
 
@@ -1355,6 +1358,9 @@ fn a_draft_set_aside_in_history_when_the_move_arrives_follows_it_back() {
         &directories.beta,
         vec![destination.clone()],
     );
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
+        .expect("move caret to the recalled prompt's end");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
         .expect("walk back to the draft");
@@ -1458,6 +1464,9 @@ fn a_draft_a_refused_prompt_sets_aside_follows_the_move_from_history() {
         &directories.beta,
         vec![destination.clone()],
     );
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("walk to the draft set aside");
@@ -1566,6 +1575,9 @@ fn a_prompt_withdrawn_after_the_move_follows_it_from_history() {
     );
     assert!(drawn(&application).contains("A draft now standing"));
 
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall the withdrawn prompt");

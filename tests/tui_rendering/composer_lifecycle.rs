@@ -346,8 +346,12 @@ fn a_check_answered_after_its_label_was_edited_away_or_that_failed_changes_nothi
     assert!(label_is_accented(&application, "[Image 1]"));
 
     // The label the check was about is gone by the time it is answered.
+    // Down once moves to the recalled Prompt's end; a second returns to the
+    // empty draft, and End puts the caret back behind the recalled label.
+    key(&mut application, KeyCode::Down);
     key(&mut application, KeyCode::Down);
     let check = recall(&mut application);
+    key(&mut application, KeyCode::End);
     key(&mut application, KeyCode::Backspace);
     key(&mut application, KeyCode::Backspace);
     type_terminal_text(&mut application, "[Image 1]");
@@ -464,7 +468,12 @@ fn turning_the_outlook_leaves_the_landings_history_and_set_aside_draft_unbound_t
     let mut application = connected_application(workspace.path());
     landing_with_an_image_in_its_draft_and_its_history(&mut application);
 
-    // Up sets the draft aside and recalls the history entry.
+    // First Up moves the caret to the draft's start; the second sets the draft
+    // aside and recalls the history entry.
+    assert_eq!(
+        key(&mut application, KeyCode::Up),
+        ApplicationTransition::Continue
+    );
     let ApplicationTransition::CheckAttachments { attachments, .. } =
         key(&mut application, KeyCode::Up)
     else {
@@ -483,7 +492,12 @@ fn turning_the_outlook_leaves_the_landings_history_and_set_aside_draft_unbound_t
     assert!(rows.contains("Newer [Image 1]"), "{rows}");
     assert!(!label_is_accented(&application, "[Image 1]"));
 
-    // Down brings back the draft set aside, its label as text.
+    // First Down moves to the recalled entry's end; the second brings back the
+    // draft set aside, its label as text.
+    assert_eq!(
+        key(&mut application, KeyCode::Down),
+        ApplicationTransition::Continue
+    );
     assert_eq!(
         key(&mut application, KeyCode::Down),
         ApplicationTransition::Continue
@@ -494,6 +508,10 @@ fn turning_the_outlook_leaves_the_landings_history_and_set_aside_draft_unbound_t
     assert!(!label_is_accented(&application, "[Image 1]"));
 
     // A recall after the turn brings no Attachment back, and asks nothing.
+    assert_eq!(
+        key(&mut application, KeyCode::Up),
+        ApplicationTransition::Continue
+    );
     assert_eq!(
         key(&mut application, KeyCode::Up),
         ApplicationTransition::Continue
@@ -764,7 +782,15 @@ fn history_keeps_a_draft_set_aside_for_it_with_its_attachments() {
         descriptor("tall", 90, 1600, 2_411_725),
     );
     let before = rendered_application_rows(&application);
+    assert_eq!(
+        key(&mut application, KeyCode::Up),
+        ApplicationTransition::Continue
+    );
     let _ = recall(&mut application);
+    assert_eq!(
+        key(&mut application, KeyCode::Down),
+        ApplicationTransition::Continue
+    );
     assert_eq!(
         key(&mut application, KeyCode::Down),
         ApplicationTransition::Continue

@@ -434,6 +434,9 @@ fn history_recalls_a_sent_prompt_folded_as_it_was_written() {
     assert!(recalled.contains("Read [Paste 1: 3 lines]"), "{recalled}");
     assert!(!recalled.contains("beta"), "{recalled}");
 
+    // Recalling backwards places the caret at the start; move to the end
+    // before appending a second Collapsed Paste.
+    key(&mut application, KeyCode::End);
     paste(&mut application, "one\ntwo\nthree");
     let ApplicationTransition::AdmitPrompt { request, .. } =
         command(&mut application, CommandId::SubmitSteer)

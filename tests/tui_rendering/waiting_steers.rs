@@ -257,6 +257,9 @@ fn steers_withdrawn_because_their_turn_ended_first_come_back_to_the_composer_tha
     );
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what the composer set aside");
     let ApplicationTransition::AdmitPrompt { request, .. } = application
         .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))

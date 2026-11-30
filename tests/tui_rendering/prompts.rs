@@ -539,12 +539,18 @@ fn failed_admission_restores_stable_prompt_and_saves_intervening_input_to_histor
 
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("navigate to displaced local input");
     assert!(
         rendered_application_rows(&application)
             .join("\n")
             .contains("newer local text")
     );
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
+        .expect("move caret to the recalled prompt's end");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryNext))
         .expect("return to restored failed prompt");
@@ -1290,6 +1296,9 @@ fn several_held_prompts_come_back_the_earliest_first_and_the_rest_to_history() {
     );
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what the composer set aside");
     let recalled = composer_holds(&mut application).expect("history recalls a prompt");
     assert_eq!(recalled.text, "Then the printer");
@@ -1320,6 +1329,9 @@ fn a_held_prompt_coming_back_never_overwrites_a_draft_written_meanwhile() {
         0,
         "the draft keeps the composer, and the withdrawn prompt waits in history"
     );
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
     application
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what came back");
@@ -1441,6 +1453,9 @@ fn a_prompt_sent_from_an_idle_view_never_overwrites_the_draft_its_writer_left() 
         0,
         "the draft keeps the composer, and the withdrawn prompt waits in history"
     );
+    writer
+        .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
+        .expect("move caret to the draft's start");
     writer
         .handle_event(ApplicationEvent::Command(CommandId::HistoryPrevious))
         .expect("recall what came back");

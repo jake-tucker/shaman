@@ -35,8 +35,9 @@ pub(super) enum SelectionMotion {
 ///
 /// A caret belongs to one content of a draft, its [`DraftGeneration`]: where
 /// the model replaces a draft whole, the caret for the new content stands at
-/// its end, and one following a draft carried to another composer goes with
-/// it.
+/// its end unless an act places it at the start (as recalling backwards
+/// through history does), and one following a draft carried to another
+/// composer goes with it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ComposerCarets {
     carets: HashMap<DraftGeneration, Caret>,
@@ -61,6 +62,19 @@ struct Caret {
 }
 
 impl Caret {
+    /// The caret of a draft recalled backwards through history: at its start,
+    /// so another Up continues walking history without stepping across the
+    /// recalled Prompt.
+    fn at_start_of(draft: &Draft) -> Self {
+        Self {
+            cursor: 0,
+            selection_anchor: None,
+            prefer_previous_row: false,
+            preferred_display_column: None,
+            handed_back: draft.handed_back(),
+        }
+    }
+
     /// The caret of a draft the TUI has not edited: at its end.
     fn at_end_of(draft: &Draft) -> Self {
         Self {
@@ -426,17 +440,15 @@ impl<'a> Composers<'a> {
         self.drafts.generation(key)
     }
 
-    /// Whether Down would do nothing in this composer: the caret already rests
-    /// on the last painted Row and no history walk is in progress. That one free
-    /// meaning is the only one another surface may take, so caret movement and
-    /// history navigation always keep theirs.
+    /// Whether Down would do nothing in this composer: no selection is active,
+    /// the caret already rests at the draft's very end, and no history walk is
+    /// in progress. That one free meaning is the only one another surface may
+    /// take, so caret movement and history navigation always keep theirs.
     pub(super) fn down_is_inert(&self, key: DraftKey) -> bool {
-        let width = self.carets.layout_width(&key);
         self.draft(&key).is_none_or(|draft| {
-            self.carets
-                .caret(draft)
-                .vertical_target(draft, width, RowDirection::Next)
-                .is_none()
+            let caret = self.carets.caret(draft);
+            caret.selected_range(draft).is_none()
+                && caret.cursor == draft.text().len()
                 && !draft.is_recalling()
         })
     }
@@ -760,28 +772,75 @@ impl ComposersMut<'_> {
         }
     }
 
-    /// Moves up a painted Row, or back through history, answering the
-    /// Attachments a Prompt recalled from history brings into the draft.
+    /// Moves up a painted Row, to the draft's very start from its first Row,
+    /// or back through history once the caret rests at the very start without
+    /// a selection, answering the Attachments a Prompt recalled from history
+    /// brings into the draft. A recalled Prompt leaves the caret at its start
+    /// so another Up continues the walk.
     pub(super) fn history_previous(&mut self, key: DraftKey) -> Vec<BoundAttachment> {
         let width = self.carets.layout_width(&key);
-        self.edit_keeping_column(key, |draft, caret| {
+        let mut recalled = false;
+        let attachments = self.edit_keeping_column(key.clone(), |draft, caret| {
+            let had_selection = caret.selected_range(draft).is_some();
             caret.selection_anchor = None;
             if caret.move_vertical(draft, width, RowDirection::Previous) {
                 return Vec::new();
             }
-            draft.recall_previous().unwrap_or_default()
-        })
+            if caret.cursor > 0 {
+                caret.cursor = 0;
+                caret.prefer_previous_row = false;
+                caret.preferred_display_column = None;
+                return Vec::new();
+            }
+            if had_selection {
+                caret.prefer_previous_row = false;
+                caret.preferred_display_column = None;
+                return Vec::new();
+            }
+            match draft.recall_previous() {
+                Some(attachments) => {
+                    recalled = true;
+                    attachments
+                }
+                None => {
+                    caret.prefer_previous_row = false;
+                    caret.preferred_display_column = None;
+                    Vec::new()
+                }
+            }
+        });
+        if recalled && let Some(draft) = self.drafts.get(&key) {
+            let generation = draft.generation();
+            let caret = Caret::at_start_of(draft);
+            Self::keep_caret(self.carets, self.drafts, generation, caret);
+        }
+        attachments
     }
 
-    /// Moves down a painted Row, or forward through history, answering the
-    /// Attachments a Prompt recalled from history brings into the draft. The
-    /// draft set aside when the walk began comes back as it was, and is not
-    /// a recall.
+    /// Moves down a painted Row, to the draft's very end from its last Row, or
+    /// forward through history once the caret rests at the very end without a
+    /// selection, answering the Attachments a Prompt recalled from history
+    /// brings into the draft. The draft set aside when the walk began comes
+    /// back as it was, and is not a recall. Either leaves the caret at the
+    /// draft's end so another Down continues the walk.
     pub(super) fn history_next(&mut self, key: DraftKey) -> Vec<BoundAttachment> {
         let width = self.carets.layout_width(&key);
         self.edit_keeping_column(key, |draft, caret| {
+            let had_selection = caret.selected_range(draft).is_some();
             caret.selection_anchor = None;
             if caret.move_vertical(draft, width, RowDirection::Next) {
+                return Vec::new();
+            }
+            let end = draft.text().len();
+            if caret.cursor < end {
+                caret.cursor = end;
+                caret.prefer_previous_row = false;
+                caret.preferred_display_column = None;
+                return Vec::new();
+            }
+            if had_selection {
+                caret.prefer_previous_row = false;
+                caret.preferred_display_column = None;
                 return Vec::new();
             }
             draft.recall_next().unwrap_or_default()
