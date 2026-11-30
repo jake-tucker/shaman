@@ -127,17 +127,29 @@ impl<'a> Opening<'a> {
                 output,
                 output_truncated,
                 ..
-            }
-            | Activity::ToolCall {
-                status,
-                output,
-                output_truncated,
-                ..
             } if !output.is_empty() || *output_truncated => Some(if ShownRead::reads(activity) {
                 at_once
             } else {
                 output_disclosure(*status, step)
             }),
+            Activity::ToolCall {
+                status,
+                output,
+                output_truncated,
+                omitted_parts,
+                pictures,
+                ..
+            } if !output.is_empty()
+                || *output_truncated
+                || *omitted_parts > 0
+                || !pictures.is_empty() =>
+            {
+                Some(if ShownRead::reads(activity) {
+                    at_once
+                } else {
+                    output_disclosure(*status, step)
+                })
+            }
             Activity::FileChange { .. } if activity_can_open_diff(activity) => Some(at_once),
             Activity::Approval { .. } => Some(at_once),
             _ => None,
@@ -698,5 +710,68 @@ mod tests {
             "Stopped editing"
         );
         assert_eq!(Opening::of(&with_diff, FoldStep::Peek), Opening::Shut);
+    }
+
+    #[test]
+    fn a_tool_call_with_pictures_or_omitted_parts_opens_even_with_empty_output() {
+        use shaman_protocol::{
+            AttachmentDescriptor, AttachmentId, AttachmentKind, PictureNotKept, PictureOutcome,
+        };
+
+        let empty_tool = |omitted_parts, pictures| Activity::ToolCall {
+            id: ActivityId::new(),
+            turn_id: TurnId::new(),
+            status: ActivityStatus::Completed,
+            name: "screenshot".to_owned(),
+            server: None,
+            input: String::new(),
+            input_truncated: false,
+            output: String::new(),
+            output_truncated: false,
+            omitted_parts,
+            pictures,
+            read: None,
+        };
+
+        let plain = empty_tool(0, Vec::new());
+        assert_eq!(Opening::disclosure(&plain, FoldStep::Folded), None);
+
+        let with_kept = empty_tool(
+            1,
+            vec![PictureOutcome::kept(AttachmentDescriptor {
+                id: AttachmentId::new("shot-1"),
+                kind: AttachmentKind::Image {
+                    width: 640,
+                    height: 480,
+                },
+                mime_type: "image/png".to_owned(),
+                byte_length: 1024,
+            })],
+        );
+        assert_eq!(
+            Opening::disclosure(&with_kept, FoldStep::Folded),
+            Some(FoldDisclosure::Staged(FoldStep::Folded))
+        );
+        assert_eq!(Opening::of(&with_kept, FoldStep::Folded), Opening::Shut);
+        assert!(matches!(
+            Opening::of(&with_kept, FoldStep::Peek),
+            Opening::Output(Output {
+                output: "",
+                truncated: false,
+                ..
+            })
+        ));
+
+        let with_not_kept = empty_tool(1, vec![PictureOutcome::not_kept(PictureNotKept::TooLarge)]);
+        assert_eq!(
+            Opening::disclosure(&with_not_kept, FoldStep::Folded),
+            Some(FoldDisclosure::Staged(FoldStep::Folded))
+        );
+
+        let legacy_omitted = empty_tool(2, Vec::new());
+        assert_eq!(
+            Opening::disclosure(&legacy_omitted, FoldStep::Folded),
+            Some(FoldDisclosure::Staged(FoldStep::Folded))
+        );
     }
 }

@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use shaman_protocol::{
     Activity, ActivityId, AttachmentDescriptor, AttachmentId, AttachmentKind, Message, MessageId,
-    MessagePicture, MessageRole, PictureNaming, PictureNotKept, SessionSnapshot, TranscriptItem,
+    MessagePicture, MessageRole, PictureNaming, PictureNotKept, PictureOutcome, SessionSnapshot,
+    TranscriptItem,
 };
 
 /// Largest picture side (in pixels) that Rune accepts before refusing an image
@@ -88,6 +89,63 @@ pub const fn not_kept_words(reason: Option<PictureNotKept>) -> &'static str {
         Some(PictureNotKept::Unreadable) => "Could not be read",
         Some(PictureNotKept::TooMany) => "Too many pictures in one message",
         Some(PictureNotKept::Unknown) | None => "Could not be shown",
+    }
+}
+
+/// Formats one grouped line for `count` Tool Call pictures not kept for
+/// `reason` (spec E9, e.g. `"3 pictures not shown: too many for one tool call"`).
+pub fn tool_call_not_kept_line(reason: Option<PictureNotKept>, count: usize) -> String {
+    let reason_words = match reason {
+        Some(PictureNotKept::NoFile) => "file not found",
+        Some(PictureNotKept::NotAnImage) => "not a PNG, JPEG, GIF or WebP picture",
+        Some(PictureNotKept::TooLarge) => "too large to show",
+        Some(PictureNotKept::Unreadable) => "could not be read",
+        Some(PictureNotKept::TooMany) => "too many for one tool call",
+        Some(PictureNotKept::Unknown) | None => "could not be shown",
+    };
+    match count {
+        1 => format!("1 picture not shown: {reason_words}"),
+        n => format!("{n} pictures not shown: {reason_words}"),
+    }
+}
+
+/// Groups every not-kept entry in a Tool Call's `pictures` by reason in
+/// first-seen order, returning one reader-facing line per distinct reason.
+pub fn tool_call_not_kept_lines(pictures: &[PictureOutcome]) -> Vec<String> {
+    let mut groups: Vec<(PictureNotKept, usize)> = Vec::new();
+    for outcome in pictures {
+        if outcome.kept_picture().is_some() {
+            continue;
+        }
+        let reason = outcome.reason_not_kept().unwrap_or(PictureNotKept::Unknown);
+        if let Some((_, count)) = groups.iter_mut().find(|(existing, _)| *existing == reason) {
+            *count += 1;
+        } else {
+            groups.push((reason, 1));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, count)| tool_call_not_kept_line(Some(reason), count))
+        .collect()
+}
+
+/// Counts non-text parts of a Tool Call's result that have no entry in
+/// `pictures` (spec E9 / ADR-0088).
+///
+/// A Tool Call from before Tool Call pictures, or from an older Remote, carries
+/// an empty `pictures` list and reads by `omitted_parts` unchanged.
+pub fn unentered_omitted_parts(omitted_parts: u32, pictures: &[PictureOutcome]) -> u32 {
+    let entered = u32::try_from(pictures.len()).unwrap_or(u32::MAX);
+    omitted_parts.saturating_sub(entered)
+}
+
+/// What an opened Tool Call says of the non-text parts in its result that were
+/// not shown and have no Picture entry of their own.
+pub fn omitted_parts_note(count: u32) -> String {
+    match count {
+        1 => "1 non-text part not shown".to_owned(),
+        count => format!("{count} non-text parts not shown"),
     }
 }
 
@@ -542,9 +600,7 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shaman_protocol::{
-        ActivityStatus, AttachmentBinding, MessageStatus, PictureOutcome, TurnId,
-    };
+    use shaman_protocol::{ActivityStatus, AttachmentBinding, MessageStatus, TurnId};
 
     fn descriptor(id: &str, width: u32, height: u32) -> AttachmentDescriptor {
         AttachmentDescriptor {
@@ -929,5 +985,84 @@ mod tests {
         assert!(cache.contains(&b));
         assert!(cache.contains(&c));
         assert_eq!(cache.total_bytes(), 10);
+    }
+
+    #[test]
+    fn tool_call_not_kept_lines_group_by_reason_in_first_seen_order_and_handle_singular_plural() {
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::NoFile), 1),
+            "1 picture not shown: file not found"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::NotAnImage), 2),
+            "2 pictures not shown: not a PNG, JPEG, GIF or WebP picture"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::TooLarge), 1),
+            "1 picture not shown: too large to show"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::Unreadable), 2),
+            "2 pictures not shown: could not be read"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::TooMany), 3),
+            "3 pictures not shown: too many for one tool call"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(Some(PictureNotKept::Unknown), 1),
+            "1 picture not shown: could not be shown"
+        );
+        assert_eq!(
+            tool_call_not_kept_line(None, 2),
+            "2 pictures not shown: could not be shown"
+        );
+
+        let outcomes = vec![
+            PictureOutcome::kept(descriptor("kept-1", 100, 100)),
+            PictureOutcome::not_kept(PictureNotKept::TooLarge),
+            PictureOutcome::not_kept(PictureNotKept::TooMany),
+            PictureOutcome::not_kept(PictureNotKept::TooMany),
+            PictureOutcome::not_kept(PictureNotKept::Unknown),
+            PictureOutcome::not_kept(PictureNotKept::TooMany),
+            PictureOutcome::default(),
+        ];
+        assert_eq!(
+            tool_call_not_kept_lines(&outcomes),
+            vec![
+                "1 picture not shown: too large to show",
+                "3 pictures not shown: too many for one tool call",
+                "2 pictures not shown: could not be shown",
+            ]
+        );
+    }
+
+    #[test]
+    fn unentered_omitted_parts_subtracts_entries_and_preserves_legacy_counts() {
+        let kept = PictureOutcome::kept(descriptor("k", 200, 100));
+        let dropped = PictureOutcome::not_kept(PictureNotKept::TooMany);
+
+        // Legacy Tool Call (empty pictures): keeps full count.
+        assert_eq!(unentered_omitted_parts(3, &[]), 3);
+        assert_eq!(omitted_parts_note(1), "1 non-text part not shown");
+        assert_eq!(omitted_parts_note(3), "3 non-text parts not shown");
+
+        // Every omitted part accounted for by pictures entries.
+        assert_eq!(
+            unentered_omitted_parts(2, &[kept.clone(), dropped.clone()]),
+            0
+        );
+
+        // Mix of pictures entries + non-image parts (e.g., PDF).
+        assert_eq!(unentered_omitted_parts(4, &[kept, dropped]), 2);
+
+        // Defensive saturation if entries exceed omitted_parts.
+        assert_eq!(
+            unentered_omitted_parts(
+                1,
+                &vec![PictureOutcome::not_kept(PictureNotKept::TooLarge); 3]
+            ),
+            0
+        );
     }
 }
