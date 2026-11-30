@@ -1193,11 +1193,15 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         None => config,
     };
     let serving_data_dir = config.data_dir().to_path_buf();
+    // The Serving Server lists `.` from the test's own directory, which is the
+    // developer's checkout, so it holds Reclaim off rather than take that
+    // Repository's clean Worktrees for orphans of its own.
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         checkout_observation_interval: Duration::from_millis(15),
         ..ServerTimings::default()
-    };
+    }
+    .without_scheduled_worktree_reclaim();
     let serving = match (runtime, source_control) {
         (Some(runtime), Some(adapter)) => {
             server::spawn_with_source_control(config, vec![runtime], timings, adapter).await

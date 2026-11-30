@@ -144,6 +144,7 @@ impl ServingServer {
             invite_ttl: invite_ttl.unwrap_or(defaults.invite_ttl),
             ..defaults
         }
+        .without_scheduled_worktree_reclaim()
         .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25));
         let provider = Arc::new(TestProvider {
             offers_a_model,
@@ -537,7 +538,8 @@ impl ServingServer {
             shutdown_grace: Duration::from_millis(5),
             pairing_protocol: protocol,
             ..ServerTimings::default()
-        };
+        }
+        .without_scheduled_worktree_reclaim();
         let server =
             server::spawn_with_provider_and_timings(config.clone(), provider.clone(), timings)
                 .await

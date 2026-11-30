@@ -122,7 +122,8 @@ impl TestServer {
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()
-        };
+        }
+        .without_scheduled_worktree_reclaim();
         let server = server::spawn_with_provider_and_timings(config, provider.clone(), timings)
             .await
             .expect("spawn the Server");

@@ -289,7 +289,7 @@ fn serve(arguments: &[String]) -> ExitCode {
     if let Some(store) = flags.get("--identity-store") {
         config = config.with_identity_store(store.parse::<IdentityStoreChoice>().expect("a store"));
     }
-    let mut timings = ServerTimings::default();
+    let mut timings = ServerTimings::default().without_scheduled_worktree_reclaim();
     if let Some(handoff) = flags.get("--election-handoff-ms") {
         timings.election_handoff = Duration::from_millis(handoff.parse().expect("milliseconds"));
     }
@@ -610,7 +610,7 @@ fn attaches_to_a_server_of_its_own_build_without_replacing_it() {
         .block_on(server::spawn_with_provider_and_timings(
             channel.server_config(),
             Arc::new(Inert),
-            ServerTimings::default(),
+            ServerTimings::default().without_scheduled_worktree_reclaim(),
         ))
         .expect("a Server in this process");
     let running = server.descriptor().identity.instance_id;

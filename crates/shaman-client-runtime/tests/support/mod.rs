@@ -185,7 +185,8 @@ async fn spawn(
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         ..ServerTimings::default()
-    };
+    }
+    .without_scheduled_worktree_reclaim();
     server::spawn_with_provider_and_timings(config, provider, timings)
         .await
         .expect("spawn the Server")

@@ -788,6 +788,17 @@ impl ServerTimings {
         self.worktree_reclaim_startup_delay = delay;
         self
     }
+    /// Holds the scheduled Worktree Reclaim off for longer than any test
+    /// runs, so a Server in a test's process never reclaims a Worktree on
+    /// its own schedule. It knows none of the Sessions working in the
+    /// Worktrees of a Repository it comes to know, and would take every
+    /// clean one Shaman made there for an orphan: a test that is not about
+    /// Reclaim holds it off, in case its Server comes to know a Repository
+    /// of the developer's own. A Session deleted or Moved still has its own
+    /// Repository's orphans checked at once.
+    pub fn without_scheduled_worktree_reclaim(self) -> Self {
+        self.with_worktree_reclaim_startup_delay(Duration::from_secs(365 * 24 * 60 * 60))
+    }
     pub fn with_worktree_reclaim_interval(mut self, interval: Duration) -> Self {
         self.worktree_reclaim_interval = interval;
         self
