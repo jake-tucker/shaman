@@ -57,6 +57,7 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
 };
+use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::pictures::{PictureSource, attachment_name};
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::status::{StatusRole, WorkStanding};
@@ -361,9 +362,16 @@ fn transcript(
                     let pictures_rev = window
                         .row_has_pictures(at)
                         .then(|| window.pictures.revision());
+                    let catalog_revision = window.model.model_picker().catalog_revision();
                     memo(
                         key.clone(),
-                        (row.revision, version, subagent_interventions, pictures_rev),
+                        (
+                            row.revision,
+                            version,
+                            subagent_interventions,
+                            pictures_rev,
+                            catalog_revision,
+                        ),
                         build,
                     )
                 }
@@ -393,8 +401,15 @@ fn transcript(
         .child(rows);
     if let Some(indicator) = window.model.working_indicator() {
         let show_subagents = window.model.has_working_subagents_for_picker();
+        let model_name = indicator.model.as_ref().map(|(provider, model)| {
+            window
+                .model
+                .model_picker()
+                .actual_model_display_name(provider, model)
+        });
         column = column.child(working_indicator_row(
             &indicator,
+            model_name,
             window.session_clock.now(),
             None,
             show_subagents,
@@ -415,11 +430,12 @@ pub(crate) fn working_indicator(
     interrupting: Option<String>,
     k: &Kit,
 ) -> El {
-    working_indicator_row(indicator, now, interrupting, false, k)
+    working_indicator_row(indicator, None, now, interrupting, false, k)
 }
 
 fn working_indicator_row(
     indicator: &WorkingIndicator,
+    model_name: Option<String>,
     now: SessionTimestamp,
     interrupting: Option<String>,
     show_subagents: bool,
@@ -432,8 +448,9 @@ fn working_indicator_row(
     if !stilled && let Some(watching) = &indicator.watching {
         said.push(watching.clone());
     }
-    // Named by its id until the window reads the catalog, which comes with the Model Picker (E7).
-    if let Some(model) = indicator.working_model() {
+    if let Some(model_name) = model_name {
+        said.push(model_name);
+    } else if let Some(model) = indicator.working_model() {
         said.push(model_named(model).to_owned());
     }
     if let Some(since) = indicator.since {
@@ -646,7 +663,27 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
             ))
         }
         TranscriptUnit::Message(message, _) => {
-            unit_el.child(crate::pictures::markdown::agent_message_view(
+            let picker = window.model.model_picker();
+            let heading = (!message.content.is_empty() || message.truncated)
+                .then_some(message.model.as_ref())
+                .flatten()
+                .and_then(|attribution| {
+                    let selected =
+                        picker.model_display_name(&attribution.provider, &attribution.selected);
+                    let actual = picker
+                        .actual_model_display_name(&attribution.provider, &attribution.actual);
+                    (selected != actual).then(|| format!("{selected} · {actual}"))
+                });
+            let mut body = unit_el.gap(4.0);
+            if let Some(heading) = heading {
+                body = body.child(
+                    text(heading)
+                        .key(format!("{key}-model"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
+            }
+            body.child(crate::pictures::markdown::agent_message_view(
                 key,
                 message,
                 drawing.origin.clone(),
@@ -960,7 +997,11 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
             Some(standing) => mark(standing, k).1,
         },
     };
-    let what = activity_line(activity, &drawing.workspace);
+    let what = activity_line_named(
+        activity,
+        &drawing.workspace,
+        Some(window.model.model_picker()),
+    );
     // An Activity of a kind this build does not know says what kind it was sent as in its line, which is all it says.
     let mut spoken = Vec::new();
     if !matches!(activity, Activity::Unknown { .. }) {
@@ -1502,6 +1543,19 @@ fn status_word(status: ActivityStatus) -> Option<&'static str> {
 /// a work Group's marker names its running member ([`MemberSummary`]), a Reasoning block by its header, one of a kind
 /// this build does not know by the kind it was sent as, and the rest by their own words.
 pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) -> String {
+    activity_line_named(activity, workspace, None)
+}
+
+fn activity_line_named(
+    activity: &Activity,
+    workspace: &std::path::Path,
+    picker: Option<&ModelPicker>,
+) -> String {
+    let provider_name = |provider: &shaman_protocol::ProviderId| {
+        picker
+            .map(|picker| picker.provider_display_name(provider).to_owned())
+            .unwrap_or_else(|| provider.to_string())
+    };
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     match activity {
         Activity::Command { .. } | Activity::ToolCall { .. } | Activity::FileChange { .. } => {
@@ -1512,6 +1566,18 @@ pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) ->
         }
         Activity::Status { text, .. } | Activity::Error { text, .. } => first(text),
         Activity::Approval { .. } => crate::approval::transcript_row_text(activity, workspace),
+        Activity::Reroute { reroute, .. } => reroute.sentence(provider_name, |model| {
+            picker
+                .map(|picker| picker.actual_model_display_name(&reroute.provider, model))
+                .unwrap_or_else(|| model_named(model).to_owned())
+        }),
+        Activity::Route { decision, .. } => {
+            let sentence = decision.sentence(provider_name);
+            match decision.detail() {
+                Some(detail) if !detail.is_empty() => format!("{sentence} · {}", first(detail)),
+                _ => sentence,
+            }
+        }
         Activity::Subagent {
             name,
             description,

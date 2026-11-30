@@ -1038,3 +1038,219 @@ pub(crate) fn subagent_tree(
         event: shaman_client_model::events::SubagentTreeEvent::Snapshot(snapshot),
     });
 }
+
+/// A rich fixture `ModelCatalog` covering Claude (Fresh, with warning box, info advisory, token prices, limits,
+/// reasoning effort, and speed toggle), Codex (Unavailable with reason and fix), and Copilot (Fresh Auto model
+/// with Routing Tier).
+pub(crate) fn sample_model_catalog() -> shaman_protocol::ModelCatalog {
+    use shaman_protocol::{
+        ModelAdvisory, ModelAdvisorySeverity, ModelCatalog, ModelDescriptor, ModelDetails, ModelId,
+        ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
+        ModelOptionKind, ModelOptionRole, ModelPrice, ModelPriceCategory, ModelPriceTier,
+        ModelPrices, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
+        ProviderUnavailability,
+    };
+
+    let reasoning = |default: &str| ModelOptionDescriptor {
+        id: ModelOptionId::new("reasoning_effort"),
+        label: "Reasoning effort".to_owned(),
+        description: Some("How much reasoning to spend".to_owned()),
+        role: ModelOptionRole::ReasoningEffort,
+        kind: ModelOptionKind::Select {
+            choices: vec![
+                ModelOptionChoice {
+                    id: ModelOptionChoiceId::new("low"),
+                    label: "Low".to_owned(),
+                    description: None,
+                    availability: ModelAvailability::Available,
+                },
+                ModelOptionChoice {
+                    id: ModelOptionChoiceId::new("medium"),
+                    label: "Medium".to_owned(),
+                    description: None,
+                    availability: ModelAvailability::Available,
+                },
+                ModelOptionChoice {
+                    id: ModelOptionChoiceId::new("high"),
+                    label: "High".to_owned(),
+                    description: None,
+                    availability: ModelAvailability::Available,
+                },
+            ],
+            default: ModelOptionChoiceId::new(default),
+        },
+    };
+
+    let sonnet = ModelDescriptor {
+        provider: ProviderId::new("claude"),
+        id: ModelId::new("claude-sonnet-4-6"),
+        display_name: "Sonnet 4.6".to_owned(),
+        description: "Fast everyday coding model".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![
+            reasoning("medium"),
+            ModelOptionDescriptor {
+                id: ModelOptionId::new("fast"),
+                label: "Speed".to_owned(),
+                description: None,
+                role: ModelOptionRole::Speed,
+                kind: ModelOptionKind::Toggle { default: false },
+            },
+        ],
+        details: ModelDetails {
+            price_category: Some(ModelPriceCategory::Medium),
+            context_window_tokens: Some(200_000),
+            output_limit_tokens: Some(64_000),
+            accepts_images: Some(true),
+            prices: Some(ModelPrices {
+                unit: "USD".to_owned(),
+                per_tokens: 1_000_000,
+                tiers: vec![ModelPriceTier {
+                    label: "Standard".to_owned(),
+                    max_prompt_tokens: Some(200_000),
+                    input: ModelPrice::from_units(3.0),
+                    output: ModelPrice::from_units(15.0),
+                    cache_read: ModelPrice::from_units(0.3),
+                    cache_write: ModelPrice::from_units(3.75),
+                    cache_write_1h: None,
+                }],
+            }),
+            advisories: vec![
+                ModelAdvisory {
+                    severity: ModelAdvisorySeverity::Warning,
+                    title: Some("Data retention".to_owned()),
+                    text: "Prompts may be retained per [policy](https://example.test/policy)."
+                        .to_owned(),
+                },
+                ModelAdvisory {
+                    severity: ModelAdvisorySeverity::Info,
+                    title: Some("Extended thinking".to_owned()),
+                    text: "Balances speed with step-by-step reasoning.".to_owned(),
+                },
+            ],
+            resolved_model: None,
+        },
+    };
+
+    let opus = ModelDescriptor {
+        provider: ProviderId::new("claude"),
+        id: ModelId::new("claude-opus-4-6"),
+        display_name: "Opus 4.6".to_owned(),
+        description: "Deepest reasoning model for complex edits".to_owned(),
+        is_default: false,
+        availability: ModelAvailability::Available,
+        options: vec![reasoning("high")],
+        details: ModelDetails {
+            price_category: Some(ModelPriceCategory::VeryHigh),
+            context_window_tokens: Some(1_000_000),
+            output_limit_tokens: Some(128_000),
+            accepts_images: Some(true),
+            prices: Some(ModelPrices {
+                unit: "USD".to_owned(),
+                per_tokens: 1_000_000,
+                tiers: vec![ModelPriceTier {
+                    label: "Standard".to_owned(),
+                    max_prompt_tokens: Some(200_000),
+                    input: ModelPrice::from_units(15.0),
+                    output: ModelPrice::from_units(75.0),
+                    cache_read: ModelPrice::from_units(1.5),
+                    cache_write: ModelPrice::from_units(18.75),
+                    cache_write_1h: None,
+                }],
+            }),
+            advisories: Vec::new(),
+            resolved_model: None,
+        },
+    };
+
+    let codex_model = ModelDescriptor {
+        provider: ProviderId::new("codex"),
+        id: ModelId::new("gpt-5.4"),
+        display_name: "GPT-5.4".to_owned(),
+        description: "Codex flagship coding model".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![reasoning("medium")],
+        details: ModelDetails {
+            price_category: Some(ModelPriceCategory::High),
+            context_window_tokens: Some(400_000),
+            output_limit_tokens: Some(128_000),
+            accepts_images: Some(false),
+            prices: None,
+            advisories: Vec::new(),
+            resolved_model: None,
+        },
+    };
+
+    let copilot_auto = ModelDescriptor {
+        provider: ProviderId::new("copilot"),
+        id: ModelId::new("auto"),
+        display_name: "Auto".to_owned(),
+        description: "Routes each turn across models".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![ModelOptionDescriptor {
+            id: ModelOptionId::new("routing_tier"),
+            label: "Routing tier".to_owned(),
+            description: Some("How Copilot weighs capability against cost".to_owned()),
+            role: ModelOptionRole::RoutingTier,
+            kind: ModelOptionKind::Select {
+                choices: vec![
+                    ModelOptionChoice {
+                        id: ModelOptionChoiceId::new("standard"),
+                        label: "Standard".to_owned(),
+                        description: None,
+                        availability: ModelAvailability::Available,
+                    },
+                    ModelOptionChoice {
+                        id: ModelOptionChoiceId::new("hydrafusion"),
+                        label: "High".to_owned(),
+                        description: None,
+                        availability: ModelAvailability::Available,
+                    },
+                ],
+                default: ModelOptionChoiceId::new("standard"),
+            },
+        }],
+        details: ModelDetails {
+            price_category: Some(ModelPriceCategory::Low),
+            context_window_tokens: Some(128_000),
+            output_limit_tokens: Some(32_000),
+            accepts_images: Some(true),
+            prices: None,
+            advisories: Vec::new(),
+            resolved_model: None,
+        },
+    };
+
+    ModelCatalog {
+        providers: vec![
+            ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![sonnet, opus],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+            },
+            ProviderModelCatalog {
+                provider: ProviderId::new("codex"),
+                display_name: "Codex".to_owned(),
+                models: vec![codex_model],
+                status: ProviderCatalogStatus::Unavailable {
+                    reason: ProviderUnavailability::NotSignedIn,
+                    message: "Not signed in to Codex".to_owned(),
+                    fix: "Run `codex login` in a terminal.".to_owned(),
+                },
+                approval_posture: None,
+            },
+            ProviderModelCatalog {
+                provider: ProviderId::new("copilot"),
+                display_name: "Copilot".to_owned(),
+                models: vec![copilot_auto],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+            },
+        ],
+    }
+}

@@ -994,6 +994,38 @@ pub(crate) const SCENES: &[Scene] = &[
     ("pictures-viewer", |w| {
         pose_pictures_viewer(w);
     }),
+    // The unified Model Picker open over an open Session: Claude Models on the left, catalog entry with warning box,
+    // prices, limits, Model Options and Approval Posture rows on the right.
+    ("model-picker", |w| {
+        pose_model_picker_session(w, false, false);
+    }),
+    // The Model Picker open on the Landing: every enabled Provider listed, including an unavailable Provider with its
+    // reason, fix, retry row, and disabled Models.
+    ("model-picker-landing", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let catalog = fixtures::sample_model_catalog();
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, catalog);
+        w.open_model_picker();
+    }),
+    // The Model Picker in a window too narrow for two columns: stacked single-column layout.
+    ("model-picker-narrow", |w| {
+        pose_model_picker_session(w, true, false);
+    }),
+    // The Model Picker with a catalog still loading (nothing cached yet).
+    ("model-picker-loading", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        w.open_model_picker();
+    }),
+    // The Model Picker on a Session whose Approval Posture carries a value this build does not know.
+    ("model-picker-unknown-posture", |w| {
+        pose_model_picker_session(w, false, true);
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
@@ -2194,6 +2226,47 @@ fn pose_pictures_viewer(window: &mut Window) {
             occurrence: 0,
         },
     });
+}
+
+/// Poses an open Claude Session with the Model Picker standing over it, optionally in narrow single-column mode or
+/// carrying an unknown Approval Posture.
+fn pose_model_picker_session(window: &mut Window, narrow: bool, unknown_posture: bool) {
+    use shaman_protocol::{
+        ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, ModelId, ProviderId,
+        SessionApprovalPosture,
+    };
+
+    attached(window, Platform::current());
+    let catalog = fixtures::sample_model_catalog();
+    let sonnet = catalog
+        .model(
+            &ProviderId::new("claude"),
+            &ModelId::new("claude-sonnet-4-6"),
+        )
+        .expect("fixture sonnet")
+        .default_agent_selection();
+    window
+        .model
+        .model_picker_mut()
+        .adopt_catalog(Outlook::Local, catalog);
+    let open = listed(window);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    snapshot.session.agent_selection = Some(sonnet);
+    snapshot.session.approval_posture = Some(SessionApprovalPosture {
+        value: ApprovalPosture::Claude {
+            permission_mode: if unknown_posture {
+                ClaudePermissionMode::Unknown
+            } else {
+                ClaudePermissionMode::Default
+            },
+        },
+        pinned: unknown_posture,
+        application: ApprovalPostureApplication::Applied,
+    });
+    fixtures::settled_conversation(&mut snapshot, 1);
+    fixtures::open(window, snapshot);
+    window.narrow_picker_preview = narrow;
+    window.open_model_picker();
 }
 
 /// The scene named `name`.

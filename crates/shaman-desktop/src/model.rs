@@ -29,9 +29,15 @@ use std::time::Instant;
 
 use rune::Tx;
 use shaman_client_model::{
-    commands::SemanticCommandId,
+    client::CommandAvailability,
+    commands::{
+        SemanticCommandId, slash_command_invocation, slash_text_invocation,
+        tui_command_unavailable_message, unknown_slash_command,
+    },
     draft::DraftKey,
-    entrance::{Applied, ClientEvent, ReaderAct, SemanticSessionCommand},
+    entrance::{
+        Applied, ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
+    },
     events::ManagedEvent,
     keys::Moment,
     landing::ResolvedCheckout,
@@ -394,6 +400,33 @@ impl Window {
             RuntimeEvent::CheckoutRemoval { request_id, result } => {
                 return self.take_checkout_removal(request_id, result.map(|outcome| *outcome));
             }
+            RuntimeEvent::ModelsListed { request, catalog } => {
+                let current = self.model.agent_selection().cloned();
+                self.model
+                    .model_picker_mut()
+                    .load(&request, catalog, current.as_ref());
+                return Vec::new();
+            }
+            RuntimeEvent::ModelsRefreshed { request, catalog } => {
+                let current = self.model.agent_selection().cloned();
+                let picker = self.model.model_picker_mut();
+                picker.load(&request, catalog, current.as_ref());
+                picker.finish(&request);
+                return Vec::new();
+            }
+            RuntimeEvent::ModelListingFailed { request, error } => {
+                self.model.model_picker_mut().fail(&request, &error);
+                return Vec::new();
+            }
+            RuntimeEvent::ApprovalPostureUpdated { session } => {
+                self.model.note_posture_update_succeeded(&session);
+                return Vec::new();
+            }
+            RuntimeEvent::ApprovalPostureUpdateFailed { session, error } => {
+                self.model.note_posture_update_failed(session);
+                self.model.say(error);
+                return Vec::new();
+            }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -734,9 +767,11 @@ impl Window {
 
     /// Closes open pickers as the Outlook turns to another Server whose Workspaces and Worktrees differ.
     fn close_pickers_for_outlook_turn(&mut self) {
+        self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
+        self.pickers.model_search.focused = false;
         self.pickers.workspace_menu = None;
     }
 
@@ -1099,6 +1134,80 @@ impl Window {
         let mut asks = owed::owed(applied);
         self.collect_visible_picture_asks(&mut asks);
         self.reply(asks);
+    }
+
+    /// Sends the draft in view as a Prompt, or executes a Slash Command (such as `/models`, `/options`, `/posture`,
+    /// `/compact`, or a TUI-only command answered on the composer line), as Return or Alt+Return asks.
+    pub(crate) fn submit_tx(&mut self, delivery: PromptDelivery, tx: &mut Tx) {
+        let key = self.model.draft_in_view();
+        let written = self.model.drafts().text(&key).to_owned();
+        if let Some(command) = slash_command_invocation(&written) {
+            if let Some(tui_message) = tui_command_unavailable_message(command) {
+                self.model.say(tui_message);
+                return;
+            }
+            // `/models`, `/options` and `/posture` all open the one Model Picker on desktop.
+            let target = match command {
+                SemanticCommandId::ModelOptions | SemanticCommandId::ApprovalPostureOpen => {
+                    SemanticCommandId::ModelList
+                }
+                other => other,
+            };
+            // Check unreachable Remote before availability so a command submitted inside the 1-second grace ends
+            // grace and reveals the standing unreachable line immediately.
+            if self.refuse_command_if_unreachable(target) {
+                self.show_draft();
+                return;
+            }
+            let ctx = self.availability_context();
+            if let CommandAvailability::Unavailable(reason) =
+                self.model.command_availability(target, &ctx)
+            {
+                self.model.say(reason);
+                return;
+            }
+            if target == SemanticCommandId::ModelList
+                && self.model.open().route().is_none()
+                && self.model.provisional().is_some()
+            {
+                self.model
+                    .say("Wait for the session to open before choosing a model".to_owned());
+                return;
+            }
+            let ran = if let Some((SemanticCommandId::SessionCompact, instructions)) =
+                slash_text_invocation(&written)
+            {
+                let context = CommandContext {
+                    compaction_refusal: ctx.compaction_refusal,
+                    provider_name: ctx.provider_name.map(str::to_owned),
+                    in_sidekick_workspace: ctx.in_sidekick_workspace,
+                };
+                self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
+                    SemanticSessionCommand {
+                        id: SemanticCommandId::SessionCompact,
+                        subject: instructions.map_or(CommandSubject::View, CommandSubject::Text),
+                        context,
+                    },
+                )));
+                true
+            } else {
+                self.run_command(target, tx)
+            };
+            if ran {
+                self.model.drafts_mut().draft_mut(key.clone()).clear();
+                if self.model.draft_in_view() == key {
+                    self.hand_draft_over(crate::composer::Caret::End);
+                }
+            }
+            // Never fall through to `self.submit(delivery)` for a matched known slash command: an unbuilt command
+            // (such as `/settings`, `/rename ...`, or `/move ...`) must never be sent on as a literal user Prompt.
+            return;
+        }
+        if let Some(name) = unknown_slash_command(&written) {
+            self.model.say(format!("Unknown command /{name}"));
+            return;
+        }
+        self.submit(delivery);
     }
 
     /// Sends the draft in view as a Prompt, as Return or Alt+Return asks: to the Session in view, delivered as

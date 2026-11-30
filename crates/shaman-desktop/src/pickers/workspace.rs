@@ -14,7 +14,10 @@ use shaman_client_model::workspace_picker::{
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
 
-use super::{DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog, list_step, sync_edit};
+use super::{
+    DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog,
+    list_step, sync_edit,
+};
 use crate::chords::{bare_chord, button_label_with_key, format_chord};
 use crate::icons;
 use crate::run::Ask;
@@ -142,6 +145,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 title: &title,
                 outlook,
                 banner,
+                max_width: DIALOG_WIDTH,
+                max_height: DIALOG_MAX_HEIGHT,
                 height: None,
                 dismiss_disabled: saving,
                 dismiss: Window::cancel_workspace_description,
@@ -441,6 +446,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             title: TITLE,
             outlook,
             banner,
+            max_width: DIALOG_WIDTH,
+            max_height: DIALOG_MAX_HEIGHT,
             height: Some(420.0),
             dismiss_disabled: false,
             dismiss: Window::close_pickers_and_focus_composer,

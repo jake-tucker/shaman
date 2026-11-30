@@ -32,16 +32,25 @@ use crate::run::Ask;
 use crate::window::Window;
 
 mod directory;
+pub(crate) mod model;
+#[cfg(test)]
+mod model_tests;
 #[cfg(test)]
 mod tests;
 mod workspace;
 mod worktree;
 
-/// How wide each picker dialog stands over the window, in points.
+/// How wide each E6 picker dialog stands over the window, in points.
 pub(crate) const DIALOG_WIDTH: f32 = 580.0;
 
-/// How tall a picker dialog may grow before its inner list scrolls, in points.
-const DIALOG_MAX_HEIGHT: f32 = 480.0;
+/// How tall an E6 picker dialog may grow before its inner list scrolls, in points.
+pub(super) const DIALOG_MAX_HEIGHT: f32 = 480.0;
+
+/// How wide the Model Picker dialog stands over the window at most, in points (spec E7).
+pub(crate) const MODEL_DIALOG_WIDTH: f32 = 900.0;
+
+/// How tall the Model Picker dialog may grow before its columns scroll, in points.
+pub(super) const MODEL_DIALOG_MAX_HEIGHT: f32 = 640.0;
 
 /// What the desktop window holds for its pickers beside the shared model's own state: the Rune text fields and the
 /// Workspace Picker row context menu.
@@ -50,6 +59,8 @@ pub(crate) struct Pickers {
     pub(crate) workspace_search: TextEdit,
     pub(crate) description_edit: TextEdit,
     pub(crate) browser_path: TextEdit,
+    pub(crate) model_search: TextEdit,
+    pub(crate) model_focus: model::ModelPickerFocus,
     pub(crate) workspace_menu: Option<WorkspaceRowMenu>,
 }
 
@@ -59,6 +70,8 @@ impl Default for Pickers {
             workspace_search: TextEdit::new(""),
             description_edit: TextEdit::new(""),
             browser_path: TextEdit::new(""),
+            model_search: TextEdit::new(""),
+            model_focus: model::ModelPickerFocus::default(),
             workspace_menu: None,
         }
     }
@@ -73,7 +86,9 @@ pub(crate) struct WorkspaceRowMenu {
 
 /// Draws whichever picker dialog is open, one at a time, into `layer`.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
-    if window.model.directory_browser().is_open() {
+    if window.model.model_picker().is_open() {
+        model::view(window, kit, layer);
+    } else if window.model.directory_browser().is_open() {
         directory::view(window, kit, layer);
     } else if window.model.worktree_picker().open {
         worktree::view(window, kit, layer);
@@ -82,13 +97,15 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
 }
 
-/// Parameters for the shared 580-point modal dialog frame drawn over a scrim.
+/// Parameters for the shared modal dialog frame drawn over a scrim.
 pub(super) struct DialogFrame<'a> {
     pub(super) prefix: &'static str,
     pub(super) platform: Platform,
     pub(super) title: &'a str,
     pub(super) outlook: Option<&'a str>,
     pub(super) banner: Option<El>,
+    pub(super) max_width: f32,
+    pub(super) max_height: f32,
     pub(super) height: Option<f32>,
     pub(super) dismiss_disabled: bool,
     pub(super) dismiss: fn(&mut Window),
@@ -168,8 +185,8 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
         .role("dialog")
         .label(frame.title.to_owned())
         .w_full()
-        .max_w(DIALOG_WIDTH)
-        .max_h(DIALOG_MAX_HEIGHT)
+        .max_w(frame.max_width)
+        .max_h(frame.max_height)
         .shrink()
         .min_h(0.0)
         .radius(radius)
@@ -250,16 +267,17 @@ pub(super) fn badge(label: &str, danger: bool, kit: &Kit) -> El {
 }
 
 impl Window {
-    /// Whether any picker dialog (Workspace Picker, Worktree Selector, or Directory Browser) is open.
+    /// Whether any picker dialog (Model Picker, Workspace Picker, Worktree Selector, or Directory Browser) is open.
     pub(crate) fn has_picker_open(&self) -> bool {
-        self.model.workspace_picker().is_open()
+        self.model.model_picker().is_open()
+            || self.model.workspace_picker().is_open()
             || self.model.worktree_picker().open
             || self.model.directory_browser().is_open()
     }
 
     /// Refuses an action bound for an Unreachable Remote, saying why on the composer line and revealing the standing
     /// unreachable line immediately if still inside its 1-second grace.
-    fn refuse_if_unreachable(&mut self) -> bool {
+    pub(super) fn refuse_if_unreachable(&mut self) -> bool {
         self.refuse_outlook_if_unreachable()
     }
 
@@ -351,6 +369,9 @@ impl Window {
     /// Closes every picker dialog and returns the keys to the composer.
     pub(crate) fn close_pickers_and_focus_composer(&mut self) {
         self.pickers.workspace_menu = None;
+        self.pickers.model_search.focused = false;
+        self.pickers.model_focus = model::ModelPickerFocus::Search;
+        self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
@@ -380,6 +401,7 @@ impl Window {
         self.leave_aside();
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
+        self.model.model_picker_mut().close();
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
         let mut asks = Vec::new();
@@ -412,6 +434,7 @@ impl Window {
         self.leave_aside();
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
+        self.model.model_picker_mut().close();
         self.model.worktree_picker_mut().close();
         match provenance {
             DirectoryBrowserProvenance::FromWorkspacePicker(_) => {
@@ -464,6 +487,7 @@ impl Window {
         self.sidebar.search.focused = false;
         self.composer.focused = false;
         self.pickers.workspace_menu = None;
+        self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
         self.model.directory_browser_mut().close();
         self.model

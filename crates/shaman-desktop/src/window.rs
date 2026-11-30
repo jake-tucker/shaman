@@ -55,6 +55,11 @@ pub(crate) struct Window {
     pub(crate) size: Size,
     /// The window's current laid-out viewport size `[width, height]` in points.
     pub(crate) viewport: [f32; 2],
+    /// The window's latest laid-out width, in points, read by responsive dialogs such as the Model Picker.
+    pub(crate) layout_width: f32,
+    /// Debug/test scene override forcing the Model Picker's narrow single-column layout at default snapshot size.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) narrow_picker_preview: bool,
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Sidebar and the Aside: both widths, which of them show, and which the window closed for want of room.
@@ -198,6 +203,9 @@ impl Window {
         Window {
             size: opening.size,
             viewport: [opening.size.width, opening.size.height],
+            layout_width: opening.size.width,
+            #[cfg(any(debug_assertions, test))]
+            narrow_picker_preview: false,
             platform: opening.platform,
             panes: opening.panes,
             opened_pinned: opening.pinned,
@@ -536,6 +544,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
             }
         }
         KeySurface::CommandPalette
+        | KeySurface::ModelPicker
         | KeySurface::DirectoryBrowser
         | KeySurface::WorktreePicker
         | KeySurface::WorkspacePicker
@@ -583,6 +592,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         // The panes give way to a window short of room as it is laid out.
         .on_layout(|window: &mut Window, rect| {
             window.viewport = [rect[2], rect[3]];
+            window.layout_width = rect[2];
             window.panes.fit(rect[2]);
         })
         // A command's chord, as the catalog declares it, wherever the keys are, the composer's field among them, which

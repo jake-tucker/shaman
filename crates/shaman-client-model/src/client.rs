@@ -268,6 +268,9 @@ impl ClientModel {
         if self.command_palette.is_open() {
             return KeySurface::CommandPalette;
         }
+        if self.model_picker.is_open() {
+            return KeySurface::ModelPicker;
+        }
         if self.directory_browser.is_open() {
             return KeySurface::DirectoryBrowser;
         }

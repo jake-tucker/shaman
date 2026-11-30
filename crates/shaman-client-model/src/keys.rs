@@ -62,6 +62,7 @@ pub enum FocusedSurface {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum KeySurface {
     CommandPalette,
+    ModelPicker,
     DirectoryBrowser,
     WorktreePicker,
     WorkspacePicker,
@@ -91,6 +92,7 @@ impl KeySurface {
         matches!(
             self,
             Self::CommandPalette
+                | Self::ModelPicker
                 | Self::DirectoryBrowser
                 | Self::WorktreePicker
                 | Self::WorkspacePicker

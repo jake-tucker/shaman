@@ -35,15 +35,20 @@
 use std::time::{Duration, Instant};
 
 use rune::{Chord, KeyPlatform};
-use rune::{El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, el, row, text, text_input};
+use rune::{
+    Cursor, El, Key, KeyEvent, LiveRegion, Mods, Tx, auto_grow, col, row, text, text_input,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface, Moment};
+use shaman_client_model::model_picker::{FROM_NEXT_TURN, PostureStatus};
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
 
 use crate::approval::{APPROVAL_WAY_BACK_KEY, way_back_label, way_back_text};
-use crate::chords::{ListStep, list_step};
+use crate::chords::{ListStep, command_label, list_step, tooltip_with_chord};
+use crate::icons;
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
 use crate::transcript::{COLUMN, viewport_key};
@@ -149,9 +154,10 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let foot = row()
         .key("composer-row")
         .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .center_y()
-        // The reading under the field (E7) stands before the button.
-        .child(el().grow(1.0))
+        .child(agent_reading(window, kit))
         .child(button(window, kit));
     let boxed = col()
         .key("composer-box")
@@ -256,6 +262,169 @@ fn line(window: &Window, kit: &Kit) -> El {
     region
 }
 
+/// The one reading under the composer's field (spec E7): the Provider's glyph, the Model and its Model Options,
+/// `"from the next turn"` when changed while a Turn works, then the Approval Posture in plain words and its
+/// application status (`"applying…"`, `"posture from the next turn"`, or `"posture not applied"` with `"Try again"`).
+/// Pressing it opens the Model Picker, except where disabled (Provisional Session, Subagent Session, or Unreachable
+/// Remote).
+fn agent_reading(window: &Window, kit: &Kit) -> El {
+    let c = &kit.c;
+    let reading = window.model.composer_agent_reading();
+    let selection_text = reading.selection_parts.join(" · ");
+
+    let mut spoken = vec![selection_text.clone()];
+    if reading.from_next_turn {
+        spoken.push(FROM_NEXT_TURN.to_owned());
+    }
+    if let Some(posture) = &reading.posture_words {
+        spoken.push(posture.clone());
+    }
+    if let Some(status) = reading.posture_status {
+        spoken.push(status.text().to_owned());
+    }
+
+    let mut inner = row()
+        .key("composer-agent-reading")
+        .role("button")
+        .label(spoken.join(", "))
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(6.0)
+        .py(3.0)
+        .radius(6.0)
+        .center_y();
+
+    if let Some(provider) = &reading.provider
+        && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
+    {
+        inner = inner.child(icons::glyph(
+            glyph,
+            13.0,
+            if reading.interactive {
+                c.text_muted
+            } else {
+                c.text_faint
+            },
+        ));
+    }
+
+    inner = inner.child(
+        text(selection_text)
+            .key("composer-agent-selection")
+            .font(kit.ty.small)
+            .color(if reading.interactive {
+                c.text_muted
+            } else {
+                c.text_faint
+            })
+            .truncate()
+            .min_w(0.0),
+    );
+
+    if reading.from_next_turn {
+        inner = inner
+            .child(
+                text("·")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(FROM_NEXT_TURN)
+                    .key("composer-agent-next-turn")
+                    .font(kit.ty.small)
+                    .color(c.warning.fg)
+                    .nowrap(),
+            );
+    }
+
+    if let Some(posture) = reading.posture_words {
+        inner = inner
+            .child(
+                text("·")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(posture)
+                    .key("composer-agent-posture")
+                    .font(kit.ty.small)
+                    .color(if reading.posture_unknown {
+                        c.warning.fg
+                    } else if reading.interactive {
+                        c.text_muted
+                    } else {
+                        c.text_faint
+                    })
+                    .nowrap(),
+            );
+    }
+
+    if let Some(status) = reading.posture_status {
+        let status_color = match status {
+            PostureStatus::Failed { .. } => c.danger.fg,
+            PostureStatus::Applying | PostureStatus::NextTurn => c.text_muted,
+        };
+        inner = inner
+            .child(
+                text("·")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(status.text())
+                    .key("composer-posture-status")
+                    .font(kit.ty.small)
+                    .color(status_color)
+                    .nowrap(),
+            );
+    }
+
+    let reading_el = if reading.interactive {
+        let button = kit
+            .interactive(inner)
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .on_press(Window::open_model_picker);
+        if let Some(chord) = command_label(window.platform, SemanticCommandId::ModelList) {
+            button.help(tooltip_with_chord("Choose model and posture", &chord))
+        } else {
+            button.help("Choose model and posture")
+        }
+    } else {
+        inner.aria_disabled(true)
+    };
+
+    let mut container = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(reading_el);
+
+    if matches!(
+        reading.posture_status,
+        Some(PostureStatus::Failed { can_retry: true })
+    ) && reading.interactive
+    {
+        container = container.child(
+            Button::new(crate::landing::TRY_AGAIN)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(Window::retry_approval_posture)
+                .build(kit)
+                .key("composer-posture-retry")
+                .preserve_focus_on_press(true),
+        );
+    }
+
+    container
+}
+
 /// The one button, as the model reads it: Stop with nothing typed where there is something to interrupt, reading
 /// "esc again" once Esc has armed it, the Provisional Session on its way among them; "Try again" with nothing typed
 /// where the Session the Landing's Prompt asked for was refused; otherwise what Return does, Steer where a Turn is at
@@ -292,10 +461,14 @@ fn button(window: &Window, kit: &Kit) -> El {
         }
         ComposerAct::Steer => Button::new(STEER)
             .variant(ButtonVariant::Contrast)
-            .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
+            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+                window.submit_tx(PromptDelivery::Steer, tx)
+            }),
         ComposerAct::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
-            .on_press(|window: &mut Window| window.submit(PromptDelivery::Steer)),
+            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+                window.submit_tx(PromptDelivery::Steer, tx)
+            }),
         // The interrupt is held for the Session a claim asked for: Stop, saying so in the model's words, with nothing
         // more to press.
         ComposerAct::Interrupting => {
@@ -361,9 +534,9 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if mods.shift || mods.ctrl || mods.cmd || mods.logo {
             window.new_line();
         } else if mods.alt {
-            window.submit(PromptDelivery::Queue);
+            window.submit_tx(PromptDelivery::Queue, tx);
         } else {
-            window.submit(PromptDelivery::Steer);
+            window.submit_tx(PromptDelivery::Steer, tx);
         }
         return true;
     }

@@ -7,7 +7,7 @@ use shaman_client_model::worktree_picker::{
     CheckoutRemovalReading, WorktreePickerRow, WorktreeRowReading,
 };
 
-use super::{DialogFrame, badge, bare, chord, dialog, list_step};
+use super::{DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, badge, bare, chord, dialog, list_step};
 use crate::chords::{bare_chord, button_label_with_key, format_chord};
 use crate::icons;
 use crate::window::Window;
@@ -206,6 +206,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 title: TITLE,
                 outlook,
                 banner,
+                max_width: DIALOG_WIDTH,
+                max_height: DIALOG_MAX_HEIGHT,
                 height: None,
                 dismiss_disabled: reading.removing,
                 dismiss: Window::cancel_worktree_removal,
@@ -429,6 +431,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             title: TITLE,
             outlook,
             banner,
+            max_width: DIALOG_WIDTH,
+            max_height: DIALOG_MAX_HEIGHT,
             height: Some(400.0),
             dismiss_disabled: false,
             dismiss: Window::close_pickers_and_focus_composer,

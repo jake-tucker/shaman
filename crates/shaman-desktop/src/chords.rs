@@ -260,6 +260,7 @@ impl Window {
         }
         match self.model.key_surface() {
             KeySurface::CommandPalette
+            | KeySurface::ModelPicker
             | KeySurface::DirectoryBrowser
             | KeySurface::WorktreePicker
             | KeySurface::WorkspacePicker
@@ -394,6 +395,20 @@ impl Window {
             }
             SemanticCommandId::WorktreeList => {
                 self.open_worktree_picker();
+                true
+            }
+            SemanticCommandId::ModelList
+            | SemanticCommandId::ModelOptions
+            | SemanticCommandId::ApprovalPostureOpen => {
+                self.open_model_picker();
+                true
+            }
+            SemanticCommandId::ModelOptionReasoningCycle => {
+                self.cycle_reasoning_effort();
+                true
+            }
+            SemanticCommandId::ApprovalPostureCycle => {
+                self.cycle_approval_posture();
                 true
             }
             SemanticCommandId::SessionSidekick => {

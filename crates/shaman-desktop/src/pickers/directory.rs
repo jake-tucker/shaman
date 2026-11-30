@@ -13,7 +13,9 @@ use shaman_client_model::directory_browser::{
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{CheckoutKind, DirectorySourceControl, Workspace};
 
-use super::{DialogFrame, badge, bare, dialog, list_step, sync_edit};
+use super::{
+    DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, badge, bare, dialog, list_step, sync_edit,
+};
 use crate::chords::{bare_chord, button_label_with_key, format_chord, matches_tx};
 use crate::icons;
 use crate::run::Ask;
@@ -356,6 +358,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             title: TITLE,
             outlook,
             banner,
+            max_width: DIALOG_WIDTH,
+            max_height: DIALOG_MAX_HEIGHT,
             height: Some(440.0),
             dismiss_disabled: false,
             dismiss: Window::escape_directory_browser,

@@ -335,17 +335,15 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
         let _ = asked(&mut replies);
 
         // Chords for unbuilt surfaces whose commands are available do nothing and write nothing to the composer line.
-        for (ch, shift) in [('m', true), ('g', false), (',', false)] {
-            send_chord(&mut rt, platform, ch, shift);
-            assert!(
-                find(&rt, "composer-line").is_none(),
-                "{platform:?}: unbuilt chord ({ch}, shift={shift}) says nothing"
-            );
-            assert!(
-                !rt.state.has_picker_open(),
-                "{platform:?}: unbuilt chord ({ch}, shift={shift}) opens no dialog"
-            );
-        }
+        send_chord(&mut rt, platform, ',', false);
+        assert!(
+            find(&rt, "composer-line").is_none(),
+            "{platform:?}: unbuilt Settings chord says nothing"
+        );
+        assert!(
+            !rt.state.has_picker_open(),
+            "{platform:?}: unbuilt Settings chord opens no dialog"
+        );
 
         // Command palette chord toggles the palette open and shut.
         send_chord(&mut rt, platform, 'p', true);
