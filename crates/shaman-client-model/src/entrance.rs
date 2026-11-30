@@ -57,6 +57,7 @@ use shaman_protocol::{
 
 use crate::{
     agent_selection::SelectionAsk,
+    announcements::Announcement,
     client::{AvailabilityContext, ClientModel, CommandAvailability},
     commands::SemanticCommandId,
     compaction::CompactionRefusal,
@@ -660,6 +661,10 @@ pub struct Applied {
     /// top-level Session) and standing Notifications withdrawn by this event.
     /// The TUI ignores these.
     pub notifications: Vec<NotificationChange>,
+    /// Fixed-word Announcements about the open Session's state changes or
+    /// arriving Interventions (E16). The desktop app speaks them; the TUI
+    /// ignores them.
+    pub announcements: Vec<Announcement>,
     /// The Transcript row and unit keys to scroll to after
     /// [`ReaderAct::RevealActivity`].
     pub revealed_activity: Option<RevealedActivity>,
@@ -725,9 +730,12 @@ impl ClientModel {
         // A Client turns its Sidebar after the model has taken the event that
         // turned it, so what it follows is read both before and after.
         self.note_remotes_no_longer_followed();
-        let applied = self.apply_event(event);
+        let is_created = matches!(event, ClientEvent::SessionCreated { .. });
+        let mut applied = self.apply_event(event)?;
         self.note_remotes_no_longer_followed();
-        applied
+        let newly_created = is_created && !applied.detached;
+        applied.announcements = self.observe_announcements(newly_created);
+        Ok(applied)
     }
 
     fn apply_event(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {

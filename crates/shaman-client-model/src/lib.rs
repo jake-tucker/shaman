@@ -47,6 +47,7 @@
 //! says what to ask of a Server next.
 
 mod agent_selection;
+pub mod announcements;
 pub mod another_release;
 pub mod approval;
 pub mod attachments;

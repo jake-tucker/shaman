@@ -17,6 +17,7 @@ use shaman_protocol::{
 
 use crate::{
     agent_selection::AgentSelections,
+    announcements::OpenSessionAnnouncements,
     approval::{ApprovalPanel, INTERVENTION_ARMING_DELAY, InterventionId},
     checkouts_and_paths::CheckoutsAndPaths,
     connection::{Connection, Lifecycle},
@@ -187,6 +188,9 @@ pub struct ClientModel {
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
+    /// Open-Session state and Intervention-arrival baseline for screen-reader
+    /// Announcements (E16).
+    pub(crate) announcements: OpenSessionAnnouncements,
     /// Whether this machine's own Server has been onboarded, as its health and
     /// lifecycle stream last reported.
     local_onboarded: Option<bool>,
@@ -260,6 +264,7 @@ impl ClientModel {
             intervention_armed_until: None,
             notices: ModelNotices::default(),
             notifications: Notifications::new(current_workspace),
+            announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
         }
     }
@@ -1011,7 +1016,23 @@ impl ClientModel {
         self.subagent_tree.rename_origins(renames);
         self.subagent_picker.rename_origins(renames);
         self.aside_focus.rename_origins(renames);
+        self.announcements.rename_origins(renames);
         self.notifications.rename_origins(renames)
+    }
+
+    /// Observes the open Session after an event landed, returning any
+    /// fixed-word Announcements owed by the transition.
+    pub(crate) fn observe_announcements(
+        &mut self,
+        newly_created: bool,
+    ) -> Vec<crate::announcements::Announcement> {
+        let held = self.interventions_are_held();
+        self.announcements.observe(
+            self.open.reference(),
+            self.open.snapshot(),
+            held,
+            newly_created,
+        )
     }
 
     /// The listing the Sidebar draws.
