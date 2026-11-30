@@ -43,6 +43,24 @@ pub(crate) fn drawn_images(markdown: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Returns every `(src, alt)` image that [`agent_message_view`] draws inline
+/// for `message` (after rewriting unmatched images such as web URLs into
+/// links), in exact `image_frame` occurrence order.
+pub(crate) fn drawn_matched_images(message: &Message) -> Vec<(String, String)> {
+    if message.pictures.is_empty() {
+        return Vec::new();
+    }
+    let rewritten = rewrite_unmatched_images(&message.content, &message.pictures);
+    drawn_images(rewritten.as_ref())
+        .into_iter()
+        .filter(|(src, _)| {
+            message.pictures.iter().any(|entry| {
+                entry.named_as() == PictureNaming::Image && entry.name() == src.as_str()
+            })
+        })
+        .collect()
+}
+
 fn collect_block_images(blocks: &[Block], out: &mut Vec<(String, String)>) {
     for block in blocks {
         match block {
@@ -252,9 +270,12 @@ pub(crate) fn agent_message_view(
             if let Some((_, image)) = lookup_ready.iter().find(|(name, _)| name == entry.name()) {
                 return Some(image.clone());
             }
-            // Return the synchronously ready sentinel so `image_frame` runs
-            // and replaces it with the sized loading/failed/oversize/not-kept
-            // frame instead of Rune's broken-image placeholder.
+            // Workaround for Rune: return the synchronously ready 1×1
+            // transparent sentinel so `image_frame` runs and replaces it with
+            // the sized loading/failed/oversize/not-kept frame instead of
+            // Rune's broken-image placeholder. Removed once `rune_kit::Markdown`
+            // invokes `image_frame` (or a missing/loading-image callback) when
+            // `images(src)` returns `None` or an unready/errored `Image`.
             Some(lookup_sentinel.clone())
         });
 
@@ -272,10 +293,12 @@ pub(crate) fn agent_message_view(
             let key = inline_image_key(&frame_row, index);
             let label = accessible_name(Some(frame.alt), frame.src);
 
-            // Wrap in an outer block container because Rune's Markdown renderer
-            // assigns its own `b{i}` key to the top-level element returned by
-            // `image_frame`; keeping our keyed element inside preserves its
-            // key, natural width, role, and label.
+            // Workaround for Rune: wrap in an outer block container because
+            // `rune_kit::Markdown` overwrites the top-level key on the element
+            // returned by `image_frame` with its own `b{i}` block key; keeping
+            // our keyed element inside preserves its key, natural width, role,
+            // and label. Removed once `rune_kit::Markdown` preserves a
+            // caller-supplied key on `image_frame`'s returned element.
             let inner = (|| {
                 let Some(entry) = frame_entries.iter().find(|entry| {
                     entry.named_as() == PictureNaming::Image && entry.name() == frame.src
@@ -346,7 +369,7 @@ pub(crate) fn agent_message_view(
         return body;
     }
 
-    let drawn = drawn_images(&message.content);
+    let drawn = drawn_images(rewritten.as_ref());
     let drawn_names: HashSet<&str> = drawn.iter().map(|(src, _)| src.as_str()).collect();
     let tiles = message_tiles(&message.pictures, &drawn_names);
     if tiles.is_empty() {

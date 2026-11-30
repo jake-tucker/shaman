@@ -149,6 +149,19 @@ fn agent_message(
     }
 }
 
+fn primary_mods(platform: crate::platform::Platform) -> Mods {
+    match platform {
+        crate::platform::Platform::Mac => Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+        crate::platform::Platform::Windows | crate::platform::Platform::Linux => Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    }
+}
+
 fn thumbnail_asks(replies: &mut Replies) -> Vec<(ThumbnailRequest, AttachmentId)> {
     asked(replies)
         .into_iter()
@@ -586,13 +599,13 @@ fn viewer_steps_through_attachments_and_pictures_fetches_on_step_zooms_and_esc_f
     assert!(rt.state.overlay_open());
     assert_eq!(text_of(&rt, VIEWER_PILL_TEXT_KEY), "Image 1 · 1 of 3");
 
-    // Window chords (e.g. Command Palette ⇧⌘P) must not open while viewer stands over window.
+    // Window chords (e.g. Command Palette ⇧⌘P / Ctrl+Shift+P) must not open while viewer stands over window.
+    let primary = primary_mods(crate::platform::Platform::current());
     rt.key(KeyEvent {
         key: Key::Command('p'),
         mods: Mods {
-            cmd: true,
             shift: true,
-            ..Mods::default()
+            ..primary
         },
     });
     rt.frame(0.0);
@@ -640,13 +653,10 @@ fn viewer_steps_through_attachments_and_pictures_fetches_on_step_zooms_and_esc_f
     rt.frame(0.0);
     assert_eq!(text_of(&rt, VIEWER_PILL_TEXT_KEY), "Flow · 2 of 3");
 
-    // Zoom in with ⌘+, then first Esc fits, second Esc closes viewer and returns focus to composer.
+    // Zoom in with ⌘= / Ctrl+=, then first Esc fits, second Esc closes viewer and returns focus to composer.
     rt.key(KeyEvent {
         key: Key::Command('='),
-        mods: Mods {
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary,
     });
     rt.frame(0.0);
     assert!(rt.state.pictures.viewer_zoom.owns_escape());
@@ -932,4 +942,214 @@ fn viewer_dims_macos_menu_bar_and_closes_on_notification_click() {
         !rt.state.viewer_open(),
         "pressing a Notification closes the viewer cleanly as Esc would"
     );
+}
+
+#[test]
+fn web_url_image_before_kept_inline_images_opens_each_on_its_exact_picture() {
+    let turn_id = TurnId::new();
+    let first_bytes = solid_png(220, 140, [200, 70, 70]);
+    let second_bytes = solid_png(240, 160, [70, 120, 210]);
+    let first = descriptor_for_bytes(&first_bytes, 220, 140, "image/png");
+    let second = descriptor_for_bytes(&second_bytes, 240, 160, "image/png");
+
+    let msg = agent_message(
+        turn_id,
+        "![External logo](https://example.com/logo.png)\n\n![First diagram](docs/first.png)\n\n![Second diagram](docs/second.png)",
+        vec![
+            MessagePicture::new(
+                "docs/first.png",
+                PictureNaming::Image,
+                PictureOutcome::kept(first.clone()),
+            ),
+            MessagePicture::new(
+                "docs/second.png",
+                PictureNaming::Image,
+                PictureOutcome::kept(second.clone()),
+            ),
+        ],
+        MessageStatus::Completed,
+    );
+    let row_key = UnitKey::Message(msg.id).to_string();
+    let (mut rt, mut replies, _) = open_running(session_snapshot(Vec::new(), vec![msg]));
+    let _ = thumbnail_asks(&mut replies);
+    rt.update(|window, _| {
+        window.pictures.seed_ready(first.id.clone(), first_bytes);
+        window.pictures.seed_ready(second.id.clone(), second_bytes);
+    });
+    rt.frame(0.0);
+
+    // Pressing the first kept inline image opens the viewer on "First diagram · 1 of 2".
+    press(&mut rt, &inline_image_key(&row_key, 0));
+    assert!(rt.state.viewer_open());
+    assert_eq!(text_of(&rt, VIEWER_PILL_TEXT_KEY), "First diagram · 1 of 2");
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.viewer_open());
+
+    // Pressing the second kept inline image opens the viewer on "Second diagram · 2 of 2".
+    press(&mut rt, &inline_image_key(&row_key, 1));
+    assert!(rt.state.viewer_open());
+    assert_eq!(
+        text_of(&rt, VIEWER_PILL_TEXT_KEY),
+        "Second diagram · 2 of 2"
+    );
+}
+
+#[test]
+fn unfolding_a_turn_fold_fetches_pictures_in_revealed_intermediate_messages() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Folded pictures");
+    let (turn_id, _work) = fixtures::worked(&mut snapshot);
+
+    let mid_bytes = solid_png(180, 120, [90, 180, 120]);
+    let mid_pic = descriptor_for_bytes(&mid_bytes, 180, 120, "image/png");
+    let intermediate = agent_message(
+        turn_id,
+        "Intermediate check:\n\n![Mid chart](docs/mid.png)",
+        vec![MessagePicture::new(
+            "docs/mid.png",
+            PictureNaming::Image,
+            PictureOutcome::kept(mid_pic.clone()),
+        )],
+        MessageStatus::Completed,
+    );
+    let intermediate_id = intermediate.id;
+    snapshot.messages.push(intermediate);
+    // Insert the intermediate Agent Message inside the settled Turn's work (after the first Activity).
+    snapshot.transcript.insert(
+        2,
+        TranscriptItem::Message {
+            message_id: intermediate_id,
+        },
+    );
+
+    let (mut rt, mut replies, _) = open_running(snapshot);
+    let while_folded: Vec<AttachmentId> = thumbnail_asks(&mut replies)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert!(
+        !while_folded.contains(&mid_pic.id),
+        "folded intermediate Message picture must not be fetched while the fold is shut: {while_folded:?}"
+    );
+
+    // Click the Turn Fold's marker to reveal the intermediate Message.
+    let fold_marker = crate::transcript::marker_key(&UnitKey::TurnFold(turn_id).to_string());
+    press(&mut rt, &fold_marker);
+    let after_unfold: Vec<AttachmentId> = thumbnail_asks(&mut replies)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert!(
+        after_unfold.contains(&mid_pic.id),
+        "unfolding the Turn Fold must dispatch Ask::Thumbnail for the revealed Message's picture: {after_unfold:?}"
+    );
+}
+
+#[test]
+fn viewer_closes_cleanly_when_snapshot_update_drops_viewed_picture() {
+    let turn_id = TurnId::new();
+    let bytes = solid_png(200, 150, [140, 90, 200]);
+    let pic = descriptor_for_bytes(&bytes, 200, 150, "image/png");
+    let msg = agent_message(
+        turn_id,
+        "![Diagram](docs/diagram.png)",
+        vec![MessagePicture::new(
+            "docs/diagram.png",
+            PictureNaming::Image,
+            PictureOutcome::kept(pic.clone()),
+        )],
+        MessageStatus::Completed,
+    );
+    let row_key = UnitKey::Message(msg.id).to_string();
+    let initial = session_snapshot(Vec::new(), vec![msg]);
+    let session_id = initial.session.id;
+    let (mut rt, mut replies, _) = open_running(initial);
+    let _ = thumbnail_asks(&mut replies);
+    rt.update(|window, _| window.pictures.seed_ready(pic.id.clone(), bytes));
+    rt.frame(0.0);
+
+    press(&mut rt, &inline_image_key(&row_key, 0));
+    assert!(rt.state.viewer_open());
+    assert!(rt.state.overlay_open());
+
+    // Land a replacement Snapshot for the same Session with the viewed picture gone.
+    let mut replacement = session_snapshot(Vec::new(), Vec::new());
+    replacement.session.id = session_id;
+    replacement.revision = SessionRevision(2);
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(replacement))),
+    );
+    rt.frame(0.0);
+
+    assert!(
+        !rt.state.viewer_open(),
+        "viewer closes when its picture disappears from the open Session"
+    );
+    assert!(
+        !rt.state.overlay_open(),
+        "overlay_open clears once the stale viewer closes"
+    );
+    assert!(
+        rt.state.composer.focused,
+        "focus returns to the composer when the stale viewer closes"
+    );
+}
+
+#[test]
+fn decode_failure_evicts_corrupt_bytes_from_cache_and_retry_refetches() {
+    let turn_id = TurnId::new();
+    let pic = descriptor("corrupt-pic", 240, 160);
+    let msg = agent_message(
+        turn_id,
+        "![Corrupt](docs/corrupt.png)",
+        vec![MessagePicture::new(
+            "docs/corrupt.png",
+            PictureNaming::Image,
+            PictureOutcome::kept(pic.clone()),
+        )],
+        MessageStatus::Completed,
+    );
+    let row_key = UnitKey::Message(msg.id).to_string();
+    let (mut rt, mut replies, _) = open_running(session_snapshot(Vec::new(), vec![msg]));
+
+    let fetches = thumbnail_asks(&mut replies);
+    assert_eq!(fetches.len(), 1);
+    let (req, id) = fetches[0].clone();
+    assert_eq!(id, pic.id);
+
+    // Land corrupt bytes that fail Rune image decoding.
+    hand_thumbnail(
+        &mut rt,
+        1,
+        req,
+        pic.id.clone(),
+        Some(b"not-a-valid-png-payload".to_vec()),
+    );
+    rt.update(|window, _| window.pictures.wait_all_decoded());
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.pictures.cache_bytes(),
+        0,
+        "failed-decode bytes must not stay charged against the 64 MiB cache budget"
+    );
+    assert!(!rt.state.pictures.is_cached(&pic.id));
+    let retry_btn = retry_key(&inline_image_key(&row_key, 0));
+    assert!(find(&rt, &retry_btn).is_some());
+
+    // Pressing "Try again" must dispatch a fresh Ask::Thumbnail to the Server.
+    press(&mut rt, &retry_btn);
+    let retry_fetches = thumbnail_asks(&mut replies);
+    assert_eq!(
+        retry_fetches.len(),
+        1,
+        "Try again after a decode failure must re-fetch from the Server"
+    );
+    assert_eq!(retry_fetches[0].1, pic.id);
 }

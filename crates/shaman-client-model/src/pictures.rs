@@ -490,6 +490,17 @@ impl PictureByteCache {
         evicted
     }
 
+    /// Removes `id` from the cache if present, freeing its byte budget.
+    /// Returns `true` if an entry was removed.
+    pub fn remove(&mut self, id: &AttachmentId) -> bool {
+        let Some(existing) = self.entries.remove(id) else {
+            return false;
+        };
+        self.by_recency.remove(&existing.last_shown);
+        self.total_bytes = self.total_bytes.saturating_sub(existing.bytes.len());
+        true
+    }
+
     /// Removes all entries from the cache.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -895,5 +906,28 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn byte_cache_remove_frees_budget_and_recency_entry() {
+        let mut cache = PictureByteCache::with_budget(10);
+        let a = AttachmentId::new("a");
+        let b = AttachmentId::new("b");
+        let c = AttachmentId::new("c");
+
+        cache.insert(a.clone(), Arc::from([1u8; 6]));
+        cache.insert(b.clone(), Arc::from([2u8; 4]));
+        assert_eq!(cache.total_bytes(), 10);
+
+        assert!(cache.remove(&a));
+        assert!(!cache.remove(&a));
+        assert!(!cache.contains(&a));
+        assert_eq!(cache.total_bytes(), 4);
+
+        let evicted = cache.insert(c.clone(), Arc::from([3u8; 6]));
+        assert!(evicted.is_empty());
+        assert!(cache.contains(&b));
+        assert!(cache.contains(&c));
+        assert_eq!(cache.total_bytes(), 10);
     }
 }

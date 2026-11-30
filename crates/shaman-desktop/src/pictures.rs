@@ -98,6 +98,12 @@ struct DecodedPicture {
 pub(crate) struct PictureStore {
     bytes: PictureByteCache,
     cache: ImageCache,
+    /// Workaround for Rune: synchronously ready 1×1 transparent RGBA image
+    /// returned from `Markdown::images` while a matched picture is loading,
+    /// failed, oversize, or not kept, because `rune_kit::Markdown` skips
+    /// `image_frame` whenever `images(src)` returns `None` or an unready/errored
+    /// `Image`. Removed once `rune_kit::Markdown` invokes `image_frame` (or a
+    /// missing/loading-image callback) in those states.
     sentinel: Image,
     decoded: HashMap<AttachmentId, DecodedPicture>,
     in_flight: HashSet<AttachmentId>,
@@ -242,6 +248,7 @@ impl PictureStore {
     pub(crate) fn retry(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
         self.failed.remove(&id);
         self.decoded.remove(&id);
+        self.bytes.remove(&id);
         self.revision = self.revision.wrapping_add(1);
         self.ensure_fetched(origin, id)
     }
@@ -270,15 +277,18 @@ impl PictureStore {
                     let image = self.cache.load(bytes);
                     let ready = image.is_ready();
                     if ready && image.error().is_some() {
-                        self.failed.insert(id.clone());
+                        self.bytes.remove(&id);
+                        self.decoded.remove(&id);
+                        self.failed.insert(id);
+                    } else {
+                        self.decoded.insert(
+                            id,
+                            DecodedPicture {
+                                image,
+                                ready_reported: ready,
+                            },
+                        );
                     }
-                    self.decoded.insert(
-                        id,
-                        DecodedPicture {
-                            image,
-                            ready_reported: ready,
-                        },
-                    );
                 } else {
                     self.failed.insert(id);
                 }
@@ -306,6 +316,8 @@ impl PictureStore {
             }
         }
         for id in newly_failed {
+            self.bytes.remove(&id);
+            self.decoded.remove(&id);
             self.failed.insert(id);
         }
         if changed {
@@ -335,15 +347,18 @@ impl PictureStore {
         let image = self.cache.load(bytes);
         let _ = image.wait();
         if image.error().is_some() {
-            self.failed.insert(id.clone());
+            self.bytes.remove(&id);
+            self.decoded.remove(&id);
+            self.failed.insert(id);
+        } else {
+            self.decoded.insert(
+                id,
+                DecodedPicture {
+                    image,
+                    ready_reported: true,
+                },
+            );
         }
-        self.decoded.insert(
-            id,
-            DecodedPicture {
-                image,
-                ready_reported: true,
-            },
-        );
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -366,6 +381,8 @@ impl PictureStore {
             }
         }
         for id in newly_failed {
+            self.bytes.remove(&id);
+            self.decoded.remove(&id);
             self.failed.insert(id);
         }
         self.revision = self.revision.wrapping_add(1);
@@ -394,6 +411,11 @@ impl PictureStore {
     }
 }
 
+/// Workaround for Rune: builds the 1×1 transparent RGBA sentinel handed to
+/// `Markdown::images` so `image_frame` runs for loading/failed/oversize/not-kept
+/// pictures. Removed once `rune_kit::Markdown` invokes `image_frame` (or a
+/// missing/loading-image callback) when `images(src)` returns `None` or an
+/// unready/errored `Image`.
 fn make_sentinel(cache: &ImageCache) -> Image {
     cache.rgba(1, 1, [0u8, 0, 0, 0])
 }
@@ -409,7 +431,7 @@ impl Window {
         let Some(snapshot) = self.model.open().snapshot() else {
             return Vec::new();
         };
-        session_gallery(snapshot, |message| markdown::drawn_images(&message.content))
+        session_gallery(snapshot, markdown::drawn_matched_images)
     }
 
     /// Opens the full-window viewer on `source` in the open Session, focusing
@@ -564,16 +586,25 @@ impl Window {
     }
 
     /// Frame poll for pictures: keeps viewer zoom springs moving, closes the
-    /// viewer if the open Session moved away, and refreshes rows whose
-    /// background decodes just finished.
+    /// viewer if the open Session moved away or dropped the viewed picture, and
+    /// refreshes rows whose background decodes just finished.
     pub(crate) fn poll_pictures(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
-        if let Some(viewer) = self.pictures.viewer.as_ref()
-            && self.model.open().reference() != Some(&viewer.session)
-        {
-            self.pictures.viewer = None;
-            self.pictures.viewer_zoom.reset();
-            changed = true;
+        if let Some(viewer) = self.pictures.viewer.as_ref() {
+            let stale = self.model.open().reference() != Some(&viewer.session)
+                || (self.model.open().snapshot().is_some()
+                    && !self
+                        .session_gallery()
+                        .iter()
+                        .any(|item| item.source == viewer.current));
+            if stale {
+                self.pictures.viewer = None;
+                self.pictures.viewer_zoom.reset();
+                if !self.overlay_open() {
+                    self.focus_main_foot(tx);
+                }
+                changed = true;
+            }
         }
         if self.pictures.viewer.is_some() && self.pictures.viewer_zoom.gliding() {
             changed |= self.pictures.viewer_zoom.poll(clock, tx);
@@ -620,7 +651,7 @@ fn collect_unit_readable_pictures(
             if message.pictures.is_empty() {
                 return;
             }
-            let drawn = markdown::drawn_images(&message.content);
+            let drawn = markdown::drawn_matched_images(message);
             let drawn_names: HashSet<&str> = drawn.iter().map(|(src, _)| src.as_str()).collect();
             for (src, _) in &drawn {
                 if let Some(entry) = message.pictures.iter().find(|entry| {

@@ -1096,7 +1096,9 @@ impl Window {
     pub(crate) fn apply_and_reply(&mut self, event: ClientEvent) {
         let applied = self.apply(event);
         self.sync_diffs();
-        self.reply(owed::owed(applied));
+        let mut asks = owed::owed(applied);
+        self.collect_visible_picture_asks(&mut asks);
+        self.reply(asks);
     }
 
     /// Sends the draft in view as a Prompt, as Return or Alt+Return asks: to the Session in view, delivered as
