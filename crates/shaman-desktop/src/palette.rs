@@ -646,6 +646,7 @@ impl Window {
                     | SemanticCommandId::ApprovalOpen
                     | SemanticCommandId::SubagentBrowse
                     | SemanticCommandId::SidebarScopeChoose
+                    | SemanticCommandId::TranscriptFocus
             )
         {
             self.synced_surface = Some(self.model.key_surface());
@@ -723,12 +724,7 @@ impl Window {
                 self.synced_surface = Some(self.model.key_surface());
             }
             KeySurface::Transcript => {
-                self.set_model_focus(FocusedSurface::Transcript);
-                self.aside_focused = false;
-                self.queue.focused = false;
-                self.composer.focused = false;
-                self.sidebar.search.focused = false;
-                self.synced_surface = Some(self.model.key_surface());
+                self.focus_transcript(tx);
             }
             _ => {
                 self.focus_main_foot(tx);

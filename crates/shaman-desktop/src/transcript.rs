@@ -57,6 +57,7 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
 };
+use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::pictures::{PictureSource, attachment_name};
 use shaman_client_model::session::OpeningLoading;
@@ -73,13 +74,19 @@ use shaman_client_model::working::{
     WorkingIndicator, model_named, until_elapsed_moves, working_elapsed,
 };
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, AttachmentBinding, MessageId, MessageRole, MessageStatus,
-    Outlook, SessionReference, SessionTimestamp, TurnId,
+    Activity, ActivityId, ActivityStatus, AttachmentBinding, Message, MessageId, MessageRole,
+    MessageStatus, Outlook, SessionReference, SessionTimestamp, TurnId,
 };
 
 use crate::diff_sheet;
 use crate::theme::{self, Ansi, Styles};
 use crate::window::Window;
+
+pub(crate) mod nav;
+pub(crate) use nav::TranscriptFocus;
+
+/// Rune's accessible name cap, in bytes (spec E16: past 400 bytes a reader steps into the row).
+const A11Y_NAME_MAX: usize = 400;
 
 /// The widest the Session Content Column grows, in points: the prototype's cap, the composer's box no wider.
 pub(crate) const COLUMN: f32 = 760.0;
@@ -175,6 +182,8 @@ struct Drawing {
     workspace: PathBuf,
     /// Which Server owns this Session, for fetching its Pictures and Attachments.
     origin: Outlook,
+    /// The open Session this Transcript belongs to, for roving keyboard focus.
+    session: SessionReference,
 }
 
 /// The pane: the open Session, what stands in its place while it is on its way or failed to open, or what to do while
@@ -242,6 +251,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         ansi: styles.ansi,
         workspace: snapshot.session.execution_directory.path.clone(),
         origin: reference.origin.clone(),
+        session: reference.clone(),
     });
     pane.child(transcript(window, reference, drawing, version))
         .child(crate::composer::session_foot(window, styles))
@@ -308,8 +318,20 @@ fn transcript(
         .map_or((0, KeysVersion::default()), |rows| {
             (rows.len(), rows.keys_version())
         });
+    let selected_stop = Rc::new(
+        window
+            .transcript_focus
+            .active_key(session)
+            .map(str::to_owned)
+            .or_else(|| nav::latest_stop_key(window)),
+    );
+    let selected_for_rows = selected_stop.clone();
     let rows = col()
         .key("rows")
+        // Omitted from the accessibility tree so each mounted virtual row stands as a direct
+        // `listitem` child of the `"Transcript"` `"list"`, carrying Rune's virtual `position`
+        // and `setSize` without extra wrapper layers.
+        .role("none")
         .w_full()
         .max_w(COLUMN)
         .min_w(0.0)
@@ -341,14 +363,18 @@ fn transcript(
                 };
                 let key = row.key.to_string();
                 let fold_run = matches!(row.key, RowKey::FoldRun(_));
+                let row_selected = selected_for_rows
+                    .as_deref()
+                    .filter(|target| nav::row_contains_stop(window, at, &key, fold_run, target))
+                    .map(str::to_owned);
                 let build = || {
                     window
                         .model
                         .read_transcript_row(at, |units| {
                             if fold_run {
-                                fold_run_row(&key, units, &drawing, window)
+                                fold_run_row(&key, units, &drawing, window, row_selected.as_deref())
                             } else {
-                                drawn_row(&key, units, &drawing, window)
+                                drawn_row(&key, units, &drawing, window, row_selected.as_deref())
                             }
                         })
                         .unwrap_or_else(el)
@@ -372,6 +398,7 @@ fn transcript(
                             subagent_interventions,
                             pictures_rev,
                             catalog_revision,
+                            row_selected.clone(),
                         ),
                         build,
                     )
@@ -383,6 +410,9 @@ fn transcript(
         .virtual_rows_append_only();
     let mut column = col()
         .key(viewport_key(session))
+        .role("list")
+        .label("Transcript")
+        .focus_group()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -393,6 +423,17 @@ fn transcript(
         // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
         .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
+        .on_focus_within_change(|window: &mut Window, within: bool, _| {
+            if within {
+                window.surface_entered_from_view(FocusedSurface::Transcript);
+            } else if !window.transcript_focus.is_navigating() {
+                if !window.model.command_palette().is_open() {
+                    window.transcript_focus.clear();
+                }
+                window.surface_left_from_view(FocusedSurface::Transcript);
+            }
+        })
+        .on_key(nav::handle_key)
         // A selection made here is the latest, over one in the composer.
         .on_selection_change(|window: &mut Window, change, _| {
             if change.selection().is_some() {
@@ -408,12 +449,14 @@ fn transcript(
                 .model_picker()
                 .actual_model_display_name(provider, model)
         });
+        let indicator_selected = selected_stop.as_deref() == Some(WORKING_INDICATOR);
         column = column.child(working_indicator_row(
             &indicator,
             model_name,
             window.session_clock.now(),
             None,
             show_subagents,
+            Some((session, indicator_selected, count)),
             &kit,
         ));
     }
@@ -431,15 +474,17 @@ pub(crate) fn working_indicator(
     interrupting: Option<String>,
     k: &Kit,
 ) -> El {
-    working_indicator_row(indicator, None, now, interrupting, false, k)
+    working_indicator_row(indicator, None, now, interrupting, false, None, k)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn working_indicator_row(
     indicator: &WorkingIndicator,
     model_name: Option<String>,
     now: SessionTimestamp,
     interrupting: Option<String>,
     show_subagents: bool,
+    transcript_row: Option<(&SessionReference, bool, usize)>,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -477,7 +522,7 @@ fn working_indicator_row(
         .px(6.0)
         .gap(8.0)
         .center_y()
-        .role("group")
+        .radius(k.radius.sm)
         .label(spoken.join(", "))
         .child(indicator_mark)
         .child(
@@ -486,6 +531,18 @@ fn working_indicator_row(
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         );
+    line = if let Some((session, is_selected, row_count)) = transcript_row {
+        focusable_row(
+            line.role("listitem")
+                .position_in_set(row_count + 1, row_count + 1),
+            WORKING_INDICATOR,
+            session,
+            is_selected,
+            k,
+        )
+    } else {
+        line.role("group")
+    };
     if !said.is_empty() {
         line = line.child(
             text(said.join(" · "))
@@ -506,25 +563,123 @@ fn working_indicator_row(
                 })
                 .build(k)
                 .key(WORKING_INDICATOR_SUBAGENTS)
+                .tab_index(-1)
                 .preserve_focus_on_press(true),
         );
     }
     line
 }
 
+/// Marks a Transcript row (or Turn Fold marker) as a keyboard-roving stop inside the Transcript's
+/// `focus_group`, keeping pointer clicks from stealing focus from the composer.
+fn focusable_row(
+    el: El,
+    focus_key: &str,
+    session: &SessionReference,
+    is_selected: bool,
+    k: &Kit,
+) -> El {
+    let focus_key = focus_key.to_owned();
+    let session = session.clone();
+    el.focusable(true)
+        .keyboard_focus_only()
+        .focus_selected(is_selected)
+        .focus_fill(k.c.hover)
+        .on_focus_change(move |window: &mut Window, focused: bool, _| {
+            if focused {
+                window
+                    .transcript_focus
+                    .note_focused(session.clone(), focus_key.clone());
+            }
+        })
+}
+
+/// Truncates `text` cleanly at a UTF-8 boundary of at most `max_bytes` bytes (Rune's accessible
+/// name cap, spec E16).
+fn cap_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_owned()
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Accessible name for a Prompt row (spec E16): `"You"`, its text, then `"N attachments"` where it
+/// has them.
+fn prompt_spoken(said: &str, attachments: usize, pending: bool) -> String {
+    let prefix = if pending {
+        "You, not yet delivered"
+    } else {
+        "You"
+    };
+    let suffix = match attachments {
+        0 => None,
+        1 => Some(", 1 attachment".to_owned()),
+        many => Some(format!(", {many} attachments")),
+    };
+    let body = collapse_whitespace(said);
+    let suffix_str = suffix.as_deref().unwrap_or("");
+    if body.is_empty() {
+        return format!("{prefix}{suffix_str}");
+    }
+    let budget = A11Y_NAME_MAX.saturating_sub(prefix.len() + 2 + suffix_str.len());
+    let body = cap_bytes(&body, budget);
+    if body.is_empty() {
+        format!("{prefix}{suffix_str}")
+    } else {
+        format!("{prefix}, {body}{suffix_str}")
+    }
+}
+
+/// Accessible name for an Agent Message row (spec E16): the Agent's name, then its text, capped
+/// at Rune's 400 bytes (past which a screen reader steps into the row's Markdown children).
+fn agent_message_spoken(message: &Message, window: &Window) -> String {
+    let picker = window.model.model_picker();
+    let agent_name = if let Some(attribution) = &message.model {
+        picker.actual_model_display_name(&attribution.provider, &attribution.actual)
+    } else if let Some(selection) = window
+        .model
+        .open()
+        .snapshot()
+        .and_then(|snapshot| snapshot.session.agent_selection.as_ref())
+    {
+        picker.model_display_name(&selection.provider, &selection.model)
+    } else {
+        "Agent".to_owned()
+    };
+    let body = collapse_whitespace(&message.content);
+    if body.is_empty() {
+        return cap_bytes(&agent_name, A11Y_NAME_MAX);
+    }
+    cap_bytes(&format!("{agent_name}, {body}"), A11Y_NAME_MAX)
+}
+
 /// One row of the Transcript, keyed `key`, drawing `units`: a Turn Fold and what it opens onto, or one unit. A
 /// secondary press anywhere in it opens the menu a selection or a link offers.
-fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, window: &Window) -> El {
+fn drawn_row(
+    key: &str,
+    units: &[TranscriptUnit<'_>],
+    drawing: &Drawing,
+    window: &Window,
+    selected: Option<&str>,
+) -> El {
     let row = match units {
         [TranscriptUnit::TurnFold(marker), work @ ..] => {
-            turn_fold(key, *marker, work, drawing, window)
+            turn_fold(key, *marker, work, drawing, window, selected)
         }
         [unit, ..] => {
             let streaming = matches!(
                 unit,
                 TranscriptUnit::Message(message, _) if message.status == MessageStatus::Streaming
             );
-            drawn_unit(key, unit, drawing, window).streaming(streaming)
+            drawn_unit(key, unit, drawing, window, selected).streaming(streaming)
         }
         [] => el(),
     };
@@ -536,12 +691,18 @@ fn drawn_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, window:
 /// the fold keeps outside it that broke the work (a steer, a Route, the answer). While the fold stands open it holds
 /// the run beside the fold's rule; while it stands shut it holds nothing and stands at no height. It glides open and
 /// shut on the fold's spring, as the fold's own row does.
-fn fold_run_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, window: &Window) -> El {
-    let mut run = col().key(key.to_owned()).w_full().min_w(0.0);
+fn fold_run_row(
+    key: &str,
+    units: &[TranscriptUnit<'_>],
+    drawing: &Drawing,
+    window: &Window,
+    selected: Option<&str>,
+) -> El {
+    let mut run = col().key(key.to_owned()).role("none").w_full().min_w(0.0);
     if !units.is_empty() {
         run = run
             .pb(6.0)
-            .child(disclosed(units, drawing, window))
+            .child(disclosed(units, drawing, window, selected))
             .on_secondary_press(|window: &mut Window, press, tx| {
                 window.offer_copy(press, None, tx)
             });
@@ -550,14 +711,28 @@ fn fold_run_row(key: &str, units: &[TranscriptUnit<'_>], drawing: &Drawing, wind
 }
 
 /// The work an open Turn Fold discloses in one of its rows, beside a rule down its leading edge.
-fn disclosed(units: &[TranscriptUnit<'_>], drawing: &Drawing, window: &Window) -> El {
-    let mut opened = col().w_full().grow(1.0).min_w(0.0).gap(6.0);
-    for unit in units {
+fn disclosed(
+    units: &[TranscriptUnit<'_>],
+    drawing: &Drawing,
+    window: &Window,
+    selected: Option<&str>,
+) -> El {
+    let total = units.len();
+    let mut opened = col()
+        .role("list")
+        .label("Turn work")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0);
+    for (index, unit) in units.iter().enumerate() {
         let unit = match unit {
             TranscriptUnit::TurnMember(inner) => inner.as_ref(),
             other => other,
         };
-        opened = opened.child(drawn_unit(&unit.key().to_string(), unit, drawing, window));
+        let item = drawn_unit(&unit.key().to_string(), unit, drawing, window, selected)
+            .position_in_set(index + 1, total);
+        opened = opened.child(item);
     }
     row()
         .w_full()
@@ -582,6 +757,7 @@ fn turn_fold(
     work: &[TranscriptUnit<'_>],
     drawing: &Drawing,
     window: &Window,
+    selected: Option<&str>,
 ) -> El {
     let k = &drawing.kit;
     let c = &k.c;
@@ -590,8 +766,9 @@ fn turn_fold(
     let marker_key = marker_key(key);
     let turn_id = marker.turn_id;
     let pressed = marker_key.clone();
-    let head = k
-        .interactive(
+    let spoken = marker.spoken();
+    let head = focusable_row(
+        k.interactive(
             row()
                 .key(marker_key.clone())
                 .w_full()
@@ -611,23 +788,31 @@ fn turn_fold(
                 .child(el().grow(1.0).h(1.0).fill(c.border_muted)),
         )
         .role("button")
-        .label(marker.spoken())
+        .label(spoken.clone())
         .expanded(open)
         .on_press_tx(move |window: &mut Window, tx| {
             tx.keep_on_screen(pressed.clone());
             window.toggle_turn(turn_id);
         })
         // A press opens or shuts it and leaves the keys in the composer.
-        .preserve_focus_on_press(true);
+        .preserve_focus_on_press(true),
+        &marker_key,
+        &drawing.session,
+        selected == Some(marker_key.as_str()),
+        k,
+    );
     let mut fold = col()
         .key(key.to_owned())
+        .role("listitem")
+        .label(spoken)
+        .expanded(open)
         .w_full()
         .min_w(0.0)
         .gap(8.0)
         .child(head);
     // The model keeps in the fold's row only the units it disclosed before the first it keeps outside it.
     if open && !work.is_empty() {
-        fold = fold.child(disclosed(work, drawing, window));
+        fold = fold.child(disclosed(work, drawing, window, selected));
     }
     fold.fold_glide(FOLD_GLIDE)
 }
@@ -647,21 +832,39 @@ fn chevron(open: bool, k: &Kit) -> El {
 
 /// One unit, keyed `key`: a Message, a Prompt not yet delivered, a Group and what it opens onto, or an Activity's
 /// line.
-fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &Window) -> El {
+fn drawn_unit(
+    key: &str,
+    unit: &TranscriptUnit<'_>,
+    drawing: &Drawing,
+    window: &Window,
+    selected: Option<&str>,
+) -> El {
     let k = &drawing.kit;
+    let is_selected = selected == Some(key);
     let unit_el = col().key(key.to_owned()).w_full().min_w(0.0);
     match unit {
         TranscriptUnit::Message(message, _) if message.role == MessageRole::User => {
-            unit_el.child(prompt_with_attachments(
+            let spoken = prompt_spoken(&message.content, message.attachments.len(), false);
+            focusable_row(
+                unit_el
+                    .role("listitem")
+                    .label(spoken)
+                    .radius(k.radius.md)
+                    .child(prompt_with_attachments(
+                        key,
+                        &message.content,
+                        &message.attachments,
+                        Some(message.id),
+                        &drawing.origin,
+                        k,
+                        false,
+                        window,
+                    )),
                 key,
-                &message.content,
-                &message.attachments,
-                Some(message.id),
-                &drawing.origin,
+                &drawing.session,
+                is_selected,
                 k,
-                false,
-                window,
-            ))
+            )
         }
         TranscriptUnit::Message(message, _) => {
             let picker = window.model.model_picker();
@@ -675,7 +878,12 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
                         .actual_model_display_name(&attribution.provider, &attribution.actual);
                     (selected != actual).then(|| format!("{selected} · {actual}"))
                 });
-            let mut body = unit_el.gap(4.0);
+            let spoken = agent_message_spoken(message, window);
+            let mut body = unit_el
+                .role("listitem")
+                .label(spoken)
+                .radius(k.radius.md)
+                .gap(4.0);
             if let Some(heading) = heading {
                 body = body.child(
                     text(heading)
@@ -684,40 +892,79 @@ fn drawn_unit(key: &str, unit: &TranscriptUnit<'_>, drawing: &Drawing, window: &
                         .color(k.c.text_muted),
                 );
             }
-            body.child(crate::pictures::markdown::agent_message_view(
+            focusable_row(
+                body.child(crate::pictures::markdown::agent_message_view(
+                    key,
+                    message,
+                    drawing.origin.clone(),
+                    &drawing.markdown,
+                    k,
+                    window,
+                )),
                 key,
-                message,
-                drawing.origin.clone(),
-                &drawing.markdown,
+                &drawing.session,
+                is_selected,
                 k,
-                window,
-            ))
+            )
         }
-        TranscriptUnit::Provisional(pending) => unit_el.child(prompt_with_attachments(
-            key,
-            &pending.prompt.text,
-            &pending.prompt.attachments,
-            None,
-            &drawing.origin,
-            k,
-            true,
-            window,
-        )),
+        TranscriptUnit::Provisional(pending) => {
+            let spoken =
+                prompt_spoken(&pending.prompt.text, pending.prompt.attachments.len(), true);
+            focusable_row(
+                unit_el
+                    .role("listitem")
+                    .label(spoken)
+                    .radius(k.radius.md)
+                    .child(prompt_with_attachments(
+                        key,
+                        &pending.prompt.text,
+                        &pending.prompt.attachments,
+                        None,
+                        &drawing.origin,
+                        k,
+                        true,
+                        window,
+                    )),
+                key,
+                &drawing.session,
+                is_selected,
+                k,
+            )
+        }
         TranscriptUnit::Group {
             kind,
             members,
             expanded,
-        } => group(key, *kind, members, *expanded, drawing),
+        } => group(key, *kind, members, *expanded, drawing, is_selected),
         TranscriptUnit::Activity(activity) => {
-            unit_el.child(activity_row(key, activity, drawing, window))
+            let (body, spoken, expanded) = activity_row(key, activity, drawing, window);
+            let mut item = unit_el
+                .role("listitem")
+                .label(spoken)
+                .radius(k.radius.sm)
+                .child(body);
+            if let Some(open) = expanded {
+                item = item.expanded(open);
+            }
+            focusable_row(item, key, &drawing.session, is_selected, k)
         }
         // A member stands under its Group's marker, in from it.
-        TranscriptUnit::GroupMember(activity) => unit_el
-            .pl(MEMBER_INDENT)
-            .child(activity_row(key, activity, drawing, window)),
-        TranscriptUnit::TurnMember(inner) => drawn_unit(key, inner, drawing, window),
+        TranscriptUnit::GroupMember(activity) => {
+            let (body, spoken, expanded) = activity_row(key, activity, drawing, window);
+            let mut item = unit_el
+                .role("listitem")
+                .label(spoken)
+                .radius(k.radius.sm)
+                .pl(MEMBER_INDENT)
+                .child(body);
+            if let Some(open) = expanded {
+                item = item.expanded(open);
+            }
+            focusable_row(item, key, &drawing.session, is_selected, k)
+        }
+        TranscriptUnit::TurnMember(inner) => drawn_unit(key, inner, drawing, window, selected),
         // A Turn Fold heads its own row, never one inside another's.
-        TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window),
+        TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window, selected),
     }
 }
 
@@ -812,6 +1059,7 @@ fn group(
     members: &[&Activity],
     expanded: bool,
     drawing: &Drawing,
+    is_selected: bool,
 ) -> El {
     let k = &drawing.kit;
     let c = &k.c;
@@ -837,7 +1085,7 @@ fn group(
                 .child(shown.key(text_key(&marker_key)).min_w(0.0).shrink()),
         )
         .role("button")
-        .label(spoken)
+        .label(spoken.clone())
         .expanded(expanded)
         .on_press_tx(move |window: &mut Window, tx| {
             tx.keep_on_screen(pressed.clone());
@@ -847,6 +1095,10 @@ fn group(
         .preserve_focus_on_press(true);
     let mut drawn = col()
         .key(key.to_owned())
+        .role("listitem")
+        .label(spoken)
+        .expanded(expanded)
+        .radius(k.radius.sm)
         .w_full()
         .min_w(0.0)
         .gap(4.0)
@@ -884,7 +1136,7 @@ fn group(
         }
         drawn = drawn.child(prose);
     }
-    drawn
+    focusable_row(drawn, key, &drawing.session, is_selected, k)
 }
 
 /// A work Group's marker: the Spinner while a member runs, otherwise the worst way a member settled, then its counts
@@ -965,7 +1217,12 @@ fn reasoning_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
 /// and in words its kind, what it was and how it stands; and where it opens onto anything, what it opens onto in place
 /// at the step its Fold stands at, the model's ([`Opening`]). Such a line is a button that says whether it stands open,
 /// and pressing it moves the Fold as pressing a TUI row's header does.
-fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Window) -> El {
+fn activity_row(
+    key: &str,
+    activity: &Activity,
+    drawing: &Drawing,
+    window: &Window,
+) -> (El, String, Option<bool>) {
     let model = &window.model;
     let k = &drawing.kit;
     let c = &k.c;
@@ -1077,32 +1334,42 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
                     .color(theme::role(k, StatusRole::Warning)),
             );
         }
+        let spoken_label = spoken.join(", ");
         let target = model
             .open()
             .reference()
             .map(|open| SessionReference::new(open.origin.clone(), *session_id));
         if let Some(target) = target {
-            return col().w_full().min_w(0.0).child(
-                k.interactive(line)
-                    .role("button")
-                    .label(spoken.join(", "))
-                    .preserve_focus_on_press(true)
-                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.open_tree_entry(target.clone());
-                        window.focus_main_foot(tx);
-                    }),
+            return (
+                col().w_full().min_w(0.0).child(
+                    k.interactive(line)
+                        .role("button")
+                        .label(spoken_label.clone())
+                        .preserve_focus_on_press(true)
+                        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                            window.open_tree_entry(target.clone());
+                            window.focus_main_foot(tx);
+                        }),
+                ),
+                spoken_label,
+                None,
             );
         }
-        return col()
-            .w_full()
-            .min_w(0.0)
-            .child(line.role("group").label(spoken.join(", ")));
+        return (
+            col()
+                .w_full()
+                .min_w(0.0)
+                .child(line.role("group").label(spoken_label.clone())),
+            spoken_label,
+            None,
+        );
     }
     // A Subsession's row in a Sidekick's Transcript opens that Subsession.
     if let Activity::Subsession {
         session_id, origin, ..
     } = activity
     {
+        let spoken_label = spoken.join(", ");
         let target = model.open().reference().and_then(|open| match origin {
             None => Some(SessionReference::new(open.origin.clone(), *session_id)),
             Some(remote) if open.origin == shaman_protocol::Outlook::Local => {
@@ -1114,21 +1381,29 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
             Some(_) => None,
         });
         if let Some(target) = target {
-            return col().w_full().min_w(0.0).child(
-                k.interactive(line)
-                    .role("button")
-                    .label(spoken.join(", "))
-                    .preserve_focus_on_press(true)
-                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.open_tree_entry(target.clone());
-                        window.focus_main_foot(tx);
-                    }),
+            return (
+                col().w_full().min_w(0.0).child(
+                    k.interactive(line)
+                        .role("button")
+                        .label(spoken_label.clone())
+                        .preserve_focus_on_press(true)
+                        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                            window.open_tree_entry(target.clone());
+                            window.focus_main_foot(tx);
+                        }),
+                ),
+                spoken_label,
+                None,
             );
         }
-        return col()
-            .w_full()
-            .min_w(0.0)
-            .child(line.role("group").label(spoken.join(", ")));
+        return (
+            col()
+                .w_full()
+                .min_w(0.0)
+                .child(line.role("group").label(spoken_label.clone())),
+            spoken_label,
+            None,
+        );
     }
     if let Activity::FileChange {
         diff_summary: Some(summary),
@@ -1159,8 +1434,9 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
     let fold = can_open
         .then(|| Opening::disclosure(activity, step))
         .flatten();
+    let spoken_label = spoken.join(", ");
     let Some(fold) = fold else {
-        let mut drawn = drawn.child(line.role("group").label(spoken.join(", ")));
+        let mut drawn = drawn.child(line.role("group").label(spoken_label.clone()));
         // A working File Change or one without a diff shows its paths directly beneath its line when it
         // touched more than one file (a single file's path is already in its line).
         if let Activity::FileChange {
@@ -1180,7 +1456,7 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
             }
             drawn = drawn.child(list);
         }
-        return drawn;
+        return (drawn, spoken_label, None);
     };
     let opening = Opening::of(activity, step);
     let open = opening != Opening::Shut;
@@ -1206,28 +1482,37 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
         }
         _ => None,
     };
-    let line_button = if let Some(approval_id) = pending_approval_id {
-        k.interactive(line)
-            .role("button")
-            .label(spoken.join(", "))
-            .on_press(move |window: &mut Window| {
-                window.open_specific_approval(approval_id);
-            })
+    let (line_button, row_expanded) = if let Some(approval_id) = pending_approval_id {
+        (
+            k.interactive(line)
+                .role("button")
+                .label(spoken_label.clone())
+                .on_press(move |window: &mut Window| {
+                    window.open_specific_approval(approval_id);
+                }),
+            None,
+        )
     } else if let Some(questionnaire_id) = pending_questionnaire_id {
-        k.interactive(line)
-            .role("button")
-            .label(spoken.join(", "))
-            .on_press(move |window: &mut Window| {
-                window.open_specific_questionnaire(questionnaire_id);
-            })
+        (
+            k.interactive(line)
+                .role("button")
+                .label(spoken_label.clone())
+                .on_press(move |window: &mut Window| {
+                    window.open_specific_questionnaire(questionnaire_id);
+                }),
+            None,
+        )
     } else {
-        k.interactive(line)
-            .role("button")
-            .label(spoken.join(", "))
-            .expanded(open)
-            .on_press(move |window: &mut Window| {
-                window.press_activity(activity_id, fold, fold.header_press());
-            })
+        (
+            k.interactive(line)
+                .role("button")
+                .label(spoken_label.clone())
+                .expanded(open)
+                .on_press(move |window: &mut Window| {
+                    window.press_activity(activity_id, fold, fold.header_press());
+                }),
+            Some(open),
+        )
     };
     let head = if matches!(activity, Activity::FileChange { .. }) {
         let sheet_button = k
@@ -1276,10 +1561,11 @@ fn activity_row(key: &str, activity: &Activity, drawing: &Drawing, window: &Wind
             ),
         );
     }
-    match opened(key, &opening, activity, fold, drawing, window) {
+    let body = match opened(key, &opening, activity, fold, drawing, window) {
         Some(opened) => drawn.child(opened),
         None => drawn,
-    }
+    };
+    (body, spoken_label, row_expanded)
 }
 
 /// What the Activity keyed `key` opens onto, under its line, while it stands open.

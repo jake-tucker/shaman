@@ -550,6 +550,10 @@ impl Window {
         !matches!(self.server, ServerStanding::Attached)
             || self.overlay_open()
             || self.model.subagent_picker().is_open()
+            || matches!(
+                self.model.focused_surface(),
+                FocusedSurface::Transcript | FocusedSurface::NoticeStrip
+            )
             || self.aside_focused
             || self.sidebar.search.focused
             || self.sidebar.choosing_scope
@@ -633,7 +637,8 @@ impl Window {
         self.reply(owed::owed(applied));
         if self.model.has_open_intervention() {
             // Force focus onto the Intervention panel on the next poll even when the same Intervention was already
-            // standing while focus had moved elsewhere (e.g. Sidebar search or Aside).
+            // standing while focus had moved elsewhere (e.g. Sidebar search, Transcript, or Aside).
+            self.set_model_focus(FocusedSurface::Main);
             self.intervention_focused = None;
             self.sidebar.search.focused = false;
             self.leave_aside();
@@ -655,6 +660,7 @@ impl Window {
         self.sync_questionnaire_input();
         self.reply(owed::owed(applied));
         if self.model.open_approval().is_some() {
+            self.set_model_focus(FocusedSurface::Main);
             self.intervention_focused = None;
             self.sidebar.search.focused = false;
             self.leave_aside();

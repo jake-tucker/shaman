@@ -477,6 +477,7 @@ pub(crate) fn inline_view(
             format!("{key}-diff-failed"),
             format!("{key}-diff-retry"),
             activity_id,
+            true,
             k,
         )),
         FileChangeDiffReading::Ready(slots) => {
@@ -546,6 +547,7 @@ pub(crate) fn approval_diff_view(
             APPROVAL_DIFF_FAILED_KEY,
             APPROVAL_DIFF_RETRY_KEY,
             activity_id,
+            false,
             k,
         )),
         FileChangeDiffReading::Ready(slots) => {
@@ -1139,6 +1141,7 @@ fn file_change_pane(
                 "diff-sheet-failed",
                 DIFF_SHEET_RETRY_KEY,
                 activity_id,
+                false,
                 k,
             )),
             false,
@@ -1436,14 +1439,18 @@ fn failed_card(
     key: impl Into<String>,
     retry_key: impl Into<String>,
     activity_id: ActivityId,
+    skip_tab: bool,
     k: &Kit,
 ) -> El {
-    let retry = Button::new(TRY_AGAIN)
+    let mut retry = Button::new(TRY_AGAIN)
         .variant(ButtonVariant::Contrast)
         .on_press(move |window: &mut Window| window.retry_file_change_diff(activity_id))
         .build(k)
         .key(retry_key.into())
         .preserve_focus_on_press(true);
+    if skip_tab {
+        retry = retry.tab_index(-1);
+    }
     row()
         .key(key.into())
         .w_full()

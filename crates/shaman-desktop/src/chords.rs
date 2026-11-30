@@ -322,6 +322,7 @@ impl Window {
                 true
             }
             KeySurface::Transcript => {
+                self.transcript_focus.clear();
                 self.focus_main_foot(tx);
                 true
             }
@@ -423,6 +424,7 @@ impl Window {
             SemanticCommandId::SessionMove => self.invoke_session_move(None),
             SemanticCommandId::SessionDelete => self.open_delete_dialog_for_open_session(),
             SemanticCommandId::SessionContext => self.open_context_dialog(),
+            SemanticCommandId::TranscriptFocus => self.focus_transcript(tx),
             SemanticCommandId::SessionCompact
             | SemanticCommandId::TranscriptFoldsToggle
             | SemanticCommandId::TranscriptGroupsToggle => {

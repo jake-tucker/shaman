@@ -27,8 +27,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rune::Tx;
+use rune::{LiveRegion, Tx};
 use shaman_client_model::{
+    announcements::AnnouncementPriority,
     client::CommandAvailability,
     commands::{
         SemanticCommandId, slash_command_invocation, slash_text_invocation,
@@ -255,6 +256,7 @@ impl Window {
         self.sync_notices();
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
+        self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -1040,8 +1042,21 @@ impl Window {
             self.model.return_landing();
         }
         self.deliver_notifications(&applied.notifications);
+        self.pending_announcements
+            .extend(applied.announcements.iter().copied());
         self.sync_notices();
         applied
+    }
+
+    /// Speaks any queued open-Session Announcements decided by the model through Rune's announcer (spec E16).
+    pub(crate) fn speak_announcements(&mut self, tx: &mut Tx) {
+        for announcement in self.pending_announcements.drain(..) {
+            let live = match announcement.priority() {
+                AnnouncementPriority::Polite => LiveRegion::Polite,
+                AnnouncementPriority::Assertive => LiveRegion::Assertive,
+            };
+            tx.announce(announcement.words(), live);
+        }
     }
 
     /// Hands every Notification raise, replacement, or withdrawal decided by the model to the process's one poster,

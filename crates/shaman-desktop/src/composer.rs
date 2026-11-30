@@ -706,6 +706,21 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         window.new_line();
         return true;
     }
+    // Workaround over Rune at rev `07bf8c5`: when no queued Prompts stand between the draft and
+    // the Transcript, `Shift+Tab` enters the Transcript's latest row directly rather than landing
+    // on a focusable Markdown link inside an Agent Message (see `transcript::nav::handle_key`).
+    let shift_only = ev.mods.shift && !(ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo);
+    if shift_only
+        && ev.key == Key::Tab
+        && !window.model.is_subagent_session()
+        && let Some(session) = window.model.open().reference()
+        && window.model.queued_prompts(session.session_id).is_empty()
+        && crate::transcript::nav::latest_stop_key(window).is_some()
+    {
+        window.transcript_focus.clear();
+        window.focus_transcript(tx);
+        return true;
+    }
     let caret = window.composer.focus;
     let collapsed = window.composer.anchor == caret;
     // The keys rest in the field while the reader selects in the Transcript, so with nothing selected in the field the

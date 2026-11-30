@@ -484,6 +484,7 @@ fn drawn_tile(
                 })
                 .build(kit)
                 .key(retry_key(&tile.key))
+                .tab_index(-1)
                 .preserve_focus_on_press(true);
             col()
                 .key(tile.key.clone())
@@ -569,6 +570,7 @@ pub(crate) fn failed_inline_frame(
         })
         .build(kit)
         .key(retry_key(&key))
+        .tab_index(-1)
         .preserve_focus_on_press(true);
     col()
         .key(key)

@@ -713,6 +713,7 @@ impl Window {
         self.sync_questionnaire_input();
         self.reply(owed::owed(applied));
         if self.model.open_questionnaire().is_some() {
+            self.set_model_focus(FocusedSurface::Main);
             self.intervention_focused = None;
             self.sidebar.search.focused = false;
             self.leave_aside();

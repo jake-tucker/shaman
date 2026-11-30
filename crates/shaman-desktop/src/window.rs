@@ -144,6 +144,8 @@ pub(crate) struct Window {
     /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
     /// moves and not otherwise.
     pub(crate) counted: Option<String>,
+    /// Roving keyboard focus memory for the open Session's Transcript (spec E16).
+    pub(crate) transcript_focus: transcript::TranscriptFocus,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
     pub(crate) diffs: diff_sheet::DiffViews,
     /// In-memory picture byte cache, Rune decoded images, in-flight fetches, and full-window viewer state.
@@ -172,6 +174,8 @@ pub(crate) struct Window {
     /// `didReceiveNotificationResponse` still closes standing sheets and pickers.
     pub(crate) withdrawn_on_focus:
         Option<(String, shaman_client_model::notifications::NotificationCall)>,
+    /// Fixed-word Announcements decided by the model that are awaiting Rune's `Tx::announce` (spec E16).
+    pub(crate) pending_announcements: Vec<shaman_client_model::announcements::Announcement>,
 }
 
 /// The wall clock a Session's own moments, its Server's, are read against. A test sets one of its own.
@@ -266,6 +270,7 @@ impl Window {
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
             counted: None,
+            transcript_focus: transcript::TranscriptFocus::default(),
             diffs: diff_sheet::DiffViews::default(),
             pictures: crate::pictures::PictureStore::new(),
             notices: notice_strip::NoticeStrip::default(),
@@ -278,6 +283,7 @@ impl Window {
             synced_surface: None,
             menu_bar: None,
             withdrawn_on_focus: None,
+            pending_announcements: Vec::new(),
         }
     }
 
@@ -337,23 +343,32 @@ impl Window {
         self.set_model_focus(surface);
         match surface {
             FocusedSurface::Aside => {
+                self.transcript_focus.clear();
                 self.aside_focused = true;
                 self.composer.focused = false;
                 self.sidebar.search.focused = false;
             }
             FocusedSurface::Sidebar => {
+                self.transcript_focus.clear();
                 self.leave_aside();
                 self.composer.focused = false;
                 if self.sidebar.highlighted.is_none() {
                     self.seed_sidebar_highlight();
                 }
             }
-            FocusedSurface::NoticeStrip | FocusedSurface::Transcript => {
+            FocusedSurface::NoticeStrip => {
+                self.transcript_focus.clear();
+                self.leave_aside();
+                self.composer.focused = false;
+                self.sidebar.search.focused = false;
+            }
+            FocusedSurface::Transcript => {
                 self.leave_aside();
                 self.composer.focused = false;
                 self.sidebar.search.focused = false;
             }
             FocusedSurface::Main => {
+                self.transcript_focus.clear();
                 self.leave_aside();
                 self.sidebar.search.focused = false;
             }
@@ -476,6 +491,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let pictures = window.poll_pictures(clock, tx);
     let diffs = window.sync_diffs();
     let focus = sync_focus(window, tx);
+    window.speak_announcements(tx);
     crate::menu_bar::sync(window);
     whole
         || lapsed
@@ -596,7 +612,11 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
             window.composer.focused = false;
             window.sidebar.search.focused = false;
         }
-        KeySurface::NoticeStrip | KeySurface::Transcript => {}
+        KeySurface::Transcript => {
+            window.focus_transcript(tx);
+            changed = true;
+        }
+        KeySurface::NoticeStrip => {}
     }
     changed
 }

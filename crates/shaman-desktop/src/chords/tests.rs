@@ -350,17 +350,17 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
             "{platform:?}: Settings chord again closes the settings view"
         );
 
-        // An unbuilt command whose surface does not exist yet does nothing and writes nothing to the composer line.
+        // A command the desktop app does not carry out does nothing and writes nothing to the composer line.
         let mut handled = true;
-        rt.update(|w, tx| handled = w.run_command(SemanticCommandId::TranscriptFocus, tx));
+        rt.update(|w, tx| handled = w.run_command(SemanticCommandId::TranscriptTurnsToggle, tx));
         rt.frame(0.0);
         assert!(
             !handled,
-            "{platform:?}: unbuilt command returns false without acting"
+            "{platform:?}: unhandled command returns false without acting"
         );
         assert!(
             find(&rt, "composer-line").is_none(),
-            "{platform:?}: unbuilt command says nothing"
+            "{platform:?}: unhandled command says nothing"
         );
 
         // Command palette chord toggles the palette open and shut.

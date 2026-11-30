@@ -216,6 +216,10 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
         ansi: styles.ansi,
         workspace: fixtures::workspace(),
         origin: shaman_protocol::Outlook::Local,
+        session: SessionReference::new(
+            shaman_protocol::Outlook::Local,
+            shaman_protocol::SessionId::new(),
+        ),
     }
 }
 
