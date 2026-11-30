@@ -1,16 +1,27 @@
 name: Desktop
 
-# Checks the desktop app, `crates/shaman-desktop`, which is not a default member and so is built by none of
-# `build.yml`'s checks. On the five runners `build.yml` uses: clippy and nextest for the app's crate, then the smoke,
-# where the debug executable pictures every scene light and dark through the platform's own GPU backend (Metal,
-# D3D12, Vulkan), each exiting 0 with a picture that is not blank, then the release executable refusing what it does
-# not take. The pictures are kept for a person or an agent to look at; none is compared. A release does not run it
-# again.
+# Checks and packages the desktop app, `crates/shaman-desktop`, which is not a default member and so is built by none
+# of `build.yml`'s checks.
 #
-# It runs on a pull request that touches the app's crate, its App icon, a crate it depends on, the workspace's manifest
-# (where Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes to depend on joins `paths`
-# below as it is added; `tests/workflow.rs` in the app's crate fails while one is missing. On the Windows runners the
-# build puts the App icon's `.ico` and the app's manifest through the resource compiler, `rc.exe`.
+# On a pull request or a plain manual run (empty `tag`): runs on the five runners `build.yml` uses — clippy and
+# nextest for the app's crate, the smoke (where the debug executable pictures every scene light and dark through the
+# platform's own GPU backend — Metal, D3D12, Vulkan — each exiting 0 with a picture that is not blank), the release
+# executable refusing what it does not take, and on Linux runners validating the desktop entry and icon files. The
+# pictures are kept for a person or an agent to look at; none is compared. A release does not run these checks again.
+#
+# Given a tag (from `release.yml` via `workflow_call`, or manually via `workflow_dispatch`), packages
+# `shaman-desktop-<tag>-<target>` for each target in a job of its own: takes `shaman` out of the bare archive already
+# attached to the draft release after verifying its `.sha256`, builds `shaman-desktop` with `--profile dist`, calls
+# `scripts/package-desktop.sh` (signing, notarizing and stapling the bundle and `.dmg` on macOS while leaving the
+# nested `shaman` byte-for-byte untouched), attests both the package archive and the packaged app executable, and
+# attaches the asset and its `.sha256` to the draft release. Re-running skips any target whose desktop asset and
+# `.sha256` are already attached.
+#
+# It runs on a pull request that touches the app's crate, its App icon, its packaging scripts, a crate it depends on,
+# the workspace's manifest (where Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes
+# to depend on joins `paths` below as it is added; `tests/workflow.rs` in the app's crate fails while one is missing.
+# On the Windows runners the build puts the App icon's `.ico` and the app's manifest through the resource compiler,
+# `rc.exe`.
 
 on:
   pull_request:
@@ -20,6 +31,9 @@ on:
       - assets/icon/**
       # The Nerd Font the window draws Icons in, the phone's, which the executable holds.
       - ios/ShamanUI/Sources/ShamanUI/Resources/Fonts/**
+      # The packaging and development bundle scripts.
+      - scripts/package-desktop.sh
+      - scripts/desktop-dev.sh
       # The crates of the workspace the app depends on, directly or through another, its tests' among them.
       - crates/shaman-build-id/**
       - crates/shaman-client/**
@@ -41,9 +55,39 @@ on:
       - rust-toolchain.toml
       - .github/workflows/desktop.yml
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to attach desktop packages to, e.g. v1.2.3. Leave empty for a plain check.
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      tag:
+        description: Draft release to attach desktop packages to.
+        type: string
+        required: true
+    secrets:
+      APPLE_DEVELOPER_ID_P12_BASE64:
+        description: The Developer ID Application certificate and its private key, as a base64-encoded p12.
+        required: true
+      APPLE_DEVELOPER_ID_P12_PASSWORD:
+        description: The password the p12 was exported with.
+        required: true
+      APPLE_TEAM_ID:
+        description: The Apple Developer Team ID the certificate belongs to.
+        required: true
+      APPLE_API_KEY:
+        description: An App Store Connect API key (the contents of its AuthKey_*.p8), for notarization.
+        required: true
+      APPLE_API_KEY_ID:
+        description: The App Store Connect API key's Key ID.
+        required: true
+      APPLE_API_ISSUER_ID:
+        description: The App Store Connect API key's Issuer ID.
+        required: true
 
 concurrency:
-  # A new push supersedes a PR's run.
+  # A new push supersedes a PR's run; a release packaging run runs to the end.
   group: ${{ github.event_name == 'pull_request' && format('desktop-pr-{0}', github.event.pull_request.number) || format('desktop-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -52,12 +96,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
   # A copy of Rune's own check of an app's pin: one git URL and one revision on every Rune line, exactly Rune's list
-  # of patches, one Rune commit in `Cargo.lock`. The same files on every platform, so it runs once.
+  # of patches, one Rune commit in `Cargo.lock`. Also checks the desktop packaging scripts with shellcheck. Runs once
+  # on non-release runs.
   rune-pins:
     name: Rune's pin
+    if: ${{ !inputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -65,9 +112,12 @@ jobs:
         with:
           persist-credentials: false
       - run: crates/shaman-desktop/ci/check-rune-pins.sh
+      - name: Lint packaging scripts
+        run: shellcheck scripts/package-desktop.sh scripts/desktop-dev.sh
 
   desktop:
     name: ${{ matrix.target }}
+    if: ${{ !inputs.tag }}
     runs-on: ${{ matrix.runner }}
     # A backstop: each test kills an executable that outlives its deadline, but a build or a step that hangs otherwise
     # holds a runner for six hours. A cold run builds Rune twice, for debug and release.
@@ -107,11 +157,12 @@ jobs:
       - name: Install Linux dependencies
         # Rune links libxkbcommon and libwayland-client, so their development packages are needed to build. The smoke
         # draws with lavapipe, Mesa's software Vulkan driver, since the runners have no GPU; it needs no display.
+        # desktop-file-utils provides `desktop-file-validate` to validate `ai.shaman.desktop.desktop`.
         # Windows and macOS install nothing.
         if: contains(matrix.target, 'linux')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers pkg-config lld
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers pkg-config lld desktop-file-utils
           # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower.
           if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
@@ -148,6 +199,36 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo nextest run --locked --release -p shaman-desktop --target "$TARGET" -E 'binary(arguments)'
 
+      - name: Validate Linux desktop entry and icons
+        # Packages a Linux archive with `scripts/package-desktop.sh`, lands its desktop entry and icons under a
+        # scratch `~/.local/share` layout, validates `ai.shaman.desktop.desktop` with `desktop-file-validate`,
+        # and verifies every icon file matches its committed source.
+        if: ${{ !cancelled() && contains(matrix.target, 'linux') }}
+        run: |
+          set -euo pipefail
+          desktop-file-validate crates/shaman-desktop/linux/ai.shaman.desktop.desktop
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf 'stand-in-app' > "$work/shaman-desktop"
+          printf 'stand-in-shaman' > "$work/shaman"
+          chmod 755 "$work/shaman-desktop" "$work/shaman"
+          bash scripts/package-desktop.sh \
+            --target "$TARGET" \
+            --tag v0.0.0 \
+            --app "$work/shaman-desktop" \
+            --shaman "$work/shaman" \
+            --out "$work/out"
+          stem="shaman-desktop-v0.0.0-$TARGET"
+          (cd "$work/out" && sha256sum -c "$stem.tar.gz.sha256")
+          mkdir -p "$work/unpack" "$work/xdg-data"
+          tar -xzf "$work/out/$stem.tar.gz" -C "$work/unpack"
+          cmp "$work/shaman" "$work/unpack/$stem/shaman"
+          cp -R "$work/unpack/$stem/share/." "$work/xdg-data/"
+          desktop-file-validate "$work/xdg-data/applications/ai.shaman.desktop.desktop"
+          cmp assets/icon/app-icon.svg "$work/xdg-data/icons/hicolor/scalable/apps/ai.shaman.desktop.svg"
+          cmp assets/icon/app-icon-48.png "$work/xdg-data/icons/hicolor/48x48/apps/ai.shaman.desktop.png"
+          cmp assets/icon/app-icon-256.png "$work/xdg-data/icons/hicolor/256x256/apps/ai.shaman.desktop.png"
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
@@ -155,3 +236,271 @@ jobs:
           path: ${{ runner.temp }}/pictures/
           retention-days: 7
           if-no-files-found: warn
+
+  # Release packaging: runs only for a release tag, called by `release.yml` after `build.yml` has attached the bare
+  # `shaman` archives to the draft release. Each target runs in its own job with `fail-fast: false`, takes `shaman`
+  # out of the bare archive after verifying its `.sha256`, builds `shaman-desktop` with `--profile dist`, packages via
+  # `scripts/package-desktop.sh`, attests both the package archive and the packaged `shaman-desktop` executable, and
+  # uploads the asset and its `.sha256`. A re-run skips any target whose desktop asset and `.sha256` are already
+  # attached. Nothing starts a packaged app in CI.
+  package:
+    name: Package ${{ matrix.target }}
+    if: ${{ inputs.tag != '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      # For attesting the desktop package and its executable: a Sigstore certificate from the run's OIDC token, and
+      # the attestation stored against the repository.
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, bare_archive: tar.gz, desktop_archive: tar.gz, exe: "" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, bare_archive: tar.gz, desktop_archive: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, runner: macos-15, bare_archive: tar.gz, desktop_archive: dmg, exe: "" }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, bare_archive: zip, desktop_archive: zip, exe: .exe }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, bare_archive: zip, desktop_archive: zip, exe: .exe }
+    env:
+      TARGET: ${{ matrix.target }}
+      BARE_ARCHIVE: ${{ matrix.bare_archive }}
+      DESKTOP_ARCHIVE: ${{ matrix.desktop_archive }}
+      EXE: ${{ matrix.exe }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Name the assets
+        id: asset
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$RELEASE_TAG' is not a release tag like v1.2.3."
+            exit 1
+          fi
+          echo "bare_stem=shaman-$RELEASE_TAG-$TARGET" >> "$GITHUB_OUTPUT"
+          echo "bare_file=shaman-$RELEASE_TAG-$TARGET.$BARE_ARCHIVE" >> "$GITHUB_OUTPUT"
+          echo "desktop_stem=shaman-desktop-$RELEASE_TAG-$TARGET" >> "$GITHUB_OUTPUT"
+          echo "desktop_file=shaman-desktop-$RELEASE_TAG-$TARGET.$DESKTOP_ARCHIVE" >> "$GITHUB_OUTPUT"
+
+      - name: Check the release for this desktop asset
+        id: existing
+        env:
+          FILE: ${{ steps.asset.outputs.desktop_file }}
+        run: |
+          set -euo pipefail
+          # The desktop asset and its checksum are attached together, so the target counts as attached only with both.
+          listing=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq "
+            .[] | select(.tag_name == \"$RELEASE_TAG\")
+            | \"release\t\(.draft)\", (.assets[] | select(.name == \"$FILE\" or .name == \"$FILE.sha256\")
+              | \"asset\t\(.id)\t\(.state)\t\(.name)\")")
+          draft=$(awk -F'\t' '$1 == "release" { print $2 }' <<< "$listing")
+          uploaded=$(awk -F'\t' '$1 == "asset" && $3 == "uploaded" { n++ } END { print n + 0 }' <<< "$listing")
+          if [ -z "$draft" ]; then
+            echo "::error::No release exists for $RELEASE_TAG."
+            exit 1
+          fi
+          if [ "$uploaded" = 2 ]; then
+            echo "::notice::$FILE and its checksum are already attached to $RELEASE_TAG; not rebuilding it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::$RELEASE_TAG is published, and a published release is immutable: $FILE can no longer be attached."
+            exit 1
+          fi
+          # An interrupted upload leaves an unfinished desktop asset holding the name, or the asset without its
+          # checksum; clear only those desktop assets for the rebuilt pair. Never touch the bare `shaman` assets.
+          while IFS=$'\t' read -r _ asset_id asset_state asset_name; do
+            [ -n "$asset_id" ] || continue
+            echo "Deleting $asset_name ($asset_state)"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+          done <<< "$(awk -F'\t' '$1 == "asset"' <<< "$listing")"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch and verify the bare shaman archive
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          BARE_STEM: ${{ steps.asset.outputs.bare_stem }}
+          BARE_FILE: ${{ steps.asset.outputs.bare_file }}
+        run: |
+          set -euo pipefail
+          bare_dir="$RUNNER_TEMP/bare"
+          rm -rf "$bare_dir"
+          mkdir -p "$bare_dir"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" \
+            --pattern "$BARE_FILE" --pattern "$BARE_FILE.sha256" --dir "$bare_dir"
+          cd "$bare_dir"
+          expected=$(awk '{ print $1; exit }' "$BARE_FILE.sha256" | tr -d '\r')
+          if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::$BARE_FILE.sha256 does not hold a SHA-256 digest."
+            exit 1
+          fi
+          if command -v sha256sum > /dev/null 2>&1; then
+            actual=$(sha256sum "$BARE_FILE" | awk '{ print $1 }')
+          else
+            actual=$(shasum -a 256 "$BARE_FILE" | awk '{ print $1 }')
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::$BARE_FILE checksum mismatch (expected $expected, got $actual)."
+            exit 1
+          fi
+          if [ "$BARE_ARCHIVE" = zip ]; then
+            pwsh -NoProfile -Command "Expand-Archive -Path '$BARE_FILE' -DestinationPath '.' -Force"
+          else
+            tar -xzf "$BARE_FILE"
+          fi
+          if [ ! -s "$bare_dir/$BARE_STEM/shaman$EXE" ]; then
+            echo "::error::$BARE_FILE did not contain $BARE_STEM/shaman$EXE."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          # A release builds its tag, not the commit the run was dispatched from.
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Free disk space
+        # Linux runners leave about 14 GB free; the SDKs Shaman never uses hold far more than that.
+        if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install the toolchain
+        if: steps.existing.outputs.skip != 'true'
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Install Linux dependencies
+        if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config lld desktop-file-utils
+          if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          key: desktop-dist-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Build shaman-desktop
+        if: steps.existing.outputs.skip != 'true'
+        run: cargo build --profile dist --locked --target "$TARGET" --package shaman-desktop
+
+      - name: Import macOS signing identity and notary key
+        id: signing
+        if: steps.existing.outputs.skip != 'true' && runner.os == 'macOS'
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for secret in APPLE_DEVELOPER_ID_P12_BASE64 APPLE_DEVELOPER_ID_P12_PASSWORD APPLE_TEAM_ID \
+            APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            if [ -z "${!secret}" ]; then
+              echo "::error::The $secret secret is not set; run scripts/macos-signing-wizard.sh to create it."
+              exit 1
+            fi
+          done
+
+          # A keychain of the job's own, so the certificate never meets the runner's login keychain. A later step
+          # removes it whether or not this one succeeds.
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          base64 --decode <<< "$APPLE_DEVELOPER_ID_P12_BASE64" > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -f pkcs12 \
+            -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" \
+            > /dev/null
+          search_list=("$keychain")
+          while IFS= read -r listed; do
+            search_list+=("$listed")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"(.*)"$/\1/')
+          security list-keychains -d user -s "${search_list[@]}"
+
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+            awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && index($0, team) { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::The p12 holds no valid Developer ID Application identity for team $APPLE_TEAM_ID."
+            security find-identity -p codesigning "$keychain"
+            exit 1
+          fi
+
+          printf '%s\n' "$APPLE_API_KEY" > "$RUNNER_TEMP/notary-api-key.p8"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          BARE_STEM: ${{ steps.asset.outputs.bare_stem }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          SIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          args=(
+            --target "$TARGET"
+            --tag "$RELEASE_TAG"
+            --app "target/$TARGET/dist/shaman-desktop$EXE"
+            --shaman "$RUNNER_TEMP/bare/$BARE_STEM/shaman$EXE"
+            --out dist
+            --copy-executable "dist/attest/shaman-desktop$EXE"
+          )
+          if [ "$RUNNER_OS" = macOS ]; then
+            args+=(
+              --sign-identity "$SIGN_IDENTITY"
+              --keychain "$SIGN_KEYCHAIN"
+              --notary-key "$RUNNER_TEMP/notary-api-key.p8"
+              --notary-key-id "$APPLE_API_KEY_ID"
+              --notary-issuer "$APPLE_API_ISSUER_ID"
+            )
+          fi
+          bash scripts/package-desktop.sh "${args[@]}"
+
+      - name: Remove the signing keychain and keys
+        if: always() && runner.os == 'macOS' && steps.signing.outcome != 'skipped'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-api-key.p8"
+
+      # Attesting comes before attaching so no desktop asset is released unattested, and waits on signing,
+      # notarization, and packaging above.
+      - name: Attest the build provenance
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          # The packaged app executable (after signing on macOS) as well as the package archive itself, so an
+          # installed app can be verified without its archive.
+          subject-path: |
+            dist/${{ steps.asset.outputs.desktop_file }}
+            dist/attest/shaman-desktop${{ matrix.exe }}
+
+      - name: Attach to the release
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          FILE: ${{ steps.asset.outputs.desktop_file }}
+        run: gh release upload "$RELEASE_TAG" "dist/$FILE" "dist/$FILE.sha256"
