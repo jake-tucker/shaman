@@ -162,6 +162,9 @@ fn the_app_its_icon_the_lock_and_the_toolchain_start_its_workflow() {
         "assets/icon/**",
         // The Nerd Font the window draws Icons in, the phone's, which the executable holds.
         "ios/ShamanUI/Sources/ShamanUI/Resources/Fonts/**",
+        // The packaging and development bundle scripts.
+        "scripts/package-desktop.sh",
+        "scripts/desktop-dev.sh",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
@@ -169,6 +172,566 @@ fn the_app_its_icon_the_lock_and_the_toolchain_start_its_workflow() {
         assert!(
             paths.iter().any(|path| path == wanted),
             "desktop.yml does not run when {wanted} changes: {paths:?}"
+        );
+    }
+}
+
+/// Reads the workspace's version from `[workspace.package]` in the root `Cargo.toml`.
+fn workspace_version() -> String {
+    let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let mut in_section = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == "[workspace.package]";
+        } else if in_section && let Some(rest) = trimmed.strip_prefix("version") {
+            let Some((_, value)) = rest.split_once('=') else {
+                continue;
+            };
+            return value.trim().trim_matches('"').to_owned();
+        }
+    }
+    panic!("root Cargo.toml has no [workspace.package] version");
+}
+
+/// Returns the non-comment lines belonging to a top-level job under `jobs:` in a workflow YAML.
+fn workflow_job(workflow: &str, job_name: &str) -> String {
+    let header = format!("  {job_name}:");
+    let mut collecting = false;
+    let mut lines = Vec::new();
+    for line in workflow.lines() {
+        if line == header {
+            collecting = true;
+            lines.push(line);
+        } else if collecting {
+            let is_next_job = line.starts_with("  ")
+                && !line.starts_with("   ")
+                && !line.trim_start().starts_with('#')
+                && line.trim_end().ends_with(':');
+            if is_next_job {
+                break;
+            }
+            if !line.trim_start().starts_with('#') {
+                lines.push(line);
+            }
+        }
+    }
+    assert!(
+        !lines.is_empty(),
+        "workflow does not declare job `{job_name}`"
+    );
+    lines.join("\n")
+}
+
+#[test]
+fn release_packaging_workflow_contract() {
+    let root = root();
+    let desktop_yml = std::fs::read_to_string(root.join(".github/workflows/desktop.yml")).unwrap();
+    let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+
+    // `desktop.yml` is callable by `release.yml` with `tag` and the six Apple signing/notarization secrets.
+    for required in [
+        "workflow_call:",
+        "APPLE_DEVELOPER_ID_P12_BASE64:",
+        "APPLE_DEVELOPER_ID_P12_PASSWORD:",
+        "APPLE_TEAM_ID:",
+        "APPLE_API_KEY:",
+        "APPLE_API_KEY_ID:",
+        "APPLE_API_ISSUER_ID:",
+    ] {
+        assert!(
+            desktop_yml.contains(required),
+            "desktop.yml is missing `{required}`"
+        );
+    }
+
+    // PR jobs never run on a release tag; `package` runs only for a tag.
+    let rune_pins = workflow_job(&desktop_yml, "rune-pins");
+    let desktop_job = workflow_job(&desktop_yml, "desktop");
+    let package_job = workflow_job(&desktop_yml, "package");
+
+    assert!(
+        rune_pins.contains("if: ${{ !inputs.tag }}"),
+        "rune-pins must skip release tag runs"
+    );
+    assert!(
+        desktop_job.contains("if: ${{ !inputs.tag }}"),
+        "desktop PR job must skip release tag runs"
+    );
+    assert!(
+        desktop_job.contains("desktop-file-validate"),
+        "desktop PR job must validate the Linux desktop entry on Linux runners"
+    );
+    assert!(
+        package_job.contains("if: ${{ inputs.tag != '' }}"),
+        "package job must run only for a release tag"
+    );
+    assert!(
+        package_job.contains("fail-fast: false"),
+        "package job must use fail-fast: false so one target fault never cancels others"
+    );
+
+    // Every release target is packaged in its own matrix entry.
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+    ] {
+        assert!(
+            package_job.contains(target),
+            "package job is missing target {target}"
+        );
+    }
+
+    // Re-run idempotence, bare archive checksum verification, unified packaging script, attestation before upload.
+    for required in [
+        "skip=true",
+        "gh release download",
+        "checksum mismatch",
+        "scripts/package-desktop.sh",
+        "--copy-executable",
+        "actions/attest@",
+        "dist/${{ steps.asset.outputs.desktop_file }}",
+        "dist/attest/shaman-desktop${{ matrix.exe }}",
+        "gh release upload \"$RELEASE_TAG\" \"dist/$FILE\" \"dist/$FILE.sha256\"",
+    ] {
+        assert!(
+            package_job.contains(required),
+            "package job is missing `{required}`"
+        );
+    }
+    let attest_pos = package_job.find("actions/attest@").unwrap();
+    let upload_pos = package_job.find("gh release upload").unwrap();
+    assert!(
+        attest_pos < upload_pos,
+        "desktop assets must be attested before being uploaded to the release"
+    );
+
+    // `release.yml` calls `desktop.yml` after `build`, and `build` never depends on `desktop` (fault isolation).
+    let build_caller = workflow_job(&release_yml, "build");
+    let desktop_caller = workflow_job(&release_yml, "desktop");
+    assert!(
+        !build_caller.contains("desktop"),
+        "bare shaman build job must never depend on desktop packaging"
+    );
+    assert!(
+        desktop_caller.contains("uses: ./.github/workflows/desktop.yml"),
+        "release.yml must call ./.github/workflows/desktop.yml"
+    );
+    assert!(
+        desktop_caller.contains("needs: [prepare, build]"),
+        "release.yml's desktop job must run after prepare and build"
+    );
+    for permission in ["contents: write", "id-token: write", "attestations: write"] {
+        assert!(
+            desktop_caller.contains(permission),
+            "release.yml's desktop job is missing permission `{permission}`"
+        );
+    }
+}
+
+#[test]
+fn one_id_with_guarding_comments_and_workspace_version_everywhere() {
+    let root = root();
+
+    // 1. `launch.rs` sets `ai.shaman.desktop` with a guarding comment.
+    let launch_rs =
+        std::fs::read_to_string(root.join("crates/shaman-desktop/src/launch.rs")).unwrap();
+    assert!(launch_rs.contains("const APP_ID: &str = \"ai.shaman.desktop\";"));
+    assert!(launch_rs.contains("Do not change this lightly"));
+
+    // 2. Linux desktop entry sets `ai.shaman.desktop` with a guarding comment and user-visible "Shaman".
+    let desktop_entry =
+        std::fs::read_to_string(root.join("crates/shaman-desktop/linux/ai.shaman.desktop.desktop"))
+            .unwrap();
+    assert!(desktop_entry.contains("Never change it"));
+    for required in [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Shaman",
+        "Exec=shaman-desktop",
+        "Icon=ai.shaman.desktop",
+        "StartupWMClass=ai.shaman.desktop",
+        "Categories=Development;",
+    ] {
+        assert!(
+            desktop_entry.contains(required),
+            "ai.shaman.desktop.desktop is missing `{required}`"
+        );
+    }
+
+    // 3. `scripts/package-desktop.sh` sets `ai.shaman.desktop` with a guarding comment, reads workspace version,
+    //    never signs with `--deep`, and verifies byte-for-byte `shaman`.
+    let package_sh = std::fs::read_to_string(root.join("scripts/package-desktop.sh")).unwrap();
+    assert!(package_sh.contains("APP_ID=\"ai.shaman.desktop\""));
+    assert!(package_sh.contains("Never change it lightly"));
+    assert!(package_sh.contains("[workspace.package]"));
+    assert!(package_sh.contains("<key>CFBundleShortVersionString</key>"));
+    assert!(package_sh.contains("<key>CFBundleVersion</key>"));
+    assert!(package_sh.contains("--options runtime --timestamp"));
+    assert!(package_sh.contains("cmp -s"));
+    for (idx, line) in package_sh.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains("codesign") && trimmed.contains("--deep") {
+            assert!(
+                trimmed.starts_with("codesign --verify"),
+                "scripts/package-desktop.sh line {} uses `--deep` outside `codesign --verify`: {trimmed}",
+                idx + 1
+            );
+        }
+    }
+
+    // 4. `shaman-desktop` inherits workspace version and `build.rs` uses `winresource::WindowsResource::new()`.
+    let desktop_toml =
+        std::fs::read_to_string(root.join("crates/shaman-desktop/Cargo.toml")).unwrap();
+    assert!(
+        desktop_toml.contains("version.workspace = true"),
+        "shaman-desktop must inherit workspace version"
+    );
+    let build_rs = std::fs::read_to_string(root.join("crates/shaman-desktop/build.rs")).unwrap();
+    assert!(build_rs.contains("winresource::WindowsResource::new()"));
+    assert!(build_rs.contains(".set(\"ProductName\", \"Shaman\")"));
+    assert!(build_rs.contains(".set(\"FileDescription\", \"Shaman\")"));
+}
+
+#[test]
+fn desktop_walks_doc_covers_both_walks_and_provider_pin_list() {
+    let walks = std::fs::read_to_string(root().join("docs/desktop-walks.md")).unwrap();
+    for required in [
+        "## The long walk",
+        "## The short walk",
+        "## Read again when a provider's pin moves",
+        "VoiceOver",
+        "Narrator",
+        "gh release download",
+        "imageGeneration",
+        "fileId",
+        "0.167.0",
+        "visualize",
+    ] {
+        assert!(
+            walks.contains(required),
+            "docs/desktop-walks.md is missing `{required}`"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn verify_sha256_file(dir: &Path, sha_file: &str) {
+    let (program, args): (&str, &[&str]) = if Command::new("sha256sum")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        ("sha256sum", &["-c", sha_file])
+    } else {
+        ("shasum", &["-a", "256", "-c", sha_file])
+    };
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("checksum tool runs");
+    assert!(
+        output.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packaging_script_produces_valid_linux_and_windows_archives() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = root();
+    let version = workspace_version();
+    let tag = format!("v{version}");
+    let tmp = tempfile::tempdir().unwrap();
+
+    let app_bytes = b"fixture-shaman-desktop-executable-bytes";
+    let shaman_bytes = b"fixture-released-shaman-binary-bytes-unchanged";
+    let app_in = tmp.path().join("shaman-desktop");
+    let shaman_in = tmp.path().join("shaman");
+    std::fs::write(&app_in, app_bytes).unwrap();
+    std::fs::write(&shaman_in, shaman_bytes).unwrap();
+    std::fs::set_permissions(&app_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&shaman_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = tmp.path().join("out");
+    let attest_linux = tmp.path().join("attest/linux-app");
+    let attest_win = tmp.path().join("attest/win-app.exe");
+
+    // Linux tar.gz
+    let linux_target = "x86_64-unknown-linux-gnu";
+    let linux_out = Command::new("bash")
+        .arg(root.join("scripts/package-desktop.sh"))
+        .args(["--target", linux_target, "--tag", &tag])
+        .arg("--app")
+        .arg(&app_in)
+        .arg("--shaman")
+        .arg(&shaman_in)
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--copy-executable")
+        .arg(&attest_linux)
+        .output()
+        .expect("package-desktop.sh runs for Linux");
+    assert!(
+        linux_out.status.success(),
+        "Linux packaging failed: {}",
+        String::from_utf8_lossy(&linux_out.stderr)
+    );
+
+    let linux_stem = format!("shaman-desktop-{tag}-{linux_target}");
+    let linux_archive = format!("{linux_stem}.tar.gz");
+    verify_sha256_file(&out_dir, &format!("{linux_archive}.sha256"));
+    assert_eq!(std::fs::read(&attest_linux).unwrap(), app_bytes);
+
+    let linux_unpack = tmp.path().join("linux-unpack");
+    std::fs::create_dir_all(&linux_unpack).unwrap();
+    let tar_status = Command::new("tar")
+        .args(["-xzf"])
+        .arg(out_dir.join(&linux_archive))
+        .arg("-C")
+        .arg(&linux_unpack)
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+
+    let linux_root = linux_unpack.join(&linux_stem);
+    assert_eq!(
+        std::fs::read(linux_root.join("shaman")).unwrap(),
+        shaman_bytes,
+        "Linux nested shaman must be byte-for-byte identical"
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("shaman-desktop")).unwrap(),
+        app_bytes
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("share/applications/ai.shaman.desktop.desktop")).unwrap(),
+        std::fs::read(root.join("crates/shaman-desktop/linux/ai.shaman.desktop.desktop")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("share/icons/hicolor/scalable/apps/ai.shaman.desktop.svg"))
+            .unwrap(),
+        std::fs::read(root.join("assets/icon/app-icon.svg")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("share/icons/hicolor/48x48/apps/ai.shaman.desktop.png"))
+            .unwrap(),
+        std::fs::read(root.join("assets/icon/app-icon-48.png")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("share/icons/hicolor/256x256/apps/ai.shaman.desktop.png"))
+            .unwrap(),
+        std::fs::read(root.join("assets/icon/app-icon-256.png")).unwrap()
+    );
+
+    // Windows zip
+    let win_target = "x86_64-pc-windows-msvc";
+    let win_out = Command::new("bash")
+        .arg(root.join("scripts/package-desktop.sh"))
+        .args(["--target", win_target, "--tag", &tag])
+        .arg("--app")
+        .arg(&app_in)
+        .arg("--shaman")
+        .arg(&shaman_in)
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--copy-executable")
+        .arg(&attest_win)
+        .output()
+        .expect("package-desktop.sh runs for Windows");
+    assert!(
+        win_out.status.success(),
+        "Windows packaging failed: {}",
+        String::from_utf8_lossy(&win_out.stderr)
+    );
+
+    let win_stem = format!("shaman-desktop-{tag}-{win_target}");
+    let win_archive = format!("{win_stem}.zip");
+    verify_sha256_file(&out_dir, &format!("{win_archive}.sha256"));
+    assert_eq!(std::fs::read(&attest_win).unwrap(), app_bytes);
+
+    let win_unpack = tmp.path().join("win-unpack");
+    std::fs::create_dir_all(&win_unpack).unwrap();
+    let unzip_status = Command::new("python3")
+        .args(["-m", "zipfile", "-e"])
+        .arg(out_dir.join(&win_archive))
+        .arg(&win_unpack)
+        .status()
+        .unwrap();
+    assert!(unzip_status.success());
+
+    let win_root = win_unpack.join(&win_stem);
+    let mut entries: Vec<String> = std::fs::read_dir(&win_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["app-icon-256.png", "shaman-desktop.exe", "shaman.exe"],
+        "Windows zip must contain only both executables and the toast PNG, with no installer"
+    );
+    assert_eq!(
+        std::fs::read(win_root.join("shaman.exe")).unwrap(),
+        shaman_bytes,
+        "Windows nested shaman.exe must be byte-for-byte identical"
+    );
+    assert_eq!(
+        std::fs::read(win_root.join("shaman-desktop.exe")).unwrap(),
+        app_bytes
+    );
+    assert_eq!(
+        std::fs::read(win_root.join("app-icon-256.png")).unwrap(),
+        std::fs::read(root.join("assets/icon/app-icon-256.png")).unwrap()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn packaging_script_produces_valid_macos_dmg_with_workspace_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct MountedDmg(PathBuf);
+    impl Drop for MountedDmg {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+
+    let root = root();
+    let version = workspace_version();
+    let tag = format!("v{version}");
+    let tmp = tempfile::tempdir().unwrap();
+
+    let app_bytes = b"fixture-macos-shaman-desktop-bytes";
+    let shaman_bytes = b"fixture-macos-released-shaman-bytes";
+    let app_in = tmp.path().join("shaman-desktop");
+    let shaman_in = tmp.path().join("shaman");
+    std::fs::write(&app_in, app_bytes).unwrap();
+    std::fs::write(&shaman_in, shaman_bytes).unwrap();
+    std::fs::set_permissions(&app_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&shaman_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = tmp.path().join("out");
+    let attest_mac = tmp.path().join("attest/shaman-desktop");
+    let target = "aarch64-apple-darwin";
+
+    let output = Command::new("bash")
+        .arg(root.join("scripts/package-desktop.sh"))
+        .args(["--target", target, "--tag", &tag])
+        .arg("--app")
+        .arg(&app_in)
+        .arg("--shaman")
+        .arg(&shaman_in)
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--copy-executable")
+        .arg(&attest_mac)
+        .output()
+        .expect("package-desktop.sh runs for macOS");
+    assert!(
+        output.status.success(),
+        "macOS packaging failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let dmg_name = format!("shaman-desktop-{tag}-{target}.dmg");
+    verify_sha256_file(&out_dir, &format!("{dmg_name}.sha256"));
+    assert_eq!(std::fs::read(&attest_mac).unwrap(), app_bytes);
+
+    let mount_point = tmp.path().join("mnt");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let attach = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_point)
+        .arg(out_dir.join(&dmg_name))
+        .output()
+        .expect("hdiutil attach runs");
+    assert!(
+        attach.status.success(),
+        "hdiutil attach failed: {}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    let _mounted = MountedDmg(mount_point.clone());
+
+    assert_eq!(
+        std::fs::read_link(mount_point.join("Applications")).unwrap(),
+        Path::new("/Applications")
+    );
+    let bundle = mount_point.join("Shaman.app");
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/MacOS/shaman-desktop")).unwrap(),
+        app_bytes
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/Helpers/shaman")).unwrap(),
+        shaman_bytes,
+        "macOS nested shaman must be byte-for-byte identical"
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/Resources/Assets.car")).unwrap(),
+        std::fs::read(root.join("assets/icon/Assets.car")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/Resources/AppIcon.icns")).unwrap(),
+        std::fs::read(root.join("assets/icon/AppIcon.icns")).unwrap()
+    );
+
+    let plist = bundle.join("Contents/Info.plist");
+    let lint = Command::new("plutil")
+        .arg("-lint")
+        .arg(&plist)
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "Info.plist failed plutil -lint: {}",
+        String::from_utf8_lossy(&lint.stderr)
+    );
+    let minimum = String::from_utf8(
+        Command::new("bash")
+            .arg(root.join("crates/shaman-desktop/macos/minimum-version.sh"))
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    for (key, expected) in [
+        ("CFBundleIdentifier", "ai.shaman.desktop"),
+        ("CFBundleName", "Shaman"),
+        ("CFBundleDisplayName", "Shaman"),
+        ("CFBundleExecutable", "shaman-desktop"),
+        ("CFBundleIconName", "AppIcon"),
+        ("CFBundleIconFile", "AppIcon"),
+        ("CFBundleShortVersionString", version.as_str()),
+        ("CFBundleVersion", version.as_str()),
+        ("LSMinimumSystemVersion", minimum.as_str()),
+    ] {
+        let extracted = Command::new("plutil")
+            .args(["-extract", key, "raw"])
+            .arg(&plist)
+            .output()
+            .unwrap();
+        assert!(extracted.status.success(), "Info.plist missing {key}");
+        assert_eq!(
+            String::from_utf8_lossy(&extracted.stdout).trim(),
+            expected,
+            "Info.plist {key} mismatch"
         );
     }
 }
